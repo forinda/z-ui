@@ -19,12 +19,29 @@ const label = @import("label.zig");
 const icon = @import("icon.zig");
 const common = @import("common.zig");
 const measure = @import("../text/measure.zig");
+const Radii = @import("../render/DrawList.zig").Radii;
+const Color = @import("../render/color.zig").Color;
 
 /// How much a button stands out.
 pub const Kind = enum {
     normal,
     /// The action a dialog or form is for: drawn in the accent.
     primary,
+};
+
+/// How a button is drawn (#699): filled, an outline, or flat until
+/// hovered (libadwaita's `.flat`). Its `Kind` picks the color: the
+/// text's and the border's for `normal`, the accent for `primary` (a
+/// destructive button: primary with a red accent, a style).
+pub const Variant = enum {
+    /// A filled background: `control`, or the accent for primary.
+    filled,
+    /// No fill: a 1 px edge and the label in the kind's color (`border`
+    /// and `text`, or the accent); hovered, filled with `control`.
+    outline,
+    /// No fill or edge until hovered, then `control`; the label in the
+    /// kind's color (`text`, or the accent).
+    flat,
 };
 
 /// How a button is built.
@@ -35,6 +52,7 @@ pub const Options = struct {
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     kind: Kind = .normal,
+    variant: Variant = .filled,
     /// Shown, but takes no clicks, keys or focus.
     disabled: bool = false,
     /// What it does is under way (a check, a send): told to screen
@@ -69,20 +87,39 @@ pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
 /// The part both buttons share: routing, background, focus ring and the
 /// semantic node. Returns whether it was pressed and the color for what
 /// it shows.
-fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!struct { bool, @import("../render/color.zig").Color } {
+fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!struct { bool, Color } {
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled, .busy = opts.busy });
-    const c = f.theme.colors;
-    // Hover and press fade the background in and out.
-    const bg = if (opts.disabled) c.control else switch (opts.kind) {
-        .normal => try common.hoverFill(f, id, i),
-        .primary => c.accent,
-    };
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .rect = .{ .rect = rect, .color = bg, .radius = .all(radius) } });
-    if (i.focused) try common.focusRing(f, rect, radius);
-    const fg = if (opts.disabled) c.text_muted else if (opts.kind == .primary) c.on_accent else c.text;
+    const fg = try paint(f, id, i, rect, .all(radius), opts.kind, opts.variant, opts.disabled);
     return .{ !opts.disabled and common.activated(f, id, i), fg };
+}
+
+/// A button's background, edge and focus ring for `kind` and `variant`
+/// (menu buttons' too); hover and press fade the fill in and out.
+/// Returns the color for what it shows.
+pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, rect: Rect, radii: Radii, kind: Kind, variant: Variant, disabled: bool) error{OutOfMemory}!Color {
+    const c = f.theme.colors;
+    const role: Color = if (kind == .primary) c.accent else c.text;
+    switch (variant) {
+        .filled => {
+            const bg = if (disabled) c.control else switch (kind) {
+                .normal => try common.hoverFill(f, id, i),
+                .primary => c.accent,
+            };
+            try f.add(.{ .rect = .{ .rect = rect, .color = bg, .radius = radii } });
+        },
+        .outline, .flat => {
+            const t = if (disabled) 0 else try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
+            if (t > 0) try f.add(.{ .rect = .{ .rect = rect, .color = c.control.fade(t), .radius = radii } });
+            if (variant == .outline) {
+                const edge = if (disabled or kind == .normal) c.border else c.accent;
+                try f.add(.{ .border = .{ .rect = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
+            }
+        },
+    }
+    if (i.focused) try common.focusRing(f, rect, f.theme.radii.md * f.scale);
+    return if (disabled) c.text_muted else if (variant == .filled and kind == .primary) c.on_accent else role;
 }
 
 /// A button's size for layout: its label with the theme's large spacing
@@ -350,4 +387,121 @@ test "a button's content: its label and padding wide, a control high" {
     try testing.expectEqual(@ceil(measure.width(&t.faces, "OK", 28) + 2 * 12 * 2), c.max_width);
     try testing.expectEqual(c.max_width, c.min_width);
     try testing.expectEqual(common.controlHeight(&f), c.height(c.ctx, 10));
+}
+
+test "#699: an outline button: no fill, a 1 px edge and its label in its kind's color; hovered, filled with control" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const c = t.ui.theme.colors;
+    for ([_]Kind{ .normal, .primary }, [_]@import("../render/color.zig").Color{ c.border, c.accent }, [_]@import("../render/color.zig").Color{ c.text, c.accent }) |kind, edge, fg| {
+        var f = try t.frame(200, 100, 2);
+        _ = try ok(&f, .{ .kind = kind, .variant = .outline });
+        try testing.expectEqual(null, t_ui.first(&f, .rect));
+        const b = t_ui.first(&f, .border).?;
+        try testing.expectEqual(at, b.rect);
+        try testing.expectEqual(edge, b.color);
+        try testing.expectEqual(2, b.width); // 1 px at scale 2
+        try testing.expectEqual(fg, t_ui.first(&f, .glyph).?.color);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+        f = try t.frame(200, 100, 2);
+        _ = try ok(&f, .{ .kind = kind, .variant = .outline });
+        try testing.expectEqual(c.control, t_ui.first(&f, .rect).?.color);
+        try testing.expectEqual(edge, t_ui.first(&f, .border).?.color);
+        try testing.expectEqual(fg, t_ui.first(&f, .glyph).?.color);
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 190, .y = 90 } });
+        f = try t.frame(200, 100, 2);
+        _ = try ok(&f, .{ .kind = kind, .variant = .outline });
+    }
+}
+
+test "#699: a flat button: no fill or edge until hovered; pressed by a click and keys as any" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const c = t.ui.theme.colors;
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{ .kind = .primary, .variant = .flat });
+    try testing.expectEqual(null, t_ui.first(&f, .rect));
+    try testing.expectEqual(null, t_ui.first(&f, .border));
+    try testing.expectEqual(c.accent, t_ui.first(&f, .glyph).?.color);
+    t_ui.click(&t.ui, 20, 20);
+    f = try t.frame(200, 100, 1);
+    try testing.expect(try ok(&f, .{ .variant = .flat }));
+    try testing.expectEqual(c.control, t_ui.first(&f, .rect).?.color); // under the pointer
+    try testing.expectEqual(c.text, t_ui.first(&f, .glyph).?.color);
+    try testing.expect(t_ui.first(&f, .border) != null); // the focus ring, from the click
+    try testing.expectEqual(.button, f.semantics.nodes.items[0].role);
+}
+
+test "#699: a disabled outline or flat button: muted label, no fill; the outline's edge the border color" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const c = t.ui.theme.colors;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
+    var f = try t.frame(200, 100, 1);
+    _ = try ok(&f, .{ .kind = .primary, .variant = .outline, .disabled = true });
+    _ = try button(&f, @src(), .{ .x = 100, .y = 10, .w = 80, .h = 30 }, "No", .{ .variant = .flat, .disabled = true });
+    try testing.expectEqual(null, t_ui.first(&f, .rect));
+    try testing.expectEqual(c.border, t_ui.first(&f, .border).?.color);
+    var muted: usize = 0;
+    for (f.list.commands.items) |cmd| if (cmd == .glyph) {
+        try testing.expectEqual(c.text_muted, cmd.glyph.color);
+        muted += 1;
+    };
+    try testing.expectEqual(4, muted);
+    var borders: usize = 0;
+    for (f.list.commands.items) |cmd| borders += @intFromBool(cmd == .border);
+    try testing.expectEqual(1, borders);
+}
+
+test "#699: an icon button takes the variant: an outline's icon in the accent" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try iconButton(&f, @src(), .{ .x = 0, .y = 0, .w = 30, .h = 30 }, @import("../icons/icons.zig").lucide.plus, "Add", .{ .kind = .primary, .variant = .outline });
+    try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .path).?.paint.solid);
+    try testing.expectEqual(f.theme.colors.accent, t_ui.first(&f, .border).?.color);
+    try testing.expectEqual(null, t_ui.first(&f, .rect));
+}
+
+/// Every variant in each kind (normal, primary, a red primary), the
+/// second row hovered.
+fn variants(f: *Ui.Frame) !void {
+    // libadwaita's destructive red, lighter on dark.
+    const red: Ui.Style = .{ .colors = .{ .accent = if (f.theme.scheme == .dark) .hex(0xff7b63) else .hex(0xc01c28) } };
+    inline for (.{ Variant.filled, Variant.outline, Variant.flat }, 0..) |v, row| {
+        inline for (.{ .{ "Open", Kind.normal, Ui.Style{} }, .{ "Save", Kind.primary, Ui.Style{} }, .{ "Reload", Kind.primary, red } }, 0..) |b, col| {
+            const r: Rect = .{ .x = 10 + 95 * @as(f32, col), .y = 10 + 40 * @as(f32, row), .w = 85, .h = 28 };
+            _ = try button(f, @src(), r, b[0], .{ .kind = b[1], .variant = v, .style = b[2], .key = row * 3 + col });
+        }
+    }
+}
+
+test "golden: #699 button variants, filled, outline and flat in each kind, one hovered; dark, light and high contrast" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const names = .{ "button_variants_dark", "button_variants_light", "button_variants_high_contrast_dark", "button_variants_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 150, .y = 64 } }); // the outline Save
+        for (0..2) |frame| {
+            var f = try t.frame(300, 130, 1);
+            try variants(&f);
+            if (frame == 0) continue;
+            const b = try t.render(&f);
+            defer testing.allocator.free(b.pixels);
+            try golden.expectMatches(b, name);
+        }
+    }
 }

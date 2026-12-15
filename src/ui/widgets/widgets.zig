@@ -62,6 +62,7 @@ const progress_mod = @import("progress.zig");
 const rich_label_mod = @import("rich_label.zig");
 const info_bar_mod = @import("info_bar.zig");
 const preferences_mod = @import("preferences.zig");
+const preferences_dialog_mod = @import("preferences_dialog.zig");
 const about_mod = @import("about.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
@@ -299,6 +300,22 @@ pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
 pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
 pub const PreferencesGroup = preferences_mod.Group;
 pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+/// An app's settings by page in a dialog, with a sidebar and a search
+/// over every row (`preferences_dialog.zig`, #698).
+pub const beginPreferencesDialog = preferences_dialog_mod.beginPreferencesDialog;
+/// Ends the dialog `beginPreferencesDialog` began.
+pub const endPreferencesDialog = preferences_dialog_mod.endPreferencesDialog;
+/// A preferences dialog being built: `next` gives the page to build.
+pub const PreferencesDialog = preferences_dialog_mod.PreferencesDialog;
+/// The dialog's state, kept by the app: the page shown, its sub-pages,
+/// the search.
+pub const Preferences = preferences_dialog_mod.Preferences;
+/// A page: name, title, icon and the rows its search finds.
+pub const PreferencesPage = preferences_dialog_mod.Page;
+/// A row the search finds: title and subtitle.
+pub const PreferencesSearchRow = preferences_dialog_mod.SearchRow;
+/// How a preferences dialog is built: key and title.
+pub const PreferencesDialogOptions = preferences_dialog_mod.Options;
 pub const PreferenceRowOptions = preferences_mod.RowOptions;
 pub const PreferenceRowSuffix = preferences_mod.Suffix;
 pub const SpinRange = preferences_mod.Spin;

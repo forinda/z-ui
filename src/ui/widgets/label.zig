@@ -20,6 +20,8 @@ const std = @import("std");
 const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Color = @import("../render/color.zig").Color;
+const Theme = @import("../core/theme.zig").Theme;
+const DrawList = @import("../render/DrawList.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const text_run = @import("../text/run.zig");
@@ -35,10 +37,16 @@ pub const Align = enum { start, center, end };
 
 /// How a label is drawn.
 pub const Options = struct {
-    /// Text size in logical pixels; null for the theme's body size.
+    /// What the text is in the theme's type scale (`Theme.textStyle`):
+    /// its size, weight and color, each unless set here.
+    role: Theme.TextRole = .body,
+    /// Text size in logical pixels; null for the role's.
     size: ?f32 = null,
-    /// Null for the theme's text color.
+    /// Null for the role's color.
     color: ?Color = null,
+    /// Null for the role's weight: the family's face of it, else bold
+    /// for semibold, else made-up bold (`measure.Weight`).
+    weight: ?measure.Weight = null,
     @"align": Align = .start,
     /// Break lines between words to the rectangle's width.
     wrap: bool = false,
@@ -61,10 +69,12 @@ pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Ou
 /// text (a button's label).
 pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
     if (f.faces.len == 0) return;
-    const size = (opts.size orelse f.theme.text.body) * f.scale;
-    const color = opts.color orelse f.theme.colors.text;
-    const lines = try splitLines(f, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
-    const m = measure.lineMetricsFor(f.faces, text, size);
+    const style = f.theme.textStyle(opts.role);
+    const size = (opts.size orelse style.size) * f.scale;
+    const color = opts.color orelse style.color;
+    const sh = try shaping(f, opts.weight orelse style.weight);
+    const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
+    const m = measure.lineMetricsFor(sh.metrics, text, size);
     const line_h = @ceil(m.height);
     const total = line_h * @as(f32, @floatFromInt(lines.len));
     const clip = total > rect.h;
@@ -76,11 +86,11 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         const shown = trimEnd(text[line.start..line.end]);
         const para = if (std.mem.lastIndexOfScalar(u8, text[0..line.start], '\n')) |nl| nl + 1 else 0;
         const dir = bidi.paragraphDirection(text[para..]);
-        var r = try f.textRun(f.faces, shown, size, dir);
+        var r = try sh.run(f, shown, size, dir);
         // Wrapped lines fit already: one measured a little wider here has
         // lost the kerning with the next line's first glyph, not a glyph.
         const cut = !opts.wrap and r.width > rect.w + 0.01;
-        if (cut) r = try truncated(f, r, shown, size, rect.w, dir);
+        if (cut) r = try truncated(f, sh, r, shown, size, rect.w, dir);
         const left = rect.x;
         const right = rect.x + rect.w - r.width;
         const x = switch (opts.@"align") {
@@ -112,12 +122,14 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
 /// its height at a width (`layout.Content`). Valid for the frame.
 pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
     const c = try f.arena.create(Measured);
-    c.* = .{ .f = f, .text = text, .size = (opts.size orelse f.theme.text.body) * f.scale, .wrap = opts.wrap };
+    const style = f.theme.textStyle(opts.role);
+    c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
     if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
-    const lines = try splitLines(f, text, c.size, std.math.inf(f32));
+    c.sh = try shaping(f, opts.weight orelse style.weight);
+    const lines = try splitLines(f, c.sh, text, c.size, std.math.inf(f32));
     var widest: f32 = 0;
     for (lines) |l| widest = @max(widest, l.width);
-    const min = if (opts.wrap) try longestWord(f, text, c.size) else measure.width(f.faces, ellipsis, c.size);
+    const min = if (opts.wrap) try longestWord(f, c.sh, text, c.size) else (try c.sh.run(f, ellipsis, c.size, null)).width;
     // Whole pixels, rounded up: layout rounds rects to whole pixels, and
     // text a fraction wider than its rect would be cut short.
     return .{ .ctx = c, .max_width = @ceil(widest), .min_width = @ceil(@min(min, widest)), .height = Measured.height };
@@ -129,21 +141,62 @@ const Measured = struct {
     text: []const u8,
     size: f32,
     wrap: bool,
+    sh: Shaping,
 
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const c: *const Measured = @ptrCast(@alignCast(ctx));
         if (c.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.lineMetricsFor(c.f.faces, c.text, c.size).height);
+        const line_h = @ceil(measure.lineMetricsFor(c.sh.metrics, c.text, c.size).height);
         // ponytail: out of memory measures as one line; layout callbacks
         // can't fail. Frames are arena-backed, so it means the arena is.
-        const lines = splitLines(c.f, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
+        const lines = splitLines(c.f, c.sh, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
         return line_h * @as(f32, @floatFromInt(lines.len));
     }
 };
 
+/// What a label's text is shaped with: the frame's faces, the first one
+/// swapped for its family's face of the weight, and whether bold is left
+/// to make up (or to `Styles.bold`, through a styled run).
+const Shaping = struct {
+    faces: []const measure.Face,
+    bold: bool,
+    /// The faces whose line metrics the text takes: `faces`, or for
+    /// semibold, each family's semibold before its regular face.
+    metrics: []const measure.Face,
+
+    fn run(sh: Shaping, f: *Ui.Frame, text: []const u8, size: f32, dir: ?bidi.Direction) error{OutOfMemory}!*const text_run.Run {
+        if (!sh.bold) return f.textRun(sh.faces, text, size, dir);
+        const whole = [_]text_run.Colored{.{ .start = 0, .end = @intCast(text.len), .color = .hex(0), .style = .{ .bold = true } }};
+        return f.textRunStyled(sh.faces, text, size, dir, &whole);
+    }
+};
+
+/// How a label in `weight` is shaped. Semibold, when the first family
+/// has a semibold face: a bold run over faces whose "bold" is each
+/// family's semibold, else its bold, so every family is drawn in its
+/// heaviest face up to semibold, and a character that face lacks is
+/// its regular glyph made bold (`measure.pickStyled`).
+fn shaping(f: *Ui.Frame, weight: measure.Weight) error{OutOfMemory}!Shaping {
+    const semi = if (weight == .semibold) if (f.faces[0].styles) |s| s.semibold else null else null;
+    if (semi == null) return .{ .faces = f.faces, .bold = weight != .regular, .metrics = f.faces };
+    const faces = try f.arena.dupe(measure.Face, f.faces);
+    var metrics: std.ArrayList(measure.Face) = .empty;
+    for (faces) |*face| {
+        if (face.styles) |s| {
+            const own = try f.arena.create(measure.Styles);
+            own.* = s.*;
+            own.bold = s.semibold orelse s.bold;
+            face.styles = own;
+            if (s.semibold) |sb| try metrics.append(f.arena, sb);
+        }
+        try metrics.append(f.arena, face.*);
+    }
+    return .{ .faces = faces, .bold = true, .metrics = metrics.items };
+}
+
 /// `text` cut into lines no wider than `max_width` (newlines always cut).
-fn splitLines(f: *Ui.Frame, text: []const u8, size: f32, max_width: f32) error{OutOfMemory}![]const wrap.Line {
-    const r = try f.textRun(f.faces, text, size, null);
+fn splitLines(f: *Ui.Frame, sh: Shaping, text: []const u8, size: f32, max_width: f32) error{OutOfMemory}![]const wrap.Line {
+    const r = try sh.run(f, text, size, null);
     var lines: std.ArrayList(wrap.Line) = .empty;
     try wrap.wrap(f.arena, r, text, max_width, &lines);
     return lines.items;
@@ -155,8 +208,8 @@ fn trimEnd(s: []const u8) []const u8 {
 }
 
 /// The widest piece of `text` with no break opportunity in it.
-fn longestWord(f: *Ui.Frame, text: []const u8, size: f32) error{OutOfMemory}!f32 {
-    const r = try f.textRun(f.faces, text, size, null);
+fn longestWord(f: *Ui.Frame, sh: Shaping, text: []const u8, size: f32) error{OutOfMemory}!f32 {
+    const r = try sh.run(f, text, size, null);
     const p = try byteAdvances(f.arena, r);
     var widest: f32 = 0;
     var start: usize = 0;
@@ -185,8 +238,8 @@ fn byteAdvances(arena: std.mem.Allocator, r: *const text_run.Run) error{OutOfMem
 /// ellipsis fit in `width`, shaped in direction `dir`. At least the
 /// ellipsis. The cut is measured from `r`, then checked once shaped:
 /// the last glyph kept may have kerned with the first one cut.
-fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, width: f32, dir: bidi.Direction) error{OutOfMemory}!*const text_run.Run {
-    const room = width - measure.width(f.faces, ellipsis, size);
+fn truncated(f: *Ui.Frame, sh: Shaping, r: *const text_run.Run, text: []const u8, size: f32, width: f32, dir: bidi.Direction) error{OutOfMemory}!*const text_run.Run {
+    const room = width - (try sh.run(f, ellipsis, size, dir)).width;
     const p = try byteAdvances(f.arena, r);
     var ends: std.ArrayList(usize) = .empty;
     var it: grapheme.Iterator = .{ .bytes = text };
@@ -200,7 +253,7 @@ fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, 
         const s = try f.arena.alloc(u8, kept.len + ellipsis.len);
         @memcpy(s[0..kept.len], kept);
         @memcpy(s[kept.len..], ellipsis);
-        const out = try f.textRun(f.faces, s, size, dir);
+        const out = try sh.run(f, s, size, dir);
         if (n == 0 or out.width <= width + 0.01) return out;
         n -= 1;
     }
@@ -208,6 +261,101 @@ fn truncated(f: *Ui.Frame, r: *const text_run.Run, text: []const u8, size: f32, 
 
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
+
+/// The first glyph `opts` draws "Hi" with.
+fn firstGlyph(t: *t_ui.TestUi, opts: Options) !@FieldType(DrawList.Command, "glyph") {
+    var f = try t.frame(200, 40, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "Hi", opts);
+    for (f.list.commands.items) |c| if (c == .glyph) return c.glyph;
+    return error.TestUnexpectedResult;
+}
+
+test "#697: a label's weight draws from the family's face of that weight; semibold falls back to bold, bold to made-up bold" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const bundled = @import("../font/bundled.zig");
+    const Font = @import("../font/Font.zig");
+    var semi = try Font.parse(bundled.sans_semibold);
+    var heavy = try Font.parse(bundled.sans_bold);
+    const semi_id = try t.ui.glyphs.addFont(semi);
+    const bold_id = try t.ui.glyphs.addFont(heavy);
+    const regular = t.faces[0].id;
+    const both: measure.Styles = .{ .semibold = .{ .font = &semi, .id = semi_id }, .bold = .{ .font = &heavy, .id = bold_id } };
+    const bold_only: measure.Styles = .{ .bold = .{ .font = &heavy, .id = bold_id } };
+    var faces = [_]measure.Face{.{ .font = &t.sans, .id = regular, .styles = &both }};
+    t.ui.faces = &faces;
+    try testing.expectEqual(regular, (try firstGlyph(&t, .{})).font);
+    try testing.expectEqual(semi_id, (try firstGlyph(&t, .{ .weight = .semibold })).font);
+    try testing.expectEqual(bold_id, (try firstGlyph(&t, .{ .weight = .bold })).font);
+    try testing.expect(!(try firstGlyph(&t, .{ .weight = .bold })).synthetic.bold);
+    faces[0].styles = &bold_only;
+    try testing.expectEqual(bold_id, (try firstGlyph(&t, .{ .weight = .semibold })).font);
+    faces[0].styles = null;
+    const made = try firstGlyph(&t, .{ .weight = .semibold });
+    try testing.expectEqual(regular, made.font);
+    try testing.expect(made.synthetic.bold);
+}
+
+test "review of #710: a semibold face lacking a character leaves it to the regular one; its line height is the semibold's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .ascender = 3000, .descender = -1000 }; // maps A..C only, very tall
+    defer tf.deinit();
+    var semi = try Font.parse(try tf.build(false));
+    const semi_id = try t.ui.glyphs.addFont(semi);
+    const regular = t.faces[0].id;
+    const styles: measure.Styles = .{ .semibold = .{ .font = &semi, .id = semi_id } };
+    var faces = [_]measure.Face{.{ .font = &t.sans, .id = regular, .styles = &styles }};
+    t.ui.faces = &faces;
+    var f = try t.frame(200, 200, 1);
+    try label(&f, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "Ax", .{ .weight = .semibold });
+    var glyphs: std.ArrayList(@FieldType(DrawList.Command, "glyph")) = .empty;
+    for (f.list.commands.items) |c| if (c == .glyph) try glyphs.append(f.arena, c.glyph);
+    try testing.expectEqual(2, glyphs.items.len);
+    try testing.expectEqual(semi_id, glyphs.items[0].font);
+    try testing.expectEqual(regular, glyphs.items[1].font); // not the semibold's missing glyph
+    try testing.expect(glyphs.items[1].glyph != 0);
+    try testing.expect(glyphs.items[1].synthetic.bold); // made semibold-ish: bold made up
+    try testing.expect(!glyphs.items[0].synthetic.bold);
+    // A fallback family with a bold face but no semibold draws in its bold.
+    const bold_id = try t.ui.glyphs.addFont(t.sans); // the sans again, standing for its bold
+    const fb_styles: measure.Styles = .{ .bold = .{ .font = &t.sans, .id = bold_id } };
+    var faces2 = [_]measure.Face{ .{ .font = &semi, .id = semi_id, .styles = &styles }, .{ .font = &t.sans, .id = regular, .styles = &fb_styles } };
+    try f.end();
+    t.ui.faces = &faces2;
+    var g = try t.frame(200, 200, 1);
+    try label(&g, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "Ax", .{ .weight = .semibold });
+    var last: ?@FieldType(DrawList.Command, "glyph") = null;
+    for (g.list.commands.items) |c| if (c == .glyph) {
+        last = c.glyph;
+    };
+    try testing.expectEqual(bold_id, last.?.font);
+    try testing.expect(!last.?.synthetic.bold);
+    try g.end();
+    t.ui.faces = &faces;
+    f = try t.frame(200, 200, 1);
+    const c_semi = try content(&f, "Ax", .{ .weight = .semibold });
+    const c_reg = try content(&f, "Ax", .{});
+    try testing.expect(c_semi.height(c_semi.ctx, 200) > c_reg.height(c_reg.ctx, 200) + 10);
+}
+
+test "#697: a label's role sets its size, weight and color, each unless the options set it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const theme = @import("../core/theme.zig").Theme.dark;
+    const cap = try firstGlyph(&t, .{ .role = .caption });
+    try testing.expectEqual(theme.text.small, cap.size);
+    try testing.expectEqual(theme.colors.text_muted, cap.color);
+    const title = try firstGlyph(&t, .{ .role = .title, .color = theme.colors.accent, .size = 30 });
+    try testing.expectEqual(30, title.size);
+    try testing.expectEqual(theme.colors.accent, title.color);
+    try testing.expect(title.synthetic.bold); // TestUi's sans has no bold face: made up
+}
 
 /// The baselines (glyph y) in `f`'s draw list, in order, each once.
 fn baselines(f: *const Ui.Frame, out: []f32) []f32 {

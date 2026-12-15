@@ -5798,7 +5798,7 @@ test "#392: Ui.run: a menu on a popup surface of its own, drawn there with its s
     const mem: [*]const u8 = @ptrFromInt(rc);
     defer _ = linux.munmap(mem, f.pool_size);
     const px: [*]align(1) const u32 = @ptrCast(mem);
-    const margin = 19; // 1.5 × the 12 px blur, and a pixel
+    const margin = 25; // 1.5 × the 16 px blur, and a pixel
     const width = 40 + 2 * margin;
     try testing.expectEqual(@as(usize, width * (30 + 2 * margin) * 4 * 2), f.pool_size);
     try testing.expectEqual(0xff, px[(margin + 15) * width + margin + 20] >> 24);

@@ -552,7 +552,7 @@ fn lineHeight(f: *const Ui.Frame, size: f32) f32 {
 
 /// The title's and description's lines and the gap under them (pixels).
 fn headerHeight(f: *const Ui.Frame, title: []const u8, description: []const u8) struct { f32, f32, f32 } {
-    const title_h = if (title.len > 0) lineHeight(f, f.theme.text.body) else 0;
+    const title_h = if (title.len > 0) lineHeight(f, f.theme.textStyle(.heading).size) else 0;
     const desc_h = if (description.len > 0) lineHeight(f, f.theme.text.small) else 0;
     const gap: f32 = if (title.len > 0 or description.len > 0) @round(f.theme.spacing.md * f.scale) else 0;
     return .{ title_h, desc_h, gap };
@@ -568,8 +568,8 @@ pub fn beginPreferencesGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocat
     const node = f.semantics.nodes.items.len - 1;
     if (description.len > 0) try f.describeBy(id, description);
     const c = f.theme.colors;
-    if (title.len > 0) try label.draw(f, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = title_h }, title, .{});
-    if (description.len > 0) try label.draw(f, .{ .x = rect.x, .y = rect.y + title_h, .w = rect.w, .h = desc_h }, description, .{ .size = f.theme.text.small, .color = c.text_muted });
+    if (title.len > 0) try label.draw(f, .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = title_h }, title, .{ .role = .heading });
+    if (description.len > 0) try label.draw(f, .{ .x = rect.x, .y = rect.y + title_h, .w = rect.w, .h = desc_h }, description, .{ .role = .caption });
     const top = rect.y + title_h + desc_h + gap;
     // The box goes under the rows; its size is known at `end`.
     const box = f.list.commands.items.len;

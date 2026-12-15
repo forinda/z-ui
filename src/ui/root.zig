@@ -150,6 +150,39 @@ pub const fonts = struct {
     pub const mono_italic = bundled.mono_italic;
     /// Inter Regular, OFL 1.1.
     pub const sans = bundled.sans;
+    /// Inter SemiBold, OFL 1.1 (`text.Styles.semibold`).
+    pub const sans_semibold = bundled.sans_semibold;
+    /// Inter Bold, OFL 1.1 (`text.Styles.bold`).
+    pub const sans_bold = bundled.sans_bold;
+    /// Inter in its three weights, ready to be a `Ui`'s widget font:
+    /// Regular, with SemiBold and Bold as its `text.Styles`, so headings
+    /// and titles (`Theme.TextRole`) and bold text draw in real weights.
+    /// Lives as long as the `Ui` draws with it, at a fixed address
+    /// (`ui.faces` points into it).
+    ///
+    ///     var sans: zui.fonts.Sans = undefined;
+    ///     try sans.init(&ui);
+    pub const Sans = struct {
+        regular: Font,
+        semibold: Font,
+        bold: Font,
+        styles: text.Styles,
+        faces: [1]text.Face,
+
+        /// Parses the three faces, registers them in `ui.glyphs` and
+        /// sets `ui.faces` to them.
+        pub fn init(s: *Sans, ui: *Ui) !void {
+            s.regular = try Font.parse(sans);
+            s.semibold = try Font.parse(sans_semibold);
+            s.bold = try Font.parse(sans_bold);
+            s.styles = .{
+                .semibold = .{ .font = &s.semibold, .id = try ui.glyphs.addFont(s.semibold) },
+                .bold = .{ .font = &s.bold, .id = try ui.glyphs.addFont(s.bold) },
+            };
+            s.faces = .{.{ .font = &s.regular, .id = try ui.glyphs.addFont(s.regular), .styles = &s.styles }};
+            ui.faces = &s.faces;
+        }
+    };
     /// System fonts: scan, catalog, a font setting to a fallback list.
     pub const discovery = @import("font/discovery.zig");
     /// Family and style names from a font's `name` table.
@@ -310,6 +343,18 @@ const NoWindow = struct {
     }
 };
 
+test "#697: fonts.Sans gives a Ui Inter with its real SemiBold and Bold" {
+    const std = @import("std");
+    var ui = Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    var sans: fonts.Sans = undefined;
+    try sans.init(&ui);
+    try std.testing.expectEqual(1, ui.faces.len);
+    const st = ui.faces[0].styles.?;
+    try std.testing.expect(st.semibold.?.font == &sans.semibold and st.bold.?.font == &sans.bold);
+    try std.testing.expect(st.semibold.?.id != ui.faces[0].id and st.bold.?.id != st.semibold.?.id);
+}
+
 test {
     @import("std").testing.refAllDecls(@This());
 }
@@ -400,6 +445,7 @@ test {
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
     _ = @import("render/TextContrast.zig");
+    _ = @import("render/text_reference.zig");
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/path.zig");
@@ -454,6 +500,7 @@ test {
     _ = @import("core/finder.zig");
     _ = @import("core/audit.zig");
     _ = @import("widgets/preferences.zig");
+    _ = @import("widgets/preferences_dialog.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");
     _ = @import("widgets/form.zig");

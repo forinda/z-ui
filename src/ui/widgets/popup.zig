@@ -166,7 +166,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
         }
     }
     try f.popups.append(f.arena, st);
-    const blur = 12 * f.scale;
+    const blur = 16 * f.scale;
     // A menu takes the pointer and keys while open (a grab); its shadow
     // is drawn on its surface around it.
     _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = opts.side, .gap = gap, .grab = true, .margin = @ceil(1.5 * blur + 1) });
@@ -175,9 +175,12 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     // It fades in, shadow and all (`common.appear`); it takes input as
     // soon as it's there, seen or not.
     st.fading = try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)));
-    try f.add(.{ .shadow = .{ .rect = rect, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
+    // A soft shadow and a quiet edge a step off the surface, as GTK's
+    // and Chromium's popovers; high contrast keeps the strong border.
+    try f.add(.{ .shadow = .{ .rect = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
     try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
+    try f.add(.{ .border = .{ .rect = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
@@ -500,4 +503,24 @@ test "#416: a popup opened inside a scoped theme draws with it, in its own layer
         surface = true;
     };
     try testing.expect(surface);
+}
+
+test "#697: a popover's edge is a quiet 1 px line, a step off its surface, over a soft shadow; high contrast keeps the strong border" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    for ([_]Theme{ .dark, .light, Theme.dark.highContrast() }) |theme| {
+        var open = true;
+        var f = try t.frame(200, 100, 1);
+        try f.pushTheme(theme);
+        if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
+        f.popTheme();
+        try f.end();
+        const edge = t_ui.first(&f, .border).?;
+        try testing.expectEqual(1, edge.width);
+        try testing.expectEqual(if (theme.level == .aaa) theme.colors.border else theme.colors.control_hover, edge.color);
+        const shadow = t_ui.first(&f, .shadow).?;
+        try testing.expect(shadow.color.a <= 0x40 and shadow.blur >= 16);
+    }
 }
