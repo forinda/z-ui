@@ -81,10 +81,16 @@ pub const App = struct {
     selection: zui.widgets.Selection = .{},
     sort: ?zui.widgets.Sort = null,
     order: ?[]usize = null,
-    /// The Settings tab: the expander row, and its switch row.
+    /// The Preferences dialog (File › Preferences, Ctrl+,): open, its
+    /// page and search.
+    prefs_open: bool = false,
+    prefs: zui.widgets.Preferences = .{},
+    /// Its Files page: the expander row and its switch row, and the
+    /// Network sub-page's switch.
     advanced: bool = false,
     hidden: bool = false,
-    /// A setting changed: the Settings tab's info bar asks to restart.
+    proxy: bool = false,
+    /// A setting changed: the Files page's info bar asks to restart.
     restart: bool = false,
     /// The Preview's document tabs, in their order: closed by their x,
     /// a middle click or Ctrl+W, dragged to new places.
@@ -97,6 +103,7 @@ pub const App = struct {
         app.notes.deinit(app.gpa);
         app.code.deinit(app.gpa);
         app.find_bar.deinit(app.gpa);
+        app.prefs.deinit(app.gpa);
         if (app.history) |*h| h.deinit();
         if (app.order) |o| app.gpa.free(o);
     }
@@ -140,6 +147,8 @@ pub const App = struct {
             .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.kp_subtract) },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
         };
+        // Preferences: File › Preferences or Ctrl+,.
+        const prefs_action: zui.Action = .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) };
         const view = [_]w.MenuItem{
             .{ .label = "Light theme", .checked = app.light },
             .{ .label = "Wrap text", .checked = app.wrap },
@@ -149,11 +158,13 @@ pub const App = struct {
             .{ .action = &zoom[2] },
         };
         const menus = [_]w.Menu{
-            .{ .label = "File", .items = &.{.{ .label = "About…" }} },
+            .{ .label = "File", .items = &.{ .{ .action = &prefs_action }, .{ .label = "About…" } } },
             .{ .label = "View", .items = &view },
         };
         if (try w.menuBar(f, @src(), l.rect(bar), &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
-            0 => app.about_open = true,
+            0 => if (choice.item == 1) {
+                app.about_open = true;
+            }, // Preferences: its action fired, dispatched with the toolbar's
             else => switch (choice.item) {
                 0 => app.light = !app.light,
                 1 => app.wrap = !app.wrap,
@@ -177,6 +188,7 @@ pub const App = struct {
             .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
         }, .{});
         if (about.website) _ = f.openUri(website) catch |e| std.log.info("can't open the link: {t}", .{e});
+        try preferences(app, f);
 
         // Sidebar and main area, with a divider to drag.
         const panes = try w.split(f, @src(), l.rect(middle), .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
@@ -225,7 +237,7 @@ pub const App = struct {
             .{ .name = "light", .label = "Light", .checked = app.light },
             .{ .name = "about", .label = "About…" },
             .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
-        } ++ zoom;
+        } ++ zoom ++ .{prefs_action};
         try w.toolbar(f, @src(), cl.rect(tools), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
         for (try zui.action.dispatch(f, &acts)) |i| switch (i) {
             0 => app.clicks += 1,
@@ -235,7 +247,8 @@ pub const App = struct {
             4 => app.clicks = 0,
             5, 8, 10 => f.setZoom(@round(f.zoom * 10 + 1) / 10),
             6, 9 => f.setZoom(@round(f.zoom * 10 - 1) / 10),
-            else => f.setZoom(1),
+            7 => f.setZoom(1),
+            else => app.prefs_open = true,
         };
         if (try w.button(f, @src(), cl.rect(press), "Press me", .{})) app.clicks += 1;
         try w.tooltip(f, @src(), cl.rect(press), "Counts the presses", .{});
@@ -306,39 +319,79 @@ const restart_message = "Settings changed. Restart to use them?";
 /// zui's docs: the about dialog's website.
 const website = "https://forinda.github.io/z-ui-website/";
 
-/// The Settings tab: an info bar when a setting changed, then preference
-/// groups (libadwaita's rows): a switch row, a combo row, an expander
-/// row with a row under it, and rows leading elsewhere. Returns what the
-/// status bar says.
+/// The Preferences dialog's pages, and the rows its search finds.
+const pref_pages = [_]zui.widgets.PreferencesPage{
+    .{ .name = "appearance", .title = "Appearance", .icon = zui.icons.lucide.palette, .rows = &.{
+        .{ .title = "Light theme", .subtitle = "Dark when off" },
+        .{ .title = "Text size" },
+    } },
+    .{ .name = "files", .title = "Files", .icon = zui.icons.lucide.folder, .rows = &.{
+        .{ .title = "Advanced", .subtitle = "Rarely changed" },
+        .{ .title = "Show hidden files" },
+        .{ .title = "Network" },
+        .{ .title = "Use a proxy" },
+    } },
+};
+
+/// The Preferences dialog (libadwaita's): pages in a sidebar with a
+/// search over their rows, each page preference groups (a switch row, a
+/// combo row with a Reset, an expander row, a row opening a sub-page).
+fn preferences(app: *App, f: *zui.Ui.Frame) !void {
+    const w = zui.widgets;
+    var d = (try w.beginPreferencesDialog(f, @src(), &app.prefs_open, app.gpa, &app.prefs, &pref_pages, .{})) orelse return;
+    const gap = @round(f.theme.spacing.xl * f.scale);
+    while (try d.next()) |p| {
+        const body = p.rect;
+        var y = body.y;
+        if (std.mem.eql(u8, p.name, "appearance")) {
+            // The whole switch row is the switch; a click on a combo row
+            // opens its choices.
+            var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Appearance", "How this window looks", .{});
+            _ = try g.switchRow(@src(), "Light theme", &app.light, .{ .subtitle = "Dark when off" });
+            var size: usize = @backingInt(app.size);
+            // A Reset at the row's end, before its control (a suffix).
+            const reset: w.PreferenceRowSuffix = .{ .icon = zui.icons.lucide.rotate_ccw, .label = "Reset", .tooltip = "Reset to Medium" };
+            if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{ .suffix = reset })) app.size = @fromBackingInt(@intCast(size));
+            if (g.suffixPressed()) app.size = .medium;
+            _ = try g.end();
+        } else if (std.mem.eql(u8, p.name, "files")) {
+            // Placed by hand, one under the other: an expander row's
+            // height moves while it opens. An info bar over the rest while
+            // a setting waits for a restart: it slides in and out, and
+            // what's below moves with it.
+            const acts = [_]zui.Action{ .{ .name = "restart", .label = "Restart" }, .{ .name = "later", .label = "Later" } };
+            const bar = try w.infoBar(f, @src(), body, restart_message, &app.restart, .{ .severity = .question, .actions = &acts, .closable = false });
+            if (bar.pressed.len > 0) app.restart = false; // either answer: gone
+            y += if (bar.height > 0) bar.height + gap else 0;
+            // The expander row's sub-row is built only while open; the
+            // Network row opens a sub-page (a back button, Escape back).
+            var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Files", "", .{});
+            if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
+                if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
+            }
+            try g.endExpanderRow();
+            if (try g.actionRow(@src(), "Network", .{ .icon = zui.icons.lucide.network, .end_icon = zui.icons.lucide.chevron_right })) try app.prefs.push(f, "network", "Network");
+            _ = try g.end();
+        } else if (std.mem.eql(u8, p.name, "network")) {
+            var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
+            _ = try g.switchRow(@src(), "Use a proxy", &app.proxy, .{});
+            _ = try g.end();
+        }
+    }
+    try w.endPreferencesDialog(f, &d);
+}
+
+/// The Settings tab: rows opening the Preferences dialog and About, a
+/// date field and a time field, and when the window opened. Returns what
+/// the status bar says.
 fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const w = zui.widgets;
     const gap = @round(f.theme.spacing.xl * f.scale);
-    // Placed by hand, one under the other: an expander row's height
-    // moves while it opens, and a group's height is known once it's
-    // built (`end`), after a layout would have placed what's below it.
-    // An info bar over the rest while a setting waits for a restart:
-    // it slides in and out, and what's below moves with it.
-    const acts = [_]zui.Action{ .{ .name = "restart", .label = "Restart" }, .{ .name = "later", .label = "Later" } };
-    const bar = try w.infoBar(f, @src(), body, restart_message, &app.restart, .{ .severity = .question, .actions = &acts, .closable = false });
-    if (bar.pressed.len > 0) app.restart = false; // either answer: gone
-    var y = body.y + if (bar.height > 0) bar.height + gap else 0;
-    // The whole switch row is the switch; a click on a combo row opens
-    // its choices; the expander row's sub-row is built only while open.
-    var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Appearance", "How this window looks", .{});
-    _ = try g.switchRow(@src(), "Light theme", &app.light, .{ .subtitle = "Dark when off" });
-    var size: usize = @backingInt(app.size);
-    // A Reset at the row's end, before its control (a suffix).
-    const reset: w.PreferenceRowSuffix = .{ .icon = zui.icons.lucide.rotate_ccw, .label = "Reset", .tooltip = "Reset to Medium" };
-    if (try g.comboRow(@src(), "Text size", &.{ "Small", "Medium", "Large" }, &size, .{ .suffix = reset })) app.size = @fromBackingInt(@intCast(size));
-    if (g.suffixPressed()) app.size = .medium;
-    if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
-        if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
-    }
-    try g.endExpanderRow();
-    y += try g.end() + gap;
-    var about = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
-    if (try about.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
-    y += try about.end() + gap;
+    var y = body.y;
+    var rows = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "", "", .{});
+    if (try rows.actionRow(@src(), "Preferences", .{ .icon = zui.icons.lucide.settings, .subtitle = "Ctrl+,", .end_icon = zui.icons.lucide.chevron_right })) app.prefs_open = true;
+    if (try rows.actionRow(@src(), "About this example", .{ .icon = zui.icons.lucide.info, .end_icon = zui.icons.lucide.chevron_right })) app.about_open = true;
+    y += try rows.end() + gap;
     // Two fields in a row, labels above them: a date field (its
     // calendar in a popup dialog) and a time field, each as wide as its
     // text.
@@ -379,7 +432,7 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const when_src = @src();
     try w.timeLabel(f, when_src, ol.rect(owhen), opened, .{ .focusable = true });
     f.relate(f.id(when_src, 0), .labelled_by, name_id);
-    return if (app.advanced) "Advanced shown" else "Advanced hidden";
+    return if (app.prefs_open) "Preferences open" else "Settings";
 }
 
 /// The Notes tab: a text area, wrapped lines, undo with Ctrl+Z. Returns
@@ -1281,7 +1334,8 @@ test "widgets: the text size row has a Reset at its end, back to Medium" {
     ui.reduced_motion = true;
     var sans: zui.fonts.Sans = undefined;
     try sans.init(&ui);
-    var app: App = .{ .tab = 5, .size = .large };
+    var app: App = .{ .prefs_open = true, .size = .large, .gpa = gpa };
+    defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
@@ -1293,41 +1347,19 @@ test "widgets: the text size row has a Reset at its end, back to Medium" {
     try testing.expectEqual(.medium, app.size);
 }
 
-test "widgets: the Settings tab is preference rows: a switch row, a combo row, an expander row opening, a row opening About" {
+test "widgets: the Settings tab's rows open the Preferences dialog and About; a date field and a time field under them" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
     ui.reduced_motion = true;
     var sans: zui.fonts.Sans = undefined;
     try sans.init(&ui);
-    var app: App = .{ .tab = 5 };
+    var app: App = .{ .tab = 5, .gpa = gpa };
+    defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);
-    try testing.expect(find(&ui, .group, "Appearance") != null);
-    const advanced = find(&ui, .button, "Advanced").?;
-    try testing.expect(advanced.state.expandable and !advanced.state.expanded);
-    try testing.expect(find(&ui, .@"switch", "Show hidden files") == null); // closed: not built
-    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
-    defer w2.close();
-    click(&w2, advanced.bounds);
-    try ui.run(testing.io, &w2, &app, App.build);
-    try testing.expect(app.advanced);
-    try testing.expect(find(&ui, .@"switch", "Show hidden files") != null);
-    // The whole switch row is the switch.
-    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
-    defer w3.close();
-    click(&w3, find(&ui, .@"switch", "Light theme").?.bounds);
-    try ui.run(testing.io, &w3, &app, App.build);
-    try testing.expect(app.light);
-    try testing.expectEqualStrings("Medium", find(&ui, .combobox, "Text size").?.value);
-    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
-    defer w4.close();
-    click(&w4, find(&ui, .button, "About this example").?.bounds);
-    try ui.run(testing.io, &w4, &app, App.build);
-    try testing.expect(app.about_open);
-    try testing.expect(find(&ui, .dialog, "About widgets") != null);
-    // #431: a date field and a time field in a row under the groups.
+    // #431: a date field and a time field in a row under the rows.
     const due = find(&ui, .text_input, "Due").?;
     try testing.expectEqualStrings("2026-12-18", due.value);
     const at = find(&ui, .group, "Time").?;
@@ -1337,15 +1369,91 @@ test "widgets: the Settings tab is preference rows: a switch row, a combo row, a
     const due_label = find(&ui, .label, "Due").?;
     try testing.expect(due_label.bounds.y < due.bounds.y);
     try testing.expect(find(&ui, .label, "Time") != null);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, due_label.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(find(&ui, .text_input, "Due").?.state.focused);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, find(&ui, .button, "About this example").?.bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(app.about_open);
+    try testing.expect(find(&ui, .dialog, "About widgets") != null);
     app.about_open = false;
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    try ui.run(testing.io, &w4, &app, App.build); // the dialog's regions gone
     var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w5.close();
-    try ui.run(testing.io, &w5, &app, App.build); // the dialog's regions gone
+    click(&w5, find(&ui, .button, "Preferences").?.bounds);
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expect(app.prefs_open);
+    try testing.expect(find(&ui, .dialog, "Preferences") != null);
+}
+
+test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a switch row, a combo row, an expander row, a sub-page, a search across pages" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .gpa = gpa };
+    defer app.deinit();
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w1.close();
+    w1.inject(.{ .key = .{ .key = .comma, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    try ui.run(testing.io, &w1, &app, App.build);
+    try testing.expect(app.prefs_open);
+    try testing.expect(find(&ui, .list, "Pages") != null);
+    try testing.expect(find(&ui, .group, "Appearance") != null);
+    // The whole switch row is the switch.
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .@"switch", "Light theme").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(app.light);
+    try testing.expectEqualStrings("Medium", find(&ui, .combobox, "Text size").?.value);
+    // The Files page: an expander row, closed.
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, find(&ui, .list_item, "Files").?.bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    const advanced = find(&ui, .button, "Advanced").?;
+    try testing.expect(advanced.state.expandable and !advanced.state.expanded);
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") == null); // closed: not built
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    click(&w4, advanced.bounds);
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(app.advanced);
+    try testing.expect(find(&ui, .@"switch", "Show hidden files") != null);
+    // Network opens a sub-page, a back button over it.
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    click(&w5, find(&ui, .button, "Network").?.bounds);
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expect(find(&ui, .@"switch", "Use a proxy") != null);
+    try testing.expect(find(&ui, .button, "Back") != null);
+    // Searched, a row on another page: Enter shows it, focused.
     var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w6.close();
-    click(&w6, due_label.bounds);
+    click(&w6, find(&ui, .search_input, "Search Preferences").?.bounds);
     try ui.run(testing.io, &w6, &app, App.build);
-    try testing.expect(find(&ui, .text_input, "Due").?.state.focused);
+    var w7: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w7.close();
+    w7.inject(.{ .text = .init("size") });
+    try ui.run(testing.io, &w7, &app, App.build);
+    try testing.expect(find(&ui, .list_item, "Appearance \u{203a} Text size") != null);
+    var w8: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w8.close();
+    w8.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w8, &app, App.build);
+    try testing.expect(find(&ui, .combobox, "Text size").?.state.focused);
 }
 
 test "widgets: changing a setting shows an info bar asking to restart; Restart takes it away" {
@@ -1355,7 +1463,8 @@ test "widgets: changing a setting shows an info bar asking to restart; Restart t
     ui.reduced_motion = true;
     var sans: zui.fonts.Sans = undefined;
     try sans.init(&ui);
-    var app: App = .{ .tab = 5, .advanced = true };
+    var app: App = .{ .prefs_open = true, .prefs = .{ .page = 1 }, .advanced = true, .gpa = gpa };
+    defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w.close();
     try ui.run(testing.io, &w, &app, App.build);

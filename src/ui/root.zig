@@ -500,6 +500,7 @@ test {
     _ = @import("core/finder.zig");
     _ = @import("core/audit.zig");
     _ = @import("widgets/preferences.zig");
+    _ = @import("widgets/preferences_dialog.zig");
     _ = @import("widgets/about.zig");
     _ = @import("widgets/field.zig");
     _ = @import("widgets/form.zig");
