@@ -138,6 +138,13 @@ pub const Click = struct {
     /// The line clicked, from 0.
     line: usize,
     on: Part,
+    /// The index in `Frame.events` of the event that made it: the left
+    /// release for a pointer click, the key for Space or Enter on a
+    /// marker. The gutter is built after its text took the frame's
+    /// events, so an app applying a click (moving the caret) after
+    /// text typed in the same frame checks it against this, as
+    /// `Frame.focusAfter` does.
+    at: usize = 0,
 };
 
 /// What of the gutter was clicked.
@@ -218,7 +225,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const cols = columns(f, lines.count, opts);
     const faces = facesOf(f, opts);
     const size = f.theme.text.body * f.scale;
-    var clicks: std.ArrayList(Ordered) = .empty;
+    var clicks: std.ArrayList(Click) = .empty;
 
     try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
     try f.add(.{ .push_clip = rect });
@@ -235,7 +242,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         inline for (.{ Part.margin, Part.number }, .{ band, num }, 0..) |on, r, k| {
             const i = try f.interact(Id.of(gid, @src(), ln.index * 2 + k), within(r, rect), .{ .click = true });
             if (i.hovered or i.active) f.cursor = .pointer;
-            if (i.clicked) try clicks.append(f.arena, .{ .at = releaseAt(f), .click = .{ .line = ln.index, .on = on } });
+            if (i.clicked) try clicks.append(f.arena, .{ .line = ln.index, .on = on, .at = releaseAt(f) });
         }
         if (faces.len == 0) continue;
         const digits = try std.fmt.allocPrint(f.arena, "{d}", .{ln.index + 1});
@@ -298,12 +305,12 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         try f.describe(.{ .id = id, .role = .button, .label = m.label, .bounds = hot, .expandable = folded != null, .expanded = folded == false });
         if (i.hovered or i.active) f.cursor = .pointer;
         if (i.focused) try common.focusRing(f, hot, f.theme.radii.sm * f.scale);
-        const click: Click = .{ .line = m.line, .on = .{ .marker = k } };
-        if (i.clicked) try clicks.append(f.arena, .{ .at = releaseAt(f), .click = click });
+        const click: Click = .{ .line = m.line, .on = .{ .marker = k }, .at = releaseAt(f) };
+        if (i.clicked) try clicks.append(f.arena, click);
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and common.sentTo(f, n, id, i)) {
             const mods = e.key.mods;
             if (mods.ctrl or mods.alt or mods.super) continue;
-            if (e.key.key == .space or e.key.key == .enter) try clicks.append(f.arena, .{ .at = n, .click = click });
+            if (e.key.key == .space or e.key.key == .enter) try clicks.append(f.arena, .{ .line = click.line, .on = click.on, .at = n });
         };
     }
     if (group) f.endFocusGroup();
@@ -312,21 +319,13 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // In the order of the events that made them: a marker's click comes
     // under its line's band, so a band's click is its own only when no
     // marker took it.
-    std.sort.insertion(Ordered, clicks.items, {}, Ordered.before);
-    const out = try f.arena.alloc(Click, clicks.items.len);
-    for (clicks.items, out) |o, *c2| c2.* = o.click;
-    return .{ .clicks = out };
+    std.sort.insertion(Click, clicks.items, {}, struct {
+        fn before(_: void, a: Click, b: Click) bool {
+            return a.at < b.at;
+        }
+    }.before);
+    return .{ .clicks = clicks.items };
 }
-
-/// A click and the event that made it.
-const Ordered = struct {
-    at: usize,
-    click: Click,
-
-    fn before(_: void, a: Ordered, b: Ordered) bool {
-        return a.at < b.at;
-    }
-};
 
 /// The event a click this frame came with: the last left release (one
 /// click a frame: `Ui.begin` gives each its own, #534).
@@ -414,6 +413,15 @@ const Pair = struct {
         unreachable;
     }
 };
+
+/// `got`'s lines and parts are `want`'s, in order (`at` aside).
+fn expectClicks(want: []const Click, got: []const Click) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try testing.expectEqual(w.line, g.line);
+        try testing.expectEqual(w.on, g.on);
+    }
+}
 
 /// The glyphs drawn left of the area: the gutter's.
 fn gutterGlyphs(f: *const Ui.Frame) ![]const @FieldType(@import("../render/DrawList.zig").Command, "glyph") {
@@ -510,11 +518,11 @@ test "a click on a number or the margin says which line; the pointer is a hand o
     const y = p.yOf(1) + 2;
     t_ui.click(&p.t.ui, r.x + cols.num_x + cols.num_w / 2, y);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .number }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 1, .on = .number }}, p.last.clicks);
     try testing.expectEqual(.pointer, p.f.cursor);
     t_ui.click(&p.t.ui, r.x + cols.icon_x + 2, p.yOf(2) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .margin }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 2, .on = .margin }}, p.last.clicks);
     try p.frame();
     try testing.expectEqual(0, p.last.clicks.len);
 }
@@ -535,7 +543,7 @@ test "a number pressed in one frame and released in the next is still a click on
         try testing.expectEqual(0, p.last.clicks.len);
         p.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
         try p.frame();
-        try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = at[1] }}, p.last.clicks);
+        try expectClicks(&.{.{ .line = 1, .on = at[1] }}, p.last.clicks);
     }
 }
 
@@ -554,7 +562,7 @@ test "#521: a gutter narrower than its columns: its numbers take no clicks past 
     // Its margin still takes them.
     t_ui.click(&p.t.ui, area_box.x - 2, p.yOf(1) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .margin }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 1, .on = .margin }}, p.last.clicks);
 }
 
 const breakpoint: Marker = .{ .line = 0, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 1" };
@@ -608,10 +616,48 @@ test "markers: an icon on the first row, a bar over every row, a deleted wedge a
     const y0 = v.lines[0].y + v.row_h / 2;
     t_ui.click(&p.t.ui, r.x + cols.bar_x + 1, v.lines[1].y + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 1, .on = .margin }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 1, .on = .margin }}, p.last.clicks);
     t_ui.click(&p.t.ui, r.x + cols.icon_x + cols.icon_w / 2, y0);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+}
+
+test "#636: each click says the event that made it: the release for a pointer, the key for a marker; typing after it in one frame comes later" {
+    var p: Pair = undefined;
+    try p.init("a\nb\nc");
+    defer p.deinit();
+    p.opts.markers = &.{.{ .line = 2, .mark = .{ .icon = lucide.circle }, .label = "Breakpoint on line 3" }};
+    try p.frame();
+    const r = p.rect();
+    const cols = columns(&p.f, 3, p.opts);
+    // Line b's number clicked, then Z typed, in one frame.
+    t_ui.click(&p.t.ui, r.x + cols.num_x + cols.num_w / 2, p.yOf(1) + 2);
+    t_ui.typeText(&p.t.ui, "Z");
+    try p.frame();
+    var release: ?usize = null;
+    var text: ?usize = null;
+    for (p.f.events, 0..) |e, k| switch (e) {
+        .pointer_button => |b| if (!b.pressed) {
+            release = k;
+        },
+        .text => text = k,
+        else => {},
+    };
+    try testing.expectEqual(1, p.last.clicks.len);
+    try testing.expectEqual(release.?, p.last.clicks[0].at);
+    try testing.expect(p.last.clicks[0].at < text.?);
+    // The marker focused by a click, then Enter on it: the key's index.
+    t_ui.click(&p.t.ui, r.x + cols.icon_x + cols.icon_w / 2, p.yOf(2) + 2);
+    try p.frame();
+    t_ui.typeText(&p.t.ui, "Y");
+    t_ui.key(&p.t.ui, .enter);
+    try p.frame();
+    var key: ?usize = null;
+    for (p.f.events, 0..) |e, k| if (e == .key) {
+        key = k;
+    };
+    try testing.expectEqual(1, p.last.clicks.len);
+    try testing.expectEqual(key.?, p.last.clicks[0].at);
 }
 
 test "two markers in one frame: Enter on the focused one and a click on another come in event order; across frames, one click each" {
@@ -629,29 +675,29 @@ test "two markers in one frame: Enter on the focused one and a click on another 
     // Clicks across frames: one each.
     t_ui.click(&p.t.ui, x, p.yOf(0) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
     t_ui.click(&p.t.ui, x, p.yOf(2) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .{ .marker = 1 } }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 2, .on = .{ .marker = 1 } }}, p.last.clicks);
     // Marker 2 focused (by its click): Enter on it, then a click on
     // marker 1.
     t_ui.key(&p.t.ui, .enter);
     t_ui.click(&p.t.ui, x, p.yOf(0) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 0, .on = .{ .marker = 0 } } }, p.last.clicks);
+    try expectClicks(&.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 0, .on = .{ .marker = 0 } } }, p.last.clicks);
     // Now marker 1 focused: a click on marker 2, then Enter (on it: the
     // press focused it).
     t_ui.click(&p.t.ui, x, p.yOf(2) + 2);
     t_ui.key(&p.t.ui, .space);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 2, .on = .{ .marker = 1 } } }, p.last.clicks);
+    try expectClicks(&.{ .{ .line = 2, .on = .{ .marker = 1 } }, .{ .line = 2, .on = .{ .marker = 1 } } }, p.last.clicks);
     // Down moves focus to the other marker (one Tab stop, the arrows
     // between them).
     t_ui.key(&p.t.ui, .up);
     try p.frame();
     t_ui.key(&p.t.ui, .enter);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 0, .on = .{ .marker = 0 } }}, p.last.clicks);
 }
 
 test "the area scrolled in the frame the gutter is clicked: the click is the line that was under the pointer" {
@@ -668,7 +714,7 @@ test "the area scrolled in the frame the gutter is clicked: the click is the lin
     t_ui.click(&p.t.ui, r.x + cols.num_x + 2, y);
     try p.frame();
     try testing.expect(p.shown.scroll_y > 0);
-    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .number }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 2, .on = .number }}, p.last.clicks);
     // Drawn where the area now has it.
     try testing.expect(p.yOf(2) < y - 2);
 }
@@ -763,11 +809,11 @@ test "fold markers: a chevron in the fold column, right while folded and down wh
     try testing.expectEqual(2, seen);
     t_ui.click(&p.t.ui, r.x + cols.fold_x + cols.fold_w / 2, p.yOf(3) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 3, .on = .{ .marker = 1 } }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 3, .on = .{ .marker = 1 } }}, p.last.clicks);
     // The fold column without a marker is margin, not the number.
     t_ui.click(&p.t.ui, r.x + cols.fold_x + 1, p.yOf(2) + 2);
     try p.frame();
-    try testing.expectEqualSlices(Click, &.{.{ .line = 2, .on = .margin }}, p.last.clicks);
+    try expectClicks(&.{.{ .line = 2, .on = .margin }}, p.last.clicks);
 }
 
 test "golden: folded code with its placeholder and the gutter's fold markers; dark, light and high contrast" {
