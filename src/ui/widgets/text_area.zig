@@ -702,63 +702,106 @@ fn concealsIn(flats: []const Flat, from: usize, to: usize) bool {
     return false;
 }
 
+/// The grapheme clusters of `text`: `starts` in order, the text's
+/// length last, and each byte's cluster (`of`). In `arena`.
+const Clusters = struct {
+    starts: []const u32,
+    of: []const u32,
+
+    fn init(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!Clusters {
+        var starts: std.ArrayList(u32) = .empty;
+        const of = try arena.alloc(u32, text.len);
+        var it: grapheme.Iterator = .{ .bytes = text };
+        var at: usize = 0;
+        while (it.next()) |_| {
+            @memset(of[at..it.i], @intCast(starts.items.len));
+            try starts.append(arena, @intCast(at));
+            at = it.i;
+        }
+        try starts.append(arena, @intCast(text.len));
+        return .{ .starts = starts.items, .of = of };
+    }
+
+    /// Whether `flats` conceal any byte of cluster `k` (`text` at
+    /// `from` in the whole text).
+    fn hidden(c: Clusters, flats: []const Flat, from: usize, k: usize) bool {
+        return concealsIn(flats, from + c.starts[k], from + c.starts[k + 1]);
+    }
+};
+
 /// `run` (of `text`, at `from` in the whole text) with each grapheme
-/// cluster `flats` conceal drawn as one bullet, laid out again from the
-/// left: the bullet's byte is the cluster's first, so carets, hits and
-/// selections land on the bullets as on any glyph. In the arena.
+/// cluster `flats` conceal any byte of drawn as one bullet, laid out
+/// again from the left: the bullet's byte is the cluster's first, so
+/// carets, hits and selections land on the bullets as on any glyph. A
+/// glyph standing for several clusters (a ligature) is bullets for all
+/// of them when any is concealed. In the arena.
 // ponytail: positions are laid out again left to right, so a concealed
-// cluster in a right-to-left run reads in visual order; a ligature over
-// a concealed edge is a bullet when its first code point is concealed.
+// cluster in a right-to-left run reads in visual order.
 fn concealRun(f: *Ui.Frame, run: *const text_run.Run, text: []const u8, flats: []const Flat, from: usize) error{OutOfMemory}!*const text_run.Run {
     const dot = try f.textRun(f.faces, "\u{2022}", run.size, .ltr);
     if (dot.glyphs.len == 0) return run;
     const b = dot.glyphs[0];
-    // Each byte's cluster start, for the concealed bytes.
-    const starts = try f.arena.alloc(u32, text.len);
-    var it: grapheme.Iterator = .{ .bytes = text };
-    var at: usize = 0;
-    while (it.next()) |_| {
-        @memset(starts[at..it.i], @intCast(at));
-        at = it.i;
-    }
-    const out = try f.arena.alloc(text_run.Glyph, run.glyphs.len);
+    const cl = try Clusters.init(f.arena, text);
+    // The glyphs' bytes, sorted: a glyph stands for the bytes up to the
+    // next glyph's.
+    const bytes = try f.arena.alloc(u32, run.glyphs.len);
+    for (run.glyphs, bytes) |g, *x| x.* = g.byte;
+    std.mem.sort(u32, bytes, {}, std.sort.asc(u32));
+    const done = try f.arena.alloc(bool, cl.starts.len);
+    @memset(done, false);
+    const out = try f.arena.alloc(text_run.Glyph, run.glyphs.len + cl.starts.len);
     var n: usize = 0;
     var x: f32 = 0;
-    var last: ?u32 = null;
     for (run.glyphs) |g| {
-        const hidden = g.byte < text.len and concealsIn(flats, from + g.byte, from + g.byte + 1);
+        if (g.byte >= text.len) continue;
+        const next = std.sort.upperBound(u32, bytes, g.byte, struct {
+            fn order(key: u32, item: u32) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.order);
+        const end: usize = if (next < bytes.len) bytes[next] else text.len;
+        const first = cl.of[g.byte];
+        const last = cl.of[@max(end, g.byte + 1) - 1];
+        var hidden = false;
+        for (first..last + 1) |k| hidden = hidden or cl.hidden(flats, from, k);
         if (!hidden) {
             out[n] = g;
             out[n].x = x;
             x += g.advance;
             n += 1;
-            last = null;
             continue;
         }
-        const cs = starts[g.byte];
-        if (last == cs) continue;
-        last = cs;
-        out[n] = .{ .font = b.font, .glyph = b.glyph, .x = x, .advance = b.advance, .byte = cs, .level = g.level };
-        x += b.advance;
-        n += 1;
+        for (first..last + 1) |k| if (!done[k]) {
+            done[k] = true;
+            out[n] = .{ .font = b.font, .glyph = b.glyph, .x = x, .advance = b.advance, .byte = cl.starts[k], .level = g.level };
+            x += b.advance;
+            n += 1;
+        };
     }
     const r = try f.arena.create(text_run.Run);
     r.* = .{ .glyphs = out[0..n], .width = x, .size = run.size, .len = run.len, .rtl = run.rtl };
     return r;
 }
 
-/// `text` as screen readers get it: a bullet per grapheme cluster where
-/// `flats` conceal it. `text` itself when nothing does.
-fn concealedText(arena: std.mem.Allocator, text: []const u8, flats: []const Flat) error{OutOfMemory}![]const u8 {
-    if (!concealsIn(flats, 0, text.len)) return text;
+/// `text` as screen readers get it, a bullet per grapheme cluster
+/// `flats` conceal any byte of, with `caret` and `anchor` (bytes in
+/// `text`) moved to the same places in it.
+fn concealedText(arena: std.mem.Allocator, text: []const u8, flats: []const Flat, caret: usize, anchor: usize) error{OutOfMemory}!struct { value: []const u8, caret: usize, anchor: usize } {
+    if (!concealsIn(flats, 0, text.len)) return .{ .value = text, .caret = caret, .anchor = anchor };
+    const cl = try Clusters.init(arena, text);
     var out: std.ArrayList(u8) = .empty;
-    var it: grapheme.Iterator = .{ .bytes = text };
-    var at: usize = 0;
-    while (it.next()) |_| {
-        try out.appendSlice(arena, if (concealsIn(flats, at, at + 1)) "\u{2022}" else text[at..it.i]);
-        at = it.i;
+    var c = caret;
+    var a = anchor;
+    for (0..cl.starts.len - 1) |k| {
+        const at = cl.starts[k];
+        // A place at or inside this cluster: its start in the value.
+        if (caret >= at and caret < cl.starts[k + 1]) c = out.items.len;
+        if (anchor >= at and anchor < cl.starts[k + 1]) a = out.items.len;
+        try out.appendSlice(arena, if (cl.hidden(flats, 0, k)) "\u{2022}" else text[at..cl.starts[k + 1]]);
     }
-    return out.items;
+    if (caret >= text.len) c = out.items.len;
+    if (anchor >= text.len) a = out.items.len;
+    return .{ .value = out.items, .caret = c, .anchor = a };
 }
 
 /// The stretches of `flats` (sorted, apart) reaching into `from..to`.
@@ -967,19 +1010,18 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     }
     st.blink.track(f, i.focused or took_focus, tookInput(f, id, i));
 
+    _ = try ed.lines();
+    const shown = try concealedText(f.arena, text.items, ed.flats, st.caret, st.anchor);
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
         .role = .text_input,
         .label = if (opts.label.len > 0) opts.label else opts.placeholder,
-        .value = try concealedText(f.arena, text.items, flats: {
-            _ = try ed.lines();
-            break :flats ed.flats;
-        }),
+        .value = shown.value,
         .bounds = rect,
         .disabled = opts.disabled,
         .multiline = true,
         .read_only = opts.read_only,
-        .caret = .of(st.caret, st.anchor, text.items.len),
+        .caret = .of(shown.caret, shown.anchor, shown.value.len),
     });
     try draw(f, id, rect, inner, i, &ed);
     return ed.result;
@@ -2649,6 +2691,67 @@ test "#734: concealed text is copied as it is; the node's value has bullets over
         value = n.value;
     };
     try testing.expectEqualStrings("key=\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}", value);
+}
+
+test "#734: a cluster or ligature only partly concealed is a bullet whole: no glyph shows a concealed byte" {
+    var a: Area = undefined;
+    // b and a combining acute: one cluster, its mark alone concealed.
+    // "fi" and "ffi": ligatures in many fonts, their last letter alone
+    // concealed.
+    try a.init("ab\u{301}c fi ffi");
+    defer a.deinit();
+    const t = a.text.items;
+    const fi = std.mem.indexOf(u8, t, "fi ").?;
+    const ffi = std.mem.indexOf(u8, t, "ffi").?;
+    a.opts.spans = &.{ .{ .start = 2, .end = 4, .conceal = true }, .{ .start = fi + 1, .end = fi + 2, .conceal = true }, .{ .start = ffi + 2, .end = ffi + 3, .conceal = true } };
+    try a.frame();
+    const bullet = (try a.f.textRun(a.f.faces, "\u{2022}", a.f.theme.text.body * a.f.scale, .ltr)).glyphs[0].glyph;
+    const run = (try a.lines()).lines[0].run;
+    // The b goes with its mark; the f's only inside a ligature.
+    const hidden = [_]usize{ 1, 2, 3, fi + 1, ffi + 2 };
+    for (run.glyphs) |g| {
+        if (g.glyph == bullet) continue;
+        // The bytes this glyph stands for: to the next glyph's byte.
+        var end: usize = t.len;
+        for (run.glyphs) |h| if (h.byte > g.byte and h.byte < end) {
+            end = h.byte;
+        };
+        for (hidden) |k| try testing.expect(k < g.byte or k >= end);
+    }
+    try testing.expectEqual(0, std.mem.count(u16, try glyphIds(&a.f), &.{a.t.sans.glyphIndex('b')}));
+    // Screen readers: the b and its mark one bullet.
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) try testing.expect(std.mem.startsWith(u8, n.value, "a\u{2022}c "));
+    // A ligature: one glyph for "fi" (the bundled faces make none), its
+    // i concealed: bullets for both, the x after them.
+    const lig = [_]text_run.Glyph{
+        .{ .font = 0, .glyph = 900, .x = 0, .advance = 9, .byte = 0 },
+        .{ .font = 0, .glyph = 901, .x = 9, .advance = 5, .byte = 2 },
+    };
+    const lr: text_run.Run = .{ .glyphs = &lig, .width = 14, .size = run.size, .len = 3 };
+    const got = try concealRun(&a.f, &lr, "fix", &.{.{ .start = 1, .end = 2, .conceal = true }}, 0);
+    try testing.expectEqual(3, got.glyphs.len);
+    try testing.expectEqual(bullet, got.glyphs[0].glyph);
+    try testing.expectEqual(bullet, got.glyphs[1].glyph);
+    try testing.expectEqual(1, got.glyphs[1].byte);
+    try testing.expectEqual(901, got.glyphs[2].glyph);
+}
+
+test "#734: the node's caret and anchor count bytes in its value, bullets and all" {
+    var a: Area = undefined;
+    try a.init("pw=h\u{e9}llo!");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 3, .end = 9, .conceal = true }};
+    a.st().anchor = 6; // after the é
+    a.st().caret = 9; // before the !
+    try a.frame();
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) {
+        try testing.expectEqual(3 + 2 * 3, n.caret.?.anchor);
+        try testing.expectEqual(3 + 5 * 3, n.caret.?.at);
+        try testing.expectEqual(n.value.len - 1, n.caret.?.at);
+    };
+    a.st().caret = 10; // the end
+    try a.frame();
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) try testing.expectEqual(n.value.len, n.caret.?.at);
 }
 
 test "#734: a span concealed, then not, then again: the text's glyphs come back, the cache untouched" {
