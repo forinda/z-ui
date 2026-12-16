@@ -102,6 +102,12 @@ pub const IconOptions = icon_mod.Options;
 
 pub const image = image_mod.image;
 pub const ImageOptions = image_mod.Options;
+pub const imageView = @import("image_view.zig").imageView;
+pub const ImageViewOptions = @import("image_view.zig").Options;
+pub const ImageSource = @import("image_view.zig").Source;
+pub const pdfView = @import("pdf_view.zig").pdfView;
+pub const PdfView = @import("pdf_view.zig").PdfView;
+pub const PdfViewOptions = @import("pdf_view.zig").Options;
 pub const Pixels = image_mod.Pixels;
 pub const Fit = image_mod.Fit;
 pub const animation = image_mod.animation;
@@ -187,6 +193,9 @@ pub const Side = popup_mod.Side;
 
 pub const split = pane_mod.split;
 pub const SplitOptions = pane_mod.SplitOptions;
+pub const splitN = pane_mod.splitN;
+pub const Pane = pane_mod.Pane;
+pub const SplitNOptions = pane_mod.SplitNOptions;
 pub const panel = pane_mod.panel;
 pub const beginPanel = pane_mod.beginPanel;
 pub const endPanel = pane_mod.endPanel;
@@ -840,7 +849,7 @@ test "#413: under run, transitions ask for frames while they move and none after
     }
 }
 
-test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a tall menu scrolled with its bar; dark, light, high contrast" {
+test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered (#735: file icons), a tall menu scrolled with its bar; dark, light, high contrast" {
     const std = @import("std");
     const t_ui = @import("test_ui.zig");
     const golden = @import("../render/golden.zig");
@@ -852,7 +861,7 @@ test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a ta
             var chosen: usize = 4;
             _ = try tabBar(f, @src(), .{ .x = 0, .y = 0, .w = 230, .h = 32 }, &docs, &chosen, .{ .closable = true });
             var first: usize = 0;
-            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true });
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true, .icons = &.{ @import("../icons/lucide.zig").file_code, @import("../icons/lucide.zig").file_code } }); // #735: README none
             var options: [30][]const u8 = undefined;
             for (&options, 0..) |*o, k| o.* = try std.fmt.allocPrint(f.arena, "Option {d}", .{k});
             var sel: usize = 20;

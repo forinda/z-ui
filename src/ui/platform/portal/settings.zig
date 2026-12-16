@@ -51,6 +51,10 @@ pub const System = struct {
     /// (`org.gnome.desktop.wm.preferences` `button-layout`, what GTK
     /// calls `gtk-decoration-layout`).
     button_layout: ?ButtonLayout = null,
+    /// A 24-hour clock (true) or a 12-hour one (GNOME's
+    /// `clock-format`; KDE follows the locale, read with #440).
+    /// `Frame.clock` gives it to widgets showing times.
+    clock_24h: ?bool = null,
 
     /// The color schemes the portal names.
     pub const ColorScheme = enum { no_preference, dark, light };
@@ -184,6 +188,10 @@ pub fn apply(s: *System, namespace: []const u8, key: []const u8, value: *wire.Re
             if (value.boolean()) |v| s.caret_blink = v else |_| {}
         } else if (eql(u8, key, "cursor-blink-time")) {
             if (msOf(value)) |v| s.caret_blink_ms = v;
+        } else if (eql(u8, key, "clock-format")) {
+            if (value.string()) |v| {
+                if (eql(u8, v, "24h")) s.clock_24h = true else if (eql(u8, v, "12h")) s.clock_24h = false;
+            } else |_| {}
         }
     } else if (eql(u8, namespace, "org.gnome.desktop.peripherals.mouse")) {
         if (eql(u8, key, "double-click")) {
@@ -269,6 +277,7 @@ const gnome_reply = [_]Entry{
     .{ .ns = "org.gnome.desktop.interface", .key = "cursor-blink", .sig = "b", .value = .{ .b = true } },
     .{ .ns = "org.gnome.desktop.interface", .key = "gtk-theme", .sig = "s", .value = .{ .s = "Yaru-dark" } },
     .{ .ns = "org.gnome.desktop.interface", .key = "cursor-blink-time", .sig = "i", .value = .{ .i = 1200 } },
+    .{ .ns = "org.gnome.desktop.interface", .key = "clock-format", .sig = "s", .value = .{ .s = "12h" } },
     .{ .ns = "org.gnome.desktop.peripherals.mouse", .key = "double-click", .sig = "i", .value = .{ .i = 400 } },
     .{ .ns = "org.freedesktop.appearance", .key = "contrast", .sig = "u", .value = .{ .u = 1 } },
     .{ .ns = "org.freedesktop.appearance", .key = "color-scheme", .sig = "u", .value = .{ .u = 1 } },
@@ -292,6 +301,25 @@ test "a ReadAll reply as GNOME sends it fills every field" {
     try testing.expectEqual(true, s.caret_blink.?);
     try testing.expectEqual(1200, s.caret_blink_ms.?);
     try testing.expectEqual(400, s.double_click_ms.?);
+    try testing.expectEqual(false, s.clock_24h.?);
+}
+
+test "#577: GNOME's clock format: 24h and 12h; anything else or another type leaves it" {
+    var s: System = .{};
+    const cases = [_]struct { Entry, ?bool }{
+        .{ .{ .ns = "org.gnome.desktop.interface", .key = "clock-format", .sig = "s", .value = .{ .s = "24h" } }, true },
+        .{ .{ .ns = "org.gnome.desktop.interface", .key = "clock-format", .sig = "s", .value = .{ .s = "13h" } }, true },
+        .{ .{ .ns = "org.gnome.desktop.interface", .key = "clock-format", .sig = "s", .value = .{ .s = "12h" } }, false },
+        .{ .{ .ns = "org.gnome.desktop.interface", .key = "clock-format", .sig = "u", .value = .{ .u = 24 } }, false },
+    };
+    for (cases) |c| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        try replyOf(&body, &.{c[0]});
+        var r: wire.Reader = .init(body.items, "a{sa{sv}}", .little);
+        try readAll(&s, &r);
+        try testing.expectEqual(c[1], s.clock_24h);
+    }
 }
 
 test "values of the wrong type or out of range leave the field alone" {

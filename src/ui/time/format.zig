@@ -243,10 +243,8 @@ pub fn Options(comptime V: type) type {
     };
 }
 
-/// The clock a time is shown with: the app's choice, then the
-/// desktop's, then the language's.
-/// ponytail: the desktop's clock format (`System.clock_24h`) isn't read
-/// yet (#577); until then the app's choice, then `names.clock`.
+/// The clock a time is shown with: `app` (the app's choice, else the
+/// desktop's: widgets pass `Frame.clock`), then the language's.
 pub fn resolveClock(app: ?Clock, names: *const Names) Clock {
     return app orelse names.clock;
 }
