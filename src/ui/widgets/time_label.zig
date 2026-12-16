@@ -49,7 +49,7 @@ pub const Options = struct {
     key: u64 = 0,
     /// `calendar`: `day` names the day alone ("Yesterday").
     grain: time.Grain = .minute,
-    /// The app's clock; null: `names`'.
+    /// The app's clock; null: the desktop's (`Frame.clock`), else `names`'.
     clock: ?time.Clock = null,
     names: *const time.Names = &time.english,
     /// Text size in logical pixels; null for the theme's body size.
@@ -98,7 +98,7 @@ fn relativeText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemor
         .calendar => &time.relative.calendar,
     };
     // Long words only: "5 min." and "3 hr." are read badly by speech.
-    const r = write(&out.writer, at, f.now(), f.zone(), .{ .grain = opts.grain, .clock = opts.clock, .names = opts.names }) catch |e| return switch (e) {
+    const r = write(&out.writer, at, f.now(), f.zone(), .{ .grain = opts.grain, .clock = opts.clock orelse f.clock(), .names = opts.names }) catch |e| return switch (e) {
         error.WriteFailed => error.OutOfMemory,
         else => |x| x,
     };
@@ -109,7 +109,7 @@ fn relativeText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemor
 fn absoluteText(f: *Ui.Frame, at: time.Instant, opts: Options) (error{OutOfMemory} || time.FormatError)![]const u8 {
     var out: std.Io.Writer.Allocating = .init(f.arena);
     const here: time.ZonedDateTime = .{ .instant = at, .zone = f.zone() };
-    time.format(&out.writer, here, .{ .date = .full, .time = .short, .clock = opts.clock, .names = opts.names }) catch |e| return switch (e) {
+    time.format(&out.writer, here, .{ .date = .full, .time = .short, .clock = opts.clock orelse f.clock(), .names = opts.names }) catch |e| return switch (e) {
         error.WriteFailed => error.OutOfMemory,
         else => |x| x,
     };
@@ -155,6 +155,23 @@ test "#586: the relative text is the label's name, the absolute date and time it
     // in between.
     try testing.expectEqual(@as(?time.Instant, .{ .ns = noon.ns + 12 * h_ns }), f.redraw_at);
     try testing.expectEqual(null, f.redraw_in);
+}
+
+test "#577: a time label follows the desktop's clock unless the app says" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.wall = noon;
+    t.ui.system.clock_24h = false;
+    var f = try t.frame(400, 300, 1);
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar });
+    try f.end();
+    try testing.expectEqualStrings("Yesterday at 4:00 PM", node(&f).?.label);
+    try testing.expectEqualStrings("Tuesday 8 December 2026 at 4:00 PM", node(&f).?.description);
+    f = try t.frame(400, 300, 1);
+    try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 20 * h_ns }, .{ .kind = .calendar, .clock = .h23 });
+    try f.end();
+    try testing.expectEqualStrings("Yesterday at 16:00", node(&f).?.label);
 }
 
 test "#586: a label whose text never changes asks no frame" {

@@ -2082,6 +2082,14 @@ pub const Frame = struct {
         return f.reduced_motion orelse f.system.reduceMotion();
     }
 
+    /// The desktop's clock (`System.clock_24h`), for times a widget
+    /// shows: pass it as `time.format`'s `clock` where the app chose
+    /// none. Null: the desktop says nothing, the language's stands.
+    pub fn clock(f: *const Frame) ?time.Clock {
+        const h24 = f.system.clock_24h orelse return null;
+        return if (h24) .h23 else .h12;
+    }
+
     /// The value of the animation `key` (an id of its own: not one a
     /// widget keeps other state under) at this frame's time, on its way
     /// to `target` along `curve`. The first frame it's asked for gives
