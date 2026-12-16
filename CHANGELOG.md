@@ -10,6 +10,21 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
+### Added
+
+- **widgets:** image view and PDF view ([#742](https://github.com/forinda/z-ui/pull/742))
+- **widgets:** split into n panes, collapsible, sizes saved ([#740](https://github.com/forinda/z-ui/pull/740))
+- **widgets:** the desktop's 12 or 24 hour clock ([#739](https://github.com/forinda/z-ui/pull/739))
+- **widgets:** gutter clicks say which event made them ([#738](https://github.com/forinda/z-ui/pull/738))
+- **widgets:** concealed spans in text areas ([#737](https://github.com/forinda/z-ui/pull/737))
+- **widgets:** an icon per tab ([#736](https://github.com/forinda/z-ui/pull/736))
+
+### Fixed
+
+- **widgets:** review of #743: a text area without fonts, grid lines past 2^24 pixels, splits' prefixes
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
@@ -284,7 +299,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/forinda/z-ui/releases/tag/v0.8.0
 [0.7.0]: https://github.com/forinda/z-ui/releases/tag/v0.7.0
 [0.6.0]: https://github.com/forinda/z-ui/releases/tag/v0.6.0
 [0.5.0]: https://github.com/forinda/z-ui/releases/tag/v0.5.0
