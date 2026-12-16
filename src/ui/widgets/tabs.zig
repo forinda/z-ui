@@ -39,6 +39,7 @@ const list = @import("list.zig");
 const icon = @import("icon.zig");
 const lucide = @import("../icons/lucide.zig");
 const Interaction = @import("../core/input.zig").Interaction;
+const Icon = @import("../icons/icons.zig").Icon;
 
 /// How a tab strip is built.
 pub const Options = struct {
@@ -70,6 +71,11 @@ pub const Options = struct {
     /// button again while the tab is hovered (VS Code, Zed); described
     /// "Modified".
     modified: []const bool = &.{},
+    /// Each tab's icon, by index (shorter than the tabs, or null: none),
+    /// drawn before its label at 16 px (an editor's file icons), tinted
+    /// with the label's color where the icon says `currentColor`.
+    /// Presentational: the tab is read by its label.
+    icons: []const ?Icon = &.{},
 };
 
 /// A tab moved: `from` its index now, `to` its index once moved (the
@@ -113,6 +119,10 @@ pub fn afterClose(selected: usize, closed: usize, count: usize) usize {
 /// changed. `tabBar` for tabs that close and move.
 pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!bool {
     return (try tabBar(f, src, rect, labels, selected, opts)).changed;
+}
+
+fn iconOf(opts: Options, k: usize) ?Icon {
+    return if (k < opts.icons.len) opts.icons[k] else null;
 }
 
 fn isModified(opts: Options, k: usize) bool {
@@ -162,13 +172,14 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const pad = f.theme.spacing.lg * s;
     const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it
+    const icon_size = @round(16 * s); // a tab's icon
 
     // Where each tab starts in the unscrolled strip; xs[n] is its width.
     const xs = try f.arena.alloc(f32, n + 1);
     xs[0] = 0;
     for (labels, 0..) |text, k| {
         const tw = if (f.faces.len > 0) measure.width(f.faces, text, size) else 0;
-        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + if (opts.closable or isModified(opts, k)) bsize + bgap else 0);
+        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + (if (opts.closable or isModified(opts, k)) bsize + bgap else 0) + (if (iconOf(opts, k) != null) icon_size + bgap else 0));
     }
     const closed = try f.arena.alloc(usize, f.events.len);
     var n_closed: usize = 0;
@@ -311,7 +322,12 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
         if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
-        const text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
+        var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
+        if (iconOf(opts, k)) |ic| {
+            try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
+            text_r.x += icon_size + bgap;
+            text_r.w -= icon_size + bgap;
+        }
         try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
         // Hovered, or the chosen tab with the keyboard: its close button,
         // when it has one.
@@ -606,6 +622,10 @@ const Strip = struct {
     paths: usize = 0,
     /// Round dots drawn (modified tabs).
     dots: usize = 0,
+    /// Where the leftmost path is placed (an icon's grid origin).
+    icon_x: ?f32 = null,
+    /// Where the leftmost glyph is drawn.
+    glyph_x: ?f32 = null,
 
     fn init(x: *Strip) !void {
         x.* = .{};
@@ -630,12 +650,18 @@ const Strip = struct {
         x.accents.clearRetainingCapacity();
         x.paths = 0;
         x.dots = 0;
+        x.icon_x = null;
+        x.glyph_x = null;
         for (f.list.commands.items) |c| switch (c) {
             .rect => |r| {
                 if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.rect);
                 if (r.rect.w == r.rect.h and r.rect.w < 12 and r.radius.top_left == r.rect.w / 2) x.dots += 1;
             },
-            .path => x.paths += 1,
+            .glyph => |g| x.glyph_x = @min(x.glyph_x orelse g.x, g.x),
+            .path => |p| {
+                x.paths += 1;
+                x.icon_x = @min(x.icon_x orelse p.transform.e, p.transform.e);
+            },
             else => {},
         };
     }
@@ -737,6 +763,27 @@ test "#432: a click on a tab half in view chooses it and scrolls it in; the scro
     try x.frame();
     try testing.expect(x.shows(cut));
     try testing.expectEqual(x.tab(cut).bounds.x, x.accents.items[0].x);
+}
+
+test "#735: a tab with an icon draws it before its label and is that much wider; one without none; the tab read by its label" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    try x.frame();
+    const plain = [_]f32{ x.tab(0).bounds.w, x.tab(1).bounds.w, x.tab(2).bounds.w };
+    const close_paths = x.paths; // the chosen tab's x
+    x.opts.icons = &.{ lucide.file_code, null }; // README: none (the list is short)
+    try x.frame();
+    try testing.expect(x.paths > close_paths); // tab 0's icon
+    try testing.expectEqual(plain[0] + 16 + 6, x.tab(0).bounds.w); // the icon and half the spacing after it
+    try testing.expectEqual(plain[1], x.tab(1).bounds.w);
+    try testing.expectEqual(plain[2], x.tab(2).bounds.w);
+    try testing.expectEqualStrings("main.zig", x.tab(0).label);
+    // The icon left, the label right of it.
+    try testing.expect(x.icon_x.? >= x.tab(0).bounds.x + 12 - 0.5 and x.icon_x.? < x.tab(0).bounds.x + 13);
+    try testing.expect(x.glyph_x.? >= x.icon_x.? + 16 + 6 - 0.5); // the label after it
+    for (x.nodes.items) |n| try testing.expect(n.role != .image);
 }
 
 test "#668: a modified tab shows a dot in its close button's place, the close button when hovered" {
