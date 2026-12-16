@@ -160,20 +160,34 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (grid) {
         // A line between each two pixels in view.
         const line = f.theme.colors.border.fade(0.6);
-        const x0 = @max(1, @floor((rect.x - to.x) / z));
-        const x1 = @min(iw - 1, @ceil((rect.x + rect.w - to.x) / z));
-        var k = x0;
-        while (k <= x1) : (k += 1) try f.add(.{ .rect = .{ .rect = .{ .x = @round(to.x + k * z), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
-        const y0 = @max(1, @floor((rect.y - to.y) / z));
-        const y1 = @min(ih - 1, @ceil((rect.y + rect.h - to.y) / z));
-        k = y0;
-        while (k <= y1) : (k += 1) try f.add(.{ .rect = .{ .rect = .{ .x = @max(rect.x, to.x), .y = @round(to.y + k * z), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
+        const across = linesIn(rect.x - to.x, rect.w, z, px.width);
+        for (across[0]..across[1]) |k| {
+            const x: f32 = @floatCast(@as(f64, to.x) + @as(f64, @floatFromInt(k)) * z);
+            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
+        }
+        const down = linesIn(rect.y - to.y, rect.h, z, px.height);
+        for (down[0]..down[1]) |k| {
+            const y: f32 = @floatCast(@as(f64, to.y) + @as(f64, @floatFromInt(k)) * z);
+            try f.add(.{ .rect = .{ .rect = .{ .x = @max(rect.x, to.x), .y = @round(y), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
+        }
     }
     try f.add(.pop_clip);
     if (i.focused) try common.focusRing(f, rect, 0);
     const percent: u32 = @intFromFloat(@min(1e6, @round(z * 100)));
     try f.describe(.{ .id = id, .role = .image, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect });
     return .{ .zoom = z, .fitted = st.zoom == 0 };
+}
+
+/// The grid lines in view along an axis, `[from, to)`: between pixels `k - 1` and `k`
+/// of `n`, for the view `from` image-space pixels (screen pixels from the
+/// image's edge) wide `room`, at `z`. Whole numbers, so they count past
+/// 2^24 where an `f32` stops advancing.
+fn linesIn(from: f32, room: f32, z: f32, n: usize) [2]usize {
+    if (n < 2) return .{ 1, 1 };
+    const lo = @max(1, @floor(@as(f64, from) / z));
+    const hi = @min(@as(f64, @floatFromInt(n - 1)), @ceil((@as(f64, from) + room) / z));
+    if (!(lo <= hi)) return .{ 1, 1 };
+    return .{ @intFromFloat(lo), @as(usize, @intFromFloat(hi)) + 1 };
 }
 
 /// A step of zoom: a wheel notch, + or -.
@@ -376,4 +390,16 @@ test "#240: an animated image plays by the frame clock, a frame asked for when t
     _ = try played(&f, &anim);
     try testing.expectEqual(&a1[0], &imageRect(&f).pixels[0]);
     try f.end();
+}
+
+test "#240: grid lines are counted in whole numbers: a view far into an image wider than 2^24 pixels has its few lines" {
+    // 40,000,000 pixels wide at 32: the view's 200 px start 19,999,996
+    // pixels in, where an f32 counter no longer steps.
+    const r = linesIn(19_999_996 * 32, 200, 32, 40_000_000);
+    try testing.expectEqual([2]usize{ 19_999_996, 19_999_996 + 8 }, r);
+    // The edges: never line 0 nor past the last pixel; none for one pixel.
+    try testing.expectEqual([2]usize{ 1, 4 }, linesIn(-50, 500, 32, 4));
+    try testing.expectEqual([2]usize{ 1, 1 }, linesIn(0, 100, 32, 1));
+    // No number: within the image's lines all the same.
+    try testing.expect(linesIn(std.math.nan(f32), 100, 32, 10)[1] <= 10);
 }

@@ -1010,8 +1010,10 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     }
     st.blink.track(f, i.focused or took_focus, tookInput(f, id, i));
 
-    _ = try ed.lines();
-    const shown = try concealedText(f.arena, text.items, ed.flats, st.caret, st.anchor);
+    // The spans as `lines` flattens them, without laying out (no fonts,
+    // no layout: `draw` returns before it).
+    const flats = if (ed.lay != null) ed.flats else try flatten(f.arena, text.items, opts.spans);
+    const shown = try concealedText(f.arena, text.items, flats, st.caret, st.anchor);
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
         .role = .text_input,
@@ -2763,7 +2765,8 @@ test "#734: a span concealed, then not, then again: the text's glyphs come back,
     defer testing.allocator.free(plain);
     a.opts.spans = &.{.{ .start = 5, .end = 12, .conceal = true }};
     try a.frame();
-    const hidden = try glyphIds(&a.f);
+    const hidden = try testing.allocator.dupe(u16, try glyphIds(&a.f));
+    defer testing.allocator.free(hidden);
     try testing.expectEqual(plain.len, hidden.len); // one bullet per letter
     try testing.expect(!std.mem.eql(u16, plain, hidden));
     try testing.expect((try a.lines()).lines.len > 1); // wrapped
@@ -3833,4 +3836,20 @@ test "golden: three selections (one over a colored span) and a caret alone; dark
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+test "#734: a text area in a Ui without fonts draws nothing and says its value, concealed, without panicking" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "key=secret");
+    var f = try ui.begin(200, 100, 1);
+    _ = try textArea(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 100 }, testing.allocator, &text, .{ .label = "Env", .spans = &.{.{ .start = 4, .end = 10, .conceal = true }} });
+    var value: []const u8 = "";
+    for (f.semantics.nodes.items) |n| if (n.role == .text_input) {
+        value = n.value;
+    };
+    try testing.expectEqualStrings("key=\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}", value);
+    try f.end();
 }

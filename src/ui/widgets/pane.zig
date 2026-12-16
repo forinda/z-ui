@@ -177,9 +177,12 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var moved = false;
     var toggled = false;
 
+    // The panes before divider k, carried along (each pass adds pane k's
+    // size as it ends up).
+    var before: f32 = 0;
     for (0..panes.len - 1) |k| {
+        defer before += lay.px[k];
         const did = Id.of(id, @src(), k);
-        const before = sumOf(lay.px[0..k]);
         const at = start + before + lay.px[k] + line * @as(f32, @floatFromInt(k));
         const handle: Rect = if (row)
             .{ .x = at - grab, .y = rect.y, .w = line + 2 * grab, .h = rect.h }
@@ -240,13 +243,14 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 
     // The panes and the dividers as they now are.
     var at = start;
+    before = 0;
     for (panes, 0..) |_, k| {
         const w = lay.px[k];
+        defer before += w;
         out[k] = if (row) .{ .x = at, .y = rect.y, .w = w, .h = rect.h } else .{ .x = rect.x, .y = at, .w = rect.w, .h = w };
         at += w;
         if (k + 1 == panes.len) break;
         const did = Id.of(id, @src(), k);
-        const before = sumOf(lay.px[0..k]);
         const pair = lay.px[k] + lay.px[k + 1];
         const lo = before + (if (panes[k].collapsed) 0 else @min(lay.min[k], pair));
         const hi = before + pair - (if (panes[k + 1].collapsed) 0 else lay.min[k + 1]);
@@ -287,12 +291,6 @@ fn pressTime(f: *const Ui.Frame) u32 {
         t = e.pointer_button.time;
     };
     return t;
-}
-
-fn sumOf(xs: []const f32) f32 {
-    var s: f32 = 0;
-    for (xs) |x| s += x;
-    return s;
 }
 
 /// Folds away or opens the collapsible pane beside divider `k`: a
