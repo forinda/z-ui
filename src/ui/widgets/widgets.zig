@@ -840,7 +840,7 @@ test "#413: under run, transitions ask for frames while they move and none after
     }
 }
 
-test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a tall menu scrolled with its bar; dark, light, high contrast" {
+test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered (#735: file icons), a tall menu scrolled with its bar; dark, light, high contrast" {
     const std = @import("std");
     const t_ui = @import("test_ui.zig");
     const golden = @import("../render/golden.zig");
@@ -852,7 +852,7 @@ test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered, a ta
             var chosen: usize = 4;
             _ = try tabBar(f, @src(), .{ .x = 0, .y = 0, .w = 230, .h = 32 }, &docs, &chosen, .{ .closable = true });
             var first: usize = 0;
-            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true });
+            _ = try tabBar(f, @src(), .{ .x = 0, .y = 40, .w = 230, .h = 32 }, &.{ "main.zig", "Ui.zig", "README" }, &first, .{ .closable = true, .icons = &.{ @import("../icons/lucide.zig").file_code, @import("../icons/lucide.zig").file_code } }); // #735: README none
             var options: [30][]const u8 = undefined;
             for (&options, 0..) |*o, k| o.* = try std.fmt.allocPrint(f.arena, "Option {d}", .{k});
             var sel: usize = 20;
