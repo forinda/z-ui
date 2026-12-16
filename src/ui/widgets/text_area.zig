@@ -130,6 +130,7 @@ const measure = @import("../text/measure.zig");
 const Face = measure.Face;
 const text_run = @import("../text/run.zig");
 const wrap = @import("../text/wrap.zig");
+const grapheme = @import("../text/grapheme.zig");
 const bidi = @import("../text/bidi.zig");
 const hit = @import("../text/hit.zig");
 const label = @import("label.zig");
@@ -222,6 +223,12 @@ pub const Span = struct {
     underline: Underline = .{},
     /// Drawn behind the text and under the selection.
     background: ?Color = null,
+    /// Drawn as a bullet per grapheme cluster (a password field's), the
+    /// carets and selection on the bullets; the text itself is still
+    /// what's edited and copied. Screen readers get bullets there too.
+    /// The app shows the text by leaving it off (on the caret's line,
+    /// or when the user asks).
+    conceal: bool = false,
 };
 
 /// A line under a span's text, where the font says (post table).
@@ -242,9 +249,10 @@ const Flat = struct {
     style: measure.Style = .{},
     underline: Underline = .{},
     background: ?Color = null,
+    conceal: bool = false,
 
     fn sameLook(a: Flat, b: Flat) bool {
-        return std.meta.eql(a.color, b.color) and a.style == b.style and std.meta.eql(a.underline, b.underline) and std.meta.eql(a.background, b.background);
+        return std.meta.eql(a.color, b.color) and a.style == b.style and std.meta.eql(a.underline, b.underline) and std.meta.eql(a.background, b.background) and a.conceal == b.conceal;
     }
 };
 
@@ -295,6 +303,7 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
     defer for (&heaps) |*h| h.deinit(gpa);
     var bold: usize = 0;
     var italic: usize = 0;
+    var conceal: usize = 0;
     var next: usize = 0;
     var gone: usize = 0;
     for (edges.items[0..edges.items.len -| 1], edges.items[@min(1, edges.items.len)..]) |a, b| {
@@ -303,6 +312,7 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
             const sp = spans[ends[gone].k];
             bold -= @intFromBool(sp.bold);
             italic -= @intFromBool(sp.italic);
+            conceal -= @intFromBool(sp.conceal);
         }
         while (next < cuts.items.len and cuts.items[next].start <= a) : (next += 1) {
             const c = cuts.items[next];
@@ -312,6 +322,7 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
             if (sp.underline.kind != .none) try heaps[2].push(gpa, c);
             bold += @intFromBool(sp.bold);
             italic += @intFromBool(sp.italic);
+            conceal += @intFromBool(sp.conceal);
         }
         var by: [3]?Span = .{ null, null, null };
         for (&heaps, &by) |*h, *won| {
@@ -320,7 +331,7 @@ fn flatten(gpa: std.mem.Allocator, text: []const u8, spans: []const Span) error{
             } else break;
             if (h.peek()) |top| won.* = spans[top.k];
         }
-        var fl: Flat = .{ .start = a, .end = b, .style = .{ .bold = bold > 0, .italic = italic > 0 } };
+        var fl: Flat = .{ .start = a, .end = b, .style = .{ .bold = bold > 0, .italic = italic > 0 }, .conceal = conceal > 0 };
         if (by[0]) |sp| fl.color = sp.color;
         if (by[1]) |sp| fl.background = sp.background;
         if (by[2]) |sp| fl.underline = sp.underline;
@@ -628,18 +639,29 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds
         const end = if (nl) |i| (if (i > start and text[i - 1] == '\r') i - 1 else i) else text.len;
         const para = text[start..end];
         const dir = bidi.paragraphDirection(para);
-        const pr = try f.textRunStyled(f.faces, para, size, dir, try stylesIn(f.arena, flats, start, end));
+        const shaped = try f.textRunStyled(f.faces, para, size, dir, try stylesIn(f.arena, flats, start, end));
+        // Concealed text: its glyphs swapped for bullets, in the arena
+        // (the cached run stays the text's), wrapped there too.
+        const hides = concealsIn(flats, start, end);
+        const pr = if (hides) try concealRun(f, shaped, para, flats, start) else shaped;
         for (pr.glyphs) |g| if (g.font != last_font) {
             last_font = g.font;
             if (std.mem.indexOfScalar(u16, used.items, g.font) == null) try used.append(f.arena, g.font);
         };
-        const kept = try f.wrapped(pr, width);
+        const kept = if (hides) blk: {
+            var ls: std.ArrayList(wrap.Line) = .empty;
+            try wrap.wrap(f.arena, pr, para, width, &ls);
+            break :blk ls.items;
+        } else try f.wrapped(pr, width);
         const wrapped: []const wrap.Line = if (kept.len == 0) &.{.{ .start = 0, .end = 0, .width = 0 }} else kept;
         for (wrapped, 0..) |w, k| {
             const last = k + 1 == wrapped.len;
             // A line's run is its own text: the paragraph's, when it's
             // all one line.
-            const r = if (w.start == 0 and w.end == para.len) pr else try f.textRunStyled(f.faces, para[w.start..w.end], size, dir, try stylesIn(f.arena, flats, start + w.start, start + w.end));
+            const r = if (w.start == 0 and w.end == para.len) pr else line: {
+                const lr = try f.textRunStyled(f.faces, para[w.start..w.end], size, dir, try stylesIn(f.arena, flats, start + w.start, start + w.end));
+                break :line if (concealsIn(flats, start + w.start, start + w.end)) try concealRun(f, lr, para[w.start..w.end], flats, start + w.start) else lr;
+            };
             try lines.append(f.arena, .{
                 .start = start + w.start,
                 .end = start + w.end,
@@ -672,6 +694,71 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds
     const glyph_top = @round((line_h - glyph_h) / 2);
     for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
     return .{ .lines = lines.items, .count = count, .folds = spans.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+}
+
+/// Whether any of `flats` conceals text in `from..to`.
+fn concealsIn(flats: []const Flat, from: usize, to: usize) bool {
+    for (within(flats, from, to)) |fl| if (fl.conceal) return true;
+    return false;
+}
+
+/// `run` (of `text`, at `from` in the whole text) with each grapheme
+/// cluster `flats` conceal drawn as one bullet, laid out again from the
+/// left: the bullet's byte is the cluster's first, so carets, hits and
+/// selections land on the bullets as on any glyph. In the arena.
+// ponytail: positions are laid out again left to right, so a concealed
+// cluster in a right-to-left run reads in visual order; a ligature over
+// a concealed edge is a bullet when its first code point is concealed.
+fn concealRun(f: *Ui.Frame, run: *const text_run.Run, text: []const u8, flats: []const Flat, from: usize) error{OutOfMemory}!*const text_run.Run {
+    const dot = try f.textRun(f.faces, "\u{2022}", run.size, .ltr);
+    if (dot.glyphs.len == 0) return run;
+    const b = dot.glyphs[0];
+    // Each byte's cluster start, for the concealed bytes.
+    const starts = try f.arena.alloc(u32, text.len);
+    var it: grapheme.Iterator = .{ .bytes = text };
+    var at: usize = 0;
+    while (it.next()) |_| {
+        @memset(starts[at..it.i], @intCast(at));
+        at = it.i;
+    }
+    const out = try f.arena.alloc(text_run.Glyph, run.glyphs.len);
+    var n: usize = 0;
+    var x: f32 = 0;
+    var last: ?u32 = null;
+    for (run.glyphs) |g| {
+        const hidden = g.byte < text.len and concealsIn(flats, from + g.byte, from + g.byte + 1);
+        if (!hidden) {
+            out[n] = g;
+            out[n].x = x;
+            x += g.advance;
+            n += 1;
+            last = null;
+            continue;
+        }
+        const cs = starts[g.byte];
+        if (last == cs) continue;
+        last = cs;
+        out[n] = .{ .font = b.font, .glyph = b.glyph, .x = x, .advance = b.advance, .byte = cs, .level = g.level };
+        x += b.advance;
+        n += 1;
+    }
+    const r = try f.arena.create(text_run.Run);
+    r.* = .{ .glyphs = out[0..n], .width = x, .size = run.size, .len = run.len, .rtl = run.rtl };
+    return r;
+}
+
+/// `text` as screen readers get it: a bullet per grapheme cluster where
+/// `flats` conceal it. `text` itself when nothing does.
+fn concealedText(arena: std.mem.Allocator, text: []const u8, flats: []const Flat) error{OutOfMemory}![]const u8 {
+    if (!concealsIn(flats, 0, text.len)) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var it: grapheme.Iterator = .{ .bytes = text };
+    var at: usize = 0;
+    while (it.next()) |_| {
+        try out.appendSlice(arena, if (concealsIn(flats, at, at + 1)) "\u{2022}" else text[at..it.i]);
+        at = it.i;
+    }
+    return out.items;
 }
 
 /// The stretches of `flats` (sorted, apart) reaching into `from..to`.
@@ -884,7 +971,10 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         .id = if (opts.disabled) .none else id,
         .role = .text_input,
         .label = if (opts.label.len > 0) opts.label else opts.placeholder,
-        .value = text.items,
+        .value = try concealedText(f.arena, text.items, flats: {
+            _ = try ed.lines();
+            break :flats ed.flats;
+        }),
         .bounds = rect,
         .disabled = opts.disabled,
         .multiline = true,
@@ -2461,6 +2551,125 @@ test "underlines: straight is a line, wavy a path, one per piece across wrapped 
     a.opts.spans = &.{.{ .start = 2, .end = 7, .underline = .{ .kind = .wavy, .color = blue } }};
     try a.frame();
     try testing.expectEqual(2, countColored(&a.f, .path, blue));
+}
+
+/// The glyphs drawn, by glyph id (bullets are one id).
+fn glyphIds(f: *const Ui.Frame) ![]u16 {
+    var out: std.ArrayList(u16) = .empty;
+    for (f.list.commands.items) |c| if (c == .glyph) try out.append(f.arena, c.glyph.glyph);
+    return out.items;
+}
+
+test "#734: a concealed span is drawn as a bullet per grapheme cluster, in its color; carets and hits land on the bullets" {
+    var a: Area = undefined;
+    // "e" and a zero width joiner: one cluster of two glyphs, one bullet.
+    try a.init("key=se\u{200d}cret;\nnext");
+    defer a.deinit();
+    const secret = "se\u{200d}cret";
+    a.opts.spans = &.{.{ .start = 4, .end = 4 + secret.len, .color = red, .conceal = true }};
+    try a.frame();
+    const ids = try glyphIds(&a.f);
+    const cols = try glyphColors(&a.f);
+    // "key=", six bullets, ";", "next".
+    try testing.expectEqual(4 + 6 + 1 + 4, ids.len);
+    for (ids[4..10]) |g| try testing.expectEqual(ids[4], g);
+    try testing.expect(ids[3] != ids[4] and ids[10] != ids[4]);
+    for (cols[4..10]) |c| try testing.expectEqual(red, c);
+    // Bullets all one width: the caret after the 3rd cluster ("se\u{200d}c")
+    // is three bullets past the first.
+    const l = try a.lines();
+    const at4 = l.caretOf(a.text.items, .{ .at = 4 }).x;
+    const at5 = l.caretOf(a.text.items, .{ .at = 5 }).x;
+    const bullet = at5 - at4;
+    try testing.expect(bullet > 0);
+    const third = 4 + "se\u{200d}c".len;
+    try testing.expectApproxEqAbs(at4 + 3 * bullet, l.caretOf(a.text.items, .{ .at = third }).x, 0.01);
+    try testing.expectEqual(third, l.onLine(a.text.items, 0, at4 + 3 * bullet + 1).at);
+    // What follows is drawn right after the last bullet.
+    var xs: std.ArrayList(f32) = .empty;
+    for (a.f.list.commands.items) |c| if (c == .glyph) try xs.append(a.f.arena, c.glyph.x);
+    try testing.expectApproxEqAbs(xs.items[9] + bullet, xs.items[10], 0.01);
+    try testing.expectApproxEqAbs(innerOf(&a.f, box).x + l.caretOf(a.text.items, .{ .at = 4 + secret.len }).x, xs.items[10], 1);
+    // Right moves a cluster (a bullet) at a time.
+    a.place(4);
+    try a.frame();
+    try a.key(.right);
+    try a.key(.right);
+    try testing.expectEqual(4 + "se\u{200d}".len, a.caret());
+}
+
+test "#734 golden: concealed values in a .env file, one line shown, a selection over bullets; dark and light" {
+    const golden = @import("../render/golden.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const text = "# secrets\nAPI_KEY=sk-live-4f9a2c\nDB_PASSWORD=hunter2\nDEBUG=true";
+    const at = struct {
+        fn f(x: []const u8) usize {
+            return std.mem.indexOf(u8, text, x).?;
+        }
+    }.f;
+    inline for (.{ "text_area_concealed_dark", "text_area_concealed_light" }, 0..) |name, k| {
+        var a: Area = undefined;
+        try a.init(text);
+        defer a.deinit();
+        a.t.ui.theme = if (k == 0) Theme.dark else Theme.light;
+        // A selection over the key's bullets; the password left shown,
+        // as an app does for the caret's line.
+        a.st().anchor = at("sk-") + 3;
+        a.st().caret = at("sk-") + 9;
+        a.f = try a.t.frame(300, 200, 1);
+        const syn = a.f.theme.syntax;
+        const spans = [_]Span{
+            .{ .start = 0, .end = 9, .color = syn.get(.comment).color },
+            .{ .start = at("API_KEY"), .end = at("API_KEY") + 7, .color = syn.get(.keyword).color },
+            .{ .start = at("sk-"), .end = at("sk-") + 15, .color = syn.get(.string).color, .conceal = true },
+            .{ .start = at("DB_PASSWORD"), .end = at("DB_PASSWORD") + 11, .color = syn.get(.keyword).color },
+            .{ .start = at("hunter2"), .end = at("hunter2") + 7, .color = syn.get(.string).color },
+            .{ .start = at("DEBUG"), .end = at("DEBUG") + 5, .color = syn.get(.keyword).color },
+            .{ .start = at("true"), .end = at("true") + 4, .color = syn.get(.string).color, .conceal = true },
+        };
+        _ = try textArea(&a.f, here, box, testing.allocator, &a.text, .{ .spans = &spans });
+        const b = try a.t.render(&a.f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}
+
+test "#734: concealed text is copied as it is; the node's value has bullets over it" {
+    var a: Area = undefined;
+    try a.init("key=secret");
+    defer a.deinit();
+    a.opts.spans = &.{.{ .start = 4, .end = 10, .conceal = true }};
+    try a.frame();
+    try a.keyWith(.a, .{ .ctrl = true });
+    try a.keyWith(.c, .{ .ctrl = true });
+    try testing.expectEqualStrings("key=secret", a.clip.text.items);
+    try testing.expectEqualStrings("key=secret", a.prim.text.items);
+    var value: []const u8 = "";
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) {
+        value = n.value;
+    };
+    try testing.expectEqualStrings("key=\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}", value);
+}
+
+test "#734: a span concealed, then not, then again: the text's glyphs come back, the cache untouched" {
+    var a: Area = undefined;
+    try a.init("pass=hunter2 and more words to wrap the line over the width of the box");
+    defer a.deinit();
+    try a.frame();
+    const plain = try testing.allocator.dupe(u16, try glyphIds(&a.f));
+    defer testing.allocator.free(plain);
+    a.opts.spans = &.{.{ .start = 5, .end = 12, .conceal = true }};
+    try a.frame();
+    const hidden = try glyphIds(&a.f);
+    try testing.expectEqual(plain.len, hidden.len); // one bullet per letter
+    try testing.expect(!std.mem.eql(u16, plain, hidden));
+    try testing.expect((try a.lines()).lines.len > 1); // wrapped
+    a.opts.spans = &.{};
+    try a.frame();
+    try testing.expectEqualSlices(u16, plain, try glyphIds(&a.f));
+    a.opts.spans = &.{.{ .start = 5, .end = 12, .conceal = true }};
+    try a.frame();
+    try testing.expectEqualSlices(u16, hidden, try glyphIds(&a.f));
 }
 
 test "spans left stale by typing are cut to the text: past the end, after everything is deleted" {
