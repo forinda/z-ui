@@ -13,6 +13,8 @@
 #   tools/release.sh check-pr  a pull request titled as a breaking change
 #                              (PR_TITLE) brings a change file since
 #                              BASE_SHA (.github/workflows/changes.yml)
+#   tools/release.sh log       the log `propose` reads, since the last tag,
+#                              made readable (a check by hand)
 #
 # RELEASE_DRY_RUN=1 prints what would be pushed or published instead;
 # outside CI (CI=true), that's the only way it runs.
@@ -105,16 +107,30 @@ changes_added() {
 # added it: the merges below it in the stack add it again. Oldest by
 # ancestry (--topo-order), not by date: a rebased or amended merge can
 # be dated before the merges it holds.
+# A batch (a pull request from a `batch-*` branch, docs/releasing.md)
+# holds its stories: it is listed as them, not itself, unless it brings
+# a change file of its own: the pull requests merged inside it, and the
+# commits on it that came through none of them (stories committed on
+# the batch's branch, its review fixes), each by its subject.
 # Each step writes a file first: a failing git command stops the script
 # instead of reading as nothing to release.
 build_log() {
     git rev-list --first-parent "$last..HEAD" >"$scratch/main"
     : >"$scratch/commits"
+    : >"$scratch/batches"
     # Newest first: each merge, then the merges inside it.
     while read -r c; do
         echo "$c" >>"$scratch/commits"
         if git rev-parse -q --verify "$c^2" >/dev/null; then
-            git rev-list --topo-order --merges --grep='^Merge pull request #' "$c^1..$c^2" >>"$scratch/commits"
+            git rev-list --topo-order --merges --grep='^Merge pull request #' "$c^1..$c^2" >"$scratch/inner"
+            git log -1 --format=%s "$c" >"$scratch/subject"
+            if grep -Eq '^Merge pull request #[0-9]+ from [^ ]+/batch-' "$scratch/subject"; then
+                echo "$c" >>"$scratch/batches"
+                # Its commits that came through none of its pull requests.
+                sed 's/$/^2/; s/^/^/' "$scratch/inner" >"$scratch/not"
+                git rev-list --topo-order --no-merges "$c^2" "^$c^1" --stdin <"$scratch/not" >>"$scratch/inner"
+            fi
+            cat "$scratch/inner" >>"$scratch/commits"
         fi
     done <"$scratch/main"
     # Who brought each change file, oldest first: $scratch/own/<commit>.
@@ -146,6 +162,7 @@ build_log() {
     : >"$scratch/log"
     : >"$scratch/files"
     while read -r c; do
+        if grep -qx "$c" "$scratch/batches" && [ ! -s "$scratch/own/$c" ]; then continue; fi
         git log -1 --format='%s%x1f%b%x1f' "$c" >>"$scratch/log"
         cp "$scratch/own/$c" "$scratch/added"
         while read -r f; do
@@ -224,6 +241,12 @@ case "${1:-}" in
 publish) publish ;;
 propose) propose ;;
 check-pr) check_pr ;;
+log)
+    # What `propose` would read, since the last tag (a check by hand).
+    last=$(git describe --tags --abbrev=0 --match 'v*')
+    build_log
+    tr '\037\036\035' '|\n~' <"$scratch/log"
+    ;;
 *)
     echo "usage: tools/release.sh publish|propose|check-pr" >&2
     exit 2

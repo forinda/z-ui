@@ -58,7 +58,11 @@ the section and the version bump; the file only gives the text.
   squash merges ("title (#N)"). Rebase merges would put every commit on main and list each one. A stack of pull
   requests, each merged into the branch below it, reaches main as one merge; every pull request merged inside it with
   a "Merge pull request #N" merge commit gets its own line too, with the change files it brought. One squash-merged
-  into another branch gets no line of its own: its change files go to the pull request that took it to main.
+  into another branch gets no line of its own: its change files go to the pull request that took it to main. A
+  batch (a pull request from a `batch-*` branch holding a release's stories) gets no line of its own unless it brings
+  a change file: it is listed as its stories, the pull requests merged inside it and the commits on its branch that
+  came through none of them (its review fixes), each by its subject. `RELEASE_DRY_RUN=1 tools/release.sh log` prints
+  what the next release would read.
 
 ## By hand
 
