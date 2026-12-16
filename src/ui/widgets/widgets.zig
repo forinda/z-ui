@@ -102,6 +102,9 @@ pub const IconOptions = icon_mod.Options;
 
 pub const image = image_mod.image;
 pub const ImageOptions = image_mod.Options;
+pub const imageView = @import("image_view.zig").imageView;
+pub const ImageViewOptions = @import("image_view.zig").Options;
+pub const ImageSource = @import("image_view.zig").Source;
 pub const Pixels = image_mod.Pixels;
 pub const Fit = image_mod.Fit;
 pub const animation = image_mod.animation;
