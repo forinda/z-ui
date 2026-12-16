@@ -1126,9 +1126,8 @@ pub const TimeOptions = struct {
     /// What the time is for, for the semantic tree; "Time" when empty.
     label: []const u8 = "",
     /// Hours 1 to 12 and an AM/PM part after the minutes; the value
-    /// stays 24 hours (12 AM is 0). Null: English's 24 hours
-    /// (`time.resolveClock`); the desktop's (#577) isn't read yet, so an
-    /// app wanting it reads it and passes it here.
+    /// stays 24 hours (12 AM is 0). Null: the desktop's clock
+    /// (`Frame.clock`), else the language's (`time.resolveClock`).
     hour12: ?bool = null,
     /// Shown, but takes no focus or keys.
     disabled: bool = false,
@@ -1148,7 +1147,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
     defer f.popTheme();
     const gap = @round(f.theme.spacing.xs * f.scale);
     var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
-    if (hour12Of(opts)) w += gap + partWidth(f, "PM");
+    if (hour12Of(f, opts)) w += gap + partWidth(f, "PM");
     return common.fixedContent(f, w, common.controlHeight(f));
 }
 
@@ -1157,7 +1156,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
 /// between, two digits each, a group for screen readers reading the
 /// time ("09:30", "9:30 AM"). True when it changed `value`.
 pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *PlainTime, opts: TimeOptions) !bool {
-    const hour12 = hour12Of(opts);
+    const hour12 = hour12Of(f, opts);
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const id = f.id(src, opts.key);
@@ -1203,9 +1202,9 @@ pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 }
 
 /// Whether a time field shows the 12-hour clock: the app's choice,
-/// else `time.resolveClock`'s.
-fn hour12Of(opts: TimeOptions) bool {
-    return opts.hour12 orelse (time.resolveClock(null, &time.english) == .h12);
+/// else the desktop's, else `time.resolveClock`'s.
+fn hour12Of(f: *const Ui.Frame, opts: TimeOptions) bool {
+    return opts.hour12 orelse (time.resolveClock(f.clock(), &time.english) == .h12);
 }
 
 /// The AM/PM part over `rect`: a spin button of two values. Up, Down,
@@ -2541,6 +2540,32 @@ test "#431 fix 17: a 12-hour time field shows 12:15 AM, 12:00 PM, 11:59 PM, the 
     var v: PlainTime = .{ .hour = 9, .minute = 30 };
     const got = try timeFrame(&t, &v);
     try testing.expectEqualStrings("09:30", nodeOf(&got[0], .group, "Time").?.description);
+}
+
+test "#577: a time field follows the desktop's clock unless the app says" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: PlainTime = .{ .hour = 9, .minute = 30 };
+    t.ui.system.clock_24h = false;
+    var got = try timeFrame(&t, &v);
+    try got[0].end();
+    try testing.expectEqualStrings("9:30 AM", nodeOf(&got[0], .group, "Time").?.description);
+    try testing.expect(nodeOf(&got[0], .spinbutton, "AM/PM") != null);
+    t.ui.system.clock_24h = true;
+    got = try time12(&t, &v); // the app's 12 hours win
+    try testing.expectEqualStrings("9:30 AM", nodeOf(&got[0], .group, "Time").?.description);
+    got = try timeFrame(&t, &v);
+    try got[0].end();
+    try testing.expectEqualStrings("09:30", nodeOf(&got[0], .group, "Time").?.description);
+    // Its content makes room for AM/PM only when shown.
+    var f = try t.frame(300, 100, 1);
+    const w24 = (try timeFieldContent(&f, .{})).min_width;
+    try f.end();
+    t.ui.system.clock_24h = false;
+    f = try t.frame(300, 100, 1);
+    try testing.expect((try timeFieldContent(&f, .{})).min_width > w24);
+    try f.end();
 }
 
 test "#431 fix 17: AM/PM flips by Up, Down, Space, a click, A and P; Tab goes hours, minutes, AM/PM; typed 12 AM is 0" {
