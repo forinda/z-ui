@@ -22,7 +22,7 @@
 // (a big page holds the frame up once); text can't be selected; find
 // marks the pages in view, not the whole document, and doesn't step
 // through matches. All three need pages read off the frame's thread
-// (`Ui.wake`) and a text layout per page with each glyph's place.
+// (`Ui.wake`) and a text layout per page with each glyph's place: #741.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
