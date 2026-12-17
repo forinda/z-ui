@@ -258,6 +258,10 @@ debug: ?*DebugServer = null,
 /// (`Bridge.takeRequests`: clicks, focus, values) through the app's
 /// input. Linux only.
 accessibility: ?*Bridge = null,
+/// Where screen readers read a large text outside the window its node
+/// holds (`Semantics.TextWindow`, #747): the app's, asked on the frame's
+/// thread while `run` polls `accessibility`. None: only the window.
+text_source: ?Semantics.TextSource = null,
 /// Another window's frame was shown, or one closed: screen readers hear
 /// it once the turn of every window is done.
 a11y_others: bool = false,
@@ -3600,9 +3604,11 @@ fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Br
         if (n == others.len) break;
         others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
         others[n].window = @backingInt(x.id);
+        others[n].source = ui.text_source;
         n += 1;
     }
     v.others = others[0..n];
+    v.source = ui.text_source;
     return v;
 }
 
@@ -8973,4 +8979,29 @@ test "#665: nothing is sent where the keys don't go to a field: a password's cut
     // A read-only text area: copy and select all only.
     const ro: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .document, .value = "ab", .caret = .{ .at = 2, .anchor = 0 }, .state = .{ .read_only = true } };
     try testing.expect(editCaps(&.{ro}, ro.id, .empty).eql(.initMany(&.{ .copy, .select_all })));
+}
+
+test "#747: the app's text source goes to screen readers with every window's view" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    _ = try ui.openWindow(.{ .width = 6, .height = 3 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const Src = struct {
+        fn read(_: *anyopaque, _: Semantics.Id, _: u32, _: u32, _: []u8) ?[]const u8 {
+            return null;
+        }
+    };
+    var ctx: u8 = 0;
+    ui.text_source = .{ .ctx = &ctx, .read = Src.read };
+    var others: [Bridge.max_windows]Bridge.View = undefined;
+    const v = ui.accessibleViews(true, &others);
+    try testing.expectEqual(@as(*anyopaque, &ctx), v.source.?.ctx);
+    try testing.expectEqual(1, v.others.len);
+    try testing.expectEqual(@as(*anyopaque, &ctx), v.others[0].source.?.ctx);
 }
