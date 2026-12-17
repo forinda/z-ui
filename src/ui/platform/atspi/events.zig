@@ -215,6 +215,10 @@ pub const Tracker = struct {
             }
             if (o.name != e.name and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .data = .{ .text = n.label } })) e.name = o.name;
             if (o.description != e.description and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .data = .{ .text = n.description } })) e.description = o.description;
+            if (n.window) |w| {
+                try c.windowChanged(e, o, w, path);
+                continue;
+            }
             const field = e.text_len != none and o.text_len != none;
             if (o.value != e.value) {
                 if (field) {
@@ -429,10 +433,11 @@ const Snapshot = struct {
                 .description = std.hash.Wyhash.hash(0, n.description),
                 .value = valueHash(n),
                 .node = @intCast(i),
-                .caret = if (n.caret) |cr| cr.at else none,
-                .anchor = if (n.caret) |cr| cr.anchor else none,
+                .caret = if (n.window) |w| w.caret else if (n.caret) |cr| cr.at else none,
+                .anchor = if (n.window) |w| w.anchor else if (n.caret) |cr| cr.anchor else none,
             });
-            if (atspi_text.isFieldNode(n) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
+            // A large text's window isn't kept: its edits are sent.
+            if (n.window == null and atspi_text.isFieldNode(n) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
                 try s.keepText(gpa, &s.entries.items[e], n.value);
             // Two nodes at one path (a widget id built twice): the first
             // is the one `Bridge` answers for.
@@ -575,6 +580,33 @@ const Changes = struct {
         if (removed.len > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "delete", .detail1 = at, .detail2 = int32(atspi_text.count(removed)), .data = .{ .text = removed } });
         if (put.len > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "insert", .detail1 = at, .detail2 = int32(atspi_text.count(put)), .data = .{ .text = put } });
         return true;
+    }
+
+    /// A large text's node (#747): the app's edits as `TextChanged`
+    /// (a delete of how many characters went, its text unknown, then an
+    /// insert), and its caret and selection, in the whole's characters, as
+    /// `caretMoved` sends them; a caret move past the budget held.
+    // ponytail: edits past the turn's budget aren't held (only the caret
+    // is): a frame of more than `max_events` edits loses the rest.
+    fn windowChanged(c: *Changes, e: *Entry, o: Entry, w: semantics.TextWindow, path: []const u8) error{OutOfMemory}!void {
+        for (w.edits) |d| {
+            if (d.removed > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "delete", .detail1 = int32(d.at), .detail2 = int32(d.removed), .data = .{ .text = "" } });
+            const n = atspi_text.count(d.inserted);
+            if (n > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "insert", .detail1 = int32(d.at), .detail2 = int32(n), .data = .{ .text = d.inserted } });
+        }
+        if (o.caret == none) return;
+        const was = ordered(.{ o.caret, o.anchor });
+        const is = ordered(.{ e.caret, e.anchor });
+        const moved = o.caret != e.caret;
+        const selected = !std.meta.eql(was, is) and (was[0] != was[1] or is[0] != is[1]);
+        if (c.budget < @as(usize, @intFromBool(moved)) + @intFromBool(selected)) {
+            c.held = true;
+            e.caret = o.caret;
+            e.anchor = o.anchor;
+            return;
+        }
+        if (moved) _ = try c.add(.{ .kind = .caret_moved, .path = path, .detail1 = int32(e.caret), .data = .{ .int = 0 } });
+        if (selected) _ = try c.add(.{ .kind = .selection_changed, .path = path, .data = .{ .text = "" } });
     }
 
     /// A field's caret or selection moving (`e` now, `o` before, over
