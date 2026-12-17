@@ -56,6 +56,50 @@ pub const FontStyle = packed struct(u2) {
     italic: bool = false,
 };
 
+/// What a filter step reads (`FilterStep`).
+pub const FilterInput = union(enum) {
+    /// The group's layer as drawn.
+    source,
+    /// Its alpha alone, black.
+    source_alpha,
+    /// The step before's result (the source for the first step).
+    previous,
+    /// Step `n`'s result (an earlier step).
+    result: u8,
+};
+
+/// How `FilterStep.composite` puts `in` on `in2` (Porter-Duff).
+pub const CompositeOp = enum { over, in, out, atop, xor };
+
+/// Most inputs one merge step reads.
+pub const max_merge = 8;
+
+/// One step of a group's filter (SVG's filter primitives): each makes an
+/// image from its inputs, the last one's what the group draws. Lengths
+/// in pixels, x and y apart (SVG's user space scaled into pixels).
+pub const FilterStep = struct {
+    in: FilterInput = .previous,
+    /// The second input (composite's backdrop).
+    in2: FilterInput = .previous,
+    op: union(enum) {
+        /// A Gaussian blur, standard deviations per axis (feGaussianBlur).
+        blur: struct { x: f32, y: f32 },
+        /// Moved (feOffset).
+        offset: struct { x: f32, y: f32 },
+        /// The whole region one color (feFlood).
+        flood: Color,
+        /// `in` blurred, moved and tinted, under `in` (feDropShadow).
+        drop_shadow: struct { dx: f32, dy: f32, x: f32, y: f32, color: Color },
+        /// The inputs over each other, first at the bottom (feMerge).
+        merge: struct { inputs: [max_merge]FilterInput = undefined, len: u8 = 0 },
+        /// `in` on `in2` (feComposite).
+        composite: CompositeOp,
+    },
+};
+
+/// Most steps in one group's filter.
+pub const max_filter_steps = 16;
+
 /// One thing to draw.
 pub const Command = union(enum) {
     /// Filled rectangle, its corners rounded by `radius`.
@@ -101,7 +145,18 @@ pub const Command = union(enum) {
     /// It also clips to `rect` (the area the group may draw in), as
     /// push_clip does. Borrowed: the clip path's slices must stay alive
     /// until the list is rendered.
-    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255 },
+    ///
+    /// With `mask`, the commands up to `end_mask` draw a luminance mask
+    /// (SVG's `mask`: each pixel's luminance times its alpha), the rest
+    /// the group. With a `filter` (at most `max_filter_steps`), the layer
+    /// goes through it first; it reaches across the whole `rect` (the
+    /// filter region), whatever the clip around it. In SVG's order: the
+    /// filter, then the clip path, the mask and the opacity. The steps'
+    /// lengths (blurs, offsets) are times `filter_scale` in pixels: a
+    /// document's units, drawn at any size.
+    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: bool = false, filter: []const FilterStep = &.{}, filter_scale: f32 = 1 },
+    /// Ends a group's mask: what follows is what it masks.
+    end_mask,
     pop_group,
 };
 
@@ -169,7 +224,7 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
             v.rect = S.rect(v.rect, dx, dy);
             if (v.clip) |cp| v.clip = S.shape(cp, dx, dy);
         },
-        .pop_clip, .pop_group => {},
+        .pop_clip, .pop_group, .end_mask => {},
     }
     return out;
 }

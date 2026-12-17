@@ -46,6 +46,9 @@ pub const Node = struct {
     attrs: []const Attr,
     text: []const u8,
     kids: []const u32,
+    /// Where each kid stands in `text`: the bytes of text before it
+    /// (mixed content in order, as SVG's `<text>` and `<tspan>` need).
+    kid_at: []const u32 = &.{},
 
     /// The value of attribute `name`, if it has it.
     pub fn attr(n: *const Node, name: []const u8) ?[]const u8 {
@@ -81,6 +84,7 @@ const Building = struct {
     attrs: std.ArrayList(Attr) = .empty,
     text: std.ArrayList(u8) = .empty,
     kids: std.ArrayList(u32) = .empty,
+    kid_at: std.ArrayList(u32) = .empty,
 };
 
 /// Reads `bytes` as an XML document. The caller frees it with
@@ -183,7 +187,11 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Doc
             }
             const id: u32 = @intCast(nodes.items.len);
             try nodes.append(a, b);
-            if (stack.items.len > 0) try nodes.items[stack.getLast()].kids.append(a, id);
+            if (stack.items.len > 0) {
+                const parent = &nodes.items[stack.getLast()];
+                try parent.kids.append(a, id);
+                try parent.kid_at.append(a, @intCast(parent.text.items.len));
+            }
             if (closed) {
                 if (stack.items.len == 0) done = true;
             } else try stack.append(a, id);
@@ -192,7 +200,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Doc
     }
     if (!done or stack.items.len > 0) return error.Malformed;
     const out = try a.alloc(Node, nodes.items.len);
-    for (nodes.items, out) |b, *n| n.* = .{ .name = b.name, .attrs = b.attrs.items, .text = b.text.items, .kids = b.kids.items };
+    for (nodes.items, out) |b, *n| n.* = .{ .name = b.name, .attrs = b.attrs.items, .text = b.text.items, .kids = b.kids.items, .kid_at = b.kid_at.items };
     return .{ .arena = arena, .nodes = out };
 }
 
@@ -328,4 +336,12 @@ test "every prefix and thousands of mutations: a tree or an error, never a crash
             dd.deinit();
         } else |_| {}
     }
+}
+
+test "mixed content: where each kid stands in its parent's text" {
+    var doc = try parse(testing.allocator, "<t>ab<k>x</k>c<k/>de</t>", .{});
+    defer doc.deinit();
+    const root = doc.node(0);
+    try testing.expectEqualStrings("abcde", root.text);
+    try testing.expectEqualSlices(u32, &.{ 2, 3 }, root.kid_at);
 }

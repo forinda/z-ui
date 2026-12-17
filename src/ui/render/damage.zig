@@ -230,25 +230,29 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
     const extra_cur = (cur.len - head) -| (prev.len - head);
     for (prev[head..][0..extra_prev], head..) |c, i| {
         const clip = old.clip;
+        const spread = old.spread;
         old.follow(c) catch return .of(screen);
-        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
+        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
     }
     for (cur[head..][0..extra_cur]) |c| {
         const clip = new.clip;
+        const spread = new.spread;
         new.follow(c) catch return .of(screen);
-        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(hit);
+        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
     }
     const from_prev = head + extra_prev;
     const from_cur = head + extra_cur;
     for (prev[from_prev..], cur[from_cur..], from_prev..) |a, b, i| {
         const clip_a = old.clip;
         const clip_b = new.clip;
+        const spread_a = old.spread;
+        const spread_b = new.spread;
         const same_clip = old.same(new);
         old.follow(a) catch return .of(screen);
         new.follow(b) catch return .of(screen);
         if (same_clip and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
-        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(hit);
-        if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(hit);
+        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(spread_a orelse hit);
+        if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(spread_b orelse hit);
     }
     if (old.depth != 0 or new.depth != 0) return .of(screen);
     return if (damage.len == 0) null else damage;
@@ -276,8 +280,10 @@ fn sum(cmd: Command) u64 {
         const g = cmd.push_group;
         var h = std.hash.Wyhash.init(0x6a);
         h.update(std.mem.asBytes(&[4]f32{ g.rect.x, g.rect.y, g.rect.w, g.rect.h }));
-        h.update(&.{ g.opacity, @intFromBool(g.clip != null) });
+        h.update(&.{ g.opacity, @intFromBool(g.clip != null), @intFromBool(g.mask) });
         if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
+        for (g.filter) |st| hashStep(&h, st);
+        if (g.filter.len > 0) h.update(std.mem.asBytes(&g.filter_scale));
         return h.final();
     }
     if (cmd != .image) return 0;
@@ -290,13 +296,42 @@ fn sum(cmd: Command) u64 {
     return h.final();
 }
 
+/// A filter step into `h`, field by field (its union has padding).
+fn hashStep(h: *std.hash.Wyhash, st: DrawList.FilterStep) void {
+    const input = struct {
+        fn f(hh: *std.hash.Wyhash, in: DrawList.FilterInput) void {
+            hh.update(&.{ @backingInt(in), if (in == .result) in.result else 0 });
+        }
+    }.f;
+    input(h, st.in);
+    input(h, st.in2);
+    h.update(&.{@backingInt(st.op)});
+    switch (st.op) {
+        .blur => |b| h.update(std.mem.asBytes(&[2]f32{ b.x, b.y })),
+        .offset => |o| h.update(std.mem.asBytes(&[2]f32{ o.x, o.y })),
+        .flood => |c| h.update(&.{ c.r, c.g, c.b, c.a }),
+        .drop_shadow => |d| {
+            h.update(std.mem.asBytes(&[4]f32{ d.dx, d.dy, d.x, d.y }));
+            h.update(&.{ d.color.r, d.color.g, d.color.b, d.color.a });
+        },
+        .merge => |m| {
+            h.update(&.{m.len});
+            for (m.inputs[0..@min(m.len, DrawList.max_merge)]) |in| input(h, in);
+        },
+        .composite => |op| h.update(&.{@backingInt(op)}),
+    }
+}
+
 /// The clip stack while walking a list, as the renderer keeps it: the
 /// pixels a clip touches (its fractional edges' too) and its exact
 /// edges, so a clip moved within a pixel is a change.
 const Clips = struct {
     clip: Area,
     edges: Edges,
-    stack: [max_clips]struct { Area, Edges } = undefined,
+    /// Inside a filtered group: all it shows (a blur reaches past what
+    /// changed), what a change in it damages.
+    spread: ?Area = null,
+    stack: [max_clips]struct { Area, Edges, ?Area } = undefined,
     depth: usize = 0,
 
     fn init(screen: Area) Clips {
@@ -307,7 +342,7 @@ const Clips = struct {
         switch (cmd) {
             .push_clip => |rc| {
                 if (c.depth == max_clips) return error.UnbalancedClip;
-                c.stack[c.depth] = .{ c.clip, c.edges };
+                c.stack[c.depth] = .{ c.clip, c.edges, c.spread };
                 c.depth += 1;
                 c.edges = c.edges.cut(rc);
                 c.clip = c.edges.span(c.clip);
@@ -317,11 +352,12 @@ const Clips = struct {
                 const x0 = @round(g.rect.x);
                 const y0 = @round(g.rect.y);
                 try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.rect.x + g.rect.w) - x0, .h = @round(g.rect.y + g.rect.h) - y0 } });
+                if (g.filter.len > 0 and c.spread == null) c.spread = c.clip;
             },
             .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
-                c.clip, c.edges = c.stack[c.depth];
+                c.clip, c.edges, c.spread = c.stack[c.depth];
             },
             else => {},
         }
@@ -361,7 +397,7 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
         .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, c.synthetic, fonts),
         // A group changed (its opacity, its clip) changes all it draws.
         .push_group => |g| .around(g.rect),
-        .push_clip, .pop_clip, .pop_group => null,
+        .push_clip, .pop_clip, .pop_group, .end_mask => null,
     };
 }
 
@@ -725,6 +761,36 @@ test "a group damages its rect; a tracked one is remembered by its hash once its
     testing.allocator.free(segs);
     const r = (try t.next(testing.allocator, &.{}, 0, 100, 80, .{})).?;
     try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, r.bounds().?);
+}
+
+test "a change inside a filtered group damages all of it on screen; a mask or filter changed is a change" {
+    const screen: Area = .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 };
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 3, .y = 3 } } }};
+    const before = [_]Command{
+        .{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 80 } },
+        .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 60, .h = 40 }, .filter = &blur } },
+        .{ .rect = .{ .rect = .{ .x = 20, .y = 20, .w = 4, .h = 4 }, .color = white } },
+        .pop_group,
+        .pop_clip,
+    };
+    var after = before;
+    after[2].rect.color = .hex(0xff0000);
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 50, .y1 = 50 }, diff(&before, &after, screen, &.{}).?.bounds().?);
+    // Without a filter: only the rect.
+    var plain = before;
+    plain[1].push_group.filter = &.{};
+    var plain_after = plain;
+    plain_after[2].rect.color = .hex(0xff0000);
+    try testing.expectEqual(Area{ .x0 = 20, .y0 = 20, .x1 = 24, .y1 = 24 }, diff(&plain, &plain_after, screen, &.{}).?.bounds().?);
+    // Another blur, or a mask: the group changed.
+    const wider = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 4, .y = 3 } } }};
+    var other = before;
+    other[1].push_group.filter = &wider;
+    try testing.expect(diff(&before, &other, screen, &.{}) != null);
+    var masked = plain;
+    masked[1].push_group.mask = true;
+    try testing.expect(sum(masked[1]) != sum(plain[1]));
+    try testing.expectEqual(null, bounds(.end_mask, &.{}));
 }
 
 test "a hinted glyph's bounds cover every row it inks" {
