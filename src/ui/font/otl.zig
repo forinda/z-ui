@@ -174,12 +174,18 @@ pub const Lookup = struct {
     /// The work budget of applying `lookups` of `list` to `len` glyphs:
     /// real fonts try a handful of subtables and rules per glyph and
     /// lookup or subtable (Noto Sans Balinese's `dist`: 337 subtables);
-    /// a font built to make far more work stops there.
+    /// a font built to make far more work stops there. A lookup counts
+    /// the subtables its bytes can hold, at most `max_subtables`.
     pub fn budget(list: []const u8, lookups: []const u16, len: usize) u64 {
         var units: u64 = lookups.len;
-        for (lookups) |index| units += if (at(list, index)) |l| l.count else 0;
-        return 4096 + 64 * units * len;
+        for (lookups) |index| if (at(list, index)) |l| {
+            units += @min(l.count, (l.data.len -| 6) / 2, max_subtables);
+        };
+        return 4096 +| 64 *| units *| len;
     }
+
+    /// The most subtables of a lookup the budget counts.
+    pub const max_subtables = 512;
 
     /// Subtable `k` and its type, an extension (lookup type `ext`: 7 in
     /// GSUB, 9 in GPOS) seen through; null when unreadable.
@@ -490,4 +496,15 @@ pub fn sub(bytes: []const u8, base: usize, off: usize) ?[]const u8 {
 pub fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
     if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
     return std.mem.readInt(T, bytes[off..][0..@sizeOf(T)], .big);
+}
+
+const testing = std.testing;
+
+test "the work budget counts only the subtables a lookup's bytes can hold, at most max_subtables each" {
+    // A lookup list of one lookup at offset 4: type 1, flag 0, a count of
+    // 65535 subtables, and room for two offsets.
+    const list = [_]u8{ 0, 1, 0, 4, 0, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+    try testing.expectEqual(@as(u64, 4096 + 64 * (1 + 2) * 10), Lookup.budget(&list, &.{0}, 10));
+    // Huge lengths saturate rather than wrap.
+    try testing.expectEqual(std.math.maxInt(u64), Lookup.budget(&list, &.{0}, std.math.maxInt(usize)));
 }
