@@ -187,8 +187,8 @@ const Ctx = struct {
                 const inner: Clip = .{ .segs = segs, .t = t };
                 if (clip) |outer| {
                     const p: path.Path = .{ .segments = outer.segs, .paint = .{ .solid = .{ .r = 0, .g = 0, .b = 0 } }, .transform = outer.t };
-                    const box = path.bounds(p) orelse return;
                     try c.charge(outer.segs.len);
+                    const box = path.bounds(p) orelse return;
                     try c.list.add(c.a, .{ .push_group = .{ .rect = grown(box), .clip = p } });
                     try c.paint(child, t, inner, depth + 1);
                     try c.list.add(c.a, .pop_group);
@@ -715,5 +715,32 @@ test "degenerate gradients paint nothing, one stop or many; every fill counts it
     var c: Ctx = .{ .a = a, .f = undefined, .colr = &.{}, .fg = .{ .r = 0, .g = 0, .b = 0 }, .list = &list, .segments = max_segments };
     const segs = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 1, .y = 0 } }, .close };
     try testing.expectError(error.InvalidFont, c.fill(.{ .solid = .{ .r = 0, .g = 0, .b = 0 } }, .identity, .{ .segs = &segs, .t = .identity }));
+    try testing.expectEqual(0, list.commands.items.len);
+}
+
+test "a group clip counts its outline before its bounds are taken, so one with no bounds still counts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const gpa = testing.allocator;
+    const solid: test_font.Paint = .{ .solid = .{ .palette = 0 } };
+    const inner: test_font.Paint = .{ .glyph = .{ .glyph = 1, .paint = &solid } };
+    const table = try test_font.colrV1Table(gpa, &.{.{ .glyph = 5, .paint = .{ .glyph = .{ .glyph = 1, .paint = &inner } } }}, &.{});
+    defer gpa.free(table);
+    var t: test_font.TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = table }} };
+    defer t.deinit();
+    const data = try a.dupe(u8, try t.build(true));
+    const f = try a.create(Font);
+    f.* = try Font.parse(data);
+    const colr = f.tables.colr.?;
+    // Glyph 1's outline: n segments. The outer PaintGlyph and the inner
+    // one each charge n as they read it; the group clip charges n more.
+    var probe: Ctx = .{ .a = a, .f = f, .colr = colr, .fg = .{ .r = 0, .g = 0, .b = 0 }, .list = undefined };
+    const n = (try probe.outline(1)).len;
+    // A transform past f32's range: the outer clip has no bounds.
+    const huge: path.Transform = .{ .a = std.math.inf(f32) };
+    var list: DrawList = .{};
+    var c: Ctx = .{ .a = a, .f = f, .colr = colr, .fg = .{ .r = 0, .g = 0, .b = 0 }, .list = &list, .segments = max_segments - 2 * n };
+    try testing.expectError(error.InvalidFont, c.paint(rootOf(colr, 5).?, huge, null, 0));
     try testing.expectEqual(0, list.commands.items.len);
 }
