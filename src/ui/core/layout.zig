@@ -80,6 +80,7 @@
 
 const std = @import("std");
 const Rect = @import("../render/DrawList.zig").Rect;
+const Direction = @import("locale.zig").Direction;
 
 /// A node of a `Layout`; `none` is no node (the parent of a root).
 pub const Node = enum(u32) { none = std.math.maxInt(u32), _ };
@@ -293,6 +294,12 @@ pub const Style = struct {
 pub const Layout = struct {
     arena: std.mem.Allocator,
     nodes: std.ArrayList(Data) = .empty,
+    /// Right to left: the whole layout mirrored within `solve`'s bounds,
+    /// as CSS's `direction: rtl` lays out a flex row: rows run from the
+    /// right, `left` padding and `start` alignment are on the right, grid
+    /// columns count from the right. Columns still stack downward.
+    /// `Frame.direction` is the user's.
+    direction: Direction = .ltr,
 
     const Data = struct {
         style: Style,
@@ -386,6 +393,9 @@ pub const Layout = struct {
             l.grow(a);
         }
         l.place(.{ bounds.x, bounds.y });
+        if (l.direction == .rtl) for (l.nodes.items) |*d| {
+            d.pos[0] = 2 * bounds.x + bounds.w - d.pos[0] - d.size[0];
+        };
     }
 
     /// Asks each leaf with content its height at its solved width.
@@ -1005,6 +1015,28 @@ test "fixed children sit in a row after the padding, a gap apart" {
     try expectRect(&l, root, 0, 0, 300, 100);
     try expectRect(&l, a, 10, 5, 50, 20);
     try expectRect(&l, b, 64, 5, 60, 30);
+}
+
+test "right to left: rows run from the right, left padding and start alignment on the right, nested too" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var l: Layout = .init(arena.allocator());
+    l.direction = .rtl;
+    const root = try l.node(.none, .{ .width = .fixed(300), .height = .fixed(100), .padding = .{ .left = 10, .top = 5 }, .gap = 4 });
+    const a = try l.node(root, .{ .width = .fixed(50), .height = .fixed(20) });
+    const b = try l.node(root, .{ .width = .fixed(60), .height = .fixed(30), .padding = .{ .left = 7 } });
+    const c = try l.node(b, .{ .width = .fixed(20), .height = .fixed(10) });
+    const col = try l.node(root, .{ .dir = .column, .width = .fixed(40), .cross_align = .end });
+    const d = try l.node(col, .{ .width = .fixed(10), .height = .fixed(10) });
+    l.solve(.{ .x = 100, .y = 0, .w = 500, .h = 200 });
+    // The root at the bounds' right edge; children from its right, less its padding.
+    try expectRect(&l, root, 300, 0, 300, 100);
+    try expectRect(&l, a, 540, 5, 50, 20);
+    try expectRect(&l, b, 476, 5, 60, 30);
+    try expectRect(&l, c, 509, 5, 20, 10);
+    try expectRect(&l, col, 432, 5, 40, 10);
+    // End across a column: its left.
+    try expectRect(&l, d, 432, 5, 10, 10);
 }
 
 test "a column stacks its children" {

@@ -40,6 +40,9 @@ pub const Popup = struct {
     side: Side = .below,
     /// Space between it and `anchor`.
     gap: f32 = 0,
+    /// Aligned with the anchor's end instead (its right edge, below or
+    /// above it; its bottom, beside it): a right-to-left UI's popups.
+    end: bool = false,
     /// Takes the pointer and keyboard while open (a menu): a press
     /// outside the app closes it (`Place.done`). A tooltip takes none.
     grab: bool = false,

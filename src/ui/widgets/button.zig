@@ -51,6 +51,9 @@ pub const Options = struct {
     style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
+    /// An icon button's icon points a way (back, next): mirrored in a
+    /// right-to-left frame (`icon.Options.directional`).
+    directional: bool = false,
     kind: Kind = .normal,
     variant: Variant = .filled,
     /// Shown, but takes no clicks, keys or focus.
@@ -80,7 +83,7 @@ pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
-    try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg });
+    try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg, .directional = opts.directional });
     return pressed;
 }
 
