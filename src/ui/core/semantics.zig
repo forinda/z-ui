@@ -61,6 +61,9 @@ pub const Role = enum {
     slider,
     /// How far along a task is.
     progressbar,
+    /// A part of the window people move between (WAI-ARIA's `region`
+    /// landmark), named: a dock area holding a panel.
+    region,
     /// A row of tabs; its children are `tab`s.
     tab_list,
     /// One tab: `selected` when it is the one shown; it `controls` the
