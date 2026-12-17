@@ -424,6 +424,7 @@ test {
     _ = @import("media/pdf/syntax.zig");
     _ = @import("media/pdf/filters.zig");
     _ = @import("media/pdf/File.zig");
+    _ = @import("media/pdf/crypt.zig");
     _ = @import("media/pdf/encodings.zig");
     _ = @import("media/pdf/cmap.zig");
     _ = @import("media/pdf/font.zig");

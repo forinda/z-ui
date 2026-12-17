@@ -1,0 +1,11 @@
+aes128.pdf, aes256.pdf: one-page PDFs encrypted with the Standard security
+handler and an empty user password, revision 4 (AESV2) and revision 6
+(AESV3), written by make_encrypted.py (Python 3 with the `cryptography`
+package, an implementation independent of zui's):
+
+    python3 make_encrypted.py aes128.pdf aes256.pdf
+
+Both checked with poppler (pdfinfo, pdftoppm). The page says "Secret page"
+in Helvetica over a blue rectangle; the Info dictionary's Title is
+"Encrypted R4" / "Encrypted R6". Random IVs and keys: each run writes
+different bytes.

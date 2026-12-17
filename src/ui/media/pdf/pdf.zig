@@ -425,6 +425,21 @@ test "a page's text, in reading order: lines top down, spans left to right" {
     try testing.expectEqualStrings("Hello World\nNext", text);
 }
 
+test "#451: encrypted with AES-128 and AES-256, the empty user password opens them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // Written by testdata/pdf/make_encrypted.py and opened by poppler.
+    for ([_][]const u8{ @embedFile("../testdata/pdf/aes128.pdf"), @embedFile("../testdata/pdf/aes256.pdf") }, [_][]const u8{ "Encrypted R4", "Encrypted R6" }) |bytes, title| {
+        var d = try Document.open(testing.allocator, bytes, .{});
+        defer d.deinit();
+        var p = try d.page(testing.allocator, 0);
+        defer p.deinit();
+        try testing.expectEqualStrings("Secret page", try p.text(arena.allocator()));
+        const info = (try d.file.dictOf(d.file.trailer.get("Info"))).?;
+        try testing.expectEqualStrings(title, info.get("Title").?.string);
+    }
+}
+
 const ListSink = struct {
     list: *DrawList,
     pub fn add(s: ListSink, c: DrawList.Command) !void {
