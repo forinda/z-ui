@@ -90,6 +90,7 @@ pub const Bench = struct {
         try b.rankPaths();
         try b.layoutRows();
         try b.images();
+        try b.grids();
     }
 
     fn wants(b: *const Bench, area: Area, name: []const u8) bool {
@@ -246,6 +247,36 @@ pub const Bench = struct {
         try b.measure(.layout, "layout_rows", &counting, &op);
     }
 
+    /// A terminal's full-window grid of cells (#748), every cell drawn:
+    /// built, and rendered at 1080p, at 1080p on a scale 2 screen (4K
+    /// pixels, glyphs twice the size) and at 4K, on every core and on one.
+    fn grids(b: *Bench) !void {
+        const sizes = .{
+            .{ "grid_1080p", 1920, 1080, 1, null },
+            .{ "grid_1080p_2x", 1920, 1080, 2, null },
+            .{ "grid_4k", 3840, 2160, 1, null },
+            .{ "grid_4k_1t", 3840, 2160, 1, 1 },
+        };
+        inline for (sizes) |z| {
+            const build_name = "build_" ++ z[0];
+            const render_name = "render_" ++ z[0];
+            const builds = comptime !std.mem.endsWith(u8, z[0], "_1t") and !std.mem.endsWith(u8, z[0], "_2x");
+            if ((builds and b.wants(.build, build_name)) or b.wants(.render, render_name)) {
+                var counting: Counting = .{ .child = b.gpa };
+                const gpa = counting.allocator();
+                var s: Screen(Grid) = undefined;
+                try s.init(gpa, b.io, if (b.tiny) 160 else z[1], if (b.tiny) 90 else z[2], z[3], .{});
+                defer s.deinit();
+                s.ui.render_threads.count = z[4];
+                try s.app.register(&s.ui);
+                try s.build();
+                if (builds) try b.measure(.build, build_name, &counting, &BuildOp(Grid){ .s = &s });
+                try s.build();
+                try b.measure(.render, render_name, &counting, &RenderOp(Grid){ .s = &s });
+            }
+        }
+    }
+
     fn images(b: *Bench) !void {
         var counting: Counting = .{ .child = b.gpa };
         const gpa = counting.allocator();
@@ -370,6 +401,75 @@ fn Drawing(comptime Doc: type) type {
         }
     };
 }
+
+/// A terminal's screen: monospace cells filling the window, as a full
+/// screen program (htop, a pager scrolling) redraws them every frame.
+/// Each frame's cells differ from the last's: their characters, colors
+/// (16 named, 256 indexed and true colors), a background on about one
+/// cell in four, every eighth bold, a few wide (two cells).
+const Grid = struct {
+    regular: zui.Font = undefined,
+    bold: zui.Font = undefined,
+    ids: [2]u16 = .{ 0, 0 },
+    /// Glyphs of printable ASCII and a few box drawing characters.
+    glyphs: [2][chars.len]u16 = undefined,
+    frame: u32 = 0,
+
+    const chars: [95 + box.len]u21 = blk: {
+        var a: [95 + box.len]u21 = undefined;
+        for (0..95) |k| a[k] = 32 + k;
+        for (box, 95..) |cp, k| a[k] = cp;
+        break :blk a;
+    };
+    const box = [_]u21{ 0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518, 0x2588 };
+    const size = 14;
+
+    fn register(g: *Grid, ui: *zui.Ui) !void {
+        g.regular = try zui.Font.parse(zui.fonts.mono);
+        g.bold = try zui.Font.parse(zui.fonts.mono_bold);
+        g.ids = .{ try ui.glyphs.addFont(g.regular), try ui.glyphs.addFont(g.bold) };
+        for ([_]*const zui.Font{ &g.regular, &g.bold }, 0..) |font, k| {
+            for (chars, 0..) |cp, i| g.glyphs[k][i] = font.glyphIndex(cp);
+        }
+    }
+
+    fn color(h: u64) zui.Color {
+        const c: u8 = @truncate(h);
+        return switch (h >> 8 & 3) {
+            // 16 named, as a terminal's palette.
+            0 => .{ .r = if (c & 1 != 0) 205 else 30, .g = if (c & 2 != 0) 205 else 30, .b = if (c & 4 != 0) 205 else 30 },
+            // 256 indexed: the 6×6×6 cube.
+            1 => .{ .r = (c % 6) * 51, .g = (c / 6 % 6) * 51, .b = (c / 36 % 6) * 51 },
+            else => .{ .r = @truncate(h >> 16), .g = @truncate(h >> 24), .b = @truncate(h >> 32) },
+        };
+    }
+
+    pub fn build(g: *Grid, f: *zui.Ui.Frame) !void {
+        g.frame +%= 1;
+        const px = size * f.scale;
+        const cell_w = @round(px * 0.6);
+        const cell_h = @ceil(zui.text.lineMetrics(&g.regular, px).height);
+        const ascent = @round(zui.text.lineMetrics(&g.regular, px).ascent);
+        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 24, .g = 24, .b = 24 } } });
+        const cols: usize = @intFromFloat(@floor(f.width / cell_w));
+        const rows: usize = @intFromFloat(@floor(f.height / cell_h));
+        for (0..rows) |r| {
+            var c: usize = 0;
+            while (c < cols) : (c += 1) {
+                const h = std.hash.Wyhash.hash(g.frame, std.mem.asBytes(&[2]usize{ r, c }));
+                const wide = h % 97 == 0 and c + 1 < cols;
+                const w: f32 = if (wide) 2 * cell_w else cell_w;
+                const x = @as(f32, @floatFromInt(c)) * cell_w;
+                const y = @as(f32, @floatFromInt(r)) * cell_h;
+                if (h >> 40 & 3 == 0) try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = cell_h }, .color = color(h >> 13) } });
+                const bold: usize = @intFromBool(h >> 42 & 7 == 0);
+                const i = if (wide) chars.len - 1 else (h >> 45) % (chars.len - box.len);
+                try f.add(.{ .glyph = .{ .font = g.ids[bold], .glyph = g.glyphs[bold][i], .size = px, .x = x, .y = y + ascent, .color = color(h >> 3) } });
+                if (wide) c += 1;
+            }
+        }
+    }
+};
 
 /// An app drawing an image at a quarter of its size.
 const Picture = struct {
