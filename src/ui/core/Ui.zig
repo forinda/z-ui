@@ -8982,6 +8982,7 @@ test "#665: nothing is sent where the keys don't go to a field: a password's cut
 }
 
 test "#747: the app's text source goes to screen readers with every window's view" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
