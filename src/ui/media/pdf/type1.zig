@@ -99,7 +99,8 @@ pub const Type1 = struct {
                 len_iv = std.fmt.parseInt(i64, tk.next() orelse break, 10) catch 4;
             } else if (std.mem.eql(u8, tok, "/Subrs")) {
                 const n = std.fmt.parseInt(usize, tk.next() orelse break, 10) catch continue;
-                if (n > max_subrs) return error.Malformed;
+                // One array: repeats would add up past the cap.
+                if (n > max_subrs or mode != .none) return error.Malformed;
                 try subrs.appendNTimes(a, "", n);
                 mode = .subrs;
             } else if (std.mem.eql(u8, tok, "/CharStrings")) {
@@ -764,6 +765,23 @@ test "broken programs and hostile charstrings: an error or a partial outline, ne
     const a = arena.allocator();
     try testing.expectError(error.Malformed, Type1.parse(a, "no encrypted part"));
     try testing.expectError(error.Malformed, Type1.parse(a, "eexec\nab"));
+    // A second Subrs array: refused, so repeats can't add up past max_subrs.
+    {
+        var priv: std.ArrayList(u8) = .empty;
+        try priv.appendSlice(a, "abcd/Subrs 4 array /Subrs 4 array /CharStrings 1 dict dup begin\n");
+        const cs = try charstring(a, &.{ 0, 250, op.hsbw, op.endchar });
+        try priv.print(a, "/A {d} RD ", .{cs.len});
+        try priv.appendSlice(a, cs);
+        try priv.appendSlice(a, " ND\nend\n");
+        const enc = try a.alloc(u8, priv.items.len);
+        encrypt(55665, priv.items, enc);
+        const two = try std.mem.concat(a, u8, &.{ "currentfile eexec\n", enc });
+        try testing.expectError(error.Malformed, Type1.parse(a, two));
+        // One array reads.
+        const one = try std.mem.replaceOwned(u8, a, priv.items, "/Subrs 4 array /Subrs 4 array", "/Subrs 4 array               ");
+        encrypt(55665, one, enc);
+        _ = try Type1.parse(a, try std.mem.concat(a, u8, &.{ "currentfile eexec\n", enc }));
+    }
     // A subroutine calling itself, a seac inside a seac, a callsubr out of
     // range, a stack overflow, a count past the stack.
     const subrs = [_][]const i32{&.{ 0, op.callsubr }};
