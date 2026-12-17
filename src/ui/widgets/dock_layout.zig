@@ -25,7 +25,19 @@
 //!
 //! Every drag has a command (`DockLayout.command`, for the app's
 //! shortcuts): `focus` the stack beside the focused one, `split` its
-//! panel into a new stack on a side, `join` it to the stack beside.
+//! panel into a new stack on a side, `join` it to the stack beside,
+//! `detach` it.
+//!
+//! A tab let go outside the window takes its panel out of the layout
+//! (`DockLayout.detached`, #232): the app opens a window for it, with a
+//! layout of its own, and `dockBack` puts it back where it was. The app
+//! saves its windows with `writeWindows` and reads them back with
+//! `parseWindows`.
+// ponytail: the new window isn't moved with the pointer while the
+// button is still held (Wayland's `xdg_toplevel.move` from the press),
+// and a tab dropped onto another window's stacks isn't taken there:
+// both need drags across windows (our own kind over `wl_data_device`).
+// A tab let go outside its window is the way out and the way back.
 //!
 //! See: https://code.visualstudio.com/docs/getstarted/userinterface#_editor-groups,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tabs/
@@ -87,7 +99,23 @@ pub const Command = union(enum) {
     split: Side,
     /// Its panel shown into the stack on that side.
     join: Side,
+    /// Its panel shown out of the layout, into a window of its own
+    /// (`DockLayout.detached`, #232).
+    detach,
 };
+
+/// Where a detached panel came from: what `dockBack` puts it back by.
+pub const Home = struct {
+    panel: u16,
+    /// A panel of the stack it was in, to join; none when it was alone.
+    with: ?u16 = null,
+    /// Alone: a panel of the pane beside it, and its side of that pane.
+    beside: ?u16 = null,
+    side: Side = .right,
+};
+
+/// Homes kept, at most: the oldest goes first.
+pub const max_homes = 16;
 
 pub const Error = error{
     /// No room: `max_nodes`, `max_kids` or `max_tabs`.
@@ -107,6 +135,15 @@ pub const DockLayout = struct {
     /// Set by the app (its shortcuts): done by `beginDockLayout` on the
     /// stack that has the focus, then cleared.
     command: ?Command = null,
+    /// A panel shown out of the layout this frame (#232): its tab dropped
+    /// outside the window, or `.detach`. It is no longer in the layout;
+    /// the app opens a window for it (a layout of its own,
+    /// `DockLayout.init(&.{p})`), or puts it back (`dockBack`), and sets
+    /// this back to null.
+    detached: ?u16 = null,
+    /// Where detached panels came from, newest last.
+    homes: [max_homes]Home = undefined,
+    n_homes: u8 = 0,
 
     /// One stack of `panels` (past `max_tabs` left out).
     pub fn init(panels: []const u16) DockLayout {
@@ -147,6 +184,60 @@ pub const DockLayout = struct {
             }
         }
         return out[0..n];
+    }
+
+    /// Takes panel `panel` out of the layout, keeping where it was (a
+    /// `Home`) for `dockBack`, and sets `detached`.
+    pub fn detach(l: *DockLayout, panel: u16) void {
+        const s = l.stackOf(panel) orelse return;
+        var h: Home = .{ .panel = panel };
+        const n = &l.nodes[s];
+        if (n.n_tabs > 1) {
+            const k = std.mem.indexOfScalar(u16, n.panels(), panel).?;
+            h.with = n.tabs[if (k == 0) 1 else 0];
+        } else if (n.parent != none) {
+            const q = &l.nodes[n.parent];
+            const k = std.mem.indexOfScalar(u8, q.kids[0..q.n_kids], s).?;
+            // The pane after it (it went before it), else the one before.
+            const after = k + 1 < q.n_kids;
+            var b = q.kids[if (after) k + 1 else k - 1];
+            while (l.nodes[b].kind == .split) b = l.nodes[b].kids[0];
+            h.beside = l.nodes[b].tabs[0];
+            h.side = switch (q.dir) {
+                .row => if (after) .left else .right,
+                .column => if (after) .top else .bottom,
+            };
+        }
+        l.close(panel);
+        if (l.n_homes == max_homes) {
+            std.mem.copyForwards(Home, l.homes[0 .. max_homes - 1], l.homes[1..max_homes]);
+            l.n_homes -= 1;
+        }
+        for (l.homes[0..l.n_homes], 0..) |old, k| if (old.panel == panel) {
+            std.mem.copyForwards(Home, l.homes[k .. l.n_homes - 1], l.homes[k + 1 .. l.n_homes]);
+            l.n_homes -= 1;
+            break;
+        };
+        l.homes[l.n_homes] = h;
+        l.n_homes += 1;
+        l.detached = panel;
+    }
+
+    /// Puts panel `panel` back where it was detached from, if that place
+    /// is still there: into the stack of the panel it was with, or beside
+    /// the pane it was beside; else at the layout's right.
+    pub fn dockBack(l: *DockLayout, panel: u16) Error!void {
+        var h: Home = .{ .panel = panel };
+        for (l.homes[0..l.n_homes], 0..) |old, k| if (old.panel == panel) {
+            h = old;
+            std.mem.copyForwards(Home, l.homes[k .. l.n_homes - 1], l.homes[k + 1 .. l.n_homes]);
+            l.n_homes -= 1;
+            break;
+        };
+        if (h.with) |w| if (l.stackOf(w)) |s| return l.dock(panel, s, .center);
+        if (h.beside) |b| if (l.stackOf(b)) |s| return l.dock(panel, s, h.side);
+        if (l.nodes[l.root].kind == .stack and l.nodes[l.root].n_tabs == 0) return l.dock(panel, l.root, .center);
+        return l.dock(panel, l.root, .right);
     }
 
     /// Closes panel `panel`: its stack, emptied, goes.
@@ -330,23 +421,64 @@ pub const DockLayout = struct {
     pub fn parse(text: []const u8, panels: []const Panel) ParseError!DockLayout {
         if (text.len > max_text) return error.TooLong;
         var p: Parser = .{ .src = text, .panels = panels };
-        var l: DockLayout = .{};
-        l.root = try p.node(&l, none);
-        p.skip();
-        if (p.at != text.len) return error.Malformed;
-        // Stacks emptied by dropped ids go, deepest first: a collapse
-        // never frees a node still to be looked at but its own parent.
-        var again = true;
-        while (again) {
-            again = false;
-            for (&l.nodes, 0..) |*n, i| if (n.used and n.kind == .stack and n.n_tabs == 0 and i != l.root) {
-                l.collapse(@intCast(i));
-                again = true;
-            };
-        }
+        const l = try p.layout();
+        if (p.peek() != null) return error.Malformed;
         return l;
     }
 };
+
+/// A detached window (#232): its layout and size, logical pixels.
+pub const Detached = struct {
+    layout: DockLayout,
+    width: i32 = 640,
+    height: i32 = 480,
+};
+
+/// Writes the main layout and the detached windows' after it:
+/// `(stack 0 a) (window 640 480 (stack 0 b))`.
+pub fn writeWindows(main: *const DockLayout, detached: []const Detached, panels: []const Panel, w: *std.Io.Writer) (std.Io.Writer.Error || error{InvalidId})!void {
+    try main.write(panels, w);
+    for (detached) |d| {
+        try w.print(" (window {d} {d} ", .{ d.width, d.height });
+        try d.layout.write(panels, w);
+        try w.writeByte(')');
+    }
+}
+
+/// What `parseWindows` read: the main layout, and how many detached
+/// windows it put in `out`.
+pub const Windows = struct { main: DockLayout, count: usize = 0 };
+
+/// Reads what `writeWindows` wrote, as `DockLayout.parse` reads a
+/// layout; a panel already in the main layout or an earlier window is
+/// dropped from a later one, a window left with no panel isn't kept,
+/// sizes are kept within 1 to 16384. More windows than `out` holds:
+/// `error.Malformed`.
+pub fn parseWindows(text: []const u8, panels: []const Panel, out: []Detached) ParseError!Windows {
+    if (text.len > max_text) return error.TooLong;
+    var p: Parser = .{ .src = text, .panels = panels };
+    var r: Windows = .{ .main = try p.layout() };
+    while (p.peek() != null) {
+        try p.expect('(');
+        if (!std.mem.eql(u8, try p.word(), "window")) return error.Malformed;
+        const width = std.fmt.parseInt(i32, try p.word(), 10) catch return error.Malformed;
+        const height = std.fmt.parseInt(i32, try p.word(), 10) catch return error.Malformed;
+        var l = try p.layout();
+        try p.expect(')');
+        for (0..panels.len) |i| {
+            const panel: u16 = @intCast(i);
+            if (l.stackOf(panel) == null) continue;
+            var seen = r.main.stackOf(panel) != null;
+            for (out[0..r.count]) |d| seen = seen or d.layout.stackOf(panel) != null;
+            if (seen) l.close(panel);
+        }
+        if (l.nodes[l.root].kind == .stack and l.nodes[l.root].n_tabs == 0) continue;
+        if (r.count == out.len) return error.Malformed;
+        out[r.count] = .{ .layout = l, .width = std.math.clamp(width, 1, 16384), .height = std.math.clamp(height, 1, 16384) };
+        r.count += 1;
+    }
+    return r;
+}
 
 /// Whether `id` can be written: printable ASCII, no space or parentheses.
 fn validId(id: []const u8) bool {
@@ -383,6 +515,22 @@ const Parser = struct {
         }
         if (p.at == start) return error.Malformed;
         return p.src[start..p.at];
+    }
+
+    /// A layout: its tree, then stacks emptied by dropped ids gone.
+    fn layout(p: *Parser) ParseError!DockLayout {
+        var l: DockLayout = .{};
+        l.root = try p.node(&l, none);
+        // A collapse frees only the stack and the splits it empties.
+        var again = true;
+        while (again) {
+            again = false;
+            for (&l.nodes, 0..) |*n, i| if (n.used and n.kind == .stack and n.n_tabs == 0 and i != l.root) {
+                l.collapse(@intCast(i));
+                again = true;
+            };
+        }
+        return l;
     }
 
     fn node(p: *Parser, l: *DockLayout, parent: u8) ParseError!u8 {
@@ -653,6 +801,7 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
                     l.dock(p, b, .center) catch {};
                     st.hand = l.stackOf(p);
                 },
+                .detach => if (!panels[p].pinned) l.detach(p),
             }
         };
     }
@@ -708,6 +857,15 @@ pub fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     if (t.tab >= node.n_tabs) return;
     const panel = node.tabs[@intCast(t.tab)];
     if (v.panels[panel].pinned) return;
+    // Let go outside the window: out of the layout, into a window of
+    // its own (Wayland's implicit grab still sends where).
+    for (f.events) |ev| if (ev == .pointer_button and ev.pointer_button.button == .left and !ev.pointer_button.pressed) {
+        const b = ev.pointer_button;
+        if (b.x < 0 or b.y < 0 or b.x >= f.width or b.y >= f.height) {
+            l.detach(panel);
+            return;
+        }
+    };
     const d = f.dropTarget(v.rect, &.{tabs.tab_kind}) orelse return;
     const where = zone(v, d.at.x, d.at.y) orelse return;
     // Where it is now: nothing to show.
@@ -1212,4 +1370,196 @@ test "golden: a dock layout with a tab dragged over a stack's edge, dark and lig
         s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 740, .y = 300 } });
         try s.frame();
     }
+}
+
+test "#232: a panel detached leaves the layout and docks back where it was: with its stack's panel, or beside its pane" {
+    var l: DockLayout = .init(&.{1});
+    try l.dock(0, l.root, .left);
+    try l.dock(3, l.stackOf(1).?, .bottom);
+    try expectText(&l, "(row 1 (stack 0 files) 1 (column 1 (stack 0 a.zig) 1 (stack 0 terminal)))");
+    l.detach(1);
+    try testing.expectEqual(1, l.detached);
+    try testing.expectEqual(null, l.stackOf(1));
+    try l.dockBack(1); // its stack is gone with it: beside the pane it was by
+    try expectText(&l, "(row 1 (stack 0 files) 1 (column 1 (stack 0 a.zig) 1 (stack 0 terminal)))");
+    try l.dock(2, l.stackOf(1).?, .center);
+    l.detach(2);
+    try l.dockBack(2); // with a.zig again
+    try expectText(&l, "(row 1 (stack 0 files) 1 (column 1 (stack 1 a.zig b.zig) 1 (stack 0 terminal)))");
+    l.detach(3);
+    try l.dockBack(3); // below the column's first pane
+    try expectText(&l, "(row 1 (stack 0 files) 1 (column 1 (stack 1 a.zig b.zig) 1 (stack 0 terminal)))");
+    // Its place gone meanwhile: at the right.
+    l.detach(0);
+    l.close(1);
+    l.close(2);
+    try l.dockBack(0);
+    try expectText(&l, "(row 1 (stack 0 terminal) 1 (stack 0 files))");
+    // The last panel out and back: the empty layout takes it.
+    var one: DockLayout = .init(&.{1});
+    one.detach(1);
+    try expectText(&one, "(stack 0)");
+    try one.dockBack(1);
+    try expectText(&one, "(stack 0 a.zig)");
+    // Before the pane beside it in a row: back on its left.
+    var row: DockLayout = .init(&.{1});
+    try row.dock(0, row.root, .left);
+    row.detach(0);
+    try row.dockBack(0);
+    try expectText(&row, "(row 1 (stack 0 files) 1 (stack 0 a.zig))");
+    // Detached twice: one home, the newest.
+    row.detach(0);
+    try row.dock(0, row.root, .center);
+    row.detach(0);
+    try testing.expectEqual(1, row.n_homes);
+    // Past `max_homes`, the oldest go.
+    var ids: [max_homes + 4]u16 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    var lots: DockLayout = .init(&ids);
+    for (ids) |id| lots.detach(id);
+    try testing.expectEqual(max_homes, lots.n_homes);
+    try testing.expectEqual(4, lots.homes[0].panel);
+    // Homes are kept for the newest `max_homes`.
+    var many: DockLayout = .init(&.{ 0, 1 });
+    for (0..max_homes + 4) |_| {
+        many.detach(1);
+        try many.dockBack(1);
+    }
+    try testing.expectEqual(0, many.n_homes);
+}
+
+test "#232: detached windows written and read back with the layout; panels in two places, and empty windows, dropped" {
+    var main: DockLayout = .init(&.{ 0, 1 });
+    var wins = [_]Detached{ .{ .layout = .init(&.{2}), .width = 500, .height = 300 }, .{ .layout = .init(&.{3}) } };
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeWindows(&main, &wins, &test_panels, &w);
+    try testing.expectEqualStrings("(stack 1 files a.zig) (window 500 300 (stack 0 b.zig)) (window 640 480 (stack 0 terminal))", w.buffered());
+    var out: [4]Detached = undefined;
+    const r = try parseWindows(w.buffered(), &test_panels, &out);
+    try testing.expectEqual(2, r.count);
+    try testing.expectEqual(500, out[0].width);
+    try testing.expectEqual(0, out[0].layout.stackOf(2).?);
+    _ = out[1].layout.stackOf(3).?;
+    try testing.expectEqual(0, r.main.stackOf(0).?);
+    const d = try parseWindows("(stack 0 files) (window 0 99999 (stack 0 files b.zig)) (window 10 10 (stack 0 gone b.zig))", &test_panels, &out);
+    try testing.expectEqual(1, d.count);
+    try testing.expectEqual(1, out[0].width);
+    try testing.expectEqual(16384, out[0].height);
+    try testing.expectEqual(null, out[0].layout.stackOf(0));
+    for ([_][]const u8{ "(stack 0) (window 1 1)", "(stack 0) (win 1 1 (stack 0))", "(stack 0) (window x 1 (stack 0 a.zig))", "(stack 0) window" }) |bad| {
+        try testing.expectError(error.Malformed, parseWindows(bad, &test_panels, &out));
+    }
+    var small: [1]Detached = undefined;
+    try testing.expectError(error.Malformed, parseWindows("(stack 0) (window 1 1 (stack 0 a.zig)) (window 1 1 (stack 0 b.zig))", &test_panels, &small));
+}
+
+test "#232: a tab let go outside the window, or the detach command, shows its panel out of the layout" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    try s.dragTab("b.zig", 900, 300, false);
+    try testing.expectEqual(2, s.l.detached);
+    try testing.expectEqual(null, s.l.stackOf(2));
+    s.l.detached = null;
+    s.t.ui.input.focused = s.node(.button, "files").?.id;
+    s.l.command = .detach;
+    try s.frame();
+    try testing.expectEqual(0, s.l.detached);
+    try testing.expectEqualStrings("(stack 0 a.zig)", try s.layoutText());
+    // Pinned: stays.
+    s.l.detached = null;
+    s.panels[1].pinned = true;
+    try s.dragTab("a.zig", -50, 300, false);
+    try testing.expectEqual(null, s.l.detached);
+}
+
+const TwoLayouts = struct {
+    panels: [4]Panel = test_panels,
+    main: DockLayout = undefined,
+    other: ?struct { id: Ui.WindowId, layout: DockLayout } = null,
+
+    fn build(app: *TwoLayouts, f: *Ui.Frame) !void {
+        const mine = f.window_id == .main;
+        if (!mine and (app.other == null or app.other.?.id != f.window_id)) return;
+        const l = if (mine) &app.main else &app.other.?.layout;
+        var v = try beginDockLayout(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, l, &app.panels, .{ .min = 20 });
+        while (try v.next()) |_| {}
+        try endDockLayout(f, &v);
+        const p = l.detached orelse return;
+        l.detached = null;
+        if (mine) {
+            // Out of the main window: a window of its own.
+            const id = try f.openWindow(.{ .title = app.panels[p].title, .width = 300, .height = 200 });
+            app.other = .{ .id = id, .layout = .init(&.{p}) };
+        } else {
+            // Out of the detached one: back home, its window closed.
+            try app.main.dockBack(p);
+            if (l.nodes[l.root].n_tabs == 0) f.closeWindow();
+        }
+    }
+};
+
+test "#232: on headless windows, a tab dragged out opens a window holding it; dragged out of that one, it docks back and the window closes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t_faces: t_ui.TestUi = undefined;
+    try t_faces.init();
+    defer t_faces.deinit();
+    ui.faces = t_faces.ui.faces;
+    _ = try ui.glyphs.addFont(t_faces.sans);
+    var app: TwoLayouts = .{};
+    app.main = .init(&.{ 1, 2 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    // b.zig's tab, held and taken out past the window's right edge.
+    const tab = for (ui.semantics) |n| {
+        if (n.role == .tab and std.mem.eql(u8, n.label, "b.zig")) break n.bounds;
+    } else return error.TestUnexpectedResult;
+    const steps = [_][2]f32{ .{ tab.x + tab.w / 2, tab.y + tab.h / 2 }, .{ tab.x + tab.w / 2 + 30, tab.y + 20 }, .{ 450, 150 } };
+    w.inject(.{ .pointer_motion = .{ .x = steps[0][0], .y = steps[0][1] } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = steps[0][0], .y = steps[0][1] } });
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    for (steps[1..]) |p| {
+        w.inject(.{ .pointer_motion = .{ .x = p[0], .y = p[1] } });
+        w.advance(100);
+        try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    }
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 450, .y = 150 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    const other = app.other orelse return error.TestUnexpectedResult;
+    try testing.expect(ui.windows.isOpen(other.id));
+    try testing.expectEqual(null, app.main.stackOf(2));
+    try testing.expectEqual(0, other.layout.stackOf(2).?);
+    const o = ui.platformWindow(Headless, other.id).?;
+    try testing.expectEqualStrings("b.zig", o.title());
+    // In the new window: its tab out past its left edge.
+    // The other window's tree isn't `ui.semantics` (the main one's): its
+    // strip is at its top left, its one tab first.
+    const a: Rect = .{ .x = 0, .y = 0, .w = 60, .h = 28 };
+    const path = [_][2]f32{ .{ a.x + 20, a.y + 14 }, .{ a.x + 50, a.y + 40 }, .{ -40, 100 } };
+    o.inject(.{ .pointer_motion = .{ .x = path[0][0], .y = path[0][1] } });
+    o.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = path[0][0], .y = path[0][1] } });
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    for (path[1..]) |p| {
+        o.inject(.{ .pointer_motion = .{ .x = p[0], .y = p[1] } });
+        w.advance(100);
+        try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    }
+    o.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = -40, .y = 100 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    try testing.expectEqual(app.main.stackOf(1), app.main.stackOf(2)); // with a.zig again
+    try testing.expect(!ui.windows.isOpen(other.id));
 }
