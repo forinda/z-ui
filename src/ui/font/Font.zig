@@ -19,6 +19,7 @@ const std = @import("std");
 const Cff = @import("cff.zig").Cff;
 const Quadratics = @import("cff.zig").Quadratics;
 const color = @import("color.zig");
+const variations = @import("variations.zig");
 
 const Font = @This();
 
@@ -54,6 +55,12 @@ hmtx: []const u8,
 cmap: Cmap,
 /// Tables later stages read; null when absent.
 tables: Tables,
+/// The instance drawn, for a variable font (`instance`): normalized
+/// coordinates per axis, all zero for the default.
+coords: variations.Coords = @splat(0),
+/// Whether `coords` are other than the default's: outlines, advances and
+/// metrics vary.
+varied: bool = false,
 
 /// post.underlinePosition (the underline's top from the baseline,
 /// negative below it) and post.underlineThickness, in design units.
@@ -79,6 +86,13 @@ pub const Tables = struct {
     cpal: ?[]const u8 = null,
     cbdt: ?[]const u8 = null,
     cblc: ?[]const u8 = null,
+    /// Variations (`variations.zig`): axes, their maps, outline deltas,
+    /// advance and metric deltas.
+    fvar: ?[]const u8 = null,
+    avar: ?[]const u8 = null,
+    gvar: ?[]const u8 = null,
+    hvar: ?[]const u8 = null,
+    mvar: ?[]const u8 = null,
 };
 
 /// The chosen Unicode cmap subtable, already validated to fit its table.
@@ -202,8 +216,64 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
             .cpal = findTable(data, dir, "CPAL"),
             .cbdt = findTable(data, dir, "CBDT"),
             .cblc = findTable(data, dir, "CBLC"),
+            .fvar = findTable(data, dir, "fvar"),
+            .avar = findTable(data, dir, "avar"),
+            .gvar = findTable(data, dir, "gvar"),
+            .hvar = findTable(data, dir, "HVAR"),
+            .mvar = findTable(data, dir, "MVAR"),
         },
     };
+}
+
+/// A variable font's axis (`fvar`).
+pub const Axis = variations.Axis;
+/// A value for one of its axes, in user units (wght 700).
+pub const Setting = variations.Setting;
+
+/// How many axes the font varies along (0: not a variable font).
+pub fn axisCount(f: *const Font) u16 {
+    return if (f.tables.fvar) |t| variations.axisCount(t) else 0;
+}
+
+/// Axis `i`: its tag, range and default; null past the last or for an
+/// axis that isn't one.
+pub fn axis(f: *const Font, i: u16) ?Axis {
+    return variations.axis(f.tables.fvar orelse return null, i);
+}
+
+/// The font drawn at `settings` (axes not named at their default;
+/// values clamped to their axis, unknown tags ignored): outlines (glyf
+/// through gvar, CFF2 through blend), advances (HVAR) and line metrics
+/// (MVAR) follow. A Font of its own, sharing the data: register it in
+/// the glyph cache as another font, so its glyphs are cached apart. Of
+/// a font that isn't variable, the font as it is.
+pub fn instance(f: *const Font, settings: []const Setting) Font {
+    var v = f.*;
+    const fvar = f.tables.fvar orelse return v;
+    v.coords = variations.normalize(fvar, f.tables.avar, settings);
+    v.varied = !std.mem.allEqual(i16, &v.coords, 0);
+    // MVAR's deltas move the metrics from the default's: the old
+    // instance's taken off first.
+    if (f.tables.mvar) |m| {
+        const metric = struct {
+            fn moved(value: i16, t: []const u8, old: *const variations.Coords, new: *const variations.Coords, tag: *const [4]u8) i16 {
+                const d = variations.metricDelta(t, new, tag) - variations.metricDelta(t, old, tag);
+                return @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(value)) + d), -32768, 32767));
+            }
+        }.moved;
+        v.ascender = metric(f.ascender, m, &f.coords, &v.coords, "hasc");
+        v.descender = metric(f.descender, m, &f.coords, &v.coords, "hdsc");
+        v.line_gap = metric(f.line_gap, m, &f.coords, &v.coords, "hlgp");
+        if (f.underline) |u| v.underline = .{
+            .position = metric(u.position, m, &f.coords, &v.coords, "undo"),
+            .thickness = metric(u.thickness, m, &f.coords, &v.coords, "unds"),
+        };
+        if (f.x_height) |x| {
+            const d = variations.metricDelta(m, &v.coords, "xhgt") - variations.metricDelta(m, &f.coords, "xhgt");
+            v.x_height = x + d;
+        }
+    }
+    return v;
 }
 
 /// Whether we can draw this font's glyphs: TrueType (glyf) or CFF outlines.
@@ -307,14 +377,19 @@ fn validFormat4(sub: []const u8) ?[]const u8 {
 /// Advance width and left side bearing of a glyph, in design units.
 /// Glyphs past the last long metric share its advance (monospace fonts
 /// store a single one).
+/// An instance's advance moves by HVAR's delta (`instance`).
 pub fn hMetric(f: *const Font, glyph: u16) HMetric {
     if (glyph >= f.num_glyphs) return .{ .advance = 0, .lsb = 0 };
     const nh = f.num_h_metrics;
-    if (glyph < nh) return .{ .advance = be(u16, f.hmtx, 4 * @as(usize, glyph)).?, .lsb = be(i16, f.hmtx, 4 * @as(usize, glyph) + 2).? };
-    return .{
+    var m: HMetric = if (glyph < nh) .{ .advance = be(u16, f.hmtx, 4 * @as(usize, glyph)).?, .lsb = be(i16, f.hmtx, 4 * @as(usize, glyph) + 2).? } else .{
         .advance = be(u16, f.hmtx, 4 * @as(usize, nh - 1)).?,
         .lsb = be(i16, f.hmtx, 4 * @as(usize, nh) + 2 * @as(usize, glyph - nh)).?,
     };
+    if (f.varied) if (f.tables.hvar) |h| {
+        const a = @round(@as(f32, @floatFromInt(m.advance)) + variations.advanceDelta(h, &f.coords, glyph));
+        m.advance = @intFromFloat(std.math.clamp(a, 0, 65535));
+    };
+    return m;
 }
 
 /// The glyph's bounding box, or null for empty glyphs (space). CFF
@@ -355,9 +430,22 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
 }
 
 /// The glyph's outline's box (`glyphBox` without color).
+/// An instance's glyf glyph: the font's box grown a quarter em each way.
+/// ponytail: an exact box means the glyph's deltas each time it's asked
+/// (damage areas, every frame); outlines move less than a quarter em
+/// past the font's box in real fonts.
 fn outlineBox(f: *const Font, glyph: u16) ?Box {
     if (!f.hasGlyf() and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
     const d = f.glyphData(glyph) orelse return null;
+    if (f.varied and f.tables.gvar != null) {
+        const q: i32 = f.units_per_em / 4;
+        const grow = struct {
+            fn by(v: i16, k: i32) i16 {
+                return @intCast(std.math.clamp(@as(i32, v) + k, -32768, 32767));
+            }
+        }.by;
+        return .{ .x_min = grow(f.bbox.x_min, -q), .y_min = grow(f.bbox.y_min, -q), .x_max = grow(f.bbox.x_max, q), .y_max = grow(f.bbox.y_max, q) };
+    }
     return .{
         .x_min = be(i16, d, 2) orelse return null,
         .y_min = be(i16, d, 4) orelse return null,
@@ -373,7 +461,7 @@ fn outlineBox(f: *const Font, glyph: u16) ?Box {
 pub fn outline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
     if (!f.hasGlyf()) if (f.cff) |*c| {
         var pen: Quadratics(@TypeOf(sink)) = .{ .sink = sink };
-        return c.outline(glyph, &pen);
+        return c.outlineAt(glyph, &f.coords, &pen);
     };
     var budget: u32 = max_components;
     try f.outlineAt(gpa, glyph, sink, .{}, 0, &budget);
@@ -410,13 +498,34 @@ const Transform = struct {
 fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, tr: Transform, depth: u32, budget: *u32) (Error || error{OutOfMemory})!void {
     const d = f.glyphData(glyph) orelse return;
     const contours = be(i16, d, 0) orelse return error.InvalidFont;
-    if (contours >= 0) return simpleOutline(gpa, d, @intCast(contours), sink, tr);
+    if (contours >= 0) return f.simpleOutline(gpa, glyph, d, @intCast(contours), sink, tr);
 
     // Composite: a list of other glyphs, each with an offset and maybe a
     // scale or 2x2 matrix.
     if (depth >= max_depth) return error.InvalidFont;
+    // An instance moves each component's offset (gvar: a point per
+    // component, then the four phantom points).
+    var moved: [][2]f32 = &.{};
+    defer gpa.free(moved);
+    if (f.varied) if (f.tables.gvar) |gv| {
+        var n: usize = 0;
+        var at: usize = 10;
+        while (true) : (n += 1) {
+            const flags = be(u16, d, at) orelse return error.InvalidFont;
+            if (n >= max_components) return error.InvalidFont;
+            at += 4 + @as(usize, if (flags & 0x0001 != 0) 4 else 2) + @as(usize, if (flags & 0x0008 != 0) 2 else if (flags & 0x0040 != 0) 4 else if (flags & 0x0080 != 0) 8 else 0);
+            if (flags & 0x0020 == 0) break;
+        }
+        moved = try gpa.alloc([2]f32, n + 1 + 4);
+        @memset(moved, .{ 0, 0 });
+        const orig = try gpa.alloc([2]f32, moved.len);
+        defer gpa.free(orig);
+        @memset(orig, .{ 0, 0 });
+        try variations.glyphDeltas(gpa, gv, &f.coords, glyph, orig, null, moved);
+    };
+    var k: usize = 0;
     var off: usize = 10;
-    while (true) {
+    while (true) : (k += 1) {
         const flags = be(u16, d, off) orelse return error.InvalidFont;
         const child = be(u16, d, off + 2) orelse return error.InvalidFont;
         off += 4;
@@ -431,6 +540,10 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
         if (xy_values) {
             c.dx = a1;
             c.dy = a2;
+            if (k < moved.len) {
+                c.dx += moved[k][0];
+                c.dy += moved[k][1];
+            }
         }
         if (flags & 0x0008 != 0) { // one scale
             c.xx = try f2dot14(d, off);
@@ -456,7 +569,7 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
 
 const GlyphPoint = struct { x: f32, y: f32, on: bool };
 
-fn simpleOutline(gpa: std.mem.Allocator, d: []const u8, contours: usize, sink: anytype, tr: Transform) (Error || error{OutOfMemory})!void {
+fn simpleOutline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, d: []const u8, contours: usize, sink: anytype, tr: Transform) (Error || error{OutOfMemory})!void {
     if (contours == 0) return;
     const ends_at = 10;
     const n_points = @as(usize, be(u16, d, ends_at + 2 * (contours - 1)) orelse return error.InvalidFont) + 1;
@@ -505,6 +618,28 @@ fn simpleOutline(gpa: std.mem.Allocator, d: []const u8, contours: usize, sink: a
             i += 1;
         }
     }
+
+    // An instance: the points moved by gvar's deltas.
+    if (f.varied) if (f.tables.gvar) |gv| {
+        const ends = try gpa.alloc(u16, contours);
+        defer gpa.free(ends);
+        for (ends, 0..) |*e, c| e.* = be(u16, d, ends_at + 2 * c).?;
+        const orig = try gpa.alloc([2]f32, n_points + 4);
+        defer gpa.free(orig);
+        const moved = try gpa.alloc([2]f32, n_points + 4);
+        defer gpa.free(moved);
+        for (orig[0..n_points], pts) |*o, p| o.* = .{ p.x, p.y };
+        @memset(orig[n_points..], .{ 0, 0 });
+        @memset(moved, .{ 0, 0 });
+        variations.glyphDeltas(gpa, gv, &f.coords, glyph, orig, ends, moved) catch |err| switch (err) {
+            error.InvalidFont => return error.InvalidFont,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        for (pts, moved[0..n_points]) |*p, m| {
+            p.x += m[0];
+            p.y += m[1];
+        }
+    };
 
     var start: usize = 0;
     for (0..contours) |c| {
@@ -943,6 +1078,44 @@ test "composite glyphs place their components" {
         "M100,50 L200,50 L200,150 L100,150 Z M0,0 L50,0 L50,50 L0,50 Z",
         try outlineText(&f, 3),
     );
+}
+
+test "an instance of a variable font: outlines through gvar (composites too), advances through HVAR, metrics through MVAR" {
+    const data = try test_font.variableFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const f = &try Font.parse(data);
+    try testing.expectEqual(1, f.axisCount());
+    try testing.expectEqualStrings("wght", &f.axis(0).?.tag);
+    try testing.expect(!f.varied);
+    try testing.expectEqualStrings("M0,0 L100,0 L100,100 L0,100 Z", try outlineText(f, 1));
+
+    const bold = f.instance(&.{.{ .tag = "wght".*, .value = 900 }});
+    try testing.expect(bold.varied);
+    try testing.expectEqualStrings("M0,0 L140,0 L140,100 L0,100 Z", try outlineText(&bold, 1));
+    try testing.expectEqual(@as(u16, 640), bold.hMetric(1).advance);
+    try testing.expectEqual(@as(u16, 600), bold.hMetric(2).advance);
+    try testing.expectEqual(@as(i16, 900), bold.ascender);
+    try testing.expectEqualStrings(
+        "M110,55 L250,55 L250,155 L110,155 Z M0,0 L70,0 L70,50 L0,50 Z",
+        try outlineText(&bold, 3),
+    );
+    const semi = f.instance(&.{.{ .tag = "wght".*, .value = 650 }});
+    try testing.expectEqualStrings("M0,0 L120,0 L120,100 L0,100 Z", try outlineText(&semi, 1));
+    try testing.expectEqual(@as(u16, 620), semi.hMetric(1).advance);
+    // Below the default: these deltas are for heavier weights only.
+    const light = f.instance(&.{.{ .tag = "wght".*, .value = 100 }});
+    try testing.expectEqualStrings("M0,0 L100,0 L100,100 L0,100 Z", try outlineText(&light, 1));
+    // An instance of an instance: metrics from the default's.
+    const back = bold.instance(&.{});
+    try testing.expect(!back.varied);
+    try testing.expectEqual(@as(i16, 800), back.ascender);
+    try testing.expectEqual(@as(u16, 600), back.hMetric(1).advance);
+    // A font that isn't variable: as it is.
+    var plain_t: TestFont = .{};
+    defer plain_t.deinit();
+    const plain = try Font.parse(try plain_t.build(false));
+    try testing.expect(!plain.instance(&.{.{ .tag = "wght".*, .value = 900 }}).varied);
+    try testing.expectEqual(0, plain.axisCount());
 }
 
 test "self-referencing composites stop with an error" {
