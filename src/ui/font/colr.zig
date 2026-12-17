@@ -358,12 +358,13 @@ const Ctx = struct {
     }
 
     fn read(c: *Ctx, g: u16) Error![]const path.Segment {
-        var sink: Sink = .{ .a = c.a };
+        var sink: Sink = .{ .a = c.a, .room = max_segments - @min(c.segments, max_segments) };
         c.f.outline(c.a, g, &sink) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidFont,
         };
         if (sink.failed) return error.OutOfMemory;
+        if (sink.over) return error.InvalidFont;
         if (c.kept < c.outlines.len) {
             c.outlines[c.kept] = .{ .glyph = g, .segs = sink.segs.items };
             c.kept += 1;
@@ -383,8 +384,16 @@ const Sink = struct {
     a: std.mem.Allocator,
     segs: std.ArrayList(path.Segment) = .empty,
     failed: bool = false,
+    /// Segments it may still add (the glyph's budget left), and whether
+    /// the outline went past them.
+    room: u64 = max_segments,
+    over: bool = false,
 
     fn add(s: *Sink, seg: path.Segment) void {
+        if (s.segs.items.len >= s.room) {
+            s.over = true;
+            return;
+        }
         s.segs.append(s.a, seg) catch {
             s.failed = true;
         };
@@ -657,4 +666,15 @@ test "an outline painted many times is read once: every use shares its segments"
     try testing.expectEqual(200, list.commands.items.len);
     const first = list.commands.items[0].path.segments;
     for (list.commands.items) |cmd| try testing.expectEqual(first.ptr, cmd.path.segments.ptr);
+}
+
+test "an outline is cut off as it passes the segment budget, before it is all read" {
+    // A composite glyph can name a huge outline a thousand times: the
+    // budget stops the sink adding, not a check once it is read.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var sink: Sink = .{ .a = arena.allocator(), .room = 10 };
+    for (0..1000) |_| sink.lineTo(.{ .x = 1, .y = 2 });
+    try testing.expect(sink.over);
+    try testing.expectEqual(10, sink.segs.items.len);
 }

@@ -554,7 +554,8 @@ test "Indic preparation and shaping take linear time on hostile text" {
     // Split vowel signs, one long run of marks and broken clusters, by
     // the thousand: four times the text takes about four times as long
     // (quadratic work would take sixteen; a long run of marks sorted
-    // whole took ten), each step one pass.
+    // whole took ten; merges that change clusters rewrite each glyph a
+    // bounded number of times), each step one pass.
     const Font = @import("../font/Font.zig");
     const gpa = testing.allocator;
     const io = testing.io;
@@ -563,7 +564,7 @@ test "Indic preparation and shaping take linear time on hostile text" {
     const data = try dir.readFileAlloc(io, "NotoSansBengali-Regular.ttf", gpa, .limited(1 << 20));
     defer gpa.free(data);
     const f = try Font.parse(data);
-    for (0..3) |pattern| {
+    for (0..4) |pattern| {
         const small = try hostileShapeNs(gpa, io, &f, pattern, 5_000);
         const large = try hostileShapeNs(gpa, io, &f, pattern, 20_000);
         try testing.expect(large < 6 * small);
@@ -584,7 +585,14 @@ fn hostileShapeNs(gpa: std.mem.Allocator, io: std.Io, f: *const @import("../font
             try text.appendSlice(gpa, "ক");
             for (0..n) |k| try text.appendSlice(gpa, if (k % 2 == 0) "\u{9CD}" else "\u{9BC}");
         },
-        else => for (0..n) |_| try text.appendSlice(gpa, "\u{9BF}"), // broken clusters
+        2 => for (0..n) |_| try text.appendSlice(gpa, "\u{9BF}"), // broken clusters
+        // Merges that change clusters: in ক্কি the left vowel sign moves
+        // before the first ক, joining both letters' clusters, and the
+        // nuktas after it (marks, in the second's cluster) join them too.
+        else => for (0..n / 64) |_| {
+            try text.appendSlice(gpa, "ক\u{9CD}ক\u{9BF}");
+            for (0..60) |_| try text.appendSlice(gpa, "\u{9BC}");
+        },
     }
     var best: i96 = std.math.maxInt(i96);
     for (0..3) |_| {
