@@ -4,7 +4,7 @@
 //! step and zui's notices installed (the guide's "Shipping your app"): CI builds a fresh project with it against zui fetched as a
 //! package (see `.github/workflows/ci.yml`, job `package`), so a release
 //! can't ship a broken build.zig.zon. Keep the exe part in step with the
-//! guide (https://forinda.github.io/z-ui-website/guide/getting-started).
+//! guide (https://zui.forinda.org/guide/getting-started).
 
 const std = @import("std");
 

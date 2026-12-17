@@ -3,9 +3,9 @@
 Where the project stands and how to pick it up. Updated 2026-12-07, after the media stack merged and the audit that planned v0.4.0 and v1.0.
 
 Read [AGENTS.md](../AGENTS.md) first: its layout table says what every file does and is kept current, so this file
-doesn't repeat it. Then the website's [Design](https://forinda.github.io/z-ui-website/design),
-[Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and
-[Features](https://forinda.github.io/z-ui-website/design/features) pages. This file covers what they don't: where
+doesn't repeat it. Then the website's [Design](https://zui.forinda.org/design),
+[Roadmap](https://zui.forinda.org/design/roadmap) and
+[Features](https://zui.forinda.org/design/features) pages. This file covers what they don't: where
 work stands across the three repositories, what's open, and the things that bit us.
 
 ## Three repositories

@@ -17,7 +17,7 @@ refuses anything else.
 
 ## Sources
 
-- The [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist), sections Keyboard
+- The [Desktop UI review checklist](https://zui.forinda.org/design/ui-checklist), sections Keyboard
   and Accessibility (source: `../z-ui-website/src/pages/design/ui-checklist.md`, else
   `curl -fsS https://raw.githubusercontent.com/forinda/z-ui-website/main/src/pages/design/ui-checklist.md`).
   If neither source can be read, stop and report "Checklist unavailable" with what failed; don't review without it.

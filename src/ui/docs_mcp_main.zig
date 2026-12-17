@@ -2,10 +2,10 @@
 
 //! `zui-docs-mcp [--site <url>]`: the z-ui docs as MCP tools
 //! (`debug/docs_mcp.zig`), on stdio, for AI tools. Reads the published
-//! site (https://forinda.github.io/z-ui-website/, or `--site` /
+//! site (https://zui.forinda.org/, or `--site` /
 //! `$ZUI_DOCS_SITE`) over HTTPS; the examples' sources are embedded when
 //! built (`zig build docs-mcp`). See
-//! https://forinda.github.io/z-ui-website/guide/getting-started.
+//! https://zui.forinda.org/guide/getting-started.
 
 const std = @import("std");
 const mcp = @import("debug/mcp.zig");
