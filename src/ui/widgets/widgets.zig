@@ -787,6 +787,8 @@ pub const ComboboxResult = combobox_mod.Result;
 pub const ComboboxChange = combobox_mod.Change;
 
 pub const contextMenu = menu_mod.contextMenu;
+/// A menu the app opens itself, below an anchor (#763).
+pub const popupMenu = menu_mod.popupMenu;
 pub const dropdown = menu_mod.dropdown;
 pub const menuBar = menu_mod.menuBar;
 pub const MenuItem = menu_mod.Item;

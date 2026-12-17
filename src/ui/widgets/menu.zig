@@ -2235,3 +2235,33 @@ test "#432: a menu that fits draws no scrollbar" {
     var f = try openContext(&t);
     try testing.expectEqual(null, node(&f, .scrollbar, "vertical"));
 }
+
+test "#763: popupMenu through widgets: opened by the app, Enter picks its first item, the keys back to the owner" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const widgets = @import("widgets.zig");
+    var open = false;
+    var owner: Id = .none;
+    var picked: ?Pick = null;
+    const Run = struct {
+        fn frame(tu: *t_ui.TestUi, o: *bool, own: *Id, got: *?Pick) !void {
+            var f = try tu.frame(400, 300, 1);
+            own.* = f.id(@src(), 0);
+            _ = try f.interact(own.*, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, .{ .focus = true });
+            if (try widgets.popupMenu(&f, own.*, .{ .x = 10, .y = 10, .w = 1, .h = 20 }, o, &edit, .{ .label = "Actions" })) |p| got.* = p;
+            try f.end();
+        }
+    };
+    try Run.frame(&t, &open, &owner, &picked);
+    open = true; // a key of the app's, say
+    try Run.frame(&t, &open, &owner, &picked);
+    try testing.expect(open);
+    t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    release(&t, .enter);
+    try Run.frame(&t, &open, &owner, &picked);
+    try testing.expectEqual(@as(usize, 0), picked.?.item);
+    try testing.expect(!open);
+    try Run.frame(&t, &open, &owner, &picked);
+    try testing.expectEqual(owner, t.ui.input.focused);
+}
