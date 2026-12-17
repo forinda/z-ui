@@ -104,7 +104,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
         .{ .x = start + a, .y = rect.y, .w = line, .h = rect.h }
     else
         .{ .x = rect.x, .y = start + a, .w = rect.w, .h = line };
-    try f.add(.{ .rect = .{ .rect = bar, .color = if (hot) c.accent else c.border } });
+    try f.add(.{ .rect = .{ .rect = bar, .color = if (hot) c.accent else c.dividerColor() } });
     const b = total - a;
     return if (row) .{
         .{ .x = rect.x, .y = rect.y, .w = a, .h = rect.h },
@@ -269,7 +269,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .bounds = handle,
         });
         const bar: Rect = if (row) .{ .x = at, .y = rect.y, .w = line, .h = rect.h } else .{ .x = rect.x, .y = at, .w = rect.w, .h = line };
-        try f.add(.{ .rect = .{ .rect = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.border } });
+        try f.add(.{ .rect = .{ .rect = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
         at += line;
     }
     return out;
@@ -490,7 +490,7 @@ test "a split shares its rect at the fraction, a whole-pixel divider between" {
     try testing.expectEqual(Rect{ .x = 51, .y = 0, .w = 149, .h = 100 }, p[1]); // 1 px divider
     const line = t_ui.first(&f, .rect).?;
     try testing.expectEqual(Rect{ .x = 50, .y = 0, .w = 1, .h = 100 }, line.rect);
-    try testing.expectEqual(f.theme.colors.border, line.color);
+    try testing.expectEqual(f.theme.colors.dividerColor(), line.color);
     const n = f.semantics.nodes.items[0];
     try testing.expectEqual(.separator, n.role);
     try testing.expectEqualStrings("25%", n.value);
@@ -916,4 +916,39 @@ test "#416: a panel's style is its tone, and the widgets inside it draw with it 
     endPanel(&f);
     try testing.expectEqual(app, f.theme);
     try f.end();
+}
+
+test "#752: a resting divider in the theme's divider color, the border at half by default; focused, the accent" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const c = t.ui.theme.colors;
+    try testing.expectEqual(c.border.fade(0.5), c.dividerColor());
+    var named = c;
+    named.divider = .hex(0x123456);
+    try testing.expectEqual(Color.hex(0x123456), named.dividerColor());
+    // split: at rest, then focused.
+    var fr: f32 = 0.5;
+    var f = try t.frame(200, 100, 1);
+    _ = try sides(&f, &fr, .{});
+    try testing.expectEqual(c.dividerColor(), t_ui.first(&f, .rect).?.color);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    _ = try sides(&f, &fr, .{});
+    f = try t.frame(200, 100, 1);
+    _ = try sides(&f, &fr, .{});
+    try testing.expectEqual(c.accent, t_ui.first(&f, .rect).?.color);
+    // splitN: every resting divider.
+    var panes = [_]Pane{ .{}, .{}, .{} };
+    f = try t.frame(302, 100, 1);
+    _ = try three(&f, &panes);
+    var n: usize = 0;
+    for (f.list.commands.items) |cmd| if (cmd == .rect) {
+        try testing.expectEqual(c.dividerColor(), cmd.rect.color);
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    // High contrast: the border itself, at its 4.5:1.
+    const hc = t.ui.theme.highContrast();
+    try testing.expectEqual(hc.colors.border, hc.colors.dividerColor());
 }
