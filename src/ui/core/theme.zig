@@ -123,10 +123,20 @@ pub const Theme = struct {
         /// presets. Null (a theme that names none) is the accent, already
         /// audited: read it with `warningColor`.
         warning: ?Color = null,
+        /// The resting line between regions (a split's divider): quieter
+        /// than a control's edge, as Zed and VS Code draw them. Null is
+        /// the border at half opacity: read it with `dividerColor`. Not
+        /// audited: a divider that moves shows its focus in the accent.
+        divider: ?Color = null,
 
         /// The warning color: `warning`, else the accent.
         pub fn warningColor(c: Colors) Color {
             return c.warning orelse c.accent;
+        }
+
+        /// The divider color: `divider`, else the border at half opacity.
+        pub fn dividerColor(c: Colors) Color {
+            return c.divider orelse c.border.fade(0.5);
         }
     };
 
@@ -475,6 +485,7 @@ pub const Theme = struct {
     fn roleColor(t: *const Theme, r: Role) Color {
         return switch (r) {
             .warning => t.colors.warningColor(),
+            .divider => t.colors.dividerColor(),
             inline else => |k| @field(t.colors, @tagName(k)),
         };
     }
@@ -556,6 +567,8 @@ pub const Theme = struct {
         out.colors.invalid = raise(t.colors.invalid, &bgs, to, 7);
         // None named: it follows the accent, raised below.
         out.colors.warning = if (t.colors.warning) |w| raise(w, &bgs, to, 7) else null;
+        // Lines between regions at the border's full 4.5:1.
+        out.colors.divider = out.colors.border;
         for (std.enums.values(Syntax)) |k| {
             const s = out.syntax.getPtr(k);
             s.color = if (std.meta.eql(s.color, t.colors.text)) out.colors.text else raise(s.color, bgs[0..1], to, 7);
@@ -739,6 +752,7 @@ pub const ColorOverrides = struct {
     scrollbar_hot: ?Color = null,
     invalid: ?Color = null,
     warning: ?Color = null,
+    divider: ?Color = null,
 };
 
 fn textPair(fg: Theme.Role, bg: Theme.Role) Theme.Pair {
