@@ -100,6 +100,8 @@ pub const Result = struct {
     // kept for the next; it takes a close and a move landing in one
     // frame. A queue of changes if that shows up.
     moved: ?Move = null,
+    /// The strip's id: what its tabs' drags carry (`TabDrag.strip`).
+    strip: Id = .none,
 };
 
 /// The tab chosen once tab `closed` of `count` is removed, `selected`
@@ -129,11 +131,18 @@ fn isModified(opts: Options, k: usize) bool {
     return k < opts.modified.len and opts.modified[k];
 }
 
-/// The drag kind of a strip's tabs: only strips take it, each its own.
-const tab_kind = "zui/tab";
+/// The drag kind of a strip's tabs: only strips take it, each its own
+/// (and a dock layout, #231: a tab dropped into another stack).
+pub const tab_kind = "zui/tab";
 
-/// What a tab drag carries: which strip, which tab.
-const TabDrag = extern struct { strip: u64, tab: u64 };
+/// What a tab drag carries: which strip (`Result.strip`), which tab.
+pub const TabDrag = extern struct { strip: u64, tab: u64 };
+
+/// The tab a drag payload carries, if it is a strip's tab.
+pub fn tabDragOf(p: @import("../core/drag.zig").Payload) ?TabDrag {
+    if (!std.mem.eql(u8, p.kind, tab_kind) or p.data.len != @sizeOf(TabDrag)) return null;
+    return std.mem.bytesToValue(TabDrag, p.data);
+}
 
 const State = struct {
     /// How far the strip is scrolled (pixels): where it glides to.
@@ -363,7 +372,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     st.seen = sel;
     if (n > 0) st.seen_at = .{ xs[sel], xs[sel + 1] };
     selected.* = sel;
-    return .{ .changed = changed, .closed = closed[0..n_closed], .moved = moved };
+    return .{ .changed = changed, .closed = closed[0..n_closed], .moved = moved, .strip = id };
 }
 
 /// Where tab `k` is after move `m`, as an index.

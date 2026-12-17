@@ -65,6 +65,7 @@ const preferences_mod = @import("preferences.zig");
 const preferences_dialog_mod = @import("preferences_dialog.zig");
 const about_mod = @import("about.zig");
 const dock_mod = @import("dock.zig");
+const dock_layout_mod = @import("dock_layout.zig");
 
 /// The height of a one-line control (button, text field) in pixels, for
 /// placing controls by hand.
@@ -208,6 +209,12 @@ pub const DockOptions = dock_mod.Options;
 pub const DockView = dock_mod.DockView;
 pub const beginDock = dock_mod.beginDock;
 pub const endDock = dock_mod.endDock;
+pub const DockLayout = dock_layout_mod.DockLayout;
+pub const DockSide = dock_layout_mod.Side;
+pub const DockCommand = dock_layout_mod.Command;
+pub const DockLayoutOptions = dock_layout_mod.Options;
+pub const beginDockLayout = dock_layout_mod.beginDockLayout;
+pub const endDockLayout = dock_layout_mod.endDockLayout;
 pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;
 pub const statusBar = pane_mod.statusBar;

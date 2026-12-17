@@ -499,6 +499,7 @@ test {
     _ = @import("widgets/view_stack.zig");
     _ = @import("widgets/navigation.zig");
     _ = @import("widgets/dock.zig");
+    _ = @import("widgets/dock_layout.zig");
     _ = @import("widgets/menu_button.zig");
     _ = @import("widgets/search_field.zig");
     _ = @import("widgets/shortcut_label.zig");

@@ -68,6 +68,9 @@ pub const Panel = struct {
     edge: Edge = .bottom,
     /// Closed from its tab: in no area until the app opens it (`Dock.show`).
     closed: bool = false,
+    /// In a dock layout (`dock_layout.zig`, #231): stays in its stack,
+    /// not dragged, moved by commands or closed from its tab.
+    pinned: bool = false,
 };
 
 /// An area's state: plain values for the app to save.
