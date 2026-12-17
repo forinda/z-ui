@@ -47,6 +47,9 @@ const Color = @import("../render/color.zig").Color;
 pub const max_depth = 64;
 /// Most paints drawn for one glyph, reused ones each time.
 pub const max_paints = 4096;
+/// The most outline segments one glyph may paint, uses of a shared
+/// outline counted each time.
+pub const max_segments = 1 << 20;
 /// Most stops a color line may have.
 pub const max_stops = 256;
 
@@ -126,6 +129,12 @@ const Ctx = struct {
     fg: Color,
     list: *DrawList,
     visits: u32 = 0,
+    /// Outlines read so far, each once (a graph may paint one glyph in
+    /// every layer), and the segments painted in all: past
+    /// `max_segments` the glyph is refused.
+    outlines: [32]struct { glyph: u16, segs: []const path.Segment } = undefined,
+    kept: usize = 0,
+    segments: u64 = 0,
 
     fn paint(c: *Ctx, at: usize, t: path.Transform, clip: ?Clip, depth: u32) Error!void {
         c.visits += 1;
@@ -338,14 +347,27 @@ const Ctx = struct {
         return col;
     }
 
-    /// Glyph `g`'s outline as path segments, in font units.
+    /// Glyph `g`'s outline as path segments, in font units: read once.
     fn outline(c: *Ctx, g: u16) Error![]const path.Segment {
+        const segs = for (c.outlines[0..c.kept]) |o| {
+            if (o.glyph == g) break o.segs;
+        } else try c.read(g);
+        c.segments += segs.len;
+        if (c.segments > max_segments) return error.InvalidFont;
+        return segs;
+    }
+
+    fn read(c: *Ctx, g: u16) Error![]const path.Segment {
         var sink: Sink = .{ .a = c.a };
         c.f.outline(c.a, g, &sink) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidFont,
         };
         if (sink.failed) return error.OutOfMemory;
+        if (c.kept < c.outlines.len) {
+            c.outlines[c.kept] = .{ .glyph = g, .segs = sink.segs.items };
+            c.kept += 1;
+        }
         return sink.segs.items;
     }
 
@@ -623,4 +645,16 @@ test "a paint graph that fans out is cut off by the visit budget, at once" {
     var deep: [max_depth + 2]test_font.Paint = undefined;
     for (&deep, 0..) |*l, i| l.* = if (i + 1 < deep.len) .{ .layers = .{ .first = @intCast(i + 1), .count = 1 } } else .{ .glyph = .{ .glyph = 1, .paint = &red } };
     try testing.expectError(error.InvalidFont, drawOne(arena.allocator(), .{ .layers = .{ .first = 0, .count = 1 } }, &deep));
+}
+
+test "an outline painted many times is read once: every use shares its segments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const red: test_font.Paint = .{ .solid = .{ .palette = 0 } };
+    var layers: [200]test_font.Paint = undefined;
+    @memset(&layers, .{ .glyph = .{ .glyph = 1, .paint = &red } });
+    const list = try drawOne(arena.allocator(), .{ .layers = .{ .first = 0, .count = 200 } }, &layers);
+    try testing.expectEqual(200, list.commands.items.len);
+    const first = list.commands.items[0].path.segments;
+    for (list.commands.items) |cmd| try testing.expectEqual(first.ptr, cmd.path.segments.ptr);
 }

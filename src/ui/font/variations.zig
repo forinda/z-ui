@@ -42,6 +42,10 @@ pub const max_axes = 16;
 /// thousands of tuples over a big glyph or many axes is `InvalidFont`,
 /// not minutes of work.
 pub const max_work = 1 << 20;
+/// The most region-axis evaluations one item variation store lookup
+/// (`Store.delta`, `Store.scalars`) may make: real fonts use a few
+/// hundred; past it the lookup varies nothing.
+pub const max_region_work = 1 << 14;
 
 /// An instance's normalized coordinates, one per axis in `fvar` order,
 /// in F2Dot14 (16384 is 1). All zero: the default instance.
@@ -189,6 +193,7 @@ pub const Store = struct {
         if (inner >= be(u16, d, 0).?) return 0;
         const row = 6 + 2 * @as(usize, rc) + @as(usize, inner) * shape.len;
         if (row + shape.len > d.len) return 0;
+        if (!s.affordable(rc)) return 0;
         var sum: f32 = 0;
         for (0..rc) |k| {
             const sc = s.regionScalar(be(u16, d, 6 + 2 * k).?, coords);
@@ -205,6 +210,7 @@ pub const Store = struct {
         const d = s.data(outer) orelse return null;
         const rc = be(u16, d, 4).?;
         if (rc > out.len or 6 + 2 * @as(usize, rc) > d.len) return null;
+        if (!s.affordable(rc)) return null;
         for (out[0..rc], 0..) |*o, k| o.* = s.regionScalar(be(u16, d, 6 + 2 * k).?, coords);
         return rc;
     }
@@ -216,6 +222,15 @@ pub const Store = struct {
         const off = be(u32, s.t, 8 + 4 * @as(usize, outer)) orelse return null;
         if (@as(u64, off) + 6 > s.t.len) return null;
         return s.t[off..];
+    }
+
+    /// Whether weighing `regions` regions stays within `max_region_work`
+    /// and every axis of theirs is one we set. ponytail: a font of more
+    /// than `max_axes` axes varies nothing through its stores.
+    fn affordable(s: Store, regions: u16) bool {
+        const list = be(u32, s.t, 2) orelse return false;
+        const axes = be(u16, s.t, list) orelse return false;
+        return axes <= max_axes and @as(u32, regions) * axes <= max_region_work;
     }
 
     fn regionScalar(s: Store, region: u16, coords: *const Coords) f32 {
@@ -735,4 +750,47 @@ test "gvar: truncated or byte-flipped data is an error or nothing, never a crash
         @memset(&out, .{ 0, 0 });
         glyphDeltas(gpa, copy, &c, 0, &orig, &.{3}, &out) catch {};
     };
+}
+
+test "Store: a lookup's region work is bounded: regions over more axes than are set, or too many regions, vary nothing" {
+    const gpa = testing.allocator;
+    var c: Coords = @splat(0);
+    c[0] = 16384;
+    // Regions over 17 axes (fvar's past `max_axes`): every one scanned per
+    // region, unbounded by the 16 we set. Axis 0 peaks at 1, the rest 0.
+    {
+        const store = try tables.itemStore(gpa, &.{.{ 0, 16384, 16384 }}, &.{
+            .{ .regions = &.{0}, .words = 1, .rows = &.{&.{100}} },
+        });
+        defer gpa.free(store);
+        const s: Store = .{ .t = store };
+        try testing.expectEqual(@as(f32, 100), s.delta(&c, 0, 0));
+        var wide: std.ArrayList(u8) = .empty;
+        defer wide.deinit(gpa);
+        try wide.appendSlice(gpa, store);
+        const list = std.mem.readInt(u32, store[2..6], .big);
+        std.mem.writeInt(u16, wide.items[list..][0..2], max_axes + 1, .big);
+        try wide.appendNTimes(gpa, 0, 6 * max_axes);
+        const w: Store = .{ .t = wide.items };
+        try testing.expectEqual(@as(f32, 0), w.delta(&c, 0, 0));
+        var sc: [4]f32 = undefined;
+        try testing.expectEqual(@as(?usize, null), w.scalars(&c, 0, &sc));
+    }
+    // A row over more regions than a lookup may weigh.
+    {
+        const n = max_region_work + 1;
+        const regions = try gpa.alloc([3]i16, n);
+        defer gpa.free(regions);
+        @memset(regions, .{ 0, 16384, 16384 });
+        const idx = try gpa.alloc(u16, n);
+        defer gpa.free(idx);
+        for (idx, 0..) |*r, k| r.* = @intCast(k);
+        const row = try gpa.alloc(i32, n);
+        defer gpa.free(row);
+        @memset(row, 1);
+        const store = try tables.itemStore(gpa, regions, &.{.{ .regions = idx, .words = 0, .rows = &.{row} }});
+        defer gpa.free(store);
+        const s: Store = .{ .t = store };
+        try testing.expectEqual(@as(f32, 0), s.delta(&c, 0, 0));
+    }
 }

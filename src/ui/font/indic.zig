@@ -335,18 +335,8 @@ fn dottedCircles(p: *const Plan, items: *std.ArrayList(Item)) error{OutOfMemory}
     items.* = out;
 }
 
-/// Sets every glyph from `start` to `end` (the range grown over glyphs
-/// sharing its ends' clusters) to the range's first byte.
-fn mergeClusters(items: []Item, start_in: usize, end_in: usize) void {
-    if (end_in <= start_in + 1) return;
-    var start = start_in;
-    var end = end_in;
-    var low: u32 = std.math.maxInt(u32);
-    for (items[start..end]) |it| low = @min(low, it.byte);
-    while (end < items.len and items[end].byte == items[end - 1].byte) end += 1;
-    while (start > 0 and items[start - 1].byte == items[start].byte) start -= 1;
-    for (items[start..end]) |*it| it.byte = low;
-}
+/// HarfBuzz's merge_clusters, shared with GSUB's ligatures.
+const mergeClusters = gsub.mergeClusters;
 
 fn initialReorder(p: *const Plan, items: []Item, start: usize, end_in: usize) error{OutOfMemory}!void {
     switch (kindOf(items[start])) {

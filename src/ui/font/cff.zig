@@ -536,6 +536,9 @@ fn Machine(comptime Pen: type) type {
         open: bool = false,
         stems: u32 = 0,
         steps: u32 = 0,
+        /// CFF2: a vsindex or a blend seen. The spec allows one vsindex,
+        /// before any blend: so the regions are weighed at most twice.
+        varied: bool = false,
 
         /// Runs `code`; true when the glyph ended (`endchar`).
         fn run(m: *M, code: []const u8, depth: u32) Error!bool {
@@ -642,7 +645,8 @@ fn Machine(comptime Pen: type) type {
                         return true;
                     },
                     15 => { // vsindex (CFF2)
-                        if (!m.cff.cff2) return error.InvalidFont;
+                        if (!m.cff.cff2 or m.varied) return error.InvalidFont;
+                        m.varied = true;
                         const v = try lastOf(s);
                         if (v < 0 or v > 0xffff) return error.InvalidFont;
                         m.regions = m.cff.regions(@intFromFloat(v), m.coords, &m.scalars) catch return error.InvalidFont;
@@ -650,6 +654,7 @@ fn Machine(comptime Pen: type) type {
                     16 => { // blend (CFF2): each default plus its deltas times the regions' scalars
                         if (!m.cff.cff2) return error.InvalidFont;
                         const k = m.regions orelse return error.InvalidFont;
+                        m.varied = true;
                         const count_f = try lastOf(s);
                         if (count_f < 0 or count_f > 513) return error.InvalidFont;
                         const count: usize = @intFromFloat(count_f);
@@ -1606,4 +1611,21 @@ test "review of #369: an encoding's glyph past the CharStrings is no glyph" {
     const c1 = try Cff.parse(t1);
     try testing.expectEqual(1, c1.glyphForCode('x'));
     try testing.expectEqual(null, c1.glyphForCode('y'));
+}
+
+test "CFF2: vsindex at most once, before any blend (each one weighs the regions again)" {
+    const t = try (Cff2{
+        .charstrings = &.{
+            asm_("1 vsindex 1 vsindex 0 0 rmoveto"),
+            asm_("0 0 rmoveto 5 7 8 1 blend 0 rlineto 1 vsindex"),
+            asm_("1 vsindex 0 0 rmoveto 5 7 8 9 1 blend 0 rlineto"),
+        },
+        .regions = &.{ 2, 3 },
+    }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path));
+    try testing.expectError(error.InvalidFont, c.outline(1, &path));
+    try testing.expectEqualStrings("M0,0 L5,0 Z", try outlineOf(t, 2));
 }

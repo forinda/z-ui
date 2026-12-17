@@ -268,8 +268,15 @@ pub fn mergeClusters(items: []Item, start: usize, end: usize) void {
     var hi = end;
     var least: u32 = std.math.maxInt(u32);
     for (items[start..end]) |it| least = @min(least, it.byte);
-    while (hi < items.len and items[hi].byte == items[hi - 1].byte) hi += 1;
-    while (lo > 0 and items[lo - 1].byte == items[lo].byte) lo -= 1;
+    // Neighbours sharing an end's cluster join it, unless that cluster is
+    // the least already: then they hold its byte, and walking them would
+    // cost every merge in a long run of one cluster the whole run.
+    if (items[end - 1].byte != least) while (hi < items.len and items[hi].byte == items[hi - 1].byte) {
+        hi += 1;
+    };
+    if (items[start].byte != least) while (lo > 0 and items[lo - 1].byte == items[lo].byte) {
+        lo -= 1;
+    };
     for (items[lo..hi]) |*it| it.byte = least;
 }
 
@@ -1196,4 +1203,21 @@ test "every sequence lookup record is work, applied or not" {
     var items: std.ArrayList(Item) = .empty;
     try items.append(gpa, .{ .glyph = 5, .byte = 0 });
     try testing.expect(try applyWork(gpa, &f, &items, &.{"latn".*}, &default_stages, .{}) >= 3000);
+}
+
+test "a merge within one cluster costs its range, not the run around it" {
+    // A run of thousands of glyphs in one cluster (marks with no base):
+    // each syllable's merges stay within it, however long the run.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var ns: [2]i96 = undefined;
+    for ([_]usize{ 10_000, 100_000 }, &ns) |n, *took| {
+        const items = try gpa.alloc(Item, n);
+        defer gpa.free(items);
+        @memset(items, .{ .glyph = 1, .byte = 0 });
+        const start = std.Io.Clock.awake.now(io);
+        for (0..2_000) |k| mergeClusters(items, (k * 3) % (n - 8), (k * 3) % (n - 8) + 8);
+        took.* = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
+    }
+    try testing.expect(ns[1] < 3 * ns[0] + std.time.ns_per_ms);
 }

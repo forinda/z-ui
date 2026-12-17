@@ -275,12 +275,18 @@ pub const Catalog = struct {
         const table = @as(u64, c.count) * 8;
         if (c.originals + table > bytes.len or c.translations + table > bytes.len) return error.Malformed;
         var last: ?[]const u8 = null;
+        // msgfmt never shares bytes between originals, so theirs total no
+        // more than the file: that bounds the scans below (and each
+        // lookup's), however a hostile file points them into one blob.
+        var scanned: u64 = 0;
         for (0..c.count) |i| {
             for ([_]u32{ c.originals, c.translations }) |t| {
                 const len = c.word(t + 8 * i);
                 const at = c.word(t + 8 * i + 4);
                 if (@as(u64, at) + len >= bytes.len or bytes[at + len] != 0) return error.Malformed;
             }
+            scanned += c.word(c.originals + 8 * i);
+            if (scanned > bytes.len) return error.Malformed;
             const key = keyOf(c.string(c.originals, i));
             if (last) |l| if (std.mem.order(u8, l, key) != .lt) return error.Malformed;
             last = key;
@@ -684,4 +690,33 @@ test "load: the most specific catalog there, a malformed one passed over, none a
     try testing.expectEqualStrings("Ouvrir", be.catalog.tr("Open"));
     try testing.expectEqual(null, try load(testing.allocator, dir, "app", locale.parse("de_DE").?));
     try testing.expectEqual(null, try load(testing.allocator, dir, "other", locale.parse("fr").?));
+}
+
+test "overlapping originals refused: their scans bounded by the file's size" {
+    // msgfmt never shares one string between originals: entries pointing
+    // into one blob (each a longer suffix, so they sort) would cost every
+    // comparison the blob again. Their lengths may total no more than
+    // the file.
+    const n = 50;
+    const blob_len = 200;
+    const table = 28;
+    const strings = table + 16 * n;
+    const size = strings + blob_len + 1 + 1;
+    var bytes: [size]u8 = @splat(0);
+    std.mem.writeInt(u32, bytes[0..4], magic, .little);
+    std.mem.writeInt(u32, bytes[8..12], n, .little);
+    std.mem.writeInt(u32, bytes[12..16], table, .little);
+    std.mem.writeInt(u32, bytes[16..20], table + 8 * n, .little);
+    @memset(bytes[strings .. strings + blob_len], 'a');
+    const empty = strings + blob_len + 1; // "" for every translation
+    for (0..n) |i| {
+        const len: u32 = @intCast(blob_len - n + 1 + i); // shortest "a…a" first
+        const o = table + 8 * i;
+        std.mem.writeInt(u32, bytes[o..][0..4], len, .little);
+        std.mem.writeInt(u32, bytes[o + 4 ..][0..4], @intCast(strings + blob_len - len), .little);
+        const t = table + 8 * n + 8 * i;
+        std.mem.writeInt(u32, bytes[t..][0..4], 0, .little);
+        std.mem.writeInt(u32, bytes[t + 4 ..][0..4], empty, .little);
+    }
+    try testing.expectError(error.Malformed, Catalog.parse(&bytes));
 }
