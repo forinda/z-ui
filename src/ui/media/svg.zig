@@ -179,7 +179,7 @@ pub const Document = struct {
                     .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) },
                     .clip = clip,
                     .opacity = g.opacity,
-                    .mask = g.mask,
+                    .mask = if (g.mask) .luminance else .none,
                     .filter = g.filter,
                     .filter_scale = @sqrt(@abs(v.a * v.d - v.b * v.c)),
                 } });

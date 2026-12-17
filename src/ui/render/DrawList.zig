@@ -57,6 +57,14 @@ pub const FontStyle = packed struct(u2) {
 };
 
 /// What a filter step reads (`FilterStep`).
+/// How a group's colors mix with what's beneath (`blend.zig`).
+pub const Blend = enum { normal, multiply, screen, overlay, darken, lighten, color_dodge, color_burn, hard_light, soft_light, difference, exclusion, hue, saturation, color, luminosity };
+
+/// What a group's mask reads: each pixel's luminance times its alpha
+/// (SVG's mask, PDF's Luminosity soft mask), or its alpha alone (PDF's
+/// Alpha soft mask).
+pub const Mask = enum { none, luminance, alpha };
+
 pub const FilterInput = union(enum) {
     /// The group's layer as drawn.
     source,
@@ -146,15 +154,15 @@ pub const Command = union(enum) {
     /// push_clip does. Borrowed: the clip path's slices must stay alive
     /// until the list is rendered.
     ///
-    /// With `mask`, the commands up to `end_mask` draw a luminance mask
-    /// (SVG's `mask`: each pixel's luminance times its alpha), the rest
-    /// the group. With a `filter` (at most `max_filter_steps`), the layer
+    /// With a `mask`, the commands up to `end_mask` draw it, the rest
+    /// the group. With a `blend` mode, the group's colors mix with
+    /// what's beneath as it says. With a `filter` (at most `max_filter_steps`), the layer
     /// goes through it first; it reaches across the whole `rect` (the
     /// filter region), whatever the clip around it. In SVG's order: the
     /// filter, then the clip path, the mask and the opacity. The steps'
     /// lengths (blurs, offsets) are times `filter_scale` in pixels: a
     /// document's units, drawn at any size.
-    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: bool = false, filter: []const FilterStep = &.{}, filter_scale: f32 = 1 },
+    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: Mask = .none, filter: []const FilterStep = &.{}, filter_scale: f32 = 1, blend: Blend = .normal },
     /// Ends a group's mask: what follows is what it masks.
     end_mask,
     pop_group,

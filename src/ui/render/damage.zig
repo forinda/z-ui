@@ -280,7 +280,7 @@ fn sum(cmd: Command) u64 {
         const g = cmd.push_group;
         var h = std.hash.Wyhash.init(0x6a);
         h.update(std.mem.asBytes(&[4]f32{ g.rect.x, g.rect.y, g.rect.w, g.rect.h }));
-        h.update(&.{ g.opacity, @intFromBool(g.clip != null), @intFromBool(g.mask) });
+        h.update(&.{ g.opacity, @intFromBool(g.clip != null), @backingInt(g.mask), @backingInt(g.blend) });
         if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
         for (g.filter) |st| hashStep(&h, st);
         if (g.filter.len > 0) h.update(std.mem.asBytes(&g.filter_scale));
@@ -788,7 +788,7 @@ test "a change inside a filtered group damages all of it on screen; a mask or fi
     other[1].push_group.filter = &wider;
     try testing.expect(diff(&before, &other, screen, &.{}) != null);
     var masked = plain;
-    masked[1].push_group.mask = true;
+    masked[1].push_group.mask = .luminance;
     try testing.expect(sum(masked[1]) != sum(plain[1]));
     try testing.expectEqual(null, bounds(.end_mask, &.{}));
 }

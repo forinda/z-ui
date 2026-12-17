@@ -31,6 +31,7 @@ const Rasterizer = @import("Rasterizer.zig");
 const damage = @import("damage.zig");
 const DrawList = @import("DrawList.zig");
 const filters = @import("filter.zig");
+const blend_mod = @import("blend.zig");
 const Color = @import("color.zig").Color;
 const srgb = @import("color.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
@@ -617,9 +618,9 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             const px = try gpa.alloc(u32, w * h);
             errdefer gpa.free(px);
             @memset(px, 0);
-            const mask: ?[]u32 = if (g.mask) try gpa.alloc(u32, w * h) else null;
+            const mask: ?[]u32 = if (g.mask != .none) try gpa.alloc(u32, w * h) else null;
             if (mask) |m| @memset(m, 0);
-            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .masking = g.mask, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .mask_kind = g.mask, .masking = g.mask != .none, .blend = g.blend, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
             ng += 1;
             // A mask draws first, into a layer of its own.
             surface = .{ .bmp = .{ .pixels = mask orelse px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
@@ -1336,8 +1337,10 @@ const Group = struct {
     clip: ?path.Path,
     /// The mask's layer, as big; null without one.
     mask: ?[]u32 = null,
+    mask_kind: DrawList.Mask = .none,
     /// Drawing the mask still (before `end_mask`).
     masking: bool = false,
+    blend: DrawList.Blend = .normal,
     filter: []const DrawList.FilterStep = &.{},
     filter_scale: f32 = 1,
     /// The clip and rows around it: where the layer goes.
@@ -1387,15 +1390,36 @@ fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Sur
             if (px < 0 or py < 0 or px >= c.w or py >= c.h) continue;
             m = (m * c.a[@as(usize, @intCast(py)) * c.w + @as(usize, @intCast(px))] + 127) / 255;
         }
-        if (g.mask) |mk| m = (m * luminance(mk[i]) + 127) / 255;
+        if (g.mask) |mk| m = (m * (if (g.mask_kind == .alpha) mk[i] >> 24 else luminance(mk[i])) + 127) / 255;
         if (m == 0) continue;
         const un = struct {
             fn f(v: u32, alpha: u8) u8 {
                 return @intCast(@min(255, ((v & 0xff) * 255 + alpha / 2) / alpha));
             }
         }.f;
-        view.blend(@intCast(x), @intCast(y), .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, @intCast(m));
+        var c: Color = .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a };
+        if (g.blend != .normal) c = blended(g.blend, view.pixels[y * view.stride + x], c);
+        view.blend(@intCast(x), @intCast(y), c, @intCast(m));
     };
+}
+
+/// `c` as it is put over `under` (premultiplied) in a blend mode: in
+/// straight sRGB values, as PDF blends device colors.
+fn blended(mode: DrawList.Blend, under: u32, c: Color) Color {
+    const ab: u32 = under >> 24;
+    if (ab == 0) return c;
+    const f = struct {
+        fn of(v: u32, a: u32) f32 {
+            return @as(f32, @floatFromInt(@min(255, ((v & 0xff) * 255 + a / 2) / a))) / 255;
+        }
+        fn byte(v: f32) u8 {
+            return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+        }
+    };
+    const cb = .{ f.of(under >> 16, ab), f.of(under >> 8, ab), f.of(under, ab) };
+    const cs = .{ @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255, @as(f32, @floatFromInt(c.b)) / 255 };
+    const out = blend_mod.mix(mode, cb, @as(f32, @floatFromInt(ab)) / 255, cs);
+    return .{ .r = f.byte(out[0]), .g = f.byte(out[1]), .b = f.byte(out[2]), .a = c.a };
 }
 
 /// `from..to` cut to `0..len`, as indexes.
@@ -2659,7 +2683,7 @@ test "a group clips like push_clip, and clips inside it work" {
 
 test "a mask: what it draws white shows the group, black hides it, gray halves it, a color by its luminance" {
     const full: DrawList.Command = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
-    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .mask = true } };
+    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .mask = .luminance } };
     const half = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }, .end_mask, full, .pop_group });
     try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }})), &half);
     const gray = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0x808080) } }, .end_mask, full, .pop_group });
@@ -2753,6 +2777,50 @@ test "a filtered group is filtered whole even when only part of it is drawn" {
     };
 }
 
+test "a blend mode mixes a group with what's beneath; an alpha mask reads only alpha" {
+    const al = testing.allocator;
+    var px: [4]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = 2, .height = 2, .stride = 2 };
+    var r = try Rasterizer.init(al, 1, 1);
+    defer r.deinit(al);
+    var cache = GlyphCache.init(al, 1 << 16);
+    defer cache.deinit();
+    const back = [_]DrawList.Command{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } }};
+    // Multiply: white beneath gray keeps gray; a gray layer over gray
+    // multiplies in sRGB values: 0x80 × 0x80 / 255 = 0x40.
+    const cmds = back ++ [_]DrawList.Command{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .blend = .multiply } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } },
+        .pop_group,
+    };
+    @memset(&px, 0xff000000);
+    try render(al, &cmds, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xff404040), px[0]);
+    // Screen over the same: 1 − (1 − ½)² ≈ 0xc0.
+    var screen = cmds;
+    screen[1].push_group.blend = .screen;
+    try render(al, &screen, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xffc0c0c0), px[0]);
+    // An alpha mask: a black mask at half alpha shows half the group
+    // (a luminance one would show nothing).
+    const masked = [_]DrawList.Command{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .mask = .alpha } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hexa(0x00000080) } },
+        .end_mask,
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0xffffff) } },
+        .pop_group,
+    };
+    @memset(&px, 0xff000000);
+    try render(al, &masked, &b, &r, &cache);
+    const half = px[0] & 0xff;
+    try testing.expect(half > 0x90 and half < 0xd0);
+    var lum = masked;
+    lum[0].push_group.mask = .luminance;
+    @memset(&px, 0xff000000);
+    try render(al, &lum, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xff000000), px[0]);
+}
+
 test "masks and filters drawn on threads are the same as on one" {
     var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
     defer glyphs.deinit();
@@ -2764,7 +2832,7 @@ test "masks and filters drawn on threads are the same as on one" {
     // band's commands would miss what spills into it.
     const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 4, .y = 16 } } }};
     const cmds = [_]DrawList.Command{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .mask = true } },
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .mask = .luminance } },
         .{ .rect = .{ .rect = .{ .x = 20, .y = 30, .w = 200, .h = 100 }, .color = .hex(0xa0a0a0) } },
         .end_mask,
         .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .color = .hex(0x3366cc) } },

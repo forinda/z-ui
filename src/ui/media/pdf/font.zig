@@ -5,7 +5,7 @@
 //! names, `Differences`, the font program's own cmap or built-in
 //! encoding) and composite fonts (Type0: a CMap gives CIDs, the CIDFont
 //! maps them to glyphs, `W` gives widths). Outlines come from the
-//! embedded font program (TrueType, OpenType or bare CFF) or, when there
+//! embedded font program (TrueType, OpenType, bare CFF or Type 1) or, when there
 //! is none, from zui's bundled fonts by each glyph's Unicode value.
 //!
 //! Spec: ISO 32000-1 (PDF 1.7), 9.6 Simple fonts, 9.7 Composite fonts,
@@ -15,9 +15,9 @@
 //! Type 3 fonts keep their glyph procedures (`Font.type3`), which the
 //! content stream interpreter runs.
 //!
-//! ponytail: Type 1 font programs (`FontFile`) aren't drawn: their glyphs
-//! come from the bundled fonts by name, so text keeps its place and
-//! roughly its look. The standard 14
+//! Type 1 programs (`FontFile`) are read by `type1.zig`.
+//!
+//! ponytail: the standard 14
 //! fonts are Inter (sans and serif alike) and JetBrains Mono (Courier),
 //! with Inter's widths unless the font gives `Widths`. Predefined CMaps
 //! other than Identity-H/V read two-byte codes as CIDs; vertical writing
@@ -31,6 +31,7 @@ const encodings = @import("encodings.zig");
 const path = @import("../../render/path.zig");
 const ZFont = @import("../../font/Font.zig");
 const Cff = @import("../../font/cff.zig").Cff;
+const Type1 = @import("type1.zig").Type1;
 const bundled = @import("../../font/bundled.zig");
 const test_pdf = @import("test_pdf.zig");
 const test_font = @import("../../font/test_font.zig");
@@ -53,6 +54,8 @@ pub const Face = union(enum) {
     sfnt: ZFont,
     /// A bare CFF program (`FontFile3` Type1C or CIDFontType0C).
     cff: Cff,
+    /// A Type 1 program (`FontFile`).
+    type1: Type1,
 };
 
 /// A Type 3 font's glyph procedures.
@@ -248,6 +251,7 @@ pub const Font = struct {
             // ponytail: a bare CFF's widths are in its charstrings; PDFs
             // that embed one give Widths, so this is rarely reached.
             .cff => 0.5,
+            .type1 => |*t| t.advance(g) * f.scale,
         };
     }
 
@@ -273,6 +277,7 @@ pub const Font = struct {
                 else => {},
             },
             .cff => |*c| c.outline(g, &sink) catch {},
+            .type1 => |*t| t.outline(g, &sink) catch {},
         }
         if (sink.oom) return error.OutOfMemory;
     }
@@ -336,6 +341,12 @@ fn streamData(file: *File, o: ?syntax.Object, limit: usize) Error!?[]const u8 {
 /// The embedded font program in descriptor `fd`, parsed.
 fn program(file: *File, fd: ?Dict) Error!?Face {
     const d = fd orelse return null;
+    if (try streamData(file, d.get("FontFile"), max_program)) |data| {
+        return .{ .type1 = Type1.parse(file.a, data) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        } };
+    }
     if (try streamData(file, d.get("FontFile2"), max_program)) |data| {
         return .{ .sfnt = ZFont.parse(data) catch return null };
     }
@@ -357,6 +368,7 @@ fn scaleOf(face: Face) f32 {
         .sfnt => |s| 1 / @as(f32, @floatFromInt(s.units_per_em)),
         // ponytail: the FontMatrix is taken to be the usual 1/1000.
         .cff => 0.001,
+        .type1 => |t| t.scale,
     };
 }
 
@@ -379,7 +391,7 @@ pub fn load(file: *File, d: Dict) Error!Font {
     const enc_dict: ?Dict = if (enc == .dict) enc.dict else null;
     const base_name = if (enc == .name) enc.name else if (enc_dict) |e| try nameOf(file, e.get("BaseEncoding")) else null;
     const has_encoding = enc != .null;
-    const builtin_cff = f.face == .cff and base_name == null;
+    const builtin_cff = (f.face == .cff or f.face == .type1) and base_name == null;
     if (!builtin_cff and !(symbolic and !has_encoding)) {
         const b: encodings.Base = if (base_name) |n|
             (if (std.mem.eql(u8, n, "WinAnsiEncoding")) .win_ansi else if (std.mem.eql(u8, n, "MacRomanEncoding")) .mac_roman else .standard)
@@ -420,6 +432,13 @@ pub fn load(file: *File, d: Dict) Error!Font {
                 if (name) |n| g = cf.glyphNamed(n) orelse 0;
                 if (g == 0) g = cf.glyphForCode(c) orelse 0;
                 if (u == 0) if (cf.glyphName(g)) |n| {
+                    u = encodings.unicode(n) orelse 0;
+                };
+            },
+            .type1 => |*t| {
+                if (name) |n| g = t.glyphNamed(n) orelse 0;
+                if (g == 0) g = t.glyphForCode(c) orelse 0;
+                if (u == 0) if (t.glyphName(g)) |n| {
                     u = encodings.unicode(n) orelse 0;
                 };
             },
@@ -687,6 +706,48 @@ test "a bare CFF font: its built-in encoding, or names through Differences" {
         prog,
     });
     try testing.expectEqual(2, g.glyph(codeOf('A'))); // exclam: SID 2, glyph 2
+}
+
+test "#451: a Type 1 program (FontFile): its glyphs drawn, widths from hsbw, names through its encoding or Differences" {
+    const type1 = @import("type1.zig");
+    const op = type1.op;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try type1.testProgram(a, &.{
+        .{ ".notdef", &.{ 0, 250, op.hsbw, op.endchar } },
+        .{ "A", &.{ 50, 600, op.hsbw, 0, 0, op.rmoveto, 500, op.hlineto, 700, op.vlineto, op.closepath, op.endchar } },
+        .{ "B", &.{ 0, 450, op.hsbw, 0, 0, op.rmoveto, 100, op.hlineto, op.closepath, op.endchar } },
+    }, &.{}, false);
+    const prog = try std.fmt.allocPrint(a, "<< /Length {d} /Length1 0 /Length2 0 /Length3 0 >>\nstream\n{s}\nendstream", .{ data.len, data });
+    const f = try testFont(&arena, &.{
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+T /FontDescriptor 3 0 R >>",
+        "<< /Type /FontDescriptor /Flags 4 /FontFile 4 0 R >>",
+        prog,
+    });
+    try testing.expect(!f.fallback);
+    const g = f.glyph(codeOf('A'));
+    try testing.expectEqual(1, g);
+    try testing.expectEqualSlices(u21, &.{'A'}, textOf(&f, codeOf('A')));
+    try testing.expectApproxEqAbs(@as(f32, 0.6), f.width(codeOf('A')), 1e-6);
+    var segs: std.ArrayList(path.Segment) = .empty;
+    try f.outline(a, g, &segs);
+    try testing.expectEqual(4, segs.items.len);
+    try testing.expectApproxEqAbs(@as(f32, 0.55), segs.items[2].line.x, 1e-6);
+    // Differences name glyphs over the program's own encoding.
+    const d = try testFont(&arena, &.{
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+T /Encoding << /Differences [65 /B] >> /FontDescriptor 3 0 R >>",
+        "<< /Type /FontDescriptor /Flags 4 /FontFile 4 0 R >>",
+        prog,
+    });
+    try testing.expectEqual(2, d.glyph(codeOf('A')));
+    // A broken program: the bundled font, as before.
+    const broken = try testFont(&arena, &.{
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 3 0 R >>",
+        "<< /Type /FontDescriptor /Flags 32 /FontFile 4 0 R >>",
+        "<< /Length 4 >>\nstream\njunk\nendstream",
+    });
+    try testing.expect(broken.fallback);
 }
 
 test "a Type0 font: Identity-H, W widths, CIDToGIDMap, ToUnicode" {
