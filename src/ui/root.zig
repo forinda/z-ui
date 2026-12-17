@@ -227,6 +227,12 @@ pub const media = struct {
     pub const jpeg = @import("media/jpeg.zig");
     /// GIF files, still or animated, decoded to whole frames.
     pub const gif = @import("media/gif.zig");
+    /// BMP files (and the bitmaps in ICO and CUR) decoded to pixels.
+    pub const bmp = @import("media/bmp.zig");
+    /// ICO and CUR files: the image nearest a size decoded.
+    pub const ico = @import("media/ico.zig");
+    /// WebP files, lossy and lossless, still or animated.
+    pub const webp = @import("media/webp.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
     /// JPEG and PDF images' embedded profiles go through.
     pub const icc = @import("media/icc.zig");
@@ -408,6 +414,11 @@ test {
     _ = @import("media/animation.zig");
     _ = @import("media/gif.zig");
     _ = @import("media/icc.zig");
+    _ = @import("media/bmp.zig");
+    _ = @import("media/ico.zig");
+    _ = @import("media/webp.zig");
+    _ = @import("media/vp8l.zig");
+    _ = @import("media/vp8.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
