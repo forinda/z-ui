@@ -1,0 +1,995 @@
+// SPDX-License-Identifier: MIT
+
+//! Dock areas: the panels an app docks along the window's edges, a
+//! bottom area (a terminal, problems, output) and side areas, as VS
+//! Code's panel and side bars are.
+//!
+//!     var v = try zui.widgets.beginDock(f, @src(), rect, &app.dock, .{});
+//!     try editor(f, v.center);
+//!     while (try v.next()) |p| {
+//!         const id = app.dock.panels[p.panel].id;
+//!         if (eql(u8, id, "terminal")) try terminal(f, p.rect);
+//!         if (eql(u8, id, "problems")) try problems(f, p.rect);
+//!     }
+//!     try zui.widgets.endDock(f, &v);
+//!
+//! Each area is a strip of its panels' tabs (closable, reorderable,
+//! scrolling past its width) and a menu (the panels, Move to another
+//! edge, Maximize, Hide) over the panel shown, and a divider between it
+//! and the center. Panels and areas are the app's plain values (`Dock`):
+//! which edge each panel is on and whether it's closed, each area's
+//! size, the panel it shows, whether it's shown or maximized. The app
+//! saves and restores them; zui writes no files.
+//!
+//! Resizing: an area keeps its size as a share of the window (`Area.size`;
+//! `Area.px` its logical pixels as laid out), at least `Options.min` and at
+//! most `Options.cap` of the room, so the center keeps the rest. Dragged
+//! below half its minimum it snaps hidden (VS Code's), and dragged out
+//! again, in the same drag, it comes back; Enter or a double click on the
+//! divider hides it or brings it back at its size; the arrows, Home and
+//! End resize it. The divider is a `separator` with a range in percent.
+//!
+//! Keyboard: Ctrl+PageUp/PageDown in an area show the panel before or
+//! after; F6 and Shift+F6 move the focus between the center and the areas
+//! shown (each part's first control); `Dock.focus` puts the focus in an
+//! area's panel, showing it, or back where it came from when it's there.
+//! An area hidden with the focus in it gives the focus back. Each area is
+//! a `region` landmark named after its panel, its tabs `tab`s.
+//!
+//! See: https://code.visualstudio.com/docs/getstarted/userinterface,
+//! https://www.w3.org/WAI/ARIA/apg/practices/landmark-regions/
+
+const std = @import("std");
+const Ui = @import("../core/Ui.zig");
+const Id = @import("../core/id.zig").Id;
+const Rect = @import("../render/DrawList.zig").Rect;
+const Icon = @import("../icons/icons.zig").Icon;
+const lucide = @import("../icons/lucide.zig");
+const common = @import("common.zig");
+const pane = @import("pane.zig");
+const tabs = @import("tabs.zig");
+const menu = @import("menu.zig");
+const menu_button = @import("menu_button.zig");
+const Key = @import("../platform/key.zig").Key;
+
+/// A window edge an area docks along.
+pub const Edge = enum { left, right, bottom };
+
+/// One of the app's panels.
+pub const Panel = struct {
+    /// What the app knows it by; borrowed.
+    id: []const u8,
+    /// Its tab's text and its area's name; borrowed.
+    title: []const u8,
+    icon: ?Icon = null,
+    /// A count shown after the title (problems found); 0 for none.
+    badge: u32 = 0,
+    /// The area it's docked in.
+    edge: Edge = .bottom,
+    /// Closed from its tab: in no area until the app opens it (`Dock.show`).
+    closed: bool = false,
+};
+
+/// An area's state: plain values for the app to save.
+pub const Area = struct {
+    shown: bool = false,
+    /// Its share of the window across its edge (its height for the
+    /// bottom), 0..1: what a window resized keeps.
+    size: f32 = 0.3,
+    /// Its size as last laid out, logical pixels (written by `beginDock`).
+    px: f32 = 0,
+    /// The panel it shows: an index into `Dock.panels`.
+    active: usize = 0,
+    /// Taking the whole of the dock's rect.
+    maximized: bool = false,
+};
+
+/// The app's panels and its areas.
+pub const Dock = struct {
+    /// The panels, in their tabs' order (a tab dragged moves its panel).
+    panels: []Panel,
+    areas: std.EnumArray(Edge, Area) = .initFill(.{}),
+    /// Set by the app to put the keyboard focus into that area's panel
+    /// (shown first), or back where it came from when it's already
+    /// there; `beginDock` takes it.
+    focus: ?Edge = null,
+
+    /// Opens panel `i` and shows it in its area.
+    pub fn show(d: *Dock, i: usize) void {
+        d.panels[i].closed = false;
+        const a = d.areas.getPtr(d.panels[i].edge);
+        a.shown = true;
+        a.active = i;
+    }
+};
+
+/// How the dock is built.
+pub const Options = struct {
+    /// Tells apart docks built by the same call (in a loop).
+    key: u64 = 0,
+    /// The least an area is, logical pixels.
+    min: f32 = 100,
+    /// The most of the room an area takes: the center keeps the rest.
+    cap: f32 = 0.5,
+};
+
+/// An area shown: the panel to build and the rect to build it in.
+pub const Shown = struct { edge: Edge, panel: usize, rect: Rect };
+
+const zero: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+
+/// The parts F6 goes between, in order: the center, then the areas.
+const part_order = [_]?Edge{ null, .left, .right, .bottom };
+
+fn partOf(e: ?Edge) usize {
+    return if (e) |x| @as(usize, @backingInt(x)) + 1 else 0;
+}
+
+/// What a dock keeps across frames.
+const State = struct {
+    /// Each part's rect last frame (pixels: the center, then each area),
+    /// to tell which the focus is in.
+    last: [4]Rect = @splat(zero),
+    /// Where the focus was when `Dock.focus` took it into an area.
+    back: Id = .none,
+    /// The part to hand the focus to as it's built.
+    hand: ?usize = null,
+    divider: [3]Divider = @splat(.{}),
+};
+
+const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false };
+
+/// A dock being built: its center, then each area shown (`next`).
+pub const DockView = struct {
+    f: *Ui.Frame,
+    id: Id,
+    d: *Dock,
+    st: *State,
+    /// Where the app builds what the areas dock around (its editor).
+    center: Rect,
+    /// Each area's rect, null when it isn't shown.
+    rects: std.EnumArray(Edge, ?Rect) = .initFill(null),
+    step: usize = 0,
+    open: ?Edge = null,
+    /// Where each part's input regions start and end, this frame.
+    from: [4]usize = @splat(0),
+    to: [4]usize = @splat(0),
+    /// Where an area's content (past its strip) starts.
+    content_from: [4]usize = @splat(0),
+
+    /// The next area to build, or null once every area shown is.
+    pub fn next(v: *DockView) !?Shown {
+        try v.close();
+        const f = v.f;
+        if (v.step == 0) v.to[0] = regions(f);
+        while (v.step < 3) {
+            const e: Edge = @fromBackingInt(@intCast(v.step));
+            v.step += 1;
+            const rect = v.rects.get(e) orelse continue;
+            const a = v.d.areas.getPtr(e);
+            const p = v.d.panels[a.active];
+            v.from[partOf(e)] = regions(f);
+            try f.beginNode(.{ .id = regionId(v.id, e), .role = .region, .label = p.title, .bounds = rect });
+            v.open = e;
+            const content = try strip(v, e, rect);
+            v.content_from[partOf(e)] = regions(f);
+            return .{ .edge = e, .panel = v.d.areas.get(e).active, .rect = content };
+        }
+        return null;
+    }
+
+    /// Ends the area built last.
+    fn close(v: *DockView) !void {
+        const e = v.open orelse return;
+        v.open = null;
+        v.f.endNode();
+        const k = partOf(e);
+        v.to[k] = regions(v.f);
+        if (v.st.hand == k) {
+            if (!handTo(v.f, v.content_from[k], v.to[k])) _ = handTo(v.f, v.from[k], v.to[k]);
+            v.st.hand = null;
+        }
+    }
+};
+
+fn regions(f: *const Ui.Frame) usize {
+    return if (f.input) |in| in.next.items.len else 0;
+}
+
+/// Focuses the first Tab stop among this frame's regions `from..to`.
+fn handTo(f: *Ui.Frame, from: usize, to: usize) bool {
+    const in = f.input orelse return false;
+    const end = @min(to, in.next.items.len);
+    for (in.next.items[@min(from, end)..end]) |reg| if (reg.sense.focus and reg.tab_stop) {
+        f.focus(reg.id);
+        return true;
+    };
+    return false;
+}
+
+/// The id of edge `e`'s area node: what its tabs control.
+pub fn regionId(dock: Id, e: Edge) Id {
+    return .of(dock, @src(), @backingInt(e));
+}
+
+/// The part (0 the center, else 1 + edge) last frame's widget `w` was in.
+fn partAt(st: *const State, f: *const Ui.Frame, w: Id) ?usize {
+    if (w == .none) return null;
+    const in = f.input orelse return null;
+    for (in.regions.items) |reg| if (reg.id == w) {
+        const cx = reg.rect.x + reg.rect.w / 2;
+        const cy = reg.rect.y + reg.rect.h / 2;
+        var k: usize = 4;
+        while (k > 0) {
+            k -= 1;
+            const r = st.last[k];
+            if (cx >= r.x and cx < r.x + r.w and cy >= r.y and cy < r.y + r.h) return k;
+        }
+        return null;
+    };
+    return null;
+}
+
+/// Whether panel `i` is open in area `e`.
+fn openIn(d: *const Dock, e: Edge, i: usize) bool {
+    return i < d.panels.len and d.panels[i].edge == e and !d.panels[i].closed;
+}
+
+/// The first open panel of area `e`, if it has one.
+fn firstIn(d: *const Dock, e: Edge) ?usize {
+    for (0..d.panels.len) |i| if (openIn(d, e, i)) return i;
+    return null;
+}
+
+/// Starts the dock in `rect`: lays out its areas around the center
+/// (`DockView.center`), takes the keys and the dividers' drags.
+pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, d: *Dock, opts: Options) !DockView {
+    const id = f.id(src, opts.key);
+    const st = try f.state(State, id);
+    var v: DockView = .{ .f = f, .id = id, .d = d, .st = st, .center = rect };
+    // Each area's panel: one open on its edge, or none (not shown).
+    for (std.enums.values(Edge)) |e| {
+        const a = d.areas.getPtr(e);
+        if (!openIn(d, e, a.active)) a.active = firstIn(d, e) orelse 0;
+    }
+    const focused = if (f.input) |in| in.focused else .none;
+    if (d.focus) |e| {
+        d.focus = null;
+        if (partAt(st, f, focused) == partOf(e)) {
+            if (st.back != .none) f.focus(st.back) else st.hand = 0;
+        } else if (firstIn(d, e) != null) {
+            st.back = focused;
+            d.areas.getPtr(e).shown = true;
+            st.hand = partOf(e);
+        }
+    }
+    try keys(&v, focused);
+
+    const line = @max(1, @round(f.scale));
+    var room = rect;
+    var maxed: ?Edge = null;
+    for (std.enums.values(Edge)) |e| {
+        const a = d.areas.get(e);
+        if (a.shown and a.maximized and firstIn(d, e) != null) maxed = e;
+    }
+    if (maxed) |e| {
+        v.rects.set(e, rect);
+        d.areas.getPtr(e).px = (if (e == .bottom) rect.h else rect.w) / f.scale;
+        v.center = .{ .x = rect.x, .y = rect.y, .w = 0, .h = 0 };
+    } else for (std.enums.values(Edge)) |e| {
+        if (firstIn(d, e) == null) continue;
+        const a = d.areas.getPtr(e);
+        a.maximized = false;
+        const length = if (e == .bottom) room.h else room.w;
+        const room_left = @max(0, length - line);
+        try divider(&v, e, room, room_left, opts);
+        if (!a.shown) continue;
+        const px = sizeOf(a.size, room_left, f.scale, opts);
+        a.px = px / f.scale;
+        switch (e) {
+            .left => {
+                v.rects.set(e, .{ .x = room.x, .y = room.y, .w = px, .h = room.h });
+                room.x += px + line;
+                room.w = @max(0, room.w - px - line);
+            },
+            .right => {
+                v.rects.set(e, .{ .x = room.x + room.w - px, .y = room.y, .w = px, .h = room.h });
+                room.w = @max(0, room.w - px - line);
+            },
+            .bottom => {
+                v.rects.set(e, .{ .x = room.x, .y = room.y + room.h - px, .w = room.w, .h = px });
+                room.h = @max(0, room.h - px - line);
+            },
+        }
+    }
+    if (maxed == null) v.center = room;
+    v.from[0] = regions(f);
+    return v;
+}
+
+/// An area's size in pixels, from its share of `length`: at least the
+/// minimum, at most the cap (the minimum winning over the cap, and both
+/// within `length`).
+fn sizeOf(size: f32, length: f32, scale: f32, opts: Options) f32 {
+    const share = if (std.math.isFinite(size)) size else 0.3;
+    const lo = @min(opts.min * scale, length);
+    const hi = @max(lo, std.math.clamp(opts.cap, 0, 1) * length);
+    return @round(std.math.clamp(share * length, lo, hi));
+}
+
+/// Ends the dock `beginDock` started, after its areas.
+pub fn endDock(f: *Ui.Frame, v: *DockView) !void {
+    while (try v.next()) |_| {}
+    const st = v.st;
+    if (st.hand == 0) {
+        _ = handTo(f, v.from[0], v.to[0]);
+        st.hand = null;
+    }
+    // An area gone with the focus in it gives it back.
+    const focused = if (f.input) |in| in.focused else .none;
+    if (partAt(st, f, focused)) |k| if (k > 0 and v.rects.get(@fromBackingInt(@intCast(k - 1))) == null) {
+        if (st.back != .none) f.focus(st.back) else _ = handTo(f, v.from[0], v.to[0]);
+        st.back = .none;
+    };
+    st.last[0] = v.center;
+    for (std.enums.values(Edge)) |e| st.last[partOf(e)] = v.rects.get(e) orelse zero;
+    st.hand = null;
+}
+
+/// Ctrl+PageUp/PageDown in an area, F6 and Shift+F6 anywhere.
+fn keys(v: *DockView, focused: Id) !void {
+    const f = v.f;
+    for (f.events, 0..) |ev, n| {
+        if (ev != .key or !ev.key.pressed) continue;
+        const m = ev.key.mods;
+        const to = if (f.targets.len == f.events.len) f.targets[n] else focused;
+        switch (ev.key.key) {
+            .page_up, .page_down => if (m.ctrl and !m.shift and !m.alt and !m.super) {
+                const k = partAt(v.st, f, to) orelse continue;
+                if (k == 0) continue;
+                const e: Edge = @fromBackingInt(@intCast(k - 1));
+                const a = v.d.areas.getPtr(e);
+                const count = v.d.panels.len;
+                var i = a.active;
+                for (0..count) |_| {
+                    i = if (ev.key.key == .page_down) (i + 1) % count else (i + count - 1) % count;
+                    if (openIn(v.d, e, i)) break;
+                }
+                a.active = i;
+            },
+            .f6 => if (!m.ctrl and !m.alt and !m.super) {
+                const here = partAt(v.st, f, to) orelse 0;
+                var at: usize = 0;
+                for (part_order, 0..) |p, j| if (partOf(p) == here) {
+                    at = j;
+                };
+                for (1..part_order.len) |step| {
+                    const j = if (m.shift) (at + part_order.len - step) % part_order.len else (at + step) % part_order.len;
+                    const p = part_order[j];
+                    if (p) |e| if (!v.d.areas.get(e).shown or firstIn(v.d, e) == null) continue;
+                    v.st.hand = partOf(p);
+                    break;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+/// Edge `e`'s divider, at the side of `room` it docks on (its area
+/// shown or not): drags, keys, double clicks; its node and line.
+fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void {
+    const f = v.f;
+    const a = v.d.areas.getPtr(e);
+    const did: Id = .of(v.id, @src(), @backingInt(e));
+    const s = f.scale;
+    const line = @max(1, @round(s));
+    const grab = @round(3 * s);
+    const lo = @min(opts.min * s, length);
+    const hi = @max(lo, std.math.clamp(opts.cap, 0, 1) * length);
+    const px: f32 = if (a.shown) sizeOf(a.size, length, s, opts) else 0;
+    const horizontal = e == .bottom;
+    // The line: between the area and the center, or at the edge.
+    const at: f32 = switch (e) {
+        .left => room.x + px,
+        .right => room.x + room.w - px - line,
+        .bottom => room.y + room.h - px - line,
+    };
+    const handle: Rect = if (horizontal)
+        .{ .x = room.x, .y = at - grab, .w = room.w, .h = line + 2 * grab }
+    else
+        .{ .x = at - grab, .y = room.y, .w = line + 2 * grab, .h = room.h };
+    const i = try f.interact(did, handle, .{ .click = true, .focus = true });
+    if (i.hovered or i.active) f.cursor = if (horizontal) .ns_resize else .ew_resize;
+    const ds = &v.st.divider[@backingInt(e)];
+    // From the edge to the pointer: the size it asks for.
+    const reach = struct {
+        fn of(edge: Edge, r: Rect, p: anytype) f32 {
+            return switch (edge) {
+                .left => p.x - r.x,
+                .right => r.x + r.w - p.x,
+                .bottom => r.y + r.h - p.y,
+            };
+        }
+    }.of;
+    var toggle = false;
+    var want: ?f32 = null;
+    if (i.pressed) {
+        ds.offset = reach(e, room, i.pressed_at) - px;
+        const t = pane.pressTime(f);
+        toggle = ds.primed and t != 0 and t -% ds.time <= common.doubleClickMs(f);
+        ds.primed = !toggle and t != 0;
+        ds.time = t;
+    }
+    if (i.active and !i.pressed) if (f.pointer) |p| {
+        const w = reach(e, room, p) - ds.offset;
+        // Below half its minimum it snaps hidden; out again, it's back.
+        if (w < lo / 2) {
+            a.shown = false;
+        } else {
+            a.shown = true;
+            want = w;
+        }
+    };
+    const step = 16 * s;
+    for (f.events, 0..) |ev, n| if (ev == .key and ev.key.pressed and common.sentTo(f, n, did, i)) {
+        const m = ev.key.mods;
+        if (m.ctrl or m.alt or m.super) continue;
+        const grow: Key = switch (e) {
+            .left => .right,
+            .right => .left,
+            .bottom => .up,
+        };
+        const shrink: Key = switch (e) {
+            .left => .left,
+            .right => .right,
+            .bottom => .down,
+        };
+        const k = ev.key.key;
+        if (k == grow or k == shrink) {
+            const now = want orelse px;
+            want = now + if (k == grow) step else -step;
+            a.shown = true;
+        } else switch (k) {
+            .home => {
+                want = lo;
+                a.shown = true;
+            },
+            .end => {
+                want = hi;
+                a.shown = true;
+            },
+            .enter => toggle = !toggle,
+            else => {},
+        }
+    };
+    if (want) |w| if (length > 0) {
+        a.size = std.math.clamp(w, lo, hi) / length;
+    };
+    if (toggle) a.shown = !a.shown;
+    const pc = if (length > 0) 100 / length else 0;
+    const shown_px: f32 = if (a.shown) sizeOf(a.size, length, s, opts) else 0;
+    try f.describe(.{
+        .id = did,
+        .role = .separator,
+        .label = switch (e) {
+            .left => "Left Panel",
+            .right => "Right Panel",
+            .bottom => "Bottom Panel",
+        },
+        .value = try std.fmt.allocPrint(f.arena, "{d}%", .{@as(u32, @intFromFloat(@round(shown_px * pc)))}),
+        .range = .{ .min = 0, .max = hi * pc, .value = shown_px * pc },
+        .bounds = handle,
+    });
+    if (a.shown) {
+        const hot = i.hovered or i.active or i.focused;
+        const at_now: f32 = switch (e) {
+            .left => room.x + shown_px,
+            .right => room.x + room.w - shown_px - line,
+            .bottom => room.y + room.h - shown_px - line,
+        };
+        const bar: Rect = if (horizontal) .{ .x = room.x, .y = at_now, .w = room.w, .h = line } else .{ .x = at_now, .y = room.y, .w = line, .h = room.h };
+        try f.add(.{ .rect = .{ .rect = bar, .color = if (hot) f.theme.colors.accent else f.theme.colors.border } });
+    }
+}
+
+/// Edge `e`'s area: its surface, its tabs and menu; returns the rect for
+/// its panel.
+fn strip(v: *DockView, e: Edge, rect: Rect) !Rect {
+    const f = v.f;
+    const d = v.d;
+    const a = d.areas.getPtr(e);
+    try f.add(.{ .rect = .{ .rect = rect, .color = f.theme.colors.surface } });
+    const h = @min(common.controlHeight(f), rect.h);
+    // The open panels of this area, in order.
+    var ix: std.ArrayList(usize) = .empty;
+    for (0..d.panels.len) |i| if (openIn(d, e, i)) try ix.append(f.arena, i);
+    const labels = try f.arena.alloc([]const u8, ix.items.len);
+    const icons = try f.arena.alloc(?Icon, ix.items.len);
+    var sel: usize = 0;
+    for (ix.items, 0..) |i, k| {
+        const p = d.panels[i];
+        labels[k] = if (p.badge > 0) try std.fmt.allocPrint(f.arena, "{s} ({d})", .{ p.title, p.badge }) else p.title;
+        icons[k] = p.icon;
+        if (i == a.active) sel = k;
+    }
+    const mb = @round(h * 1.6); // the icon and its chevron
+    const bar: Rect = .{ .x = rect.x, .y = rect.y, .w = @max(0, rect.w - mb), .h = h };
+    const r = try tabs.tabBar(f, @src(), bar, labels, &sel, .{
+        .key = @backingInt(e) + (@backingInt(v.id) << 2),
+        .label = "Panels",
+        .panel = regionId(v.id, e),
+        .closable = true,
+        .reorder = true,
+        .icons = icons,
+    });
+    // A move first: the area's panels keep their places among its tabs,
+    // so the tab chosen (which follows the move) names the same panel.
+    if (r.moved) |m| if (m.from < ix.items.len and m.to < ix.items.len) {
+        move(d, ix.items[m.from], ix.items[m.to]);
+        // Other edges' panels between them shifted: the area's anew.
+        ix.clearRetainingCapacity();
+        for (0..d.panels.len) |i| if (openIn(d, e, i)) ix.appendAssumeCapacity(i);
+    };
+    if (sel < ix.items.len) a.active = ix.items[sel];
+    for (r.closed) |k| if (k < ix.items.len) {
+        d.panels[ix.items[k]].closed = true;
+    };
+    if (r.closed.len > 0) a.active = firstIn(d, e) orelse 0;
+
+    // The menu: the panels, then where it goes, then its size.
+    var items: std.ArrayList(menu.Item) = .empty;
+    for (ix.items) |i| try items.append(f.arena, .{ .label = d.panels[i].title, .checked = i == a.active });
+    try items.append(f.arena, .{ .separator = true });
+    const moves = [_]struct { Edge, []const u8 }{ .{ .left, "Move to Left" }, .{ .right, "Move to Right" }, .{ .bottom, "Move to Bottom" } };
+    const first_move = items.items.len;
+    for (moves) |mv| if (mv[0] != e) try items.append(f.arena, .{ .label = mv[1] });
+    try items.append(f.arena, .{ .separator = true });
+    const maxi = items.items.len;
+    try items.append(f.arena, .{ .label = if (a.maximized) "Restore Panel Size" else "Maximize Panel Size" });
+    try items.append(f.arena, .{ .label = "Hide Panel" });
+    const menu_rect: Rect = .{ .x = rect.x + rect.w - mb, .y = rect.y, .w = @min(mb, rect.w), .h = h };
+    if (try menu_button.menuButton(f, @src(), menu_rect, "", items.items, .{ .key = @backingInt(e) + (@backingInt(v.id) << 2), .icon = lucide.ellipsis, .label = "Panel Options", .variant = .flat })) |pick| {
+        const k = pick.item;
+        if (k < ix.items.len) {
+            a.active = ix.items[k];
+        } else if (k >= first_move and k < first_move + 2) {
+            var n: usize = 0;
+            for (moves) |mv| if (mv[0] != e) {
+                if (n == k - first_move) {
+                    const p = a.active;
+                    d.panels[p].edge = mv[0];
+                    d.show(p);
+                    a.active = firstIn(d, e) orelse 0;
+                }
+                n += 1;
+            };
+        } else if (k == maxi) {
+            a.maximized = !a.maximized;
+        } else if (k == maxi + 1) {
+            a.shown = false;
+            a.maximized = false;
+        }
+    }
+    return .{ .x = rect.x, .y = rect.y + h, .w = rect.w, .h = @max(0, rect.h - h) };
+}
+
+/// Moves panel `from` to where panel `to` is, the panels between
+/// sliding over; each area keeps showing the same panel.
+fn move(d: *Dock, from: usize, to: usize) void {
+    if (from == to) return;
+    const p = d.panels[from];
+    if (from < to) {
+        std.mem.copyForwards(Panel, d.panels[from..to], d.panels[from + 1 .. to + 1]);
+    } else {
+        std.mem.copyBackwards(Panel, d.panels[to + 1 .. from + 1], d.panels[to..from]);
+    }
+    d.panels[to] = p;
+    for (std.enums.values(Edge)) |e| {
+        const a = d.areas.getPtr(e);
+        const i = a.active;
+        a.active = if (i == from) to else if (from < to and i > from and i <= to) i - 1 else if (to < from and i >= to and i < from) i + 1 else i;
+    }
+}
+
+const testing = std.testing;
+const t_ui = @import("test_ui.zig");
+
+const semantics = @import("../core/semantics.zig");
+const button = @import("button.zig");
+const Theme = @import("../core/theme.zig").Theme;
+const golden = @import("../render/golden.zig");
+
+const Scene = struct {
+    t: t_ui.TestUi = undefined,
+    f: Ui.Frame = undefined,
+    panels: [3]Panel = .{
+        .{ .id = "terminal", .title = "Terminal" },
+        .{ .id = "problems", .title = "Problems", .badge = 3 },
+        .{ .id = "outline", .title = "Outline", .edge = .left },
+    },
+    d: Dock = undefined,
+    w: f32 = 800,
+    h: f32 = 600,
+    opts: Options = .{},
+    /// What `next` gave, in order.
+    shown: [3]Shown = undefined,
+    count: usize = 0,
+    center: Rect = zero,
+
+    fn init(s: *Scene) !void {
+        s.* = .{};
+        try s.t.init();
+        s.d = .{ .panels = &s.panels };
+        s.d.show(0);
+    }
+
+    fn deinit(s: *Scene) void {
+        s.t.deinit();
+    }
+
+    fn frame(s: *Scene) !void {
+        s.f = try s.t.frame(s.w, s.h, 1);
+        var v = try beginDock(&s.f, @src(), .{ .x = 0, .y = 0, .w = s.w, .h = s.h }, &s.d, s.opts);
+        s.center = v.center;
+        _ = try button.button(&s.f, @src(), .{ .x = v.center.x + 10, .y = v.center.y + 10, .w = 80, .h = 24 }, "Editor", .{});
+        s.count = 0;
+        while (try v.next()) |p| {
+            s.shown[s.count] = p;
+            s.count += 1;
+            const id = s.d.panels[p.panel].id;
+            _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
+        }
+        try endDock(&s.f, &v);
+        try s.f.end();
+    }
+
+    fn node(s: *Scene, role: semantics.Role, label: []const u8) ?semantics.Node {
+        for (s.f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n;
+        return null;
+    }
+
+    fn clickOn(s: *Scene, role: semantics.Role, label: []const u8) void {
+        const b = s.node(role, label).?.bounds;
+        t_ui.click(&s.t.ui, b.x + b.w / 2, b.y + b.h / 2);
+    }
+
+    fn focused(s: *Scene) []const u8 {
+        for (s.f.semantics.nodes.items) |n| if (n.state.focused) return n.label;
+        return "";
+    }
+
+    fn area(s: *Scene, e: Edge) ?Shown {
+        for (s.shown[0..s.count]) |p| if (p.edge == e) return p;
+        return null;
+    }
+
+    /// Drags the divider `label` from its middle by (dx, dy), over frames.
+    fn drag(s: *Scene, label: []const u8, dx: f32, dy: f32) !void {
+        const b = s.node(.separator, label).?.bounds;
+        const x = b.x + b.w / 2;
+        const y = b.y + b.h / 2;
+        s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+        s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+        try s.frame();
+        s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x + dx, .y = y + dy } });
+        try s.frame();
+        s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x + dx, .y = y + dy } });
+        try s.frame();
+    }
+};
+
+test "#749: a bottom area takes its share of the window under the center, a region named after its panel with its panels as tabs" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    try testing.expectEqual(1, s.count);
+    const a = s.area(.bottom).?;
+    try testing.expectEqual(0, a.panel);
+    // 30% of the room less the divider's line, under the center.
+    try testing.expect(s.center.y + s.center.h < a.rect.y);
+    try testing.expectEqual(@round(0.3 * 599), s.d.areas.get(.bottom).px);
+    const r = s.node(.region, "Terminal").?;
+    try testing.expectEqual(600 - @round(0.3 * 599), r.bounds.y);
+    try testing.expectEqual(@round(0.3 * 599), r.bounds.h);
+    try testing.expectEqual(600, a.rect.y + a.rect.h); // its panel's rect, under the tabs
+    try testing.expect(s.node(.tab, "Terminal").?.state.selected);
+    try testing.expect(s.node(.tab, "Problems (3)") != null);
+    try testing.expect(s.node(.tab, "Outline") == null); // the left area's, not shown
+    try testing.expect(s.node(.region, "Outline") == null);
+    try testing.expect(s.node(.button, "terminal") != null);
+    try testing.expect(s.node(.button, "problems") == null);
+}
+
+test "#749: a window resized keeps the area's share, within its minimum and the cap" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.h = 1000;
+    try s.frame();
+    try testing.expectEqual(@round(0.3 * 999), s.node(.region, "Terminal").?.bounds.h);
+    s.h = 250; // 30% is under the minimum: the minimum
+    try s.frame();
+    try testing.expectEqual(100, s.node(.region, "Terminal").?.bounds.h);
+    s.d.areas.getPtr(.bottom).size = 0.9; // past the cap: half
+    s.h = 1000;
+    try s.frame();
+    try testing.expectEqual(@round(0.5 * 999), s.node(.region, "Terminal").?.bounds.h);
+    try testing.expect(s.center.h >= 499);
+    s.d.areas.getPtr(.bottom).size = std.math.nan(f32); // not a number: the default share
+    try s.frame();
+    try testing.expectEqual(@round(0.3 * 999), s.node(.region, "Terminal").?.bounds.h);
+}
+
+test "#749: the divider is a separator with a range in percent; dragged, it resizes the area and its share follows" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const sep = s.node(.separator, "Bottom Panel").?;
+    try testing.expectEqualStrings("30%", sep.value);
+    try testing.expectEqual(50, @round(sep.range.?.max));
+    try s.drag("Bottom Panel", 0, -60);
+    const h = s.node(.region, "Terminal").?.bounds.h;
+    try testing.expectEqual(@round(0.3 * 599) + 60, h);
+    try testing.expectApproxEqAbs(h / 599, s.d.areas.get(.bottom).size, 0.002);
+}
+
+test "#749: dragged below half its minimum the area hides, dragged out again in the same drag it's back" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const b = s.node(.separator, "Bottom Panel").?.bounds;
+    const x = b.x + b.w / 2;
+    const y = b.y + b.h / 2;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    try s.frame();
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = 600 - 40 } }); // 40 px: under 50
+    try s.frame();
+    try testing.expect(!s.d.areas.get(.bottom).shown);
+    try testing.expect(s.node(.region, "Terminal") == null);
+    try testing.expectEqualStrings("0%", s.node(.separator, "Bottom Panel").?.value);
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = 600 - 150 } });
+    try s.frame();
+    try testing.expect(s.d.areas.get(.bottom).shown);
+    try testing.expectEqual(150, s.node(.region, "Terminal").?.bounds.h);
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = 600 - 150 } });
+    try s.frame();
+    try testing.expect(s.d.areas.get(.bottom).shown);
+}
+
+test "#749: Enter or a double click on the divider hides the area, and again brings it back at its size; arrows, Home and End resize it" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const sep = s.node(.separator, "Bottom Panel").?;
+    s.t.ui.input.focused = sep.id;
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try testing.expect(!s.d.areas.get(.bottom).shown);
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try testing.expectEqual(@round(0.3 * 599), s.node(.region, "Terminal").?.bounds.h);
+    t_ui.key(&s.t.ui, .up);
+    try s.frame();
+    try testing.expectEqual(@round(0.3 * 599) + 16, s.node(.region, "Terminal").?.bounds.h);
+    t_ui.key(&s.t.ui, .home);
+    try s.frame();
+    try testing.expectEqual(100, s.node(.region, "Terminal").?.bounds.h);
+    t_ui.key(&s.t.ui, .end);
+    try s.frame();
+    try testing.expectEqual(@round(0.5 * 599), s.node(.region, "Terminal").?.bounds.h);
+    // A double click: two presses within the desktop's time (a frame
+    // that took input is built again first, as `run` does).
+    try s.frame();
+    const b = s.node(.separator, "Bottom Panel").?.bounds;
+    const x = b.x + b.w / 2;
+    const y = b.y + b.h / 2;
+    for ([_]u32{ 1000, 1200 }) |time| {
+        s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+        s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y, .time = time } });
+        s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y, .time = time } });
+        try s.frame();
+    }
+    try testing.expect(!s.d.areas.get(.bottom).shown);
+}
+
+test "#749: Ctrl+PageDown and Ctrl+PageUp in an area show the panel after and before it, wrapping" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "terminal").?.id;
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    try s.frame();
+    try testing.expectEqual(1, s.d.areas.get(.bottom).active);
+    try testing.expect(s.node(.region, "Problems") != null);
+    try testing.expect(s.node(.tab, "Problems (3)").?.state.selected);
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true }); // past the last: the first (Outline is the left's)
+    s.t.ui.input.focused = s.node(.button, "problems").?.id;
+    try s.frame();
+    try testing.expectEqual(0, s.d.areas.get(.bottom).active);
+    s.t.ui.input.focused = s.node(.button, "terminal").?.id;
+    t_ui.keyWith(&s.t.ui, .page_up, .{ .ctrl = true });
+    try s.frame();
+    try testing.expectEqual(1, s.d.areas.get(.bottom).active);
+    // In the center, the keys are left alone.
+    s.t.ui.input.focused = s.node(.button, "Editor").?.id;
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    try s.frame();
+    try testing.expectEqual(1, s.d.areas.get(.bottom).active);
+}
+
+test "#749: the menu moves the panel to another edge, maximizes the area and back, and hides it" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.clickOn(.button, "Panel Options");
+    try s.frame();
+    try testing.expect(s.node(.menuitem, "Move to Bottom") == null);
+    s.clickOn(.menuitem, "Move to Right");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(.right, s.d.panels[0].edge);
+    const right = s.node(.region, "Terminal").?.bounds;
+    try testing.expectEqual(800, right.x + right.w);
+    try testing.expectEqual(600, right.h);
+    try testing.expect(s.node(.region, "Problems") != null); // the bottom shows what's left
+    // Maximized: the whole dock, and back.
+    s.clickOn(.button, "Panel Options");
+    try s.frame();
+    s.clickOn(.menuitem, "Maximize Panel Size");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(1, s.count);
+    try testing.expectEqual(800, s.node(.region, s.d.panels[s.shown[0].panel].title).?.bounds.w);
+    try testing.expect(s.node(.button, "Editor") == null or s.center.w == 0);
+    s.clickOn(.button, "Panel Options");
+    try s.frame();
+    s.clickOn(.menuitem, "Restore Panel Size");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(2, s.count);
+    // Hidden.
+    const bottom = s.d.panels[s.area(.bottom).?.panel].title;
+    _ = bottom;
+    s.clickOn(.button, "Panel Options");
+    try s.frame();
+    s.clickOn(.menuitem, "Hide Panel");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(1, s.count);
+}
+
+test "#749: a tab closed closes its panel; a tab moved moves its panel, the area showing the same one" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.clickOn(.tab, "Terminal");
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true, .shift = true });
+    try s.frame();
+    try testing.expectEqualStrings("problems", s.panels[0].id);
+    try testing.expectEqualStrings("terminal", s.panels[1].id);
+    try testing.expectEqual(1, s.d.areas.get(.bottom).active);
+    try s.frame();
+    s.clickOn(.button, "Close Terminal");
+    try s.frame();
+    try testing.expect(s.panels[1].closed);
+    try s.frame();
+    try testing.expect(s.node(.region, "Problems") != null);
+    try testing.expect(s.node(.tab, "Terminal") == null);
+    // The last one closed: the area goes.
+    s.clickOn(.button, "Close Problems (3)");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(0, s.count);
+    try testing.expect(s.node(.separator, "Bottom Panel") == null);
+    s.d.show(1); // opened again by the app
+    try s.frame();
+    try testing.expect(s.node(.region, "Terminal") != null);
+}
+
+test "#749: a tab moved past another edge's panel between them keeps the area's panels and its choice" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.panels = .{
+        .{ .id = "terminal", .title = "Terminal" },
+        .{ .id = "outline", .title = "Outline", .edge = .left },
+        .{ .id = "problems", .title = "Problems" },
+    };
+    s.d.show(0);
+    try s.frame();
+    s.clickOn(.tab, "Terminal");
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true, .shift = true });
+    try s.frame();
+    try testing.expectEqualStrings("terminal", s.panels[s.d.areas.get(.bottom).active].id);
+    try testing.expectEqual(.left, s.panels[0].edge);
+    try s.frame();
+    try testing.expect(s.node(.region, "Terminal") != null);
+    s.clickOn(.tab, "Problems");
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("problems", s.panels[s.d.areas.get(.bottom).active].id);
+}
+
+test "#749: Dock.focus puts the focus in an area's panel, showing it, and back where it was; F6 goes round the parts shown" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "Editor").?.id;
+    s.d.focus = .left;
+    try s.frame();
+    try testing.expect(s.d.areas.get(.left).shown);
+    try s.frame();
+    try testing.expectEqualStrings("outline", s.focused()); // the panel's first Tab stop
+    s.d.focus = .left; // there already: back
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Editor", s.focused());
+    // F6: center, left, bottom, center; Shift+F6 the other way.
+    t_ui.key(&s.t.ui, .f6);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("outline", s.focused());
+    t_ui.key(&s.t.ui, .f6);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("terminal", s.focused());
+    t_ui.key(&s.t.ui, .f6);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Editor", s.focused());
+    t_ui.keyWith(&s.t.ui, .f6, .{ .shift = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("terminal", s.focused());
+}
+
+test "#749: an area hidden with the focus in it gives the focus back" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "Editor").?.id;
+    s.d.focus = .bottom;
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("terminal", s.focused());
+    s.d.areas.getPtr(.bottom).shown = false;
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Editor", s.focused());
+}
+
+test "golden: dock areas (bottom and left, a badge, the divider), dark, light and both high contrasts" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.w = 480;
+    s.h = 320;
+    s.d.show(2);
+    const themes = [_]Theme{ Theme.dark, Theme.light, Theme.dark.highContrast(), Theme.light.highContrast() };
+    inline for (.{ "dock_dark", "dock_light", "dock_high_contrast_dark", "dock_high_contrast_light" }, 0..) |gname, k| {
+        s.t.ui.theme = themes[k];
+        s.f = try s.t.frame(s.w, s.h, 1);
+        var v = try beginDock(&s.f, @src(), .{ .x = 0, .y = 0, .w = s.w, .h = s.h }, &s.d, .{});
+        _ = try button.button(&s.f, @src(), .{ .x = v.center.x + 10, .y = v.center.y + 10, .w = 80, .h = 24 }, "Editor", .{});
+        while (try v.next()) |p| {
+            _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, s.d.panels[p.panel].id, .{ .key = p.panel });
+        }
+        try endDock(&s.f, &v);
+        const bm = try s.t.render(&s.f);
+        defer testing.allocator.free(bm.pixels);
+        try golden.expectMatches(bm, gname);
+    }
+}

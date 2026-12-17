@@ -285,7 +285,7 @@ const Divider = struct {
 
 /// The time of the frame's last left press; 0 when it has none or the
 /// platform gave none.
-fn pressTime(f: *const Ui.Frame) u32 {
+pub fn pressTime(f: *const Ui.Frame) u32 {
     var t: u32 = 0;
     for (f.events) |e| if (e == .pointer_button and e.pointer_button.button == .left and e.pointer_button.pressed) {
         t = e.pointer_button.time;

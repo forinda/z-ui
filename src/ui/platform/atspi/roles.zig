@@ -60,6 +60,7 @@ pub const Role = enum(u32) {
     document_text = 94,
     grouping = 99,
     @"switch" = 130,
+    landmark = 110,
 
     /// The role's name as libatspi gives it (`atspi_role_get_name`):
     /// English, lower case, words apart.
@@ -72,6 +73,7 @@ pub const Role = enum(u32) {
             .menu_item => "menu item",
             .page_tab => "page tab",
             .page_tab_list => "page tab list",
+            .landmark => "landmark",
             .progress_bar => "progress bar",
             .radio_button => "radio button",
             .scroll_bar => "scroll bar",
@@ -135,6 +137,7 @@ pub fn of(role: semantics.Role) Role {
         .toolbar => .tool_bar,
         .alert => .alert,
         .tab_panel => .panel,
+        .region => .landmark, // as GTK's GTK_ACCESSIBLE_ROLE_REGION
         .radio_group => .grouping,
         .toggle_button => .toggle_button,
         .password_input => .password_text, // as GTK's password entry
@@ -335,6 +338,7 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .radio, 44, "radio button" },
         .{ .slider, 51, "slider" },
         .{ .progressbar, 42, "progress bar" },
+        .{ .region, 110, "landmark" },
         .{ .tab_list, 38, "page tab list" },
         .{ .tab, 37, "page tab" },
         .{ .status, 54, "status bar" },
