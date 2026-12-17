@@ -903,9 +903,14 @@ fn drawTransformed(view: *Bitmap, clip: Clip, t: path.Transform, width: usize, h
     const py0 = @max(clip.y0, toPixel(@floor(y0)));
     const px1 = @min(clip.x1, toPixel(@ceil(x1)));
     const py1 = @min(clip.y1, toPixel(@ceil(y1)));
-    // Image pixels a screen pixel spans, across and down.
-    const sx = (@abs(inv.a) + @abs(inv.c)) * w;
-    const sy = (@abs(inv.b) + @abs(inv.d)) * h;
+    // Image pixels a screen pixel spans, across and down: at most
+    // `max_footprint`, so an untrusted transform (a PDF's, sheared till
+    // each pixel's box spans the whole image) reads at most 17 × 17
+    // pixels a pixel.
+    // ponytail: past a 16× shrink the average is of the middle 16 × 16;
+    // a shrunk copy (a mip level) to sample from would be exact.
+    const sx = @min(max_footprint, (@abs(inv.a) + @abs(inv.c)) * w);
+    const sy = @min(max_footprint, (@abs(inv.b) + @abs(inv.d)) * h);
     const average = filter == .linear and (sx > 2 or sy > 2);
     const inside = struct {
         fn f(m: path.Transform, x: f32, y: f32) bool {
@@ -943,6 +948,10 @@ fn drawTransformed(view: *Bitmap, clip: Clip, t: path.Transform, width: usize, h
         }
     }
 }
+
+/// The most image pixels across or down one screen pixel of an image
+/// through a transform averages (`drawTransformed`).
+const max_footprint = 16;
 
 /// Premultiplied pixel `px` blended at `x`, `y` over `cov` of 16 of it.
 fn blendCovered(view: *Bitmap, x: i32, y: i32, px: u32, cov: u32) void {
@@ -3276,6 +3285,21 @@ test "#382: an image turned and shrunk past 2× averages what each pixel covers"
     const g: u8 = @truncate(px[32 * 64 + 32] >> 8);
     // Half white in linear light: sRGB 188 or so, never a stripe's.
     try testing.expect(g > 170 and g < 205);
+}
+
+test "#382: an image sheared till each pixel's footprint spans it reads a bounded box a pixel" {
+    // 1024 × 1024, sheared so a screen pixel's bounds in it span all of
+    // it: without the cap, 64 × 64 pixels each reading a million.
+    const big = try testing.allocator.alloc(u32, 1024 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 0xffffffff);
+    const shear: path.Transform = .{ .a = 64, .b = 64, .c = 63.9, .d = 64.1 };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 1024, .height = 1024, .pixels = big, .transform = shear } }});
+    var lit: usize = 0;
+    for (px) |p| lit += @intFromBool(p != black);
+    try testing.expect(lit > 0);
 }
 
 test "golden: images turned and sheared" {
