@@ -40,6 +40,7 @@ const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
 const time = @import("../time/time.zig");
+const locales = @import("locale.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
@@ -308,6 +309,13 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// Which way frames flow (`Frame.direction`): the app's choice, else
+/// null, the user's language's (`locale`).
+direction: ?locales.Direction = null,
+/// The user's locale: the app's, else read by `run` once from its
+/// window's environment (`LC_ALL`, `LC_MESSAGES`, `LANG`:
+/// `zui.locale.fromEnv`); null for none (`C`), left to right.
+locale: ?locales.Locale = null,
 /// Whether frames draw in high contrast (`theme.highContrast()`: text at
 /// 7:1, edges at 4.5:1): true or false is the app's choice (a setting
 /// of its own); null, the default, follows the desktop
@@ -915,6 +923,12 @@ pub const Frame = struct {
     /// The app's choice about motion (`Ui.reduced_motion`): null follows
     /// `system`. Read it through `reduceMotion`.
     reduced_motion: ?bool = null,
+    /// Which way this frame flows: right to left for Arabic, Hebrew,
+    /// Persian, Urdu... (`Ui.direction`, else `Ui.locale`'s). Give it to
+    /// a `layout.Layout` (`.direction`) to mirror rows; labels put
+    /// `start` text on the right, popups line up with their anchor's
+    /// right edge, chevrons point left.
+    direction: locales.Direction = .ltr,
     /// Set by the app: the window's title; null keeps it. Sent to the
     /// window only when it changes.
     title: ?[]const u8 = null,
@@ -2739,6 +2753,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // The system's zone, once, from the window's environment, unless
     // the app read it (`loadLocalZone`).
     if (ui.local_zone == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| try ui.loadLocalZone(env);
+    // The locale, the same way.
+    if (ui.locale == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| {
+        ui.locale = locales.fromEnv(env);
+    };
     // Read before the first frame: nothing to tell it.
     ui.zone_reloaded = false;
     // Followed (from /etc/localtime) on a system window: timedate1 on the
@@ -3916,6 +3934,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .contrast_warned = &ui.contrast_warned,
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
+        .direction = ui.direction orelse if (ui.locale) |l| l.direction() else .ltr,
         .store = &ui.store,
         .input = &ui.input,
         .drags = &ui.drags,
@@ -8080,6 +8099,47 @@ test "#572: run reads the local zone from the window's environment when the app 
     w.advance(10);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expectEqualStrings("EST5EDT,M3.2.0,M11.1.0", app.zone_id);
+}
+
+test "#440: a frame's direction: the app's, else its locale's, else left to right" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.ltr, f.direction);
+    ui.locale = locales.parse("ar_EG.UTF-8");
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.rtl, f.direction);
+    ui.direction = .ltr;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.ltr, f.direction);
+    try f.end();
+}
+
+test "#440: run reads the locale from the window's environment when the app hasn't" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("LANG", "he_IL.UTF-8");
+    w.zone_env = &env;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        dir: locales.Direction = .ltr,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.dir = f.direction;
+        }
+    };
+    var app: App = .{};
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(.rtl, app.dir);
+    // The app's own is kept.
+    ui.locale = locales.parse("en_US");
+    w.advance(10);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(.ltr, app.dir);
 }
 
 test "#572: loadLocalZone reads TZ for the frames' zone, again when called again" {

@@ -92,6 +92,8 @@ pub const Sources = @import("core/Sources.zig");
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
+/// The user's locale and their language's direction (`core/locale.zig`).
+pub const locale = @import("core/locale.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Dirty rectangles: what changes between two draw lists (`damage.diff`),
@@ -380,6 +382,7 @@ test {
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
+    _ = @import("core/locale.zig");
     _ = @import("widgets/table.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");

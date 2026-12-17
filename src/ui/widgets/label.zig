@@ -32,7 +32,8 @@ const bidi = @import("../text/bidi.zig");
 const Face = measure.Face;
 
 /// Where each line goes across the rectangle: `start` is the left in a
-/// left-to-right paragraph, the right in a right-to-left one.
+/// left-to-right paragraph in a left-to-right frame, the right in a
+/// right-to-left paragraph or frame (`Frame.direction`).
 pub const Align = enum { start, center, end };
 
 /// How a label is drawn.
@@ -93,10 +94,12 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         if (cut) r = try truncated(f, sh, r, shown, size, rect.w, dir);
         const left = rect.x;
         const right = rect.x + rect.w - r.width;
+        // Start is the right in right-to-left text or a right-to-left frame.
+        const from_right = dir == .rtl or f.direction == .rtl;
         const x = switch (opts.@"align") {
-            .start => if (dir == .rtl) right else left,
+            .start => if (from_right) right else left,
             .center => rect.x + (rect.w - r.width) / 2,
-            .end => if (dir == .rtl) left else right,
+            .end => if (from_right) left else right,
         };
         const baseline = @round(top + baseline_in_line);
         if (opts.highlight.len > 0 and lines.len == 1) {
@@ -399,6 +402,19 @@ test "a label aligns its text at the start, center or end" {
     const w = measure.width(&t.faces, "Hi", 14);
     for ([_]Align{ .start, .center, .end }, [_]f32{ 0, (100 - w) / 2, 100 - w }) |a, x| {
         var f = try t.frame(200, 100, 1);
+        try label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Hi", .{ .@"align" = a });
+        try testing.expectApproxEqAbs(x, t_ui.first(&f, .glyph).?.x, 0.5);
+    }
+}
+
+test "#440: in a right-to-left frame a label's start is its right, even for left-to-right text" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const w = measure.width(&t.faces, "Hi", 14);
+    for ([_]Align{ .start, .center, .end }, [_]f32{ 100 - w, (100 - w) / 2, 0 }) |a, x| {
+        var f = try t.frame(200, 100, 1);
+        f.direction = .rtl;
         try label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Hi", .{ .@"align" = a });
         try testing.expectApproxEqAbs(x, t_ui.first(&f, .glyph).?.x, 0.5);
     }

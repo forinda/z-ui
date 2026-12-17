@@ -184,7 +184,8 @@ pub fn grow(r: Rect, d: f32) Rect {
 
 /// Draws a disclosure chevron centred on `cx`, `cy` (pixels): pointing
 /// right (`>`) at `t` 0, turned a quarter clockwise to point down (`v`)
-/// at 1 (a list's tree rows, an expander's header).
+/// at 1 (a list's tree rows, an expander's header). In a right-to-left
+/// frame it points left (`<`) at 0 and turns the other way.
 pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOfMemory}!void {
     const d = @round(3 * f.scale);
     const width = @max(1, @round(1.5 * f.scale));
@@ -193,8 +194,11 @@ pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOf
     const cos: f32 = if (q == 0) 1 else if (q == 1) 0 else @cos(q * std.math.pi / 2);
     const sin: f32 = if (q == 0) 0 else if (q == 1) 1 else @sin(q * std.math.pi / 2);
     const ends = [3][2]f32{ .{ -d / 2, -d }, .{ d / 2, 0 }, .{ -d / 2, d } };
+    // Right to left: pointing left, turning the other way, so open it
+    // points down the same.
+    const m: f32 = if (f.direction == .rtl) -1 else 1;
     var p: [3]@import("../render/DrawList.zig").Point = undefined;
-    for (ends, &p) |e, *pt| pt.* = .{ .x = cx + e[0] * cos - e[1] * sin, .y = cy + e[0] * sin + e[1] * cos };
+    for (ends, &p) |e, *pt| pt.* = .{ .x = cx + m * (e[0] * cos - e[1] * sin), .y = cy + e[0] * sin + e[1] * cos };
     // Past half way drawn from the other end: as a list drew its open
     // chevron, pixel for pixel.
     if (q > 0.5) std.mem.swap(@TypeOf(p[0]), &p[0], &p[2]);
@@ -337,4 +341,28 @@ test "#642: an app's own caret blinks as a text field's: on at input, half a per
     try testing.expectEqual(.{ false, null }, try at(&t, &b, 21_000, false, false, false)); // unfocused: none
     try testing.expectEqual(null, b.from);
     try testing.expectEqual(.{ true, 500 }, try at(&t, &b, 30_000, true, false, false)); // focused again: from now
+}
+
+test "#440: a chevron points right closed, left in a right-to-left frame; down open either way" {
+    const testing = std.testing;
+    const t_ui = @import("test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const black: Color = .{ .r = 0, .g = 0, .b = 0 };
+    for ([_]@TypeOf(t.ui.direction){ .ltr, .rtl }) |dir| {
+        t.ui.direction = dir;
+        var f = try t.frame(100, 100, 1);
+        try chevron(&f, 50, 50, 0, black);
+        try chevron(&f, 50, 50, 1, black);
+        const c = f.list.commands.items;
+        // Closed: the tip is the first line's end.
+        const tip = c[0].line.to;
+        try testing.expectEqual(dir == .rtl, tip.x < 50);
+        try testing.expectApproxEqAbs(50, tip.y, 0.01);
+        // Open: pointing down.
+        try testing.expect(c[2].line.to.y > 50);
+        try testing.expectApproxEqAbs(50, c[2].line.to.x, 0.01);
+        try f.end();
+    }
 }
