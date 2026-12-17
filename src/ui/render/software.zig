@@ -2942,6 +2942,10 @@ fn bandsAllocations(first: [3]usize) !usize {
         };
         split.scratch[0] = &rs[0];
         split.scratch[1] = &rs[1];
+        // Each band's commands, as `renderThreaded` gives them.
+        const order = try binCommands(gpa, &split, &.{ null, null });
+        defer gpa.free(order);
+        split.order = order;
         var each: [2]Worker = .{ .{ .split = &split }, .{ .split = &split } };
         each[w].draw();
         each[1 - w].draw();
