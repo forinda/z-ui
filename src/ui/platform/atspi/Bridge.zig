@@ -147,6 +147,9 @@ ask_again: bool = false,
 /// What screen readers asked the app to do (`takeRequests`).
 requests: [max_requests]Asked = undefined,
 request_count: u8 = 0,
+/// A large text's characters read from the app (`View.source`), for the
+/// call being answered.
+fetched: [max_fetch]u8 = undefined,
 
 /// The application's path: where the registry and clients find it.
 pub const root_path = "/org/a11y/atspi/accessible/root";
@@ -227,7 +230,14 @@ pub const View = struct {
     /// The app's other windows, the application's children after this
     /// one (the main window's view only), at most `max_windows`.
     others: []const View = &.{},
+    /// Where a large text's characters outside its node's window are
+    /// read (`Ui.text_source`, #747); none: only the window.
+    source: ?semantics.TextSource = null,
 };
+
+/// The most bytes of a large text read from the app at once
+/// (`View.source`): a `GetText` over more is `TooBig`.
+pub const max_fetch = 16 << 10;
 
 /// Windows exported besides the main one: past them, none.
 pub const max_windows = 16;
@@ -1436,6 +1446,7 @@ const Call = struct {
 
     fn textMethod(c: *Call, member: []const u8) CallError!?[]const u8 {
         const n = c.asNode().?; // `has(.text)`
+        if (n.window) |w| if (try c.windowMethod(n, w, member)) |sig| return sig;
         const t = atspi_text.of(n);
         if (eql(member, "GetText")) {
             try c.expect("ii");
@@ -1506,10 +1517,97 @@ const Call = struct {
         return null;
     }
 
+    /// Text of a large text's node (#747): offsets in the whole, read
+    /// from its window, else from the app (`View.source`). Null for the
+    /// methods that need no text (the caret, selections): `textMethod`'s,
+    /// through `caretOffset` and `selection`.
+    fn windowMethod(c: *Call, n: semantics.Node, w: semantics.TextWindow, member: []const u8) CallError!?[]const u8 {
+        if (eql(member, "GetText")) {
+            try c.expect("ii");
+            const from = try c.offset(try c.args.int32());
+            const end = try c.args.int32();
+            const to = if (end < 0) w.total else @min(@as(usize, @intCast(end)), w.total);
+            if (from > w.total) return c.pastEnd();
+            if (to <= from) {
+                try c.text("");
+                return "s";
+            }
+            if (to - from > max_fetch) return c.tooBig();
+            try c.text(c.wholeText(n, w, from, to) orelse return c.unavailable());
+            return "s";
+        }
+        if (eql(member, "GetStringAtOffset")) {
+            try c.expect("iu");
+            const off = try c.offset(try c.args.int32());
+            const g = std.enums.fromInt(atspi_text.Granularity, try c.args.uint32()) orelse {
+                c.why = "Not a known granularity";
+                return error.InvalidArgs;
+            };
+            if (off > w.total) return c.pastEnd();
+            // The window, or as much around the offset as is read at once.
+            const len = atspi_text.count(n.value);
+            var base: usize = w.start;
+            var t: []const u8 = n.value;
+            if (off < w.start or off > w.start + len) {
+                const reach = max_fetch / 8; // characters each way: 4 bytes each at most
+                base = off -| reach;
+                t = c.wholeText(n, w, base, @min(off + reach, w.total)) orelse return c.unavailable();
+            }
+            const at = atspi_text.byteOf(t, off - base) orelse return c.unavailable();
+            const r = atspi_text.at(t, at, g);
+            const start = base + atspi_text.charsTo(t, r[0]);
+            try c.text(t[r[0]..r[1]]);
+            try c.w.int32(int32(start));
+            try c.w.int32(int32(start + atspi_text.count(t[r[0]..r[1]])));
+            return "sii";
+        }
+        if (eql(member, "GetCharacterAtOffset")) {
+            try c.expect("i");
+            const off = try c.offset(try c.args.int32());
+            if (off > w.total) return c.pastEnd();
+            const t = if (off == w.total) "" else c.wholeText(n, w, off, off + 1) orelse return c.unavailable();
+            try c.w.int32(if (t.len > 0) atspi_text.codePoint(t, 0) else 0);
+            return "i";
+        }
+        if (eql(member, "GetCharacterExtents")) {
+            try c.expect("iu");
+            if (try c.offset(try c.args.int32()) > w.total) return c.pastEnd();
+            try c.writeExtents(try c.args.uint32());
+            return "iiii";
+        }
+        if (eql(member, "GetRangeExtents")) {
+            try c.expect("iiu");
+            for (0..2) |_| if (try c.offset(try c.args.int32()) > w.total) return c.pastEnd();
+            try c.writeExtents(try c.args.uint32());
+            return "iiii";
+        }
+        return null;
+    }
+
+    /// Characters `from` to `to` of a large text: from its window when
+    /// within it, else read from the app into `fetched`; null when
+    /// neither has them.
+    fn wholeText(c: *Call, n: semantics.Node, w: semantics.TextWindow, from: usize, to: usize) ?[]const u8 {
+        if (from >= w.start) if (atspi_text.span(n.value, from - w.start, to - w.start)) |r| {
+            if (to - w.start <= atspi_text.count(n.value)) return n.value[r[0]..r[1]];
+        };
+        const src = c.view.source orelse return null;
+        const out: []u8 = &c.b.fetched;
+        const got = src.read(src.ctx, n.id, @intCast(from), @intCast(to), out) orelse return null;
+        // Only what it wrote into `out`.
+        if (got.len > out.len or (got.len > 0 and got.ptr != out.ptr)) return null;
+        return got;
+    }
+
+    fn unavailable(c: *Call) CallError {
+        c.why = "That part of the text isn't available";
+        return error.InvalidArgs;
+    }
+
     fn textProperty(c: *Call, name: []const u8) CallError!bool {
         const n = c.asNode().?; // `has(.text)`
         const v = if (eql(name, "CharacterCount"))
-            int32(atspi_text.count(atspi_text.of(n)))
+            int32(if (n.window) |w| w.total else atspi_text.count(atspi_text.of(n)))
         else if (eql(name, "CaretOffset"))
             caretOffset(n)
         else
@@ -1883,12 +1981,14 @@ const introspect_tail =
 
 /// A caret's offset in characters: a field's, else 0 (a label's).
 fn caretOffset(n: semantics.Node) i32 {
+    if (n.window) |w| return int32(w.caret);
     const cr = n.caret orelse return 0;
     return int32(atspi_text.charsTo(atspi_text.of(n), cr.at));
 }
 
 /// What's selected in a field, in characters; null when nothing is.
 fn selection(n: semantics.Node) ?[2]i32 {
+    if (n.window) |w| return if (w.caret == w.anchor) null else .{ int32(@min(w.caret, w.anchor)), int32(@max(w.caret, w.anchor)) };
     const cr = n.caret orelse return null;
     if (cr.at == cr.anchor) return null;
     const t = atspi_text.of(n);
@@ -4548,4 +4648,115 @@ test "#561: Ui.run sends another window's changes from its paths" {
     defer testing.allocator.free(got);
     const want = try std.fmt.bufPrint(&buf, "{d}/0000000000000005 Object.PropertyChange accessible-name", .{@backingInt(other)});
     try testing.expect(std.mem.indexOf(u8, got, want) != null);
+}
+
+/// A document of `line_count` lines "line 0000012\n" (13 characters
+/// each), read from anywhere (#747): about a billion characters, made
+/// up as asked.
+const BigDoc = struct {
+    const line_len = 13;
+    const line_count = 76_923_076;
+    const total: u32 = line_len * line_count;
+    reads: u32 = 0,
+    /// Answers with a slice not of `out`: refused.
+    stray: bool = false,
+
+    fn char(k: u32) u8 {
+        const col = k % line_len;
+        if (col == line_len - 1) return '\n';
+        if (col < 5) return "line "[col];
+        var n = k / line_len;
+        for (0..line_len - 2 - col) |_| n /= 10;
+        return '0' + @as(u8, @intCast(n % 10));
+    }
+
+    fn read(ctx: *anyopaque, _: semantics.Id, from: u32, to: u32, out: []u8) ?[]const u8 {
+        const d: *BigDoc = @ptrCast(@alignCast(ctx));
+        d.reads += 1;
+        if (d.stray) return "line";
+        const n = @min(to - from, out.len);
+        for (out[0..n], 0..) |*b, i| b.* = char(from + @as(u32, @intCast(i)));
+        return out[0..n];
+    }
+
+    /// Lines `first` up to `first + n`, as the window holds them.
+    fn window(buf: []u8, first: u32, n: u32) []const u8 {
+        for (buf[0 .. n * line_len], 0..) |*b, i| b.* = char(first * line_len + @as(u32, @intCast(i)));
+        return buf[0 .. n * line_len];
+    }
+};
+
+test "#747: a large document's window: count, caret and selection in the whole, text in and outside the window, by line and character" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var doc: BigDoc = .{};
+    var buf: [50 * BigDoc.line_len]u8 = undefined;
+    var nodes = [_]semantics.Node{mk(0x1, .document, "Notes", .{ .multiline = true }, null, 0)};
+    const start = 10_000 * BigDoc.line_len;
+    nodes[0].value = BigDoc.window(&buf, 10_000, 50);
+    nodes[0].window = .{ .start = start, .total = BigDoc.total, .caret = start + 20, .anchor = start + 15 };
+    var view: View = .{ .nodes = &nodes, .width = 400, .height = 300 };
+    var count = try h.ok(view, p_one, properties_iface, "Get", "ss", .{ text_iface, "CharacterCount" });
+    defer count.deinit();
+    var cv = try count.reader.variant();
+    try testing.expectEqual(@as(i32, @intCast(BigDoc.total)), try cv.int32());
+    try expectInt(&h, view, p_one, text_iface, "GetCaretOffset", "", .{}, start + 20);
+    var sel = try h.ok(view, p_one, text_iface, "GetSelection", "i", .{@as(i32, 0)});
+    defer sel.deinit();
+    try testing.expectEqual(start + 15, try sel.reader.int32());
+    try testing.expectEqual(start + 20, try sel.reader.int32());
+    // In the window: no read.
+    try expectText(&h, view, p_one, start + 13, start + 25, "line 0010001");
+    try expectAt(&h, view, p_one, start + 20, .line, "line 0010001\n", start + 13, start + 26);
+    try testing.expectEqual(0, doc.reads);
+    // Outside it, nothing to read from: unavailable.
+    const invalid = "org.freedesktop.DBus.Error.InvalidArgs";
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 13), @as(i32, 25) }, invalid);
+    // Read from the app.
+    view.source = .{ .ctx = &doc, .read = BigDoc.read };
+    try expectText(&h, view, p_one, 13, 25, "line 0000001");
+    const far: i32 = 60_000_000 * BigDoc.line_len + 7;
+    // Seven digits: line 60,000,000 reads 0000000.
+    try expectAt(&h, view, p_one, far, .line, "line 0000000\n", far - 7, far + 6);
+    try expectAt(&h, view, p_one, far, .word, "0000000\n", far - 2, far + 6);
+    try expectInt(&h, view, p_one, text_iface, "GetCharacterAtOffset", "i", .{far}, '0');
+    try expectInt(&h, view, p_one, text_iface, "GetCharacterAtOffset", "i", .{@as(i32, @intCast(BigDoc.total))}, 0);
+    // Asked past its end: up to it.
+    try expectText(&h, view, p_one, @as(i32, @intCast(BigDoc.total)) - 3, @as(i32, @intCast(BigDoc.total)) + 100, "75\n");
+    // A text's end read across the window's.
+    try expectText(&h, view, p_one, start + 50 * 13 - 5, start + 50 * 13 + 4, "0049\nline");
+    // Past the end, too much at once, and a read that isn't the app's.
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, @intCast(BigDoc.total)) + 1, @as(i32, -1) }, invalid);
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 0), @as(i32, -1) }, "org.freedesktop.DBus.Error.LimitsExceeded");
+    doc.stray = true;
+    try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 13), @as(i32, 25) }, invalid);
+}
+
+test "#747: a large document's caret moves and the app's edits go as events, its window scrolling sends none" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var buf: [50 * BigDoc.line_len]u8 = undefined;
+    var nodes = [_]semantics.Node{mk(0xe, .document, "Notes", .{ .multiline = true }, null, 0)};
+    nodes[0].value = BigDoc.window(&buf, 0, 50);
+    nodes[0].window = .{ .total = BigDoc.total, .caret = 3, .anchor = 3 };
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    // Scrolled far down, the caret with it: a caret move, no text change.
+    var buf2: [50 * BigDoc.line_len]u8 = undefined;
+    nodes[0].value = BigDoc.window(&buf2, 60_000_000, 50);
+    nodes[0].window = .{ .start = 60_000_000 * BigDoc.line_len, .total = BigDoc.total, .caret = 780_000_005, .anchor = 780_000_005 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextCaretMoved  780000005 i0
+        \\
+    );
+    // An edit: what the app says, not a diff; a selection made.
+    const edits = [_]semantics.TextEdit{.{ .at = 780_000_005, .removed = 2, .inserted = "zë" }};
+    nodes[0].window.?.edits = &edits;
+    nodes[0].window.?.caret = 780_000_007;
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextChanged delete 780000005 +2 ""
+        \\000000000000000e Object.TextChanged insert 780000005 +2 "zë"
+        \\000000000000000e Object.TextCaretMoved  780000007 i0
+        \\000000000000000e Object.TextSelectionChanged  0 ""
+        \\
+    );
 }
