@@ -197,12 +197,27 @@ pub const Document = struct {
 
 const Oriented = struct { pixels: []const u32, w: u32, h: u32 };
 
+/// Whether `m` keeps an image's sides along the axes, mirrored maybe.
+fn isStraight(m: Transform) bool {
+    return @abs(m.b) <= 1e-6 * @abs(m.a) and @abs(m.c) <= 1e-6 * @abs(m.d);
+}
+
+/// Whether `m` turns an image's sides a quarter, mirrored maybe.
+fn isTurned(m: Transform) bool {
+    return @abs(m.a) <= 1e-6 * @abs(m.b) and @abs(m.d) <= 1e-6 * @abs(m.c);
+}
+
+/// Whether `orient` lays out an image under `m` as shown.
+fn quarter(m: Transform) bool {
+    return isStraight(m) or isTurned(m);
+}
+
 /// The pixels as they lie on the screen: row 0 at the top, column 0 at
 /// the left, for an image under `m` (unit square to screen). Turns other
 /// than quarter turns keep the pixels as they are.
 fn orient(a: std.mem.Allocator, px: []const u32, w: u32, h: u32, m: Transform) error{OutOfMemory}!Oriented {
-    const straight = @abs(m.b) <= 1e-6 * @abs(m.a) and @abs(m.c) <= 1e-6 * @abs(m.d);
-    const turned = @abs(m.a) <= 1e-6 * @abs(m.b) and @abs(m.d) <= 1e-6 * @abs(m.c);
+    const straight = isStraight(m);
+    const turned = isTurned(m);
     if (straight) {
         // Rows run down the screen as v falls (m.d < 0): as stored.
         const flip_x = m.a < 0;
@@ -276,12 +291,6 @@ pub const Page = struct {
             },
             .end_group => try sink.add(.pop_group),
             .image => |img| {
-                // ponytail: the draw list's images are axis-aligned, so a
-                // turned (`orient`: quarter turns, mirrors) image is exact
-                // but one sheared or turned at another angle fills its
-                // bounding box, stretched. Exact needs an image command
-                // with a transform (the renderer sampling through its
-                // inverse): #382.
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
                 var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };
@@ -295,7 +304,11 @@ pub const Page = struct {
                 }
                 r.w = x1 - r.x;
                 r.h = y1 - r.y;
-                try sink.add(.{ .image = .{ .rect = r, .width = img.width, .height = img.height, .pixels = img.pixels } });
+                // Turned a quarter or mirrored, `orient` laid its pixels
+                // as shown: into its bounds. Else through its transform,
+                // row 0 (the image's top) at v = 1.
+                const through: ?Transform = if (quarter(t)) null else (Transform{ .d = -1, .f = 1 }).then(t);
+                try sink.add(.{ .image = .{ .rect = r, .width = img.width, .height = img.height, .pixels = img.pixels, .transform = through } });
             },
         };
         try sink.add(.pop_clip);
@@ -456,6 +469,57 @@ test "drawn: white paper, a red square where the page puts it, at any size" {
         try testing.expectEqual(0xffffffff, px[(q / 2) * size + q + q / 2]); // clipped: paper
         try testing.expectEqual(0xffffffff, px[(size - 1) * size + size - 1]); // paper
     }
+}
+
+test "#382: a sheared image is drawn through its transform, its pixels where they map and nothing outside; a quarter turn stays a rect" {
+    const Bitmap = @import("../../render/Bitmap.zig");
+    const Rasterizer = @import("../../render/Rasterizer.zig");
+    const GlyphCache = @import("../../font/GlyphCache.zig");
+    const software = @import("../../render/software.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Red then blue over two greens, sheared; then the same turned a
+    // quarter.
+    const img = "BI /W 2 /H 2 /CS /RGB /BPC 8 ID \xff\x00\x00\x00\x00\xff\x00\xff\x00\x00\xff\x00 EI";
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R >>",
+        try contents(a, "q 20 0 10 20 5 10 cm " ++ img ++ " Q q 0 4 -4 0 4 0 cm " ++ img ++ " Q"),
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try p.draw(.{ .x = 0, .y = 0, .w = 40, .h = 40 }, ListSink{ .list = &list });
+    var images: [2]?path.Transform = undefined;
+    var n: usize = 0;
+    for (list.commands.items) |c| if (c == .image) {
+        images[n] = c.image.transform;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expect(images[0] != null);
+    try testing.expectEqual(null, images[1]);
+    var px: [40 * 40]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &px, .width = 40, .height = 40, .stride = 40 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 16);
+    defer cache.deinit();
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    // Row 12 (a quarter down the quad): its top row, red then blue;
+    // row 27: its bottom row, green. Row 0 of the image is its top.
+    try testing.expectEqual(0xffff0000, px[12 * 40 + 16]);
+    try testing.expectEqual(0xff0000ff, px[12 * 40 + 30]);
+    try testing.expectEqual(0xff00ff00, px[27 * 40 + 9]);
+    // Its top row leans right of its bottom one: sheared, not a rect.
+    try testing.expectEqual(0xffffffff, px[10 * 40 + 8]);
+    try testing.expectEqual(0xffffffff, px[29 * 40 + 32]);
+    // In its bounds, right of its quad: paper.
+    try testing.expectEqual(0xffffffff, px[28 * 40 + 33]);
 }
 
 test "a page's decoding is budgeted: forms decoded once, contents within the budget" {

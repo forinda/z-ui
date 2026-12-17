@@ -316,6 +316,7 @@ fn prefetchPass(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache,
 // thread alone; split across the threads if images change size often.
 /// Whether an image is averaged, shrunk past 2× (`prepareImages`).
 fn shrinks(c: @FieldType(DrawList.Command, "image")) bool {
+    if (c.transform) |t| if (!axisAligned(t)) return false;
     if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) return false;
     const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
     const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
@@ -688,6 +689,10 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
         .image => |c| {
             if (c.width == 0 or c.height == 0) continue;
             std.debug.assert(c.pixels.len >= c.width * c.height);
+            if (c.transform) |t| if (!axisAligned(t)) {
+                drawTransformed(&view, drawn, t, c.width, c.height, c.pixels, c.filter);
+                continue;
+            };
             const w: f32 = @floatFromInt(c.width);
             const h: f32 = @floatFromInt(c.height);
             if (isWhole(c.rect) and c.rect.w == w and c.rect.h == h) {
@@ -862,6 +867,94 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
             view.blendPremultiplied(x - clip.x0, y - clip.y0, px);
         }
     }
+}
+
+/// Whether an image's transform only scales and moves it, its corner
+/// staying top left: then it draws into its bounds (`rect`), as without.
+fn axisAligned(t: path.Transform) bool {
+    return t.b == 0 and t.c == 0 and t.a > 0 and t.d > 0;
+}
+
+/// An image through transform `t` (the unit square to pixels, #382):
+/// each pixel of its quad sampled through the inverse as `drawScaled`
+/// samples (bilinear, or past a 2× shrink the average of what the pixel
+/// covers, its footprint's bounds in the image), its edges covered by
+/// the share of 4 × 4 points inside.
+// ponytail: a pixel none of whose corners or center fall in the quad
+// (a quad thinner than a pixel) is skipped; the footprint past a 2×
+// shrink is its bounds, not the turned square.
+fn drawTransformed(view: *Bitmap, clip: Clip, t: path.Transform, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
+    const inv = t.inverse() orelse return;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for ([_]path.Point{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } }) |p| {
+        const q = t.apply(p);
+        x0 = @min(x0, q.x);
+        y0 = @min(y0, q.y);
+        x1 = @max(x1, q.x);
+        y1 = @max(y1, q.y);
+    }
+    if (!(std.math.isFinite(x0) and std.math.isFinite(y0) and std.math.isFinite(x1) and std.math.isFinite(y1))) return;
+    const px0 = @max(clip.x0, toPixel(@floor(x0)));
+    const py0 = @max(clip.y0, toPixel(@floor(y0)));
+    const px1 = @min(clip.x1, toPixel(@ceil(x1)));
+    const py1 = @min(clip.y1, toPixel(@ceil(y1)));
+    // Image pixels a screen pixel spans, across and down.
+    const sx = (@abs(inv.a) + @abs(inv.c)) * w;
+    const sy = (@abs(inv.b) + @abs(inv.d)) * h;
+    const average = filter == .linear and (sx > 2 or sy > 2);
+    const inside = struct {
+        fn f(m: path.Transform, x: f32, y: f32) bool {
+            const p = m.apply(.{ .x = x, .y = y });
+            return p.x >= 0 and p.x <= 1 and p.y >= 0 and p.y <= 1;
+        }
+    }.f;
+    var y = py0;
+    while (y < py1) : (y += 1) {
+        const fy: f32 = @floatFromInt(y);
+        var x = px0;
+        while (x < px1) : (x += 1) {
+            const fx: f32 = @floatFromInt(x);
+            var corners: u8 = 0;
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |o| corners += @intFromBool(inside(inv, fx + o[0], fy + o[1]));
+            var cov: u32 = 16;
+            if (corners != 4) {
+                if (corners == 0 and !inside(inv, fx + 0.5, fy + 0.5)) continue;
+                cov = 0;
+                for (0..4) |j| for (0..4) |i| {
+                    cov += @intFromBool(inside(inv, fx + (@as(f32, @floatFromInt(i)) + 0.5) / 4, fy + (@as(f32, @floatFromInt(j)) + 0.5) / 4));
+                };
+                if (cov == 0) continue;
+            }
+            const c = inv.apply(.{ .x = fx + 0.5, .y = fy + 0.5 });
+            const u = c.x * w;
+            const v = c.y * h;
+            const px = if (average)
+                averaged(pixels, width, Taps.init(u - sx / 2, sx, width), Taps.init(v - sy / 2, sy, height))
+            else switch (filter) {
+                .nearest => pixels[index(v, height) * width + index(u, width)],
+                .linear => bilinear(pixels, width, height, u - 0.5, v - 0.5),
+            };
+            blendCovered(view, x - clip.x0, y - clip.y0, px, cov);
+        }
+    }
+}
+
+/// Premultiplied pixel `px` blended at `x`, `y` over `cov` of 16 of it.
+fn blendCovered(view: *Bitmap, x: i32, y: i32, px: u32, cov: u32) void {
+    if (cov >= 16) return view.blendPremultiplied(x, y, px);
+    const a: u8 = @intCast(px >> 24);
+    if (a == 0) return;
+    const un = struct {
+        fn f(c: u32, alpha: u8) u8 {
+            return @intCast(@min(255, ((c & 0xff) * 255 + alpha / 2) / alpha));
+        }
+    }.f;
+    view.blend(x, y, .{ .r = un(px >> 16, a), .g = un(px >> 8, a), .b = un(px, a), .a = a }, @intCast(cov * 255 / 16));
 }
 
 /// The image pixel at position `p` (in pixels) of a row or column of `n`.
@@ -3096,4 +3189,107 @@ test "#748: drawn on threads first, into an empty glyph cache that grows as it g
     var a: Bitmap = .{ .pixels = &one, .width = 320, .height = 204, .stride = 320 };
     try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
     try testing.expectEqualSlices(u32, &one, &many);
+}
+
+/// An image's bounds in pixels under `t` (the unit square to pixels).
+fn boundsOf(t: path.Transform) DrawList.Rect {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for ([_]path.Point{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } }) |p| {
+        const q = t.apply(p);
+        x0 = @min(x0, q.x);
+        y0 = @min(y0, q.y);
+        x1 = @max(x1, q.x);
+        y1 = @max(y1, q.y);
+    }
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// 20 × 20 px, turned by `deg` about (32, 32), on 64 × 64 px.
+fn turned(deg: f32) path.Transform {
+    return path.Transform.scaling(20, 20).then(.translation(-10, -10)).then(.rotation(deg * std.math.pi / 180)).then(.translation(32, 32));
+}
+
+test "#382: an image turned 30° covers its quad: inside its pixels, outside nothing, its edges part covered" {
+    const red: [4]u32 = @splat(0xffff0000);
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const t = turned(30);
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 2, .height = 2, .pixels = &red, .transform = t } }});
+    const inv = t.inverse().?;
+    var edge: usize = 0;
+    for (0..64) |y| for (0..64) |x| {
+        const p = inv.apply(.{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 });
+        const v = px[y * 64 + x];
+        // A pixel's center within 0.75 px of the quad's edge (1/20 per px).
+        const m = 0.75 / 20.0;
+        if (p.x > m and p.x < 1 - m and p.y > m and p.y < 1 - m) {
+            try testing.expectEqual(0xffff0000, v);
+        } else if (p.x < -m or p.x > 1 + m or p.y < -m or p.y > 1 + m) {
+            try testing.expectEqual(black, v);
+        } else if (v != black and v != 0xffff0000) edge += 1;
+    };
+    try testing.expect(edge > 40);
+}
+
+test "#382: a sheared image keeps its pixels where they map; one axis-aligned draws as its rect does" {
+    // Left red, right blue.
+    const two = [_]u32{ 0xffff0000, 0xff0000ff };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const shear: path.Transform = .{ .a = 40, .b = 0, .c = 20, .d = 40, .e = 2, .f = 12 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = shear } }});
+    for ([_][3]f32{ .{ 0.2, 0.5, 0 }, .{ 0.8, 0.5, 1 }, .{ 0.2, 0.9, 0 }, .{ 0.8, 0.1, 1 } }) |c| {
+        const q = shear.apply(.{ .x = c[0], .y = c[1] });
+        try testing.expectEqual(two[@intFromFloat(c[2])], px[@as(usize, @intFromFloat(q.y)) * 64 + @as(usize, @intFromFloat(q.x))]);
+    }
+    // Left of the sheared quad's left edge, inside its bounds: nothing.
+    try testing.expectEqual(black, px[50 * 64 + 4]);
+    // Scaled and moved, no turn: the same pixels as its rect.
+    const straight: path.Transform = .{ .a = 5, .d = 3, .e = 0.5, .f = 1.25 };
+    const via = try draw(&.{.{ .image = .{ .rect = boundsOf(straight), .width = 2, .height = 2, .pixels = &checker8, .transform = straight } }});
+    const rect = try draw(&.{.{ .image = .{ .rect = .{ .x = 0.5, .y = 1.25, .w = 5, .h = 3 }, .width = 2, .height = 2, .pixels = &checker8 } }});
+    try testing.expectEqualSlices(u32, &rect, &via);
+    // Mirrored along an axis: drawn through it, not into its bounds.
+    const mirror: path.Transform = .{ .a = -4, .d = 2, .e = 6 };
+    const flipped = try draw(&.{.{ .image = .{ .rect = boundsOf(mirror), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = mirror } }});
+    try testing.expectEqual(0xff0000ff, flipped[3]); // blue at the left
+    try testing.expectEqual(0xffff0000, flipped[5]);
+    // Flattened or not finite: nothing.
+    const flat: path.Transform = .{ .a = 4, .b = 4, .c = 2, .d = 2 };
+    const none = try draw(&.{.{ .image = .{ .rect = boundsOf(flat), .width = 2, .height = 2, .pixels = &checker8, .transform = flat } }});
+    try testing.expectEqualSlices(u32, &(try draw(&.{})), &none);
+}
+
+const checker8 = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
+
+test "#382: an image turned and shrunk past 2× averages what each pixel covers" {
+    // 64 × 64 stripes, a pixel wide, turned 30° into 16 × 16: gray.
+    var stripes: [64 * 64]u32 = undefined;
+    for (&stripes, 0..) |*p, i| p.* = if (i % 2 == 0) 0xffffffff else 0xff000000;
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const t = path.Transform.scaling(16, 16).then(.translation(-8, -8)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(32, 32));
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 64, .height = 64, .pixels = &stripes, .transform = t } }});
+    const g: u8 = @truncate(px[32 * 64 + 32] >> 8);
+    // Half white in linear light: sRGB 188 or so, never a stripe's.
+    try testing.expect(g > 170 and g < 205);
+}
+
+test "golden: images turned and sheared" {
+    var img: [16 * 16]u32 = undefined;
+    for (0..16) |y| for (0..16) |x| {
+        img[y * 16 + x] = if ((x / 4 + y / 4) % 2 == 0) 0xff1e66f5 else 0xfffe640b;
+    };
+    var px: [96 * 48]u32 = @splat(0xffeff1f5);
+    var b: Bitmap = .{ .pixels = &px, .width = 96, .height = 48, .stride = 96 };
+    const t30 = path.Transform.scaling(28, 28).then(.translation(-14, -14)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(24, 24));
+    const shear: path.Transform = .{ .a = 28, .b = 0, .c = 14, .d = 28, .e = 54, .f = 10 };
+    try drawInto(&b, &.{
+        .{ .image = .{ .rect = boundsOf(t30), .width = 16, .height = 16, .pixels = &img, .transform = t30 } },
+        .{ .image = .{ .rect = boundsOf(shear), .width = 16, .height = 16, .pixels = &img, .transform = shear } },
+    });
+    try golden.expectMatches(b, "software_images_transformed");
 }

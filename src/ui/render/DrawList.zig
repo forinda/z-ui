@@ -74,7 +74,11 @@ pub const Command = union(enum) {
     /// Premultiplied ARGB pixels (Bitmap layout), `width` × `height`,
     /// scaled to fill `rect`: it draws the pixels whose centers `rect`
     /// covers. Borrowed: must stay alive until the list is rendered.
-    image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear },
+    /// With a `transform` (#382) drawn through it instead: the image as
+    /// the unit square (its top left corner at 0,0, y down) to pixels,
+    /// turned or sheared; `rect` is then its bounds, what damage and
+    /// threads go by.
+    image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear, transform: ?path.Transform = null },
     /// A vector path: lines and curves filled or stroked with a color or
     /// gradient, through a transform (`path.zig`; build one with
     /// `path.Builder`). Borrowed: its segments, stops and dashes must
@@ -141,7 +145,13 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
         .rect => |*v| v.rect = S.rect(v.rect, dx, dy),
         .border => |*v| v.rect = S.rect(v.rect, dx, dy),
         .shadow => |*v| v.rect = S.rect(v.rect, dx, dy),
-        .image => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .image => |*v| {
+            v.rect = S.rect(v.rect, dx, dy);
+            if (v.transform) |*t| {
+                t.e += dx;
+                t.f += dy;
+            }
+        },
         .line => |*v| {
             v.from = S.point(v.from, dx, dy);
             v.to = S.point(v.to, dx, dy);
@@ -180,6 +190,7 @@ test "translated moves every kind of command, and their paths and clips, and not
         .{ .{ .image = .{ .rect = r, .width = 1, .height = 1, .pixels = &pixels } }, .{ .image = .{ .rect = moved, .width = 1, .height = 1, .pixels = &pixels } } },
         .{ .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 10, .y = 20, .color = .hex(0) } }, .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 7, .y = 25, .color = .hex(0) } } },
         .{ .{ .push_clip = r }, .{ .push_clip = moved } },
+        .{ .{ .image = .{ .rect = r, .width = 1, .height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 10, .f = 20 } } }, .{ .image = .{ .rect = moved, .width = 1, .height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 7, .f = 25 } } } },
         .{ .pop_clip, .pop_clip },
         .{ .pop_group, .pop_group },
     };
