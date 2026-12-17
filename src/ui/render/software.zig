@@ -3086,6 +3086,33 @@ test "color glyphs on four threads are drawn as on one" {
     try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
 }
 
+test "golden: a variable font at its default and at its heaviest weight" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").variableFont(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const regular = try Font.parse(data);
+    const heavy = regular.instance(&.{.{ .tag = "wght".*, .value = 900 }});
+    const fonts = [_]*const Font{ &regular, &heavy };
+    const w = 128;
+    const h = 72;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    b.clear(.{ .r = 0xfa, .g = 0xfa, .b = 0xfa });
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    for (fonts, 0..) |f, row| {
+        const id = try cache.addFont(f.*);
+        const y: f32 = @floatFromInt(30 + 36 * row);
+        _ = try @import("../text/measure.zig").draw(&list, gpa, &.{.{ .font = f, .id = id }}, "ABC", 4, y, 60, Color.hex(0x1e1e2e));
+    }
+    try render(gpa, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "variable_font_weights");
+}
+
 test "golden: color glyphs beside text, on light and dark" {
     const gpa = testing.allocator;
     const data = try @import("../font/test_font.zig").colorFont(gpa);
@@ -3114,6 +3141,30 @@ test "golden: color glyphs beside text, on light and dark" {
         try render(gpa, list.commands.items, &b, &r, &cache);
     }
     try golden.expectMatches(b, "color_glyphs");
+}
+
+test "golden: COLRv1 paint graphs: layers, a gradient, glyphs clipping glyphs, a transform in a clip box" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colrV1Font(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    const w = 216;
+    const h = 64;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    b.clear(.{ .r = 0xfa, .g = 0xfa, .b = 0xfa });
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    for ([_]u16{ 7, 9, 11, 13, 8 }, 0..) |g, i| {
+        const x: f32 = @floatFromInt(8 + 42 * i);
+        try list.add(gpa, .{ .glyph = .{ .font = id, .glyph = g, .size = 120, .x = x, .y = 56, .color = Color.hex(0x1e1e2e) } });
+    }
+    try render(gpa, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "colrv1_glyphs");
 }
 
 /// Test helper: a terminal's cells, `cols` × `rows` of 14 px JetBrains

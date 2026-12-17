@@ -21,8 +21,7 @@
 //! stack, subroutine nesting and the work per glyph are bounded, and a
 //! malformed glyph is error.InvalidFont, never a crash.
 //!
-//! ponytail: variable fonts are drawn at their default instance (`blend`
-//! keeps the default values); seac accents (`endchar` with four operands,
+//! ponytail: seac accents (`endchar` with four operands,
 //! from old Type 1 conversions) draw nothing extra; a FontMatrix other
 //! than the standard 1/1000 is not applied (OpenType asks for unitsPerEm
 //! to match it); the arithmetic and storage operators of CFF charstrings
@@ -35,6 +34,7 @@
 //! charstrings).
 
 const std = @import("std");
+const variations = @import("variations.zig");
 const Point = @import("Font.zig").Point;
 const cff_strings = @import("cff_strings.zig");
 
@@ -471,18 +471,30 @@ pub const Cff = struct {
     }
 
     /// CFF2: how many regions item variation data `vsindex` blends, which
-    /// is how many deltas follow each blended value.
-    fn regions(c: *const Cff, vsindex: u32) Error!u32 {
+    /// is how many deltas follow each blended value; their scalars at
+    /// `coords` into `scalars`.
+    fn regions(c: *const Cff, vsindex: u32, coords: *const variations.Coords, scalars: []f32) Error!u32 {
         const at: usize = c.vstore orelse return error.InvalidFont;
         const len = be(u16, c.table, at) orelse return error.InvalidFont;
         // Only the store's own bytes, as long as it says it is.
         if (@as(u64, at) + 2 + len > c.table.len) return error.InvalidFont;
         const t = c.table[at + 2 ..][0..len];
+        if (be(u16, t, 0) != 1) return error.InvalidFont; // format 1
         const count = be(u16, t, 6) orelse return error.InvalidFont;
         if (vsindex >= count) return error.InvalidFont;
         const data = be(u32, t, 8 + 4 * @as(usize, vsindex)) orelse return error.InvalidFont;
         if (@as(u64, data) + 6 > t.len) return error.InvalidFont;
-        return be(u16, t, @as(usize, @intCast(data)) + 4) orelse error.InvalidFont;
+        const n = be(u16, t, @as(usize, @intCast(data)) + 4) orelse return error.InvalidFont;
+        // Its region indexes inside the store: malformed data isn't a
+        // blend of zeros.
+        if (@as(u64, data) + 6 + 2 * @as(u64, n) > t.len) return error.InvalidFont;
+        // A count no blend could use (past the stack) is caught by blend.
+        if (n <= scalars.len) {
+            const store: variations.Store = .{ .t = t };
+            // Null now only past the work budget: no variation.
+            if (store.scalars(coords, @intCast(vsindex), scalars) == null) @memset(scalars[0..n], 0);
+        }
+        return n;
     }
 
     /// Runs glyph `glyph`'s charstring, emitting its contours to `pen`:
@@ -490,10 +502,17 @@ pub const Cff = struct {
     /// units, y up. Out-of-range glyphs draw nothing. A CFF (not CFF2)
     /// charstring must end with `endchar`, else `InvalidFont`.
     pub fn outline(c: *const Cff, glyph: u16, pen: anytype) Error!void {
+        const zero: variations.Coords = @splat(0);
+        return c.outlineAt(glyph, &zero, pen);
+    }
+
+    /// `outline` of a variable font's instance (CFF2: `blend` at
+    /// `coords`, normalized as `variations.normalize` gives them).
+    pub fn outlineAt(c: *const Cff, glyph: u16, coords: *const variations.Coords, pen: anytype) Error!void {
         const cs = c.charstrings.get(glyph) orelse return;
         const lsubrs, const vsindex = try c.localFor(glyph);
-        var m: Machine(@TypeOf(pen)) = .{ .cff = c, .pen = pen, .lsubrs = lsubrs, .max_stack = if (c.cff2) 513 else 48 };
-        if (c.cff2) m.regions = c.regions(vsindex) catch null;
+        var m: Machine(@TypeOf(pen)) = .{ .cff = c, .pen = pen, .lsubrs = lsubrs, .max_stack = if (c.cff2) 513 else 48, .coords = coords };
+        if (c.cff2) m.regions = c.regions(vsindex, coords, &m.scalars) catch null;
         const ended = try m.run(cs, 0);
         if (!c.cff2 and !ended) return error.InvalidFont;
         m.closePath();
@@ -511,6 +530,10 @@ fn Machine(comptime Pen: type) type {
         max_stack: usize,
         /// CFF2: deltas per blended value (null: no variation store).
         regions: ?u32 = null,
+        /// CFF2: the instance's coordinates, and the scalar of each of
+        /// the current item variation data's regions at them.
+        coords: *const variations.Coords,
+        scalars: [512]f32 = @splat(0),
         stack: [513]f32 = undefined,
         n: usize = 0,
         x: f32 = 0,
@@ -518,6 +541,9 @@ fn Machine(comptime Pen: type) type {
         open: bool = false,
         stems: u32 = 0,
         steps: u32 = 0,
+        /// CFF2: a vsindex or a blend seen. The spec allows one vsindex,
+        /// before any blend: so the regions are weighed at most twice.
+        varied: bool = false,
 
         /// Runs `code`; true when the glyph ended (`endchar`).
         fn run(m: *M, code: []const u8, depth: u32) Error!bool {
@@ -624,21 +650,28 @@ fn Machine(comptime Pen: type) type {
                         return true;
                     },
                     15 => { // vsindex (CFF2)
-                        if (!m.cff.cff2) return error.InvalidFont;
+                        if (!m.cff.cff2 or m.varied) return error.InvalidFont;
+                        m.varied = true;
                         const v = try lastOf(s);
                         if (v < 0 or v > 0xffff) return error.InvalidFont;
-                        m.regions = m.cff.regions(@intFromFloat(v)) catch return error.InvalidFont;
+                        m.regions = m.cff.regions(@intFromFloat(v), m.coords, &m.scalars) catch return error.InvalidFont;
                     },
-                    16 => { // blend (CFF2): keep the default values, drop their deltas
+                    16 => { // blend (CFF2): each default plus its deltas times the regions' scalars
                         if (!m.cff.cff2) return error.InvalidFont;
                         const k = m.regions orelse return error.InvalidFont;
+                        m.varied = true;
                         const count_f = try lastOf(s);
                         if (count_f < 0 or count_f > 513) return error.InvalidFont;
                         const count: usize = @intFromFloat(count_f);
                         const used = count * (@as(usize, k) + 1);
                         if (used > s.len - 1) return error.InvalidFont;
-                        m.n = s.len - 1 - used + count;
-                        continue; // the defaults stay as operands
+                        const base = s.len - 1 - used;
+                        const deltas = s[base + count ..][0 .. count * k];
+                        for (s[base..][0..count], 0..) |*v, j| {
+                            for (deltas[j * k ..][0..k], m.scalars[0..k]) |dv, sc| v.* += dv * sc;
+                        }
+                        m.n = base + count;
+                        continue; // the blended values stay as operands
                     },
                     12 => {
                         const op = byte(code, i) orelse return error.InvalidFont;
@@ -1240,6 +1273,36 @@ test "CID-keyed fonts pick each glyph's local subrs through FDSelect" {
     try testing.expectEqualStrings("M0,0 L0,20 Z", try outlineOf(t, 2));
 }
 
+test "CFF2: an instance blends each value with its deltas times the regions' scalars" {
+    const t = try (Cff2{
+        .charstrings = &.{
+            // 10 20 (deltas 1 2, 3 4) 2 blend: at 1, 13 27; at 0.5, 11.5 23.5.
+            asm_("0 0 rmoveto 10 20 1 2 3 4 2 blend rlineto"),
+        },
+        .regions = &.{2},
+    }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var coords: variations.Coords = @splat(0);
+    const S = struct {
+        fn text(cff: *const Cff, at: *const variations.Coords) ![]const u8 {
+            const Q = struct {
+                var path: PathText = .{};
+            };
+            Q.path = .{};
+            try cff.outlineAt(0, at, &Q.path);
+            return Q.path.text();
+        }
+    };
+    try testing.expectEqualStrings("M0,0 L10,20 Z", try S.text(&c, &coords));
+    coords[0] = 16384;
+    try testing.expectEqualStrings("M0,0 L13,27 Z", try S.text(&c, &coords));
+    coords[0] = 8192;
+    try testing.expectEqualStrings("M0,0 L11.5,23.5 Z", try S.text(&c, &coords));
+    coords[0] = -8192; // the regions run 0..1: nothing below
+    try testing.expectEqualStrings("M0,0 L10,20 Z", try S.text(&c, &coords));
+}
+
 test "CFF2: no endchar, blend keeps the default values" {
     const t = try (Cff2{
         .charstrings = &.{
@@ -1553,4 +1616,42 @@ test "review of #369: an encoding's glyph past the CharStrings is no glyph" {
     const c1 = try Cff.parse(t1);
     try testing.expectEqual(1, c1.glyphForCode('x'));
     try testing.expectEqual(null, c1.glyphForCode('y'));
+}
+
+test "CFF2: vsindex at most once, before any blend (each one weighs the regions again)" {
+    const t = try (Cff2{
+        .charstrings = &.{
+            asm_("1 vsindex 1 vsindex 0 0 rmoveto"),
+            asm_("0 0 rmoveto 5 7 8 1 blend 0 rlineto 1 vsindex"),
+            asm_("1 vsindex 0 0 rmoveto 5 7 8 9 1 blend 0 rlineto"),
+        },
+        .regions = &.{ 2, 3 },
+    }).build();
+    defer testing.allocator.free(t);
+    const c = try Cff.parse(t);
+    var path: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path));
+    try testing.expectError(error.InvalidFont, c.outline(1, &path));
+    try testing.expectEqualStrings("M0,0 L5,0 Z", try outlineOf(t, 2));
+}
+
+test "CFF2: item variation data whose region indexes run past the store is an error, not a blend of zeros" {
+    const t = try (Cff2{
+        .charstrings = &.{asm_("0 0 rmoveto 10 20 1 2 3 4 2 blend rlineto")},
+        .regions = &.{2},
+    }).build();
+    defer testing.allocator.free(t);
+    var c = try Cff.parse(t);
+    var path: PathText = .{};
+    try c.outline(0, &path);
+    // The store's length cut inside data 0's two region indexes.
+    const at = c.vstore.?;
+    const store = t[at + 2 ..];
+    const data = std.mem.readInt(u32, store[8..12], .big);
+    const cut = try testing.allocator.dupe(u8, t);
+    defer testing.allocator.free(cut);
+    std.mem.writeInt(u16, cut[at..][0..2], @intCast(data + 6 + 1), .big);
+    c.table = cut;
+    var path2: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path2));
 }

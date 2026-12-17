@@ -1,0 +1,20 @@
+Test data for zui's Indic shaper (src/ui/text/indic.zig's tests). Not
+part of zui's package: build.zig.zon ships src/ only.
+
+Fonts: Noto Sans Devanagari, Bengali, Gurmukhi, Gujarati, Oriya, Tamil,
+Telugu, Kannada and Malayalam, Regular, as Ubuntu's fonts-noto-core
+20201225-2build1 installs them (/usr/share/fonts/truetype/noto/).
+Copyright The Noto Project Authors; SIL Open Font License 1.1
+(Noto-OFL.txt).
+
+corpus.txt: a script tag and a text per line, tab between: words in
+each script, then strings made at random from each script's block,
+ZWJ, ZWNJ and U+25CC (random.seed(404): consonants, viramas and vowel
+signs; random.seed(7): any code points, 50 per script).
+
+expected.txt: HarfBuzz 12.3.2's output for each line (Ubuntu's
+libharfbuzz0b, through GObject introspection, gir1.2-harfbuzz-0.0):
+glyph@cluster+advance+x offset+y offset per glyph, in font units.
+Made by shape.py, run here:
+
+    python3 -I shape.py > expected.txt

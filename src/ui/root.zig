@@ -92,6 +92,16 @@ pub const Sources = @import("core/Sources.zig");
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
+/// The user's locale and their language's direction (`core/locale.zig`).
+pub const locale = @import("core/locale.zig");
+/// Translated strings from gettext `.mo` catalogs (#441).
+pub const gettext = @import("core/gettext.zig");
+/// CLDR's plural categories for a language (#441).
+pub const plural = @import("core/plural.zig");
+/// Numbers as a language writes them (#442).
+pub const number = @import("core/number.zig");
+/// A locale's dates and numbers from CLDR (#442).
+pub const cldr = @import("core/cldr.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Dirty rectangles: what changes between two draw lists (`damage.diff`),
@@ -380,6 +390,11 @@ test {
     _ = @import("core/Sources.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
+    _ = @import("core/locale.zig");
+    _ = @import("core/gettext.zig");
+    _ = @import("core/plural.zig");
+    _ = @import("core/number.zig");
+    _ = @import("core/cldr.zig");
     _ = @import("widgets/table.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
@@ -461,6 +476,8 @@ test {
     _ = @import("font/gsub.zig");
     _ = @import("font/gpos.zig");
     _ = @import("font/cff.zig");
+    _ = @import("font/variations.zig");
+    _ = @import("font/colr.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
     _ = @import("font/color.zig");
@@ -475,6 +492,8 @@ test {
     _ = @import("text/category.zig");
     _ = @import("text/script.zig");
     _ = @import("text/joining.zig");
+    _ = @import("text/indic.zig");
+    _ = @import("font/indic.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

@@ -947,7 +947,10 @@ fn stopsAt(g: Gradient, t_in: f32) Color {
     var prev = g.stops[0].color;
     for (g.stops, 0..) |s, i| {
         const off = @max(prev_off, std.math.clamp(if (std.math.isFinite(s.offset)) s.offset else 0, 0, 1));
-        if (t <= off) {
+        // Stops at one offset: the latter controls that point (SVG).
+        const next_same = i + 1 < g.stops.len and t == off and
+            @max(off, std.math.clamp(if (std.math.isFinite(g.stops[i + 1].offset)) g.stops[i + 1].offset else 0, 0, 1)) == off;
+        if (t <= off and !next_same) {
             if (i == 0 or off == prev_off) return s.color;
             return mix(prev, s.color, (t - prev_off) / (off - prev_off));
         }
@@ -1346,4 +1349,12 @@ test "review of #369: transforms with huge or tiny scales still have inverses" {
     const tiny = Transform.scaling(1e-16, 1e-16).inverse().?;
     const q = tiny.apply(.{ .x = 3e-16, .y = 0 });
     try testing.expect(near(q.x, 3, 1e-4));
+}
+
+test "at a hard stop the latter stop's color: SVG's overlap rule, COLR's too" {
+    const blue_c: Color = .{ .r = 0, .g = 0, .b = 255 };
+    const g: Gradient = .{ .stops = @constCast(&[_]Stop{ .{ .offset = 0, .color = red }, .{ .offset = 0.5, .color = red }, .{ .offset = 0.5, .color = blue_c }, .{ .offset = 1, .color = blue_c } }) };
+    try testing.expectEqual(blue_c, stopsAt(g, 0.5));
+    try testing.expectEqual(red, stopsAt(g, 0.49));
+    try testing.expectEqual(blue_c, stopsAt(g, 0.51));
 }

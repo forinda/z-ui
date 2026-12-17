@@ -313,11 +313,12 @@ fn fresh(io: std.Io, stamps: *const Stamps) bool {
 /// FAT's 2 s granularity, the coarsest of the filesystems fonts live on.
 const racy_ns = 2 * std.time.ns_per_s;
 
-/// The cache file, version 5 (5: color only with COLR v0 base glyphs,
+/// The cache file, version 6 (6: COLRv1 base glyphs count as color, 5:
+/// color only with COLR v0 base glyphs,
 /// 3 added racy stamps, 2 the color flag; an older file is a rescan),
 /// little-endian:
 ///
-///     "zuifont5"  magic and version
+///     "zuifont6"  magic and version
 ///     u32         CRC-32 of everything after it
 ///     u32 roots, u32 dirs; dirs × (str path, i64 mtime): roots first
 ///                 (an mtime `Stamp.racy` is never fresh)
@@ -326,7 +327,7 @@ const racy_ns = 2 * std.time.ns_per_s;
 ///                         u8 flags: 1 fixed pitch, 2 outlines, 4 color)
 ///
 /// where `str` is a u16 length and that many bytes.
-const cache_magic = "zuifont5";
+const cache_magic = "zuifont6";
 
 /// Biggest cache file read: far past a system with every font there is
 /// (~100 bytes a face).
@@ -607,16 +608,23 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
             fixed_pitch = std.mem.readInt(u32, pb[12..16], .big) != 0;
     }
     const outlines = (glyf and loca) or cff;
-    // COLR layers are outlines: without them it draws nothing. Only v0's
-    // base glyphs are drawn in color: a COLRv1-only table (none) is no
-    // color font, so it can't hide an emoji font that is.
-    var v0_bases = false;
+    // COLR layers are outlines: without them it draws nothing. A table
+    // with no base glyphs, v0's or v1's BaseGlyphList, is no color font,
+    // so it can't hide an emoji font that is.
+    var bases = false;
     if (colr) |c| {
-        var cb: [4]u8 = undefined;
-        if (c[1] >= 4 and (file.readPositionalAll(io, &cb, c[0]) catch 0) == 4)
-            v0_bases = std.mem.readInt(u16, cb[2..4], .big) != 0;
+        var cb: [18]u8 = undefined;
+        const got_head = if (c[1] >= 4) file.readPositionalAll(io, &cb, c[0]) catch 0 else 0;
+        if (got_head >= 4) bases = std.mem.readInt(u16, cb[2..4], .big) != 0;
+        // Version 1: BaseGlyphList's count, where its offset says.
+        if (!bases and got_head == 18 and c[1] >= 34 and std.mem.readInt(u16, cb[0..2], .big) >= 1) {
+            const list = std.mem.readInt(u32, cb[14..18], .big);
+            var count: [4]u8 = undefined;
+            if (list != 0 and @as(u64, list) + 4 <= c[1] and (file.readPositionalAll(io, &count, @as(u64, c[0]) + list) catch 0) == 4)
+                bases = std.mem.readInt(u32, &count, .big) != 0;
+        }
     }
-    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = outlines, .color = (cbdt and cblc) or (v0_bases and outlines) };
+    return .{ .name = name_data[0..got], .fixed_pitch = fixed_pitch, .outlines = outlines, .color = (cbdt and cblc) or (bases and outlines) };
 }
 
 /// Appends the sources named by `setting` to `out`, in order, then
@@ -1103,17 +1111,20 @@ test "a font of color images only is drawable: found by name or as `emoji`, cach
     try expectCachedScan(dirs, cache_dir, true);
 }
 
-test "a COLR table without v0 base glyphs (COLRv1 only) is no color font; one with them is" {
+test "a COLR table without base glyphs is no color font; one with v0's or v1's is" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Version 1 header, no v0 records: what zui can't draw in color.
-    var v1_only: [34]u8 = @splat(0);
-    v1_only[1] = 1;
+    // Version 1 header, no base glyphs of either version.
+    var empty: [34]u8 = @splat(0);
+    empty[1] = 1;
     // A v0 table relabelled version 1: its base glyphs still drawn.
     const v0 = try test_font.colrTable(testing.allocator, &.{.{ .glyph = 3, .layers = &.{.{ .glyph = 4, .palette = 0 }} }});
     defer testing.allocator.free(v0);
     v0[1] = 1;
-    for ([_]struct { []const u8, []const u8, []const u8 }{ .{ "V1.ttf", "V1 Emoji", &v1_only }, .{ "V0.ttf", "V0 Emoji", v0 } }) |f| {
+    // Version 1's paint graphs alone.
+    const v1 = try test_font.colrV1Table(testing.allocator, &.{.{ .glyph = 3, .paint = .{ .colr_glyph = 4 } }}, &.{});
+    defer testing.allocator.free(v1);
+    for ([_]struct { []const u8, []const u8, []const u8 }{ .{ "E.ttf", "Empty Emoji", &empty }, .{ "V0.ttf", "V0 Emoji", v0 }, .{ "V1.ttf", "V1 Emoji", v1 } }) |f| {
         var t: test_font.TestFont = .{ .family = f[1], .extra = &.{.{ .tag = "COLR", .data = f[2] }} };
         defer t.deinit();
         try tmp.dir.writeFile(testing.io, .{ .sub_path = f[0], .data = try t.build(false) });
@@ -1121,8 +1132,32 @@ test "a COLR table without v0 base glyphs (COLRv1 only) is no color font; one wi
     var buf: [256]u8 = undefined;
     var cat = try scan(testing.allocator, testing.io, &.{try tmpPath(&tmp, "", &buf)});
     defer cat.deinit();
-    try testing.expectEqual(2, cat.entries.items.len);
-    for (cat.entries.items) |e| try testing.expectEqual(std.mem.eql(u8, e.family, "V0 Emoji"), e.color);
+    try testing.expectEqual(3, cat.entries.items.len);
+    for (cat.entries.items) |e| try testing.expectEqual(!std.mem.eql(u8, e.family, "Empty Emoji"), e.color);
+}
+
+test "a COLR table claiming 4 GiB and a BaseGlyphList past it is read as nothing, never a wrap" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const v1 = try test_font.colrV1Table(testing.allocator, &.{.{ .glyph = 3, .paint = .{ .colr_glyph = 4 } }}, &.{});
+    defer testing.allocator.free(v1);
+    std.mem.writeInt(u32, v1[14..18], 0xffff_ff00, .big);
+    var t: test_font.TestFont = .{ .family = "Huge", .extra = &.{.{ .tag = "COLR", .data = v1 }} };
+    defer t.deinit();
+    const bytes = try testing.allocator.dupe(u8, try t.build(false));
+    defer testing.allocator.free(bytes);
+    // The table's directory length: all of a u32.
+    const n = std.mem.readInt(u16, bytes[4..6], .big);
+    for (0..n) |i| {
+        const rec = bytes[12 + 16 * i ..][0..16];
+        if (std.mem.eql(u8, rec[0..4], "COLR")) std.mem.writeInt(u32, rec[12..16], 0xffff_ffff, .big);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Huge.ttf", .data = bytes });
+    var buf: [256]u8 = undefined;
+    var cat = try scan(testing.allocator, testing.io, &.{try tmpPath(&tmp, "", &buf)});
+    defer cat.deinit();
+    try testing.expectEqual(1, cat.entries.items.len);
+    try testing.expect(!cat.entries.items[0].color);
 }
 
 test "`emoji` is the catalog's color font named for emoji, else its first color font, else nothing" {

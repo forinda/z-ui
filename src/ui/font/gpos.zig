@@ -92,6 +92,11 @@ pub const Options = struct {
     /// The text runs right to left: cursive attachment moves the pen
     /// the other way.
     rtl: bool = false,
+    /// Marks take no advance (off for the Indic shaper, as HarfBuzz's).
+    zero_marks: bool = true,
+    /// `kern` applied here too, with the rest (the Indic shaper's; else
+    /// kern.zig kerns pair by pair).
+    kern: bool = false,
 };
 
 /// The positioning features applied (besides the required one), as
@@ -137,11 +142,12 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
         // `kern.Kerning` doesn't apply it, a lookup of another type than
         // pair adjustment or a fixed-pitch font (run.zig doesn't kern
         // those), so each applies once.
-        const listed = otl.featureLookups(table, options.script, &features, false, &listed_buf);
+        const feats: []const [4]u8 = if (options.kern) &(features ++ .{"kern".*}) else &features;
+        const listed = otl.featureLookups(table, options.script, feats, false, &listed_buf);
         const kerned = otl.featureLookups(table, options.script, &.{"kern".*}, false, &kern_buf);
-        const all = otl.featureLookups(table, options.script, &features, true, &wanted);
+        const all = otl.featureLookups(table, options.script, feats, true, &wanted);
         var n: usize = 0;
-        for (all) |l| if (!sortedHas(kerned, l) or (sortedHas(listed, l) and (f.fixed_pitch or !pairLookup(list, l)))) {
+        for (all) |l| if (options.kern or !sortedHas(kerned, l) or (sortedHas(listed, l) and (f.fixed_pitch or !pairLookup(list, l)))) {
             all[n] = l;
             n += 1;
         };
@@ -175,7 +181,7 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
         work = budget - c.budget;
     };
     // Marks take no advance (HarfBuzz zeroes them by GDEF, after GPOS).
-    for (items, out) |it, *p| if (c.gdef.isMark(it.glyph)) {
+    for (items, out) |it, *p| if (options.zero_marks and c.gdef.isMark(it.glyph)) {
         p.advance = 0;
     };
     resolve(out, options.rtl);
@@ -283,7 +289,7 @@ const Ctx = struct {
         var j = i + 1;
         while (j < c.items.len) : (j += 1) {
             if (!c.visit()) return null;
-            if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+            if (!c.items[j].flags.ignorable and !c.gdef.skips(props, c.items[j].glyph)) return j;
         }
         return null;
     }
@@ -294,7 +300,7 @@ const Ctx = struct {
         while (j > 0) {
             j -= 1;
             if (!c.visit()) return null;
-            if (!c.gdef.skips(props, c.items[j].glyph)) return j;
+            if (!c.items[j].flags.ignorable and !c.gdef.skips(props, c.items[j].glyph)) return j;
         }
         return null;
     }
@@ -517,7 +523,7 @@ const Ctx = struct {
         for (0..max_steps) |_| {
             if (j == 0 or !c.spend(1)) return null;
             j -= 1;
-            if (!c.gdef.isMark(c.items[j].glyph)) return j;
+            if (!c.items[j].flags.ignorable and !c.gdef.isMark(c.items[j].glyph)) return j;
         }
         return null;
     }

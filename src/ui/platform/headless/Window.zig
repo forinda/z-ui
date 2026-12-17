@@ -469,7 +469,8 @@ pub fn takeWallTimer(self: *Window) WallWake {
     return .due;
 }
 
-/// The environment the local zone is read from (`Ui.run`): `zone_env`.
+/// The environment the local zone and the locale are read from
+/// (`Ui.run`): `zone_env`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return w.zone_env;
 }

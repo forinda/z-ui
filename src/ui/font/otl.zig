@@ -95,6 +95,19 @@ pub fn langSys(table: []const u8, tags: []const [4]u8) ?[]const u8 {
     return null;
 }
 
+/// The first of `tags` `table` has a script record for (no fallback),
+/// or null.
+pub fn chosenScript(table: []const u8, tags: []const [4]u8) ?[4]u8 {
+    const scripts = sub(table, 0, be(u16, table, 4) orelse return null) orelse return null;
+    const n = be(u16, scripts, 0) orelse return null;
+    for (tags) |want| for (0..n) |i| {
+        const rec = 2 + 6 * i;
+        if (rec + 6 > scripts.len) break;
+        if (std.mem.eql(u8, scripts[rec..][0..4], &want)) return want;
+    };
+    return null;
+}
+
 /// The lookups of the features `table`'s language system for `tags`
 /// (`langSys`) names whose tag is in `want`, and its required feature's
 /// when `required`; sorted, each once, at most `out.len`.
@@ -355,6 +368,16 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     const n_input = seqs[1].len + extra;
     if (n_input > max_context or seqs[0].len > max_context or seqs[2].len > max_context) return null;
     if (!c.spend(n_input + seqs[0].len + seqs[2].len)) return null;
+    // GSUB's would_apply: the input is the whole buffer, compared as
+    // given; backtrack and lookahead refused with zero context, else
+    // not looked at. Nothing applied.
+    if (@hasField(@TypeOf(c.*), "probe") and c.probe) {
+        const g = c.glyphs();
+        if (i != 0 or n_input != g.len) return null;
+        if (c.zero_context and (seqs[0].len != 0 or seqs[2].len != 0)) return null;
+        for (extra..n_input) |k| if (!seqs[1].matches(k - extra, g[k].glyph)) return null;
+        return g.len;
+    }
     var at: [max_context]usize = undefined;
     at[0] = i;
     if (first_in_input and !seqs[1].matches(0, c.glyphs()[i].glyph)) return null;

@@ -177,7 +177,9 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
     const back_src = @src();
     const back = f.id(back_src, @intFromPtr(nav));
     if (nav.len > 1) {
-        if (try button.iconButton(f, back_src, .{ .x = head.x, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav) })) nav.pop();
+        // At the header's start: its right, right to left.
+        const bx = if (f.direction == .rtl) head.x + head.w - bar_h else head.x;
+        if (try button.iconButton(f, back_src, .{ .x = bx, .y = head.y, .w = bar_h, .h = head.h }, lucide.chevron_left, "Back", .{ .key = @intFromPtr(nav), .directional = true })) nav.pop();
     }
     // The mouse's back button over the view.
     for (f.events) |e| switch (e) {
@@ -327,6 +329,16 @@ test "#678: a push shows the new page under a header with its title and a back b
     try testing.expectEqualStrings("details", s.built[0]);
     try testing.expect(s.node(.label, "Details") != null);
     try testing.expect(s.node(.button, "Back") != null);
+}
+
+test "#440: right to left, the back button is at the header's right" {
+    var s: Scene = .{};
+    try s.t.init();
+    defer s.t.deinit();
+    s.t.ui.direction = .rtl;
+    try s.open();
+    const b = s.node(.button, "Back").?.bounds;
+    try testing.expectEqual(view.x + view.w, b.x + b.w);
 }
 
 test "review of #705: a push while the view is built asks for a frame, under reduced motion too; a rejected one doesn't" {
@@ -492,6 +504,46 @@ test "golden: a navigation view on a pushed page, dark and light" {
         var nv = try beginNavigationView(&f, @src(), .{ .x = 0, .y = 0, .w = 240, .h = 120 }, &nav, .{ .animate = false });
         while (try nv.next()) |p| try label.label(&f, .{ .x = p.rect.x + 12, .y = p.rect.y + 8, .w = p.rect.w - 24, .h = 24 }, "report.pdf, 2 MB", .{});
         try endNavigationView(&f, &nv);
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
+}
+
+test "golden: left to right and right to left: a header, a laid-out row, a chevron and a popup" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const layout = @import("../core/layout.zig");
+    const popup = @import("popup.zig");
+    inline for (.{ "direction_ltr", "direction_rtl" }, 0..) |name, k| {
+        t.ui.direction = if (k == 0) .ltr else .rtl;
+        var nav: Navigation = .root("list", "Files");
+        var f0 = try t.frame(240, 140, 1);
+        try nav.push(&f0, "details", "Details");
+        var open = true;
+        var f = try t.frame(240, 140, 1);
+        var nv = try beginNavigationView(&f, @src(), .{ .x = 0, .y = 0, .w = 240, .h = 140 }, &nav, .{ .animate = false });
+        var anchor: Rect = undefined;
+        while (try nv.next()) |p| {
+            var l: layout.Layout = .{ .arena = f.arena, .direction = f.direction };
+            const row = try l.node(.none, .{ .width = .grow, .padding = .all(8), .gap = 8, .cross_align = .center });
+            const name_n = try l.node(row, .{ .content = try label.content(&f, "Name", .{}) });
+            const open_n = try l.node(row, .{ .content = try button.content(&f, "Open") });
+            const chev = try l.node(row, .{ .width = .fixed(12), .height = .fixed(12) });
+            l.solve(p.rect);
+            try label.label(&f, l.rect(name_n), "Name", .{});
+            anchor = l.rect(open_n);
+            _ = try button.button(&f, @src(), anchor, "Open", .{});
+            const c = l.rect(chev);
+            try common.chevron(&f, c.x + c.w / 2, c.y + c.h / 2, 0, f.theme.colors.text);
+        }
+        try endNavigationView(&f, &nv);
+        if (try popup.beginPopup(&f, @src(), &open, anchor, 90, 30, .{})) |in| {
+            try label.label(&f, in, "Item", .{});
+            try popup.endPopup(&f);
+        }
         const b = try t.render(&f);
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);

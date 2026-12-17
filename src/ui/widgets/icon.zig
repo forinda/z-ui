@@ -42,6 +42,9 @@ pub const Options = struct {
     /// A vector icon's stroke widths times this: below 1 thinner, above
     /// bolder (Lucide's 2 on its 24 grid is 1).
     weight: f32 = 1,
+    /// It points a way (an arrow, a chevron, a back button's): mirrored in
+    /// a right-to-left frame (`Frame.direction`), as GTK's `-rtl` icons.
+    directional: bool = false,
 };
 
 /// Draws `what` centered in `rect` (pixels): a vector icon
@@ -61,7 +64,11 @@ fn vector(f: *Ui.Frame, rect: Rect, ic: icons.Icon, opts: Options) error{OutOfMe
     // (Lucide's, at 24 px) are crisp.
     const x = @round(rect.x + (rect.w - ic.width * s) / 2);
     const y = @round(rect.y + (rect.h - size) / 2);
-    const grid: path.Transform = .{ .a = s, .d = s, .e = x - ic.x * s, .f = y - ic.y * s };
+    // A directional icon in a right-to-left frame: mirrored across its box.
+    const grid: path.Transform = if (opts.directional and f.direction == .rtl)
+        .{ .a = -s, .d = s, .e = x + (ic.x + ic.width) * s, .f = y - ic.y * s }
+    else
+        .{ .a = s, .d = s, .e = x - ic.x * s, .f = y - ic.y * s };
     const tint = opts.color orelse f.theme.colors.text;
     for (ic.shapes) |sh| {
         const segments = f.iconPath(sh.d) catch |e| switch (e) {
@@ -129,6 +136,25 @@ const test_icon: icons.Icon = .{ .width = 10, .height = 10, .shapes = &.{
     .{ .d = "M0 0L10 10", .stroke = .{ .width = 1, .cap = .round }, .tint_alpha = 128 },
     .{ .d = "M4 4L6 4L6 6Z", .color = .hexa(0xff000080) },
 } };
+
+test "#440: a directional icon is mirrored in a right-to-left frame, about its middle; others aren't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    var f = try t.frame(100, 100, 1);
+    const rect: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 20 };
+    try icon(&f, rect, test_icon, .{ .directional = true });
+    try icon(&f, rect, test_icon, .{});
+    const flipped = f.list.commands.items[0].path.transform;
+    const plain = f.list.commands.items[2].path.transform;
+    try testing.expectEqual(path.Transform{ .a = 2, .d = 2, .e = 20, .f = 10 }, plain);
+    // Grid x 0 lands on the right edge of the 20 px icon (40), x 10 on its left (20).
+    try testing.expectEqual(40, flipped.apply(.{ .x = 0, .y = 0 }).x);
+    try testing.expectEqual(20, flipped.apply(.{ .x = 10, .y = 0 }).x);
+    try testing.expectEqual(10, flipped.apply(.{ .x = 0, .y = 0 }).y);
+    try f.end();
+}
 
 test "a vector icon is its shapes as paths, its grid scaled into the rect's middle, tinted" {
     var t: t_ui.TestUi = undefined;

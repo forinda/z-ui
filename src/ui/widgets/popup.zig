@@ -48,6 +48,12 @@ pub const Side = platform_frame.Side;
 /// popovers do); then it slides along, and shrinks, to stay inside
 /// `bounds`.
 pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) Rect {
+    return placeAligned(anchor, w, h, bounds, side, gap, false);
+}
+
+/// `place`, aligned with the anchor's end (its right edge) below or
+/// above it when `end`: a right-to-left frame's popups.
+pub fn placeAligned(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32, end: bool) Rect {
     const g = if (std.math.isFinite(gap)) gap else 0;
     var width = within(w, 0, bounds.w);
     var height = within(h, 0, bounds.h);
@@ -74,6 +80,7 @@ pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) R
             out.x = if (to_right) anchor.x + anchor.w + g else anchor.x - g - width;
         },
     }
+    if (end and (side == .below or side == .above)) out.x = anchor.x + anchor.w - width;
     out.w = width;
     out.h = height;
     out.x = within(out.x, bounds.x, right - width);
@@ -153,7 +160,16 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const gap = @round(f.theme.spacing.xs * f.scale);
     // On a surface of its own the system places it, past the window's
     // edge if need be; until it has, where it would go in the window.
-    var rect = place(anchor, w, h, screen, opts.side, gap);
+    // Right to left: after the anchor is its left, and lined up with its
+    // right edge.
+    const rtl = f.direction == .rtl;
+    const side: Side = if (!rtl) opts.side else switch (opts.side) {
+        .right => .left,
+        .left => .right,
+        else => opts.side,
+    };
+    const end = rtl and (side == .below or side == .above);
+    var rect = placeAligned(anchor, w, h, screen, side, gap, end);
     if (f.popupPlace(key)) |p| if (p.box) |b| {
         rect = b;
     };
@@ -169,7 +185,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const blur = 16 * f.scale;
     // A menu takes the pointer and keys while open (a grab); its shadow
     // is drawn on its surface around it.
-    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = opts.side, .gap = gap, .grab = true, .margin = @ceil(1.5 * blur + 1) });
+    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .margin = @ceil(1.5 * blur + 1) });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as
@@ -385,6 +401,40 @@ test "#392: with popups of the window's own: one is asked for next to its anchor
     try testing.expect(!s.open);
     try testing.expectEqual(null, s.inner);
     try testing.expectEqual(0, s.f.popup_asks.items.len);
+}
+
+test "#440: right to left, a popup lines up with its anchor's right edge and opens to the left for .right" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    t.ui.reduced_motion = true;
+    const anchor = r(100, 10, 40, 20);
+    var open = true;
+    var f = try t.frame(300, 200, 1);
+    const below = (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})).?;
+    try endPopup(&f);
+    var sub_open = true;
+    const beside = (try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right })).?;
+    try endPopup(&f);
+    try f.end();
+    // Its box (less the padding inside) ends where the anchor does.
+    try testing.expect(below.y > anchor.y + anchor.h);
+    try testing.expectApproxEqAbs(anchor.x + anchor.w, below.x + below.w, 16);
+    try testing.expect(below.x + below.w <= anchor.x + anchor.w);
+    try testing.expect(below.x < anchor.x); // wider than it: out to the left
+    try testing.expect(beside.x + beside.w <= anchor.x);
+    // On surfaces of their own: the same asks, end aligned and mirrored.
+    f = try t.frame(300, 200, 1);
+    f.popup_native = true;
+    _ = try beginPopup(&f, @src(), &open, anchor, 80, 50, .{});
+    try endPopup(&f);
+    _ = try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right });
+    try endPopup(&f);
+    try testing.expect(f.popup_asks.items[0].end);
+    try testing.expectEqual(Side.below, f.popup_asks.items[0].side);
+    try testing.expectEqual(Side.left, f.popup_asks.items[1].side);
+    try f.end();
 }
 
 test "a popup that isn't open draws nothing" {

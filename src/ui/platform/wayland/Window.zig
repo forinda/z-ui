@@ -341,9 +341,10 @@ cursor_sent: u32 = 0,
 /// its strings in `cursor_env_mem`, ours).
 cursor_env: xcursor.Env = .{},
 cursor_env_mem: []u8 = &.{},
-/// `TZ`, `TZDIR` and `DBUS_SYSTEM_BUS_ADDRESS` as `openFromEnv` found
-/// them (copies, ours), for the local zone `Ui.run` reads and follows
-/// (`zoneEnv`); null when opened by `open`.
+/// `TZ`, `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, `LC_ALL`, `LC_MESSAGES` and
+/// `LANG` as `openFromEnv` found them (copies, ours), for the local zone
+/// `Ui.run` reads and follows and the locale it reads (`zoneEnv`); null
+/// when opened by `open`.
 zone_env: ?std.process.Environ.Map = null,
 /// The cursor surface the theme's images go on, and the buffer on it.
 cursor_surface: u32 = 0,
@@ -459,6 +460,7 @@ const Positioned = struct {
     side: WindowFrame.Side,
     gap: i32,
     margin: i32,
+    end: bool = false,
 };
 
 /// Shared memory holding both buffers at the current window size.
@@ -551,7 +553,7 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
     w.zone_env = .init(gpa);
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
 }
 
@@ -2257,6 +2259,7 @@ fn positioned(w: *const Window, over: ?*const Window, a: WindowFrame.Popup) Posi
         .side = a.side,
         .gap = std.math.clamp(toLogical(a.gap, s), -max_pixels, max_pixels),
         .margin = std.math.clamp(toLogical(a.margin, s), 0, max_margin),
+        .end = a.end,
     };
 }
 
@@ -2280,9 +2283,10 @@ fn positioner(w: *Window, p: Positioned) Error!u32 {
     // Aligned with the anchor's start, on its side; flipped to the other
     // side, then slid along it or shrunk, where it doesn't fit: what
     // `widgets.popup.place` does in a window.
+    // Aligned with its end: the anchor's right corner, growing left.
     const anchor: u32, const gravity: u32, const constraint: u32, const dx: i32, const dy: i32 = switch (p.side) {
-        .below => .{ 6, 8, 1 | 8 | 16 | 32, 0, p.gap }, // bottom_left, bottom_right; slide_x, flip_y, resize
-        .above => .{ 5, 7, 1 | 8 | 16 | 32, 0, -p.gap }, // top_left, top_right
+        .below => if (p.end) .{ 8, 6, 1 | 8 | 16 | 32, 0, p.gap } else .{ 6, 8, 1 | 8 | 16 | 32, 0, p.gap }, // bottom_left, bottom_right; slide_x, flip_y, resize
+        .above => if (p.end) .{ 7, 5, 1 | 8 | 16 | 32, 0, -p.gap } else .{ 5, 7, 1 | 8 | 16 | 32, 0, -p.gap }, // top_left, top_right
         .right => .{ 7, 8, 2 | 4 | 16 | 32, p.gap, 0 }, // top_right, bottom_right; slide_y, flip_x, resize
         .left => .{ 5, 6, 2 | 4 | 16 | 32, -p.gap, 0 }, // top_left, bottom_left
     };
@@ -5671,6 +5675,20 @@ test "#392: a popup: an xdg_positioner with its size, anchor, gravity, offset an
     f.join();
     // Its objects went before the window's.
     try testing.expect(f.find(from, o.popup, op.popup_destroy).? < f.find(from, f.toplevel, op.toplevel_destroy).?);
+}
+
+test "#440: a popup aligned with its anchor's end: anchored at its bottom right, growing left" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    const tip: WindowFrame.Popup = .{ .key = 2, .anchor = .{ .x = 50, .y = 0, .w = 10, .h = 10 }, .width = 30, .height = 10, .end = true };
+    try w.syncPopups(&.{tip});
+    const place = try waitPlaced(&w, 2);
+    try testing.expectEqual(8, f.positioner.anchor); // bottom_right
+    try testing.expectEqual(6, f.positioner.gravity); // bottom_left: down and left of it
+    try testing.expectEqual(60, place.box.?.x + place.box.?.w);
+    w.close();
+    f.join();
 }
 
 test "#392: popup_done: the place says done; a grabbing popup still asked isn't made again, a tooltip is; one not asked is destroyed" {

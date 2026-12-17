@@ -133,6 +133,9 @@ pub const Names = struct {
     relative: relative.Words,
     /// Ranges' joiners and durations' units ("1 hour, 30 minutes").
     range: range.Words,
+    /// Month names standing alone, for `L` ("декабрь 2026" where `M` says
+    /// "9 декабря"): wide, short, narrow. Null: `months` and its widths.
+    months_standalone: ?[3][12][]const u8 = null,
 };
 
 /// English, day first (en-GB's order, no commas), plain ASCII spaces.
@@ -608,11 +611,12 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
                 'M', 'L' => {
                     if (adjust.month != 0) count = adjust.month;
                     const m = d.month - 1;
+                    const alone = if (letter == 'L') names.months_standalone else null;
                     return switch (count) {
                         1, 2 => number(sink, .month, d.month, count, false),
-                        3 => sink.put(.month, names.months_short[m]),
-                        4 => sink.put(.month, names.months[m]),
-                        5 => sink.put(.month, names.months_narrow[m]),
+                        3 => sink.put(.month, if (alone) |a| a[1][m] else names.months_short[m]),
+                        4 => sink.put(.month, if (alone) |a| a[0][m] else names.months[m]),
+                        5 => sink.put(.month, if (alone) |a| a[2][m] else names.months_narrow[m]),
                         else => error.InvalidPattern,
                     };
                 },
@@ -804,6 +808,24 @@ fn expectPattern(expected: []const u8, pattern: []const u8, value: anytype) !voi
     var w: std.Io.Writer = .fixed(&buf);
     try formatPattern(&w, pattern, value, &english);
     try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "#442: stand-alone month names for `L` where a language has them (Russian: \"декабрь 2026\", \"9 декабря\"); else `M`'s" {
+    var ru = english;
+    ru.months = .{ "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря" };
+    ru.months_standalone = .{
+        .{ "январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь" },
+        .{ "янв.", "февр.", "март", "апр.", "май", "июнь", "июль", "авг.", "сент.", "окт.", "нояб.", "дек." },
+        .{ "Я", "Ф", "М", "А", "М", "И", "И", "А", "С", "О", "Н", "Д" },
+    };
+    const d = PlainDate{ .year = 2026, .month = 12, .day = 9 };
+    var buf: [64]u8 = undefined;
+    for ([_][2][]const u8{ .{ "LLLL y", "декабрь 2026" }, .{ "d MMMM", "9 декабря" }, .{ "LLL", "дек." }, .{ "LLLLL", "Д" }, .{ "LL", "12" } }) |c| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try formatPattern(&w, c[0], d, &ru);
+        try testing.expectEqualStrings(c[1], w.buffered());
+    }
+    try expectPattern("December", "LLLL", d);
 }
 
 test "#582: date styles, day first with no commas; omit_current_year leaves out this year only" {
