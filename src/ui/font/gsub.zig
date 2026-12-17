@@ -276,9 +276,11 @@ pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8,
     defer buf.deinit(gpa);
     for (glyphs) |g| try buf.append(gpa, .{ .glyph = g, .byte = 0 });
     var lookups: [max_lookups]u16 = undefined;
+    // One budget for the call, however many lookups it tries.
+    var c: Ctx = .{ .gpa = gpa, .list = list, .gdef = .init(f.tables.gdef), .items = &buf, .max_len = buf.items.len, .budget = 4096, .probe = true, .zero_context = zero_context };
     for (otl.featureLookups(table, script, &.{tag}, false, &lookups)) |index| {
-        var c: Ctx = .{ .gpa = gpa, .list = list, .gdef = .init(f.tables.gdef), .items = &buf, .max_len = buf.items.len, .budget = 4096, .probe = true, .zero_context = zero_context };
         if (try c.applyAt(index, 0, 0) != null) return true;
+        if (c.budget == 0) return false;
     }
     return false;
 }
@@ -1348,21 +1350,40 @@ test "wouldApply compares the glyphs as given: a first glyph the lookup's flag w
     try testing.expect(try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
 }
 
+/// LigatureSubst format 1 for glyph 1: `n` records, all but the last
+/// (with `last`) ligating 1 with 3, the last 1 with 2.
+fn manyLigatures(gpa: std.mem.Allocator, n: u16, last: bool) ![]const u8 {
+    var b = bytes(gpa);
+    try b.u16s(&.{ 1, 8, 1, 14, 1, 1, 1, n });
+    for (0..n) |k| try b.u16s(&.{2 + 2 * n + if (last and k == n - 1) @as(u16, 6) else 0});
+    try b.u16s(&.{ 9, 2, 3, 9, 2, 2 });
+    return b.buf.items;
+}
+
 test "wouldApply counts every ligature record it reads against its budget" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    // One set of 5000 records, all but the last naming another glyph.
-    const n = 5000;
-    var b = bytes(gpa);
-    try b.u16s(&.{ 1, 8, 1, 14, 1, 1, 1, n });
-    for (0..n - 1) |_| try b.u16s(&.{2 + 2 * n});
-    try b.u16s(&.{2 + 2 * n + 6});
-    try b.u16s(&.{ 9, 2, 3, 9, 2, 2 });
     const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{0} }}, &.{
-        .{ .kind = 4, .subtables = &.{b.buf.items} },
+        .{ .kind = 4, .subtables = &.{try manyLigatures(gpa, 5000, true)} },
     }), null);
     try testing.expect(!try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
+}
+
+test "wouldApply's budget is the call's, shared by every lookup it tries" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const big: Lookup = .{ .kind = 4, .subtables = &.{try manyLigatures(gpa, 2000, false)} };
+    const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{ 0, 1, 2, 3 } }}, &.{
+        big, big, big, .{ .kind = 4, .subtables = &.{try manyLigatures(gpa, 1, true)} },
+    }), null);
+    try testing.expect(!try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
+    // Within the budget, the last lookup still matches.
+    const g = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{ 0, 1 } }}, &.{
+        big, .{ .kind = 4, .subtables = &.{try manyLigatures(gpa, 1, true)} },
+    }), null);
+    try testing.expect(try wouldApply(gpa, &g, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
 }
 
 test "wouldApply with zero context refuses a context needing glyphs around; without, it compares the input alone" {

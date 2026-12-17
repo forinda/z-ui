@@ -8,6 +8,8 @@
 //!
 //!   zig run tools/gen_cldr.zig -- <dir> <locale>... > src/ui/core/cldr_tables.zig
 //!
+//! Locales in CLDR's spelling (`en-GB`); the tables' ids use `_` (`en_GB`).
+//!
 //! `<dir>` holds `<locale>/ca-gregorian.json` (cldr-dates-full),
 //! `<locale>/numbers.json` (cldr-numbers-full) and `weekData.json`
 //! (cldr-core). Pattern letters zui's formatter lacks are mapped: `c`
