@@ -37,9 +37,10 @@ const std = @import("std");
 /// Most axes an instance sets; later axes stay at their default.
 pub const max_axes = 16;
 
-/// Most point deltas a glyph's variations may touch together (tuples
-/// that apply times the glyph's points): a hostile gvar of thousands of
-/// tuples over a big glyph is `InvalidFont`, not minutes of work.
+/// Most work a glyph's variations may take (each tuple's axes, and the
+/// glyph's points for each tuple that applies): a hostile gvar of
+/// thousands of tuples over a big glyph or many axes is `InvalidFont`,
+/// not minutes of work.
 pub const max_work = 1 << 20;
 
 /// An instance's normalized coordinates, one per axis in `fvar` order,
@@ -357,6 +358,10 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
         const data_end = p + size;
         if (data_end > ser.len) return error.InvalidFont;
         defer p = data_end;
+        // Each tuple's axes count too: a shared peak over thousands of
+        // axes costs nothing to name again.
+        work += axes;
+        if (work > max_work) return error.InvalidFont;
         var scalar: f32 = 1;
         for (0..axes) |a| {
             const peak = be(i16, peaks, peak_at + 2 * a).?;
@@ -690,6 +695,21 @@ test "gvar: thousands of tuples over a big glyph are too much work: an error, at
     defer gpa.free(few);
     try glyphDeltas(gpa, few, &c, 0, orig, &.{n - 1}, &out);
     try testing.expectEqual([2]f32{ 200, 200 }, out[n / 2]);
+}
+
+test "gvar: tuples naming a shared peak over thousands of axes are too much work too" {
+    const gpa = testing.allocator;
+    const axes = 4000;
+    const peak = try gpa.alloc(i16, axes);
+    defer gpa.free(peak);
+    @memset(peak, 0);
+    var tuples: [300]tables.Tuple = @splat(.{ .shared = 0, .points = &.{0}, .xs = &.{1}, .ys = &.{1} });
+    const gvar = try tables.gvarTable(gpa, axes, &.{peak}, &.{&tuples});
+    defer gpa.free(gvar);
+    const orig = [_][2]f32{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
+    var out: [5][2]f32 = @splat(.{ 0, 0 });
+    const c: Coords = @splat(0);
+    try testing.expectError(error.InvalidFont, glyphDeltas(gpa, gvar, &c, 0, &orig, &.{0}, &out));
 }
 
 test "gvar: truncated or byte-flipped data is an error or nothing, never a crash" {
