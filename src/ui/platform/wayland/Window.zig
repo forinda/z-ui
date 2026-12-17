@@ -92,6 +92,30 @@ const op = struct {
     const gestures_get_swipe = 0;
     const gestures_get_pinch = 1;
     const gestures_release = 2; // since v2
+    const tablet_manager_get_seat = 0;
+    const tablet_manager_destroy = 1;
+    const tablet_seat_destroy = 0;
+    const tablet_seat_tablet_added = 0; // events from here on
+    const tablet_seat_tool_added = 1;
+    const tablet_seat_pad_added = 2;
+    const tablet_destroy = 0;
+    const tablet_removed = 4; // event
+    const tool_destroy = 1;
+    const tool_type = 0; // events from here on
+    const tool_removed = 5;
+    const tool_proximity_in = 6;
+    const tool_proximity_out = 7;
+    const tool_down = 8;
+    const tool_up = 9;
+    const tool_motion = 10;
+    const tool_pressure = 11;
+    const tool_distance = 12;
+    const tool_tilt = 13;
+    const tool_rotation = 14;
+    const tool_slider = 15;
+    const tool_button = 17;
+    const tool_frame = 18;
+    const pad_destroy = 1;
     const gesture_destroy = 0;
     const gesture_begin = 0; // events from here on
     const gesture_update = 1;
@@ -342,6 +366,13 @@ swipe: u32 = 0,
 pinch: u32 = 0,
 /// Bound zwp_pointer_gestures_v1 version.
 gestures_bound: u32 = 0,
+/// zwp_tablet_manager_v2 and the seat's tablet seat; 0 without them.
+tablet_manager: u32 = 0,
+tablet_seat: u32 = 0,
+/// Of the first window: the tablets and the tools the tablet seat
+/// announced (0: a free slot).
+tablets: [max_tablets]u32 = @splat(0),
+tools: [max_tools]PenTool = @splat(.{}),
 /// The keyboard released last, whose events may still arrive.
 dropped_keyboard: u32 = 0,
 /// Keymap, modifiers, focus and repeat of the keyboard.
@@ -644,6 +675,11 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         w.seat = try w.bind(g, "wl_seat", seat_version);
         w.seat_bound = @min(g.version, seat_version);
     }
+    if (globals.tablet_manager) |g| if (w.seat != 0) {
+        w.tablet_manager = try w.bind(g, "zwp_tablet_manager_v2", 1);
+        w.tablet_seat = try c.newObject(.zwp_tablet_seat_v2);
+        try c.request(w.tablet_manager, op.tablet_manager_get_seat, .{ w.tablet_seat, w.seat });
+    };
     if (globals.pointer_gestures) |g| if (w.seat != 0) {
         w.gestures = try w.bind(g, "zwp_pointer_gestures_v1", gestures_version);
         w.gestures_bound = @min(g.version, gestures_version);
@@ -868,6 +904,10 @@ pub fn close(w: *Window) void {
                 t.on = null;
             };
             if (first.gesture_on == w) first.gesture_on = null;
+            for (&first.tools) |*t| if (t.on == w) {
+                t.on = null;
+                t.pending = .{};
+            };
             // Its drops untaken go with it: a window opened later at
             // the same address mustn't get them.
             while (first.clipboard.dropData(&w.events) != null) first.clipboard.takeDrop(&w.events);
@@ -906,6 +946,10 @@ pub fn close(w: *Window) void {
     if (w.zone_env) |*m| m.deinit();
     w.wall.deinit();
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
+    for (w.tools) |t| if (t.id != 0) c.request(t.id, op.tool_destroy, .{}) catch {};
+    for (w.tablets) |t| if (t != 0) c.request(t, op.tablet_destroy, .{}) catch {};
+    if (w.tablet_seat != 0) c.request(w.tablet_seat, op.tablet_seat_destroy, .{}) catch {};
+    if (w.tablet_manager != 0) c.request(w.tablet_manager, op.tablet_manager_destroy, .{}) catch {};
     w.dropGestures();
     if (w.gestures != 0 and w.gestures_bound >= 2) c.request(w.gestures, op.gestures_release, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
@@ -1594,6 +1638,193 @@ fn handleGesture(w: *Window, kind: Event.Gesture.Kind, opcode: u16, r: *wire.Rea
     }
 }
 
+/// A tablet tool the tablet seat announced: its kind, the window it is
+/// near (null: none) and where the surface it came in on is there, its
+/// state as last said, and what its frame has to tell.
+const PenTool = struct {
+    id: u32 = 0,
+    on: ?*Window = null,
+    origin: [2]f32 = .{ 0, 0 },
+    /// Logical, in its window.
+    x: f32 = 0,
+    y: f32 = 0,
+    state: Event.Pen = .{ .tool = .pen, .phase = .motion },
+    pending: Pending = .{},
+    buttons: [max_pen_buttons]struct { code: u32, pressed: bool } = undefined,
+    button_count: usize = 0,
+
+    const Pending = packed struct { enter: bool = false, moved: bool = false, changed: bool = false, down: bool = false, up: bool = false, leave: bool = false };
+};
+
+/// The most tablets and tools followed; more are left out.
+const max_tablets = 8;
+const max_tools = 16;
+/// The most button changes a tool's frame tells (more are left out).
+const max_pen_buttons = 4;
+
+/// The tool with id `obj`, null for none.
+fn toolOf(w: *Window, obj: u32) ?*PenTool {
+    if (obj == 0) return null;
+    for (&w.tools) |*t| if (t.id == obj) return t;
+    return null;
+}
+
+/// Forgets tablet `obj`; false when it isn't one.
+fn forgetTablet(w: *Window, obj: u32) bool {
+    if (obj == 0) return false;
+    for (&w.tablets) |*t| if (t.* == obj) {
+        t.* = 0;
+        return true;
+    };
+    return false;
+}
+
+/// The tablet seat's news: a tablet or a tool added, kept for their
+/// events; a pad (buttons, rings and strips) destroyed at once.
+// ponytail: tablet pads left out; tablets' names and ids unread.
+fn handleTabletSeat(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
+    const id = try r.uint();
+    const c = w.link();
+    switch (opcode) {
+        op.tablet_seat_tablet_added => {
+            c.objects.put(id, .zwp_tablet_v2);
+            for (&w.tablets) |*t| if (t.* == 0) {
+                t.* = id;
+                return;
+            };
+            try c.request(id, op.tablet_destroy, .{}); // too many
+        },
+        op.tablet_seat_tool_added => {
+            c.objects.put(id, .zwp_tablet_tool_v2);
+            for (&w.tools) |*t| if (t.id == 0) {
+                t.* = .{ .id = id };
+                return;
+            };
+            try c.request(id, op.tool_destroy, .{}); // too many
+        },
+        op.tablet_seat_pad_added => {
+            c.objects.put(id, .zwp_tablet_pad_v2);
+            try c.request(id, op.pad_destroy, .{});
+        },
+        else => {},
+    }
+}
+
+/// A tablet tool's event: its state changes, told as `pen` events of the
+/// window it is near at the tool's frame.
+fn handleTool(w: *Window, t: *PenTool, opcode: u16, r: *wire.Reader) Error!void {
+    const st = &t.state;
+    switch (opcode) {
+        op.tool_type => {
+            const kind = try r.uint();
+            st.tool = if (kind >= 0x140 and kind <= 0x147) @fromBackingInt(@intCast(kind - 0x140)) else .pen;
+        },
+        op.tool_proximity_in => {
+            _ = try r.uint(); // serial
+            _ = try r.uint(); // tablet
+            const over = w.windowOf(try r.uint()) orelse w;
+            t.on = over.inputWindow();
+            t.origin = over.surfaceOrigin();
+            t.pending.enter = true;
+            t.pending.leave = false;
+        },
+        op.tool_proximity_out => t.pending.leave = true,
+        op.tool_down => {
+            _ = try r.uint(); // serial
+            st.down = true;
+            t.pending.down = true;
+        },
+        op.tool_up => {
+            st.down = false;
+            t.pending.up = true;
+        },
+        op.tool_motion => {
+            t.x = @as(f32, @floatCast((try r.fixed()).toFloat())) + t.origin[0];
+            t.y = @as(f32, @floatCast((try r.fixed()).toFloat())) + t.origin[1];
+            t.pending.moved = true;
+        },
+        op.tool_pressure, op.tool_distance => {
+            const v: f32 = @as(f32, @floatFromInt(@min(try r.uint(), 65535))) / 65535;
+            if (opcode == op.tool_pressure) st.pressure = v else st.distance = v;
+            t.pending.changed = true;
+        },
+        op.tool_tilt => {
+            st.tilt_x = @floatCast((try r.fixed()).toFloat());
+            st.tilt_y = @floatCast((try r.fixed()).toFloat());
+            t.pending.changed = true;
+        },
+        op.tool_rotation => {
+            st.rotation = @floatCast((try r.fixed()).toFloat());
+            t.pending.changed = true;
+        },
+        op.tool_slider => {
+            st.slider = @as(f32, @floatFromInt(std.math.clamp(try r.int(), -65535, 65535))) / 65535;
+            t.pending.changed = true;
+        },
+        op.tool_button => {
+            _ = try r.uint(); // serial
+            const code = try r.uint();
+            const pressed = try r.uint() == 1;
+            if (t.button_count < max_pen_buttons) {
+                t.buttons[t.button_count] = .{ .code = code, .pressed = pressed };
+                t.button_count += 1;
+            }
+        },
+        op.tool_frame => w.penFrame(t, try r.uint()),
+        op.tool_removed => {
+            if (t.on != null) {
+                t.pending = .{ .leave = true };
+                t.button_count = 0;
+                w.penFrame(t, st.time);
+            }
+            try w.link().request(t.id, op.tool_destroy, .{});
+            t.* = .{};
+        },
+        else => {},
+    }
+}
+
+/// Tells a tool's frame: entering, touching, moving, its buttons,
+/// lifting, leaving, in that order, each with its state at the frame's
+/// end (in the window's pixels).
+fn penFrame(w: *Window, t: *PenTool, time: u32) void {
+    _ = w;
+    defer {
+        t.pending = .{};
+        t.button_count = 0;
+    }
+    const to = t.on orelse return; // not near a window of ours
+    const s = to.pixelScale();
+    var p = t.state;
+    p.x = t.x * s;
+    p.y = t.y * s;
+    p.time = time;
+    t.state.time = time;
+    const n = t.pending;
+    const tell = struct {
+        fn f(win: *Window, base: Event.Pen, phase: Event.Pen.Phase) void {
+            var e = base;
+            e.phase = phase;
+            win.events.push(.{ .pen = e });
+        }
+    }.f;
+    if (n.enter) tell(to, p, .enter);
+    if (n.down) tell(to, p, .down);
+    const other = n.enter or n.down or n.up or n.leave or t.button_count > 0;
+    if ((n.moved and !n.enter and !n.down) or (n.changed and !other)) tell(to, p, .motion);
+    for (t.buttons[0..t.button_count]) |b| {
+        var e = p;
+        e.button = b.code;
+        e.pressed = b.pressed;
+        tell(to, e, .button);
+    }
+    if (n.up) tell(to, p, .up);
+    if (n.leave) {
+        tell(to, p, .leave);
+        t.on = null;
+    }
+}
+
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
@@ -2061,6 +2292,7 @@ const Globals = struct {
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
     pointer_gestures: ?Global = null,
+    tablet_manager: ?Global = null,
     data_device_manager: ?Global = null,
     primary_manager: ?Global = null,
     text_input_manager: ?Global = null,
@@ -2120,6 +2352,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
         if (std.mem.eql(u8, interface, "zwp_pointer_gestures_v1")) globals.pointer_gestures = g;
+        if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) globals.tablet_manager = g;
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
         if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) globals.primary_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
@@ -2175,6 +2408,12 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         }
     } else if (obj == w.pointer and obj != 0) {
         try w.handlePointer(opcode, &r);
+    } else if (obj == w.tablet_seat and obj != 0) {
+        try w.handleTabletSeat(opcode, &r);
+    } else if (w.toolOf(obj)) |t| {
+        try w.handleTool(t, opcode, &r);
+    } else if (opcode == op.tablet_removed and w.forgetTablet(obj)) {
+        try w.link().request(obj, op.tablet_destroy, .{});
     } else if (obj == w.touch and obj != 0) {
         try w.handleTouch(opcode, &r);
     } else if ((obj == w.swipe or obj == w.pinch) and obj != 0) {
@@ -2625,6 +2864,10 @@ const Fake = struct {
     cursor_shape: u32 = 0,
     /// Advertise zwp_pointer_gestures_v1.
     gestures: bool = false,
+    /// Advertise zwp_tablet_manager_v2; the tablet seat the client got.
+    tablet: bool = false,
+    tablet_manager: u32 = 0,
+    tablet_seat: u32 = 0,
     /// The wl_compositor version advertised.
     compositor_version: u32 = 7,
     /// Advertise wl_data_device_manager (v3).
@@ -2819,6 +3062,7 @@ const Fake = struct {
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
                 if (f.gestures) try f.server.request(registry, 0, .{ @as(u32, 16), "zwp_pointer_gestures_v1", 3 });
+                if (f.tablet) try f.server.request(registry, 0, .{ @as(u32, 17), "zwp_tablet_manager_v2", 1 });
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
@@ -2850,11 +3094,14 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
                 if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) f.exporter_id = id;
                 if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) f.wm_dialog_id = id;
+                if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) f.tablet_manager = id;
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
                 }
+            } else if (obj == f.tablet_manager and obj != 0 and opcode == 0) { // get_tablet_seat(id, seat)
+                @atomicStore(u32, &f.tablet_seat, try r.uint(), .release);
             } else if (obj == f.compositor and opcode == 0) { // create_surface
                 f.surface = try r.uint();
                 if (f.buffer_scale != 0) try f.server.request(f.surface, 2, .{f.buffer_scale}); // preferred_buffer_scale
@@ -2954,7 +3201,7 @@ const Fake = struct {
             } else if (obj == f.primary_manager and obj != 0 and opcode == 1) { // get_device(id, seat)
                 f.primary_device = try r.uint();
             } else if ((obj >= 0xff80_0000 and opcode == 0) or (obj >= 0xff00_0000 and obj < 0xff80_0000 and opcode == 1)) { // receive(mime, fd)
-                const fd = f.server.takeFd().?;
+                const fd = f.server.takeFd() orelse continue; // another server object's request (a tablet tool's destroy)
                 if (f.hold_receive) {
                     f.held_fd = fd;
                 } else {
@@ -3579,6 +3826,76 @@ fn openWithPointer(f: *Fake) !Window {
 }
 
 const fx = wire.Fixed.fromFloat;
+
+/// Test helper: a window whose seat has a tablet seat, at scale 1.5, a
+/// pen tool `tool` added (with `kind`, a tool type), the first resize
+/// taken.
+fn openWithTool(f: *Fake, tool: u32, kind: u32) !Window {
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var tries: usize = 0;
+    while (@atomicLoad(u32, &f.tablet_seat, .acquire) == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(f.tablet_seat != 0);
+    try f.server.request(f.tablet_seat, 1, .{tool}); // tool_added
+    try f.server.request(tool, 0, .{kind}); // type
+    try f.server.request(tool, 3, .{@as(u32, 2)}); // capability: pressure
+    try f.server.request(tool, 4, .{}); // done
+    try testing.expect(w.nextEvent().? == .resize);
+    return w;
+}
+
+test "a pen's events, gathered per frame: in, pressure and tilt as it moves, down, a button, up, out" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 180, .tablet = true };
+    defer f.closePool();
+    const tool: u32 = 0xff000001;
+    var w = try openWithTool(&f, tool, 0x140);
+    try f.server.request(tool, 6, .{ @as(u32, 1), @as(u32, 0), w.surface }); // proximity_in
+    try f.server.request(tool, 10, .{ fx(10), fx(20) }); // motion
+    try f.server.request(tool, 12, .{@as(u32, 65535)}); // distance
+    try f.server.request(tool, 18, .{@as(u32, 100)}); // frame
+    try f.server.request(tool, 8, .{@as(u32, 2)}); // down
+    try f.server.request(tool, 11, .{@as(u32, 32768)}); // pressure
+    try f.server.request(tool, 13, .{ fx(30), fx(-15) }); // tilt
+    try f.server.request(tool, 18, .{@as(u32, 110)});
+    try f.server.request(tool, 10, .{ fx(12), fx(20) });
+    try f.server.request(tool, 17, .{ @as(u32, 3), @as(u32, 0x14b), @as(u32, 1) }); // button: stylus, pressed
+    try f.server.request(tool, 18, .{@as(u32, 120)});
+    try f.server.request(tool, 9, .{}); // up
+    try f.server.request(tool, 11, .{@as(u32, 0)});
+    try f.server.request(tool, 7, .{}); // proximity_out
+    try f.server.request(tool, 18, .{@as(u32, 130)});
+    const half: f32 = 32768.0 / 65535.0;
+    try expectEvents(&w, &.{
+        .{ .pen = .{ .tool = .pen, .phase = .enter, .x = 15, .y = 30, .distance = 1, .time = 100 } },
+        .{ .pen = .{ .tool = .pen, .phase = .down, .x = 15, .y = 30, .distance = 1, .pressure = half, .tilt_x = 30, .tilt_y = -15, .down = true, .time = 110 } },
+        .{ .pen = .{ .tool = .pen, .phase = .motion, .x = 18, .y = 30, .distance = 1, .pressure = half, .tilt_x = 30, .tilt_y = -15, .down = true, .time = 120 } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 18, .y = 30, .distance = 1, .pressure = half, .tilt_x = 30, .tilt_y = -15, .down = true, .button = 0x14b, .pressed = true, .time = 120 } },
+        .{ .pen = .{ .tool = .pen, .phase = .up, .x = 18, .y = 30, .distance = 1, .tilt_x = 30, .tilt_y = -15, .time = 130 } },
+        .{ .pen = .{ .tool = .pen, .phase = .leave, .x = 18, .y = 30, .distance = 1, .tilt_x = 30, .tilt_y = -15, .time = 130 } },
+    });
+    w.close();
+    f.join();
+}
+
+test "an eraser is its own tool; a tool removed while in leaves; events of no known tool are ignored" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .tablet = true };
+    defer f.closePool();
+    const tool: u32 = 0xff000002;
+    var w = try openWithTool(&f, tool, 0x141);
+    try f.server.request(0xff000009, 6, .{ @as(u32, 1), @as(u32, 0), w.surface }); // no such tool
+    try f.server.request(tool, 6, .{ @as(u32, 1), @as(u32, 0), w.surface }); // proximity_in
+    try f.server.request(tool, 10, .{ fx(1), fx(2) });
+    try f.server.request(tool, 18, .{@as(u32, 5)});
+    try f.server.request(tool, 5, .{}); // removed
+    try f.server.request(tool, 10, .{ fx(3), fx(3) }); // gone: ignored
+    try f.server.request(tool, 18, .{@as(u32, 6)});
+    try expectEvents(&w, &.{
+        .{ .pen = .{ .tool = .eraser, .phase = .enter, .x = 1, .y = 2, .time = 5 } },
+        .{ .pen = .{ .tool = .eraser, .phase = .leave, .x = 1, .y = 2, .time = 5 } },
+    });
+    w.close();
+    f.join();
+}
 
 test "touches arrive as events in pixels, each finger by its id, up where it last was" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 4, .fractional_scale = 180 };

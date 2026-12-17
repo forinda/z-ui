@@ -2691,6 +2691,11 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         // The first finger taps and scrolls (`touch.zig`); widgets hear
         // a pointer.
         .touch => |t| ui.touches.feed(t, ui.clock_ms, ui.scale, !(ui.reduced_motion orelse ui.system.reduceMotion()), &ui.pending),
+        // A pen is heard as itself (pressure, tilt...), then as a pointer.
+        .pen => |p| {
+            ui.pending.push(e);
+            ui.pending.push(p.pointer());
+        },
         else => ui.pending.push(e),
     }
 }
@@ -3273,7 +3278,7 @@ const fling_step_ms = 16;
 
 fn isInput(e: Event) bool {
     return switch (e) {
-        .pointer_motion, .pointer_button, .scroll, .touch, .gesture, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
+        .pointer_motion, .pointer_button, .scroll, .touch, .gesture, .pen, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
         else => false,
     };
 }
@@ -4673,6 +4678,24 @@ test "touch: a tap clicks, a drag scrolls what's under it, and a fling carries i
     try testing.expect(app.s.y > 300 and app.s.y < 400);
     try testing.expect(app.frames > 20); // a frame a step of the fling
     try testing.expect(!ui.touches.flinging());
+}
+
+test "#460: a pen's steps reach the frame, each followed by the pointer event it means" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const pen: Event.Pen = .{ .tool = .pen, .phase = .enter, .x = 2, .y = 3, .pressure = 0.5 };
+    for ([_]Event.Pen.Phase{ .enter, .down, .up, .leave }) |phase| {
+        var p = pen;
+        p.phase = phase;
+        ui.addEvent(.{ .pen = p });
+    }
+    const f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(8, f.events.len);
+    try testing.expectEqual(Event.Pen.Phase.enter, f.events[0].pen.phase);
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 2, .y = 3 } }, f.events[1]);
+    try testing.expectEqual(@as(f32, 0.5), f.events[2].pen.pressure);
+    try testing.expect(f.events[3].pointer_button.pressed);
+    try testing.expectEqual(Event.pointer_leave, f.events[7]);
 }
 
 test "touch: under reduced motion a drag stops where the finger lifts" {

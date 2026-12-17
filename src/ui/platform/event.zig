@@ -30,6 +30,11 @@ pub const Event = union(enum) {
     /// A touchpad gesture of several fingers: a swipe or a pinch, a step
     /// at a time.
     gesture: Gesture,
+    /// A tablet's pen (or eraser, brush...) came near, moved, touched,
+    /// lifted, pressed a button or went away, with its pressure and tilt.
+    /// `Ui` follows each with the pointer event it means (`Pen.pointer`),
+    /// so widgets work with a pen as with a mouse.
+    pen: Pen,
     /// The window got keyboard focus: keys go to it from now on.
     keyboard_enter,
     /// The window lost keyboard focus (keys held stop repeating).
@@ -151,6 +156,60 @@ pub const Event = union(enum) {
         /// `cancel`: it ended without being finished (a finger lifted
         /// early): undo what it did.
         pub const Phase = enum { begin, update, end, cancel };
+    };
+
+    /// A tablet tool's state at one step: what changed (`phase`) and all
+    /// it senses, as the system last said (tablet-v2's frame).
+    pub const Pen = struct {
+        tool: Tool,
+        phase: Phase,
+        /// Where it is, in pixels.
+        x: f32 = 0,
+        y: f32 = 0,
+        /// How hard it presses, 0 to 1; 0 for a tool that can't tell.
+        pressure: f32 = 0,
+        /// How far it is from the tablet, 0 (touching) to 1 (as far as
+        /// the tablet senses).
+        distance: f32 = 0,
+        /// Its tilt from upright, in degrees: positive x leans right,
+        /// positive y toward the user.
+        tilt_x: f32 = 0,
+        tilt_y: f32 = 0,
+        /// Its turn about its own axis, in degrees, clockwise.
+        rotation: f32 = 0,
+        /// A slider's place (an airbrush's finger wheel), -1 to 1.
+        slider: f32 = 0,
+        /// Touching the tablet.
+        down: bool = false,
+        /// `button`: which (its evdev code: BTN_STYLUS 0x14b, BTN_STYLUS2
+        /// 0x14c, BTN_STYLUS3 0x149), pressed or released.
+        button: u32 = 0,
+        pressed: bool = false,
+        /// When it happened, in milliseconds from an arbitrary start (the
+        /// system's clock). 0 when unknown.
+        time: u32 = 0,
+
+        pub const Tool = enum { pen, eraser, brush, pencil, airbrush, finger, mouse, lens };
+        /// `enter`: it came near the window; `leave`: it went away.
+        pub const Phase = enum { enter, motion, down, up, button, leave };
+
+        /// The pointer event this step means: touching is the left
+        /// button; the stylus's first button the right one, its second the
+        /// middle one.
+        pub fn pointer(p: Pen) Event {
+            const at: Point = .{ .x = p.x, .y = p.y };
+            return switch (p.phase) {
+                .enter => .{ .pointer_enter = at },
+                .motion => .{ .pointer_motion = at },
+                .leave => .pointer_leave,
+                .down, .up => .{ .pointer_button = .{ .button = .left, .pressed = p.phase == .down, .x = p.x, .y = p.y, .time = p.time } },
+                .button => .{ .pointer_button = .{ .button = switch (p.button) {
+                    0x14b => .right,
+                    0x14c => .middle,
+                    else => .other,
+                }, .pressed = p.pressed, .x = p.x, .y = p.y, .time = p.time } },
+            };
+        }
     };
 
     /// A key pressed or released, with the modifiers held.
@@ -331,6 +390,26 @@ pub const Queue = struct {
 };
 
 const testing = std.testing;
+
+test "a pen step means a pointer event: touching the left button, the stylus buttons right and middle" {
+    const pen: Event.Pen = .{ .tool = .pen, .phase = .enter, .x = 3, .y = 4, .time = 9 };
+    var p = pen;
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 3, .y = 4 } }, p.pointer());
+    p.phase = .motion;
+    try testing.expectEqual(Event{ .pointer_motion = .{ .x = 3, .y = 4 } }, p.pointer());
+    p.phase = .down;
+    try testing.expectEqual(Event{ .pointer_button = .{ .button = .left, .pressed = true, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    p.phase = .up;
+    try testing.expectEqual(Event{ .pointer_button = .{ .button = .left, .pressed = false, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    p.phase = .button;
+    p.pressed = true;
+    for ([_]u32{ 0x14b, 0x14c, 0x149 }, [_]Event.MouseButton{ .right, .middle, .other }) |code, b| {
+        p.button = code;
+        try testing.expectEqual(Event{ .pointer_button = .{ .button = b, .pressed = true, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    }
+    p.phase = .leave;
+    try testing.expectEqual(Event.pointer_leave, p.pointer());
+}
 
 test "events come out in order" {
     var q: Queue = .{};
