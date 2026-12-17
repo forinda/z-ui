@@ -147,7 +147,7 @@ fn decrypted(f: *File, o: Object, ref: Ref) Error!Object {
     const h = &(f.crypt orelse return o);
     if (f.crypt_num == ref.num) return o;
     return switch (o) {
-        .string => |x| .{ .string = try h.decrypt(f.a, ref, x, false) },
+        .string => |x| .{ .string = try f.decryptBytes(h, ref, x, false) },
         .array => |arr| blk: {
             const out = try f.a.alloc(Object, arr.len);
             for (arr, out) |x, *y| y.* = try f.decrypted(x, ref);
@@ -160,10 +160,18 @@ fn decrypted(f: *File, o: Object, ref: Ref) Error!Object {
             // Identity crypt filter, stays as it is.
             const t = st.dict.get("Type");
             const clear = (!h.metadata and t != null and t.? == .name and std.mem.eql(u8, t.?.name, "Metadata")) or identityCrypt(st.dict);
-            break :blk .{ .stream = .{ .dict = d, .data = if (clear) st.data else try h.decrypt(f.a, ref, st.data, true) } };
+            break :blk .{ .stream = .{ .dict = d, .data = if (clear) st.data else try f.decryptBytes(h, ref, st.data, true) } };
         },
         else => o,
     };
+}
+
+/// `data` decrypted into the file's memory, charged to its budget
+/// (`Options.max_kept`): past it, `TooLarge` (the object reads as null).
+fn decryptBytes(f: *File, h: *const crypt_mod.Handler, ref: Ref, data: []const u8, stream: bool) Error![]const u8 {
+    if (data.len > f.kept_left) return error.TooLarge;
+    f.kept_left -= data.len;
+    return h.decrypt(f.a, ref, data, stream);
 }
 
 fn decryptedDict(f: *File, d: Dict, ref: Ref) Error!Dict {
@@ -820,6 +828,11 @@ test "an encrypted file opens with the empty user password: its strings and stre
         // The Encrypt dictionary itself is read as it is.
         try testing.expectEqualStrings(o_hex[0..2], try hexOf(a, (try f.dictOf(f.trailer.get("Encrypt"))).?.get("O").?.string[0..1]));
     }
+    // Decrypted bytes count against the file's budget: the stream past it
+    // reads as nothing.
+    const small = try test_pdf.build(a, .{ .objects = &objects, .trailer = "/Encrypt 5 0 R /ID [<" ++ id_hex ++ "> <" ++ id_hex ++ ">]" });
+    var g = try open(a, small, .{ .max_kept = 8 });
+    try testing.expectEqual(Object.null, try g.get(.{ .num = 4, .gen = 0 }));
     // Another ID: the empty password doesn't open it.
     try testing.expectError(error.Encrypted, testFile(&arena, .{ .objects = &objects, .trailer = "/Encrypt 5 0 R /ID [<00> <00>]" }));
 }

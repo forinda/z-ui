@@ -80,9 +80,18 @@ pub const Handler = struct {
             },
             else => return error.Unsupported,
         }
+        // Each revision with the versions it goes with: a 40-bit key (R 2)
+        // under an AES method would leave AES short of its key.
+        const fits = switch (r) {
+            2, 3 => v == 1 or v == 2,
+            4 => v == 4 or v == 2,
+            5, 6 => v == 5,
+            else => false,
+        };
+        if (!fits) return error.Unsupported;
         switch (r) {
             2, 3, 4 => {
-                if (v == 5 or o.len < 32 or u.len < 32) return error.Unsupported;
+                if (o.len < 32 or u.len < 32) return error.Unsupported;
                 const p: u32 = @bitCast(@as(i32, @truncate(int(enc.get("P")) orelse return error.Unsupported)));
                 if (r == 2) h.len = 5;
                 const k = key(o[0..32], p, id, @intCast(r), h.len, metadata);
@@ -120,13 +129,14 @@ pub const Handler = struct {
         var ok: [16]u8 = undefined;
         const k = switch (m) {
             .none => return data,
-            .aes256 => h.key[0..32],
+            .aes256 => if (h.len == 32) h.key[0..32] else return "",
             else => blk: {
                 var md = Md5.init(.{});
                 md.update(h.key[0..h.len]);
                 md.update(&.{ @truncate(ref.num), @truncate(ref.num >> 8), @truncate(ref.num >> 16), @truncate(ref.gen), @truncate(ref.gen >> 8) });
                 if (m == .aes128) md.update("sAlT");
                 md.final(&ok);
+                if (m == .aes128 and h.len != 16) return "";
                 break :blk ok[0..@min(h.len + 5, 16)];
             },
         };
@@ -460,6 +470,9 @@ test "what isn't the Standard handler, or doesn't fit it, is unsupported" {
         &.{ .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 2 } }, .{ "R", .{ .integer = 3 } }, .{ "Length", .{ .integer = 129 } }, .{ "O", .{ .string = &test_o } }, .{ "U", .{ .string = &test_o } }, .{ "P", .{ .integer = 0 } } },
         &.{ .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 9 } }, .{ "R", .{ .integer = 3 } }, .{ "O", .{ .string = &test_o } }, .{ "U", .{ .string = &test_o } }, .{ "P", .{ .integer = 0 } } },
         &.{ .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 5 } }, .{ "R", .{ .integer = 6 } }, .{ "O", .{ .string = &test_o } }, .{ "U", .{ .string = &test_o } }, .{ "StmF", .{ .name = "X" } } },
+        // Revision 2's 40-bit key under AESV2 (V 4): refused, never a
+        // short AES key.
+        &.{ .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 4 } }, .{ "R", .{ .integer = 2 } }, .{ "O", .{ .string = &test_o } }, .{ "U", .{ .string = &hex("78d03225f8435a94d4d79d10f9b0b39d617268cb8f33af37f6c8e442cfee2734") } }, .{ "P", .{ .integer = -1028 } }, .{ "CF", .{ .dict = try testDict(a, &.{.{ "S", .{ .dict = try testDict(a, &.{.{ "CFM", .{ .name = "AESV2" } }}) } }}) } }, .{ "StmF", .{ .name = "S" } } },
         // AES-256 belongs to V 5 only.
         &.{ .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 4 } }, .{ "R", .{ .integer = 4 } }, .{ "O", .{ .string = &test_o } }, .{ "U", .{ .string = &test_o } }, .{ "P", .{ .integer = 0 } }, .{ "CF", .{ .dict = try testDict(a, &.{.{ "S", .{ .dict = try testDict(a, &.{.{ "CFM", .{ .name = "AESV3" } }}) } }}) } }, .{ "StmF", .{ .name = "S" } } },
     };
