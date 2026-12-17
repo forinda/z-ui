@@ -10,6 +10,29 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
+### Added
+
+- **text:** Indic scripts shaped as HarfBuzz shapes them ([#771](https://github.com/forinda/z-ui/pull/771))
+- **core:** dates and numbers in the user's format, from CLDR ([#770](https://github.com/forinda/z-ui/pull/770))
+- **core:** translated strings from gettext catalogs, and CLDR plural rules ([#769](https://github.com/forinda/z-ui/pull/769))
+- **core:** the user's locale and right-to-left layouts ([#768](https://github.com/forinda/z-ui/pull/768))
+- **font:** COLRv1 color glyphs ([#767](https://github.com/forinda/z-ui/pull/767))
+- **font:** variable fonts: instances by axis values, outlines through gvar and CFF2 blend, advances and metrics through HVAR and MVAR ([#766](https://github.com/forinda/z-ui/pull/766))
+
+### Fixed
+
+- **font:** would-substitute counts each ligature component it compares
+- **font:** one would-substitute call shares one work budget across its lookups
+- **font:** would-substitute compares the glyphs as given, counts every ligature record, and keeps context for old-spec Indic fonts and Malayalam
+- **font:** a COLRv1 group clip counts its outline before taking its bounds
+- **font:** an instance of a font whose box is upside down clamps its outline without a panic
+- **font:** review of #772: gettext headers as gettext reads them, CFF2 stores checked, degenerate COLR gradients, shared gvar work, instance outlines kept in their box, Indic would-substitute and masks as HarfBuzz's
+- **font:** a composite glyph stops decoding at a sink past its budget
+- **font:** COLRv1 outlines stopped as they pass the segment budget; Indic merges that change clusters tested linear
+- **font:** bounded work on hostile fonts, catalogs and Indic text
+
 ## [0.9.0] - 2026-12-17
 
 ### Added
@@ -322,7 +345,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/forinda/z-ui/releases/tag/v0.10.0
 [0.9.0]: https://github.com/forinda/z-ui/releases/tag/v0.9.0
 [0.8.0]: https://github.com/forinda/z-ui/releases/tag/v0.8.0
 [0.7.0]: https://github.com/forinda/z-ui/releases/tag/v0.7.0
