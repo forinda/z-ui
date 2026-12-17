@@ -201,22 +201,46 @@ pub const SplitNOptions = pane_mod.SplitNOptions;
 pub const panel = pane_mod.panel;
 pub const beginPanel = pane_mod.beginPanel;
 
+// Dock areas (#749): panels as tabs in areas along the window's left,
+// right and bottom edges, around a center the app builds.
+/// The app's dock: its panels and each edge's area (`dock.zig`).
 pub const Dock = dock_mod.Dock;
+/// A panel of a `Dock`: id, title, icon, badge, the edge it is on.
 pub const DockPanel = dock_mod.Panel;
+/// One edge's area: shown, its share of the window, panel, maximized.
 pub const DockArea = dock_mod.Area;
+/// Left, right or bottom.
 pub const DockEdge = dock_mod.Edge;
+/// How a `Dock` is built (minimum size, cap).
 pub const DockOptions = dock_mod.Options;
+/// A dock being built: its center, then each area (`next`).
 pub const DockView = dock_mod.DockView;
+/// Starts a `Dock` in a rect (`dock.beginDock`).
 pub const beginDock = dock_mod.beginDock;
+/// Ends it after its areas (`dock.endDock`).
 pub const endDock = dock_mod.endDock;
+// Dock layouts (#231, #232): a tree of splits and tab stacks, tabs
+// dragged to dock, panels detached into windows.
+/// The tree of splits and stacks the app keeps (`dock_layout.zig`).
 pub const DockLayout = dock_layout_mod.DockLayout;
+/// Where a panel docks beside a node, or into it (`center`).
 pub const DockSide = dock_layout_mod.Side;
+/// What the keyboard asks of the focused stack (focus, split, join,
+/// detach).
 pub const DockCommand = dock_layout_mod.Command;
+/// How a `DockLayout` is built (minimum pane, edge band).
 pub const DockLayoutOptions = dock_layout_mod.Options;
+/// Starts a `DockLayout` in a rect (`dock_layout.beginDockLayout`).
 pub const beginDockLayout = dock_layout_mod.beginDockLayout;
+/// Ends it: drag previews and drops (`dock_layout.endDockLayout`).
 pub const endDockLayout = dock_layout_mod.endDockLayout;
+/// A detached window's layout and size, as the app saves it.
 pub const DockDetached = dock_layout_mod.Detached;
+/// Writes the main layout, the detached windows' and the homes as
+/// text, to save; it opens nothing (`dock_layout.writeWindows`).
 pub const writeDockWindows = dock_layout_mod.writeWindows;
+/// Reads that text back into layouts for the app to open windows for;
+/// it opens nothing (`dock_layout.parseWindows`).
 pub const parseDockWindows = dock_layout_mod.parseWindows;
 pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;

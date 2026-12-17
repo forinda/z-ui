@@ -30,6 +30,8 @@
 // can't be a target. Every new widget must describe itself.
 
 const std = @import("std");
+/// A widget's id (`core/id.zig`): what nodes and their relations
+/// (`labelled_by`, `described_by`, `controls`) name widgets by.
 pub const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
 
