@@ -37,6 +37,11 @@ const std = @import("std");
 /// Most axes an instance sets; later axes stay at their default.
 pub const max_axes = 16;
 
+/// Most point deltas a glyph's variations may touch together (tuples
+/// that apply times the glyph's points): a hostile gvar of thousands of
+/// tuples over a big glyph is `InvalidFont`, not minutes of work.
+pub const max_work = 1 << 20;
+
 /// An instance's normalized coordinates, one per axis in `fvar` order,
 /// in F2Dot14 (16384 is 1). All zero: the default instance.
 pub const Coords = [max_axes]i16;
@@ -331,6 +336,7 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
     const xs = try gpa.alloc(f32, @max(n, 1));
     defer gpa.free(xs);
     var h: usize = 4;
+    var work: usize = 0;
     for (0..count) |_| {
         const size = be(u16, g, h) orelse return error.InvalidFont;
         const idx = be(u16, g, h + 2) orelse return error.InvalidFont;
@@ -361,6 +367,8 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
                 axisScalar(coord, @min(0, peak), peak, @max(0, peak));
         }
         if (scalar == 0) continue;
+        work += n;
+        if (work > max_work) return error.InvalidFont;
         const d = ser[0..data_end];
         var q = p;
         own.clearRetainingCapacity();
@@ -659,6 +667,29 @@ test "gvar: packed point numbers add up, in bytes and words; packed deltas of by
     try readDeltas(&ds, &p, &out);
     try testing.expectEqual([7]f32{ -1, 5, 0, 0, 0, 256, 65536 }, out);
     try testing.expectEqual(ds.len, p);
+}
+
+test "gvar: thousands of tuples over a big glyph are too much work: an error, at once" {
+    const gpa = testing.allocator;
+    const n = 4096;
+    const orig = try gpa.alloc([2]f32, n);
+    defer gpa.free(orig);
+    @memset(orig, .{ 0, 0 });
+    var out: [n][2]f32 = undefined;
+    @memset(&out, .{ 0, 0 });
+    // 300 tuples each naming point 0 (one delta pair), all at the peak.
+    var tuples: [300]tables.Tuple = @splat(.{ .peak = &.{16384}, .points = &.{0}, .xs = &.{1}, .ys = &.{1} });
+    var c: Coords = @splat(0);
+    c[0] = 16384;
+    const gvar = try tables.gvarTable(gpa, 1, &.{}, &.{&tuples});
+    defer gpa.free(gvar);
+    try testing.expectError(error.InvalidFont, glyphDeltas(gpa, gvar, &c, 0, orig, &.{n - 1}, &out));
+    // Fewer fit.
+    @memset(&out, .{ 0, 0 });
+    const few = try tables.gvarTable(gpa, 1, &.{}, &.{tuples[0..200]});
+    defer gpa.free(few);
+    try glyphDeltas(gpa, few, &c, 0, orig, &.{n - 1}, &out);
+    try testing.expectEqual([2]f32{ 200, 200 }, out[n / 2]);
 }
 
 test "gvar: truncated or byte-flipped data is an error or nothing, never a crash" {
