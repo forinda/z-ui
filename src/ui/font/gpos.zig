@@ -152,9 +152,9 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
             n += 1;
         };
         const lookups = all[0..n];
-        // Real fonts try a handful of subtables and rules per glyph and
-        // lookup; a font built to make far more work stops there.
-        const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.len;
+        var manual_buf: [max_lookups]u16 = undefined;
+        const manual = otl.featureLookups(table, options.script, &.{ "mark".*, "mkmk".* }, false, &manual_buf);
+        const budget = otl.Lookup.budget(list, lookups, items.len);
         c.list = list;
         c.budget = budget;
         // The buffer's lowest and highest glyph: a lookup that can't
@@ -168,6 +168,7 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
         for (lookups) |index| {
             const range = c.startRange(index) orelse continue;
             if (range[1] < lo or range[0] > hi) continue;
+            c.manual_zwj = sortedHas(manual, index);
             var i: usize = 0;
             while (i < items.len and c.budget > 0) {
                 const g = items[i].glyph;
@@ -267,6 +268,9 @@ const Ctx = struct {
     rtl: bool,
     /// Work left: subtables, rules and glyphs tried.
     budget: u64,
+    /// The lookup applied is a `mark` or `mkmk` one: a ZWJ stops the
+    /// search for what a mark attaches to, as HarfBuzz's manual joiners.
+    manual_zwj: bool = false,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -494,6 +498,7 @@ const Ctx = struct {
         const mark = c.markRecord(st, i) orelse return null;
         if (!c.spend(1)) return null;
         const j = c.prev(.{ .flag = props.flag & ~@as(u16, 0xe), .set = props.set }, i) orelse return null;
+        for (j + 1..i) |k| if (c.stops(k)) return null;
         if (!c.gdef.isMark(c.items[j].glyph)) return null;
         const mark2 = otl.coverageIndex(sub(st, 0, be(u16, st, 4) orelse return null) orelse return null, c.items[j].glyph) orelse return null;
         const marks2 = sub(st, 0, be(u16, st, 10) orelse return null) orelse return null;
@@ -523,9 +528,15 @@ const Ctx = struct {
         for (0..max_steps) |_| {
             if (j == 0 or !c.spend(1)) return null;
             j -= 1;
-            if (!c.items[j].flags.ignorable and !c.gdef.isMark(c.items[j].glyph)) return j;
+            if (c.stops(j) or !c.items[j].flags.ignorable and !c.gdef.isMark(c.items[j].glyph)) return j;
         }
         return null;
+    }
+
+    /// Whether glyph `j` is a ZWJ a `mark` or `mkmk` lookup's search
+    /// stops at (and attaches nothing to).
+    fn stops(c: *const Ctx, j: usize) bool {
+        return c.manual_zwj and c.items[j].flags.zwj;
     }
 
     /// Hangs mark `i` from glyph `j`: anchor `at` on `to`.

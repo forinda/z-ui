@@ -42,8 +42,9 @@
 // isn't taken back as a virama; the old-spec path follows HarfBuzz but
 // no old-spec font checks it (test/indic's are all `dev2`...); a mark
 // after a joiner can attach or substitute differently from HarfBuzz
-// (random strings: 1 in 2,000); the Universal Shaping Engine's scripts
-// (Sinhala, Khmer, Myanmar, Tibetan...) go through gsub.apply unshaped.
+// (random strings: 1 in 2,000). The Universal Shaping Engine's scripts
+// (Sinhala, Tibetan...) are font/use.zig's; Khmer and Myanmar go
+// through gsub.apply unshaped.
 
 const std = @import("std");
 const Font = @import("Font.zig");

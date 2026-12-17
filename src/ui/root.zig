@@ -513,6 +513,8 @@ test {
     _ = @import("text/joining.zig");
     _ = @import("text/indic.zig");
     _ = @import("font/indic.zig");
+    _ = @import("text/use.zig");
+    _ = @import("font/use.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

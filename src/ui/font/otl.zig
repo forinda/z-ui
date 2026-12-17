@@ -171,6 +171,16 @@ pub const Lookup = struct {
         return .{ .data = data, .kind = be(u16, data, 0).?, .props = .{ .flag = flag, .set = set }, .count = count };
     }
 
+    /// The work budget of applying `lookups` of `list` to `len` glyphs:
+    /// real fonts try a handful of subtables and rules per glyph and
+    /// lookup or subtable (Noto Sans Balinese's `dist`: 337 subtables);
+    /// a font built to make far more work stops there.
+    pub fn budget(list: []const u8, lookups: []const u16, len: usize) u64 {
+        var units: u64 = lookups.len;
+        for (lookups) |index| units += if (at(list, index)) |l| l.count else 0;
+        return 4096 + 64 * units * len;
+    }
+
     /// Subtable `k` and its type, an extension (lookup type `ext`: 7 in
     /// GSUB, 9 in GPOS) seen through; null when unreadable.
     pub fn subtable(l: Lookup, k: usize, ext: u16) ?struct { u16, []const u8 } {

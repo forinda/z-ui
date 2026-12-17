@@ -54,6 +54,7 @@ const otl = @import("otl.zig");
 const sub = otl.sub;
 const be = otl.be;
 const indic = @import("indic.zig");
+const use_shaper = @import("use.zig");
 
 /// One glyph of the buffer substitution works on, the byte of the text
 /// it came from (its cluster), and its joining form (text/joining.zig):
@@ -77,6 +78,9 @@ pub const Item = struct {
     syllable: u16 = 0,
     cat: indic.Category = .x,
     pos: indic.Position = .end,
+    /// Its USE category (font/use.zig): what the Universal Shaping
+    /// Engine's reordering reads.
+    use: use_shaper.Category = .o,
     flags: Flags = .{},
 };
 
@@ -90,7 +94,13 @@ pub const Flags = packed struct(u8) {
     /// A default ignorable (ZWJ, ZWNJ, a bidi mark) drawn as nothing:
     /// positioning passes over it, as HarfBuzz's.
     ignorable: bool = false,
-    _: u3 = 0,
+    /// A multiple substitution's glyph after its first (HarfBuzz's
+    /// non-zero lig_comp): the USE shaper moves only the first.
+    part: bool = false,
+    /// A ZWJ among the default ignorables: GPOS's `mark` and `mkmk`
+    /// don't pass over it.
+    zwj: bool = false,
+    _: u1 = 0,
 };
 
 /// A cursive script's joining form, named by the feature that gives it:
@@ -205,10 +215,11 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
         ends[k] = used;
     }
     const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
-    // Real fonts try a handful of subtables and rules per glyph and
-    // lookup; 64 is plenty (JetBrains Mono's 157 lookups match HarfBuzz on
-    // long lines), and a font built to make far more work stops there.
-    const budget: u64 = 4096 + 64 * @as(u64, used) * items.items.len;
+    // 64 a lookup or subtable a glyph is plenty (JetBrains Mono's 157
+    // lookups match HarfBuzz on long lines).
+    var indexes: [max_lookups]u16 = undefined;
+    for (wanted[0..used], indexes[0..used]) |w, *x| x.* = w.index;
+    const budget = otl.Lookup.budget(list, indexes[0..used], items.items.len);
     var c: Ctx = .{
         .gpa = gpa,
         .list = list,
@@ -492,8 +503,10 @@ const Ctx = struct {
         var copy = c.glyphs()[i];
         copy.flags.substituted = true;
         copy.flags.multiplied = n > 1;
+        copy.flags.part = false;
         c.glyphs()[i] = copy;
         c.glyphs()[i].glyph = be(u16, seq, 2).?;
+        copy.flags.part = true;
         for (1..n) |j| {
             copy.glyph = be(u16, seq, 2 + 2 * j).?;
             try c.items.insert(c.gpa, i + j, copy);
@@ -544,6 +557,7 @@ const Ctx = struct {
             c.glyphs()[i].flags.substituted = true;
             c.glyphs()[i].flags.ligated = parts > 1;
             c.glyphs()[i].flags.multiplied = false;
+            c.glyphs()[i].flags.part = false;
             var p: usize = parts;
             while (p > 1) {
                 p -= 1;
