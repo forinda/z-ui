@@ -112,6 +112,9 @@ pub const Home = struct {
     /// Alone: a panel of the pane beside it, and its side of that pane.
     beside: ?u16 = null,
     side: Side = .right,
+    /// How many splits down from that pane `beside`'s stack is: the
+    /// pane is its stack's ancestor that many levels up.
+    up: u8 = 0,
 };
 
 /// Homes kept, at most: the oldest goes first.
@@ -200,9 +203,11 @@ pub const DockLayout = struct {
             const k = std.mem.indexOfScalar(u8, q.kids[0..q.n_kids], s).?;
             // The pane after it (it went before it), else the one before.
             const after = k + 1 < q.n_kids;
-            var b = q.kids[if (after) k + 1 else k - 1];
-            while (l.nodes[b].kind == .split) b = l.nodes[b].kids[0];
-            h.beside = l.nodes[b].tabs[0];
+            if (after or k > 0) {
+                var b = q.kids[if (after) k + 1 else k - 1];
+                while (l.nodes[b].kind == .split) : (h.up += 1) b = l.nodes[b].kids[0];
+                h.beside = if (l.nodes[b].n_tabs > 0) l.nodes[b].tabs[0] else null;
+            }
             h.side = switch (q.dir) {
                 .row => if (after) .left else .right,
                 .column => if (after) .top else .bottom,
@@ -226,18 +231,31 @@ pub const DockLayout = struct {
     /// Puts panel `panel` back where it was detached from, if that place
     /// is still there: into the stack of the panel it was with, or beside
     /// the pane it was beside; else at the layout's right.
+    /// Its home is kept until it docks (no room: `error.Full`, and a
+    /// later try goes to the same place).
     pub fn dockBack(l: *DockLayout, panel: u16) Error!void {
         var h: Home = .{ .panel = panel };
-        for (l.homes[0..l.n_homes], 0..) |old, k| if (old.panel == panel) {
-            h = old;
+        const at = for (l.homes[0..l.n_homes], 0..) |old, k| {
+            if (old.panel == panel) break k;
+        } else null;
+        if (at) |k| h = l.homes[k];
+        try l.goHome(h);
+        if (at) |k| {
             std.mem.copyForwards(Home, l.homes[k .. l.n_homes - 1], l.homes[k + 1 .. l.n_homes]);
             l.n_homes -= 1;
-            break;
+        }
+    }
+
+    fn goHome(l: *DockLayout, h: Home) Error!void {
+        if (h.with) |w| if (l.stackOf(w)) |s| return l.dock(h.panel, s, .center);
+        if (h.beside) |b| if (l.stackOf(b)) |s| {
+            // The whole pane it was beside, as far up as it still goes.
+            var t = s;
+            for (0..h.up) |_| t = if (l.nodes[t].parent != none) l.nodes[t].parent else break;
+            return l.dock(h.panel, t, h.side);
         };
-        if (h.with) |w| if (l.stackOf(w)) |s| return l.dock(panel, s, .center);
-        if (h.beside) |b| if (l.stackOf(b)) |s| return l.dock(panel, s, h.side);
-        if (l.nodes[l.root].kind == .stack and l.nodes[l.root].n_tabs == 0) return l.dock(panel, l.root, .center);
-        return l.dock(panel, l.root, .right);
+        if (l.nodes[l.root].kind == .stack and l.nodes[l.root].n_tabs == 0) return l.dock(h.panel, l.root, .center);
+        return l.dock(h.panel, l.root, .right);
     }
 
     /// Closes panel `panel`: its stack, emptied, goes.
@@ -416,7 +434,7 @@ pub const DockLayout = struct {
     /// Reads a layout `write` wrote (untrusted: the app's saved file).
     /// Ids no panel has, and a panel named twice after the first, are
     /// dropped; stacks left empty go. Sizes that aren't positive numbers
-    /// count 1. Past `max_nodes`, `max_kids` or `max_tabs`, or text that
+    /// count 1 (zero stays: a pane dragged shut). Past `max_nodes`, `max_kids` or `max_tabs`, or text that
     /// isn't a layout: `error.Malformed`.
     pub fn parse(text: []const u8, panels: []const Panel) ParseError!DockLayout {
         if (text.len > max_text) return error.TooLong;
@@ -434,14 +452,27 @@ pub const Detached = struct {
     height: i32 = 480,
 };
 
-/// Writes the main layout and the detached windows' after it:
-/// `(stack 0 a) (window 640 480 (stack 0 b))`.
+/// Writes the main layout and the detached windows' after it, then
+/// the main layout's homes (where `dockBack` puts each back):
+/// `(stack 0 a) (window 640 480 (stack 0 b)) (home b with a)`, or
+/// `(home b beside a left 1)`. A home naming a panel past `panels` is
+/// left out.
 pub fn writeWindows(main: *const DockLayout, detached: []const Detached, panels: []const Panel, w: *std.Io.Writer) (std.Io.Writer.Error || error{InvalidId})!void {
     try main.write(panels, w);
     for (detached) |d| {
         try w.print(" (window {d} {d} ", .{ d.width, d.height });
         try d.layout.write(panels, w);
         try w.writeByte(')');
+    }
+    for (main.homes[0..main.n_homes]) |h| {
+        if (h.panel >= panels.len or !validId(panels[h.panel].id)) continue;
+        if (h.with) |x| {
+            if (x >= panels.len or !validId(panels[x].id)) continue;
+            try w.print(" (home {s} with {s})", .{ panels[h.panel].id, panels[x].id });
+        } else if (h.beside) |x| {
+            if (x >= panels.len or !validId(panels[x].id)) continue;
+            try w.print(" (home {s} beside {s} {s} {d})", .{ panels[h.panel].id, panels[x].id, @tagName(h.side), h.up });
+        }
     }
 }
 
@@ -452,15 +483,21 @@ pub const Windows = struct { main: DockLayout, count: usize = 0 };
 /// Reads what `writeWindows` wrote, as `DockLayout.parse` reads a
 /// layout; a panel already in the main layout or an earlier window is
 /// dropped from a later one, a window left with no panel isn't kept,
-/// sizes are kept within 1 to 16384. More windows than `out` holds:
-/// `error.Malformed`.
+/// sizes are kept within 1 to 16384; homes naming unknown panels are
+/// dropped, past `max_homes` the oldest. More windows than `out`
+/// holds: `error.Malformed`.
 pub fn parseWindows(text: []const u8, panels: []const Panel, out: []Detached) ParseError!Windows {
     if (text.len > max_text) return error.TooLong;
     var p: Parser = .{ .src = text, .panels = panels };
     var r: Windows = .{ .main = try p.layout() };
     while (p.peek() != null) {
         try p.expect('(');
-        if (!std.mem.eql(u8, try p.word(), "window")) return error.Malformed;
+        const what = try p.word();
+        if (std.mem.eql(u8, what, "home")) {
+            try p.home(&r.main);
+            continue;
+        }
+        if (!std.mem.eql(u8, what, "window")) return error.Malformed;
         const width = std.fmt.parseInt(i32, try p.word(), 10) catch return error.Malformed;
         const height = std.fmt.parseInt(i32, try p.word(), 10) catch return error.Malformed;
         var l = try p.layout();
@@ -517,6 +554,35 @@ const Parser = struct {
         return p.src[start..p.at];
     }
 
+    /// The panel named `id`, if any.
+    fn panelOf(p: *const Parser, id: []const u8) ?u16 {
+        for (p.panels, 0..) |q, j| if (std.mem.eql(u8, q.id, id)) return @intCast(j);
+        return null;
+    }
+
+    /// A home after `(home`: kept in `l` unless a panel is unknown.
+    fn home(p: *Parser, l: *DockLayout) ParseError!void {
+        const panel = p.panelOf(try p.word());
+        const how = try p.word();
+        const other = p.panelOf(try p.word());
+        var h: Home = .{ .panel = panel orelse 0 };
+        if (std.mem.eql(u8, how, "with")) {
+            h.with = other;
+        } else if (std.mem.eql(u8, how, "beside")) {
+            h.beside = other;
+            h.side = std.meta.stringToEnum(Side, try p.word()) orelse return error.Malformed;
+            h.up = std.fmt.parseInt(u8, try p.word(), 10) catch return error.Malformed;
+        } else return error.Malformed;
+        try p.expect(')');
+        if (panel == null or other == null) return;
+        if (l.n_homes == max_homes) {
+            std.mem.copyForwards(Home, l.homes[0 .. max_homes - 1], l.homes[1..max_homes]);
+            l.n_homes -= 1;
+        }
+        l.homes[l.n_homes] = h;
+        l.n_homes += 1;
+    }
+
     /// A layout: its tree, then stacks emptied by dropped ids gone.
     fn layout(p: *Parser) ParseError!DockLayout {
         var l: DockLayout = .{};
@@ -527,6 +593,17 @@ const Parser = struct {
             again = false;
             for (&l.nodes, 0..) |*n, i| if (n.used and n.kind == .stack and n.n_tabs == 0 and i != l.root) {
                 l.collapse(@intCast(i));
+                again = true;
+            };
+        }
+        // A split written with one pane: the pane in its place, as
+        // `collapse` leaves splits.
+        again = true;
+        while (again) {
+            again = false;
+            for (&l.nodes, 0..) |*n, i| if (n.used and n.kind == .split and n.n_kids == 1) {
+                l.replace(@intCast(i), n.kids[0]);
+                n.* = .{};
                 again = true;
             };
         }
@@ -565,7 +642,7 @@ const Parser = struct {
                 const kid = try p.node(l, i);
                 const n = &l.nodes[i];
                 n.kids[n.n_kids] = kid;
-                n.sizes[n.n_kids] = if (std.math.isFinite(z) and z > 0) z else 1;
+                n.sizes[n.n_kids] = if (std.math.isFinite(z) and z >= 0) z else 1;
                 n.n_kids += 1;
             }
             if (l.nodes[i].n_kids == 0) return error.Malformed;
@@ -596,6 +673,9 @@ const State = struct {
     last: [max_nodes]Rect = @splat(zero),
     /// The stack to hand the focus to as it's built.
     hand: ?u8 = null,
+    /// The panel whose tab is being dragged, found as the drag first
+    /// shows, before a close or move can shift the tab indexes.
+    drag_panel: ?u16 = null,
 };
 
 const zero: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
@@ -679,7 +759,13 @@ pub const LayoutView = struct {
         });
         v.strips[s] = res.strip;
         v.strip_rects[s] = bar;
-        if (res.moved) |m| if (m.from < n and m.to < n) {
+        if (v.st.drag_panel == null) if (f.dragged()) |d| if (tabs.tabDragOf(d)) |t| {
+            if (t.strip == @backingInt(res.strip) and t.tab < n) v.st.drag_panel = node.tabs[@intCast(t.tab)];
+        };
+        // A pinned panel stays where it is.
+        if (res.moved) |m| if (m.from < n and v.panels[node.tabs[m.from]].pinned) {
+            sel = node.active;
+        } else if (m.from < n and m.to < n) {
             const p = node.tabs[m.from];
             if (m.from < m.to) {
                 std.mem.copyForwards(u16, node.tabs[m.from..m.to], node.tabs[m.from + 1 .. m.to + 1]);
@@ -847,15 +933,16 @@ pub fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     };
     st.hand = null;
 
-    // A tab of one of this layout's strips, dragged.
-    const p = f.dragged() orelse return;
-    const t = tabs.tabDragOf(p) orelse return;
-    const from: u8 = for (v.strips, 0..) |sid, i| {
-        if (sid != .none and @backingInt(sid) == t.strip) break @intCast(i);
-    } else return;
+    // A tab of one of this layout's strips, dragged: its panel as it
+    // was grabbed (`strip`), wherever closes and moves since put it.
+    const p = f.dragged() orelse {
+        st.drag_panel = null;
+        return;
+    };
+    _ = tabs.tabDragOf(p) orelse return;
+    const panel = st.drag_panel orelse return;
+    const from = l.stackOf(panel) orelse return;
     const node = &l.nodes[from];
-    if (t.tab >= node.n_tabs) return;
-    const panel = node.tabs[@intCast(t.tab)];
     if (v.panels[panel].pinned) return;
     // Let go outside the window: out of the layout, into a window of
     // its own (Wayland's implicit grab still sends where).
@@ -1452,6 +1539,89 @@ test "#232: detached windows written and read back with the layout; panels in tw
     }
     var small: [1]Detached = undefined;
     try testing.expectError(error.Malformed, parseWindows("(stack 0) (window 1 1 (stack 0 a.zig)) (window 1 1 (stack 0 b.zig))", &test_panels, &small));
+}
+
+test "review of #762: a home beside a pane of splits docks beside all of it; kept until docked; saved with the windows" {
+    var l: DockLayout = .init(&.{1});
+    try l.dock(0, l.root, .left);
+    try l.dock(3, l.stackOf(1).?, .bottom);
+    const whole = "(row 1 (stack 0 files) 1 (column 1 (stack 0 a.zig) 1 (stack 0 terminal)))";
+    try expectText(&l, whole);
+    l.detach(0);
+    try l.dockBack(0); // beside the whole column, not its first stack
+    try expectText(&l, whole);
+    // No room in the stack it goes back to: its home stays for a retry.
+    var ids: [max_tabs]u16 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    var full: DockLayout = .init(ids[0..2]);
+    full.detach(1);
+    for (2..max_tabs + 1) |i| try full.dock(@intCast(i), full.root, .center);
+    try testing.expectError(error.Full, full.dockBack(1));
+    try testing.expectEqual(1, full.n_homes);
+    full.close(5);
+    try full.dockBack(1);
+    try testing.expectEqual(full.root, full.stackOf(1).?);
+    try testing.expectEqual(0, full.n_homes);
+    // Saved and read back with the windows, homes go to the same place.
+    var main: DockLayout = .init(&.{ 0, 1 });
+    main.detach(1);
+    l.detach(0);
+    main.homes[1] = l.homes[0];
+    main.n_homes = 2;
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeWindows(&main, &.{.{ .layout = .init(&.{1}) }}, &test_panels, &w);
+    try testing.expectEqualStrings("(stack 0 files) (window 640 480 (stack 0 a.zig)) (home a.zig with files) (home files beside a.zig left 1)", w.buffered());
+    var out: [2]Detached = undefined;
+    var r = try parseWindows(w.buffered(), &test_panels, &out);
+    try testing.expectEqual(2, r.main.n_homes);
+    try testing.expectEqual(Home{ .panel = 0, .beside = 1, .side = .left, .up = 1 }, r.main.homes[1]);
+    r.main.close(1);
+    try r.main.dockBack(1);
+    try expectText(&r.main, "(stack 1 files a.zig)");
+    // Unknown panels: the home dropped; a bad home: malformed.
+    r = try parseWindows("(stack 0 files) (home gone with files) (home a.zig with gone)", &test_panels, &out);
+    try testing.expectEqual(0, r.main.n_homes);
+    for ([_][]const u8{ "(stack 0) (home a.zig near files)", "(stack 0) (home a.zig beside files up 1)", "(stack 0) (home a.zig with files" }) |bad| {
+        try testing.expectError(error.Malformed, parseWindows(bad, &test_panels, &out));
+    }
+}
+
+test "review of #762: a split read with one pane is that pane; zero sizes read back as zero" {
+    var l = try DockLayout.parse("(row 1 (stack 0 a.zig))", &test_panels);
+    try expectText(&l, "(stack 0 a.zig)");
+    l.detach(1); // no sibling to look for, no panic
+    try testing.expectEqual(1, l.detached);
+    l = try DockLayout.parse("(column 2 (row 1 (stack 0 files)) 0 (stack 0 a.zig))", &test_panels);
+    try expectText(&l, "(column 2 (stack 0 files) 0 (stack 0 a.zig))");
+    l = try DockLayout.parse("(row -1 (stack 0 files) nan (stack 0 a.zig))", &test_panels);
+    try expectText(&l, "(row 1 (stack 0 files) 1 (stack 0 a.zig))");
+}
+
+test "review of #762: a pinned tab isn't moved in its strip; a drop docks the panel grabbed, whatever closed meanwhile" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.panels[1].pinned = true;
+    try s.frame();
+    const a = s.node(.tab, "a.zig").?.bounds;
+    t_ui.click(&s.t.ui, a.x + a.w / 2, a.y + a.h / 2);
+    try s.frame();
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true, .shift = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (stack 0 a.zig b.zig))", try s.layoutText());
+    s.panels[1].pinned = false;
+    // b.zig grabbed; a.zig, before it, closed by the app mid-drag.
+    try s.frame();
+    const left = s.built[0].rect;
+    try s.dragTab("b.zig", left.x + left.w / 2, left.y + left.h / 2, true);
+    s.l.close(1);
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = left.x + left.w / 2, .y = left.y + left.h / 2 } });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("(stack 1 files b.zig)", try s.layoutText());
 }
 
 test "#232: a tab let go outside the window, or the detach command, shows its panel out of the layout" {

@@ -1653,6 +1653,7 @@ pub const Frame = struct {
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
+        if (f.semantics.nodes.items[i].window) |*w| w.generation = f.serial;
         // Layers are painted by z, then in the order pushed (`end`).
         if (f.open_layers.items.len > 0) {
             const at = f.open_layers.items[f.open_layers.items.len - 1].index;
@@ -8993,7 +8994,7 @@ test "#747: the app's text source goes to screen readers with every window's vie
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     const Src = struct {
-        fn read(_: *anyopaque, _: Semantics.Id, _: u32, _: u32, _: []u8) ?[]const u8 {
+        fn read(_: *anyopaque, _: u32, _: Semantics.Id, _: u32, _: u32, _: []u8) ?[]const u8 {
             return null;
         }
     };

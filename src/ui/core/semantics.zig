@@ -247,6 +247,10 @@ pub const TextWindow = struct {
     /// What the app changed in the whole since the last frame, in order:
     /// what screen readers are told, as the whole isn't compared.
     edits: []const TextEdit = &.{},
+    /// Which frame's edits these are: set by the frame (`Frame.serial`),
+    /// so a tree sent to screen readers again tells them once. 0: not
+    /// told apart (each diff sends them).
+    generation: u64 = 0,
 };
 
 /// A change to a large text (`TextWindow.edits`): `removed` characters
@@ -259,10 +263,12 @@ pub const TextEdit = struct {
 
 /// Reads a large text's characters `from` to `to` (`TextWindow`) into
 /// `out` for a screen reader asking outside the window: null when it
-/// can't, on the frame's thread, now (`Ui.text_source`).
+/// can't, on the frame's thread, now (`Ui.text_source`). `window` is
+/// the window the node is in (`Ui.WindowId`'s number, 0 the main one):
+/// two windows may build nodes with the same id.
 pub const TextSource = struct {
     ctx: *anyopaque,
-    read: *const fn (ctx: *anyopaque, node: Id, from: u32, to: u32, out: []u8) ?[]const u8,
+    read: *const fn (ctx: *anyopaque, window: u32, node: Id, from: u32, to: u32, out: []u8) ?[]const u8,
 };
 
 /// A text field's caret and the selection's other end, byte offsets into

@@ -137,6 +137,8 @@ const State = struct {
     back: Id = .none,
     /// The part to hand the focus to as it's built.
     hand: ?usize = null,
+    /// The focused widget each part's regions held last frame, if any.
+    had: [4]Id = @splat(.none),
     divider: [3]Divider = @splat(.{}),
 };
 
@@ -176,7 +178,13 @@ pub const DockView = struct {
             v.open = e;
             const content = try strip(v, e, rect);
             v.content_from[partOf(e)] = regions(f);
-            return .{ .edge = e, .panel = v.d.areas.get(e).active, .rect = content };
+            // Its strip closed or moved the panel shown: the next open
+            // one, or none left, the area not built.
+            if (!openIn(v.d, e, a.active)) a.active = firstIn(v.d, e) orelse {
+                try v.close();
+                continue;
+            };
+            return .{ .edge = e, .panel = a.active, .rect = content };
         }
         return null;
     }
@@ -188,12 +196,29 @@ pub const DockView = struct {
         v.f.endNode();
         const k = partOf(e);
         v.to[k] = regions(v.f);
-        if (v.st.hand == k) {
+        // Handed the focus, or its focused widget gone with the panel
+        // it was in (Ctrl+PageDown): the panel shown takes it.
+        // Still focused, but gone from the part: not moved elsewhere.
+        const holds = holdsFocus(v.f, v.from[k], v.to[k]);
+        const focused = if (v.f.input) |in| in.focused else .none;
+        const lost = v.st.had[k] != .none and v.st.had[k] == focused and !holds;
+        v.st.had[k] = if (holds) focused else .none;
+        if (v.st.hand == k or lost) {
             if (!handTo(v.f, v.content_from[k], v.to[k])) _ = handTo(v.f, v.from[k], v.to[k]);
             v.st.hand = null;
         }
     }
 };
+
+/// Whether the focused widget is among this frame's regions
+/// `from..to`.
+fn holdsFocus(f: *const Ui.Frame, from: usize, to: usize) bool {
+    const in = f.input orelse return false;
+    if (in.focused == .none) return false;
+    const end = @min(to, in.next.items.len);
+    for (in.next.items[@min(from, end)..end]) |reg| if (reg.id == in.focused) return true;
+    return false;
+}
 
 fn regions(f: *const Ui.Frame) usize {
     return if (f.input) |in| in.next.items.len else 0;
@@ -244,6 +269,16 @@ fn firstIn(d: *const Dock, e: Edge) ?usize {
     return null;
 }
 
+/// The area maximized and laid out alone, if any.
+fn maxedOf(d: *const Dock) ?Edge {
+    var maxed: ?Edge = null;
+    for (std.enums.values(Edge)) |e| {
+        const a = d.areas.get(e);
+        if (a.shown and a.maximized and firstIn(d, e) != null) maxed = e;
+    }
+    return maxed;
+}
+
 /// Starts the dock in `rect`: lays out its areas around the center
 /// (`DockView.center`), takes the keys and the dividers' drags.
 pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, d: *Dock, opts: Options) !DockView {
@@ -263,6 +298,10 @@ pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         } else if (firstIn(d, e) != null) {
             st.back = focused;
             d.areas.getPtr(e).shown = true;
+            // Another area maximized would leave it out: restored.
+            for (std.enums.values(Edge)) |o| if (o != e) {
+                d.areas.getPtr(o).maximized = false;
+            };
             st.hand = partOf(e);
         }
     }
@@ -270,11 +309,7 @@ pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 
     const line = @max(1, @round(f.scale));
     var room = rect;
-    var maxed: ?Edge = null;
-    for (std.enums.values(Edge)) |e| {
-        const a = d.areas.get(e);
-        if (a.shown and a.maximized and firstIn(d, e) != null) maxed = e;
-    }
+    const maxed = maxedOf(d);
     if (maxed) |e| {
         v.rects.set(e, rect);
         d.areas.getPtr(e).px = (if (e == .bottom) rect.h else rect.w) / f.scale;
@@ -336,6 +371,9 @@ pub fn endDock(f: *Ui.Frame, v: *DockView) !void {
     };
     st.last[0] = v.center;
     for (std.enums.values(Edge)) |e| st.last[partOf(e)] = v.rects.get(e) orelse zero;
+    for (std.enums.values(Edge)) |e| if (v.rects.get(e) == null) {
+        st.had[partOf(e)] = .none;
+    };
     st.hand = null;
 }
 
@@ -366,9 +404,12 @@ fn keys(v: *DockView, focused: Id) !void {
                 for (part_order, 0..) |p, j| if (partOf(p) == here) {
                     at = j;
                 };
+                // Only the parts laid out: with an area maximized, it alone.
+                const maxed = maxedOf(v.d);
                 for (1..part_order.len) |step| {
                     const j = if (m.shift) (at + part_order.len - step) % part_order.len else (at + step) % part_order.len;
                     const p = part_order[j];
+                    if (maxed != null and p != maxed) continue;
                     if (p) |e| if (!v.d.areas.get(e).shown or firstIn(v.d, e) == null) continue;
                     v.st.hand = partOf(p);
                     break;
@@ -481,7 +522,8 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
             .bottom => "Bottom Panel",
         },
         .value = try std.fmt.allocPrint(f.arena, "{d}%", .{@as(u32, @intFromFloat(@round(shown_px * pc)))}),
-        .range = .{ .min = 0, .max = hi * pc, .value = shown_px * pc },
+        // Its largest size as laid out (rounded as `sizeOf` rounds).
+        .range = .{ .min = 0, .max = sizeOf(1, length, s, opts) * pc, .value = shown_px * pc },
         .bounds = handle,
     });
     if (a.shown) {
@@ -972,6 +1014,73 @@ test "#749: an area hidden with the focus in it gives the focus back" {
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("Editor", s.focused());
+}
+
+test "review of #762: the sole panel of an area closed builds no panel there that frame" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.d.show(2);
+    try s.frame();
+    try testing.expect(s.area(.left) != null);
+    s.clickOn(.button, "Close Outline");
+    try s.frame();
+    try testing.expectEqual(null, s.area(.left));
+    try testing.expect(s.d.panels[2].closed);
+}
+
+test "review of #762: focus asked into an area while another is maximized restores it; F6 only goes where's laid out" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.d.show(2);
+    s.d.areas.getPtr(.bottom).maximized = true;
+    try s.frame();
+    try testing.expectEqual(null, s.area(.left));
+    s.t.ui.input.focused = s.node(.button, "terminal").?.id;
+    // F6 has nowhere else to go.
+    t_ui.key(&s.t.ui, .f6);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("terminal", s.focused());
+    s.d.focus = .left;
+    try s.frame();
+    try s.frame();
+    try testing.expect(!s.d.areas.get(.bottom).maximized);
+    try testing.expectEqualStrings("outline", s.focused());
+}
+
+test "review of #762: Ctrl+PageDown from a panel's control hands the focus to the next panel, so the keys go on working" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "terminal").?.id;
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("problems", s.focused());
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(0, s.d.areas.get(.bottom).active);
+    try testing.expectEqualStrings("terminal", s.focused());
+}
+
+test "review of #762: the divider's value stays within its range at the cap" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.h = 1000; // 999 px of room: the cap 499.5, laid out 500
+    try s.frame();
+    s.t.ui.input.focused = s.node(.separator, "Bottom Panel").?.id;
+    t_ui.key(&s.t.ui, .end);
+    try s.frame();
+    try s.frame();
+    const r = s.node(.separator, "Bottom Panel").?.range.?;
+    try testing.expect(r.value <= r.max);
+    try testing.expectEqual(r.max, r.value);
 }
 
 test "golden: dock areas (bottom and left, a badge, the divider), dark, light and both high contrasts" {

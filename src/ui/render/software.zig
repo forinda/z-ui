@@ -928,16 +928,17 @@ fn drawTransformed(view: *Bitmap, clip: Clip, t: path.Transform, width: usize, h
             for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |o| corners += @intFromBool(inside(inv, fx + o[0], fy + o[1]));
             var cov: u32 = 16;
             if (corners != 4) {
-                if (corners == 0 and !inside(inv, fx + 0.5, fy + 0.5)) continue;
                 cov = 0;
                 for (0..4) |j| for (0..4) |i| {
                     cov += @intFromBool(inside(inv, fx + (@as(f32, @floatFromInt(i)) + 0.5) / 4, fy + (@as(f32, @floatFromInt(j)) + 0.5) / 4));
                 };
                 if (cov == 0) continue;
             }
+            // The centre may map outside a pixel only partly covered:
+            // sampled from the image's nearest point.
             const c = inv.apply(.{ .x = fx + 0.5, .y = fy + 0.5 });
-            const u = c.x * w;
-            const v = c.y * h;
+            const u = std.math.clamp(c.x * w, 0, w);
+            const v = std.math.clamp(c.y * h, 0, h);
             const px = if (average)
                 averaged(pixels, width, Taps.init(u - sx / 2, sx, width), Taps.init(v - sy / 2, sy, height))
             else switch (filter) {
@@ -3289,6 +3290,27 @@ test "#382: an image turned and shrunk past 2× averages what each pixel covers"
     const g: u8 = @truncate(px[32 * 64 + 32] >> 8);
     // Half white in linear light: sRGB 188 or so, never a stripe's.
     try testing.expect(g > 170 and g < 205);
+}
+
+test "review of #762: a sliver of an image between a pixel's corners and centre is drawn; an edge whose centre maps outside keeps its colour" {
+    // Its long side along the diagonal, a fifth of a pixel across:
+    // x - y between -0.6 and -0.4, missing every corner and centre.
+    const two = [_]u32{ 0xffffffff, 0xffffffff };
+    const sliver: path.Transform = .{ .a = 8, .b = 8, .c = 0.2, .d = 0, .e = 1, .f = 1.6 };
+    const out = try draw(&.{.{ .image = .{ .rect = boundsOf(sliver), .width = 2, .height = 1, .pixels = &two, .transform = sliver } }});
+    var lit: usize = 0;
+    for (out) |p| lit += @intFromBool(p != black);
+    try testing.expect(lit > 0);
+    // Mirrored, shrunk past 16×: its last quarter pixel, at x 32, white.
+    const wide = try testing.allocator.alloc(u32, 1024 * 32);
+    defer testing.allocator.free(wide);
+    @memset(wide, 0xffffffff);
+    const m: path.Transform = .{ .a = -32, .d = 32, .e = 32.25 };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(m), .width = 1024, .height = 32, .pixels = wide, .transform = m } }});
+    try testing.expect(px[16 * 64 + 32] != black);
+    try testing.expectEqual(0xffffffff, px[16 * 64 + 20]);
 }
 
 test "#382: an image sheared till each pixel's footprint spans it reads a bounded box a pixel" {

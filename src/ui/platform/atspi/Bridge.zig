@@ -1544,17 +1544,29 @@ const Call = struct {
                 return error.InvalidArgs;
             };
             if (off > w.total) return c.pastEnd();
-            // The window, or as much around the offset as is read at once.
+            // The window (its end only at the text's), or as much around
+            // the offset as is read at once.
             const len = atspi_text.count(n.value);
+            const reach = max_fetch / 8; // characters each way: 4 bytes each at most
             var base: usize = w.start;
             var t: []const u8 = n.value;
-            if (off < w.start or off > w.start + len) {
-                const reach = max_fetch / 8; // characters each way: 4 bytes each at most
+            const around = off < w.start or off > w.start + len or (off == w.start + len and off < w.total);
+            if (around) {
                 base = off -| reach;
                 t = c.wholeText(n, w, base, @min(off + reach, w.total)) orelse return c.unavailable();
             }
-            const at = atspi_text.byteOf(t, off - base) orelse return c.unavailable();
-            const r = atspi_text.at(t, at, g);
+            var at = atspi_text.byteOf(t, off - base) orelse return c.unavailable();
+            var r = atspi_text.at(t, at, g);
+            // A piece reaching the edge of what was read may go on past
+            // it: read around it again, and past that, refuse.
+            if (!whole(t, r, base, w.total, g)) {
+                if (around) return c.tooBig();
+                base = off -| reach;
+                t = c.wholeText(n, w, base, @min(off + reach, w.total)) orelse return c.unavailable();
+                at = atspi_text.byteOf(t, off - base) orelse return c.unavailable();
+                r = atspi_text.at(t, at, g);
+                if (!whole(t, r, base, w.total, g)) return c.tooBig();
+            }
             const start = base + atspi_text.charsTo(t, r[0]);
             try c.text(t[r[0]..r[1]]);
             try c.w.int32(int32(start));
@@ -1584,6 +1596,15 @@ const Call = struct {
         return null;
     }
 
+    /// Whether piece `r` of `t` (characters from `base` of a text
+    /// `total` long) has both its ends inside `t`, or at the text's.
+    fn whole(t: []const u8, r: [2]usize, base: usize, total: usize, g: atspi_text.Granularity) bool {
+        if (g == .char) return true;
+        const starts = r[0] > 0 or base == 0;
+        const ends = r[1] < t.len or base + atspi_text.count(t) >= total;
+        return starts and ends;
+    }
+
     /// Characters `from` to `to` of a large text: from its window when
     /// within it, else read from the app into `fetched`; null when
     /// neither has them.
@@ -1593,7 +1614,7 @@ const Call = struct {
         };
         const src = c.view.source orelse return null;
         const out: []u8 = &c.b.fetched;
-        const got = src.read(src.ctx, n.id, @intCast(from), @intCast(to), out) orelse return null;
+        const got = src.read(src.ctx, c.view.window, n.id, @intCast(from), @intCast(to), out) orelse return null;
         // Only what it wrote into `out`.
         if (got.len > out.len or (got.len > 0 and got.ptr != out.ptr)) return null;
         return got;
@@ -4670,7 +4691,7 @@ const BigDoc = struct {
         return '0' + @as(u8, @intCast(n % 10));
     }
 
-    fn read(ctx: *anyopaque, _: semantics.Id, from: u32, to: u32, out: []u8) ?[]const u8 {
+    fn read(ctx: *anyopaque, _: u32, _: semantics.Id, from: u32, to: u32, out: []u8) ?[]const u8 {
         const d: *BigDoc = @ptrCast(@alignCast(ctx));
         d.reads += 1;
         if (d.stray) return "line";
@@ -4730,6 +4751,104 @@ test "#747: a large document's window: count, caret and selection in the whole, 
     try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 0), @as(i32, -1) }, "org.freedesktop.DBus.Error.LimitsExceeded");
     doc.stray = true;
     try h.fails(view, p_one, text_iface, "GetText", "ii", .{ @as(i32, 13), @as(i32, 25) }, invalid);
+}
+
+test "review of #762: a large text's pieces are whole: the character at the window's end read, words and lines past its edges found or refused" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const Doc = struct {
+        text: []const u8,
+        window: u32 = 99,
+        fn read(ctx: *anyopaque, window: u32, _: semantics.Id, from: u32, to: u32, out: []u8) ?[]const u8 {
+            const d: *@This() = @ptrCast(@alignCast(ctx));
+            d.window = window;
+            const got = d.text[from..@min(to, d.text.len)];
+            @memcpy(out[0..got.len], got);
+            return out[0..got.len];
+        }
+    };
+    var doc: Doc = .{ .text = "hello world\nnext" };
+    var nodes = [_]semantics.Node{mk(0x1, .document, "Notes", .{ .multiline = true }, null, 0)};
+    nodes[0].value = "lo wor";
+    nodes[0].window = .{ .start = 3, .total = 16, .caret = 3, .anchor = 3 };
+    var view: View = .{ .nodes = &nodes, .width = 400, .height = 300, .source = .{ .ctx = &doc, .read = Doc.read } };
+    try expectAt(&h, view, p_one, 9, .char, "l", 9, 10);
+    try expectAt(&h, view, p_one, 4, .word, "hello ", 0, 6);
+    try expectAt(&h, view, p_one, 8, .line, "hello world\n", 0, 12);
+    try expectAt(&h, view, p_one, 16, .char, "", 16, 16);
+    try testing.expectEqual(0, doc.window); // the main window's node
+    // Another window's view: its number.
+    doc.window = 99;
+    view.window = 3;
+    try expectAt(&h, view, p_one, 9, .char, "l", 9, 10);
+    try testing.expectEqual(3, doc.window);
+    view.window = 0;
+    // A line longer than is read at once, asked in its middle: refused,
+    // never cut at what was read.
+    const long = try testing.allocator.alloc(u8, 5000);
+    defer testing.allocator.free(long);
+    @memset(long, 'x');
+    var big: Doc = .{ .text = long };
+    nodes[0].value = "xxxx";
+    nodes[0].window = .{ .start = 0, .total = 5000, .caret = 0, .anchor = 0 };
+    view.source = .{ .ctx = &big, .read = Doc.read };
+    try h.fails(view, p_one, text_iface, "GetStringAtOffset", "iu", .{ @as(i32, 3000), @as(u32, @backingInt(atspi_text.Granularity.line)) }, "org.freedesktop.DBus.Error.LimitsExceeded");
+    // In its window, read around again, still cut: refused too.
+    nodes[0].value = long[2900..3100];
+    nodes[0].window = .{ .start = 2900, .total = 5000, .caret = 2900, .anchor = 2900 };
+    try h.fails(view, p_one, text_iface, "GetStringAtOffset", "iu", .{ @as(i32, 3000), @as(u32, @backingInt(atspi_text.Granularity.line)) }, "org.freedesktop.DBus.Error.LimitsExceeded");
+}
+
+test "review of #762: a large text's edits go once per generation, past the budget over turns; its caret compared in characters across modes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = [_]semantics.Node{mk(0xe, .document, "Notes", .{ .multiline = true }, null, 0)};
+    nodes[0].value = "ëx";
+    nodes[0].caret = .{ .at = 2, .anchor = 2 }; // byte 2: character 1
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    // Now a large text, its caret at character 2.
+    nodes[0].window = .{ .total = 2, .caret = 2, .anchor = 2 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextCaretMoved  2 i0
+        \\
+    );
+    // And back: byte 2 is character 1, a move (2 as both, not one).
+    nodes[0].window = null;
+    nodes[0].caret = .{ .at = 2, .anchor = 2 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextCaretMoved  1 i0
+        \\
+    );
+    nodes[0].caret = .{ .at = 3, .anchor = 3 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextCaretMoved  2 i0
+        \\
+    );
+    // One frame's edits, its tree sent twice: told once.
+    const one = [_]semantics.TextEdit{.{ .at = 0, .inserted = "a" }};
+    nodes[0].caret = null;
+    nodes[0].window = .{ .total = 3, .caret = 2, .anchor = 2, .edits = &one, .generation = 5 };
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextChanged insert 0 +1 "a"
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &nodes }, "");
+    // The same edit, another frame's: told again.
+    nodes[0].window.?.generation = 6;
+    nodes[0].window.?.total = 4;
+    try h.expectFrame(.{ .nodes = &nodes },
+        \\000000000000000e Object.TextChanged insert 0 +1 "a"
+        \\
+    );
+    // More than a turn takes: all of them, once, over turns.
+    var lots: [events.max_events + 1]semantics.TextEdit = @splat(.{ .at = 0, .inserted = "b" });
+    nodes[0].window.?.edits = &lots;
+    nodes[0].window.?.generation = 7;
+    while (try h.bridge.frame(.{ .nodes = &nodes })) _ = try h.bridge.poll(.{ .nodes = &nodes });
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expectEqual(lots.len, std.mem.count(u8, got, "insert 0 +1"));
 }
 
 test "#747: a large document's caret moves and the app's edits go as events, its window scrolling sends none" {

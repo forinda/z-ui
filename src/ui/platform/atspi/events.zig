@@ -216,7 +216,7 @@ pub const Tracker = struct {
             if (o.name != e.name and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-name", .data = .{ .text = n.label } })) e.name = o.name;
             if (o.description != e.description and !try c.add(.{ .kind = .property, .path = path, .detail = "accessible-description", .data = .{ .text = n.description } })) e.description = o.description;
             if (n.window) |w| {
-                try c.windowChanged(e, o, w, path);
+                try c.windowChanged(e, o, w, path, if (o.text_len != none) old.text(e.match) else "");
                 continue;
             }
             const field = e.text_len != none and o.text_len != none;
@@ -236,7 +236,9 @@ pub const Tracker = struct {
                     }
                 } else if (!try c.add(.{ .kind = .property, .path = path, .detail = "accessible-value", .data = if (n.range) |r| .{ .number = r.value } else .{ .text = n.value } })) e.value = o.value;
             }
-            if (field and e.caret != none) try c.caretMoved(e, o, old.text(e.match), n.value, path);
+            // A large text's caret before (in characters) to a field's.
+            if ((field or (o.windowed and e.text_len != none)) and e.caret != none)
+                try c.caretMoved(e, o, if (o.text_len != none) old.text(e.match) else "", n.value, path);
         }
         t.pending = c.held;
 
@@ -304,6 +306,14 @@ const Entry = struct {
     /// A caret or selection change past the budget: the next turn looks
     /// again.
     caret_held: bool = false,
+    /// A large text's (#747): its caret and anchor are in characters,
+    /// and so are `caret_chars` and `anchor_chars`.
+    windowed: bool = false,
+    /// Its edits' generation (`TextWindow.generation`) and how many of
+    /// them were sent: a tree sent again, or a turn past the budget,
+    /// goes on from there.
+    edits_gen: u64 = 0,
+    edits_sent: u32 = 0,
 };
 
 /// Longest field text the tracker keeps to tell what changed, in bytes;
@@ -435,6 +445,9 @@ const Snapshot = struct {
                 .node = @intCast(i),
                 .caret = if (n.window) |w| w.caret else if (n.caret) |cr| cr.at else none,
                 .anchor = if (n.window) |w| w.anchor else if (n.caret) |cr| cr.anchor else none,
+                .caret_chars = if (n.window) |w| w.caret else none,
+                .anchor_chars = if (n.window) |w| w.anchor else none,
+                .windowed = n.window != null,
             });
             // A large text's window isn't kept: its edits are sent.
             if (n.window == null and atspi_text.isFieldNode(n) and n.value.len <= max_text and s.texts.items.len + n.value.len <= max_texts)
@@ -585,24 +598,42 @@ const Changes = struct {
     /// A large text's node (#747): the app's edits as `TextChanged`
     /// (a delete of how many characters went, its text unknown, then an
     /// insert), and its caret and selection, in the whole's characters, as
-    /// `caretMoved` sends them; a caret move past the budget held.
-    // ponytail: edits past the turn's budget aren't held (only the caret
-    // is): a frame of more than `max_events` edits loses the rest.
-    fn windowChanged(c: *Changes, e: *Entry, o: Entry, w: semantics.TextWindow, path: []const u8) error{OutOfMemory}!void {
-        for (w.edits) |d| {
-            if (d.removed > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "delete", .detail1 = int32(d.at), .detail2 = int32(d.removed), .data = .{ .text = "" } });
+    /// `caretMoved` sends them; edits and a caret move past the budget
+    /// held for the next turn, each edit sent once per generation.
+    /// `old` is the field's text last frame, when it was one.
+    fn windowChanged(c: *Changes, e: *Entry, o: Entry, w: semantics.TextWindow, path: []const u8, old: []const u8) error{OutOfMemory}!void {
+        const from: u32 = if (w.generation != 0 and o.edits_gen == w.generation) @min(o.edits_sent, w.edits.len) else 0;
+        e.edits_gen = w.generation;
+        e.edits_sent = from;
+        // Where the caret was, in characters: a large text's, or a
+        // field's worked out from its text.
+        var was0: [2]u32 = .{ o.caret_chars, o.anchor_chars };
+        if (was0[0] == none and o.caret != none and o.text_len != none) was0 = .{ chars(old, o.caret), chars(old, o.anchor) };
+        for (w.edits[from..]) |d| {
             const n = atspi_text.count(d.inserted);
+            if (c.budget < @as(usize, @intFromBool(d.removed > 0)) + @intFromBool(n > 0)) {
+                c.held = true;
+                e.caret = was0[0];
+                e.anchor = was0[1];
+                e.caret_chars = was0[0];
+                e.anchor_chars = was0[1];
+                return;
+            }
+            if (d.removed > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "delete", .detail1 = int32(d.at), .detail2 = int32(d.removed), .data = .{ .text = "" } });
             if (n > 0) _ = try c.add(.{ .kind = .text_changed, .path = path, .detail = "insert", .detail1 = int32(d.at), .detail2 = int32(n), .data = .{ .text = d.inserted } });
+            e.edits_sent += 1;
         }
-        if (o.caret == none) return;
-        const was = ordered(.{ o.caret, o.anchor });
+        if (was0[0] == none) return;
+        const was = ordered(was0);
         const is = ordered(.{ e.caret, e.anchor });
-        const moved = o.caret != e.caret;
+        const moved = was0[0] != e.caret;
         const selected = !std.meta.eql(was, is) and (was[0] != was[1] or is[0] != is[1]);
         if (c.budget < @as(usize, @intFromBool(moved)) + @intFromBool(selected)) {
             c.held = true;
-            e.caret = o.caret;
-            e.anchor = o.anchor;
+            e.caret = was0[0];
+            e.anchor = was0[1];
+            e.caret_chars = was0[0];
+            e.anchor_chars = was0[1];
             return;
         }
         if (moved) _ = try c.add(.{ .kind = .caret_moved, .path = path, .detail1 = int32(e.caret), .data = .{ .int = 0 } });
@@ -615,7 +646,7 @@ const Changes = struct {
     /// changed, as GTK. Worked out in characters only when the bytes or
     /// the text changed; both held if the budget can't take them.
     fn caretMoved(c: *Changes, e: *Entry, o: Entry, old: []const u8, new: []const u8, path: []const u8) error{OutOfMemory}!void {
-        if (e.caret == o.caret and e.anchor == o.anchor and e.value == o.value and o.caret_chars != none and !o.caret_held) {
+        if (!o.windowed and e.caret == o.caret and e.anchor == o.anchor and e.value == o.value and o.caret_chars != none and !o.caret_held) {
             e.caret_chars = o.caret_chars;
             e.anchor_chars = o.anchor_chars;
             return;
