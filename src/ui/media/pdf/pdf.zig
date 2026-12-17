@@ -287,8 +287,9 @@ pub const Page = struct {
                 const y0 = @max(paper.y, r.y - 1);
                 const x1 = @min(paper.x + paper.w, r.x + r.w + 1);
                 const y1 = @min(paper.y + paper.h, r.y + r.h + 1);
-                try sink.add(.{ .push_group = .{ .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity } });
+                try sink.add(.{ .push_group = .{ .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity, .mask = g.mask, .blend = g.blend } });
             },
+            .end_mask => try sink.add(.end_mask),
             .end_group => try sink.add(.pop_group),
             .image => |img| {
                 const t = img.transform.then(v);
@@ -423,6 +424,43 @@ test "a page's text, in reading order: lines top down, spans left to right" {
     try testing.expectEqual(3, p.spans.len);
     const text = try p.text(a);
     try testing.expectEqualStrings("Hello World\nNext", text);
+}
+
+test "#451: drawn: a Multiply blend mixes with the page beneath, a luminosity soft mask shows only where it's light" {
+    const Bitmap = @import("../../render/Bitmap.zig");
+    const Rasterizer = @import("../../render/Rasterizer.zig");
+    const GlyphCache = @import("../../font/GlyphCache.zig");
+    const software = @import("../../render/software.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Resources << /ExtGState << /M << /BM /Multiply >> /S << /SMask << /S /Luminosity /G 5 0 R >> >> >> >> >>",
+        // Gray paper; gray multiplied over it, top left; black through a
+        // mask white on its left half only, top right.
+        try contents(a, "0.5 g 0 0 40 40 re f q /M gs 0 20 20 20 re f Q q /S gs 0 g 20 20 20 20 re f Q"),
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 40 40] /Group << /S /Transparency >> /Length 20 >>\nstream\n1 g 20 20 10 20 re f\nendstream",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(testing.allocator);
+    try p.draw(.{ .x = 0, .y = 0, .w = 40, .h = 40 }, ListSink{ .list = &list });
+    var px: [40 * 40]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &px, .width = 40, .height = 40, .stride = 40 };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 16);
+    defer cache.deinit();
+    try software.render(testing.allocator, list.commands.items, &b, &r, &cache);
+    // Multiply in sRGB values, as the spec and pdftoppm: half of half.
+    try testing.expectEqual(0xff404040, px[5 * 40 + 5]);
+    try testing.expectEqual(0xff000000, px[5 * 40 + 25]); // the mask's white half
+    try testing.expectEqual(0xff808080, px[5 * 40 + 35]); // its black half: hidden
+    try testing.expectEqual(0xff808080, px[35 * 40 + 5]); // the paper's gray
 }
 
 test "#451: encrypted with AES-128 and AES-256, the empty user password opens them" {
