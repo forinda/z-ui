@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT
+
+//! Filter effects on a group's layer: the steps of `DrawList.FilterStep`
+//! (SVG's feGaussianBlur, feOffset, feFlood, feDropShadow, feMerge,
+//! feComposite) run in order over the layer's pixels.
+//!
+//! Spec: Filter Effects Module Level 1,
+//! https://www.w3.org/TR/filter-effects-1/. Images are premultiplied
+//! linear light in floats while filtered (`color-interpolation-filters`'
+//! initial value, linearRGB); outside the layer is transparent black.
+//! A blur of σ 2 or more is three box blurs (the spec's approximation,
+//! as librsvg and browsers do), smaller ones a true Gaussian.
+// ponytail: offsets move by whole pixels (rounded); fractional ones
+// would resample.
+
+const std = @import("std");
+const DrawList = @import("DrawList.zig");
+const Bitmap = @import("Bitmap.zig");
+const color = @import("color.zig");
+const Color = color.Color;
+
+const Step = DrawList.FilterStep;
+const Input = DrawList.FilterInput;
+
+/// Premultiplied linear light, r g b a, a pixel each.
+const Px = [4]f32;
+
+/// Runs `steps` over `pixels` (premultiplied ARGB8888, `w` × `h`, rows
+/// `w` apart) and writes the last one's result back.
+pub fn apply(gpa: std.mem.Allocator, pixels: []u32, w: usize, h: usize, steps: []const Step) error{OutOfMemory}!void {
+    if (steps.len == 0 or w == 0 or h == 0) return;
+    const n = w * h;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try a.alloc(Px, n);
+    for (source, pixels[0..n]) |*d, p| d.* = toLinear(p);
+    var alpha: ?[]Px = null;
+    const count = @min(steps.len, DrawList.max_filter_steps);
+    var results: [DrawList.max_filter_steps][]Px = undefined;
+    for (steps[0..count], 0..) |st, i| {
+        const pick = struct {
+            fn f(in: Input, src: []Px, al: *?[]Px, ar: std.mem.Allocator, done: []const []Px) ![]const Px {
+                return switch (in) {
+                    .source => src,
+                    .source_alpha => al.* orelse blk: {
+                        const out = try ar.alloc(Px, src.len);
+                        for (out, src) |*o, s| o.* = .{ 0, 0, 0, s[3] };
+                        al.* = out;
+                        break :blk out;
+                    },
+                    // An unknown result is the one before, as SVG says.
+                    .previous => if (done.len > 0) done[done.len - 1] else src,
+                    .result => |k| if (k < done.len) done[k] else if (done.len > 0) done[done.len - 1] else src,
+                };
+            }
+        }.f;
+        const in = try pick(st.in, source, &alpha, a, results[0..i]);
+        const out = try a.alloc(Px, n);
+        switch (st.op) {
+            .blur => |b| {
+                @memcpy(out, in);
+                try blur(a, out, w, h, b.x, b.y);
+            },
+            .offset => |o| shift(out, in, w, h, o.x, o.y),
+            .flood => |c| @memset(out, premultiplied(c)),
+            .drop_shadow => |d| {
+                const tint = premultiplied(d.color);
+                const shadow = try a.alloc(Px, n);
+                for (shadow, in) |*s, p| s.* = .{ tint[0] * p[3], tint[1] * p[3], tint[2] * p[3], tint[3] * p[3] };
+                try blur(a, shadow, w, h, d.x, d.y);
+                shift(out, shadow, w, h, d.dx, d.dy);
+                for (out, in) |*o, p| o.* = over(p, o.*);
+            },
+            .merge => |m| {
+                @memset(out, .{ 0, 0, 0, 0 });
+                for (m.inputs[0..@min(m.len, DrawList.max_merge)]) |mi| {
+                    const layer = try pick(mi, source, &alpha, a, results[0..i]);
+                    for (out, layer) |*o, p| o.* = over(p, o.*);
+                }
+            },
+            .composite => |op| {
+                const in2 = try pick(st.in2, source, &alpha, a, results[0..i]);
+                for (out, in, in2) |*o, x, y| o.* = composite(op, x, y);
+            },
+        }
+        results[i] = out;
+    }
+    for (pixels[0..n], results[count - 1]) |*p, v| p.* = fromLinear(v);
+}
+
+fn toLinear(p: u32) Px {
+    const a8: u8 = @truncate(p >> 24);
+    if (a8 == 0) return .{ 0, 0, 0, 0 };
+    const al = @as(f32, @floatFromInt(a8)) / 255;
+    var out: Px = .{ 0, 0, 0, al };
+    for (0..3) |k| {
+        const pre: u32 = (p >> @intCast(16 - 8 * k)) & 0xff;
+        const straight: u8 = @intCast(@min(255, (pre * 255 + a8 / 2) / a8));
+        out[k] = @as(f32, @floatFromInt(color.decode(straight))) / color.linear_max * al;
+    }
+    return out;
+}
+
+fn fromLinear(v: Px) u32 {
+    const al = std.math.clamp(v[3], 0, 1);
+    const a8: u8 = @intFromFloat(@round(al * 255));
+    if (a8 == 0) return 0;
+    var c: Color = .{ .r = 0, .g = 0, .b = 0, .a = a8 };
+    var ch: [3]u8 = undefined;
+    for (0..3) |k| {
+        const l = std.math.clamp(v[k] / al, 0, 1);
+        ch[k] = color.encode(@intFromFloat(@round(l * color.linear_max)));
+    }
+    c.r = ch[0];
+    c.g = ch[1];
+    c.b = ch[2];
+    return Bitmap.pack(c);
+}
+
+fn premultiplied(c: Color) Px {
+    const al = @as(f32, @floatFromInt(c.a)) / 255;
+    const lin = struct {
+        fn f(v: u8) f32 {
+            return @as(f32, @floatFromInt(color.decode(v))) / color.linear_max;
+        }
+    }.f;
+    return .{ lin(c.r) * al, lin(c.g) * al, lin(c.b) * al, al };
+}
+
+/// `s` over `d`.
+fn over(s: Px, d: Px) Px {
+    const k = 1 - s[3];
+    return .{ s[0] + d[0] * k, s[1] + d[1] * k, s[2] + d[2] * k, s[3] + d[3] * k };
+}
+
+fn composite(op: DrawList.CompositeOp, x: Px, y: Px) Px {
+    // Porter-Duff: x's share and y's share.
+    const fx: f32, const fy: f32 = switch (op) {
+        .over => .{ 1, 1 - x[3] },
+        .in => .{ y[3], 0 },
+        .out => .{ 1 - y[3], 0 },
+        .atop => .{ y[3], 1 - x[3] },
+        .xor => .{ 1 - y[3], 1 - x[3] },
+    };
+    var o: Px = undefined;
+    for (0..4) |k| o[k] = x[k] * fx + y[k] * fy;
+    return o;
+}
+
+/// `in` moved by `dx`, `dy` (rounded to whole pixels) into `out`.
+fn shift(out: []Px, in: []const Px, w: usize, h: usize, dx: f32, dy: f32) void {
+    @memset(out, .{ 0, 0, 0, 0 });
+    const ox = whole(dx, w);
+    const oy = whole(dy, h);
+    for (0..h) |y| {
+        const sy = @as(i64, @intCast(y)) - oy;
+        if (sy < 0 or sy >= h) continue;
+        for (0..w) |x| {
+            const sx = @as(i64, @intCast(x)) - ox;
+            if (sx < 0 or sx >= w) continue;
+            out[y * w + x] = in[@as(usize, @intCast(sy)) * w + @as(usize, @intCast(sx))];
+        }
+    }
+}
+
+/// `v` rounded, within the layer's size either way (not a number: 0).
+fn whole(v: f32, size: usize) i64 {
+    if (!std.math.isFinite(v)) return 0;
+    const lim: f32 = @floatFromInt(size);
+    return @intFromFloat(@round(std.math.clamp(v, -lim, lim)));
+}
+
+/// Blurs `px` (`w` × `h`) in place, standard deviations `sx`, `sy`; an
+/// axis with none (0, negative, not a number) isn't blurred.
+fn blur(a: std.mem.Allocator, px: []Px, w: usize, h: usize, sx: f32, sy: f32) !void {
+    const line = try a.alloc(Px, @max(w, h));
+    const tmp = try a.alloc(Px, @max(w, h));
+    if (sx > 0 and std.math.isFinite(sx)) for (0..h) |y| {
+        for (0..w) |x| line[x] = px[y * w + x];
+        blurLine(line[0..w], tmp[0..w], sx);
+        for (0..w) |x| px[y * w + x] = line[x];
+    };
+    if (sy > 0 and std.math.isFinite(sy)) for (0..w) |x| {
+        for (0..h) |y| line[y] = px[y * w + x];
+        blurLine(line[0..h], tmp[0..h], sy);
+        for (0..h) |y| px[y * w + x] = line[y];
+    };
+}
+
+/// Blurs one row or column in place (`tmp` as long).
+fn blurLine(v: []Px, tmp: []Px, sigma: f32) void {
+    // Wider than the line: the line's own length is as far as it reaches.
+    const s = @min(sigma, @as(f32, @floatFromInt(v.len)));
+    if (s >= 2) {
+        const d: usize = @intFromFloat(@floor(s * 3 * @sqrt(2 * std.math.pi) / 4 + 0.5));
+        if (d % 2 == 1) {
+            for (0..3) |_| box(v, tmp, d / 2, d / 2);
+        } else {
+            box(v, tmp, d / 2, d / 2 - 1);
+            box(v, tmp, d / 2 - 1, d / 2);
+            box(v, tmp, d / 2, d / 2);
+        }
+        return;
+    }
+    // A true Gaussian, out to 3σ.
+    const r: usize = @intFromFloat(@ceil(3 * s));
+    var weights: [7]f32 = undefined; // r ≤ 6 for σ < 2
+    var total: f32 = 0;
+    for (0..r + 1) |k| {
+        const x: f32 = @floatFromInt(k);
+        weights[k] = @exp(-x * x / (2 * s * s));
+        total += if (k == 0) weights[k] else 2 * weights[k];
+    }
+    @memcpy(tmp, v);
+    for (v, 0..) |*o, i| {
+        var acc: Px = .{ 0, 0, 0, 0 };
+        for (0..r + 1) |k| {
+            const wk = weights[k] / total;
+            if (i >= k) add(&acc, tmp[i - k], wk);
+            if (k > 0 and i + k < tmp.len) add(&acc, tmp[i + k], wk);
+        }
+        o.* = acc;
+    }
+}
+
+fn add(acc: *Px, p: Px, wk: f32) void {
+    for (0..4) |c| acc[c] += p[c] * wk;
+}
+
+/// A box blur in place: each value the mean of `left` before it,
+/// itself and `right` after it (outside: transparent).
+fn box(v: []Px, tmp: []Px, left: usize, right: usize) void {
+    @memcpy(tmp, v);
+    const n = left + right + 1;
+    const inv = 1 / @as(f32, @floatFromInt(n));
+    var acc: Px = .{ 0, 0, 0, 0 };
+    // The window for i = 0: [-left, right].
+    for (0..@min(right + 1, tmp.len)) |k| add(&acc, tmp[k], 1);
+    for (v, 0..) |*o, i| {
+        for (0..4) |c| o[c] = acc[c] * inv;
+        // Slide: add i + right + 1, drop i - left.
+        if (i + right + 1 < tmp.len) add(&acc, tmp[i + right + 1], 1);
+        if (i >= left) add(&acc, tmp[i - left], -1);
+    }
+}
+
+const testing = std.testing;
+
+test "a box blur of an impulse spreads it evenly over its window" {
+    var v: [9]Px = @splat(.{ 0, 0, 0, 0 });
+    v[4] = .{ 0, 0, 0, 1 };
+    var tmp: [9]Px = undefined;
+    box(&v, &tmp, 1, 1);
+    for (v, 0..) |p, i| try testing.expectApproxEqAbs(@as(f32, if (i >= 3 and i <= 5) 1.0 / 3.0 else 0), p[3], 1e-6);
+}
+
+test "blurs keep what they spread: the sum stays when nothing falls off the ends" {
+    for ([_]f32{ 0.5, 1, 1.9, 2, 3.3, 6 }) |sigma| {
+        var v: [64]Px = @splat(.{ 0, 0, 0, 0 });
+        v[32] = .{ 0.5, 0.25, 0, 1 };
+        var tmp: [64]Px = undefined;
+        blurLine(&v, &tmp, sigma);
+        var sum: f32 = 0;
+        for (v) |p| sum += p[3];
+        try testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-4);
+        try testing.expect(v[32][3] < 1);
+    }
+}
+
+test "pixels through linear light and back are as they were" {
+    for ([_]u32{ 0, 0xff000000, 0xffffffff, 0xff336699, 0x80402010, 0x01010101 }) |p| {
+        try testing.expectEqual(p, fromLinear(toLinear(p)));
+    }
+}
+
+test "hostile values: not a number, huge offsets and blurs, a result named before it's made" {
+    var px: [16]u32 = @splat(0xffffffff);
+    const nan = std.math.nan(f32);
+    const steps = [_]Step{
+        .{ .op = .{ .blur = .{ .x = nan, .y = std.math.inf(f32) } } },
+        .{ .op = .{ .offset = .{ .x = 1e30, .y = nan } } },
+        .{ .in = .{ .result = 9 }, .op = .{ .blur = .{ .x = 1e9, .y = 1e9 } } },
+        .{ .op = .{ .drop_shadow = .{ .dx = -1e30, .dy = 0, .x = nan, .y = 3, .color = .hex(0xff0000) } } },
+    };
+    try apply(testing.allocator, &px, 4, 4, &steps);
+}

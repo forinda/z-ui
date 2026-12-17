@@ -477,6 +477,7 @@ test {
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
+    _ = @import("render/filter.zig");
     _ = @import("render/TextContrast.zig");
     _ = @import("render/text_reference.zig");
     _ = @import("render/Rasterizer.zig");
