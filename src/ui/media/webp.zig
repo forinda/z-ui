@@ -143,9 +143,12 @@ fn decodeFrames(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, most: 
             alpha = c;
         } else if (is(c, "VP8 ") or is(c, "VP8L")) {
             if (animated != null) return error.Malformed;
-            var img = try frame(gpa, alpha, c, if (profile) |*p| p else null, opts.max_pixels);
-            errdefer img.deinit(gpa);
-            if (img.width != cw or img.height != ch) return error.Malformed;
+            const img = try frame(gpa, alpha, c, if (profile) |*p| p else null, opts.max_pixels);
+            if (img.width != cw or img.height != ch) {
+                img.deinit(gpa);
+                return error.Malformed;
+            }
+            // `still` owns it now, freeing it if it fails.
             return still(gpa, img);
         }
     }
@@ -573,4 +576,16 @@ test "the container: its signature, a short VP8X, an animation without frames, s
     const past = try std.mem.concat(a, u8, &.{ lossy, "VP8Lgarbage" });
     const img = try decode(a, past, .{});
     try testing.expectEqualSlices(u32, (try decode(a, lossy, .{})).pixels, img.pixels);
+}
+
+test "out of memory at every allocation: nothing leaked or freed twice" {
+    const Run = struct {
+        fn f(gpa: std.mem.Allocator, bytes: []const u8) !void {
+            const an = try decodeAnimation(gpa, bytes, .{});
+            an.deinit(gpa);
+        }
+    };
+    inline for (.{ "alpha", "lossy_text", "anim" }) |name| {
+        try testing.checkAllAllocationFailures(testing.allocator, Run.f, .{@embedFile("testdata/webp/" ++ name ++ ".webp")});
+    }
 }
