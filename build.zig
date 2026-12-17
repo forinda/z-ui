@@ -30,6 +30,30 @@ pub fn build(b: *std.Build) void {
             }),
         });
         b.installArtifact(mcp);
+
+        // zui-docs-mcp: the published docs as MCP tools, for AI tools
+        // (stdio), with the examples' sources embedded.
+        const embedded = b.addWriteFiles();
+        var list: std.ArrayList(u8) = .empty;
+        list.appendSlice(b.allocator, "pub const names = [_][]const u8{") catch @panic("OOM");
+        for (example_names) |name| list.print(b.allocator, " \"{s}\",", .{name}) catch @panic("OOM");
+        list.appendSlice(b.allocator, " };\npub const sources = [_][]const u8{") catch @panic("OOM");
+        for (example_names) |name| {
+            _ = embedded.addCopyFile(b.path(b.fmt("examples/{s}.zig", .{name})), b.fmt("{s}.zig", .{name}));
+            list.print(b.allocator, " @embedFile(\"{s}.zig\"),", .{name}) catch @panic("OOM");
+        }
+        list.appendSlice(b.allocator, " };\n") catch @panic("OOM");
+        const docs_mcp = b.addExecutable(.{
+            .name = "zui-docs-mcp",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ui/docs_mcp_main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "docs_examples", .module = b.createModule(.{ .root_source_file = embedded.add("examples.zig", list.items) }) }},
+            }),
+        });
+        b.installArtifact(docs_mcp);
+        b.step("docs-mcp", "Build zui-docs-mcp, the docs as MCP tools for AI tools").dependOn(&b.addInstallArtifact(docs_mcp, .{}).step);
     }
 
     // API reference: Zig's autodoc for zui's public surface, a static
