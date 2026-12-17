@@ -467,6 +467,7 @@ test {
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
+        _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
         _ = @import("platform/dbus/address.zig");
