@@ -94,6 +94,10 @@ pub const Sources = @import("core/Sources.zig");
 pub const animate = @import("core/animate.zig");
 /// The user's locale and their language's direction (`core/locale.zig`).
 pub const locale = @import("core/locale.zig");
+/// Translated strings from gettext `.mo` catalogs (#441).
+pub const gettext = @import("core/gettext.zig");
+/// CLDR's plural categories for a language (#441).
+pub const plural = @import("core/plural.zig");
 /// Draw commands (rects, borders, shadows, lines, images, paths, glyphs, clips): what widgets make and renderers draw.
 pub const DrawList = @import("render/DrawList.zig");
 /// Dirty rectangles: what changes between two draw lists (`damage.diff`),
@@ -383,6 +387,8 @@ test {
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
+    _ = @import("core/gettext.zig");
+    _ = @import("core/plural.zig");
     _ = @import("widgets/table.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
