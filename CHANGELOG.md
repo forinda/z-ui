@@ -10,6 +10,29 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-17
+
+### Added
+
+- **widgets:** split dividers in a quieter divider color, the theme's own ([#774](https://github.com/forinda/z-ui/pull/774))
+- **widgets:** export popupMenu, a menu the app opens itself ([#773](https://github.com/forinda/z-ui/pull/773))
+- **widgets:** a searchable combobox row in preferences groups ([#755](https://github.com/forinda/z-ui/pull/755))
+- **widgets:** the palette tells the highlighted item and opens on one ([#754](https://github.com/forinda/z-ui/pull/754))
+- **render:** images drawn through a transform, turned and sheared; PDF images placed exactly ([#761](https://github.com/forinda/z-ui/pull/761))
+- **atspi:** large texts read by screen readers through a window, the rest asked of the app ([#760](https://github.com/forinda/z-ui/pull/760))
+- **widgets:** dock layout panels detached into windows and docked back ([#759](https://github.com/forinda/z-ui/pull/759))
+- **widgets:** dock layouts of splits and tab stacks, tabs dragged to dock ([#758](https://github.com/forinda/z-ui/pull/758))
+- **widgets:** dock areas along the edges of the window ([#757](https://github.com/forinda/z-ui/pull/757))
+
+### Changed
+
+- **render:** a full window of text drawn on every core, each band reading only its own commands ([#756](https://github.com/forinda/z-ui/pull/756))
+
+### Fixed
+
+- **core:** large texts' edits from frames built again reach the frame shown; docs for the dock exports and semantics.Id
+- review of the v0.9.0 batch: dock homes, splits and focus, text windows read whole, edits sent once, image slivers and edges
+
 ## [0.8.0] - 2026-12-16
 
 ### Added
@@ -299,7 +322,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/forinda/z-ui/releases/tag/v0.9.0
 [0.8.0]: https://github.com/forinda/z-ui/releases/tag/v0.8.0
 [0.7.0]: https://github.com/forinda/z-ui/releases/tag/v0.7.0
 [0.6.0]: https://github.com/forinda/z-ui/releases/tag/v0.6.0
