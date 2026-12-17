@@ -298,10 +298,9 @@ fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) v
 /// The apps in examples/, by file name.
 /// test/indic's files `text/indic.zig`'s test reads.
 const indic_test_files = [_][]const u8{
-    "expected.txt",                  "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
-    "NotoSansGurmukhi-Regular.ttf",  "NotoSansGujarati-Regular.ttf",   "NotoSansOriya-Regular.ttf",
-    "NotoSansTamil-Regular.ttf",     "NotoSansTelugu-Regular.ttf",     "NotoSansKannada-Regular.ttf",
-    "NotoSansMalayalam-Regular.ttf",
+    "expected.txt",                 "corpus.txt",                   "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
+    "NotoSansGurmukhi-Regular.ttf", "NotoSansGujarati-Regular.ttf", "NotoSansOriya-Regular.ttf",      "NotoSansTamil-Regular.ttf",
+    "NotoSansTelugu-Regular.ttf",   "NotoSansKannada-Regular.ttf",  "NotoSansMalayalam-Regular.ttf",
 };
 
 const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup" };

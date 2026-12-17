@@ -442,14 +442,16 @@ pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
 }
 
 /// The glyph's outline's box (`glyphBox` without color).
-/// An instance's glyf glyph: the font's box grown a quarter em each way.
+/// An instance's glyph: the font's box grown a quarter em each way,
+/// which `outline` keeps its points inside.
 /// ponytail: an exact box means the glyph's deltas each time it's asked
 /// (damage areas, every frame); outlines move less than a quarter em
-/// past the font's box in real fonts.
+/// past the font's box in real fonts, and one that moves further is cut.
 fn outlineBox(f: *const Font, glyph: u16) ?Box {
-    if (!f.hasGlyf() and f.cff != null) return if (glyph < f.num_glyphs) f.bbox else null;
-    const d = f.glyphData(glyph) orelse return null;
-    if (f.varied and f.tables.gvar != null) {
+    const cff = !f.hasGlyf() and f.cff != null;
+    if (cff and glyph >= f.num_glyphs) return null;
+    const d = if (cff) "" else f.glyphData(glyph) orelse return null;
+    if (f.varied) {
         const q: i32 = f.units_per_em / 4;
         const grow = struct {
             fn by(v: i16, k: i32) i16 {
@@ -458,6 +460,7 @@ fn outlineBox(f: *const Font, glyph: u16) ?Box {
         }.by;
         return .{ .x_min = grow(f.bbox.x_min, -q), .y_min = grow(f.bbox.y_min, -q), .x_max = grow(f.bbox.x_max, q), .y_max = grow(f.bbox.y_max, q) };
     }
+    if (cff) return f.bbox;
     return .{
         .x_min = be(i16, d, 2) orelse return null,
         .y_min = be(i16, d, 4) orelse return null,
@@ -471,13 +474,62 @@ fn outlineBox(f: *const Font, glyph: u16) ?Box {
 /// `close` means "line back to the contour's start". Empty glyphs emit
 /// nothing. `gpa` holds one glyph's points while decoding.
 pub fn outline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
+    // An instance's points kept inside the box `glyphBox` gives for it,
+    // so damage areas hold whatever its deltas say.
+    if (f.varied) {
+        var kept: Clamped(@TypeOf(sink)) = .{ .sink = sink, .box = f.outlineBox(glyph) orelse return };
+        return f.outlineIn(gpa, glyph, &kept);
+    }
+    return f.outlineIn(gpa, glyph, sink);
+}
+
+fn outlineIn(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype) (Error || error{OutOfMemory})!void {
     if (!f.hasGlyf()) if (f.cff) |*c| {
         var pen: Quadratics(@TypeOf(sink)) = .{ .sink = sink };
         return c.outlineAt(glyph, &f.coords, &pen);
     };
-    var budget: u32 = max_components;
+    var budget: Budget = .{};
     try f.outlineAt(gpa, glyph, sink, .{}, 0, &budget);
 }
+
+/// A sink whose points are clamped into `box` (a quadratic's control
+/// point too: the curve stays in its hull, so in the box).
+fn Clamped(comptime S: type) type {
+    return struct {
+        sink: S,
+        box: Box,
+
+        fn at(c: *const @This(), p: Point) Point {
+            return .{
+                .x = std.math.clamp(p.x, @as(f32, @floatFromInt(c.box.x_min)), @as(f32, @floatFromInt(c.box.x_max))),
+                .y = std.math.clamp(p.y, @as(f32, @floatFromInt(c.box.y_min)), @as(f32, @floatFromInt(c.box.y_max))),
+            };
+        }
+        pub fn moveTo(c: *@This(), p: Point) void {
+            c.sink.moveTo(c.at(p));
+        }
+        pub fn lineTo(c: *@This(), p: Point) void {
+            c.sink.lineTo(c.at(p));
+        }
+        pub fn quadTo(c: *@This(), ctrl: Point, p: Point) void {
+            c.sink.quadTo(c.at(ctrl), c.at(p));
+        }
+        pub fn close(c: *@This()) void {
+            c.sink.close();
+        }
+        pub fn full(c: *const @This()) bool {
+            return sinkFull(c.sink);
+        }
+    };
+}
+
+/// One outline's work, shared by a composite's components: how many
+/// more it may name, and gvar's point deltas left (`variations.max_work`
+/// for the whole glyph, not for each component).
+const Budget = struct {
+    components: u32 = max_components,
+    work: usize = variations.max_work,
+};
 
 /// Affine map applied to a component: x' = xx*x + yx*y + dx,
 /// y' = xy*x + yy*y + dy.
@@ -507,10 +559,10 @@ const Transform = struct {
     }
 };
 
-fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, tr: Transform, depth: u32, budget: *u32) (Error || error{OutOfMemory})!void {
+fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, tr: Transform, depth: u32, budget: *Budget) (Error || error{OutOfMemory})!void {
     const d = f.glyphData(glyph) orelse return;
     const contours = be(i16, d, 0) orelse return error.InvalidFont;
-    if (contours >= 0) return f.simpleOutline(gpa, glyph, d, @intCast(contours), sink, tr);
+    if (contours >= 0) return f.simpleOutline(gpa, glyph, d, @intCast(contours), sink, tr, &budget.work);
 
     // Composite: a list of other glyphs, each with an offset and maybe a
     // scale or 2x2 matrix.
@@ -533,7 +585,7 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
         const orig = try gpa.alloc([2]f32, moved.len);
         defer gpa.free(orig);
         @memset(orig, .{ 0, 0 });
-        try variations.glyphDeltas(gpa, gv, &f.coords, glyph, orig, null, moved);
+        try variations.glyphDeltasWithin(gpa, gv, &f.coords, glyph, orig, null, moved, &budget.work);
     };
     var k: usize = 0;
     var off: usize = 10;
@@ -572,8 +624,8 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
             c.yy = try f2dot14(d, off + 6);
             off += 8;
         }
-        if (budget.* == 0 or full(sink)) return error.InvalidFont;
-        budget.* -= 1;
+        if (budget.components == 0 or sinkFull(sink)) return error.InvalidFont;
+        budget.components -= 1;
         try f.outlineAt(gpa, child, sink, c.then(tr), depth + 1, budget);
         if (flags & 0x0020 == 0) break; // no more components
     }
@@ -581,14 +633,14 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
 
 /// Whether `sink` says it can take no more (a sink with a budget has
 /// `full`): a composite stops there instead of decoding the rest.
-fn full(sink: anytype) bool {
+fn sinkFull(sink: anytype) bool {
     const T = @typeInfo(@TypeOf(sink)).pointer.child;
     return if (@hasDecl(T, "full")) sink.full() else false;
 }
 
 const GlyphPoint = struct { x: f32, y: f32, on: bool };
 
-fn simpleOutline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, d: []const u8, contours: usize, sink: anytype, tr: Transform) (Error || error{OutOfMemory})!void {
+fn simpleOutline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, d: []const u8, contours: usize, sink: anytype, tr: Transform, work: *usize) (Error || error{OutOfMemory})!void {
     if (contours == 0) return;
     const ends_at = 10;
     const n_points = @as(usize, be(u16, d, ends_at + 2 * (contours - 1)) orelse return error.InvalidFont) + 1;
@@ -650,7 +702,7 @@ fn simpleOutline(f: *const Font, gpa: std.mem.Allocator, glyph: u16, d: []const 
         for (orig[0..n_points], pts) |*o, p| o.* = .{ p.x, p.y };
         @memset(orig[n_points..], .{ 0, 0 });
         @memset(moved, .{ 0, 0 });
-        variations.glyphDeltas(gpa, gv, &f.coords, glyph, orig, ends, moved) catch |err| switch (err) {
+        variations.glyphDeltasWithin(gpa, gv, &f.coords, glyph, orig, ends, moved, work) catch |err| switch (err) {
             error.InvalidFont => return error.InvalidFont,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -1369,4 +1421,58 @@ test "a composite stops at a sink that's full: its later components aren't decod
     var sink: Counting = .{};
     try testing.expectError(error.InvalidFont, f.outline(testing.allocator, 3, &sink));
     try testing.expectEqual(5, sink.calls); // the first square, not the second
+}
+
+test "an instance's composite shares one gvar work budget across its components" {
+    const data = try test_font.variableFont(testing.allocator);
+    defer testing.allocator.free(data);
+    const f = Font.parse(data) catch unreachable;
+    const bold = f.instance(&.{.{ .tag = "wght".*, .value = 900 }});
+    // Glyph 3's own tuple (1 axis + 6 points) and each square's (1 + 8):
+    // 25 in all, past 20; no one call is.
+    const Null = struct {
+        pub fn moveTo(_: *@This(), _: Point) void {}
+        pub fn lineTo(_: *@This(), _: Point) void {}
+        pub fn quadTo(_: *@This(), _: Point, _: Point) void {}
+        pub fn close(_: *@This()) void {}
+    };
+    var sink: Null = .{};
+    var budget: Budget = .{ .work = 20 };
+    try testing.expectError(error.InvalidFont, bold.outlineAt(testing.allocator, 3, &sink, .{}, 0, &budget));
+    budget = .{ .work = 25 };
+    try bold.outlineAt(testing.allocator, 3, &sink, .{}, 0, &budget);
+    try testing.expectEqual(0, budget.work);
+}
+
+test "an instance's outline stays inside the box damage takes for it, whatever its deltas" {
+    const gpa = testing.allocator;
+    const fvar = try test_font.fvarTable(gpa, &.{.{ "wght", 100, 400, 900 }});
+    defer gpa.free(fvar);
+    // Glyph 1's right edge 30000 units further at wght 900.
+    const gvar = try test_font.gvarTable(gpa, 1, &.{}, &.{
+        &.{},
+        &.{.{ .peak = &.{16384}, .xs = &.{ 0, 30000, 30000, 0, 0, 0, 0, 0 }, .ys = &.{ 0, 0, 0, 0, 0, 0, 0, 0 } }},
+    });
+    defer gpa.free(gvar);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "fvar", .data = fvar }, .{ .tag = "gvar", .data = gvar } } };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const bold = f.instance(&.{.{ .tag = "wght".*, .value = 900 }});
+    const box = bold.glyphBox(1).?;
+    const Max = struct {
+        x: f32 = -std.math.inf(f32),
+        pub fn moveTo(s: *@This(), p: Point) void {
+            s.x = @max(s.x, p.x);
+        }
+        pub fn lineTo(s: *@This(), p: Point) void {
+            s.x = @max(s.x, p.x);
+        }
+        pub fn quadTo(s: *@This(), c: Point, p: Point) void {
+            s.x = @max(s.x, @max(c.x, p.x));
+        }
+        pub fn close(_: *@This()) void {}
+    };
+    var m: Max = .{};
+    try bold.outline(gpa, 1, &m);
+    try testing.expect(m.x <= @as(f32, @floatFromInt(box.x_max)));
 }

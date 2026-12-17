@@ -445,7 +445,9 @@ test "syllables never pass the limit, whatever the text" {
 // HarfBuzz's output for test/indic/corpus.txt (expected.txt: glyph,
 // cluster, advance, x and y offset per glyph), compared with zui's run
 // of the same text in the same Noto font. The fonts and data are read
-// from the repo at test time, kept out of zui's package.
+// from the repo at test time, kept out of zui's package. Each record's
+// script and text must be the corpus line's, and the files as long as
+// each other and not empty: a cut or emptied file fails.
 test "Indic text shaped as HarfBuzz shapes it: nine scripts, Noto fonts" {
     const run = @import("run.zig");
     const Font = @import("../font/Font.zig");
@@ -455,6 +457,10 @@ test "Indic text shaped as HarfBuzz shapes it: nine scripts, Noto fonts" {
     defer dir.close(io);
     const expected = try dir.readFileAlloc(io, "expected.txt", gpa, .limited(1 << 20));
     defer gpa.free(expected);
+    const corpus = try dir.readFileAlloc(io, "corpus.txt", gpa, .limited(1 << 20));
+    defer gpa.free(corpus);
+    var inputs = std.mem.splitScalar(u8, corpus, '\n');
+    var records: usize = 0;
     const names = [_]struct { []const u8, []const u8 }{
         .{ "deva", "Devanagari" }, .{ "beng", "Bengali" }, .{ "guru", "Gurmukhi" },
         .{ "gujr", "Gujarati" },   .{ "orya", "Oriya" },   .{ "taml", "Tamil" },
@@ -471,6 +477,14 @@ test "Indic text shaped as HarfBuzz shapes it: nine scripts, Noto fonts" {
         const tag = fields.next().?;
         const text = fields.next().?;
         const want = fields.next().?;
+        // The corpus line this record is for: same script, same text.
+        const input = while (inputs.next()) |l| {
+            if (l.len > 0) break l;
+        } else return error.CorpusEndedEarly;
+        var input_fields = std.mem.splitScalar(u8, input, '\t');
+        try testing.expectEqualStrings(input_fields.next().?, tag);
+        try testing.expectEqualStrings(input_fields.next() orelse "", text);
+        records += 1;
         const k = for (names, 0..) |n, i| {
             if (std.mem.eql(u8, n[0], tag)) break i;
         } else unreachable;
@@ -496,6 +510,8 @@ test "Indic text shaped as HarfBuzz shapes it: nine scripts, Noto fonts" {
             std.debug.print("{s} {s}\n  want {s}\n  got  {s}\n", .{ tag, text, want, w.buffered() });
         }
     }
+    while (inputs.next()) |l| if (l.len > 0) return error.ExpectedEndedEarly;
+    try testing.expect(records > 0);
     try testing.expectEqual(0, failed);
 }
 
@@ -602,4 +618,31 @@ fn hostileShapeNs(gpa: std.mem.Allocator, io: std.Io, f: *const @import("../font
         best = @min(best, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
     }
     return best;
+}
+
+test "Indic: a broken cluster of the longest syllable still reorders around its dotted circle" {
+    const run = @import("run.zig");
+    const Font = @import("../font/Font.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "test/indic", .{});
+    defer dir.close(io);
+    const data = try dir.readFileAlloc(io, "NotoSansDevanagari-Regular.ttf", gpa, .limited(1 << 20));
+    defer gpa.free(data);
+    const f = try Font.parse(data);
+    const faces = [_]@import("measure.zig").Face{.{ .font = &f, .id = 0 }};
+    // Vowel signs with no base: a circle goes in; U+093F (a pre-base
+    // matra) sorts before it, with 61 U+093E before it or 62.
+    var first: [2]u16 = undefined;
+    for ([_]usize{ 61, 62 }, 0..) |n, k| {
+        var buf: [3 * 64]u8 = undefined;
+        var len: usize = 0;
+        for (0..n) |_| len += std.unicode.utf8Encode(0x093E, buf[len..]) catch unreachable;
+        len += std.unicode.utf8Encode(0x093F, buf[len..]) catch unreachable;
+        const r = try run.shape(gpa, &faces, buf[0..len], 16, null);
+        defer gpa.free(r.glyphs);
+        first[k] = r.glyphs[0].glyph;
+    }
+    try testing.expect(first[0] != f.glyphIndex(0x25CC));
+    try testing.expectEqual(first[0], first[1]);
 }

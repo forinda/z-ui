@@ -129,7 +129,12 @@ pub fn apply(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
 }
 
 /// What applies besides a stage's own features.
-pub const StageOptions = struct { ligatures: bool = true };
+pub const StageOptions = struct {
+    ligatures: bool = true,
+    /// The language system's required feature with the first stage: off
+    /// for a shaper's later calls, as HarfBuzz applies it once.
+    required: bool = true,
+};
 
 /// Applies `stages` of `f`'s substitutions for `script` to `items`, in
 /// order: a shaper's own (font/indic.zig). The first stage also applies
@@ -196,7 +201,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
     var ends: [max_stages]usize = undefined;
     var used: usize = 0;
     for (stages[0..@min(stages.len, max_stages)], 0..) |stage, k| {
-        used += stageLookups(table, script, stage, opts, k == 0, wanted[used..]);
+        used += stageLookups(table, script, stage, opts, k == 0 and opts.required, wanted[used..]);
         ends[k] = used;
     }
     const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
@@ -258,6 +263,25 @@ pub const Stage = struct {
 
 /// A feature applied only at glyphs with `bit` in their `Item.mask`.
 pub const Masked = struct { tag: [4]u8, bit: u16 };
+
+/// Whether `tag`'s lookups would apply to exactly `glyphs`, with no
+/// context around them (HarfBuzz's would_substitute): a single, multiple
+/// or alternate substitution to one glyph, a ligature of all of them, a
+/// context whose input is all of them. Nothing is changed.
+pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8, tag: [4]u8, glyphs: []const u16) error{OutOfMemory}!bool {
+    const table = f.tables.gsub orelse return false;
+    if (glyphs.len == 0) return false;
+    const list = sub(table, 0, be(u16, table, 8) orelse return false) orelse return false;
+    var buf: std.ArrayList(Item) = .empty;
+    defer buf.deinit(gpa);
+    for (glyphs) |g| try buf.append(gpa, .{ .glyph = g, .byte = 0 });
+    var lookups: [max_lookups]u16 = undefined;
+    for (otl.featureLookups(table, script, &.{tag}, false, &lookups)) |index| {
+        var c: Ctx = .{ .gpa = gpa, .list = list, .gdef = .init(f.tables.gdef), .items = &buf, .max_len = buf.items.len, .budget = 4096, .probe = true };
+        if (try c.applyAt(index, 0, 0) != null) return true;
+    }
+    return false;
+}
 
 /// Puts `items[start..end]` in one cluster, the least of theirs, and
 /// with them the glyphs either side sharing a cluster with the range's
@@ -329,6 +353,9 @@ const Ctx = struct {
     mask: u16 = 0,
     /// Matching stops at a change of `Item.syllable`.
     per_syllable: bool = false,
+    /// `wouldApply`: report whether a lookup matches the whole buffer,
+    /// changing nothing.
+    probe: bool = false,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -388,6 +415,10 @@ const Ctx = struct {
         for (0..lookup.count) |s| {
             if (!c.spend(1)) return null;
             const kind, const st = lookup.subtable(s, 7) orelse continue;
+            if (c.probe and kind != 5 and kind != 6) {
+                if (c.wouldMatch(kind, st)) return c.glyphs().len;
+                continue;
+            }
             const done = switch (kind) {
                 1 => c.single(st, i),
                 2 => try c.multiple(st, i),
@@ -400,6 +431,30 @@ const Ctx = struct {
             if (done) |n| return n;
         }
         return null;
+    }
+
+    /// HarfBuzz's would_apply for a lookup type acting on one glyph or
+    /// one ligature: the buffer is exactly what it takes.
+    fn wouldMatch(c: *Ctx, kind: u16, st: []const u8) bool {
+        const g = c.glyphs();
+        const cov = sub(st, 0, be(u16, st, 2) orelse return false) orelse return false;
+        const k = otl.coverageIndex(cov, g[0].glyph) orelse return false;
+        switch (kind) {
+            1, 2, 3, 8 => return g.len == 1,
+            4 => {
+                if (be(u16, st, 0) != 1 or k >= (be(u16, st, 4) orelse return false)) return false;
+                const set = sub(st, 0, be(u16, st, 6 + 2 * @as(usize, k)) orelse return false) orelse return false;
+                for (0..be(u16, set, 0) orelse return false) |l| {
+                    const lig = sub(set, 0, be(u16, set, 2 + 2 * l) orelse return false) orelse continue;
+                    if ((be(u16, lig, 2) orelse continue) != g.len) continue;
+                    for (g[1..], 0..) |it, p| {
+                        if (be(u16, lig, 4 + 2 * p) != it.glyph) break;
+                    } else return true;
+                }
+                return false;
+            },
+            else => return false,
+        }
     }
 
     fn single(c: *Ctx, st: []const u8, i: usize) ?usize {
@@ -461,7 +516,10 @@ const Ctx = struct {
                     ok = false;
                     break;
                 };
-                if (c.glyphs()[at[p]].glyph != want or (c.form != .none and c.glyphs()[at[p]].form != c.form)) {
+                // Every component as the first: of the stage's form, with
+                // its feature's bit (HarfBuzz matches with the lookup's mask).
+                const g = c.glyphs()[at[p]];
+                if (g.glyph != want or (c.form != .none and g.form != c.form) or (c.mask != 0 and g.mask & c.mask == 0)) {
                     ok = false;
                     break;
                 }
@@ -1220,4 +1278,55 @@ test "a merge within one cluster costs its range, not the run around it" {
         took.* = start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds;
     }
     try testing.expect(ns[1] < 3 * ns[0] + std.time.ns_per_ms);
+}
+
+test "a masked feature's ligature takes only components with its bit; the required feature only when asked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubScripts(gpa, &.{.{ .tag = "dev2", .features = &.{0}, .required = 1 }}, &.{
+        .{ .tag = "half", .lookups = &.{0} },
+        .{ .tag = "zzzz", .lookups = &.{1} },
+    }, &.{
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 9, .components = &.{ 2, 3 } }}})} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{7}, 1)} },
+    }), null);
+    const script: []const [4]u8 = &.{"dev2".*};
+    const stage = [_]Stage{.{ .tags = &.{}, .masked = &.{.{ .tag = "half".*, .bit = 1 }} }};
+    var items: std.ArrayList(Item) = .empty;
+    // The third glyph without the bit: no ligature.
+    for ([_]u16{ 1, 2, 3 }, [_]u16{ 1, 1, 0 }, 0..) |g, m, k| try items.append(gpa, .{ .glyph = g, .byte = @intCast(k), .mask = m });
+    try applyStagesWith(gpa, &f, &items, script, &stage, .{ .required = false });
+    try testing.expectEqual(3, items.items.len);
+    // All three with it: one.
+    items.items[2].mask = 1;
+    try applyStagesWith(gpa, &f, &items, script, &stage, .{ .required = false });
+    try testing.expectEqual(1, items.items.len);
+    // The required feature: not with `required` off, then once.
+    items.clearRetainingCapacity();
+    try items.append(gpa, .{ .glyph = 7, .byte = 0 });
+    try applyStagesWith(gpa, &f, &items, script, &stage, .{ .required = false });
+    try testing.expectEqual(7, items.items[0].glyph);
+    try applyStagesWith(gpa, &f, &items, script, &stage, .{});
+    try testing.expectEqual(8, items.items[0].glyph);
+}
+
+test "wouldApply: a single substitution only to one glyph, a ligature only to all its components" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{
+        .{ .tag = "blwf", .lookups = &.{0} },
+        .{ .tag = "pstf", .lookups = &.{1} },
+    }, &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{5}, 1)} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 9, .components = &.{2} }}})} },
+    }), null);
+    const script: []const [4]u8 = &.{"dev2".*};
+    try testing.expect(try wouldApply(gpa, &f, script, "blwf".*, &.{5}));
+    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 5, 2 }));
+    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 2, 5 }));
+    try testing.expect(try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2 }));
+    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2, 2 }));
+    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{1}));
 }

@@ -188,6 +188,7 @@ const Ctx = struct {
                 if (clip) |outer| {
                     const p: path.Path = .{ .segments = outer.segs, .paint = .{ .solid = .{ .r = 0, .g = 0, .b = 0 } }, .transform = outer.t };
                     const box = path.bounds(p) orelse return;
+                    try c.charge(outer.segs.len);
                     try c.list.add(c.a, .{ .push_group = .{ .rect = grown(box), .clip = p } });
                     try c.paint(child, t, inner, depth + 1);
                     try c.list.add(c.a, .pop_group);
@@ -256,6 +257,7 @@ const Ctx = struct {
     /// to pixels). Nothing without a clip: a fill is unbounded.
     fn fill(c: *Ctx, p: path.Paint, t: path.Transform, clip: ?Clip) Error!void {
         const cl = clip orelse return;
+        try c.charge(cl.segs.len);
         var fill_paint = p;
         // Gradient points: paint space, through pixels, into the outline's.
         const into = t.then(cl.t.inverse() orelse return);
@@ -267,8 +269,17 @@ const Ctx = struct {
         try c.list.add(c.a, .{ .path = .{ .segments = cl.segs, .paint = fill_paint, .transform = cl.t } });
     }
 
+    /// `n` more segments painted, within `max_segments`.
+    fn charge(c: *Ctx, n: usize) Error!void {
+        c.segments += n;
+        if (c.segments > max_segments) return error.InvalidFont;
+    }
+
     fn linear(c: *Ctx, line: Line, p: [6]f32, t: path.Transform, clip: ?Clip) Error!void {
         if (line.stops.len == 0) return;
+        // p0, p1 and p2 on one line (p1 or p2 on p0 too): no gradient,
+        // nothing painted, as COLR says.
+        if ((p[2] - p[0]) * (p[5] - p[1]) - (p[3] - p[1]) * (p[4] - p[0]) == 0) return;
         if (line.stops.len == 1) return c.fill(.{ .solid = line.stops[0].color }, t, clip);
         // The gradient runs from p0 toward p1, along the normal of p0p2.
         var p1: path.Point = .{ .x = p[2], .y = p[3] };
@@ -297,6 +308,8 @@ const Ctx = struct {
 
     fn radial(c: *Ctx, line: Line, c0_in: [3]f32, c1_in: [3]f32, t: path.Transform, clip: ?Clip) Error!void {
         if (line.stops.len == 0) return;
+        // Identical circles (two radii of 0 among them): nothing painted.
+        if (std.meta.eql(c0_in, c1_in) or (c0_in[2] == 0 and c1_in[2] == 0)) return;
         if (line.stops.len == 1) return c.fill(.{ .solid = line.stops[0].color }, t, clip);
         var c0 = c0_in;
         var c1 = c1_in;
@@ -681,4 +694,26 @@ test "an outline is cut off as it passes the segment budget, before it is all re
     for (0..1000) |_| sink.lineTo(.{ .x = 1, .y = 2 });
     try testing.expect(sink.over);
     try testing.expectEqual(10, sink.segs.items.len);
+}
+
+test "degenerate gradients paint nothing, one stop or many; every fill counts its outline's segments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const two = &[_]test_font.ColorStop{ .{ .offset = 0, .palette = 0 }, .{ .offset = 1, .palette = 1 } };
+    const one = &[_]test_font.ColorStop{.{ .offset = 0, .palette = 0 }};
+    for ([_][]const test_font.ColorStop{ two, one }) |stops| {
+        // p0 = p2: no direction to run across.
+        const lin: test_font.Paint = .{ .linear = .{ .stops = stops, .p = .{ 0, 0, 100, 0, 0, 0 } } };
+        try testing.expectEqual(0, (try drawOne(a, .{ .glyph = .{ .glyph = 1, .paint = &lin } }, &.{})).commands.items.len);
+        // Two identical circles.
+        const rad: test_font.Paint = .{ .radial = .{ .stops = stops, .c0 = .{ 50, 50 }, .r0 = 50, .c1 = .{ 50, 50 }, .r1 = 50 } };
+        try testing.expectEqual(0, (try drawOne(a, .{ .glyph = .{ .glyph = 1, .paint = &rad } }, &.{})).commands.items.len);
+    }
+    // A fill past the segment budget is refused before it's added.
+    var list: DrawList = .{};
+    var c: Ctx = .{ .a = a, .f = undefined, .colr = &.{}, .fg = .{ .r = 0, .g = 0, .b = 0 }, .list = &list, .segments = max_segments };
+    const segs = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 1, .y = 0 } }, .close };
+    try testing.expectError(error.InvalidFont, c.fill(.{ .solid = .{ .r = 0, .g = 0, .b = 0 } }, .identity, .{ .segs = &segs, .t = .identity }));
+    try testing.expectEqual(0, list.commands.items.len);
 }

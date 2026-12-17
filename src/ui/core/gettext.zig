@@ -81,9 +81,11 @@ pub const Plural = struct {
         break :blk p;
     };
 
-    /// Parses `Plural-Forms`' value: "nplurals=2; plural=(n != 1);".
-    /// Null when it isn't one: a count outside 1..`max_plurals`, an
-    /// expression that isn't gettext's C, or one past the budgets.
+    /// Parses `Plural-Forms`' value: "nplurals=2; plural=(n != 1);",
+    /// the two fields in either order, as gettext finds them. Null when
+    /// it isn't one: a count outside 1..`max_plurals` or not ending at
+    /// its `;`, an expression that isn't gettext's C, or one past the
+    /// budgets.
     pub fn parse(text: []const u8) ?Plural {
         const count_at = std.mem.indexOf(u8, text, "nplurals") orelse return null;
         var count_text = std.mem.trimStart(u8, text[count_at + "nplurals".len ..], " \t");
@@ -92,7 +94,10 @@ pub const Plural = struct {
         const digits = std.mem.indexOfNone(u8, count_text, "0123456789") orelse count_text.len;
         const count = std.fmt.parseInt(u32, count_text[0..digits], 10) catch return null;
         if (count < 1 or count > max_plurals) return null;
-        const rule_at = std.mem.indexOfPos(u8, text, count_at, "plural=") orelse return null;
+        const after = std.mem.trimStart(u8, count_text[digits..], " \t");
+        if (after.len > 0 and after[0] != ';' and after[0] != '\n') return null;
+        // "plural=" can't be inside "nplurals=": the "s" comes first.
+        const rule_at = std.mem.indexOf(u8, text, "plural=") orelse return null;
         var rest = text[rule_at + "plural=".len ..];
         rest = rest[0 .. std.mem.indexOfAny(u8, rest, ";\n") orelse rest.len];
         var p: Parser = .{ .text = rest, .plural = .{ .count = count } };
@@ -247,7 +252,18 @@ const Parser = struct {
     }
 };
 
-/// A `.mo` catalog over bytes it borrows (they must outlive it).
+/// Where header field `name` starts a line of `header`, if it does.
+fn fieldAt(header: []const u8, name: []const u8) ?usize {
+    if (std.mem.startsWith(u8, header, name)) return 0;
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, header, from, name)) |at| : (from = at + 1) {
+        if (header[at - 1] == '\n') return at;
+    }
+    return null;
+}
+
+/// A `.mo` catalog over bytes it borrows: they must outlive it and stay
+/// unchanged, as its translations are slices of them.
 pub const Catalog = struct {
     bytes: []const u8 = "",
     count: u32 = 0,
@@ -281,9 +297,8 @@ pub const Catalog = struct {
         var scanned: u64 = 0;
         for (0..c.count) |i| {
             for ([_]u32{ c.originals, c.translations }) |t| {
-                const len = c.word(t + 8 * i);
-                const at = c.word(t + 8 * i + 4);
-                if (@as(u64, at) + len >= bytes.len or bytes[at + len] != 0) return error.Malformed;
+                const end = @as(u64, c.word(t + 8 * i + 4)) + c.word(t + 8 * i);
+                if (end >= bytes.len or bytes[@intCast(end)] != 0) return error.Malformed;
             }
             scanned += c.word(c.originals + 8 * i);
             if (scanned > bytes.len) return error.Malformed;
@@ -294,7 +309,7 @@ pub const Catalog = struct {
         // The header: the empty original's translation, first when sorted.
         if (c.count > 0 and c.string(c.originals, 0).len == 0) {
             const header = c.string(c.translations, 0);
-            if (std.mem.indexOf(u8, header, "Plural-Forms:")) |at| {
+            if (fieldAt(header, "Plural-Forms:")) |at| {
                 const line = header[at + "Plural-Forms:".len ..];
                 c.plural = Plural.parse(line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len]) orelse blk: {
                     log.info("gettext: a catalog's plural rule isn't one: English's kept", .{});
@@ -421,8 +436,11 @@ pub fn fallbacks(l: locale.Locale, out: *Names) []const []const u8 {
 /// A catalog `load` read, with its bytes.
 pub const Loaded = struct {
     catalog: Catalog,
-    bytes: []u8,
+    /// What `catalog` borrows: read-only.
+    bytes: []const u8,
 
+    /// Frees the bytes: the catalog, and every translation it gave, are
+    /// gone with them.
     pub fn deinit(l: *Loaded, gpa: std.mem.Allocator) void {
         gpa.free(l.bytes);
         l.* = undefined;
@@ -719,4 +737,22 @@ test "overlapping originals refused: their scans bounded by the file's size" {
         std.mem.writeInt(u32, bytes[t + 4 ..][0..4], empty, .little);
     }
     try testing.expectError(error.Malformed, Catalog.parse(&bytes));
+}
+
+test "Plural-Forms as gettext reads it: the count ends at its field, either order, the field at a line's start" {
+    try testing.expectEqual(null, Plural.parse("nplurals=2oops; plural=0;"));
+    try testing.expect(Plural.parse("nplurals=2 ; plural=(n > 1);") != null);
+    // plural= first: French, the first form at 0.
+    const fr = Plural.parse("plural=(n > 1); nplurals=2;").?;
+    try testing.expectEqual(2, fr.count);
+    try testing.expectEqual(0, fr.form(0));
+    try testing.expectEqual(1, fr.form(2));
+    // Another field naming Plural-Forms: before the real one.
+    const mo = try buildMo(testing.allocator, &.{
+        .{ "", "X-Notes: see Plural-Forms: below\nPlural-Forms: nplurals=2; plural=(n > 1);\n" },
+        .{ "a file\x00files", "un fichier\x00des fichiers" },
+    }, false);
+    defer testing.allocator.free(mo);
+    const c = try Catalog.parse(mo);
+    try testing.expectEqualStrings("un fichier", c.trn("a file", "files", 0));
 }

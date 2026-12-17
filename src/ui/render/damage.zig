@@ -378,7 +378,8 @@ fn glyphBounds(font: u16, glyph: u16, size: f32, x: f32, y: f32, synthetic: Font
         const drawn = @round(size * 64) / 64;
         // A bitmap glyph: the image of the strike drawn at that size, as
         // the glyph cache places it, in pixels, plus one each way.
-        if (f.colorLayers(glyph) == null) if (f.colorBitmap(glyph, drawn)) |b| {
+        // (The glyph cache draws a COLR glyph before its image: so here.)
+        if (!f.colorPaint(glyph) and f.colorLayers(glyph) == null) if (f.colorBitmap(glyph, drawn)) |b| {
             const r = bitmapRect(b, drawn, x);
             return .around(.{ .x = r.x - 1, .y = y + r.y - 1, .w = r.w + 2, .h = r.h + 2 });
         };
@@ -885,4 +886,42 @@ test "a group's rect clips at whole pixels, as the renderer rounds it" {
     try testing.expect(try renderedAt(&before, 1) != try renderedAt(&after, 1));
     const r = diff(&before, &after, test_screen, &.{}) orelse return error.NoDamage;
     try testing.expectEqual(Area{ .x0 = 1, .y0 = 0, .x1 = 8, .y1 = 10 }, r.bounds().?);
+}
+
+test "a glyph with a COLRv1 paint and a CBDT image: its bounds are the paint's, as drawn" {
+    const gpa = testing.allocator;
+    const GlyphCache = @import("../font/GlyphCache.zig");
+    const tf = @import("../font/test_font.zig");
+    const red: tf.Paint = .{ .solid = .{ .palette = 0 } };
+    const square: tf.Paint = .{ .glyph = .{ .glyph = 1, .paint = &red } };
+    // Glyph 3: the square nearly twice as big, and a 1 px image at 16 ppem.
+    const colr = try tf.colrV1Table(gpa, &.{.{ .glyph = 3, .paint = .{ .scale = .{ .sx = 1.9, .sy = 1.9, .paint = &square } }, .clip = .{ 0, 0, 190, 190 } }}, &.{});
+    defer gpa.free(colr);
+    const cpal = try tf.cpalTable(gpa, 1, &.{.{ 255, 0, 0, 255 }});
+    defer gpa.free(cpal);
+    var px: [1]u32 = @splat(0xff00ff00);
+    const png = try @import("png.zig").encode(gpa, .{ .pixels = &px, .width = 1, .height = 1, .stride = 1 });
+    defer gpa.free(png);
+    const b = try tf.bitmapTables(gpa, 16, 3, &.{.{ .width = 1, .height = 1, .bearing_y = 1, .advance = 1, .png = png }}, .offsets32, false);
+    defer gpa.free(b.cblc);
+    defer gpa.free(b.cbdt);
+    var t: tf.TestFont = .{ .extra = &.{
+        .{ .tag = "COLR", .data = colr },   .{ .tag = "CPAL", .data = cpal },
+        .{ .tag = "CBLC", .data = b.cblc }, .{ .tag = "CBDT", .data = b.cbdt },
+    } };
+    defer t.deinit();
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(try t.build(true)));
+    for ([_]f32{ 8, 20, 41 }) |size| {
+        const p = (try cache.getPainted(id, 3, size, 10, .{}, white)).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .glyph = 3, .size = size, .x = 10, .y = 60, .color = white } }, cache.fonts.items).?;
+        const top: i32 = 60 - p.mask.top;
+        for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
+            if (p.mask.color.?[row * p.mask.width + col] == 0) continue;
+            const x = p.x + @as(i32, @intCast(col));
+            const y = top + @as(i32, @intCast(row));
+            try testing.expect(x >= area.x0 and x < area.x1 and y >= area.y0 and y < area.y1);
+        };
+    }
 }

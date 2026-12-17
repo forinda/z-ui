@@ -64,6 +64,8 @@ pub const Axis = struct {
 /// A value for one axis, in user units (wght 700).
 pub const Setting = struct { tag: [4]u8, value: f32 };
 
+/// `InvalidFont`: variation data that is malformed or past its work
+/// budget; `OutOfMemory`: an allocation failed.
 pub const Error = error{ InvalidFont, OutOfMemory };
 
 /// How many axes `fvar` lists (0 when it's malformed).
@@ -141,7 +143,7 @@ fn mapSegments(p: []const u8, v: i16) ?i16 {
     for (0..n) |k| {
         const from = be(i16, p, 4 * k).?;
         const to = be(i16, p, 4 * k + 2).?;
-        if (k > 0 and from < be(i16, p, 4 * (k - 1)).?) return null;
+        if (k > 0 and from <= be(i16, p, 4 * (k - 1)).?) return null;
         inline for (.{ -16384, 0, 16384 }, 0..) |want, j| if (from == want and to == want) {
             has[j] = true;
         };
@@ -329,6 +331,13 @@ pub fn metricDelta(mvar: []const u8, coords: *const Coords, tag: *const [4]u8) f
 /// without `ends` (composites) they get none. Nothing for a glyph
 /// without variations, or a table for another number of axes.
 pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coords, glyph: u16, orig: []const [2]f32, ends: ?[]const u16, out: [][2]f32) Error!void {
+    var left: usize = max_work;
+    return glyphDeltasWithin(gpa, gvar, coords, glyph, orig, ends, out, &left);
+}
+
+/// `glyphDeltas` taking its work from `left`, shared by several calls
+/// (a composite's components): `InvalidFont` once it runs out.
+pub fn glyphDeltasWithin(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coords, glyph: u16, orig: []const [2]f32, ends: ?[]const u16, out: [][2]f32, left: *usize) Error!void {
     std.debug.assert(orig.len == out.len);
     const g = glyphData(gvar, glyph) orelse return;
     if (g.len == 0) return;
@@ -349,10 +358,10 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
     defer gpa.free(buf);
     const touched = try gpa.alloc(bool, n);
     defer gpa.free(touched);
-    const xs = try gpa.alloc(f32, @max(n, 1));
-    defer gpa.free(xs);
+    // Grown to a tuple's entries: a point may be named more than once.
+    var xs: std.ArrayList(f32) = .empty;
+    defer xs.deinit(gpa);
     var h: usize = 4;
-    var work: usize = 0;
     for (0..count) |_| {
         const size = be(u16, g, h) orelse return error.InvalidFont;
         const idx = be(u16, g, h + 2) orelse return error.InvalidFont;
@@ -375,8 +384,8 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
         defer p = data_end;
         // Each tuple's axes count too: a shared peak over thousands of
         // axes costs nothing to name again.
-        work += axes;
-        if (work > max_work) return error.InvalidFont;
+        if (axes > left.*) return error.InvalidFont;
+        left.* -= axes;
         var scalar: f32 = 1;
         for (0..axes) |a| {
             const peak = be(i16, peaks, peak_at + 2 * a).?;
@@ -387,31 +396,32 @@ pub fn glyphDeltas(gpa: std.mem.Allocator, gvar: []const u8, coords: *const Coor
                 axisScalar(coord, @min(0, peak), peak, @max(0, peak));
         }
         if (scalar == 0) continue;
-        work += n;
-        if (work > max_work) return error.InvalidFont;
         const d = ser[0..data_end];
         var q = p;
         own.clearRetainingCapacity();
         const all = if (idx & 0x2000 != 0) try readPoints(gpa, d, &q, &own) else shared_all;
         const pts = if (idx & 0x2000 != 0) own.items else shared.items;
         const m = if (all) n else pts.len;
-        if (m > xs.len) return error.InvalidFont;
-        try readDeltas(d, &q, xs[0..m]);
+        if (@max(n, m) > left.*) return error.InvalidFont;
+        left.* -= @max(n, m);
+        try xs.resize(gpa, m);
+        try readDeltas(d, &q, xs.items);
         if (all) {
-            for (out, xs[0..m]) |*o, x| o[0] += scalar * x;
-            try readDeltas(d, &q, xs[0..m]);
-            for (out, xs[0..m]) |*o, y| o[1] += scalar * y;
+            for (out, xs.items) |*o, x| o[0] += scalar * x;
+            try readDeltas(d, &q, xs.items);
+            for (out, xs.items) |*o, y| o[1] += scalar * y;
             continue;
         }
         @memset(buf, .{ 0, 0 });
         @memset(touched, false);
-        for (pts, xs[0..m]) |pt, x| if (pt < n) {
-            buf[pt][0] = x;
+        // A point named twice adds both (OpenType: deltas accumulate).
+        for (pts, xs.items) |pt, x| if (pt < n) {
+            buf[pt][0] += x;
             touched[pt] = true;
         };
-        try readDeltas(d, &q, xs[0..m]);
-        for (pts, xs[0..m]) |pt, y| if (pt < n) {
-            buf[pt][1] = y;
+        try readDeltas(d, &q, xs.items);
+        for (pts, xs.items) |pt, y| if (pt < n) {
+            buf[pt][1] += y;
         };
         if (ends) |e| infer(orig, buf, touched, e);
         for (out, buf) |*o, b| {
@@ -793,4 +803,28 @@ test "Store: a lookup's region work is bounded: regions over more axes than are 
         const s: Store = .{ .t = store };
         try testing.expectEqual(@as(f32, 0), s.delta(&c, 0, 0));
     }
+}
+
+test "gvar: a point named twice in a tuple takes both deltas; more entries than points is no error" {
+    const gpa = testing.allocator;
+    const orig = [_][2]f32{ .{ 0, 0 }, .{ 100, 0 }, .{ 100, 100 }, .{ 0, 100 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
+    const gvar = try tables.gvarTable(gpa, 1, &.{&.{16384}}, &.{&.{
+        .{ .shared = 0, .points = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .xs = &.{ 3, 4, 0, 0, 0, 0, 0, 0, 0, 0 }, .ys = &.{ 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 } },
+    }});
+    defer gpa.free(gvar);
+    var c: Coords = @splat(0);
+    c[0] = 16384;
+    var out: [8][2]f32 = @splat(.{ 0, 0 });
+    try glyphDeltas(gpa, gvar, &c, 0, &orig, null, &out);
+    try testing.expectEqual([2]f32{ 7, 2 }, out[0]);
+}
+
+test "avar: a map naming one source coordinate twice is skipped" {
+    // (-1,-1) (0,0.5) (0,0) (1,1): 0 would read 0.5.
+    var p: [16]u8 = undefined;
+    for ([_][2]i16{ .{ -16384, -16384 }, .{ 0, 8192 }, .{ 0, 0 }, .{ 16384, 16384 } }, 0..) |m, k| {
+        std.mem.writeInt(i16, p[4 * k ..][0..2], m[0], .big);
+        std.mem.writeInt(i16, p[4 * k + 2 ..][0..2], m[1], .big);
+    }
+    try testing.expectEqual(null, mapSegments(&p, 0));
 }

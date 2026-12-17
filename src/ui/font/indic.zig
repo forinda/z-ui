@@ -36,7 +36,8 @@
 //! (and the other scripts' pages); HarfBuzz's code is the reference its
 //! tests compare against.
 // ponytail: no syllable longer than `max_syllable` characters (a longer
-// one is shaped in pieces); `rlig`/`calt`/`clig` don't cross syllables;
+// one is shaped in pieces); glyphs GSUB adds past `max_window` stay
+// where they are, after those reordered; `rlig`/`calt`/`clig` don't cross syllables;
 // a virama a ligature made and a multiple substitution split again
 // isn't taken back as a virama; the old-spec path follows HarfBuzz but
 // no old-spec font checks it (test/indic's are all `dev2`...); a mark
@@ -132,6 +133,11 @@ pub const Config = struct {
 /// Characters a syllable may hold; longer ones are cut.
 pub const max_syllable = 63;
 
+/// Glyphs the initial reorder takes of a syllable: its characters, a
+/// dotted circle put in, and 8 more for what `ccmp`/`locl` grew it by.
+/// The final reorder takes 8 more again, for the basic features'.
+const max_window = max_syllable + 1 + 8;
+
 // Feature bits in `Item.mask`.
 const rphf: u16 = 1;
 const pref: u16 = 2;
@@ -178,17 +184,10 @@ const Plan = struct {
         return otl.featureLookups(table, p.script, &.{tag[0..4].*}, false, &out).len > 0;
     }
 
-    /// Whether `tag`'s lookups change `glyphs`, alone (HarfBuzz's
-    /// would_substitute, with zero context: the buffer is just them).
+    /// Whether `tag`'s lookups apply to `glyphs`, alone (HarfBuzz's
+    /// would_substitute, with zero context).
     fn wouldSubstitute(p: *const Plan, comptime tag: []const u8, glyphs: []const u16) error{OutOfMemory}!bool {
-        var buf: std.ArrayList(Item) = .empty;
-        defer buf.deinit(p.gpa);
-        for (glyphs) |g| try buf.append(p.gpa, .{ .glyph = g, .byte = 0 });
-        const stage = [_]gsub.Stage{.{ .tags = &.{tag[0..4].*} }};
-        try gsub.applyStages(p.gpa, p.font, &buf, p.script, &stage);
-        if (buf.items.len != glyphs.len) return true;
-        for (buf.items, glyphs) |it, g| if (it.glyph != g) return true;
-        return false;
+        return gsub.wouldApply(p.gpa, p.font, p.script, tag[0..4].*, glyphs);
     }
 };
 
@@ -211,14 +210,16 @@ pub fn shape(gpa: std.mem.Allocator, font: *const Font, items: *std.ArrayList(It
         try initialReorder(&p, items.items, start, end);
         start = end;
     }
-    try gsub.applyStagesWith(gpa, font, items, script, &basic_stages, opts);
+    // The required feature went with the first stage, once.
+    const later: gsub.StageOptions = .{ .ligatures = ligatures, .required = false };
+    try gsub.applyStagesWith(gpa, font, items, script, &basic_stages, later);
     start = 0;
     while (start < items.items.len) {
         const end = syllableEnd(items.items, start);
         finalReorder(&p, items.items, start, end);
         start = end;
     }
-    try gsub.applyStagesWith(gpa, font, items, script, &last_stages, opts);
+    try gsub.applyStagesWith(gpa, font, items, script, &last_stages, later);
 }
 
 /// Whether the font's script tag chosen for `script` is an old-spec one
@@ -343,7 +344,7 @@ fn initialReorder(p: *const Plan, items: []Item, start: usize, end_in: usize) er
         .consonant, .vowel, .standalone, .broken => {},
         .symbol, .non_indic => return,
     }
-    const end = @min(end_in, start + max_syllable);
+    const end = @min(end_in, start + max_window);
     const s = items;
     const cfg = p.cfg;
 
@@ -448,8 +449,8 @@ fn initialReorder(p: *const Plan, items: []Item, start: usize, end_in: usize) er
 
     // Sorted by position, stably; the original order kept to merge
     // clusters of what moved after the base.
-    var from: [max_syllable]u8 = undefined;
-    var keyed: [max_syllable]struct { Item, u8 } = undefined;
+    var from: [max_window]u8 = undefined;
+    var keyed: [max_window]struct { Item, u8 } = undefined;
     const n = end - start;
     for (0..n) |k| keyed[k] = .{ s[start + k], @intCast(k) };
     std.sort.insertion(struct { Item, u8 }, keyed[0..n], {}, struct {
@@ -486,7 +487,7 @@ fn initialReorder(p: *const Plan, items: []Item, start: usize, end_in: usize) er
         mergeClusters(s, base, end);
     } else {
         // Each cycle of the permutation after the base: its span merged.
-        var seen: [max_syllable]bool = @splat(false);
+        var seen: [max_window]bool = @splat(false);
         for (base - start..n) |k| {
             if (seen[k]) continue;
             var lo = k;
@@ -548,7 +549,7 @@ fn isOneOfRaw(it: Item, comptime cats: []const Category) bool {
 
 fn finalReorder(p: *const Plan, items: []Item, start: usize, end_in: usize) void {
     const s = items;
-    const end = @min(end_in, start + max_syllable + 8);
+    const end = @min(end_in, start + max_window + 8);
     const cfg = p.cfg;
     var try_pref = p.has.pref;
 

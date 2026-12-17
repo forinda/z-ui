@@ -479,14 +479,19 @@ pub const Cff = struct {
         // Only the store's own bytes, as long as it says it is.
         if (@as(u64, at) + 2 + len > c.table.len) return error.InvalidFont;
         const t = c.table[at + 2 ..][0..len];
+        if (be(u16, t, 0) != 1) return error.InvalidFont; // format 1
         const count = be(u16, t, 6) orelse return error.InvalidFont;
         if (vsindex >= count) return error.InvalidFont;
         const data = be(u32, t, 8 + 4 * @as(usize, vsindex)) orelse return error.InvalidFont;
         if (@as(u64, data) + 6 > t.len) return error.InvalidFont;
         const n = be(u16, t, @as(usize, @intCast(data)) + 4) orelse return error.InvalidFont;
+        // Its region indexes inside the store: malformed data isn't a
+        // blend of zeros.
+        if (@as(u64, data) + 6 + 2 * @as(u64, n) > t.len) return error.InvalidFont;
         // A count no blend could use (past the stack) is caught by blend.
         if (n <= scalars.len) {
             const store: variations.Store = .{ .t = t };
+            // Null now only past the work budget: no variation.
             if (store.scalars(coords, @intCast(vsindex), scalars) == null) @memset(scalars[0..n], 0);
         }
         return n;
@@ -1628,4 +1633,25 @@ test "CFF2: vsindex at most once, before any blend (each one weighs the regions 
     try testing.expectError(error.InvalidFont, c.outline(0, &path));
     try testing.expectError(error.InvalidFont, c.outline(1, &path));
     try testing.expectEqualStrings("M0,0 L5,0 Z", try outlineOf(t, 2));
+}
+
+test "CFF2: item variation data whose region indexes run past the store is an error, not a blend of zeros" {
+    const t = try (Cff2{
+        .charstrings = &.{asm_("0 0 rmoveto 10 20 1 2 3 4 2 blend rlineto")},
+        .regions = &.{2},
+    }).build();
+    defer testing.allocator.free(t);
+    var c = try Cff.parse(t);
+    var path: PathText = .{};
+    try c.outline(0, &path);
+    // The store's length cut inside data 0's two region indexes.
+    const at = c.vstore.?;
+    const store = t[at + 2 ..];
+    const data = std.mem.readInt(u32, store[8..12], .big);
+    const cut = try testing.allocator.dupe(u8, t);
+    defer testing.allocator.free(cut);
+    std.mem.writeInt(u16, cut[at..][0..2], @intCast(data + 6 + 1), .big);
+    c.table = cut;
+    var path2: PathText = .{};
+    try testing.expectError(error.InvalidFont, c.outline(0, &path2));
 }

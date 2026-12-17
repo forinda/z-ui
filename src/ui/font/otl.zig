@@ -385,6 +385,10 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         j = c.next(props, j) orelse return null;
         if (!seqs[2].matches(k, c.glyphs()[j].glyph)) return null;
     }
+    // GSUB's would_apply: the input is the whole buffer, nothing applied
+    // (backtrack and lookahead, past its ends, never matched).
+    if (@hasField(@TypeOf(c.*), "probe") and c.probe)
+        return if (at[n_input - 1] + 1 == c.glyphs().len) c.glyphs().len else null;
     // Matched: apply each record at its input position. A nested
     // lookup that changes the buffer's length (GSUB only) changes the
     // input sequence too, as in HarfBuzz: glyphs a multiple substitution
