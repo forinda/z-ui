@@ -78,6 +78,7 @@ const common = @import("common.zig");
 const check = @import("check.zig");
 const menu = @import("menu.zig");
 const text_input = @import("text_input.zig");
+const combobox = @import("combobox.zig");
 const number = @import("number.zig");
 const expander = @import("expander.zig");
 const button = @import("button.zig");
@@ -276,6 +277,29 @@ pub const Group = struct {
         try f.pushId(id);
         // Too narrow to show a line of text: shown, not typed into.
         const r = text_input.textInput(f, @src(), p.end, gpa, text, .{ .label = title, .disabled = opts.disabled or p.end.w < common.controlHeight(f) });
+        f.popId();
+        const res = try r;
+        try g.ownControl(p, node, regions, opts);
+        try g.suffixButton(id, p, opts);
+        return res;
+    }
+
+    /// A row with a combobox (#751) editing `text` (grown with `gpa`) in
+    /// its end half: typing filters `options` (fuzzy, best first), the
+    /// list a popup under the field drawing only the rows that show;
+    /// `combo` its options (`allow_custom`, `placeholder`, `rows`). A
+    /// press on the title focuses the field, which the title labels.
+    pub fn comboboxRow(g: *Group, comptime src: std.builtin.SourceLocation, title: []const u8, gpa: std.mem.Allocator, text: *std.ArrayList(u8), options: []const []const u8, opts: RowOptions, combo: combobox.Options) !combobox.Result {
+        const f = g.f;
+        const id = f.id(src, opts.key);
+        const p = try g.row(id, title, opts, false, fieldWidth(g), common.controlHeight(f));
+        const node = f.semantics.nodes.items.len;
+        const regions = if (f.input) |in| in.next.items.len else 0;
+        var o = combo;
+        if (o.label.len == 0) o.label = title;
+        o.disabled = o.disabled or opts.disabled or p.end.w < common.controlHeight(f);
+        try f.pushId(id);
+        const r = combobox.combobox(f, @src(), p.end, gpa, text, options, o);
         f.popId();
         const res = try r;
         try g.ownControl(p, node, regions, opts);
@@ -1188,6 +1212,130 @@ test "golden: a preferences group with a row of each kind, dark, light and high 
             _ = try g.buttonRow(@src(), "Reset", .{ .suggested = true });
             _ = try g.end();
             if (frame == 0) continue;
+            const b = try t.render(&f);
+            defer testing.allocator.free(b.pixels);
+            try golden.expectMatches(b, name);
+        }
+    }
+}
+
+/// A group with one combobox row (#751) over `options`.
+const ComboboxScene = struct {
+    t: t_ui.TestUi = undefined,
+    f: Ui.Frame = undefined,
+    text: std.ArrayList(u8) = .empty,
+    options: []const []const u8 = &.{ "Fira Code", "Iosevka", "JetBrains Mono", "Source Code Pro", "Ubuntu Mono" },
+    custom: bool = false,
+    res: @import("combobox.zig").Result = .{},
+    top: f32 = 0,
+
+    fn deinit(s: *ComboboxScene) void {
+        s.text.deinit(testing.allocator);
+        s.t.deinit();
+    }
+
+    fn frame(s: *ComboboxScene) !void {
+        s.f = try s.t.frame(400, 600, 1);
+        var g = try beginPreferencesGroup(&s.f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 0 }, "Font", "", .{});
+        s.top = g.top;
+        s.res = try g.comboboxRow(@src(), "Family", testing.allocator, &s.text, s.options, .{ .subtitle = "Set by you" }, .{ .allow_custom = s.custom });
+        _ = try g.end();
+        try s.f.end();
+    }
+
+    fn node(s: *const ComboboxScene, label_: []const u8, role: @import("../core/semantics.zig").Role) ?Node {
+        for (s.f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, label_)) return n;
+        return null;
+    }
+
+    fn count(s: *const ComboboxScene, role: @import("../core/semantics.zig").Role) usize {
+        var n: usize = 0;
+        for (s.f.semantics.nodes.items) |x| n += @intFromBool(x.role == role);
+        return n;
+    }
+};
+
+test "#751: a combobox row: a press on its title focuses the field; typing filters; Enter picks the first match" {
+    var s: ComboboxScene = .{};
+    try s.t.init();
+    defer s.deinit();
+    try s.frame();
+    t_ui.click(&s.t.ui, 30, s.top + row_height / 2);
+    try s.frame();
+    t_ui.typeText(&s.t.ui, "mono");
+    try s.frame();
+    try s.frame();
+    // A listbox of the matches.
+    try testing.expect(s.node("JetBrains Mono", .list_item) != null);
+    try testing.expect(s.node("Iosevka", .list_item) == null);
+    t_ui.key(&s.t.ui, .down);
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try testing.expectEqual(1, s.res.changes.len);
+    try testing.expectEqualStrings(s.options[s.res.changes[0].option.?], s.text.items);
+    // The field: a combobox labelled by the row's title, described by its subtitle.
+    const n = s.node("Family", .combobox).?;
+    try testing.expectEqualStrings("Family", labelNode(&s.f, n.labelled_by).?.label);
+    try testing.expectEqualStrings("Set by you", n.description);
+}
+
+test "#751: a combobox row with allow_custom picks text naming no option" {
+    var s: ComboboxScene = .{ .custom = true };
+    try s.t.init();
+    defer s.deinit();
+    try s.frame();
+    t_ui.click(&s.t.ui, 30, s.top + row_height / 2);
+    try s.frame();
+    t_ui.typeText(&s.t.ui, "Comic Mono");
+    try s.frame();
+    t_ui.key(&s.t.ui, .enter);
+    try s.frame();
+    try testing.expectEqual(1, s.res.changes.len);
+    try testing.expectEqual(null, s.res.changes[0].option);
+    try testing.expectEqualStrings("Comic Mono", s.text.items);
+}
+
+test "#751: a combobox row over 5,000 options draws only the rows that show" {
+    var names: [5000][]const u8 = undefined;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (&names, 0..) |*n, k| n.* = try std.fmt.allocPrint(arena.allocator(), "Family {d}", .{k});
+    var s: ComboboxScene = .{ .options = &names };
+    try s.t.init();
+    defer s.deinit();
+    try s.frame();
+    t_ui.click(&s.t.ui, 30, s.top + row_height / 2);
+    try s.frame();
+    t_ui.keyWith(&s.t.ui, .down, .{ .alt = true });
+    try s.frame();
+    try s.frame();
+    const shown = s.count(.list_item);
+    try testing.expect(shown > 0 and shown <= 10);
+}
+
+test "golden (#751): a combobox row, its list open, dark, light and both high contrasts" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const themes = [_]Theme{ Theme.dark, Theme.light, Theme.dark.highContrast(), Theme.light.highContrast() };
+    inline for (.{ "preferences_combobox_dark", "preferences_combobox_light", "preferences_combobox_dark_high_contrast", "preferences_combobox_light_high_contrast" }, 0..) |name, k| {
+        t.ui.theme = themes[k];
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        const options = [_][]const u8{ "Fira Code", "Iosevka", "JetBrains Mono", "Source Code Pro", "Ubuntu Mono" };
+        for (0..4) |frame| {
+            if (frame == 1) t_ui.click(&t.ui, 30, 12 + 40);
+            if (frame == 2) t_ui.typeText(&t.ui, "mo");
+            t.ui.clock_ms = @intCast(frame * 1000); // past the popup's fade
+            var f = try t.frame(360, 300, 1);
+            var g = try beginPreferencesGroup(&f, @src(), .{ .x = 12, .y = 12, .w = 336, .h = 0 }, "Font", "", .{});
+            _ = try g.comboboxRow(@src(), "Family", testing.allocator, &text, &options, .{ .subtitle = "Built in" }, .{});
+            _ = try g.end();
+            if (frame < 3) {
+                try f.end();
+                continue;
+            }
             const b = try t.render(&f);
             defer testing.allocator.free(b.pixels);
             try golden.expectMatches(b, name);
