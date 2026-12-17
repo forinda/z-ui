@@ -730,3 +730,264 @@ pub fn variableFont(gpa: std.mem.Allocator) ![]u8 {
     defer t.deinit();
     return gpa.dupe(u8, try t.build(false));
 }
+
+/// A COLRv1 color stop: offset, palette entry (0xFFFF the text's
+/// color), alpha.
+pub const ColorStop = struct { offset: f32, palette: u16, alpha: f32 = 1 };
+
+/// A COLRv1 paint, as `colrV1Table` writes it.
+pub const Paint = union(enum) {
+    layers: struct { first: u32, count: u8 },
+    solid: struct { palette: u16, alpha: f32 = 1 },
+    /// Points p0, p1, p2 (x, y each).
+    linear: struct { stops: []const ColorStop, extend: u8 = 0, p: [6]i16 },
+    radial: struct { stops: []const ColorStop, extend: u8 = 0, c0: [2]i16, r0: u16, c1: [2]i16, r1: u16 },
+    sweep: struct { stops: []const ColorStop, center: [2]i16, start: f32, end: f32 },
+    glyph: struct { glyph: u16, paint: *const Paint },
+    colr_glyph: u16,
+    /// xx, yx, xy, yy, dx, dy.
+    transform: struct { m: [6]f32, paint: *const Paint },
+    translate: struct { dx: i16, dy: i16, paint: *const Paint },
+    scale: struct { sx: f32, sy: f32, paint: *const Paint },
+    /// In half turns (1: 180°), counter-clockwise, about (cx, cy).
+    rotate: struct { angle: f32, cx: i16 = 0, cy: i16 = 0, paint: *const Paint },
+    skew: struct { x: f32, y: f32, paint: *const Paint },
+    composite: struct { mode: u8, source: *const Paint, backdrop: *const Paint },
+};
+
+/// A COLRv1 base glyph: its root paint and, optionally, its clip box.
+pub const V1Base = struct { glyph: u16, paint: Paint, clip: ?[4]i16 = null };
+
+fn put24(b: *std.ArrayList(u8), gpa: std.mem.Allocator, v: usize) !void {
+    try b.appendSlice(gpa, &.{ @intCast(v >> 16), @intCast((v >> 8) & 0xff), @intCast(v & 0xff) });
+}
+
+fn patch24(b: *std.ArrayList(u8), at: usize, v: usize) void {
+    b.items[at] = @intCast(v >> 16);
+    b.items[at + 1] = @intCast((v >> 8) & 0xff);
+    b.items[at + 2] = @intCast(v & 0xff);
+}
+
+fn colorLine(b: *std.ArrayList(u8), gpa: std.mem.Allocator, extend: u8, stops: []const ColorStop) !void {
+    try b.append(gpa, extend);
+    try put(b, gpa, u16, @intCast(stops.len));
+    for (stops) |s| {
+        try put(b, gpa, i16, f2dot14(s.offset));
+        try put(b, gpa, u16, s.palette);
+        try put(b, gpa, i16, f2dot14(s.alpha));
+    }
+}
+
+/// Writes paint `p` at the end of `b`, its children and color lines
+/// after it; returns where it starts.
+fn writePaint(b: *std.ArrayList(u8), gpa: std.mem.Allocator, p: Paint) !usize {
+    const at = b.items.len;
+    const Child = struct { slot: usize, paint: *const Paint };
+    var kids: [2]Child = undefined;
+    var n_kids: usize = 0;
+    var line: ?struct { slot: usize, extend: u8, stops: []const ColorStop } = null;
+    switch (p) {
+        .layers => |l| {
+            try b.append(gpa, 1);
+            try b.append(gpa, l.count);
+            try put(b, gpa, u32, l.first);
+        },
+        .solid => |s| {
+            try b.append(gpa, 2);
+            try put(b, gpa, u16, s.palette);
+            try put(b, gpa, i16, f2dot14(s.alpha));
+        },
+        .linear => |l| {
+            try b.append(gpa, 4);
+            line = .{ .slot = b.items.len, .extend = l.extend, .stops = l.stops };
+            try put24(b, gpa, 0);
+            for (l.p) |v| try put(b, gpa, i16, v);
+        },
+        .radial => |r| {
+            try b.append(gpa, 6);
+            line = .{ .slot = b.items.len, .extend = r.extend, .stops = r.stops };
+            try put24(b, gpa, 0);
+            for ([_]i16{ r.c0[0], r.c0[1] }) |v| try put(b, gpa, i16, v);
+            try put(b, gpa, u16, r.r0);
+            for ([_]i16{ r.c1[0], r.c1[1] }) |v| try put(b, gpa, i16, v);
+            try put(b, gpa, u16, r.r1);
+        },
+        .sweep => |s| {
+            try b.append(gpa, 8);
+            line = .{ .slot = b.items.len, .extend = 0, .stops = s.stops };
+            try put24(b, gpa, 0);
+            try put(b, gpa, i16, s.center[0]);
+            try put(b, gpa, i16, s.center[1]);
+            try put(b, gpa, i16, f2dot14(s.start));
+            try put(b, gpa, i16, f2dot14(s.end));
+        },
+        .glyph => |g| {
+            try b.append(gpa, 10);
+            kids[0] = .{ .slot = b.items.len, .paint = g.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put(b, gpa, u16, g.glyph);
+        },
+        .colr_glyph => |g| {
+            try b.append(gpa, 11);
+            try put(b, gpa, u16, g);
+        },
+        .transform => |t| {
+            try b.append(gpa, 12);
+            kids[0] = .{ .slot = b.items.len, .paint = t.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put24(b, gpa, 7); // the affine right after this paint
+            for (t.m) |v| try put(b, gpa, i32, @intFromFloat(@round(v * 65536)));
+        },
+        .translate => |t| {
+            try b.append(gpa, 14);
+            kids[0] = .{ .slot = b.items.len, .paint = t.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put(b, gpa, i16, t.dx);
+            try put(b, gpa, i16, t.dy);
+        },
+        .scale => |s| {
+            try b.append(gpa, 16);
+            kids[0] = .{ .slot = b.items.len, .paint = s.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put(b, gpa, i16, f2dot14(s.sx));
+            try put(b, gpa, i16, f2dot14(s.sy));
+        },
+        .rotate => |r| {
+            // About the origin: PaintRotate; else PaintRotateAroundCenter.
+            const centered = r.cx != 0 or r.cy != 0;
+            try b.append(gpa, if (centered) 26 else 24);
+            kids[0] = .{ .slot = b.items.len, .paint = r.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put(b, gpa, i16, f2dot14(r.angle));
+            if (centered) {
+                try put(b, gpa, i16, r.cx);
+                try put(b, gpa, i16, r.cy);
+            }
+        },
+        .skew => |s| {
+            try b.append(gpa, 28);
+            kids[0] = .{ .slot = b.items.len, .paint = s.paint };
+            n_kids = 1;
+            try put24(b, gpa, 0);
+            try put(b, gpa, i16, f2dot14(s.x));
+            try put(b, gpa, i16, f2dot14(s.y));
+        },
+        .composite => |c| {
+            try b.append(gpa, 32);
+            kids[0] = .{ .slot = b.items.len, .paint = c.source };
+            try put24(b, gpa, 0);
+            try b.append(gpa, c.mode);
+            kids[1] = .{ .slot = b.items.len, .paint = c.backdrop };
+            try put24(b, gpa, 0);
+            n_kids = 2;
+        },
+    }
+    if (line) |l| {
+        patch24(b, l.slot, b.items.len - at);
+        try colorLine(b, gpa, l.extend, l.stops);
+    }
+    for (kids[0..n_kids]) |k| {
+        const child = try writePaint(b, gpa, k.paint.*);
+        patch24(b, k.slot, child - at);
+    }
+    return at;
+}
+
+/// A COLR table, version 1: `bases` (sorted by glyph) with their root
+/// paints and clip boxes, and a layer list. No v0 records. Caller frees.
+pub fn colrV1Table(gpa: std.mem.Allocator, bases: []const V1Base, layers: []const Paint) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    try put(&b, gpa, u16, 1);
+    try put(&b, gpa, u16, 0);
+    try put(&b, gpa, u32, 0);
+    try put(&b, gpa, u32, 0);
+    try put(&b, gpa, u16, 0);
+    const list_at = 34;
+    const layers_at = list_at + 4 + 6 * bases.len;
+    var clips: usize = 0;
+    for (bases) |x| clips += @intFromBool(x.clip != null);
+    const clips_at = layers_at + 4 + 4 * layers.len;
+    try put(&b, gpa, u32, @intCast(list_at));
+    try put(&b, gpa, u32, @intCast(layers_at));
+    try put(&b, gpa, u32, if (clips > 0) @intCast(clips_at) else 0);
+    try put(&b, gpa, u32, 0);
+    try put(&b, gpa, u32, 0);
+    std.debug.assert(b.items.len == list_at);
+    try put(&b, gpa, u32, @intCast(bases.len));
+    for (bases) |x| {
+        try put(&b, gpa, u16, x.glyph);
+        try put(&b, gpa, u32, 0);
+    }
+    try put(&b, gpa, u32, @intCast(layers.len));
+    try b.appendNTimes(gpa, 0, 4 * layers.len);
+    if (clips > 0) {
+        try b.append(gpa, 1);
+        try put(&b, gpa, u32, @intCast(clips));
+        for (bases) |x| if (x.clip != null) {
+            try put(&b, gpa, u16, x.glyph);
+            try put(&b, gpa, u16, x.glyph);
+            try put24(&b, gpa, 0);
+        };
+        var k: usize = 0;
+        for (bases) |x| if (x.clip) |box| {
+            patch24(&b, clips_at + 5 + 7 * k + 4, b.items.len - clips_at);
+            try b.append(gpa, 1);
+            for (box) |v| try put(&b, gpa, i16, v);
+            k += 1;
+        };
+    }
+    for (bases, 0..) |x, i| {
+        const at = try writePaint(&b, gpa, x.paint);
+        std.mem.writeInt(u32, b.items[list_at + 4 + 6 * i + 2 ..][0..4], @intCast(at - list_at), .big);
+    }
+    for (layers, 0..) |l, i| {
+        const at = try writePaint(&b, gpa, l);
+        std.mem.writeInt(u32, b.items[layers_at + 4 + 4 * i ..][0..4], @intCast(at - layers_at), .big);
+    }
+    return b.toOwnedSlice(gpa);
+}
+
+/// Test helper: a font with COLRv1 glyphs (caller frees), palette 0 red,
+/// 1 blue. Glyph 5: the square (glyph 1) in red. Glyph 7: the triangle
+/// (2) in the text's color under the square in red, as layers. Glyph 8:
+/// the square moved 100 units right. Glyph 9: the square, red at its
+/// left edge to blue at its right. Glyph 10: itself (a cycle). Glyph 11:
+/// the square inside the triangle, blue (clipped by both). Glyph 12:
+/// layers that each name two more, 40 deep. Glyph 13: the square
+/// scaled 1.5× about its center (clip box -50..150).
+pub fn colrV1Font(gpa: std.mem.Allocator) ![]u8 {
+    const red: Paint = .{ .solid = .{ .palette = 0 } };
+    const blue: Paint = .{ .solid = .{ .palette = 1 } };
+    const fg: Paint = .{ .solid = .{ .palette = 0xffff } };
+    const square_red: Paint = .{ .glyph = .{ .glyph = 1, .paint = &red } };
+    const square_blue: Paint = .{ .glyph = .{ .glyph = 1, .paint = &blue } };
+    const triangle_fg: Paint = .{ .glyph = .{ .glyph = 2, .paint = &fg } };
+    const ramp: Paint = .{ .linear = .{ .stops = &.{ .{ .offset = 0, .palette = 0 }, .{ .offset = 1, .palette = 1 } }, .p = .{ 0, 0, 100, 0, 0, 100 } } };
+    // Layer list: 0, 1 glyph 7's; 2.. the bomb's (entry i names i+1, i+2).
+    var layers: [2 + 42]Paint = undefined;
+    layers[0] = triangle_fg;
+    layers[1] = square_red;
+    for (2..44) |i| layers[i] = if (i < 42) .{ .layers = .{ .first = @intCast(i + 1), .count = 2 } } else square_red;
+    const colr = try colrV1Table(gpa, &.{
+        .{ .glyph = 5, .paint = square_red },
+        .{ .glyph = 7, .paint = .{ .layers = .{ .first = 0, .count = 2 } } },
+        .{ .glyph = 8, .paint = .{ .translate = .{ .dx = 100, .dy = 0, .paint = &square_red } } },
+        .{ .glyph = 9, .paint = .{ .glyph = .{ .glyph = 1, .paint = &ramp } } },
+        .{ .glyph = 10, .paint = .{ .colr_glyph = 10 } },
+        .{ .glyph = 11, .paint = .{ .glyph = .{ .glyph = 2, .paint = &square_blue } } },
+        .{ .glyph = 12, .paint = .{ .layers = .{ .first = 2, .count = 1 } } },
+        .{ .glyph = 13, .paint = .{ .scale = .{ .sx = 1.5, .sy = 1.5, .paint = &.{ .translate = .{ .dx = -50, .dy = -50, .paint = &square_red } } } }, .clip = .{ -50, -50, 150, 150 } },
+    }, &layers);
+    defer gpa.free(colr);
+    const cpal = try cpalTable(gpa, 2, &.{ .{ 255, 0, 0, 255 }, .{ 0, 0, 255, 255 } });
+    defer gpa.free(cpal);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "COLR", .data = colr }, .{ .tag = "CPAL", .data = cpal } } };
+    defer t.deinit();
+    return gpa.dupe(u8, try t.build(true));
+}

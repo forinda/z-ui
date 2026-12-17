@@ -3143,6 +3143,30 @@ test "golden: color glyphs beside text, on light and dark" {
     try golden.expectMatches(b, "color_glyphs");
 }
 
+test "golden: COLRv1 paint graphs: layers, a gradient, glyphs clipping glyphs, a transform in a clip box" {
+    const gpa = testing.allocator;
+    const data = try @import("../font/test_font.zig").colrV1Font(gpa);
+    defer gpa.free(data);
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 20);
+    defer cache.deinit();
+    const id = try cache.addFont(try Font.parse(data));
+    const w = 216;
+    const h = 64;
+    var px: [w * h]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
+    b.clear(.{ .r = 0xfa, .g = 0xfa, .b = 0xfa });
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    for ([_]u16{ 7, 9, 11, 13, 8 }, 0..) |g, i| {
+        const x: f32 = @floatFromInt(8 + 42 * i);
+        try list.add(gpa, .{ .glyph = .{ .font = id, .glyph = g, .size = 120, .x = x, .y = 56, .color = Color.hex(0x1e1e2e) } });
+    }
+    try render(gpa, list.commands.items, &b, &r, &cache);
+    try golden.expectMatches(b, "colrv1_glyphs");
+}
+
 /// Test helper: a terminal's cells, `cols` × `rows` of 14 px JetBrains
 /// Mono (font 0, bold 1): a background on some, colors of the three
 /// kinds, bold, a wide character over two cells, a combining accent

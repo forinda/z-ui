@@ -20,6 +20,7 @@ const Cff = @import("cff.zig").Cff;
 const Quadratics = @import("cff.zig").Quadratics;
 const color = @import("color.zig");
 const variations = @import("variations.zig");
+const colr_v1 = @import("colr.zig");
 
 const Font = @This();
 
@@ -291,13 +292,21 @@ pub fn hasColor(f: *const Font) bool {
 /// Whether `glyph` draws in color (`colorLayers` or `colorBitmap` has
 /// it): emoji presentation picks a face by this.
 pub fn isColorGlyph(f: *const Font, glyph: u16) bool {
-    return f.colorLayers(glyph) != null or f.colorBitmap(glyph, 0) != null;
+    return f.colorPaint(glyph) or f.colorLayers(glyph) != null or f.colorBitmap(glyph, 0) != null;
 }
 
-/// `glyph`'s COLR layers, or null when it has none (`color.layers`) or
-/// the font has no outlines to draw them with.
+/// Whether `glyph` is a COLRv1 paint graph (`colr.zig`) the font has
+/// outlines to draw.
+pub fn colorPaint(f: *const Font, glyph: u16) bool {
+    if (!f.hasOutlines()) return false;
+    return colr_v1.rootOf(f.tables.colr orelse return false, glyph) != null;
+}
+
+/// `glyph`'s COLR layers, or null when it has none (`color.layers`), is
+/// a COLRv1 glyph (which comes first, as the spec asks), or the font
+/// has no outlines to draw them with.
 pub fn colorLayers(f: *const Font, glyph: u16) ?color.Layers {
-    if (!f.hasOutlines()) return null;
+    if (!f.hasOutlines() or f.colorPaint(glyph)) return null;
     return color.layers(f.tables.colr orelse return null, glyph);
 }
 
@@ -399,6 +408,9 @@ pub fn hMetric(f: *const Font, glyph: u16) HMetric {
 /// A color glyph's box is its layers' together, or its largest image's
 /// (`color.Metrics`, scaled to font units, rounded outward).
 pub fn glyphBox(f: *const Font, glyph: u16) ?Box {
+    // A COLRv1 glyph: its clip box, else the font's (ponytail: the paint
+    // graph's own bounds mean drawing it).
+    if (f.colorPaint(glyph)) return colr_v1.clipBox(f.tables.colr.?, glyph) orelse f.bbox;
     if (f.colorLayers(glyph)) |l| {
         var box: ?Box = null;
         for (0..l.len()) |i| {
