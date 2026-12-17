@@ -30,7 +30,7 @@
 // can't be a target. Every new widget must describe itself.
 
 const std = @import("std");
-const Id = @import("id.zig").Id;
+pub const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
 
 /// What a widget is.
@@ -201,6 +201,9 @@ pub const Node = struct {
     /// Where the caret and selection are in `value`, for a text field;
     /// null for others.
     caret: ?Caret = null,
+    /// A large text's window: `value` is part of it, offsets in the
+    /// whole (#747); null for others.
+    window: ?TextWindow = null,
     /// The node that labels this one (aria-labelledby); `.none` for none.
     labelled_by: Id = .none,
     /// The node that describes this one (aria-describedby): a tooltip
@@ -226,6 +229,40 @@ pub const Range = struct {
     value: f64,
     /// The least a value changes by; 0 when it's continuous.
     step: f64 = 0,
+};
+
+/// Part of a large text a node holds (#747): an editor's document, a
+/// terminal's scrollback, too big to hand over whole every frame. The
+/// node's `value` is the window, the text from character `start` of the
+/// whole (characters as AT-SPI counts them: code points); offsets here
+/// are in the whole's characters.
+pub const TextWindow = struct {
+    /// Where `value` starts in the whole.
+    start: u32 = 0,
+    /// The whole's length.
+    total: u32 = 0,
+    /// The caret and the selection's other end.
+    caret: u32 = 0,
+    anchor: u32 = 0,
+    /// What the app changed in the whole since the last frame, in order:
+    /// what screen readers are told, as the whole isn't compared.
+    edits: []const TextEdit = &.{},
+};
+
+/// A change to a large text (`TextWindow.edits`): `removed` characters
+/// taken out at `at`, then `inserted` put there.
+pub const TextEdit = struct {
+    at: u32,
+    removed: u32 = 0,
+    inserted: []const u8 = "",
+};
+
+/// Reads a large text's characters `from` to `to` (`TextWindow`) into
+/// `out` for a screen reader asking outside the window: null when it
+/// can't, on the frame's thread, now (`Ui.text_source`).
+pub const TextSource = struct {
+    ctx: *anyopaque,
+    read: *const fn (ctx: *anyopaque, node: Id, from: u32, to: u32, out: []u8) ?[]const u8,
 };
 
 /// A text field's caret and the selection's other end, byte offsets into
@@ -268,6 +305,7 @@ pub const Description = struct {
     pressed: bool = false,
     range: ?Range = null,
     caret: ?Caret = null,
+    window: ?TextWindow = null,
     labelled_by: Id = .none,
     described_by: Id = .none,
     controls: Id = .none,
@@ -296,12 +334,21 @@ pub const Tree = struct {
             .depth = depth,
             .range = d.range,
             .caret = d.caret,
+            .window = if (d.window) |w| try copyWindow(arena, w) else null,
             .labelled_by = d.labelled_by,
             .described_by = d.described_by,
             .controls = d.controls,
             .shortcut = try arena.dupe(u8, d.shortcut),
         });
         return @intCast(t.nodes.items.len - 1);
+    }
+
+    fn copyWindow(arena: std.mem.Allocator, w: TextWindow) error{OutOfMemory}!TextWindow {
+        var c = w;
+        const edits = try arena.dupe(TextEdit, w.edits);
+        for (edits) |*e| e.inserted = try arena.dupe(u8, e.inserted);
+        c.edits = edits;
+        return c;
     }
 
     /// Makes node `index` the parent of the nodes added until `close`.
@@ -397,4 +444,19 @@ test "labels are copied: the caller's buffer can change after" {
     buf[0] = 'X';
     try testing.expectEqualStrings("Save", t.nodes.items[0].label);
     try testing.expectEqualStrings("Save", t.nodes.items[0].value);
+}
+
+test "#747: a large text's window is copied with the node, its edits' text too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var t: Tree = .{};
+    var text = "zë".*;
+    const edits = [_]TextEdit{.{ .at = 9, .removed = 1, .inserted = &text }};
+    const i = try t.add(arena.allocator(), .{ .role = .document, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .value = "line", .window = .{ .start = 4, .total = 100, .caret = 6, .edits = &edits } }, .{});
+    text[0] = 'X';
+    const w = t.nodes.items[i].window.?;
+    try std.testing.expectEqual(100, w.total);
+    try std.testing.expectEqual(6, w.caret);
+    try std.testing.expectEqualStrings("zë", w.edits[0].inserted);
+    try std.testing.expect(w.edits.ptr != &edits);
 }
