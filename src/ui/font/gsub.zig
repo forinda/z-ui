@@ -42,8 +42,9 @@
 // ponytail: each script's default language system (no language input
 // picks another: languages and locales, E31); the features are the
 // default horizontal ones HarfBuzz turns on (ccmp, locl, rlig, rclt,
-// calt, clig, liga), and the joining ones, with no per-range on/off; no
-// Indic shaper (#404); alternate (3) lookups are not applied. ZWJ and
+// calt, clig, liga), the joining ones and the Indic shaper's
+// (font/indic.zig), with no per-range on/off; alternate (3) lookups are
+// not applied. ZWJ and
 // ZWNJ are matched like any glyph (HarfBuzz passes over ZWJ in most
 // features' contexts).
 
@@ -52,12 +53,45 @@ const Font = @import("Font.zig");
 const otl = @import("otl.zig");
 const sub = otl.sub;
 const be = otl.be;
+const indic = @import("indic.zig");
 
 /// One glyph of the buffer substitution works on, the byte of the text
 /// it came from (its cluster), and its joining form (text/joining.zig):
 /// which of the joining features (`isol`, `fina`, ...) apply to it when
-/// `Options.joining` is on.
-pub const Item = struct { glyph: u16, byte: u32, form: Form = .none };
+/// `Options.joining` is on. The Indic shaper's (font/indic.zig): the
+/// character's category and position, its syllable, the features that
+/// may apply to it (`mask`).
+pub const Item = struct {
+    glyph: u16,
+    /// Its cluster: shaping may merge several glyphs' into the first's.
+    byte: u32,
+    form: Form = .none,
+    /// The byte its character starts at, whatever its cluster.
+    origin: u32 = 0,
+    /// A masked feature (`Stage.masked`) applies to it when its bit is
+    /// here.
+    mask: u16 = 0,
+    /// Its syllable, numbered from 1 (low three bits: its `indic.Kind`);
+    /// 0 for none. A per-syllable stage's lookups don't match across a
+    /// change of it.
+    syllable: u16 = 0,
+    cat: indic.Category = .x,
+    pos: indic.Position = .end,
+    flags: Flags = .{},
+};
+
+/// What substitution did to a glyph, and whether its character is a
+/// letter, mark or format character (the Indic shaper's word test).
+pub const Flags = packed struct(u8) {
+    substituted: bool = false,
+    ligated: bool = false,
+    multiplied: bool = false,
+    word_char: bool = false,
+    /// A default ignorable (ZWJ, ZWNJ, a bidi mark) drawn as nothing:
+    /// positioning passes over it, as HarfBuzz's.
+    ignorable: bool = false,
+    _: u3 = 0,
+};
 
 /// A cursive script's joining form, named by the feature that gives it:
 /// isolated, final (Syriac's second and third final for Alaph), medial
@@ -90,25 +124,79 @@ const max_context = otl.max_context;
 
 /// Applies `f`'s substitutions to `items` in place.
 pub fn apply(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!void {
-    _ = try applyWork(gpa, f, items, options);
+    const stages: []const Stage = if (options.joining) &joining_stages else &default_stages;
+    _ = try applyWork(gpa, f, items, options.script, stages, .{ .ligatures = options.ligatures });
 }
 
-/// `apply`, returning the work it did (subtables, rules and glyphs
-/// tried), which is bounded by the buffer's length and the lookups.
-fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), options: Options) error{OutOfMemory}!u64 {
+/// What applies besides a stage's own features.
+pub const StageOptions = struct { ligatures: bool = true };
+
+/// Applies `stages` of `f`'s substitutions for `script` to `items`, in
+/// order: a shaper's own (font/indic.zig). The first stage also applies
+/// the required feature.
+pub fn applyStages(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), script: []const [4]u8, stages: []const Stage) error{OutOfMemory}!void {
+    _ = try applyWork(gpa, f, items, script, stages, .{});
+}
+
+/// `applyStages` with `opts`.
+pub fn applyStagesWith(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), script: []const [4]u8, stages: []const Stage, opts: StageOptions) error{OutOfMemory}!void {
+    _ = try applyWork(gpa, f, items, script, stages, opts);
+}
+
+/// A lookup to apply and the `Item.mask` bit it needs (0: any glyph).
+const Want = struct { index: u16, mask: u16 = 0 };
+
+/// A stage's lookups into `out`, in lookup order: its features' at any
+/// glyph, its masked features' (lookups not already wanted at any glyph)
+/// at glyphs with their bit.
+fn stageLookups(table: []const u8, script: []const [4]u8, stage: Stage, opts: StageOptions, required: bool, out: []Want) usize {
+    var tags: [16][4]u8 = undefined;
+    @memcpy(tags[0..stage.tags.len], stage.tags);
+    if (opts.ligatures) @memcpy(tags[stage.tags.len..][0..stage.ligatures.len], stage.ligatures);
+    const n = stage.tags.len + if (opts.ligatures) stage.ligatures.len else 0;
+    var all: [max_lookups]u16 = undefined;
+    const global = otl.featureLookups(table, script, tags[0..n], required, &all);
+    var used: usize = 0;
+    for (global) |index| {
+        if (used == out.len) return used;
+        out[used] = .{ .index = index };
+        used += 1;
+    }
+    for (stage.masked) |m| {
+        var some: [max_lookups]u16 = undefined;
+        for (otl.featureLookups(table, script, &.{m.tag}, false, &some)) |index| {
+            const have = for (out[0..used]) |*w| {
+                if (w.index == index) break w;
+            } else null;
+            if (have) |w| {
+                if (w.mask != 0) w.mask |= m.bit;
+                continue;
+            }
+            if (used == out.len) return used;
+            out[used] = .{ .index = index, .mask = m.bit };
+            used += 1;
+        }
+    }
+    std.mem.sort(Want, out[0..used], {}, struct {
+        fn lt(_: void, a: Want, b: Want) bool {
+            return a.index < b.index;
+        }
+    }.lt);
+    return used;
+}
+
+/// `apply` of `stages`, returning the work it did (subtables, rules and
+/// glyphs tried), which is bounded by the buffer's length and the
+/// lookups.
+fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), script: []const [4]u8, stages: []const Stage, opts: StageOptions) error{OutOfMemory}!u64 {
     const table = f.tables.gsub orelse return 0;
     if (items.items.len == 0) return 0;
     // Each stage's lookups, one after the other in `wanted`.
-    const stages: []const Stage = if (options.joining) &joining_stages else &default_stages;
-    var wanted: [max_lookups]u16 = undefined;
-    var ends: [joining_stages.len]usize = undefined;
+    var wanted: [max_lookups]Want = undefined;
+    var ends: [max_stages]usize = undefined;
     var used: usize = 0;
-    for (stages, 0..) |stage, k| {
-        var tags: [8][4]u8 = undefined;
-        @memcpy(tags[0..stage.tags.len], stage.tags);
-        if (options.ligatures) @memcpy(tags[stage.tags.len..][0..stage.ligatures.len], stage.ligatures);
-        const n = stage.tags.len + if (options.ligatures) stage.ligatures.len else 0;
-        used += otl.featureLookups(table, options.script, tags[0..n], k == 0, wanted[used..]).len;
+    for (stages[0..@min(stages.len, max_stages)], 0..) |stage, k| {
+        used += stageLookups(table, script, stage, opts, k == 0, wanted[used..]);
         ends[k] = used;
     }
     const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
@@ -125,10 +213,13 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
         .budget = budget,
     };
     var start: usize = 0;
-    for (stages, ends[0..stages.len]) |stage, end| {
+    for (stages[0..@min(stages.len, max_stages)], ends[0..@min(stages.len, max_stages)]) |stage, end| {
         defer start = end;
         c.form = stage.form;
-        for (wanted[start..end]) |index| {
+        c.per_syllable = stage.per_syllable;
+        for (wanted[start..end]) |want| {
+            const index = want.index;
+            c.mask = want.mask;
             if (c.lookupKind(index) == 8) {
                 // Reverse chaining: right to left, one glyph each.
                 var i = items.items.len;
@@ -153,9 +244,37 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
 
 /// Features applied together, their lookups in lookup order: `tags`
 /// always, `ligatures` when `Options.ligatures` is on; with a `form`,
-/// only at glyphs of that joining form. The first stage also applies the
-/// language system's required feature.
-const Stage = struct { tags: []const [4]u8, ligatures: []const [4]u8 = &.{}, form: Form = .none };
+/// only at glyphs of that joining form; `masked` ones only at glyphs
+/// with their bit in `Item.mask`. A `per_syllable` stage's lookups match
+/// within one `Item.syllable`. The first stage also applies the language
+/// system's required feature.
+pub const Stage = struct {
+    tags: []const [4]u8,
+    ligatures: []const [4]u8 = &.{},
+    form: Form = .none,
+    masked: []const Masked = &.{},
+    per_syllable: bool = false,
+};
+
+/// A feature applied only at glyphs with `bit` in their `Item.mask`.
+pub const Masked = struct { tag: [4]u8, bit: u16 };
+
+/// Puts `items[start..end]` in one cluster, the least of theirs, and
+/// with them the glyphs either side sharing a cluster with the range's
+/// ends (HarfBuzz's merge_clusters).
+pub fn mergeClusters(items: []Item, start: usize, end: usize) void {
+    if (end - start < 2) return;
+    var lo = start;
+    var hi = end;
+    var least: u32 = std.math.maxInt(u32);
+    for (items[start..end]) |it| least = @min(least, it.byte);
+    while (hi < items.len and items[hi].byte == items[hi - 1].byte) hi += 1;
+    while (lo > 0 and items[lo - 1].byte == items[lo].byte) lo -= 1;
+    for (items[lo..hi]) |*it| it.byte = least;
+}
+
+/// Stages a call applies at most.
+const max_stages = 16;
 
 /// Every script but the joining ones: one stage.
 const default_stages = [_]Stage{
@@ -198,6 +317,11 @@ const Ctx = struct {
     /// The stage's joining form: a ligature's every component has it
     /// (`.none`: any).
     form: Form = .none,
+    /// The lookup's `Item.mask` bit, which the glyph it starts at needs
+    /// (0: none needed).
+    mask: u16 = 0,
+    /// Matching stops at a change of `Item.syllable`.
+    per_syllable: bool = false,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -225,7 +349,10 @@ const Ctx = struct {
     /// The next glyph after `i` that `props` doesn't skip.
     pub fn next(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i + 1;
-        while (j < c.glyphs().len) : (j += 1) if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
+        while (j < c.glyphs().len) : (j += 1) {
+            if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
+            if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
+        }
         return null;
     }
 
@@ -234,6 +361,7 @@ const Ctx = struct {
         var j = i;
         while (j > 0) {
             j -= 1;
+            if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
             if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
         }
         return null;
@@ -249,6 +377,7 @@ const Ctx = struct {
         // A joining form's stage acts on glyphs of that form only: a
         // context's nested lookups too, wherever its records point.
         if (c.form != .none and c.glyphs()[i].form != c.form) return null;
+        if (c.mask != 0 and c.glyphs()[i].mask & c.mask == 0) return null;
         for (0..lookup.count) |s| {
             if (!c.spend(1)) return null;
             const kind, const st = lookup.subtable(s, 7) orelse continue;
@@ -277,6 +406,7 @@ const Ctx = struct {
             },
             else => return null,
         }
+        c.glyphs()[i].flags.substituted = true;
         return i + 1;
     }
 
@@ -288,10 +418,15 @@ const Ctx = struct {
         const n = be(u16, seq, 0) orelse return null;
         if (n == 0 or 2 + 2 * @as(usize, n) > seq.len) return null;
         if (c.glyphs().len + n - 1 > c.max_len) return null;
-        const byte = c.glyphs()[i].byte;
-        const form = c.glyphs()[i].form;
+        var copy = c.glyphs()[i];
+        copy.flags.substituted = true;
+        copy.flags.multiplied = n > 1;
+        c.glyphs()[i] = copy;
         c.glyphs()[i].glyph = be(u16, seq, 2).?;
-        for (1..n) |j| try c.items.insert(c.gpa, i + j, .{ .glyph = be(u16, seq, 2 + 2 * j).?, .byte = byte, .form = form });
+        for (1..n) |j| {
+            copy.glyph = be(u16, seq, 2 + 2 * j).?;
+            try c.items.insert(c.gpa, i + j, copy);
+        }
         return i + n;
     }
 
@@ -325,9 +460,16 @@ const Ctx = struct {
                 }
             }
             if (!ok) continue;
+            // One cluster from the first component to the last, and
+            // any glyphs beside them in one of its clusters, as HarfBuzz
+            // merges a ligature's.
+            mergeClusters(c.glyphs(), i, at[parts - 1] + 1);
             // The first glyph becomes the ligature; the other components
             // go (skipped glyphs between them stay, after it).
             c.glyphs()[i].glyph = glyph;
+            c.glyphs()[i].flags.substituted = true;
+            c.glyphs()[i].flags.ligated = parts > 1;
+            c.glyphs()[i].flags.multiplied = false;
             var p: usize = parts;
             while (p > 1) {
                 p -= 1;
@@ -1038,7 +1180,7 @@ test "work is bounded even when offsets are shared to make a table huge" {
     const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{.{ .kind = 6, .subtables = &subs }}), null);
     var items: std.ArrayList(Item) = .empty;
     for (0..200) |i| try items.append(gpa, .{ .glyph = 5, .byte = @intCast(i) });
-    try testing.expect(try applyWork(gpa, &f, &items, .{}) <= 1_000_000);
+    try testing.expect(try applyWork(gpa, &f, &items, &.{"latn".*}, &default_stages, .{}) <= 1_000_000);
 }
 
 test "every sequence lookup record is work, applied or not" {
@@ -1053,5 +1195,5 @@ test "every sequence lookup record is work, applied or not" {
     }), null);
     var items: std.ArrayList(Item) = .empty;
     try items.append(gpa, .{ .glyph = 5, .byte = 0 });
-    try testing.expect(try applyWork(gpa, &f, &items, .{}) >= 3000);
+    try testing.expect(try applyWork(gpa, &f, &items, &.{"latn".*}, &default_stages, .{}) >= 3000);
 }

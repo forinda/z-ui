@@ -46,9 +46,11 @@
 //! to left a base and its marks show in reverse (`placeVisually`), so a
 //! mark, or any glyph with no advance after its base, is drawn from the
 //! base's pen, as HarfBuzz lays them out.
-// ponytail: no Indic shaper (reordering, #404): it goes where each
-// stretch meets `gsub.apply` and `gpos.apply`, with the stretch's script
-// in hand, as joining does. No Unicode normalization: e + U+0301
+// Indic scripts (#404) go through font/indic.zig in gsub.apply's place,
+// their text made ready as HarfBuzz's is (`indicItems`), and GPOS
+// kerns them. ponytail: ZWJ joins the cluster before it only in Indic
+// runs (HarfBuzz forms such clusters everywhere). No Unicode
+// normalization outside Indic runs: e + U+0301
 // is é only where the font's GSUB composes it (HarfBuzz composes when
 // the font has the precomposed glyph).
 
@@ -64,6 +66,9 @@ const script = @import("script.zig");
 const kern = @import("../font/kern.zig");
 const gpos = @import("../font/gpos.zig");
 const joining = @import("joining.zig");
+const indic = @import("indic.zig");
+const indic_shaper = @import("../font/indic.zig");
+const category = @import("category.zig");
 const grapheme = @import("grapheme.zig");
 const Face = measure.Face;
 const compact = @import("../hash_map.zig").compact;
@@ -234,14 +239,22 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             at += e.len;
         }
         const tags = script.otTags(script_run.script);
-        try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+        for (stretch.items) |*it| it.origin = it.byte;
+        const indic_run = indic.configOf(script_run.script) != null;
+        if (indic.configOf(script_run.script)) |cfg| {
+            try indicItems(gpa, f.font, text, &stretch, script_run.script);
+            try indic_shaper.shape(gpa, f.font, &stretch, cfg, tags, f.ligatures);
+        } else try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+        if (hides) for (stretch.items) |*it| {
+            it.flags.ignorable = it.cat != .dotted_circle and ignorable(utf8.decode(text[it.origin..]).cp);
+        };
         // GPOS over the lead and the stretch; the lead's own positions
         // were taken with its stretch and are dropped.
         const skip = lead.items.len;
         if (skip > 0) try lead.appendSlice(gpa, stretch.items);
         const positioned = if (skip > 0) lead.items else stretch.items;
         try places.resize(gpa, positioned.len);
-        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1 });
+        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1, .zero_marks = !indic_run, .kern = indic_run });
         if (style_break) {
             const tail = positioned[positioned.len - @min(positioned.len, max_lead) ..];
             if (skip > 0) {
@@ -251,13 +264,15 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             lead_font = f.font;
             lead_level = level;
         } else lead.clearRetainingCapacity();
-        const kerning: ?kern.Kerning = if (f.font.fixed_pitch) null else .init(f.font, tags);
+        // Indic text is kerned by GPOS with the rest (pairs across marks
+        // as each lookup's flags say), not pair by pair here.
+        const kerning: ?kern.Kerning = if (f.font.fixed_pitch or indic_run) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
         const space = if (hides) f.font.glyphIndex(' ') else 0;
         for (stretch.items, places.items[skip..]) |item, place_in| {
             var place = place_in;
             var glyph = item.glyph;
-            const hidden = hides and ignorable(utf8.decode(text[item.byte..]).cp);
+            const hidden = hides and item.flags.ignorable;
             if (hidden) {
                 // A default ignorable (ZWNJ, ZWJ, a bidi mark) is the
                 // font's space with no advance, or left out when it has
@@ -333,6 +348,133 @@ fn insideCluster(it: *grapheme.Iterator, at: usize) bool {
 /// base and its marks (UAX #15's stream-safe text has at most 30 marks
 /// in a row).
 const max_lead = 32;
+
+/// An Indic stretch made ready for the Indic shaper, as HarfBuzz
+/// prepares text: marks (and ZWJ) in the cluster before them, dotted
+/// circles where a vowel sign would read as another vowel
+/// (`indic.vowelConstraint`), vowel signs in parts split (when the font
+/// has every part), marks side by side in canonical order; then each
+/// glyph's category, position, syllable and word flag.
+fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items: *std.ArrayList(gsub.Item), s: script.Script) error{OutOfMemory}!void {
+    var cps: std.ArrayList(u21) = .empty;
+    defer cps.deinit(gpa);
+    try cps.ensureTotalCapacity(gpa, items.items.len);
+    for (items.items, 0..) |*it, k| {
+        const cp = utf8.decode(text[it.origin..]).cp;
+        cps.appendAssumeCapacity(cp);
+        if (k > 0 and (cp == 0x200D or switch (category.of(cp)) {
+            .mn, .mc, .me => true,
+            else => false,
+        })) it.byte = items.items[k - 1].byte;
+    }
+    // Vowel constraints, ignorables between the two passed over (not
+    // ZWJ or ZWNJ: those keep them apart, as HarfBuzz's).
+    {
+        const passed = struct {
+            fn f(cp: u21) bool {
+                return ignorable(cp) and cp != 0x200C and cp != 0x200D;
+            }
+        }.f;
+        var i: usize = 0;
+        while (i < items.items.len) : (i += 1) {
+            if (passed(cps.items[i])) continue;
+            var j = i + 1;
+            while (j < items.items.len and passed(cps.items[j])) j += 1;
+            if (j >= items.items.len) break;
+            var second = j;
+            var matched = indic.vowelConstraint(s, cps.items[i], cps.items[j]);
+            if (!matched and s == .deva and cps.items[i] == 0x0930 and cps.items[j] == 0x094D) {
+                // र् + इ: the circle before the इ.
+                second = j + 1;
+                while (second < items.items.len and passed(cps.items[second])) second += 1;
+                matched = second < items.items.len and cps.items[second] == 0x0907;
+            }
+            if (!matched) continue;
+            var dot = items.items[second];
+            dot.glyph = font.glyphIndex(0x25CC);
+            try items.insert(gpa, second, dot);
+            try cps.insert(gpa, second, 0x25CC);
+            i = second + 1;
+        }
+    }
+    // Vowel signs in parts.
+    {
+        var i: usize = 0;
+        while (i < items.items.len) : (i += 1) {
+            const parts = indic.decompose(cps.items[i]) orelse continue;
+            const glyphs = for (parts) |part| {
+                if (font.glyphIndex(part) == 0) break false;
+            } else true;
+            if (!glyphs) continue;
+            const it = items.items[i];
+            items.items[i].glyph = font.glyphIndex(parts[0]);
+            cps.items[i] = parts[0];
+            for (parts[1..], 1..) |part, k| {
+                var next = it;
+                next.glyph = font.glyphIndex(part);
+                try items.insert(gpa, i + k, next);
+                try cps.insert(gpa, i + k, part);
+            }
+            i += parts.len - 1;
+        }
+    }
+    // Canonical order: each run of marks with a combining class, sorted
+    // by it, stably (insertion: runs are a few marks).
+    for (1..items.items.len) |i| {
+        var k = i;
+        const ccc = indic.combiningClass(cps.items[k]);
+        while (k > 0 and ccc != 0 and indic.combiningClass(cps.items[k - 1]) > ccc) : (k -= 1) {
+            std.mem.swap(gsub.Item, &items.items[k], &items.items[k - 1]);
+            std.mem.swap(u21, &cps.items[k], &cps.items[k - 1]);
+        }
+    }
+    // Letters the font has composed: a letter and its mark as one; one
+    // it lacks in its parts, when it has those.
+    {
+        var i: usize = 0;
+        while (i < items.items.len) : (i += 1) {
+            if (i + 1 < items.items.len) if (indic.compose(cps.items[i], cps.items[i + 1])) |c| {
+                const g = font.glyphIndex(c);
+                if (g != 0) {
+                    items.items[i].glyph = g;
+                    cps.items[i] = c;
+                    _ = items.orderedRemove(i + 1);
+                    _ = cps.orderedRemove(i + 1);
+                    continue;
+                }
+            };
+            const parts = indic.decomposed(cps.items[i]) orelse continue;
+            if (items.items[i].glyph != 0 or font.glyphIndex(parts[0]) == 0 or font.glyphIndex(parts[1]) == 0) continue;
+            items.items[i].glyph = font.glyphIndex(parts[0]);
+            cps.items[i] = parts[0];
+            var mark = items.items[i];
+            mark.glyph = font.glyphIndex(parts[1]);
+            try items.insert(gpa, i + 1, mark);
+            try cps.insert(gpa, i + 1, parts[1]);
+            i += 1;
+        }
+    }
+    var cats: std.ArrayList(indic.Category) = .empty;
+    defer cats.deinit(gpa);
+    try cats.resize(gpa, items.items.len);
+    for (items.items, cps.items, cats.items) |*it, cp, *c| {
+        it.cat, it.pos = indic.propsOf(cp);
+        it.mask = 0;
+        it.flags.word_char = switch (category.of(cp)) {
+            .lu, .ll, .lt, .lm, .lo, .mn, .mc, .me, .cf, .cs, .co, .cn => true,
+            else => false,
+        };
+        c.* = it.cat;
+    }
+    var at: usize = 0;
+    var serial: u16 = 1;
+    while (at < cats.items.len) {
+        const syl = indic.syllableAt(cats.items, at);
+        for (items.items[at..syl.end]) |*it| it.syllable = serial << 3 | @backingInt(syl.kind);
+        serial = if (serial == 8191) 1 else serial + 1;
+        at = syl.end;
+    }
+}
 
 /// Test-only: clusters stepped over by `insideCluster`.
 var test_cluster_steps: u64 = 0;
