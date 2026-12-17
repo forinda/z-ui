@@ -410,6 +410,10 @@ const Sink = struct {
     pub fn close(s: *Sink) void {
         s.add(.close);
     }
+    /// Past its budget: `Font.outline` stops a composite here.
+    pub fn full(s: *const Sink) bool {
+        return s.over;
+    }
 };
 
 /// `m` about (`cx`, `cy`) instead of the origin.

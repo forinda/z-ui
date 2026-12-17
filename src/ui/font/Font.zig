@@ -572,11 +572,18 @@ fn outlineAt(f: *const Font, gpa: std.mem.Allocator, glyph: u16, sink: anytype, 
             c.yy = try f2dot14(d, off + 6);
             off += 8;
         }
-        if (budget.* == 0) return error.InvalidFont;
+        if (budget.* == 0 or full(sink)) return error.InvalidFont;
         budget.* -= 1;
         try f.outlineAt(gpa, child, sink, c.then(tr), depth + 1, budget);
         if (flags & 0x0020 == 0) break; // no more components
     }
+}
+
+/// Whether `sink` says it can take no more (a sink with a budget has
+/// `full`): a composite stops there instead of decoding the rest.
+fn full(sink: anytype) bool {
+    const T = @typeInfo(@TypeOf(sink)).pointer.child;
+    return if (@hasDecl(T, "full")) sink.full() else false;
 }
 
 const GlyphPoint = struct { x: f32, y: f32, on: bool };
@@ -1333,4 +1340,33 @@ test "review of #369: symbol fonts are read at 0xF100 and 0xF200 too" {
     try testing.expectEqual(2, f.symbolGlyph('A'));
     f.tables.cmap = symbolCmap(&.{ 0, 6, 0, 12, 0, 0, 0xf2, 0x41, 0, 1, 0, 2 });
     try testing.expectEqual(2, f.symbolGlyph('A'));
+}
+
+test "a composite stops at a sink that's full: its later components aren't decoded" {
+    // A sink with a budget (COLRv1's) says when it's full; a composite
+    // naming a huge outline a thousand times stops there.
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const Counting = struct {
+        calls: usize = 0,
+        pub fn moveTo(s: *@This(), _: Point) void {
+            s.calls += 1;
+        }
+        pub fn lineTo(s: *@This(), _: Point) void {
+            s.calls += 1;
+        }
+        pub fn quadTo(s: *@This(), _: Point, _: Point) void {
+            s.calls += 1;
+        }
+        pub fn close(s: *@This()) void {
+            s.calls += 1;
+        }
+        pub fn full(s: *const @This()) bool {
+            return s.calls >= 3;
+        }
+    };
+    var sink: Counting = .{};
+    try testing.expectError(error.InvalidFont, f.outline(testing.allocator, 3, &sink));
+    try testing.expectEqual(5, sink.calls); // the first square, not the second
 }
