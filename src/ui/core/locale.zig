@@ -114,11 +114,14 @@ pub fn parse(value: []const u8) ?Locale {
         } else return null;
     }
     // glibc's script modifiers.
-    if (l.script.len == 0) for ([_][2][]const u8{ .{ "latin", "Latn" }, .{ "cyrillic", "Cyrl" }, .{ "devanagari", "Deva" }, .{ "arabic", "Arab" } }) |m| {
+    if (l.script.len == 0) for (script_modifiers) |m| {
         if (std.ascii.eqlIgnoreCase(modifier, m[0])) l.script = Tag(4).from(m[1], .title).?;
     };
     return l;
 }
+
+/// glibc's locale modifiers that name a script, and the script.
+pub const script_modifiers = [_][2][]const u8{ .{ "latin", "Latn" }, .{ "cyrillic", "Cyrl" }, .{ "devanagari", "Deva" }, .{ "arabic", "Arab" } };
 
 /// The locale messages are shown in: `LC_ALL`, else `LC_MESSAGES`, else
 /// `LANG`, the first set and not empty (`C` and `POSIX` too: they mean
