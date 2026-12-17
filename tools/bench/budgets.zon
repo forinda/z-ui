@@ -39,4 +39,10 @@
     .{ .name = "render_svg", .ms = 250, .kb = 8384 },
     .{ .name = "render_pdf", .ms = 170, .kb = 19648 },
     .{ .name = "render_image_down", .ms = 1.1, .kb = 3200 },
+    .{ .name = "build_grid_1080p", .ms = 1.9, .kb = 19200 },
+    .{ .name = "render_grid_1080p", .ms = 23, .kb = 19904 },
+    .{ .name = "render_grid_1080p_2x", .ms = 58, .kb = 50304 },
+    .{ .name = "build_grid_4k", .ms = 8.1, .kb = 71168 },
+    .{ .name = "render_grid_4k", .ms = 110, .kb = 73920 },
+    .{ .name = "render_grid_4k_1t", .ms = 260, .kb = 71168 },
 }

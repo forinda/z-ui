@@ -56,7 +56,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
-    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{});
+    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{}, null);
 }
 
 /// Most threads one render is split across.
@@ -116,20 +116,23 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
     defer gpa.free(shrunk);
     try prepareImages(cmds, clip, images, shrunk);
     const alone: Rows = .{ .y0 = area.y0, .y1 = area.y1 };
-    const io = threads.io orelse return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    const io = threads.io orelse return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     const height: usize = @intCast(clip.y1 - clip.y0);
     const wanted = threads.wanted();
-    // Two bands a thread: one held up (another process has its core)
-    // leaves its second band to the others.
-    const bands = @min(2 * wanted, height / min_band_rows, height * @as(usize, @intCast(clip.x1 - clip.x0)) / min_band_pixels);
-    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    // Two bands a thread at least: one held up (another process has its
+    // core) leaves its second band to the others. More on a big window, a
+    // band no bigger than a core's cache (`band_pixels`): threads drawing
+    // bands from memory at once wait on it (#748).
+    const pixels = height * @as(usize, @intCast(clip.x1 - clip.x0));
+    const bands = @min(@max(2 * wanted, pixels / band_pixels), max_bands, height / min_band_rows, pixels / min_band_pixels);
+    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     const workers = @min(wanted, bands);
 
     // Threads drawing at once only read the glyph cache: every glyph
     // they may draw is looked up first.
     const placed = try gpa.alloc(?Mask, cmds.len);
     defer gpa.free(placed);
-    if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     while (threads.rasterizers.items.len < bands - 1) {
         var extra = try Rasterizer.init(gpa, 1, 1);
         errdefer extra.deinit(gpa);
@@ -150,6 +153,9 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
         .glyphs = .{ .found = .{ .cache = glyphs, .placed = placed } },
         .shrunk = shrunk,
     };
+    const order = try binCommands(gpa, &split, placed);
+    defer gpa.free(order);
+    split.order = order;
     for (split.scratch[0..bands], 0..) |*to, i| to.* = if (i == 0) r else &threads.rasterizers.items[i - 1];
     var each: [max_threads]Worker = undefined;
     for (each[0..workers]) |*w| w.* = .{ .split = &split };
@@ -170,6 +176,11 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
 /// costs about what it saves.
 const min_band_rows = 16;
 const min_band_pixels = 8 * 1024;
+/// Pixels in a band past which a render takes more bands: 512 KiB, a
+/// core's L2 cache on most desktops.
+const band_pixels = 128 * 1024;
+/// Most bands a render is split into: a 4K window in `band_pixels`.
+const max_bands = 64;
 
 /// A render split into bands of rows, taken by threads one at a time.
 const Split = struct {
@@ -182,17 +193,76 @@ const Split = struct {
     bands: usize,
     glyphs: Glyphs,
     shrunk: []const ?ImageCache.Shrunk,
+    /// Band i draws the commands at `order[starts[i]..starts[i + 1]]`.
+    order: []const u32 = &.{},
+    starts: [max_bands + 1]u32 = undefined,
     /// The next band no thread has taken.
     next: std.atomic.Value(usize) = .init(0),
     /// Each band's, written by the thread that drew it.
-    results: [2 * max_threads]Error!void = undefined,
+    results: [max_bands]Error!void = undefined,
     /// Each band's rasterizer, whichever thread draws it.
-    scratch: [2 * max_threads]*Rasterizer = undefined,
+    scratch: [max_bands]*Rasterizer = undefined,
 
     fn rows(s: *const Split, i: usize) Rows {
         return .{ .y0 = s.top + @as(i32, @intCast(s.height * i / s.bands)), .y1 = s.top + @as(i32, @intCast(s.height * (i + 1) / s.bands)) };
     }
+
+    /// The band holding row `y`, the first or last for rows beyond them.
+    fn bandOf(s: *const Split, y: i32) usize {
+        if (y < s.top) return 0;
+        const r: usize = @intCast(y - s.top);
+        if (r >= s.height) return s.bands - 1;
+        var i = r * s.bands / s.height;
+        while (i > 0 and s.rows(i).y0 > y) i -= 1;
+        while (i + 1 < s.bands and s.rows(i).y1 <= y) i += 1;
+        return i;
+    }
 };
+
+/// Each band's commands: those whose pixels may fall in its rows, by
+/// `damage.bounds` (a glyph by its mask, as drawn), and every clip and
+/// group, which the bands after them depend on; a command reaching no
+/// band left out. In draw order, as `order`, band i's from
+/// `s.starts[i]`. A full window of text has each band read its own
+/// cells, not every command (#748).
+fn binCommands(gpa: std.mem.Allocator, s: *Split, placed: []const ?Mask) error{OutOfMemory}![]u32 {
+    const bands = s.bands;
+    // Each command's first and last band (last < first: none).
+    const span = try gpa.alloc([2]u16, s.cmds.len);
+    defer gpa.free(span);
+    var counts: [max_bands]u32 = @splat(0);
+    for (s.cmds, placed, span) |cmd, p, *sp| {
+        const ys: ?[2]i32 = switch (cmd) {
+            .glyph => |c| if (p) |m| .{ toPixel(c.y) - m.mask.top, toPixel(c.y) - m.mask.top + @as(i32, @intCast(m.mask.height)) } else null,
+            .rect, .border, .line, .image => if (damage.bounds(cmd, &.{})) |a| .{ a.y0 - 1, a.y1 + 1 } else null,
+            else => .{ std.math.minInt(i32), std.math.maxInt(i32) },
+        };
+        sp.* = .{ 1, 0 };
+        const y = ys orelse continue;
+        if (y[1] <= s.top or y[0] >= s.top + @as(i32, @intCast(s.height)) or y[1] <= y[0]) continue;
+        sp.* = .{ @intCast(s.bandOf(y[0])), @intCast(s.bandOf(y[1] - 1)) };
+        for (sp[0]..sp[1] + 1) |i| counts[i] += 1;
+    }
+    var total: u32 = 0;
+    for (0..bands) |i| {
+        s.starts[i] = total;
+        total += counts[i];
+    }
+    s.starts[bands] = total;
+    const order = try gpa.alloc(u32, total);
+    var next: [max_bands]u32 = undefined;
+    @memcpy(next[0..bands], s.starts[0..bands]);
+    for (span, 0..) |sp, ci| for (sp[0]..sp[1] + 1) |i| {
+        order[next[i]] = @intCast(ci);
+        next[i] += 1;
+    };
+    return order;
+}
+
+/// The index of the `k`th command to draw: `only`'s, else `k`.
+fn pick(only: ?[]const u32, k: usize) usize {
+    return if (only) |o| o[k] else k;
+}
 
 /// One thread drawing bands of a `Split`, each with the band's
 /// rasterizer, until none are left.
@@ -204,7 +274,7 @@ const Worker = struct {
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.bands) return;
-            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), s.scratch[i], s.glyphs, s.shrunk);
+            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), s.scratch[i], s.glyphs, s.shrunk, s.order[s.starts[i]..s.starts[i + 1]]);
         }
     }
 };
@@ -215,6 +285,14 @@ const Worker = struct {
 /// bigger than all of it, kept only until the next miss): those looked
 /// up before are gone.
 fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, placed: []?Mask) Error!bool {
+    const misses = glyphs.misses;
+    if (!try prefetchPass(cmds, clip, glyphs, placed)) return false;
+    // A glyph added may have moved the others (masks are found by
+    // pointer): again, now that every one is in, so nothing moves.
+    return glyphs.misses == misses or try prefetchPass(cmds, clip, glyphs, placed);
+}
+
+fn prefetchPass(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, placed: []?Mask) Error!bool {
     const clears = glyphs.clears;
     for (cmds, placed) |cmd, *p| {
         p.* = null;
@@ -383,15 +461,16 @@ const Rows = struct {
     }
 };
 
-/// A glyph's mask and the pixel column its left edge goes at: a cache
-/// entry's, copied (`GlyphCache.Placed` points into the cache's table,
-/// which moves as it grows; the coverage stays until a clear).
+/// A glyph's mask and the pixel column its left edge goes at.
 const Mask = struct {
-    mask: raster.GlyphBitmap,
+    /// In the cache: no glyph is added or dropped while it's drawn, and
+    /// threads drawing at once only read it. A pointer, not a copy, so a
+    /// band reading every glyph command's mask reads 16 bytes of each.
+    mask: *const raster.GlyphBitmap,
     x: i32,
 
     fn of(p: GlyphCache.Placed) Mask {
-        return .{ .mask = p.mask.*, .x = p.x };
+        return .{ .mask = p.mask, .x = p.x };
     }
 };
 
@@ -419,7 +498,9 @@ const Glyphs = union(enum) {
 /// bands drawn at once on several threads never touch the same pixel.
 /// Images shrunk past 2× are drawn from `shrunk` (by command index;
 /// empty or null: averaged here).
-fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk) Error!void {
+/// `only`: the indices of the commands to draw, in order (`binCommands`:
+/// those that may draw in the band, and every clip and group); null, all.
+fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk, only: ?[]const u32) Error!void {
     // Each entry: the clip and exact edges to go back to, whether a
     // group pushed it (pop_group's), and a soft clip's saved edge pixels.
     var stack: [max_clips]Pushed = undefined;
@@ -441,7 +522,8 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
     // The clip's part in the band: what commands draw into (`view`).
     var drawn = band.of(clip);
     var view = surface.view(drawn);
-    for (cmds, 0..) |cmd, ci| switch (cmd) {
+    const n = if (only) |o| o.len else cmds.len;
+    for (0..n) |k| switch (cmds[pick(only, k)]) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
             const cut = edges.cut(rc);
@@ -621,7 +703,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
                 };
-            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (ci < shrunk.len) shrunk[ci] else null);
+            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (pick(only, k) < shrunk.len) shrunk[pick(only, k)] else null);
         },
         .path => |c| try drawPath(gpa, r, &scratch, &view, clip, drawn, c),
         .glyph => |c| {
@@ -630,9 +712,11 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 .cache => |cache| Mask.of(try cache.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue),
                 // Looked up before for every glyph near `area`, which
                 // holds every clip.
-                .found => |f| f.placed[ci] orelse continue,
+                .found => |f| f.placed[pick(only, k)] orelse continue,
             };
             const top = toPixel(c.y) - p.mask.top;
+            // Outside the rows drawn (another thread's band): nothing to do.
+            if (top >= drawn.y1 or top + @as(i32, @intCast(p.mask.height)) <= drawn.y0) continue;
             // A color glyph (emoji) is an image: its own colors, never
             // through the text contrast tables.
             if (p.mask.color) |px| {
@@ -2502,7 +2586,7 @@ test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixe
         try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
         const band: i32 = 1 + rnd.intRangeAtMost(i32, 0, 20);
         var y: i32 = 0;
-        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache }, &.{});
+        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache }, &.{}, null);
         try testing.expectEqualSlices(u32, &whole, &banded);
     }
 }
@@ -2923,4 +3007,93 @@ test "golden: color glyphs beside text, on light and dark" {
         try render(gpa, list.commands.items, &b, &r, &cache);
     }
     try golden.expectMatches(b, "color_glyphs");
+}
+
+/// Test helper: a terminal's cells, `cols` × `rows` of 14 px JetBrains
+/// Mono (font 0, bold 1): a background on some, colors of the three
+/// kinds, bold, a wide character over two cells, a combining accent
+/// drawn over its cell's letter.
+fn cellGrid(arena: std.mem.Allocator, cache: *const GlyphCache, cols: usize, n_rows: usize) ![]DrawList.Command {
+    var cmds: std.ArrayList(DrawList.Command) = .empty;
+    try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = @floatFromInt(cols * 8), .h = @floatFromInt(n_rows * 17) }, .color = .hex(0x181818) } });
+    const fonts = cache.fonts.items;
+    const text = "fn main() { return 0x2A; }  Ωé█│";
+    for (0..n_rows) |r| {
+        var it = (try std.unicode.Utf8View.init(text)).iterator();
+        var c: usize = 0;
+        while (c < cols) : (c += 1) {
+            const cp = it.nextCodepoint() orelse blk: {
+                it = (try std.unicode.Utf8View.init(text)).iterator();
+                break :blk it.nextCodepoint().?;
+            };
+            const x: f32 = @floatFromInt(c * 8);
+            const y: f32 = @floatFromInt(r * 17);
+            const k = r * cols + c;
+            const wide = cp == 0x2588 and c + 1 < cols;
+            if (k % 5 == 0) try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = if (wide) 16 else 8, .h = 17 }, .color = .hex(@intCast(0x203040 + k * 0x050301 % 0x404040)) } });
+            const bold: u16 = @intFromBool(k % 7 == 0);
+            const fg: Color = switch (k % 3) {
+                0 => .hex(0xcd3131),
+                1 => .{ .r = @intCast(k * 51 % 256), .g = 0x99, .b = 0xcc },
+                else => .{ .r = @intCast(k % 256), .g = @intCast(k * 7 % 256), .b = @intCast(255 - k % 256) },
+            };
+            try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(cp), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            if (cp == 'e' or cp == 'a') try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(0x301), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            if (wide) c += 1;
+        }
+    }
+    return cmds.items;
+}
+
+test "#748: a terminal's cells, drawn in bands on four threads, are the same as on one; golden" {
+    const bundled = @import("../font/bundled.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(bundled.mono));
+    _ = try cache.addFont(try Font.parse(bundled.mono_bold));
+    const cmds = try cellGrid(arena.allocator(), &cache, 40, 12);
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    try expectThreadedSame(cmds, 320, 204, .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 }, &cache, &threads);
+    try testing.expect(threads.bands > 1);
+    // A damaged area across bands' edges, and at a fractional pen.
+    try expectThreadedSame(cmds, 320, 204, .{ .x0 = 13, .y0 = 31, .x1 = 290, .y1 = 177 }, &cache, &threads);
+    const px = try testing.allocator.alloc(u32, 320 * 204);
+    defer testing.allocator.free(px);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = 320, .height = 204, .stride = 320 };
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try renderThreaded(testing.allocator, cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 }, &r, &cache, &images, &threads);
+    try golden.expectMatches(b, "software_cell_grid");
+}
+
+test "#748: drawn on threads first, into an empty glyph cache that grows as it goes, the same as on one" {
+    const bundled = @import("../font/bundled.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(bundled.mono));
+    _ = try cache.addFont(try Font.parse(bundled.mono_bold));
+    const cmds = try cellGrid(arena.allocator(), &cache, 40, 12);
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const area: damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 };
+    var many: [320 * 204]u32 = @splat(0xff000000);
+    var one: [320 * 204]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &many, .width = 320, .height = 204, .stride = 320 };
+    try renderThreaded(testing.allocator, cmds, &b, area, &r, &cache, &images, &threads);
+    try testing.expect(threads.bands > 1);
+    var a: Bitmap = .{ .pixels = &one, .width = 320, .height = 204, .stride = 320 };
+    try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
+    try testing.expectEqualSlices(u32, &one, &many);
 }
