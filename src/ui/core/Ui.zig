@@ -16,7 +16,7 @@
 //! list, damage, input routing, widget state, semantic tree and title
 //! (`PerWindow`, swapped into `Ui`'s fields while its frame is built).
 //!
-//! Design: https://forinda.github.io/z-ui-website/design (UI model: hybrid, per-frame arena).
+//! Design: https://zui.forinda.org/design (UI model: hybrid, per-frame arena).
 
 const std = @import("std");
 const builtin = @import("builtin");

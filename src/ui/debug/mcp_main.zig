@@ -4,7 +4,7 @@
 //! starts. Reads MCP messages from stdin, a line each, and writes the
 //! replies to stdout; tool calls go to the app's debug socket (the
 //! argument, or `$ZUI_DEBUG_SOCKET`). See
-//! https://forinda.github.io/z-ui-website/how-it-works/debug-server.
+//! https://zui.forinda.org/how-it-works/debug-server.
 
 const std = @import("std");
 const mcp = @import("mcp.zig");

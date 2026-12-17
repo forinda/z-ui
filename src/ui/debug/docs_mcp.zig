@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! `zui-docs-mcp`'s tools: the published docs site
-//! (https://forinda.github.io/z-ui-website/) served to AI tools over MCP
+//! (https://zui.forinda.org/) served to AI tools over MCP
 //! (https://modelcontextprotocol.io/specification), with `mcp.zig`'s
 //! protocol and stdio framing. The site publishes every page as markdown
 //! beside its HTML and lists them in `pages.json` (llmstxt.org's
@@ -27,7 +27,7 @@ const fuzzy = @import("../text/fuzzy.zig");
 const Net = @import("../net/Net.zig");
 
 /// Where the docs are published.
-pub const default_site = "https://forinda.github.io/z-ui-website";
+pub const default_site = "https://zui.forinda.org";
 /// The most a page's markdown may be, in bytes.
 pub const max_page = 1 << 20;
 /// The most `pages.json` may be, in bytes.

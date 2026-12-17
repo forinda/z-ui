@@ -8,8 +8,8 @@ z-ui is a desktop UI framework (zui) written in Zig from the ground up. swala, t
 its own repository ([forinda/swala](https://github.com/forinda/swala)) and depends on zui as a package, like any app.
 Everything talks directly to the OS: the Wayland wire protocol over a Unix socket (no libwayland), Win32, Cocoa via
 the Objective-C runtime. Pixels come from our own software renderer; text from our own font engine.
-Docs live on the website, https://forinda.github.io/z-ui-website/ (repo [forinda/z-ui-website](https://github.com/forinda/z-ui-website)):
-[Design](https://forinda.github.io/z-ui-website/design). Plan: [Roadmap](https://forinda.github.io/z-ui-website/design/roadmap) and the GitHub milestones; [Features](https://forinda.github.io/z-ui-website/design/features) says
+Docs live on the website, https://zui.forinda.org/ (repo [forinda/z-ui-website](https://github.com/forinda/z-ui-website)):
+[Design](https://zui.forinda.org/design). Plan: [Roadmap](https://zui.forinda.org/design/roadmap) and the GitHub milestones; [Features](https://zui.forinda.org/design/features) says
 what is built.
 Status: pre-alpha, nothing stable.
 
@@ -203,7 +203,7 @@ Windows cross-build and CI).
 | `docs/` | `README.md` (points to the website, where the docs live), `theme-pairs.json` (generated, `zig build theme-pairs`), `handoff.md` (committed), `releasing.md` (how to cut a release); `docs/superpowers/` holds local specs and plans (gitignored, never commit) |
 | `.scratch/` | local research and throwaway experiments (gitignored, never commit). Research is refined into `docs/` |
 
-Planned layers (see the [Design](https://forinda.github.io/z-ui-website/design) page): platform → software renderer + draw list → font engine → text layout → UI core →
+Planned layers (see the [Design](https://zui.forinda.org/design) page): platform → software renderer + draw list → font engine → text layout → UI core →
 widgets. Each lives under `src/ui/<layer>/`.
 
 ## Rules
@@ -224,7 +224,7 @@ widgets. Each lives under `src/ui/<layer>/`.
 - **Tests first.** Write the failing test, watch it fail, then implement. Bug fixes start with a reproducing test.
   Platform behavior that can't run in CI is verified by hand on a real system and said so in the PR.
 - **Docs change with the code.** The docs live in [forinda/z-ui-website](https://github.com/forinda/z-ui-website)
-  ([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)). A change to behavior, a design decision or what is built (the Features
+  ([Writing docs](https://zui.forinda.org/guide/writing-docs)). A change to behavior, a design decision or what is built (the Features
   page) comes with a website pull request; the two link each other.
 - **Changelog.** A PR's line in the changelog is its change file (`.changes/<name>.md`, optional) or else its
   title, gathered at release (`tools/changelog.zig`). Titles are conventional commits written for app authors; one
@@ -256,7 +256,7 @@ Claude Code setup in `.claude/`:
   `git commit` and `gh` text naming projects outside this work; for the planner and reviewers (in their frontmatter),
   `read-only-bash.sh`: Bash commands that only read. `.claude/settings.local.json` is yours, gitignored.
 
-The UI reviewers read the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
+The UI reviewers read the [Desktop UI review checklist](https://zui.forinda.org/design/ui-checklist).
 
 ## Commits and PRs
 

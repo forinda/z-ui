@@ -38,7 +38,7 @@
 //! Sizes are in pixels, like the draw list (multiply logical sizes by
 //! `Frame.scale`).
 //!
-//! How it works: https://forinda.github.io/z-ui-website/how-it-works/text-and-frames ("Boxes").
+//! How it works: https://zui.forinda.org/how-it-works/text-and-frames ("Boxes").
 //! Heights may depend on widths: a leaf with `Content` (wrapped text)
 //! fits its width to the content, may shrink to the content's minimum,
 //! and between the width and the height passes is asked its height at
