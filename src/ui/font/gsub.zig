@@ -455,6 +455,7 @@ const Ctx = struct {
                     if (!c.spend(1)) return false;
                     const lig = sub(set, 0, be(u16, set, 2 + 2 * l) orelse return false) orelse continue;
                     if ((be(u16, lig, 2) orelse continue) != g.len) continue;
+                    if (!c.spend(g.len - 1)) return false;
                     for (g[1..], 0..) |it, p| {
                         if (be(u16, lig, 4 + 2 * p) != it.glyph) break;
                     } else return true;
@@ -1368,6 +1369,27 @@ test "wouldApply counts every ligature record it reads against its budget" {
         .{ .kind = 4, .subtables = &.{try manyLigatures(gpa, 5000, true)} },
     }), null);
     try testing.expect(!try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
+}
+
+test "wouldApply counts every component it compares against its budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Two ligatures of 2100 glyphs: the first differs at its end, the
+    // second is the probe's.
+    const n = 2100;
+    var b = bytes(gpa);
+    try b.u16s(&.{ 1, 8, 1, 14, 1, 1, 1, 2, 6, 8 + 2 * n });
+    for (0..2) |r| {
+        try b.u16s(&.{ 9, n });
+        for (1..n) |k| try b.u16s(&.{if (r == 0 and k == n - 1) 3 else 2});
+    }
+    const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .subtables = &.{b.buf.items} },
+    }), null);
+    var glyphs: [n]u16 = @splat(2);
+    glyphs[0] = 1;
+    try testing.expect(!try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &glyphs, true));
 }
 
 test "wouldApply's budget is the call's, shared by every lookup it tries" {
