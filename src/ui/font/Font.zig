@@ -499,11 +499,16 @@ fn Clamped(comptime S: type) type {
         sink: S,
         box: Box,
 
+        // A font's box upside down (untrusted `head`): the edges in
+        // either order, never std.math.clamp's assertion.
         fn at(c: *const @This(), p: Point) Point {
-            return .{
-                .x = std.math.clamp(p.x, @as(f32, @floatFromInt(c.box.x_min)), @as(f32, @floatFromInt(c.box.x_max))),
-                .y = std.math.clamp(p.y, @as(f32, @floatFromInt(c.box.y_min)), @as(f32, @floatFromInt(c.box.y_max))),
-            };
+            const b = c.box;
+            return .{ .x = within(p.x, b.x_min, b.x_max), .y = within(p.y, b.y_min, b.y_max) };
+        }
+        fn within(v: f32, a: i16, b: i16) f32 {
+            const lo: f32 = @floatFromInt(@min(a, b));
+            const hi: f32 = @floatFromInt(@max(a, b));
+            return @min(@max(v, lo), hi);
         }
         pub fn moveTo(c: *@This(), p: Point) void {
             c.sink.moveTo(c.at(p));
@@ -1475,4 +1480,13 @@ test "an instance's outline stays inside the box damage takes for it, whatever i
     var m: Max = .{};
     try bold.outline(gpa, 1, &m);
     try testing.expect(m.x <= @as(f32, @floatFromInt(box.x_max)));
+}
+
+test "an instance of a font whose box is upside down outlines without a panic" {
+    const data = try test_font.variableFont(testing.allocator);
+    defer testing.allocator.free(data);
+    var f = try Font.parse(data);
+    f.bbox = .{ .x_min = 500, .y_min = 500, .x_max = -500, .y_max = -500 };
+    const bold = f.instance(&.{.{ .tag = "wght".*, .value = 900 }});
+    _ = try outlineText(&bold, 1);
 }
