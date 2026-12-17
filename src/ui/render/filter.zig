@@ -26,8 +26,9 @@ const Input = DrawList.FilterInput;
 const Px = [4]f32;
 
 /// Runs `steps` over `pixels` (premultiplied ARGB8888, `w` × `h`, rows
-/// `w` apart) and writes the last one's result back.
-pub fn apply(gpa: std.mem.Allocator, pixels: []u32, w: usize, h: usize, steps: []const Step) error{OutOfMemory}!void {
+/// `w` apart) and writes the last one's result back. The steps' lengths
+/// are times `scale` in pixels.
+pub fn apply(gpa: std.mem.Allocator, pixels: []u32, w: usize, h: usize, steps: []const Step, scale: f32) error{OutOfMemory}!void {
     if (steps.len == 0 or w == 0 or h == 0) return;
     const n = w * h;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -60,16 +61,16 @@ pub fn apply(gpa: std.mem.Allocator, pixels: []u32, w: usize, h: usize, steps: [
         switch (st.op) {
             .blur => |b| {
                 @memcpy(out, in);
-                try blur(a, out, w, h, b.x, b.y);
+                try blur(a, out, w, h, b.x * scale, b.y * scale);
             },
-            .offset => |o| shift(out, in, w, h, o.x, o.y),
+            .offset => |o| shift(out, in, w, h, o.x * scale, o.y * scale),
             .flood => |c| @memset(out, premultiplied(c)),
             .drop_shadow => |d| {
                 const tint = premultiplied(d.color);
                 const shadow = try a.alloc(Px, n);
                 for (shadow, in) |*s, p| s.* = .{ tint[0] * p[3], tint[1] * p[3], tint[2] * p[3], tint[3] * p[3] };
-                try blur(a, shadow, w, h, d.x, d.y);
-                shift(out, shadow, w, h, d.dx, d.dy);
+                try blur(a, shadow, w, h, d.x * scale, d.y * scale);
+                shift(out, shadow, w, h, d.dx * scale, d.dy * scale);
                 for (out, in) |*o, p| o.* = over(p, o.*);
             },
             .merge => |m| {
@@ -283,5 +284,14 @@ test "hostile values: not a number, huge offsets and blurs, a result named befor
         .{ .in = .{ .result = 9 }, .op = .{ .blur = .{ .x = 1e9, .y = 1e9 } } },
         .{ .op = .{ .drop_shadow = .{ .dx = -1e30, .dy = 0, .x = nan, .y = 3, .color = .hex(0xff0000) } } },
     };
-    try apply(testing.allocator, &px, 4, 4, &steps);
+    try apply(testing.allocator, &px, 4, 4, &steps, 1);
+}
+
+test "lengths are times the scale in pixels" {
+    var px: [16]u32 = @splat(0);
+    px[0] = 0xffffffff;
+    const steps = [_]Step{.{ .op = .{ .offset = .{ .x = 1, .y = 1 } } }};
+    try apply(testing.allocator, &px, 4, 4, &steps, 2);
+    try testing.expectEqual(0xffffffff, px[2 * 4 + 2]);
+    try testing.expectEqual(0, px[0]);
 }

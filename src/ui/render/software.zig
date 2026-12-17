@@ -619,7 +619,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             @memset(px, 0);
             const mask: ?[]u32 = if (g.mask) try gpa.alloc(u32, w * h) else null;
             if (mask) |m| @memset(m, 0);
-            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .masking = g.mask, .filter = g.filter, .outer = outer, .band = outer_band };
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .masking = g.mask, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
             ng += 1;
             // A mask draws first, into a layer of its own.
             surface = .{ .bmp = .{ .pixels = mask orelse px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
@@ -640,7 +640,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 gpa.free(g.pixels);
                 if (g.mask) |m| gpa.free(m);
             }
-            if (g.filter.len > 0) try filters.apply(gpa, g.pixels, @intCast(g.layer.x1 - g.layer.x0), @intCast(g.layer.y1 - g.layer.y0), g.filter);
+            if (g.filter.len > 0) try filters.apply(gpa, g.pixels, @intCast(g.layer.x1 - g.layer.x0), @intCast(g.layer.y1 - g.layer.y0), g.filter, g.filter_scale);
             band = g.band;
             surface = g.prev;
             depth -= 1;
@@ -1339,6 +1339,7 @@ const Group = struct {
     /// Drawing the mask still (before `end_mask`).
     masking: bool = false,
     filter: []const DrawList.FilterStep = &.{},
+    filter_scale: f32 = 1,
     /// The clip and rows around it: where the layer goes.
     outer: Clip,
     band: Rows,

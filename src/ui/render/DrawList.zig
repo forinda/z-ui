@@ -151,8 +151,10 @@ pub const Command = union(enum) {
     /// the group. With a `filter` (at most `max_filter_steps`), the layer
     /// goes through it first; it reaches across the whole `rect` (the
     /// filter region), whatever the clip around it. In SVG's order: the
-    /// filter, then the clip path, the mask and the opacity.
-    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: bool = false, filter: []const FilterStep = &.{} },
+    /// filter, then the clip path, the mask and the opacity. The steps'
+    /// lengths (blurs, offsets) are times `filter_scale` in pixels: a
+    /// document's units, drawn at any size.
+    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: bool = false, filter: []const FilterStep = &.{}, filter_scale: f32 = 1 },
     /// Ends a group's mask: what follows is what it masks.
     end_mask,
     pop_group,

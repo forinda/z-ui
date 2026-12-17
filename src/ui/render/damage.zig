@@ -283,6 +283,7 @@ fn sum(cmd: Command) u64 {
         h.update(&.{ g.opacity, @intFromBool(g.clip != null), @intFromBool(g.mask) });
         if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
         for (g.filter) |st| hashStep(&h, st);
+        if (g.filter.len > 0) h.update(std.mem.asBytes(&g.filter_scale));
         return h.final();
     }
     if (cmd != .image) return 0;
