@@ -69,6 +69,7 @@ pub fn build(b: *std.Build) void {
         // The Indic shaping test's fonts and HarfBuzz's output, read at
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
+        for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
         test_step.dependOn(&run_tests.step);
     }
     // bench: zui's benchmarks (tools/bench), always a release build,
@@ -301,6 +302,16 @@ const indic_test_files = [_][]const u8{
     "expected.txt",                 "corpus.txt",                   "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
     "NotoSansGurmukhi-Regular.ttf", "NotoSansGujarati-Regular.ttf", "NotoSansOriya-Regular.ttf",      "NotoSansTamil-Regular.ttf",
     "NotoSansTelugu-Regular.ttf",   "NotoSansKannada-Regular.ttf",  "NotoSansMalayalam-Regular.ttf",
+};
+
+/// test/use's files `text/use.zig`'s test reads.
+const use_test_files = [_][]const u8{
+    "expected.txt",                    "corpus.txt",                    "NotoSansSinhala-Regular.ttf", "NotoSerifTibetan-Regular.ttf",
+    "NotoSansBalinese-Regular.ttf",    "NotoSansJavanese-Regular.ttf",  "NotoSansBatak-Regular.ttf",   "NotoSansChakma-Regular.ttf",
+    "NotoSansTaiTham-Regular.ttf",     "NotoSansSundanese-Regular.ttf", "NotoSansTirhuta-Regular.ttf", "NotoSansSharada-Regular.ttf",
+    "NotoSansBrahmi-Regular.ttf",      "NotoSansBuginese-Regular.ttf",  "NotoSansCham-Regular.ttf",    "NotoSansLepcha-Regular.ttf",
+    "NotoSansKhojki-Regular.ttf",      "NotoSansModi-Regular.ttf",      "NotoSansTakri-Regular.ttf",   "NotoSansLimbu-Regular.ttf",
+    "NotoSansMeeteiMayek-Regular.ttf", "NotoSansTaiViet-Regular.ttf",   "NotoSansTaiLe-Regular.ttf",   "NotoSansSaurashtra-Regular.ttf",
 };
 
 const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup" };
