@@ -368,6 +368,16 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     const n_input = seqs[1].len + extra;
     if (n_input > max_context or seqs[0].len > max_context or seqs[2].len > max_context) return null;
     if (!c.spend(n_input + seqs[0].len + seqs[2].len)) return null;
+    // GSUB's would_apply: the input is the whole buffer, compared as
+    // given; backtrack and lookahead refused with zero context, else
+    // not looked at. Nothing applied.
+    if (@hasField(@TypeOf(c.*), "probe") and c.probe) {
+        const g = c.glyphs();
+        if (i != 0 or n_input != g.len) return null;
+        if (c.zero_context and (seqs[0].len != 0 or seqs[2].len != 0)) return null;
+        for (extra..n_input) |k| if (!seqs[1].matches(k - extra, g[k].glyph)) return null;
+        return g.len;
+    }
     var at: [max_context]usize = undefined;
     at[0] = i;
     if (first_in_input and !seqs[1].matches(0, c.glyphs()[i].glyph)) return null;
@@ -385,10 +395,6 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         j = c.next(props, j) orelse return null;
         if (!seqs[2].matches(k, c.glyphs()[j].glyph)) return null;
     }
-    // GSUB's would_apply: the input is the whole buffer, nothing applied
-    // (backtrack and lookahead, past its ends, never matched).
-    if (@hasField(@TypeOf(c.*), "probe") and c.probe)
-        return if (at[n_input - 1] + 1 == c.glyphs().len) c.glyphs().len else null;
     // Matched: apply each record at its input position. A nested
     // lookup that changes the buffer's length (GSUB only) changes the
     // input sequence too, as in HarfBuzz: glyphs a multiple substitution

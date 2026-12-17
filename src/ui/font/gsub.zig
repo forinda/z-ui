@@ -268,7 +268,7 @@ pub const Masked = struct { tag: [4]u8, bit: u16 };
 /// context around them (HarfBuzz's would_substitute): a single, multiple
 /// or alternate substitution to one glyph, a ligature of all of them, a
 /// context whose input is all of them. Nothing is changed.
-pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8, tag: [4]u8, glyphs: []const u16) error{OutOfMemory}!bool {
+pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8, tag: [4]u8, glyphs: []const u16, zero_context: bool) error{OutOfMemory}!bool {
     const table = f.tables.gsub orelse return false;
     if (glyphs.len == 0) return false;
     const list = sub(table, 0, be(u16, table, 8) orelse return false) orelse return false;
@@ -277,7 +277,7 @@ pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8,
     for (glyphs) |g| try buf.append(gpa, .{ .glyph = g, .byte = 0 });
     var lookups: [max_lookups]u16 = undefined;
     for (otl.featureLookups(table, script, &.{tag}, false, &lookups)) |index| {
-        var c: Ctx = .{ .gpa = gpa, .list = list, .gdef = .init(f.tables.gdef), .items = &buf, .max_len = buf.items.len, .budget = 4096, .probe = true };
+        var c: Ctx = .{ .gpa = gpa, .list = list, .gdef = .init(f.tables.gdef), .items = &buf, .max_len = buf.items.len, .budget = 4096, .probe = true, .zero_context = zero_context };
         if (try c.applyAt(index, 0, 0) != null) return true;
     }
     return false;
@@ -356,6 +356,9 @@ const Ctx = struct {
     /// `wouldApply`: report whether a lookup matches the whole buffer,
     /// changing nothing.
     probe: bool = false,
+    /// With `probe`: a context with backtrack or lookahead never matches
+    /// (HarfBuzz's zero_context); off, only its input is compared.
+    zero_context: bool = true,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -407,7 +410,9 @@ const Ctx = struct {
         if (depth > max_depth or !c.spend(1)) return null;
         const lookup = otl.Lookup.at(c.list, index) orelse return null;
         const props = lookup.props;
-        if (i >= c.glyphs().len or c.gdef.skips(props, c.glyphs()[i].glyph)) return null;
+        // A probe compares the glyphs as given (HarfBuzz's would_apply
+        // skips nothing).
+        if (i >= c.glyphs().len or (!c.probe and c.gdef.skips(props, c.glyphs()[i].glyph))) return null;
         // A joining form's stage acts on glyphs of that form only: a
         // context's nested lookups too, wherever its records point.
         if (c.form != .none and c.glyphs()[i].form != c.form) return null;
@@ -445,6 +450,7 @@ const Ctx = struct {
                 if (be(u16, st, 0) != 1 or k >= (be(u16, st, 4) orelse return false)) return false;
                 const set = sub(st, 0, be(u16, st, 6 + 2 * @as(usize, k)) orelse return false) orelse return false;
                 for (0..be(u16, set, 0) orelse return false) |l| {
+                    if (!c.spend(1)) return false;
                     const lig = sub(set, 0, be(u16, set, 2 + 2 * l) orelse return false) orelse continue;
                     if ((be(u16, lig, 2) orelse continue) != g.len) continue;
                     for (g[1..], 0..) |it, p| {
@@ -1323,10 +1329,54 @@ test "wouldApply: a single substitution only to one glyph, a ligature only to al
         .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 9, .components = &.{2} }}})} },
     }), null);
     const script: []const [4]u8 = &.{"dev2".*};
-    try testing.expect(try wouldApply(gpa, &f, script, "blwf".*, &.{5}));
-    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 5, 2 }));
-    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 2, 5 }));
-    try testing.expect(try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2 }));
-    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2, 2 }));
-    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{1}));
+    try testing.expect(try wouldApply(gpa, &f, script, "blwf".*, &.{5}, true));
+    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 5, 2 }, true));
+    try testing.expect(!try wouldApply(gpa, &f, script, "blwf".*, &.{ 2, 5 }, true));
+    try testing.expect(try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2 }, true));
+    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{ 1, 2, 2 }, true));
+    try testing.expect(!try wouldApply(gpa, &f, script, "pstf".*, &.{1}, true));
+}
+
+test "wouldApply compares the glyphs as given: a first glyph the lookup's flag would skip still matches" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // IgnoreMarks, and glyph 1 (a virama, say) a mark.
+    const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .flag = 0x0008, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 9, .components = &.{2} }}})} },
+    }), try gdefTable(gpa, &.{.{ 1, 1, 3 }}));
+    try testing.expect(try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
+}
+
+test "wouldApply counts every ligature record it reads against its budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // One set of 5000 records, all but the last naming another glyph.
+    const n = 5000;
+    var b = bytes(gpa);
+    try b.u16s(&.{ 1, 8, 1, 14, 1, 1, 1, n });
+    for (0..n - 1) |_| try b.u16s(&.{2 + 2 * n});
+    try b.u16s(&.{2 + 2 * n + 6});
+    try b.u16s(&.{ 9, 2, 3, 9, 2, 2 });
+    const f = try fontWith(gpa, try gsubTable(gpa, "dev2", &.{.{ .tag = "pref", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .subtables = &.{b.buf.items} },
+    }), null);
+    try testing.expect(!try wouldApply(gpa, &f, &.{"dev2".*}, "pref".*, &.{ 1, 2 }, true));
+}
+
+test "wouldApply with zero context refuses a context needing glyphs around; without, it compares the input alone" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // rphf: 1 2 followed by 3.
+    const f = try fontWith(gpa, try gsubTable(gpa, "deva", &.{.{ .tag = "rphf", .lookups = &.{0} }}, &.{
+        .{ .kind = 6, .subtables = &.{try chain3(gpa, &.{}, &.{ &.{1}, &.{2} }, &.{&.{3}}, &.{.{ .at = 0, .lookup = 1 }})} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 5)} },
+    }), null);
+    const script: []const [4]u8 = &.{"deva".*};
+    try testing.expect(!try wouldApply(gpa, &f, script, "rphf".*, &.{ 1, 2 }, true));
+    try testing.expect(try wouldApply(gpa, &f, script, "rphf".*, &.{ 1, 2 }, false));
+    try testing.expect(!try wouldApply(gpa, &f, script, "rphf".*, &.{ 1, 3 }, false));
+    try testing.expect(!try wouldApply(gpa, &f, script, "rphf".*, &.{1}, false));
 }

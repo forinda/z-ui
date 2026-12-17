@@ -185,9 +185,11 @@ const Plan = struct {
     }
 
     /// Whether `tag`'s lookups apply to `glyphs`, alone (HarfBuzz's
-    /// would_substitute, with zero context).
+    /// would_substitute: zero context but for old-spec fonts and
+    /// Malayalam).
     fn wouldSubstitute(p: *const Plan, comptime tag: []const u8, glyphs: []const u16) error{OutOfMemory}!bool {
-        return gsub.wouldApply(p.gpa, p.font, p.script, tag[0..4].*, glyphs);
+        const zero = !p.old_spec and p.cfg.script != .malayalam;
+        return gsub.wouldApply(p.gpa, p.font, p.script, tag[0..4].*, glyphs, zero);
     }
 };
 
