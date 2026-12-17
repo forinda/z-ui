@@ -258,6 +258,15 @@ debug: ?*DebugServer = null,
 /// (`Bridge.takeRequests`: clicks, focus, values) through the app's
 /// input. Linux only.
 accessibility: ?*Bridge = null,
+/// Where screen readers read a large text outside the window its node
+/// holds (`Semantics.TextWindow`, #747): the app's, asked on the frame's
+/// thread while `run` polls `accessibility`. None: only the window.
+text_source: ?Semantics.TextSource = null,
+/// Large texts' edits (`TextWindow.edits`) of frames built but not shown
+/// (built again after input, or off screen), owned: the next frame of
+/// the window puts them before its own, so screen readers hear each
+/// once (review of #762).
+edit_carry: std.ArrayList(Carried) = .empty,
 /// Another window's frame was shown, or one closed: screen readers hear
 /// it once the turn of every window is done.
 a11y_others: bool = false,
@@ -1077,6 +1086,8 @@ pub const Frame = struct {
     window_id: WindowId = .main,
     /// Which of the app's windows has the keyboard focus; null for none.
     focused_window: ?WindowId = .main,
+    /// Large texts' edits from frames built and not shown (`Ui.edit_carry`).
+    carried: []const Carried = &.{},
     /// The app's windows (`Ui.windows`); null in frames built by hand
     /// without a `Ui`.
     windows: ?*Windows = null,
@@ -1649,6 +1660,19 @@ pub const Frame = struct {
             how.focused = i.focused;
         };
         const i = try f.semantics.add(f.arena, d, how);
+        if (f.semantics.nodes.items[i].window) |*w| {
+            w.generation = f.serial;
+            for (f.carried) |c| if (c.window == f.window_id and c.id == d.id) {
+                const all = try f.arena.alloc(Semantics.TextEdit, c.edits.len + w.edits.len);
+                for (all[0..c.edits.len], c.edits) |*e, src| {
+                    e.* = src;
+                    e.inserted = try f.arena.dupe(u8, src.inserted);
+                }
+                @memcpy(all[c.edits.len..], w.edits);
+                w.edits = all;
+                break;
+            };
+        }
         // Layers are painted by z, then in the order pushed (`end`).
         if (f.open_layers.items.len > 0) {
             const at = f.open_layers.items[f.open_layers.items.len - 1].index;
@@ -2171,8 +2195,54 @@ pub fn init(gpa: std.mem.Allocator) Ui {
 /// `build(ctx, *Frame)`, and ends it (`Frame.end`: layers on top); keeps
 /// its semantic tree. Every frame `run` builds goes through here, shown,
 /// built off screen for the debug server, or the last before closing.
+/// A node's edits from frames not shown (`Ui.edit_carry`).
+pub const Carried = struct { window: WindowId, id: Semantics.Id, edits: []Semantics.TextEdit };
+
+/// The most edits carried for one node: past it, the oldest are lost.
+// ponytail: a window that never shows a frame (and builds many off
+// screen) drops edits past this; screen readers reread on focus anyway.
+const max_carried = 4096;
+
+/// Keeps frame `f`'s large texts' edits until a frame of its window is
+/// shown (`dropEdits`): they replace the window's carried ones, which
+/// they hold.
+fn keepEdits(ui: *Ui, f: *const Frame) error{OutOfMemory}!void {
+    ui.dropEdits(f.window_id);
+    for (f.semantics.nodes.items) |n| if (n.window) |w| if (w.edits.len > 0) {
+        const from = w.edits.len -| max_carried;
+        const edits = try ui.gpa.alloc(Semantics.TextEdit, w.edits.len - from);
+        var done: usize = 0;
+        errdefer {
+            for (edits[0..done]) |e| ui.gpa.free(e.inserted);
+            ui.gpa.free(edits);
+        }
+        for (edits, w.edits[from..]) |*e, src| {
+            e.* = src;
+            e.inserted = try ui.gpa.dupe(u8, src.inserted);
+            done += 1;
+        }
+        try ui.edit_carry.append(ui.gpa, .{ .window = f.window_id, .id = n.id, .edits = edits });
+    };
+}
+
+/// Forgets window `w`'s carried edits (all with null): its frame shown.
+fn dropEdits(ui: *Ui, w: ?WindowId) void {
+    var k: usize = 0;
+    while (k < ui.edit_carry.items.len) {
+        const c = ui.edit_carry.items[k];
+        if (w != null and c.window != w.?) {
+            k += 1;
+            continue;
+        }
+        for (c.edits) |e| ui.gpa.free(e.inserted);
+        ui.gpa.free(c.edits);
+        _ = ui.edit_carry.swapRemove(k);
+    }
+}
+
 fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, scale: f32, ctx: anytype, comptime build: anytype) !Frame {
     var f = try ui.begin(width, height, scale);
+    f.carried = ui.edit_carry.items;
     f.focused = focused;
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
@@ -2233,6 +2303,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     std.debug.assert(f.scopes.items.len == 0); // a pushId without popId
     std.debug.assert(f.semantics.open.items.len == 0); // a beginNode without endNode
     ui.semantics = f.semantics.nodes.items;
+    try ui.keepEdits(&f);
     ui.drawn = f.list.commands.items;
     ui.drawn_popups = f.native_layers.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
@@ -2589,6 +2660,8 @@ pub fn deinit(ui: *Ui) void {
     ui.damage.deinit(ui.gpa);
     deinitPopupDamage(&ui.popup_damage, ui.gpa);
     ui.title.deinit(ui.gpa);
+    ui.dropEdits(null);
+    ui.edit_carry.deinit(ui.gpa);
     if (ui.rasterizer) |*r| r.deinit(ui.gpa);
     ui.render_threads.deinit(ui.gpa);
 }
@@ -3274,6 +3347,8 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             quit = quit or f.close_window;
             loop.acted = true;
         }
+        // This frame is shown: its edits (carried ones too) go with it.
+        ui.dropEdits(ui.building);
         if (quit) return true;
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
         try window.setCursor(f.cursor);
@@ -3600,9 +3675,11 @@ fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Br
         if (n == others.len) break;
         others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
         others[n].window = @backingInt(x.id);
+        others[n].source = ui.text_source;
         n += 1;
     }
     v.others = others[0..n];
+    v.source = ui.text_source;
     return v;
 }
 
@@ -8973,4 +9050,61 @@ test "#665: nothing is sent where the keys don't go to a field: a password's cut
     // A read-only text area: copy and select all only.
     const ro: Semantics.Node = .{ .label = "", .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .parent = null, .depth = 0, .id = @fromBackingInt(1), .role = .document, .value = "ab", .caret = .{ .at = 2, .anchor = 0 }, .state = .{ .read_only = true } };
     try testing.expect(editCaps(&.{ro}, ro.id, .empty).eql(.initMany(&.{ .copy, .select_all })));
+}
+
+test "review of #762: a large text's edits made in a frame built again after input reach the frame shown" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        /// Built again without the key, the frame shown held the edit.
+        carried: bool = false,
+        /// The app tells an edit once, in the frame its key came in.
+        fn build(app: *@This(), f: *Frame) !void {
+            const typed = for (f.events) |e| {
+                if (e == .key and e.key.pressed) break true;
+            } else false;
+            var text: [1]u8 = .{'x'};
+            const one = [_]Semantics.TextEdit{.{ .at = 0, .inserted = &text }};
+            try f.describe(.{ .id = f.id(@src(), 0), .role = .document, .label = "Notes", .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .window = .{ .total = 1, .edits = if (typed) &one else &.{} } });
+            text[0] = '?'; // the app's buffer, reused: the tree has its own
+            const n = f.semantics.nodes.items[f.semantics.nodes.items.len - 1];
+            if (!typed and n.window.?.edits.len == 1 and std.mem.eql(u8, n.window.?.edits[0].inserted, "x")) app.carried = true;
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    w.inject(.{ .key = .{ .key = .a, .code = 30, .pressed = true } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.carried);
+    try testing.expectEqual(0, ui.edit_carry.items.len);
+}
+
+test "#747: the app's text source goes to screen readers with every window's view" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    _ = try ui.openWindow(.{ .width = 6, .height = 3 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const Src = struct {
+        fn read(_: *anyopaque, _: u32, _: Semantics.Id, _: u32, _: u32, _: []u8) ?[]const u8 {
+            return null;
+        }
+    };
+    var ctx: u8 = 0;
+    ui.text_source = .{ .ctx = &ctx, .read = Src.read };
+    var others: [Bridge.max_windows]Bridge.View = undefined;
+    const v = ui.accessibleViews(true, &others);
+    try testing.expectEqual(@as(*anyopaque, &ctx), v.source.?.ctx);
+    try testing.expectEqual(1, v.others.len);
+    try testing.expectEqual(@as(*anyopaque, &ctx), v.others[0].source.?.ctx);
 }

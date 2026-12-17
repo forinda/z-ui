@@ -56,7 +56,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
 pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
-    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{});
+    try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{}, null);
 }
 
 /// Most threads one render is split across.
@@ -116,20 +116,23 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
     defer gpa.free(shrunk);
     try prepareImages(cmds, clip, images, shrunk);
     const alone: Rows = .{ .y0 = area.y0, .y1 = area.y1 };
-    const io = threads.io orelse return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    const io = threads.io orelse return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     const height: usize = @intCast(clip.y1 - clip.y0);
     const wanted = threads.wanted();
-    // Two bands a thread: one held up (another process has its core)
-    // leaves its second band to the others.
-    const bands = @min(2 * wanted, height / min_band_rows, height * @as(usize, @intCast(clip.x1 - clip.x0)) / min_band_pixels);
-    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    // Two bands a thread at least: one held up (another process has its
+    // core) leaves its second band to the others. More on a big window, a
+    // band no bigger than a core's cache (`band_pixels`): threads drawing
+    // bands from memory at once wait on it (#748).
+    const pixels = height * @as(usize, @intCast(clip.x1 - clip.x0));
+    const bands = @min(@max(2 * wanted, pixels / band_pixels), max_bands, height / min_band_rows, pixels / min_band_pixels);
+    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     const workers = @min(wanted, bands);
 
     // Threads drawing at once only read the glyph cache: every glyph
     // they may draw is looked up first.
     const placed = try gpa.alloc(?Mask, cmds.len);
     defer gpa.free(placed);
-    if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk);
+    if (!try prefetch(cmds, clip, glyphs, placed)) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     while (threads.rasterizers.items.len < bands - 1) {
         var extra = try Rasterizer.init(gpa, 1, 1);
         errdefer extra.deinit(gpa);
@@ -150,6 +153,9 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
         .glyphs = .{ .found = .{ .cache = glyphs, .placed = placed } },
         .shrunk = shrunk,
     };
+    const order = try binCommands(gpa, &split, placed);
+    defer gpa.free(order);
+    split.order = order;
     for (split.scratch[0..bands], 0..) |*to, i| to.* = if (i == 0) r else &threads.rasterizers.items[i - 1];
     var each: [max_threads]Worker = undefined;
     for (each[0..workers]) |*w| w.* = .{ .split = &split };
@@ -170,6 +176,11 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
 /// costs about what it saves.
 const min_band_rows = 16;
 const min_band_pixels = 8 * 1024;
+/// Pixels in a band past which a render takes more bands: 512 KiB, a
+/// core's L2 cache on most desktops.
+const band_pixels = 128 * 1024;
+/// Most bands a render is split into: a 4K window in `band_pixels`.
+const max_bands = 64;
 
 /// A render split into bands of rows, taken by threads one at a time.
 const Split = struct {
@@ -182,17 +193,76 @@ const Split = struct {
     bands: usize,
     glyphs: Glyphs,
     shrunk: []const ?ImageCache.Shrunk,
+    /// Band i draws the commands at `order[starts[i]..starts[i + 1]]`.
+    order: []const u32 = &.{},
+    starts: [max_bands + 1]u32 = undefined,
     /// The next band no thread has taken.
     next: std.atomic.Value(usize) = .init(0),
     /// Each band's, written by the thread that drew it.
-    results: [2 * max_threads]Error!void = undefined,
+    results: [max_bands]Error!void = undefined,
     /// Each band's rasterizer, whichever thread draws it.
-    scratch: [2 * max_threads]*Rasterizer = undefined,
+    scratch: [max_bands]*Rasterizer = undefined,
 
     fn rows(s: *const Split, i: usize) Rows {
         return .{ .y0 = s.top + @as(i32, @intCast(s.height * i / s.bands)), .y1 = s.top + @as(i32, @intCast(s.height * (i + 1) / s.bands)) };
     }
+
+    /// The band holding row `y`, the first or last for rows beyond them.
+    fn bandOf(s: *const Split, y: i32) usize {
+        if (y < s.top) return 0;
+        const r: usize = @intCast(y - s.top);
+        if (r >= s.height) return s.bands - 1;
+        var i = r * s.bands / s.height;
+        while (i > 0 and s.rows(i).y0 > y) i -= 1;
+        while (i + 1 < s.bands and s.rows(i).y1 <= y) i += 1;
+        return i;
+    }
 };
+
+/// Each band's commands: those whose pixels may fall in its rows, by
+/// `damage.bounds` (a glyph by its mask, as drawn), and every clip and
+/// group, which the bands after them depend on; a command reaching no
+/// band left out. In draw order, as `order`, band i's from
+/// `s.starts[i]`. A full window of text has each band read its own
+/// cells, not every command (#748).
+fn binCommands(gpa: std.mem.Allocator, s: *Split, placed: []const ?Mask) error{OutOfMemory}![]u32 {
+    const bands = s.bands;
+    // Each command's first and last band (last < first: none).
+    const span = try gpa.alloc([2]u16, s.cmds.len);
+    defer gpa.free(span);
+    var counts: [max_bands]u32 = @splat(0);
+    for (s.cmds, placed, span) |cmd, p, *sp| {
+        const ys: ?[2]i32 = switch (cmd) {
+            .glyph => |c| if (p) |m| .{ toPixel(c.y) - m.mask.top, toPixel(c.y) - m.mask.top + @as(i32, @intCast(m.mask.height)) } else null,
+            .rect, .border, .line, .image => if (damage.bounds(cmd, &.{})) |a| .{ a.y0 - 1, a.y1 + 1 } else null,
+            else => .{ std.math.minInt(i32), std.math.maxInt(i32) },
+        };
+        sp.* = .{ 1, 0 };
+        const y = ys orelse continue;
+        if (y[1] <= s.top or y[0] >= s.top + @as(i32, @intCast(s.height)) or y[1] <= y[0]) continue;
+        sp.* = .{ @intCast(s.bandOf(y[0])), @intCast(s.bandOf(y[1] - 1)) };
+        for (sp[0]..sp[1] + 1) |i| counts[i] += 1;
+    }
+    var total: u32 = 0;
+    for (0..bands) |i| {
+        s.starts[i] = total;
+        total += counts[i];
+    }
+    s.starts[bands] = total;
+    const order = try gpa.alloc(u32, total);
+    var next: [max_bands]u32 = undefined;
+    @memcpy(next[0..bands], s.starts[0..bands]);
+    for (span, 0..) |sp, ci| for (sp[0]..sp[1] + 1) |i| {
+        order[next[i]] = @intCast(ci);
+        next[i] += 1;
+    };
+    return order;
+}
+
+/// The index of the `k`th command to draw: `only`'s, else `k`.
+fn pick(only: ?[]const u32, k: usize) usize {
+    return if (only) |o| o[k] else k;
+}
 
 /// One thread drawing bands of a `Split`, each with the band's
 /// rasterizer, until none are left.
@@ -204,7 +274,7 @@ const Worker = struct {
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.bands) return;
-            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), s.scratch[i], s.glyphs, s.shrunk);
+            s.results[i] = drawRows(s.gpa, s.cmds, s.target, s.area, s.rows(i), s.scratch[i], s.glyphs, s.shrunk, s.order[s.starts[i]..s.starts[i + 1]]);
         }
     }
 };
@@ -215,6 +285,14 @@ const Worker = struct {
 /// bigger than all of it, kept only until the next miss): those looked
 /// up before are gone.
 fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, placed: []?Mask) Error!bool {
+    const misses = glyphs.misses;
+    if (!try prefetchPass(cmds, clip, glyphs, placed)) return false;
+    // A glyph added may have moved the others (masks are found by
+    // pointer): again, now that every one is in, so nothing moves.
+    return glyphs.misses == misses or try prefetchPass(cmds, clip, glyphs, placed);
+}
+
+fn prefetchPass(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, placed: []?Mask) Error!bool {
     const clears = glyphs.clears;
     for (cmds, placed) |cmd, *p| {
         p.* = null;
@@ -238,6 +316,7 @@ fn prefetch(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache, pla
 // thread alone; split across the threads if images change size often.
 /// Whether an image is averaged, shrunk past 2× (`prepareImages`).
 fn shrinks(c: @FieldType(DrawList.Command, "image")) bool {
+    if (c.transform) |t| if (!axisAligned(t)) return false;
     if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) return false;
     const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
     const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
@@ -383,15 +462,16 @@ const Rows = struct {
     }
 };
 
-/// A glyph's mask and the pixel column its left edge goes at: a cache
-/// entry's, copied (`GlyphCache.Placed` points into the cache's table,
-/// which moves as it grows; the coverage stays until a clear).
+/// A glyph's mask and the pixel column its left edge goes at.
 const Mask = struct {
-    mask: raster.GlyphBitmap,
+    /// In the cache: no glyph is added or dropped while it's drawn, and
+    /// threads drawing at once only read it. A pointer, not a copy, so a
+    /// band reading every glyph command's mask reads 16 bytes of each.
+    mask: *const raster.GlyphBitmap,
     x: i32,
 
     fn of(p: GlyphCache.Placed) Mask {
-        return .{ .mask = p.mask.*, .x = p.x };
+        return .{ .mask = p.mask, .x = p.x };
     }
 };
 
@@ -419,7 +499,9 @@ const Glyphs = union(enum) {
 /// bands drawn at once on several threads never touch the same pixel.
 /// Images shrunk past 2× are drawn from `shrunk` (by command index;
 /// empty or null: averaged here).
-fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk) Error!void {
+/// `only`: the indices of the commands to draw, in order (`binCommands`:
+/// those that may draw in the band, and every clip and group); null, all.
+fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk, only: ?[]const u32) Error!void {
     // Each entry: the clip and exact edges to go back to, whether a
     // group pushed it (pop_group's), and a soft clip's saved edge pixels.
     var stack: [max_clips]Pushed = undefined;
@@ -441,7 +523,8 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
     // The clip's part in the band: what commands draw into (`view`).
     var drawn = band.of(clip);
     var view = surface.view(drawn);
-    for (cmds, 0..) |cmd, ci| switch (cmd) {
+    const n = if (only) |o| o.len else cmds.len;
+    for (0..n) |k| switch (cmds[pick(only, k)]) {
         .push_clip => |rc| {
             if (depth == max_clips) return error.UnbalancedClip;
             const cut = edges.cut(rc);
@@ -606,6 +689,10 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
         .image => |c| {
             if (c.width == 0 or c.height == 0) continue;
             std.debug.assert(c.pixels.len >= c.width * c.height);
+            if (c.transform) |t| if (!axisAligned(t)) {
+                drawTransformed(&view, drawn, t, c.width, c.height, c.pixels, c.filter);
+                continue;
+            };
             const w: f32 = @floatFromInt(c.width);
             const h: f32 = @floatFromInt(c.height);
             if (isWhole(c.rect) and c.rect.w == w and c.rect.h == h) {
@@ -621,7 +708,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
                     view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
                 };
-            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (ci < shrunk.len) shrunk[ci] else null);
+            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (pick(only, k) < shrunk.len) shrunk[pick(only, k)] else null);
         },
         .path => |c| try drawPath(gpa, r, &scratch, &view, clip, drawn, c),
         .glyph => |c| {
@@ -630,9 +717,11 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
                 .cache => |cache| Mask.of(try cache.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue),
                 // Looked up before for every glyph near `area`, which
                 // holds every clip.
-                .found => |f| f.placed[ci] orelse continue,
+                .found => |f| f.placed[pick(only, k)] orelse continue,
             };
             const top = toPixel(c.y) - p.mask.top;
+            // Outside the rows drawn (another thread's band): nothing to do.
+            if (top >= drawn.y1 or top + @as(i32, @intCast(p.mask.height)) <= drawn.y0) continue;
             // A color glyph (emoji) is an image: its own colors, never
             // through the text contrast tables.
             if (p.mask.color) |px| {
@@ -778,6 +867,104 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
             view.blendPremultiplied(x - clip.x0, y - clip.y0, px);
         }
     }
+}
+
+/// Whether an image's transform only scales and moves it, its corner
+/// staying top left: then it draws into its bounds (`rect`), as without.
+fn axisAligned(t: path.Transform) bool {
+    return t.b == 0 and t.c == 0 and t.a > 0 and t.d > 0;
+}
+
+/// An image through transform `t` (the unit square to pixels, #382):
+/// each pixel of its quad sampled through the inverse as `drawScaled`
+/// samples (bilinear, or past a 2× shrink the average of what the pixel
+/// covers, its footprint's bounds in the image), its edges covered by
+/// the share of 4 × 4 points inside.
+// ponytail: a pixel none of whose corners or center fall in the quad
+// (a quad thinner than a pixel) is skipped; the footprint past a 2×
+// shrink is its bounds, not the turned square.
+fn drawTransformed(view: *Bitmap, clip: Clip, t: path.Transform, width: usize, height: usize, pixels: []const u32, filter: DrawList.Filter) void {
+    const inv = t.inverse() orelse return;
+    const w: f32 = @floatFromInt(width);
+    const h: f32 = @floatFromInt(height);
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for ([_]path.Point{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } }) |p| {
+        const q = t.apply(p);
+        x0 = @min(x0, q.x);
+        y0 = @min(y0, q.y);
+        x1 = @max(x1, q.x);
+        y1 = @max(y1, q.y);
+    }
+    if (!(std.math.isFinite(x0) and std.math.isFinite(y0) and std.math.isFinite(x1) and std.math.isFinite(y1))) return;
+    const px0 = @max(clip.x0, toPixel(@floor(x0)));
+    const py0 = @max(clip.y0, toPixel(@floor(y0)));
+    const px1 = @min(clip.x1, toPixel(@ceil(x1)));
+    const py1 = @min(clip.y1, toPixel(@ceil(y1)));
+    // Image pixels a screen pixel spans, across and down: at most
+    // `max_footprint`, so an untrusted transform (a PDF's, sheared till
+    // each pixel's box spans the whole image) reads at most 17 × 17
+    // pixels a pixel.
+    // ponytail: past a 16× shrink the average is of the middle 16 × 16;
+    // a shrunk copy (a mip level) to sample from would be exact.
+    const sx = @min(max_footprint, (@abs(inv.a) + @abs(inv.c)) * w);
+    const sy = @min(max_footprint, (@abs(inv.b) + @abs(inv.d)) * h);
+    const average = filter == .linear and (sx > 2 or sy > 2);
+    const inside = struct {
+        fn f(m: path.Transform, x: f32, y: f32) bool {
+            const p = m.apply(.{ .x = x, .y = y });
+            return p.x >= 0 and p.x <= 1 and p.y >= 0 and p.y <= 1;
+        }
+    }.f;
+    var y = py0;
+    while (y < py1) : (y += 1) {
+        const fy: f32 = @floatFromInt(y);
+        var x = px0;
+        while (x < px1) : (x += 1) {
+            const fx: f32 = @floatFromInt(x);
+            var corners: u8 = 0;
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |o| corners += @intFromBool(inside(inv, fx + o[0], fy + o[1]));
+            var cov: u32 = 16;
+            if (corners != 4) {
+                cov = 0;
+                for (0..4) |j| for (0..4) |i| {
+                    cov += @intFromBool(inside(inv, fx + (@as(f32, @floatFromInt(i)) + 0.5) / 4, fy + (@as(f32, @floatFromInt(j)) + 0.5) / 4));
+                };
+                if (cov == 0) continue;
+            }
+            // The centre may map outside a pixel only partly covered:
+            // sampled from the image's nearest point.
+            const c = inv.apply(.{ .x = fx + 0.5, .y = fy + 0.5 });
+            const u = std.math.clamp(c.x * w, 0, w);
+            const v = std.math.clamp(c.y * h, 0, h);
+            const px = if (average)
+                averaged(pixels, width, Taps.init(u - sx / 2, sx, width), Taps.init(v - sy / 2, sy, height))
+            else switch (filter) {
+                .nearest => pixels[index(v, height) * width + index(u, width)],
+                .linear => bilinear(pixels, width, height, u - 0.5, v - 0.5),
+            };
+            blendCovered(view, x - clip.x0, y - clip.y0, px, cov);
+        }
+    }
+}
+
+/// The most image pixels across or down one screen pixel of an image
+/// through a transform averages (`drawTransformed`).
+const max_footprint = 16;
+
+/// Premultiplied pixel `px` blended at `x`, `y` over `cov` of 16 of it.
+fn blendCovered(view: *Bitmap, x: i32, y: i32, px: u32, cov: u32) void {
+    if (cov >= 16) return view.blendPremultiplied(x, y, px);
+    const a: u8 = @intCast(px >> 24);
+    if (a == 0) return;
+    const un = struct {
+        fn f(c: u32, alpha: u8) u8 {
+            return @intCast(@min(255, ((c & 0xff) * 255 + alpha / 2) / alpha));
+        }
+    }.f;
+    view.blend(x, y, .{ .r = un(px >> 16, a), .g = un(px >> 8, a), .b = un(px, a), .a = a }, @intCast(cov * 255 / 16));
 }
 
 /// The image pixel at position `p` (in pixels) of a row or column of `n`.
@@ -2502,7 +2689,7 @@ test "drawn in bands of rows, a frame is the same as drawn whole, pixel for pixe
         try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
         const band: i32 = 1 + rnd.intRangeAtMost(i32, 0, 20);
         var y: i32 = 0;
-        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache }, &.{});
+        while (y < h) : (y += band) try drawRows(testing.allocator, cmds, &b, area, .{ .y0 = y, .y1 = y + band }, &r, .{ .cache = &cache }, &.{}, null);
         try testing.expectEqualSlices(u32, &whole, &banded);
     }
 }
@@ -2756,6 +2943,10 @@ fn bandsAllocations(first: [3]usize) !usize {
         };
         split.scratch[0] = &rs[0];
         split.scratch[1] = &rs[1];
+        // Each band's commands, as `renderThreaded` gives them.
+        const order = try binCommands(gpa, &split, &.{ null, null });
+        defer gpa.free(order);
+        split.order = order;
         var each: [2]Worker = .{ .{ .split = &split }, .{ .split = &split } };
         each[w].draw();
         each[1 - w].draw();
@@ -2923,4 +3114,232 @@ test "golden: color glyphs beside text, on light and dark" {
         try render(gpa, list.commands.items, &b, &r, &cache);
     }
     try golden.expectMatches(b, "color_glyphs");
+}
+
+/// Test helper: a terminal's cells, `cols` × `rows` of 14 px JetBrains
+/// Mono (font 0, bold 1): a background on some, colors of the three
+/// kinds, bold, a wide character over two cells, a combining accent
+/// drawn over its cell's letter.
+fn cellGrid(arena: std.mem.Allocator, cache: *const GlyphCache, cols: usize, n_rows: usize) ![]DrawList.Command {
+    var cmds: std.ArrayList(DrawList.Command) = .empty;
+    try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = @floatFromInt(cols * 8), .h = @floatFromInt(n_rows * 17) }, .color = .hex(0x181818) } });
+    const fonts = cache.fonts.items;
+    const text = "fn main() { return 0x2A; }  Ωé█│";
+    for (0..n_rows) |r| {
+        var it = (try std.unicode.Utf8View.init(text)).iterator();
+        var c: usize = 0;
+        while (c < cols) : (c += 1) {
+            const cp = it.nextCodepoint() orelse blk: {
+                it = (try std.unicode.Utf8View.init(text)).iterator();
+                break :blk it.nextCodepoint().?;
+            };
+            const x: f32 = @floatFromInt(c * 8);
+            const y: f32 = @floatFromInt(r * 17);
+            const k = r * cols + c;
+            const wide = cp == 0x2588 and c + 1 < cols;
+            if (k % 5 == 0) try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = if (wide) 16 else 8, .h = 17 }, .color = .hex(@intCast(0x203040 + k * 0x050301 % 0x404040)) } });
+            const bold: u16 = @intFromBool(k % 7 == 0);
+            const fg: Color = switch (k % 3) {
+                0 => .hex(0xcd3131),
+                1 => .{ .r = @intCast(k * 51 % 256), .g = 0x99, .b = 0xcc },
+                else => .{ .r = @intCast(k % 256), .g = @intCast(k * 7 % 256), .b = @intCast(255 - k % 256) },
+            };
+            try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(cp), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            if (cp == 'e' or cp == 'a') try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(0x301), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            if (wide) c += 1;
+        }
+    }
+    return cmds.items;
+}
+
+test "#748: a terminal's cells, drawn in bands on four threads, are the same as on one; golden" {
+    const bundled = @import("../font/bundled.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(bundled.mono));
+    _ = try cache.addFont(try Font.parse(bundled.mono_bold));
+    const cmds = try cellGrid(arena.allocator(), &cache, 40, 12);
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    try expectThreadedSame(cmds, 320, 204, .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 }, &cache, &threads);
+    try testing.expect(threads.bands > 1);
+    // A damaged area across bands' edges, and at a fractional pen.
+    try expectThreadedSame(cmds, 320, 204, .{ .x0 = 13, .y0 = 31, .x1 = 290, .y1 = 177 }, &cache, &threads);
+    const px = try testing.allocator.alloc(u32, 320 * 204);
+    defer testing.allocator.free(px);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = 320, .height = 204, .stride = 320 };
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    try renderThreaded(testing.allocator, cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 }, &r, &cache, &images, &threads);
+    try golden.expectMatches(b, "software_cell_grid");
+}
+
+test "#748: drawn on threads first, into an empty glyph cache that grows as it goes, the same as on one" {
+    const bundled = @import("../font/bundled.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(bundled.mono));
+    _ = try cache.addFont(try Font.parse(bundled.mono_bold));
+    const cmds = try cellGrid(arena.allocator(), &cache, 40, 12);
+    var threads: Threads = .{ .count = 4, .io = testing.io };
+    defer threads.deinit(testing.allocator);
+    var images: ImageCache = .init(testing.allocator, 1 << 20);
+    defer images.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const area: damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = 320, .y1 = 204 };
+    var many: [320 * 204]u32 = @splat(0xff000000);
+    var one: [320 * 204]u32 = @splat(0xff000000);
+    var b: Bitmap = .{ .pixels = &many, .width = 320, .height = 204, .stride = 320 };
+    try renderThreaded(testing.allocator, cmds, &b, area, &r, &cache, &images, &threads);
+    try testing.expect(threads.bands > 1);
+    var a: Bitmap = .{ .pixels = &one, .width = 320, .height = 204, .stride = 320 };
+    try renderArea(testing.allocator, cmds, &a, area, &r, &cache);
+    try testing.expectEqualSlices(u32, &one, &many);
+}
+
+/// An image's bounds in pixels under `t` (the unit square to pixels).
+fn boundsOf(t: path.Transform) DrawList.Rect {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    for ([_]path.Point{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } }) |p| {
+        const q = t.apply(p);
+        x0 = @min(x0, q.x);
+        y0 = @min(y0, q.y);
+        x1 = @max(x1, q.x);
+        y1 = @max(y1, q.y);
+    }
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// 20 × 20 px, turned by `deg` about (32, 32), on 64 × 64 px.
+fn turned(deg: f32) path.Transform {
+    return path.Transform.scaling(20, 20).then(.translation(-10, -10)).then(.rotation(deg * std.math.pi / 180)).then(.translation(32, 32));
+}
+
+test "#382: an image turned 30° covers its quad: inside its pixels, outside nothing, its edges part covered" {
+    const red: [4]u32 = @splat(0xffff0000);
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const t = turned(30);
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 2, .height = 2, .pixels = &red, .transform = t } }});
+    const inv = t.inverse().?;
+    var edge: usize = 0;
+    for (0..64) |y| for (0..64) |x| {
+        const p = inv.apply(.{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 });
+        const v = px[y * 64 + x];
+        // A pixel's center within 0.75 px of the quad's edge (1/20 per px).
+        const m = 0.75 / 20.0;
+        if (p.x > m and p.x < 1 - m and p.y > m and p.y < 1 - m) {
+            try testing.expectEqual(0xffff0000, v);
+        } else if (p.x < -m or p.x > 1 + m or p.y < -m or p.y > 1 + m) {
+            try testing.expectEqual(black, v);
+        } else if (v != black and v != 0xffff0000) edge += 1;
+    };
+    try testing.expect(edge > 40);
+}
+
+test "#382: a sheared image keeps its pixels where they map; one axis-aligned draws as its rect does" {
+    // Left red, right blue.
+    const two = [_]u32{ 0xffff0000, 0xff0000ff };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const shear: path.Transform = .{ .a = 40, .b = 0, .c = 20, .d = 40, .e = 2, .f = 12 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = shear } }});
+    for ([_][3]f32{ .{ 0.2, 0.5, 0 }, .{ 0.8, 0.5, 1 }, .{ 0.2, 0.9, 0 }, .{ 0.8, 0.1, 1 } }) |c| {
+        const q = shear.apply(.{ .x = c[0], .y = c[1] });
+        try testing.expectEqual(two[@intFromFloat(c[2])], px[@as(usize, @intFromFloat(q.y)) * 64 + @as(usize, @intFromFloat(q.x))]);
+    }
+    // Left of the sheared quad's left edge, inside its bounds: nothing.
+    try testing.expectEqual(black, px[50 * 64 + 4]);
+    // Scaled and moved, no turn: the same pixels as its rect.
+    const straight: path.Transform = .{ .a = 5, .d = 3, .e = 0.5, .f = 1.25 };
+    const via = try draw(&.{.{ .image = .{ .rect = boundsOf(straight), .width = 2, .height = 2, .pixels = &checker8, .transform = straight } }});
+    const rect = try draw(&.{.{ .image = .{ .rect = .{ .x = 0.5, .y = 1.25, .w = 5, .h = 3 }, .width = 2, .height = 2, .pixels = &checker8 } }});
+    try testing.expectEqualSlices(u32, &rect, &via);
+    // Mirrored along an axis: drawn through it, not into its bounds.
+    const mirror: path.Transform = .{ .a = -4, .d = 2, .e = 6 };
+    const flipped = try draw(&.{.{ .image = .{ .rect = boundsOf(mirror), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = mirror } }});
+    try testing.expectEqual(0xff0000ff, flipped[3]); // blue at the left
+    try testing.expectEqual(0xffff0000, flipped[5]);
+    // Flattened or not finite: nothing.
+    const flat: path.Transform = .{ .a = 4, .b = 4, .c = 2, .d = 2 };
+    const none = try draw(&.{.{ .image = .{ .rect = boundsOf(flat), .width = 2, .height = 2, .pixels = &checker8, .transform = flat } }});
+    try testing.expectEqualSlices(u32, &(try draw(&.{})), &none);
+}
+
+const checker8 = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
+
+test "#382: an image turned and shrunk past 2× averages what each pixel covers" {
+    // 64 × 64 stripes, a pixel wide, turned 30° into 16 × 16: gray.
+    var stripes: [64 * 64]u32 = undefined;
+    for (&stripes, 0..) |*p, i| p.* = if (i % 2 == 0) 0xffffffff else 0xff000000;
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    const t = path.Transform.scaling(16, 16).then(.translation(-8, -8)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(32, 32));
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 64, .height = 64, .pixels = &stripes, .transform = t } }});
+    const g: u8 = @truncate(px[32 * 64 + 32] >> 8);
+    // Half white in linear light: sRGB 188 or so, never a stripe's.
+    try testing.expect(g > 170 and g < 205);
+}
+
+test "review of #762: a sliver of an image between a pixel's corners and centre is drawn; an edge whose centre maps outside keeps its colour" {
+    // Its long side along the diagonal, a fifth of a pixel across:
+    // x - y between -0.6 and -0.4, missing every corner and centre.
+    const two = [_]u32{ 0xffffffff, 0xffffffff };
+    const sliver: path.Transform = .{ .a = 8, .b = 8, .c = 0.2, .d = 0, .e = 1, .f = 1.6 };
+    const out = try draw(&.{.{ .image = .{ .rect = boundsOf(sliver), .width = 2, .height = 1, .pixels = &two, .transform = sliver } }});
+    var lit: usize = 0;
+    for (out) |p| lit += @intFromBool(p != black);
+    try testing.expect(lit > 0);
+    // Mirrored, shrunk past 16×: its last quarter pixel, at x 32, white.
+    const wide = try testing.allocator.alloc(u32, 1024 * 32);
+    defer testing.allocator.free(wide);
+    @memset(wide, 0xffffffff);
+    const m: path.Transform = .{ .a = -32, .d = 32, .e = 32.25 };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(m), .width = 1024, .height = 32, .pixels = wide, .transform = m } }});
+    try testing.expect(px[16 * 64 + 32] != black);
+    try testing.expectEqual(0xffffffff, px[16 * 64 + 20]);
+}
+
+test "#382: an image sheared till each pixel's footprint spans it reads a bounded box a pixel" {
+    // 1024 × 1024, sheared so a screen pixel's bounds in it span all of
+    // it: without the cap, 64 × 64 pixels each reading a million.
+    const big = try testing.allocator.alloc(u32, 1024 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 0xffffffff);
+    const shear: path.Transform = .{ .a = 64, .b = 64, .c = 63.9, .d = 64.1 };
+    var px: [64 * 64]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
+    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 1024, .height = 1024, .pixels = big, .transform = shear } }});
+    var lit: usize = 0;
+    for (px) |p| lit += @intFromBool(p != black);
+    try testing.expect(lit > 0);
+}
+
+test "golden: images turned and sheared" {
+    var img: [16 * 16]u32 = undefined;
+    for (0..16) |y| for (0..16) |x| {
+        img[y * 16 + x] = if ((x / 4 + y / 4) % 2 == 0) 0xff1e66f5 else 0xfffe640b;
+    };
+    var px: [96 * 48]u32 = @splat(0xffeff1f5);
+    var b: Bitmap = .{ .pixels = &px, .width = 96, .height = 48, .stride = 96 };
+    const t30 = path.Transform.scaling(28, 28).then(.translation(-14, -14)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(24, 24));
+    const shear: path.Transform = .{ .a = 28, .b = 0, .c = 14, .d = 28, .e = 54, .f = 10 };
+    try drawInto(&b, &.{
+        .{ .image = .{ .rect = boundsOf(t30), .width = 16, .height = 16, .pixels = &img, .transform = t30 } },
+        .{ .image = .{ .rect = boundsOf(shear), .width = 16, .height = 16, .pixels = &img, .transform = shear } },
+    });
+    try golden.expectMatches(b, "software_images_transformed");
 }

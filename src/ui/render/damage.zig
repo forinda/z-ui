@@ -283,7 +283,11 @@ fn sum(cmd: Command) u64 {
     if (cmd != .image) return 0;
     const c = cmd.image;
     const n = @min(c.pixels.len, c.width * c.height);
-    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0..n]));
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.sliceAsBytes(c.pixels[0..n]));
+    // The Tracker keeps hashes only: the transform goes in it.
+    if (c.transform) |t| h.update(std.mem.asBytes(&t));
+    return h.final();
 }
 
 /// The clip stack while walking a list, as the renderer keeps it: the
@@ -578,6 +582,21 @@ test "an image redrawn in the same memory with new pixels is damaged" {
     pixels[0] = 0xffffffff;
     try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 12, .y1 = 11 }, try one(try t.next(testing.allocator, &list, 0, 100, 80, .{})));
     try testing.expectEqual(null, try t.next(testing.allocator, &list, 1, 100, 80, .{}));
+}
+
+test "#382: an image turned another way in the same bounds is damaged" {
+    const pixels = [_]u32{ 0xff000000, 0xffffffff };
+    const a = [_]Command{.{ .image = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .width = 2, .height = 1, .pixels = &pixels, .transform = .{ .a = 20, .d = -20, .e = 10, .f = 30 } } }};
+    var b = a;
+    b[0].image.transform.?.d = 20;
+    b[0].image.transform.?.f = 10;
+    try testing.expect(diff(&a, &b, .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, &.{}) != null);
+    try testing.expectEqual(null, diff(&a, &a, .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, &.{}));
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    _ = try t.next(testing.allocator, &a, 0, 100, 80, .{});
+    _ = try t.next(testing.allocator, &a, 1, 100, 80, .{});
+    try testing.expect(try t.next(testing.allocator, &b, 0, 100, 80, .{}) != null);
 }
 
 test "a forced frame repaints and shows everything" {

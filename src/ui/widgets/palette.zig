@@ -56,6 +56,13 @@ pub const Options = struct {
     /// palette opened. An app that sends the field the keys typed after
     /// its shortcut (`fieldId`) passes what had the focus before that.
     return_focus: ?Id = null,
+    /// Written each frame it's open: the index in `items` of the
+    /// highlighted match; null when nothing matches. For an app that acts
+    /// on the selection as it moves (a preview).
+    highlighted: ?*?usize = null,
+    /// On opening, the item highlighted first (an index in `items`);
+    /// null or out of range: the first match.
+    initial: ?usize = null,
 };
 
 /// Builds the palette while `open.*`; the index in `items` of the item
@@ -68,7 +75,8 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         st.close(f);
         return null;
     }
-    if (!st.open) {
+    const opening = !st.open;
+    if (opening) {
         st.* = .{ .open = true, .focus_before = opts.return_focus orelse f.input.?.focused };
         query.clearRetainingCapacity();
     }
@@ -90,6 +98,11 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     // it inside the popup); filtered again after, the list scrolls if
     // more match, and the popup fits them the next frame.
     var matches = try filter(f, id, query.items, items);
+    // Opening on `initial`: its place among the matches (all of them,
+    // the query being empty).
+    if (opening) if (opts.initial) |want| for (matches, 0..) |m, k| {
+        if (m == want) st.selected = k;
+    };
     const shown_rows = @max(1, @min(opts.rows, matches.len));
     const w = @min(opts.width * s, @max(0, f.width - 4 * gap));
     const h = 2 * pad + field_h + gap + @as(f32, @floatFromInt(shown_rows)) * row_h;
@@ -157,6 +170,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         if (res.pressed) |k| chosen = matches[k];
         if (res.activated) |k| chosen = matches[k];
     }
+    if (opts.highlighted) |out| out.* = if (matches.len > 0) matches[st.selected] else null;
     try popup.endPopup(f);
 
     if (chosen) |k| {
@@ -261,6 +275,9 @@ const Fixture = struct {
     /// The labels shown, in order, last frame.
     shown: std.ArrayList([]const u8) = .empty,
     bounds: std.ArrayList(Rect) = .empty,
+    /// `Options.initial` and what `Options.highlighted` was given.
+    initial: ?usize = null,
+    highlighted: ?usize = 99,
 
     fn init(x: *Fixture) !void {
         x.* = .{};
@@ -279,7 +296,7 @@ const Fixture = struct {
         // Something focused before: the palette gives it back on close.
         x.behind = f.id(@src(), 0);
         _ = try f.interact(x.behind, .{ .x = 0, .y = 560, .w = 800, .h = 40 }, .{ .click = true, .focus = true });
-        x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{});
+        x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{ .initial = x.initial, .highlighted = &x.highlighted });
         x.shown.clearRetainingCapacity();
         x.bounds.clearRetainingCapacity();
         for (f.semantics.nodes.items) |n| if (n.role == .label) {
@@ -345,6 +362,52 @@ test "Down then Enter chooses the second match, closes and gives focus back" {
     try testing.expect(!x.open);
     try x.frame();
     try testing.expectEqual(behind, x.t.ui.input.focused);
+}
+
+test "#753: the highlighted item told as an index into the items; null with no matches" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    try testing.expectEqual(0, x.highlighted.?);
+    t_ui.key(&x.t.ui, .down);
+    try x.frame();
+    try testing.expectEqual(1, x.highlighted.?);
+    // Typing: the best match, as its index among the items.
+    t_ui.typeText(&x.t.ui, "of");
+    try x.frame();
+    try testing.expectEqual(2, x.highlighted.?); // open_file
+    t_ui.key(&x.t.ui, .down);
+    try x.frame();
+    try testing.expectEqual(4, x.highlighted.?); // proof
+    t_ui.typeText(&x.t.ui, "zzz");
+    try x.frame();
+    try testing.expectEqual(null, x.highlighted);
+}
+
+test "#753: initial highlights that item on opening, only then; out of range, the first" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.initial = 3;
+    try x.frame();
+    try testing.expectEqual(3, x.highlighted.?);
+    t_ui.key(&x.t.ui, .down);
+    try x.frame();
+    try testing.expectEqual(4, x.highlighted.?); // moved from it, not held there
+    t_ui.key(&x.t.ui, .enter);
+    try x.frame();
+    try testing.expectEqual(4, x.chosen.?);
+    // Opened again: from `initial` again.
+    x.open = true;
+    try x.frame();
+    try testing.expectEqual(3, x.highlighted.?);
+    x.open = false;
+    try x.frame();
+    x.initial = 99;
+    x.open = true;
+    try x.frame();
+    try testing.expectEqual(0, x.highlighted.?);
 }
 
 test "a click on a match chooses it; Escape closes without a choice" {
