@@ -620,7 +620,7 @@ fn describeFace(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, off: u32)
         if (!bases and got_head == 18 and c[1] >= 34 and std.mem.readInt(u16, cb[0..2], .big) >= 1) {
             const list = std.mem.readInt(u32, cb[14..18], .big);
             var count: [4]u8 = undefined;
-            if (list != 0 and @as(u64, list) + 4 <= c[1] and (file.readPositionalAll(io, &count, c[0] + list) catch 0) == 4)
+            if (list != 0 and @as(u64, list) + 4 <= c[1] and (file.readPositionalAll(io, &count, @as(u64, c[0]) + list) catch 0) == 4)
                 bases = std.mem.readInt(u32, &count, .big) != 0;
         }
     }
@@ -1134,6 +1134,30 @@ test "a COLR table without base glyphs is no color font; one with v0's or v1's i
     defer cat.deinit();
     try testing.expectEqual(3, cat.entries.items.len);
     for (cat.entries.items) |e| try testing.expectEqual(!std.mem.eql(u8, e.family, "Empty Emoji"), e.color);
+}
+
+test "a COLR table claiming 4 GiB and a BaseGlyphList past it is read as nothing, never a wrap" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const v1 = try test_font.colrV1Table(testing.allocator, &.{.{ .glyph = 3, .paint = .{ .colr_glyph = 4 } }}, &.{});
+    defer testing.allocator.free(v1);
+    std.mem.writeInt(u32, v1[14..18], 0xffff_ff00, .big);
+    var t: test_font.TestFont = .{ .family = "Huge", .extra = &.{.{ .tag = "COLR", .data = v1 }} };
+    defer t.deinit();
+    const bytes = try testing.allocator.dupe(u8, try t.build(false));
+    defer testing.allocator.free(bytes);
+    // The table's directory length: all of a u32.
+    const n = std.mem.readInt(u16, bytes[4..6], .big);
+    for (0..n) |i| {
+        const rec = bytes[12 + 16 * i ..][0..16];
+        if (std.mem.eql(u8, rec[0..4], "COLR")) std.mem.writeInt(u32, rec[12..16], 0xffff_ffff, .big);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Huge.ttf", .data = bytes });
+    var buf: [256]u8 = undefined;
+    var cat = try scan(testing.allocator, testing.io, &.{try tmpPath(&tmp, "", &buf)});
+    defer cat.deinit();
+    try testing.expectEqual(1, cat.entries.items.len);
+    try testing.expect(!cat.entries.items[0].color);
 }
 
 test "`emoji` is the catalog's color font named for emoji, else its first color font, else nothing" {

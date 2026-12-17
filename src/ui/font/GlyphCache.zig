@@ -339,6 +339,9 @@ fn paintedGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpix
     var y1: f32 = -std.math.inf(f32);
     var within: [colr_v1.max_depth + 1]DrawList.Rect = undefined;
     var depth: usize = 0;
+    // What the renderer will touch, fills and groups' layers together: at
+    // most `max_layer_pixels`, as COLR v0's layers.
+    var work: f32 = 0;
     for (list.commands.items) |cmd| switch (cmd) {
         .push_group => |g| {
             if (depth == within.len) return error.InvalidFont;
@@ -346,12 +349,16 @@ fn paintedGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpix
             if (depth > 0) r = meet(r, within[depth - 1]);
             within[depth] = r;
             depth += 1;
+            if (r.w > 0 and r.h > 0) work += r.w * r.h;
+            if (!(work <= max_layer_pixels)) return error.GlyphTooLarge;
         },
         .pop_group => depth -= 1,
         .path => |p| {
             var r = fillBounds(p);
             if (depth > 0) r = meet(r, within[depth - 1]);
             if (!(r.w > 0 and r.h > 0)) continue;
+            work += r.w * r.h;
+            if (!(work <= max_layer_pixels)) return error.GlyphTooLarge;
             x0 = @min(x0, r.x);
             y0 = @min(y0, r.y);
             x1 = @max(x1, r.x + r.w);
@@ -360,6 +367,9 @@ fn paintedGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpix
         else => {},
     };
     if (!(x1 > x0 and y1 > y0)) return null;
+    // Within reach of a pen (a glyph moved a world away is no glyph).
+    const reach: f32 = 1 << 20;
+    if (!(x0 >= -reach and y0 >= -reach and x1 <= reach and y1 <= reach)) return error.GlyphTooLarge;
     const left = @floor(x0);
     const top = @floor(y0);
     const w_f = @ceil(x1) - left;
@@ -802,6 +812,31 @@ test "COLRv1: an outline in an outline clips to both; a clip box cuts what a tra
     try testing.expectEqual(13, grown_glyph.mask.width);
     try testing.expectEqual(0xffff0000, colorAt(grown_glyph, 0, -3, -3));
     try testing.expectEqual(0xffff0000, colorAt(grown_glyph, 0, 6, 6));
+}
+
+test "COLRv1: a glyph moved a world away, or fills over too many pixels together, draws nothing" {
+    testing.log_level = .err; // its warnings are expected (#606)
+    const gpa = testing.allocator;
+    const tf = @import("test_font.zig");
+    const red: tf.Paint = .{ .solid = .{ .palette = 0 } };
+    const square: tf.Paint = .{ .glyph = .{ .glyph = 1, .paint = &red } };
+    // Shrunk twice, moved, grown twice: 1,000 px wide, 5·10^9 px away.
+    const small: tf.Paint = .{ .scale = .{ .sx = 0.00012, .sy = 0.00012, .paint = &.{ .scale = .{ .sx = 0.001, .sy = 0.001, .paint = &square } } } };
+    const far: tf.Paint = .{ .transform = .{ .m = .{ 30000, 0, 0, 30000, 0, 0 }, .paint = &.{ .transform = .{ .m = .{ 30000, 0, 0, 30000, 0, 0 }, .paint = &.{ .translate = .{ .dx = 55, .dy = 0, .paint = &small } } } } } };
+    // 200 layers of the square grown to 1,000 px a side.
+    const big: tf.Paint = .{ .transform = .{ .m = .{ 100, 0, 0, 100, 0, 0 }, .paint = &square } };
+    var layers: [200]tf.Paint = @splat(big);
+    const table = try tf.colrV1Table(gpa, &.{ .{ .glyph = 5, .paint = far }, .{ .glyph = 7, .paint = .{ .layers = .{ .first = 0, .count = 200 } } } }, &layers);
+    defer gpa.free(table);
+    const cpal = try tf.cpalTable(gpa, 1, &.{.{ 255, 0, 0, 255 }});
+    defer gpa.free(cpal);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "COLR", .data = table }, .{ .tag = "CPAL", .data = cpal } } };
+    defer t.deinit();
+    var c = GlyphCache.init(gpa, 1 << 20);
+    defer c.deinit();
+    const id = try c.addFont(try Font.parse(try t.build(true)));
+    try testing.expectEqual(null, try c.getPainted(id, 5, 100, 0, .{}, black));
+    try testing.expectEqual(null, try c.getPainted(id, 7, 100, 0, .{}, black));
 }
 
 test "COLRv1: a glyph painting itself, or layers fanning out past the budget, is drawn as nothing" {
