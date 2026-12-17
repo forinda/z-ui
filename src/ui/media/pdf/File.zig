@@ -16,6 +16,7 @@
 const File = @This();
 
 const std = @import("std");
+const icc = @import("../icc.zig");
 const syntax = @import("syntax.zig");
 const filters = @import("filters.zig");
 const test_pdf = @import("test_pdf.zig");
@@ -94,6 +95,9 @@ kept_left: usize = 0,
 /// left of its budget (`beginPage`); otherwise no limit.
 page_left: usize = std.math.maxInt(usize),
 nesting: u8 = 0,
+/// ICC profiles' transforms by stream object (null: one that doesn't
+/// read), made once (`colorspace`).
+profiles: std.AutoHashMapUnmanaged(u32, ?*const icc.Transform) = .empty,
 
 /// Reads `bytes`' structure. Allocates with `a`, an arena the caller
 /// frees with everything read from the file; `bytes` must outlive it.
