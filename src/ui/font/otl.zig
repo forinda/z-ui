@@ -95,6 +95,19 @@ pub fn langSys(table: []const u8, tags: []const [4]u8) ?[]const u8 {
     return null;
 }
 
+/// The first of `tags` `table` has a script record for (no fallback),
+/// or null.
+pub fn chosenScript(table: []const u8, tags: []const [4]u8) ?[4]u8 {
+    const scripts = sub(table, 0, be(u16, table, 4) orelse return null) orelse return null;
+    const n = be(u16, scripts, 0) orelse return null;
+    for (tags) |want| for (0..n) |i| {
+        const rec = 2 + 6 * i;
+        if (rec + 6 > scripts.len) break;
+        if (std.mem.eql(u8, scripts[rec..][0..4], &want)) return want;
+    };
+    return null;
+}
+
 /// The lookups of the features `table`'s language system for `tags`
 /// (`langSys`) names whose tag is in `want`, and its required feature's
 /// when `required`; sorted, each once, at most `out.len`.

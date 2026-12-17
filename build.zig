@@ -66,6 +66,9 @@ pub fn build(b: *std.Build) void {
         const run_tests = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = test_filters }));
         // Golden images are read and written relative to the repo root.
         run_tests.setCwd(b.path("."));
+        // The Indic shaping test's fonts and HarfBuzz's output, read at
+        // run time (kept out of zui's package): a change runs it again.
+        for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         test_step.dependOn(&run_tests.step);
     }
     // bench: zui's benchmarks (tools/bench), always a release build,
@@ -293,4 +296,12 @@ fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) v
 }
 
 /// The apps in examples/, by file name.
+/// test/indic's files `text/indic.zig`'s test reads.
+const indic_test_files = [_][]const u8{
+    "expected.txt",                  "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
+    "NotoSansGurmukhi-Regular.ttf",  "NotoSansGujarati-Regular.ttf",   "NotoSansOriya-Regular.ttf",
+    "NotoSansTamil-Regular.ttf",     "NotoSansTelugu-Regular.ttf",     "NotoSansKannada-Regular.ttf",
+    "NotoSansMalayalam-Regular.ttf",
+};
+
 const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup" };

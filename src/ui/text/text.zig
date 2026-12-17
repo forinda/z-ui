@@ -86,6 +86,9 @@ pub const script = @import("script.zig");
 /// Cursive joining (Arabic, Syriac, ...): each letter's form by its
 /// neighbours, for the shaper.
 pub const joining = @import("joining.zig");
+/// Indic scripts' shaping categories and syllables (Devanagari to
+/// Malayalam), for the Indic shaper (#404).
+pub const indic = @import("indic.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");
 /// Letter case (Unicode 17, every script): `upper`, `lower`, `isSmall`,

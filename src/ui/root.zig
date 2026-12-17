@@ -492,6 +492,8 @@ test {
     _ = @import("text/category.zig");
     _ = @import("text/script.zig");
     _ = @import("text/joining.zig");
+    _ = @import("text/indic.zig");
+    _ = @import("font/indic.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");
