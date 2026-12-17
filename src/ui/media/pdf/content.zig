@@ -1420,12 +1420,31 @@ pub fn matrixOf(file: *File, o: ?Object) File.Error!?Transform {
 /// makes is allocated with `a` (an arena: freed all at once); fonts and
 /// outlines go in `cache`, in the file's arena.
 pub fn run(file: *File, cache: *Cache, a: std.mem.Allocator, resources: Dict, content: []const u8, ctm: Transform, out: *Output, limits: Limits) Error!void {
+    return runWith(file, cache, a, resources, content, &.{}, ctm, out, limits);
+}
+
+/// A form drawn after the content: an annotation's appearance, `ctm`
+/// mapping it onto the page (12.5.5).
+pub const Form = struct { stream: syntax.Stream, ctm: Transform };
+
+/// `run`, then `forms` over what it drew, each from the initial graphics
+/// state but its CTM, all within the same limits.
+pub fn runWith(file: *File, cache: *Cache, a: std.mem.Allocator, resources: Dict, content: []const u8, forms: []const Form, ctm: Transform, out: *Output, limits: Limits) Error!void {
     var it: Interp = .{ .file = file, .cache = cache, .a = a, .out = out, .limits = limits, .gs = .{ .ctm = ctm }, .base = ctm };
     it.exec(content, resources) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     };
     it.closeTo(0) catch return error.OutOfMemory;
+    for (forms) |form| {
+        it.saved.clearRetainingCapacity();
+        it.gs = .{ .ctm = form.ctm.then(ctm) };
+        it.drawForm(form.stream, null, resources) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
+        it.closeTo(0) catch return error.OutOfMemory;
+    }
 }
 
 /// Runs `content` with object 2 as its resources (object 1 a catalog).

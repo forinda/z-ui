@@ -8,16 +8,20 @@
 //! The layers below: `syntax` (objects), `filters` (stream encodings),
 //! `File` (cross-references, objects, the page tree), `font`, `cmap`,
 //! `encodings`, `function`, `colorspace`, `image`, `content` (the
-//! operators).
+//! operators), `crypt` (encryption).
 //!
-//! Spec: ISO 32000-1 (PDF 1.7); https://pdfa.org/resource/iso-32000-pdf/
+//! Spec: ISO 32000-1 (PDF 1.7), 12.5 Annotations; https://pdfa.org/resource/iso-32000-pdf/
 //! (ISO 32000-2, PDF 2.0, reads the same for what is drawn here).
 //!
-//! ponytail: encrypted documents are refused (`error.Encrypted`);
-//! annotations (form fields, links' looks), optional content (layers
-//! drawn as if on), blend modes and soft-mask groups aren't drawn
-//! (transparency group forms are, at their alpha);
-//! the limits of each layer are in its file.
+//! Annotations are drawn by their normal appearance streams (form
+//! fields, links' looks, stamps); encrypted documents open with the
+//! empty user password (`crypt`).
+//!
+//! ponytail: documents that need a password are refused
+//! (`error.Encrypted`); optional content (layers) is drawn as if on;
+//! annotations without an appearance stream aren't drawn, nor are
+//! NoZoom/NoRotate kept at their size; the limits of each layer are in
+//! its file.
 
 const std = @import("std");
 const File = @import("File.zig");
@@ -179,7 +183,8 @@ pub const Document = struct {
             try data.append(a, '\n');
         }
         var out: content.Output = .{};
-        try content.run(d.file, d.cache, a, pg.resources, single orelse data.items, .identity, &out, d.opts.limits);
+        const forms = try appearances(d.file, a, pg.dict);
+        try content.runWith(d.file, d.cache, a, pg.resources, single orelse data.items, forms, .identity, &out, d.opts.limits);
         // Images turned to how they're shown, so drawing needn't.
         const screen = p.shown.screen();
         for (out.items.items) |*it| if (it.* == .image) {
@@ -194,6 +199,57 @@ pub const Document = struct {
         return p;
     }
 };
+
+/// Most annotations a page draws.
+pub const max_annotations = 1 << 14;
+
+/// A page's annotations' appearances (12.5.5): each one's normal
+/// appearance (`/AP /N`, the state `/AS` names when it has several),
+/// mapped into its `Rect` by Algorithm 8.1; none Hidden or NoView.
+fn appearances(file: *File, a: std.mem.Allocator, page_dict: syntax.Dict) File.Error![]const content.Form {
+    const annots = try file.resolve(page_dict.get("Annots") orelse .null);
+    if (annots != .array) return &.{};
+    var forms: std.ArrayList(content.Form) = .empty;
+    for (annots.array[0..@min(annots.array.len, max_annotations)]) |ao| {
+        const ad = try file.dictOf(ao) orelse continue;
+        const flags = (try file.resolve(ad.get("F") orelse .null)).number() orelse 0;
+        // Hidden (bit 2) and NoView (bit 6).
+        if (std.math.isFinite(flags) and @abs(flags) < 1 << 31 and @as(i64, @intFromFloat(flags)) & (2 | 32) != 0) continue;
+        const ap = try file.dictOf(ad.get("AP")) orelse continue;
+        var n = try file.resolve(ap.get("N") orelse continue);
+        if (n == .dict) {
+            const as = try file.resolve(ad.get("AS") orelse continue);
+            if (as != .name) continue;
+            n = try file.resolve(n.dict.get(as.name) orelse continue);
+        }
+        if (n != .stream) continue;
+        const r = try file.rect(ad.get("Rect")) orelse continue;
+        const bb = try file.rect(n.stream.dict.get("BBox")) orelse continue;
+        const m = try content.matrixOf(file, n.stream.dict.get("Matrix")) orelse Transform.identity;
+        // The box through the form's matrix, then that onto Rect.
+        const corners = [4]path.Point{
+            m.apply(.{ .x = @floatCast(bb[0]), .y = @floatCast(bb[1]) }), m.apply(.{ .x = @floatCast(bb[2]), .y = @floatCast(bb[1]) }),
+            m.apply(.{ .x = @floatCast(bb[2]), .y = @floatCast(bb[3]) }), m.apply(.{ .x = @floatCast(bb[0]), .y = @floatCast(bb[3]) }),
+        };
+        var x0 = corners[0].x;
+        var y0 = corners[0].y;
+        var x1 = x0;
+        var y1 = y0;
+        for (corners[1..]) |c| {
+            x0 = @min(x0, c.x);
+            y0 = @min(y0, c.y);
+            x1 = @max(x1, c.x);
+            y1 = @max(y1, c.y);
+        }
+        if (!(x1 - x0 > 0) or !(y1 - y0 > 0)) continue;
+        const sx: f32 = @floatCast((r[2] - r[0]) / (x1 - x0));
+        const sy: f32 = @floatCast((r[3] - r[1]) / (y1 - y0));
+        const fit: Transform = .{ .a = sx, .d = sy, .e = @as(f32, @floatCast(r[0])) - x0 * sx, .f = @as(f32, @floatCast(r[1])) - y0 * sy };
+        if (!std.math.isFinite(fit.a) or !std.math.isFinite(fit.d) or !std.math.isFinite(fit.e) or !std.math.isFinite(fit.f)) continue;
+        try forms.append(a, .{ .stream = n.stream, .ctm = fit });
+    }
+    return forms.items;
+}
 
 const Oriented = struct { pixels: []const u32, w: u32, h: u32 };
 
@@ -424,6 +480,70 @@ test "a page's text, in reading order: lines top down, spans left to right" {
     try testing.expectEqual(3, p.spans.len);
     const text = try p.text(a);
     try testing.expectEqualStrings("Hello World\nNext", text);
+}
+
+test "#451: annotations: each appearance stream drawn into its Rect (Algorithm 8.1), the state AS names, none Hidden or NoView" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ap = "<< /Type /XObject /Subtype /Form /BBox [0 0 10 20] /Matrix [1 0 0 1 5 5] /Length 12 >>\nstream\n0 0 10 20 re f\nendstream";
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [5 0 R 6 0 R 7 0 R 8 0 R] >>",
+        try contents(a, ""),
+        // Into [100 100 120 140]: the box (moved by its Matrix to 5..15,
+        // 5..25) scaled 2 × 2 and moved there.
+        "<< /Type /Annot /Subtype /Square /Rect [120 140 100 100] /AP << /N 9 0 R >> >>",
+        // A checkbox: the state AS names.
+        "<< /Type /Annot /Subtype /Widget /Rect [0 0 10 20] /AS /Off /AP << /N << /Yes 9 0 R /Off 10 0 R >> >> >>",
+        "<< /Type /Annot /Subtype /Square /F 2 /Rect [0 0 10 20] /AP << /N 9 0 R >> >>",
+        "<< /Type /Annot /Subtype /Square /F 32 /Rect [0 0 10 20] /AP << /N 9 0 R >> >>",
+        ap,
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 10 20] /Length 15 >>\nstream\n1 0 0 rg 0 0 1 1 re f\nendstream",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    var shapes: std.ArrayList(path.Path) = .empty;
+    for (p.items) |it| if (it == .shape) try shapes.append(a, it.shape);
+    try testing.expectEqual(2, shapes.items.len);
+    const box = path.bounds(shapes.items[0]).?;
+    // `bounds` pads a pixel each way.
+    try testing.expectApproxEqAbs(@as(f32, 99), box.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 99), box.y, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 22), box.w, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 42), box.h, 0.01);
+    try testing.expectEqual(255, shapes.items[1].paint.solid.r);
+}
+
+test "#451: mutated pages with annotations, blend modes and soft masks: drawn or skipped, never a crash" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const seed = try test_pdf.build(a, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 4 0 R /Annots [5 0 R 5 0 R] /Resources << /ExtGState << /M << /BM [/Screen] /SMask << /S /Alpha /G 6 0 R /BC [1] >> >> >> >> >>",
+        try contents(a, "/M gs 0 0 9 9 re f 1 0 0 rg /M gs 2 2 9 9 re S"),
+        "<< /Subtype /Widget /Rect [1 1 9 9] /AS /On /AP << /N << /On 6 0 R >> >> /F 4 >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Matrix [2 0 0 2 1 1] /Group << /S /Transparency >> /Resources << /ExtGState << /M << /BM /Multiply >> >> >> /Length 14 >>\nstream\n/M gs 0 0 9 9 re f\nendstream",
+    } });
+    var prng: std.Random.DefaultPrng = .init(451);
+    const r = prng.random();
+    const work = try a.alloc(u8, seed.len);
+    for (0..1500) |_| {
+        @memcpy(work, seed);
+        for (0..1 + r.uintLessThan(usize, 4)) |_| work[r.uintLessThan(usize, seed.len)] = switch (r.uintLessThan(u8, 3)) {
+            0 => "<>[]()/0123456789 RnfgsMS\n"[r.uintLessThan(usize, 26)],
+            else => r.int(u8),
+        };
+        var d = Document.open(testing.allocator, work, .{}) catch continue;
+        defer d.deinit();
+        if (d.pageCount() == 0) continue;
+        var p = d.page(testing.allocator, 0) catch continue;
+        p.deinit();
+    }
 }
 
 test "#451: drawn: a Multiply blend mixes with the page beneath, a luminosity soft mask shows only where it's light" {
