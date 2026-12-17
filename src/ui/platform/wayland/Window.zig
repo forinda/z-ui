@@ -83,6 +83,19 @@ const op = struct {
     const cursor_shape_device_set_shape = 1;
     const seat_get_pointer = 0;
     const seat_get_keyboard = 1;
+    const seat_get_touch = 2;
+    const touch_release = 0; // since v3
+    const touch_down = 0; // events from here on
+    const touch_up = 1;
+    const touch_motion = 2;
+    const touch_cancel = 4;
+    const gestures_get_swipe = 0;
+    const gestures_get_pinch = 1;
+    const gestures_release = 2; // since v2
+    const gesture_destroy = 0;
+    const gesture_begin = 0; // events from here on
+    const gesture_update = 1;
+    const gesture_end = 2;
     const keyboard_release = 0; // since v3
     const keyboard_keymap = 0; // events from here on
     const keyboard_enter = 1;
@@ -320,6 +333,15 @@ press_serial: u32 = 0,
 seat_bound: u32 = 0,
 pointer: u32 = 0,
 keyboard: u32 = 0,
+/// The seat's wl_touch, 0 without a touchscreen.
+touch: u32 = 0,
+/// zwp_pointer_gestures_v1, and its swipe and pinch gestures of the
+/// pointer; 0 without them.
+gestures: u32 = 0,
+swipe: u32 = 0,
+pinch: u32 = 0,
+/// Bound zwp_pointer_gestures_v1 version.
+gestures_bound: u32 = 0,
 /// The keyboard released last, whose events may still arrive.
 dropped_keyboard: u32 = 0,
 /// Keymap, modifiers, focus and repeat of the keyboard.
@@ -384,6 +406,14 @@ raise_token: u32 = 0,
 pointer_on: ?*Window = null,
 keyboard_on: ?*Window = null,
 drag_on: ?*Window = null,
+/// Of the first window: the fingers down, each with the window it
+/// touched (null: a free slot) and where it last was there.
+touches: [max_touches]TouchPoint = @splat(.{}),
+/// Of the first window: the window a touchpad gesture began on, and
+/// its fingers and pinch scale so far; null when none goes on.
+gesture_on: ?*Window = null,
+gesture_fingers: u32 = 0,
+gesture_scale: f32 = 1,
 /// Of the first window: the window our drag out started from, for its
 /// end; null once that window closes.
 drag_from: ?*Window = null,
@@ -614,6 +644,10 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         w.seat = try w.bind(g, "wl_seat", seat_version);
         w.seat_bound = @min(g.version, seat_version);
     }
+    if (globals.pointer_gestures) |g| if (w.seat != 0) {
+        w.gestures = try w.bind(g, "zwp_pointer_gestures_v1", gestures_version);
+        w.gestures_bound = @min(g.version, gestures_version);
+    };
     if (globals.cursor_shape_manager) |g| {
         w.cursor_shape_manager = try w.bind(g, "wp_cursor_shape_manager_v1", 2);
         w.cursor_shape_bound = @min(g.version, 2);
@@ -830,6 +864,10 @@ pub fn close(w: *Window) void {
             if (first.keyboard_on == w) first.keyboard_on = null;
             if (first.drag_on == w) first.drag_on = null;
             if (first.drag_from == w) first.drag_from = null;
+            for (&first.touches) |*t| if (t.on == w) {
+                t.on = null;
+            };
+            if (first.gesture_on == w) first.gesture_on = null;
             // Its drops untaken go with it: a window opened later at
             // the same address mustn't get them.
             while (first.clipboard.dropData(&w.events) != null) first.clipboard.takeDrop(&w.events);
@@ -868,8 +906,11 @@ pub fn close(w: *Window) void {
     if (w.zone_env) |*m| m.deinit();
     w.wall.deinit();
     if (w.cursor_shape_manager != 0) c.request(w.cursor_shape_manager, op.cursor_shape_manager_destroy, .{}) catch {};
+    w.dropGestures();
+    if (w.gestures != 0 and w.gestures_bound >= 2) c.request(w.gestures, op.gestures_release, .{}) catch {};
     if (w.pointer != 0 and w.seat_bound >= 3) c.request(w.pointer, op.pointer_release, .{}) catch {};
     if (w.keyboard != 0 and w.seat_bound >= 3) c.request(w.keyboard, op.keyboard_release, .{}) catch {};
+    if (w.touch != 0 and w.seat_bound >= 3) c.request(w.touch, op.touch_release, .{}) catch {};
     w.keys.deinit();
     if (w.seat != 0 and w.seat_bound >= 5) c.request(w.seat, op.seat_release, .{}) catch {};
     if (w.viewport != 0) c.request(w.viewport, op.viewport_destroy, .{}) catch {};
@@ -1423,6 +1464,136 @@ pub fn nextEvent(w: *Window) ?Event {
     return w.events.pop();
 }
 
+/// A finger down: its id, the window it touched (null: a free slot),
+/// where it last was in that window and where the surface it touched
+/// is there (logical: motion comes relative to that surface).
+const TouchPoint = struct { id: i32 = 0, on: ?*Window = null, x: f32 = 0, y: f32 = 0, origin: [2]f32 = .{ 0, 0 } };
+
+/// The most fingers followed at once; more are left out.
+const max_touches = 10;
+
+/// zwp_pointer_gestures_v1 version: 1 has swipes and pinches.
+pub const gestures_version = 1;
+
+/// Gets the seat's touchscreen when it has one, drops it when it goes:
+/// the fingers down are cancelled (the compositor needn't say so).
+fn seatTouch(w: *Window, has: bool) Error!void {
+    if (has and w.touch == 0) {
+        w.touch = try w.link().newObject(.wl_touch);
+        try w.link().request(w.seat, op.seat_get_touch, .{w.touch});
+    } else if (!has and w.touch != 0) {
+        if (w.seat_bound >= 3) try w.link().request(w.touch, op.touch_release, .{});
+        w.touch = 0;
+        w.cancelTouches();
+    }
+}
+
+/// Tells each window its fingers down are cancelled, and forgets them.
+fn cancelTouches(w: *Window) void {
+    for (&w.touches) |*t| if (t.on) |to| {
+        const s = to.pixelScale();
+        to.events.push(.{ .touch = .{ .id = t.id, .phase = .cancel, .x = t.x * s, .y = t.y * s } });
+        t.on = null;
+    };
+}
+
+/// Destroys the pointer's swipe and pinch gestures, ending one that
+/// goes on.
+fn dropGestures(w: *Window) void {
+    const c = w.link();
+    if (w.swipe != 0) c.request(w.swipe, op.gesture_destroy, .{}) catch {};
+    if (w.pinch != 0) c.request(w.pinch, op.gesture_destroy, .{}) catch {};
+    w.swipe = 0;
+    w.pinch = 0;
+    w.gesture_on = null;
+}
+
+/// Turns a wl_touch event into a `touch` event of the window the finger
+/// touched, in its pixels. Frames, shapes and orientations are left out.
+fn handleTouch(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
+    switch (opcode) {
+        op.touch_down => {
+            _ = try r.uint(); // serial
+            const time = try r.uint();
+            const surface = try r.uint();
+            const id = try r.int();
+            const over = w.windowOf(surface) orelse w;
+            const at = over.surfaceOrigin();
+            const x: f32 = @as(f32, @floatCast((try r.fixed()).toFloat())) + at[0];
+            const y: f32 = @as(f32, @floatCast((try r.fixed()).toFloat())) + at[1];
+            const to = over.inputWindow();
+            // A finger down twice (a compositor's mistake) is the latest.
+            const slot = for (&w.touches) |*t| {
+                if (t.on != null and t.id == id) break t;
+            } else for (&w.touches) |*t| {
+                if (t.on == null) break t;
+            } else return; // ponytail: an 11th finger is left out
+            slot.* = .{ .id = id, .on = to, .x = x, .y = y, .origin = at };
+            const s = to.pixelScale();
+            to.events.push(.{ .touch = .{ .id = id, .phase = .down, .x = x * s, .y = y * s, .time = time } });
+        },
+        op.touch_up, op.touch_motion => {
+            if (opcode == op.touch_up) _ = try r.uint(); // serial
+            const time = try r.uint();
+            const id = try r.int();
+            const t = for (&w.touches) |*t| {
+                if (t.on != null and t.id == id) break t;
+            } else return; // not a finger we follow
+            const to = t.on.?;
+            if (opcode == op.touch_motion) {
+                t.x = @as(f32, @floatCast((try r.fixed()).toFloat())) + t.origin[0];
+                t.y = @as(f32, @floatCast((try r.fixed()).toFloat())) + t.origin[1];
+            }
+            const s = to.pixelScale();
+            to.events.push(.{ .touch = .{ .id = id, .phase = if (opcode == op.touch_up) .up else .motion, .x = t.x * s, .y = t.y * s, .time = time } });
+            if (opcode == op.touch_up) t.on = null;
+        },
+        op.touch_cancel => w.cancelTouches(),
+        else => {},
+    }
+}
+
+/// Turns a swipe or pinch event into a `gesture` event of the window it
+/// began on, in its pixels.
+fn handleGesture(w: *Window, kind: Event.Gesture.Kind, opcode: u16, r: *wire.Reader) Error!void {
+    switch (opcode) {
+        op.gesture_begin => {
+            _ = try r.uint(); // serial
+            _ = try r.uint(); // time
+            const over = w.windowOf(try r.uint()) orelse w;
+            w.gesture_on = over.inputWindow();
+            w.gesture_fingers = try r.uint();
+            w.gesture_scale = 1;
+            w.gesture_on.?.events.push(.{ .gesture = .{ .kind = kind, .phase = .begin, .fingers = w.gesture_fingers } });
+        },
+        op.gesture_update => {
+            _ = try r.uint(); // time
+            const to = w.gesture_on orelse return;
+            const s = to.pixelScale();
+            var g: Event.Gesture = .{ .kind = kind, .phase = .update, .fingers = w.gesture_fingers };
+            g.dx = @as(f32, @floatCast((try r.fixed()).toFloat())) * s;
+            g.dy = @as(f32, @floatCast((try r.fixed()).toFloat())) * s;
+            if (kind == .pinch) {
+                const scale: f32 = @floatCast((try r.fixed()).toFloat());
+                // Untrusted: a scale that isn't a size keeps the last.
+                if (std.math.isFinite(scale) and scale > 0) w.gesture_scale = scale;
+                g.rotation = @floatCast((try r.fixed()).toFloat());
+            }
+            g.scale = w.gesture_scale;
+            to.events.push(.{ .gesture = g });
+        },
+        op.gesture_end => {
+            _ = try r.uint(); // serial
+            _ = try r.uint(); // time
+            const cancelled = try r.int() != 0;
+            const to = w.gesture_on orelse return;
+            to.events.push(.{ .gesture = .{ .kind = kind, .phase = if (cancelled) .cancel else .end, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+            w.gesture_on = null;
+        },
+        else => {},
+    }
+}
+
 /// Gets the seat's keyboard when it has one, drops it when it goes.
 fn seatKeyboard(w: *Window, has: bool) Error!void {
     if (has and w.keyboard == 0) {
@@ -1889,6 +2060,7 @@ const Globals = struct {
     viewporter: ?Global = null,
     seat: ?Global = null,
     cursor_shape_manager: ?Global = null,
+    pointer_gestures: ?Global = null,
     data_device_manager: ?Global = null,
     primary_manager: ?Global = null,
     text_input_manager: ?Global = null,
@@ -1947,6 +2119,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "wp_viewporter")) globals.viewporter = g;
         if (std.mem.eql(u8, interface, "wl_seat") and globals.seat == null) globals.seat = g;
         if (std.mem.eql(u8, interface, "wp_cursor_shape_manager_v1")) globals.cursor_shape_manager = g;
+        if (std.mem.eql(u8, interface, "zwp_pointer_gestures_v1")) globals.pointer_gestures = g;
         if (std.mem.eql(u8, interface, "wl_data_device_manager")) globals.data_device_manager = g;
         if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) globals.primary_manager = g;
         if (std.mem.eql(u8, interface, "zwp_text_input_manager_v3")) globals.text_input_manager = g;
@@ -1970,15 +2143,23 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
         const caps = try r.uint();
         try w.seatKeyboard(caps & 2 != 0);
+        try w.seatTouch(caps & 4 != 0);
         const has_pointer = caps & 1 != 0;
         if (has_pointer and w.pointer == 0) {
             w.pointer = try w.link().newObject(.wl_pointer);
             try w.link().request(w.seat, op.seat_get_pointer, .{w.pointer});
+            if (w.gestures != 0) {
+                w.swipe = try w.link().newObject(.zwp_pointer_gesture_swipe_v1);
+                try w.link().request(w.gestures, op.gestures_get_swipe, .{ w.swipe, w.pointer });
+                w.pinch = try w.link().newObject(.zwp_pointer_gesture_pinch_v1);
+                try w.link().request(w.gestures, op.gestures_get_pinch, .{ w.pinch, w.pointer });
+            }
             if (w.cursor_shape_manager != 0) {
                 w.cursor_device = try w.link().newObject(.wp_cursor_shape_device_v1);
                 try w.link().request(w.cursor_shape_manager, op.cursor_shape_manager_get_pointer, .{ w.cursor_device, w.pointer });
             }
         } else if (!has_pointer and w.pointer != 0) {
+            w.dropGestures();
             if (w.cursor_device != 0) try w.link().request(w.cursor_device, op.cursor_shape_device_destroy, .{});
             w.cursor_device = 0;
             if (w.seat_bound >= 3) try w.link().request(w.pointer, op.pointer_release, .{});
@@ -1994,6 +2175,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         }
     } else if (obj == w.pointer and obj != 0) {
         try w.handlePointer(opcode, &r);
+    } else if (obj == w.touch and obj != 0) {
+        try w.handleTouch(opcode, &r);
+    } else if ((obj == w.swipe or obj == w.pinch) and obj != 0) {
+        try w.handleGesture(if (obj == w.swipe) .swipe else .pinch, opcode, &r);
     } else if (obj == w.keyboard and obj != 0) {
         try w.handleKeyboard(opcode, &r);
     } else if (obj == w.dropped_keyboard and obj != 0 and opcode == op.keyboard_keymap) {
@@ -2433,11 +2618,13 @@ const Fake = struct {
     /// Size in the first configure; 0 lets the client choose.
     configure_size: [2]i32 = .{ 64, 32 },
     /// Advertise wl_seat and send these capabilities when the client
-    /// binds it (1 pointer, 2 keyboard). 0 = no seat.
+    /// binds it (1 pointer, 2 keyboard, 4 touch). 0 = no seat.
     seat_caps: u32 = 0,
     seat: u32 = 0,
     /// Advertise wp_cursor_shape_manager_v1 at this version. 0 = don't.
     cursor_shape: u32 = 0,
+    /// Advertise zwp_pointer_gestures_v1.
+    gestures: bool = false,
     /// The wl_compositor version advertised.
     compositor_version: u32 = 7,
     /// Advertise wl_data_device_manager (v3).
@@ -2631,6 +2818,7 @@ const Fake = struct {
                 try f.server.request(registry, 0, .{ @as(u32, 2), "wl_output", 4 }); // ignored
                 if (f.seat_caps != 0) try f.server.request(registry, 0, .{ @as(u32, 7), "wl_seat", 9 });
                 if (f.cursor_shape != 0) try f.server.request(registry, 0, .{ @as(u32, 8), "wp_cursor_shape_manager_v1", f.cursor_shape });
+                if (f.gestures) try f.server.request(registry, 0, .{ @as(u32, 16), "zwp_pointer_gestures_v1", 3 });
                 if (f.data_device) try f.server.request(registry, 0, .{ @as(u32, 9), "wl_data_device_manager", 3 });
                 if (f.text_input) try f.server.request(registry, 0, .{ @as(u32, 10), "zwp_text_input_manager_v3", 1 });
                 if (f.decoration) try f.server.request(registry, 0, .{ @as(u32, 11), "zxdg_decoration_manager_v1", 1 });
@@ -3391,6 +3579,77 @@ fn openWithPointer(f: *Fake) !Window {
 }
 
 const fx = wire.Fixed.fromFloat;
+
+test "touches arrive as events in pixels, each finger by its id, up where it last was" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 4, .fractional_scale = 180 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var tries: usize = 0;
+    while (w.touch == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.touch != 0);
+    try testing.expect(w.nextEvent().? == .resize);
+    const t = w.touch;
+    try f.server.request(t, 0, .{ @as(u32, 1), @as(u32, 100), w.surface, @as(i32, 3), fx(10), fx(20) }); // down
+    try f.server.request(t, 0, .{ @as(u32, 2), @as(u32, 101), w.surface, @as(i32, 4), fx(2), fx(2) }); // a second finger
+    try f.server.request(t, 3, .{}); // frame
+    try f.server.request(t, 2, .{ @as(u32, 110), @as(i32, 3), fx(30), fx(40) }); // motion
+    try f.server.request(t, 1, .{ @as(u32, 3), @as(u32, 120), @as(i32, 3) }); // up
+    try f.server.request(t, 2, .{ @as(u32, 121), @as(i32, 9), fx(1), fx(1) }); // motion of no finger down: ignored
+    try f.server.request(t, 4, .{}); // cancel: the second finger
+    try f.server.request(t, 3, .{});
+    try expectEvents(&w, &.{
+        .{ .touch = .{ .id = 3, .phase = .down, .x = 15, .y = 30, .time = 100 } },
+        .{ .touch = .{ .id = 4, .phase = .down, .x = 3, .y = 3, .time = 101 } },
+        .{ .touch = .{ .id = 3, .phase = .motion, .x = 45, .y = 60, .time = 110 } },
+        .{ .touch = .{ .id = 3, .phase = .up, .x = 45, .y = 60, .time = 120 } },
+        .{ .touch = .{ .id = 4, .phase = .cancel, .x = 3, .y = 3 } },
+    });
+    w.close();
+    f.join();
+}
+
+test "a seat losing its touchscreen cancels the fingers down" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var tries: usize = 0;
+    while (w.touch == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.nextEvent().? == .resize);
+    try f.server.request(w.touch, 0, .{ @as(u32, 1), @as(u32, 5), w.surface, @as(i32, 0), fx(1), fx(2) }); // down
+    try f.server.request(f.seat, 0, .{@as(u32, 0)}); // capabilities: none
+    try expectEvents(&w, &.{
+        .{ .touch = .{ .id = 0, .phase = .down, .x = 1, .y = 2, .time = 5 } },
+        .{ .touch = .{ .id = 0, .phase = .cancel, .x = 1, .y = 2 } },
+    });
+    try testing.expectEqual(0, w.touch);
+    w.close();
+    f.join();
+}
+
+test "touchpad swipes and pinches arrive as gesture steps, in pixels" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 180, .gestures = true };
+    defer f.closePool();
+    var w = try openWithPointer(&f);
+    try testing.expect(w.swipe != 0 and w.pinch != 0);
+    try f.server.request(w.swipe, 0, .{ @as(u32, 1), @as(u32, 10), w.surface, @as(u32, 3) }); // begin
+    try f.server.request(w.swipe, 1, .{ @as(u32, 11), fx(4), fx(-2) }); // update
+    try f.server.request(w.swipe, 2, .{ @as(u32, 2), @as(u32, 12), @as(i32, 0) }); // end
+    try f.server.request(w.pinch, 0, .{ @as(u32, 3), @as(u32, 20), w.surface, @as(u32, 2) }); // begin
+    try f.server.request(w.pinch, 1, .{ @as(u32, 21), fx(2), fx(0), fx(1.5), fx(10) }); // update
+    try f.server.request(w.pinch, 2, .{ @as(u32, 4), @as(u32, 22), @as(i32, 1) }); // end, cancelled
+    try expectEvents(&w, &.{
+        .{ .gesture = .{ .kind = .swipe, .phase = .begin, .fingers = 3 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .update, .fingers = 3, .dx = 6, .dy = -3 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .end, .fingers = 3 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .begin, .fingers = 2 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .dx = 3, .scale = 1.5, .rotation = 10 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .cancel, .fingers = 2, .scale = 1.5 } },
+    });
+    w.close();
+    f.join();
+}
 
 test "enter, motion and buttons arrive as events, in pixels" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .fractional_scale = 180 };

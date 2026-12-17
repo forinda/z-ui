@@ -24,6 +24,12 @@ pub const Event = union(enum) {
     pointer_button: Button,
     /// The user scrolled (wheel, touchpad, ...).
     scroll: Scroll,
+    /// A finger went down on a touchscreen, moved, or lifted (`Ui` turns
+    /// the first finger's into taps and scrolling).
+    touch: Touch,
+    /// A touchpad gesture of several fingers: a swipe or a pinch, a step
+    /// at a time.
+    gesture: Gesture,
     /// The window got keyboard focus: keys go to it from now on.
     keyboard_enter,
     /// The window lost keyboard focus (keys held stop repeating).
@@ -105,6 +111,46 @@ pub const Event = union(enum) {
 
         /// What scrolled: a wheel, fingers on a touchpad, a knob.
         pub const Source = enum { unknown, wheel, finger, continuous, wheel_tilt };
+    };
+
+    /// A touch: one finger, the same `id` from its `down` to its `up`.
+    pub const Touch = struct {
+        /// The finger, as the system numbers it (another finger down at
+        /// the same time has another).
+        id: i32,
+        phase: Phase,
+        /// Where the finger is (for `up`, where it last was).
+        x: f32 = 0,
+        y: f32 = 0,
+        /// When it happened, in milliseconds from an arbitrary start (the
+        /// system's clock). 0 when unknown.
+        time: u32 = 0,
+
+        /// `cancel`: the system took every finger down for itself (a
+        /// gesture of its own); none of them lift.
+        pub const Phase = enum { down, motion, up, cancel };
+    };
+
+    /// A touchpad gesture's step (zwp_pointer_gestures_v1).
+    pub const Gesture = struct {
+        kind: Kind,
+        phase: Phase,
+        /// Fingers on the touchpad.
+        fingers: u32 = 0,
+        /// How far the fingers' centre moved since the last step, in
+        /// pixels.
+        dx: f32 = 0,
+        dy: f32 = 0,
+        /// A pinch's scale since it began: 1 at first, 2 twice as far
+        /// apart.
+        scale: f32 = 1,
+        /// A pinch's turn since the last step, in degrees, clockwise.
+        rotation: f32 = 0,
+
+        pub const Kind = enum { swipe, pinch };
+        /// `cancel`: it ended without being finished (a finger lifted
+        /// early): undo what it did.
+        pub const Phase = enum { begin, update, end, cancel };
     };
 
     /// A key pressed or released, with the modifiers held.

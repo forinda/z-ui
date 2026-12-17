@@ -392,6 +392,7 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/touch.zig");
     _ = @import("net/Net.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");

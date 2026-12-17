@@ -39,6 +39,7 @@ const fuzzy = @import("../text/fuzzy.zig");
 const bidi = @import("../text/bidi.zig");
 const Face = @import("../text/measure.zig").Face;
 const event = @import("../platform/event.zig");
+const touch = @import("touch.zig");
 const time = @import("../time/time.zig");
 const locales = @import("locale.zig");
 const Event = event.Event;
@@ -218,6 +219,9 @@ rasterizer: ?Rasterizer = null,
 render_threads: software.Threads = .{ .count = if (builtin.is_test) 1 else null },
 /// Events for the next frame (`addEvent`): bounded, motion merged.
 pending: event.Queue = .{},
+/// The first finger on a touchscreen and a fling going on (`touch.zig`):
+/// `touch` events become taps and scrolling as they come in.
+touches: touch.Touches = .{},
 /// A frame built again without its input (`run`) takes no events.
 hold_events: bool = false,
 /// Pointer position as of the last frame's events (`Frame.pointer`).
@@ -706,6 +710,7 @@ const Other = struct {
 const PerWindow = struct {
     arena: std.heap.ArenaAllocator,
     pending: event.Queue = .{},
+    touches: touch.Touches = .{},
     pointer: ?Event.Point = null,
     scale: f32 = 0,
     store: Store,
@@ -2682,7 +2687,12 @@ pub fn deinit(ui: *Ui) void {
 
 /// Hands `e` to the next frame (`Frame.events`).
 pub fn addEvent(ui: *Ui, e: Event) void {
-    ui.pending.push(e);
+    switch (e) {
+        // The first finger taps and scrolls (`touch.zig`); widgets hear
+        // a pointer.
+        .touch => |t| ui.touches.feed(t, ui.clock_ms, ui.scale, !(ui.reduced_motion orelse ui.system.reduceMotion()), &ui.pending),
+        else => ui.pending.push(e),
+    }
 }
 
 /// Draws a built frame into `target`.
@@ -3258,9 +3268,12 @@ fn markOthers(ui: *Ui, except: ?WindowId) void {
 /// Input a modal dialog keeps from its parent: pointer, wheel, keys,
 /// text and drags in. Focus changes, a resize, a close and answers
 /// (a paste) still come.
+/// How often a fling scrolls a step: a 60 Hz screen's frames.
+const fling_step_ms = 16;
+
 fn isInput(e: Event) bool {
     return switch (e) {
-        .pointer_motion, .pointer_button, .scroll, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
+        .pointer_motion, .pointer_button, .scroll, .touch, .gesture, .key, .text, .preedit, .drag_enter, .drag_motion, .drop => true,
         else => false,
     };
 }
@@ -3285,11 +3298,20 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     const blocked = ui.windows.modalOver(ui.building);
     while (window.nextEvent()) |e| {
         log.debug("event {f}", .{e});
-        if (blocked and isInput(e)) continue;
+        if (blocked and isInput(e)) {
+            if (e == .touch) ui.touches.reset(); // no fling under a modal
+            continue;
+        }
         ui.addEvent(e);
         loop.touch();
         if (e == .close) closing = true;
     }
+    // A fling's step, and another frame while it goes on.
+    const queued = ui.pending.len;
+    if (ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
+        loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| fling_step_ms);
+    }
+    if (ui.pending.len != queued) loop.touch();
     // Focus comes with a configure, not an event: a change redraws.
     if (isFocused(window) != loop.focused) {
         loop.focused = !loop.focused;
@@ -4603,6 +4625,83 @@ test "run drives a headless window: injected clicks change what's drawn, then it
     const b = w.bitmap();
     try testing.expectEqual(0xffffffff, b.get(1, 3));
     try testing.expectEqual(0xff000000, b.get(2, 0));
+}
+
+test "touch: a tap clicks, a drag scrolls what's under it, and a fling carries it on after the finger lifts" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const Scroll = @import("scroll.zig").Scroll;
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    w.advance(3000);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        w: *Headless,
+        s: Scroll = .{},
+        presses: u32 = 0,
+        raw: u32 = 0,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            // The touches come once a frame laid out what they land on.
+            if (app.frames == 1) {
+                const win = app.w;
+                // A tap.
+                win.inject(.{ .touch = .{ .id = 0, .phase = .down, .x = 50, .y = 50, .time = 10 } });
+                win.inject(.{ .touch = .{ .id = 0, .phase = .up, .x = 50, .y = 50, .time = 60 } });
+                // A drag up 50 px in 50 ms, lifted moving.
+                win.inject(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+                for (1..6) |k| win.inject(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 80 - 10 * @as(f32, @floatFromInt(k)), .time = 100 + 10 * @as(u32, @intCast(k)) } });
+                win.inject(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 30, .time = 150 } });
+            }
+            for (f.events) |e| switch (e) {
+                .pointer_button => |b| if (b.pressed) {
+                    app.presses += 1;
+                },
+                .touch => app.raw += 1,
+                else => {},
+            };
+            const view: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 };
+            try app.s.update(f, @fromBackingInt(1), .{ .hit = view, .view = view, .content_w = 100, .content_h = 100_000, .step = 40 });
+        }
+    };
+    var app: App = .{ .w = &w };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, app.presses);
+    try testing.expectEqual(0, app.raw); // widgets hear a pointer, not fingers
+    // 50 px dragged, then about 1 px/ms × 325 ms flung.
+    try testing.expect(app.s.y > 300 and app.s.y < 400);
+    try testing.expect(app.frames > 20); // a frame a step of the fling
+    try testing.expect(!ui.touches.flinging());
+}
+
+test "touch: under reduced motion a drag stops where the finger lifts" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const Scroll = @import("scroll.zig").Scroll;
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    w.advance(3000);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    const App = struct {
+        w: *Headless,
+        s: Scroll = .{},
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            if (app.frames == 1) {
+                app.w.inject(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+                app.w.inject(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 30, .time = 150 } });
+                app.w.inject(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 30, .time = 150 } });
+            }
+            const view: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 };
+            try app.s.update(f, @fromBackingInt(1), .{ .hit = view, .view = view, .content_w = 100, .content_h = 100_000, .step = 40 });
+        }
+    };
+    var app: App = .{ .w = &w };
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(50, app.s.y);
 }
 
 test "a drag from another app: the window is told what would be taken; the drop's data reaches the target" {
@@ -7580,6 +7679,34 @@ test "review of #705: a modal dialog window keeps input from its parent until it
         try ui.run(std.testing.io, &w, &app, TwoWindows.build);
         try testing.expectEqual(@as(u32, if (modal) 1 else 2), app.clicks[0]);
     }
+}
+
+test "#459: a finger whose lift a modal dialog swallowed doesn't keep later taps from clicking" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    w.inject(.{ .touch = .{ .id = 0, .phase = .down, .x = 1, .y = 1 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    // A modal dialog opens; the finger lifts on its parent: dropped.
+    const dlg = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = true });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    w.inject(.{ .touch = .{ .id = 0, .phase = .up, .x = 1, .y = 1 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    ui.platformWindow(Headless, dlg).?.inject(.close);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    // Another finger's tap clicks.
+    w.inject(.{ .touch = .{ .id = 5, .phase = .down, .x = 1, .y = 1 } });
+    w.inject(.{ .touch = .{ .id = 5, .phase = .up, .x = 1, .y = 1 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(1, app.clicks[0]);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
