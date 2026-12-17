@@ -549,3 +549,49 @@ test "Indic shaping frees what it took when memory runs out" {
         }
     }.shape, .{&f});
 }
+
+test "Indic preparation and shaping take linear time on hostile text" {
+    // Split vowel signs, one long run of marks and broken clusters, by
+    // the thousand: four times the text takes about four times as long
+    // (quadratic work would take sixteen; a long run of marks sorted
+    // whole took ten), each step one pass.
+    const Font = @import("../font/Font.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, "test/indic", .{});
+    defer dir.close(io);
+    const data = try dir.readFileAlloc(io, "NotoSansBengali-Regular.ttf", gpa, .limited(1 << 20));
+    defer gpa.free(data);
+    const f = try Font.parse(data);
+    for (0..3) |pattern| {
+        const small = try hostileShapeNs(gpa, io, &f, pattern, 5_000);
+        const large = try hostileShapeNs(gpa, io, &f, pattern, 20_000);
+        try testing.expect(large < 6 * small);
+    }
+}
+
+/// How long shaping `n` of a hostile pattern takes, in nanoseconds (the
+/// fastest of three).
+fn hostileShapeNs(gpa: std.mem.Allocator, io: std.Io, f: *const @import("../font/Font.zig"), pattern: usize, n: usize) !i96 {
+    const run = @import("run.zig");
+    const faces = [_]@import("measure.zig").Face{.{ .font = f, .id = 0 }};
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    switch (pattern) {
+        0 => for (0..n) |_| try text.appendSlice(gpa, "ক\u{9CB}"), // কো: split in two
+        1 => {
+            // One run of marks: virama, nukta, virama...
+            try text.appendSlice(gpa, "ক");
+            for (0..n) |k| try text.appendSlice(gpa, if (k % 2 == 0) "\u{9CD}" else "\u{9BC}");
+        },
+        else => for (0..n) |_| try text.appendSlice(gpa, "\u{9BF}"), // broken clusters
+    }
+    var best: i96 = std.math.maxInt(i96);
+    for (0..3) |_| {
+        const start = std.Io.Clock.awake.now(io);
+        const out = try run.shape(gpa, &faces, text.items, 16, null);
+        gpa.free(out.glyphs);
+        best = @min(best, start.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+    }
+    return best;
+}

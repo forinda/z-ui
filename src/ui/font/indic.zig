@@ -261,7 +261,17 @@ fn isHalant(it: Item) bool {
 /// A consonant with a below-base or post-base form is placed there.
 fn consonantPositions(p: *const Plan, items: []Item) error{OutOfMemory}!void {
     if (p.virama == 0) return;
+    // A consonant's position asked of the font once a run: a script has
+    // a few dozen consonants, the run may have thousands of syllables.
+    var known: [64]struct { glyph: u16, pos: Position } = undefined;
+    var n: usize = 0;
     for (items) |*it| if (it.pos == .base_c) {
+        if (for (known[0..n]) |k| {
+            if (k.glyph == it.glyph) break k.pos;
+        } else null) |pos| {
+            it.pos = pos;
+            continue;
+        }
         const g = [3]u16{ p.virama, it.glyph, p.virama };
         it.pos = if ((p.has.blwf and (try p.wouldSubstitute("blwf", g[0..2]) or try p.wouldSubstitute("blwf", g[1..3]))) or
             (p.has.vatu and (try p.wouldSubstitute("vatu", g[0..2]) or try p.wouldSubstitute("vatu", g[1..3]))))
@@ -271,6 +281,10 @@ fn consonantPositions(p: *const Plan, items: []Item) error{OutOfMemory}!void {
             .post_c
         else
             .base_c;
+        if (n < known.len) {
+            known[n] = .{ .glyph = it.glyph, .pos = it.pos };
+            n += 1;
+        }
     };
 }
 
@@ -279,14 +293,28 @@ fn consonantPositions(p: *const Plan, items: []Item) error{OutOfMemory}!void {
 fn dottedCircles(p: *const Plan, items: *std.ArrayList(Item)) error{OutOfMemory}!void {
     const circle = p.font.glyphIndex(0x25CC);
     if (circle == 0) return;
+    // One pass over the syllables into a new list: inserting in place
+    // would cost each broken cluster the rest of the run.
+    var any = false;
     var i: usize = 0;
+    while (i < items.items.len) : (i = syllableEnd(items.items, i)) {
+        if (kindOf(items.items[i]) == .broken) any = true;
+    }
+    if (!any) return;
+    var out: std.ArrayList(Item) = .empty;
+    errdefer out.deinit(p.gpa);
+    try out.ensureTotalCapacity(p.gpa, items.items.len + 1);
+    i = 0;
     while (i < items.items.len) {
         const start = i;
         const end = syllableEnd(items.items, start);
         i = end;
-        if (kindOf(items.items[start]) != .broken) continue;
-        var at = start;
         const s = items.items;
+        if (kindOf(s[start]) != .broken) {
+            try out.appendSlice(p.gpa, s[start..end]);
+            continue;
+        }
+        var at = start;
         if (s[at].cat == .repha) {
             at += 1;
         } else if (at + 1 < end and s[at].cat == .ra and s[at + 1].cat == .h) at += 2;
@@ -297,10 +325,14 @@ fn dottedCircles(p: *const Plan, items: *std.ArrayList(Item)) error{OutOfMemory}
         dot.flags = .{};
         dot.mask = 0;
         dot.syllable = (dot.syllable & ~@as(u16, 7)) | @backingInt(Kind.standalone);
-        try items.insert(p.gpa, at, dot);
-        for (items.items[start .. end + 1]) |*it| it.syllable = dot.syllable;
-        i += 1;
+        const first = out.items.len;
+        try out.appendSlice(p.gpa, s[start..at]);
+        try out.append(p.gpa, dot);
+        try out.appendSlice(p.gpa, s[at..end]);
+        for (out.items[first..]) |*it| it.syllable = dot.syllable;
     }
+    items.deinit(p.gpa);
+    items.* = out;
 }
 
 /// Sets every glyph from `start` to `end` (the range grown over glyphs

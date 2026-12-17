@@ -367,14 +367,20 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
             else => false,
         })) it.byte = items.items[k - 1].byte;
     }
-    // Vowel constraints, ignorables between the two passed over (not
-    // ZWJ or ZWNJ: those keep them apart, as HarfBuzz's).
+    // Each step one pass, so hostile text costs linear time: where
+    // dotted circles go, then the list built again with them and the
+    // split vowel signs, then marks ordered, then letters composed.
+    const passed = struct {
+        // Vowel constraints pass over ignorables, not ZWJ or ZWNJ: those
+        // keep the two apart, as HarfBuzz's.
+        fn f(cp: u21) bool {
+            return ignorable(cp) and cp != 0x200C and cp != 0x200D;
+        }
+    }.f;
+    const circle = try gpa.alloc(bool, items.items.len);
+    defer gpa.free(circle);
+    @memset(circle, false);
     {
-        const passed = struct {
-            fn f(cp: u21) bool {
-                return ignorable(cp) and cp != 0x200C and cp != 0x200D;
-            }
-        }.f;
         var i: usize = 0;
         while (i < items.items.len) : (i += 1) {
             if (passed(cps.items[i])) continue;
@@ -390,68 +396,116 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
                 matched = second < items.items.len and cps.items[second] == 0x0907;
             }
             if (!matched) continue;
-            var dot = items.items[second];
-            dot.glyph = font.glyphIndex(0x25CC);
-            try items.insert(gpa, second, dot);
-            try cps.insert(gpa, second, 0x25CC);
-            i = second + 1;
+            circle[second] = true;
+            i = second;
         }
     }
-    // Vowel signs in parts.
+    var out: std.ArrayList(gsub.Item) = .empty;
+    errdefer out.deinit(gpa);
+    var out_cps: std.ArrayList(u21) = .empty;
+    defer out_cps.deinit(gpa);
+    for (items.items, cps.items, circle) |it, cp, dot| {
+        if (dot) {
+            var d = it;
+            d.glyph = font.glyphIndex(0x25CC);
+            try out.append(gpa, d);
+            try out_cps.append(gpa, 0x25CC);
+        }
+        // Vowel signs in parts, when the font has every part.
+        const parts = indic.decompose(cp) orelse &[_]u21{cp};
+        const whole = parts.len == 1 or for (parts) |part| {
+            if (font.glyphIndex(part) == 0) break true;
+        } else false;
+        if (whole) {
+            try out.append(gpa, it);
+            try out_cps.append(gpa, cp);
+            continue;
+        }
+        for (parts) |part| {
+            var next = it;
+            next.glyph = font.glyphIndex(part);
+            try out.append(gpa, next);
+            try out_cps.append(gpa, part);
+        }
+    }
+    items.deinit(gpa);
+    items.* = out;
+    out = .empty;
+    std.mem.swap(std.ArrayList(u21), &cps, &out_cps);
+    // Canonical order: each run of marks with a combining class sorted
+    // by it, stably; a run longer than `max_marks` left as it is, as
+    // HarfBuzz leaves one.
     {
+        const max_marks = 32;
         var i: usize = 0;
-        while (i < items.items.len) : (i += 1) {
-            const parts = indic.decompose(cps.items[i]) orelse continue;
-            const glyphs = for (parts) |part| {
-                if (font.glyphIndex(part) == 0) break false;
-            } else true;
-            if (!glyphs) continue;
-            const it = items.items[i];
-            items.items[i].glyph = font.glyphIndex(parts[0]);
-            cps.items[i] = parts[0];
-            for (parts[1..], 1..) |part, k| {
-                var next = it;
-                next.glyph = font.glyphIndex(part);
-                try items.insert(gpa, i + k, next);
-                try cps.insert(gpa, i + k, part);
+        while (i < items.items.len) {
+            if (indic.combiningClass(cps.items[i]) == 0) {
+                i += 1;
+                continue;
             }
-            i += parts.len - 1;
-        }
-    }
-    // Canonical order: each run of marks with a combining class, sorted
-    // by it, stably (insertion: runs are a few marks).
-    for (1..items.items.len) |i| {
-        var k = i;
-        const ccc = indic.combiningClass(cps.items[k]);
-        while (k > 0 and ccc != 0 and indic.combiningClass(cps.items[k - 1]) > ccc) : (k -= 1) {
-            std.mem.swap(gsub.Item, &items.items[k], &items.items[k - 1]);
-            std.mem.swap(u21, &cps.items[k], &cps.items[k - 1]);
+            var end = i;
+            while (end < items.items.len and indic.combiningClass(cps.items[end]) != 0) end += 1;
+            if (end - i <= max_marks) for (i + 1..end) |a| {
+                var k = a;
+                const ccc = indic.combiningClass(cps.items[k]);
+                while (k > i and indic.combiningClass(cps.items[k - 1]) > ccc) : (k -= 1) {
+                    std.mem.swap(gsub.Item, &items.items[k], &items.items[k - 1]);
+                    std.mem.swap(u21, &cps.items[k], &cps.items[k - 1]);
+                }
+            };
+            i = end;
         }
     }
     // Letters the font has composed: a letter and its mark as one; one
-    // it lacks in its parts, when it has those.
+    // it lacks in its parts, when it has those. Written back in place.
     {
-        var i: usize = 0;
-        while (i < items.items.len) : (i += 1) {
-            if (i + 1 < items.items.len) if (indic.compose(cps.items[i], cps.items[i + 1])) |c| {
+        var w: usize = 0;
+        var r: usize = 0;
+        var split: std.ArrayList(gsub.Item) = .empty;
+        defer split.deinit(gpa);
+        while (r < items.items.len) {
+            if (r + 1 < items.items.len) if (indic.compose(cps.items[r], cps.items[r + 1])) |c| {
                 const g = font.glyphIndex(c);
                 if (g != 0) {
-                    items.items[i].glyph = g;
-                    cps.items[i] = c;
-                    _ = items.orderedRemove(i + 1);
-                    _ = cps.orderedRemove(i + 1);
+                    items.items[w] = items.items[r];
+                    items.items[w].glyph = g;
+                    cps.items[w] = c;
+                    w += 1;
+                    r += 2;
                     continue;
                 }
             };
-            const parts = indic.decomposed(cps.items[i]) orelse continue;
-            if (items.items[i].glyph != 0 or font.glyphIndex(parts[0]) == 0 or font.glyphIndex(parts[1]) == 0) continue;
-            items.items[i].glyph = font.glyphIndex(parts[0]);
-            cps.items[i] = parts[0];
-            var mark = items.items[i];
-            mark.glyph = font.glyphIndex(parts[1]);
-            try items.insert(gpa, i + 1, mark);
-            try cps.insert(gpa, i + 1, parts[1]);
-            i += 1;
+            items.items[w] = items.items[r];
+            cps.items[w] = cps.items[r];
+            w += 1;
+            r += 1;
+        }
+        items.shrinkRetainingCapacity(w);
+        cps.shrinkRetainingCapacity(w);
+        // A composed letter the font lacks, in its parts: rare, so a
+        // second list only when there is one.
+        const lacking = for (items.items, cps.items) |it, cp| {
+            if (it.glyph == 0 and indic.decomposed(cp) != null) break true;
+        } else false;
+        if (lacking) {
+            var cps2: std.ArrayList(u21) = .empty;
+            errdefer cps2.deinit(gpa);
+            for (items.items, cps.items) |it, cp| {
+                if (indic.decomposed(cp)) |parts| if (it.glyph == 0 and font.glyphIndex(parts[0]) != 0 and font.glyphIndex(parts[1]) != 0) {
+                    for (parts) |part| {
+                        var next = it;
+                        next.glyph = font.glyphIndex(part);
+                        try split.append(gpa, next);
+                        try cps2.append(gpa, part);
+                    }
+                    continue;
+                };
+                try split.append(gpa, it);
+                try cps2.append(gpa, cp);
+            }
+            std.mem.swap(std.ArrayList(gsub.Item), items, &split);
+            cps.deinit(gpa);
+            cps = cps2;
         }
     }
     var cats: std.ArrayList(indic.Category) = .empty;
