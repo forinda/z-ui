@@ -518,3 +518,215 @@ test "a test font holds as many extra tables as it is given" {
     try testing.expectEqual(9 + 1 + tags.len, std.mem.readInt(u16, font[4..6], .big));
     try testing.expectEqualStrings("Xaa7", font[12 + 16 * 17 ..][0..4]);
 }
+
+// Font variations (`variations.zig`): tables in memory.
+
+fn put(b: *std.ArrayList(u8), gpa: std.mem.Allocator, comptime T: type, v: T) !void {
+    var x: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &x, v, .big);
+    try b.appendSlice(gpa, &x);
+}
+
+fn f2dot14(v: f32) i16 {
+    return @intFromFloat(@round(v * 16384));
+}
+
+/// An fvar table of axes: tag, min, default, max.
+pub fn fvarTable(gpa: std.mem.Allocator, axes: []const struct { *const [4]u8, f32, f32, f32 }) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    for ([_]u16{ 1, 0, 16, 2, @intCast(axes.len), 20, 0, 0 }) |v| try put(&b, gpa, u16, v);
+    for (axes) |a| {
+        try b.appendSlice(gpa, a[0]);
+        inline for (.{ a[1], a[2], a[3] }) |v| try put(&b, gpa, i32, @intFromFloat(v * 65536));
+        try put(&b, gpa, u16, 0); // flags
+        try put(&b, gpa, u16, 256); // nameID
+    }
+    return b.toOwnedSlice(gpa);
+}
+
+/// An avar table: per axis, its (from, to) pairs.
+pub fn avarTable(gpa: std.mem.Allocator, maps: []const []const [2]f32) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    for ([_]u16{ 1, 0, 0, @intCast(maps.len) }) |v| try put(&b, gpa, u16, v);
+    for (maps) |m| {
+        try put(&b, gpa, u16, @intCast(m.len));
+        for (m) |p| for (p) |v| try put(&b, gpa, i16, f2dot14(v));
+    }
+    return b.toOwnedSlice(gpa);
+}
+
+/// Item variation data: its region indexes, how many leading values
+/// are wide (`long`: 32 and 16 bits, else 16 and 8), and its rows.
+pub const ItemData = struct { regions: []const u16, words: u16, long: bool = false, rows: []const []const i32 };
+
+/// An item variation store over one axis: regions (start, peak, end in
+/// F2Dot14) and item variation data.
+pub fn itemStore(gpa: std.mem.Allocator, regions: []const [3]i16, data: []const ItemData) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    const header = 8 + 4 * data.len;
+    try put(&b, gpa, u16, 1);
+    try put(&b, gpa, u32, 0); // region list offset, patched below
+    try put(&b, gpa, u16, @intCast(data.len));
+    try b.appendNTimes(gpa, 0, 4 * data.len);
+    for (data, 0..) |d, i| {
+        std.mem.writeInt(u32, b.items[8 + 4 * i ..][0..4], @intCast(b.items.len), .big);
+        try put(&b, gpa, u16, @intCast(d.rows.len));
+        try put(&b, gpa, u16, d.words | if (d.long) @as(u16, 0x8000) else 0);
+        try put(&b, gpa, u16, @intCast(d.regions.len));
+        for (d.regions) |r| try put(&b, gpa, u16, r);
+        for (d.rows) |row| for (row, 0..) |v, k| {
+            if (k < d.words) {
+                if (d.long) try put(&b, gpa, i32, v) else try put(&b, gpa, i16, @intCast(v));
+            } else if (d.long) try put(&b, gpa, i16, @intCast(v)) else try put(&b, gpa, i8, @intCast(v));
+        };
+    }
+    std.debug.assert(header <= b.items.len);
+    std.mem.writeInt(u32, b.items[2..6], @intCast(b.items.len), .big);
+    try put(&b, gpa, u16, 1); // axisCount
+    try put(&b, gpa, u16, @intCast(regions.len));
+    for (regions) |r| for (r) |v| try put(&b, gpa, i16, v);
+    return b.toOwnedSlice(gpa);
+}
+
+/// An HVAR table over `store`; `map` (outer, inner per glyph) or none.
+pub fn hvarTable(gpa: std.mem.Allocator, store: []const u8, map: ?[]const [2]u16) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    try put(&b, gpa, u16, 1);
+    try put(&b, gpa, u16, 0);
+    try put(&b, gpa, u32, 20);
+    try put(&b, gpa, u32, if (map != null) @intCast(20 + store.len) else 0);
+    try put(&b, gpa, u32, 0);
+    try put(&b, gpa, u32, 0);
+    try b.appendSlice(gpa, store);
+    if (map) |m| {
+        try b.append(gpa, 0); // format 0
+        try b.append(gpa, 0x3f); // 4-byte entries, 16 inner bits
+        try put(&b, gpa, u16, @intCast(m.len));
+        for (m) |e| try put(&b, gpa, u32, (@as(u32, e[0]) << 16) | e[1]);
+    }
+    return b.toOwnedSlice(gpa);
+}
+
+/// An MVAR table over `store`: records of tag, outer, inner.
+pub fn mvarTable(gpa: std.mem.Allocator, store: []const u8, recs: []const struct { *const [4]u8, u16, u16 }) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    for ([_]u16{ 1, 0, 0, 8, @intCast(recs.len), @intCast(12 + 8 * recs.len) }) |v| try put(&b, gpa, u16, v);
+    for (recs) |r| {
+        try b.appendSlice(gpa, r[0]);
+        try put(&b, gpa, u16, r[1]);
+        try put(&b, gpa, u16, r[2]);
+    }
+    try b.appendSlice(gpa, store);
+    return b.toOwnedSlice(gpa);
+}
+
+/// One tuple of a glyph's variations: a shared peak or its own (with a
+/// start and end: an intermediate region), its points (null: all) and
+/// deltas.
+pub const Tuple = struct {
+    shared: ?u16 = null,
+    peak: []const i16 = &.{},
+    start: ?[]const i16 = null,
+    end: ?[]const i16 = null,
+    points: ?[]const u16 = null,
+    xs: []const i32,
+    ys: []const i32,
+};
+
+fn deltas(b: *std.ArrayList(u8), gpa: std.mem.Allocator, vs: []const i32) !void {
+    for (vs) |v| if (v >= -128 and v <= 127) {
+        try b.append(gpa, 0); // one byte
+        try put(b, gpa, i8, @intCast(v));
+    } else if (v >= -32768 and v <= 32767) {
+        try b.append(gpa, 0x40);
+        try put(b, gpa, i16, @intCast(v));
+    } else {
+        try b.append(gpa, 0xc0);
+        try put(b, gpa, i32, v);
+    };
+}
+
+/// A gvar table: `axes` axes, shared tuples, and per glyph its tuples.
+pub fn gvarTable(gpa: std.mem.Allocator, axes: u16, shared: []const []const i16, glyphs: []const []const Tuple) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    errdefer b.deinit(gpa);
+    const shared_at = 20 + 4 * (glyphs.len + 1);
+    const array_at = shared_at + 2 * axes * shared.len;
+    for ([_]u16{ 1, 0, axes, @intCast(shared.len) }) |v| try put(&b, gpa, u16, v);
+    try put(&b, gpa, u32, @intCast(shared_at));
+    try put(&b, gpa, u16, @intCast(glyphs.len));
+    try put(&b, gpa, u16, 1); // long offsets
+    try put(&b, gpa, u32, @intCast(array_at));
+    try b.appendNTimes(gpa, 0, 4 * (glyphs.len + 1));
+    for (shared) |t| for (t) |v| try put(&b, gpa, i16, v);
+    for (glyphs, 0..) |tuples, g| {
+        std.mem.writeInt(u32, b.items[20 + 4 * g ..][0..4], @intCast(b.items.len - array_at), .big);
+        var heads: std.ArrayList(u8) = .empty;
+        defer heads.deinit(gpa);
+        var ser: std.ArrayList(u8) = .empty;
+        defer ser.deinit(gpa);
+        for (tuples) |t| {
+            const before = ser.items.len;
+            if (t.points) |pts| {
+                try ser.append(gpa, @intCast(pts.len));
+                var last: u16 = 0;
+                for (pts) |p| {
+                    try ser.append(gpa, 0x80); // one word
+                    try put(&ser, gpa, u16, p - last);
+                    last = p;
+                }
+            }
+            try deltas(&ser, gpa, t.xs);
+            try deltas(&ser, gpa, t.ys);
+            var idx: u16 = if (t.shared) |s| s else 0x8000;
+            if (t.start != null) idx |= 0x4000;
+            if (t.points != null) idx |= 0x2000;
+            try put(&heads, gpa, u16, @intCast(ser.items.len - before));
+            try put(&heads, gpa, u16, idx);
+            if (t.shared == null) for (t.peak) |v| try put(&heads, gpa, i16, v);
+            if (t.start) |s| {
+                for (s) |v| try put(&heads, gpa, i16, v);
+                for (t.end.?) |v| try put(&heads, gpa, i16, v);
+            }
+        }
+        try put(&b, gpa, u16, @intCast(tuples.len));
+        try put(&b, gpa, u16, @intCast(4 + heads.items.len));
+        try b.appendSlice(gpa, heads.items);
+        try b.appendSlice(gpa, ser.items);
+    }
+    std.mem.writeInt(u32, b.items[20 + 4 * glyphs.len ..][0..4], @intCast(b.items.len - array_at), .big);
+    return b.toOwnedSlice(gpa);
+}
+
+/// A variable font: TestFont's glyphs with wght 100..400..900; at 900
+/// glyph 1 (A)'s right edge 40 further, its advance 40 more, glyph 2
+/// (B)'s apex 60 higher and 30 right, glyph 3 (C)'s first component 10
+/// right and 5 up, the ascender 100 higher. Owned by the caller.
+pub fn variableFont(gpa: std.mem.Allocator) ![]u8 {
+    const fvar = try fvarTable(gpa, &.{.{ "wght", 100, 400, 900 }});
+    defer gpa.free(fvar);
+    const gvar = try gvarTable(gpa, 1, &.{}, &.{
+        &.{}, // glyph 0
+        &.{.{ .peak = &.{16384}, .xs = &.{ 0, 40, 40, 0, 0, 0, 0, 0 }, .ys = &.{ 0, 0, 0, 0, 0, 0, 0, 0 } }},
+        &.{.{ .peak = &.{16384}, .points = &.{2}, .xs = &.{30}, .ys = &.{60} }},
+        &.{.{ .peak = &.{16384}, .xs = &.{ 10, 0, 0, 0, 0, 0 }, .ys = &.{ 5, 0, 0, 0, 0, 0 } }},
+    });
+    defer gpa.free(gvar);
+    const store = try itemStore(gpa, &.{.{ 0, 16384, 16384 }}, &.{
+        .{ .regions = &.{0}, .words = 1, .rows = &.{ &.{0}, &.{40}, &.{0}, &.{0}, &.{0}, &.{0}, &.{0}, &.{0} } },
+        .{ .regions = &.{0}, .words = 1, .rows = &.{&.{100}} },
+    });
+    defer gpa.free(store);
+    const hvar = try hvarTable(gpa, store, null);
+    defer gpa.free(hvar);
+    const mvar = try mvarTable(gpa, store, &.{.{ "hasc", 1, 0 }});
+    defer gpa.free(mvar);
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "fvar", .data = fvar }, .{ .tag = "gvar", .data = gvar }, .{ .tag = "HVAR", .data = hvar }, .{ .tag = "MVAR", .data = mvar } } };
+    defer t.deinit();
+    return gpa.dupe(u8, try t.build(false));
+}

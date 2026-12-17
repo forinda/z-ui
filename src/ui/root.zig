@@ -461,6 +461,7 @@ test {
     _ = @import("font/gsub.zig");
     _ = @import("font/gpos.zig");
     _ = @import("font/cff.zig");
+    _ = @import("font/variations.zig");
     _ = @import("font/rasterize.zig");
     _ = @import("font/GlyphCache.zig");
     _ = @import("font/color.zig");
