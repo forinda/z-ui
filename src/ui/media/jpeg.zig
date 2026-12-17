@@ -17,7 +17,9 @@
 //! they're dequantized, turned back into samples (the IDCT), the chroma
 //! scaled up to full size and YCbCr made RGB. Restart markers (DRI,
 //! RSTn) reset the coding every so many MCUs. An Exif APP1 segment can
-//! say the picture was taken turned (`Options.orient`).
+//! say the picture was taken turned (`Options.orient`); APP2 segments
+//! can hold an ICC profile in numbered chunks (ICC.1 B.4), which `icc`
+//! makes the colors sRGB through (`Options.profile`).
 //!
 //! Untrusted input: every length, table and code is checked; a malformed
 //! file is an error, never a crash, and the size is capped before any
@@ -27,12 +29,13 @@
 // ponytail: arithmetic coding, 12-bit and lossless JPEG, and CMYK files
 // are Unsupported. Every coefficient is kept until the end (2 bytes per
 // sample), even for baseline files that could be drawn as they're read.
-// ICC profiles are not applied.
 
 const std = @import("std");
 const png = @import("png.zig");
+const icc = @import("icc.zig");
 const testing = std.testing;
 const enc = @import("test_jpeg.zig");
+const test_icc = @import("test_icc.zig");
 
 /// Why a JPEG couldn't be decoded.
 pub const Error = error{
@@ -61,6 +64,9 @@ pub const Options = struct {
     /// Turn or mirror the picture as its Exif orientation says (the
     /// result's size is then turned too).
     orient: bool = true,
+    /// Make the colors sRGB through an embedded ICC profile (APP2), if
+    /// `icc` reads it.
+    profile: bool = true,
 };
 
 /// The bytes every JPEG starts with (SOI).
@@ -259,6 +265,38 @@ const Decoder = struct {
     orientation: u8 = 1,
     /// Adobe APP14's color transform: 0 means the components are RGB.
     adobe: ?u8 = null,
+    /// An ICC profile's APP2 chunks (by number less 1), borrowed from
+    /// the file, and how many it said there are (0: none seen).
+    icc_parts: [255]?[]const u8 = @splat(null),
+    icc_count: u8 = 0,
+
+    /// An APP2 segment: an ICC profile's chunk, kept if it's one of the
+    /// same count as the first, numbered 1 to it, and new.
+    fn iccChunk(d: *Decoder, seg: []const u8) void {
+        if (seg.len < 14 or !std.mem.eql(u8, seg[0..12], "ICC_PROFILE\x00")) return;
+        const seq = seg[12];
+        const count = seg[13];
+        if (seq == 0 or count == 0 or seq > count) return;
+        if (d.icc_count == 0) d.icc_count = count;
+        if (count != d.icc_count or d.icc_parts[seq - 1] != null) return;
+        d.icc_parts[seq - 1] = seg[14..];
+    }
+
+    /// The profile from every chunk in order, or null when one is
+    /// missing or they're past `icc.max_profile`.
+    fn iccProfile(d: *const Decoder) error{OutOfMemory}!?[]u8 {
+        if (d.icc_count == 0) return null;
+        var len: usize = 0;
+        for (d.icc_parts[0..d.icc_count]) |part| len += (part orelse return null).len;
+        if (len > icc.max_profile) return null;
+        const out = try d.gpa.alloc(u8, len);
+        var at: usize = 0;
+        for (d.icc_parts[0..d.icc_count]) |part| {
+            @memcpy(out[at..][0..part.?.len], part.?);
+            at += part.?.len;
+        }
+        return out;
+    }
 
     fn deinit(d: *Decoder) void {
         for (d.comps[0..d.ncomps]) |c| d.gpa.free(c.coefs);
@@ -668,6 +706,7 @@ fn decodeCounting(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, visi
             },
             0xda => pos = try d.scan(seg, pos),
             0xe1 => d.exif(seg),
+            0xe2 => d.iccChunk(seg),
             0xee => if (seg.len >= 12 and std.mem.eql(u8, seg[0..5], "Adobe")) {
                 d.adobe = seg[11];
             },
@@ -727,6 +766,16 @@ fn finish(d: *Decoder) Error!Image {
             } else p.* = ycc(rows[0][x], rows[1][x], rows[2][x]);
         }
     }
+    if (d.opts.profile) if (try d.iccProfile()) |bytes| {
+        defer gpa.free(bytes);
+        // A profile for the file's color space, or none (gray for one
+        // component, RGB for three).
+        const p = icc.parse(bytes) catch null;
+        if (p != null and p.?.channels() == d.ncomps) {
+            const t = icc.Transform.init(p.?);
+            if (!t.identity) t.mapPixels(pixels);
+        }
+    };
     return reorient(gpa, .{ .width = @intCast(w), .height = @intCast(h), .pixels = pixels }, if (d.opts.orient) d.orientation else 1);
 }
 
@@ -969,6 +1018,88 @@ test "Exif orientation: the picture turned or mirrored to how it was taken" {
         defer plain.deinit(testing.allocator);
         try testing.expectEqual(24, plain.width);
     };
+}
+
+/// An APP2 segment holding chunk `seq` of `count` of an ICC profile.
+fn iccSegment(buf: []u8, seq: u8, count: u8, data: []const u8) []const u8 {
+    const len = 2 + 14 + data.len;
+    buf[0] = 0xff;
+    buf[1] = 0xe2;
+    std.mem.writeInt(u16, buf[2..4], @intCast(len), .big);
+    @memcpy(buf[4..16], "ICC_PROFILE\x00");
+    buf[16] = seq;
+    buf[17] = count;
+    @memcpy(buf[18..][0..data.len], data);
+    return buf[0 .. 2 + len];
+}
+
+/// A 16×8 color JPEG of two flat blocks, with `prefix` after SOI.
+fn colorJpeg(prefix: []const u8) ![]u8 {
+    var y: [2 * 64]i16 = @splat(0);
+    var cb: [2 * 64]i16 = @splat(0);
+    var cr: [2 * 64]i16 = @splat(0);
+    y[0] = 8 * 40;
+    y[64] = -8 * 60;
+    cb[0] = -8 * 30;
+    cr[64] = 8 * 50;
+    return enc.encode(testing.allocator, .{ .width = 16, .height = 8, .comps = &.{ .{ .id = 1 }, .{ .id = 2 }, .{ .id = 3 } }, .qt = &.{@splat(1)}, .coefs = &.{ &y, &cb, &cr }, .prefix = prefix });
+}
+
+test "an ICC profile in APP2 chunks, in any order, makes the colors sRGB" {
+    var pbuf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&pbuf);
+    const t = icc.Transform.init(try icc.parse(prof));
+    const plain_bytes = try colorJpeg("");
+    defer testing.allocator.free(plain_bytes);
+    const plain = try decode(testing.allocator, plain_bytes, .{});
+    defer plain.deinit(testing.allocator);
+    var want: [16 * 8]u32 = undefined;
+    @memcpy(&want, plain.pixels);
+    t.mapPixels(&want);
+    try testing.expect(!std.mem.eql(u32, &want, plain.pixels));
+
+    var a: [1200]u8 = undefined;
+    var b: [1200]u8 = undefined;
+    var c: [1200]u8 = undefined;
+    const half = prof.len / 2;
+    // One chunk; two given second first.
+    const one = iccSegment(&c, 1, 1, prof);
+    const split = try std.mem.concat(testing.allocator, u8, &.{ iccSegment(&a, 2, 2, prof[half..]), iccSegment(&b, 1, 2, prof[0..half]) });
+    defer testing.allocator.free(split);
+    for ([_][]const u8{ one, split }) |prefix| {
+        const bytes = try colorJpeg(prefix);
+        defer testing.allocator.free(bytes);
+        const img = try decode(testing.allocator, bytes, .{});
+        defer img.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, &want, img.pixels);
+        // Not applied when asked not to (a PDF's color space says).
+        const raw = try decode(testing.allocator, bytes, .{ .profile = false });
+        defer raw.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, plain.pixels, raw.pixels);
+    }
+}
+
+test "an ICC profile missing a chunk, or for another color space, is ignored" {
+    var pbuf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&pbuf);
+    const plain_bytes = try colorJpeg("");
+    defer testing.allocator.free(plain_bytes);
+    const plain = try decode(testing.allocator, plain_bytes, .{});
+    defer plain.deinit(testing.allocator);
+    var a: [1200]u8 = undefined;
+    var b: [1200]u8 = undefined;
+    var gbuf: [1024]u8 = undefined;
+    const half = prof.len / 2;
+    const missing = try std.mem.concat(testing.allocator, u8, &.{ iccSegment(&a, 1, 3, prof[0..half]), iccSegment(&b, 2, 3, prof[half..]) });
+    defer testing.allocator.free(missing);
+    const gray = iccSegment(&gbuf, 1, 1, test_icc.gray(&pbuf, 1.0));
+    for ([_][]const u8{ missing, gray }) |prefix| {
+        const bytes = try colorJpeg(prefix);
+        defer testing.allocator.free(bytes);
+        const img = try decode(testing.allocator, bytes, .{});
+        defer img.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, plain.pixels, img.pixels);
+    }
 }
 
 test "malformed and unsupported files are errors" {

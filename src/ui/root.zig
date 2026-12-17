@@ -227,6 +227,9 @@ pub const media = struct {
     pub const jpeg = @import("media/jpeg.zig");
     /// GIF files, still or animated, decoded to whole frames.
     pub const gif = @import("media/gif.zig");
+    /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
+    /// JPEG and PDF images' embedded profiles go through.
+    pub const icc = @import("media/icc.zig");
     /// An animated image: whole frames with delays (`Animation.at`), as
     /// `gif.decode` gives and `widgets.animation` plays.
     pub const Animation = @import("media/animation.zig").Animation;
@@ -404,6 +407,7 @@ test {
     _ = @import("media/jpeg.zig");
     _ = @import("media/animation.zig");
     _ = @import("media/gif.zig");
+    _ = @import("media/icc.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
