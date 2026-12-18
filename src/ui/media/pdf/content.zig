@@ -830,6 +830,20 @@ const Interp = struct {
         if (!try it.save()) return;
         it.gs = .{ .ctm = it.gs.ctm, .line = .{ .width = 1 } };
         it.out = &mo;
+        // The path under construction isn't the mask's: kept aside.
+        const segs = it.segs;
+        const start = it.start;
+        const cur = it.cur;
+        const clip_rule = it.clip_rule;
+        it.segs = .empty;
+        it.cur = null;
+        it.clip_rule = null;
+        defer {
+            it.segs = segs;
+            it.start = start;
+            it.cur = cur;
+            it.clip_rule = clip_rule;
+        }
         it.drawForm(g.stream, if (gref == .ref) gref.ref.num else null, res) catch |e| {
             it.out = out;
             return e;
@@ -1653,6 +1667,17 @@ test "#451: a soft mask: its form drawn once in the CTM of gs, under every objec
     const sq = out.items.items[3].shape;
     try testing.expectEqual(@as(f32, 2), sq.transform.a);
     try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255, .a = 255 }, sq.paint.solid);
+}
+
+test "a soft mask set between a path and its paint leaves the path to be painted" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "0 0 10 10 re /S gs f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency >> /Length 23 >>\nstream\n1 g 0 0 2 5 re f\nendstream",
+    });
+    // Masked: the group, the mask's clip and square, end_mask, then the rectangle.
+    try expectTags(&.{ .group, .clip, .shape, .end_clip, .end_mask, .shape, .end_group }, out);
 }
 
 test "#451: an alpha soft mask, and a transparency group put down through the mask and blend as a whole" {
