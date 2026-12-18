@@ -182,6 +182,8 @@ fn decrypted(f: *File, o: Object, ref: Ref) Error!Object {
 /// `data` decrypted into the file's memory, charged to its budget
 /// (`Options.max_kept`): past it, `TooLarge` (the object reads as null).
 fn decryptBytes(f: *File, h: *const crypt_mod.Handler, ref: Ref, data: []const u8, stream: bool) Error![]const u8 {
+    // Identity: the bytes as they are, nothing made to charge.
+    if ((if (stream) h.streams else h.strings) == .none) return data;
     if (data.len > f.kept_left) return error.TooLarge;
     f.kept_left -= data.len;
     return h.decrypt(f.a, ref, data, stream);
@@ -811,6 +813,17 @@ test "an update whose older section won't load: the index rebuilt before the Enc
     var f = try open(a, bytes, .{});
     try testing.expect(f.crypt != null);
     try testing.expect((try f.pages()).len > 0);
+}
+
+test "Identity crypt filters pass bytes through, charging nothing" {
+    var f: File = .{ .a = testing.allocator, .bytes = "", .opts = .{}, .header = 0, .kept_left = 1 };
+    var h: crypt_mod.Handler = undefined;
+    h.streams = .none;
+    h.strings = .none;
+    const data = "longer than what's left";
+    try testing.expectEqual(data.ptr, (try f.decryptBytes(&h, .{ .num = 1, .gen = 0 }, data, true)).ptr);
+    try testing.expectEqual(data.ptr, (try f.decryptBytes(&h, .{ .num = 1, .gen = 0 }, data, false)).ptr);
+    try testing.expectEqual(1, f.kept_left);
 }
 
 test "a stream's own /Crypt filter: Identity left as it is, a named one's method used" {
