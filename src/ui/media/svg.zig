@@ -891,7 +891,9 @@ const Walker = struct {
                     step.in2 = inputOf(kn.attr("in2"), done) orelse return .ignored;
                 },
             }
-            names[steps.items.len] = kn.attr("result");
+            // Trimmed once here: each later input compares with it as
+            // it is, no more than the input's own (charged) bytes.
+            names[steps.items.len] = if (kn.attr("result")) |r| trim(r) else null;
             try steps.append(w.a, step);
         }
         if (steps.items.len == 0) return .hidden;
@@ -1454,7 +1456,7 @@ fn inputOf(attr: ?[]const u8, names: []const ?[]const u8) ?DrawList.FilterInput 
     var i = names.len;
     while (i > 0) {
         i -= 1;
-        if (names[i]) |nm| if (std.mem.eql(u8, trim(nm), v)) return .{ .result = @intCast(i) };
+        if (names[i]) |nm| if (std.mem.eql(u8, nm, v)) return .{ .result = @intCast(i) };
     }
     const Other = enum { BackgroundImage, BackgroundAlpha, FillPaint, StrokePaint };
     if (std.meta.stringToEnum(Other, v) != null) return null;
@@ -3148,6 +3150,18 @@ test "a filter's attributes, read again at each use, are charged to the work bud
     for (0..20) |_| try src.appendSlice(gpa, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
     try src.appendSlice(gpa, "</svg>");
     try testing.expectError(error.TooLarge, parse(gpa, src.items, .{ .max_work = 100_000 }));
+}
+
+test "a result named with spaces around it is found by inputs naming it without them" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><filter id="f">
+        \\<feGaussianBlur stdDeviation="1" result="   b   "/><feOffset in="b" dx="1"/><feMerge><feMergeNode in=" b "/></feMerge>
+        \\</filter><rect width="4" height="4" filter="url(#f)"/></svg>
+    , .{});
+    defer doc.deinit();
+    const st = doc.items[0].group.filter;
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[1].in);
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[2].op.merge.inputs[0]);
 }
 
 test "an ancestor's object bounding box leaves out strokes: geometry, as the shape's own" {

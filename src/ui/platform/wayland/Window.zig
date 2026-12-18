@@ -443,6 +443,7 @@ touches: [max_touches]TouchPoint = @splat(.{}),
 /// Of the first window: the window a touchpad gesture began on, and
 /// its fingers and pinch scale so far; null when none goes on.
 gesture_on: ?*Window = null,
+gesture_kind: Event.Gesture.Kind = .swipe,
 gesture_fingers: u32 = 0,
 gesture_scale: f32 = 1,
 /// Of the first window: the window our drag out started from, for its
@@ -1541,9 +1542,10 @@ fn cancelTouches(w: *Window) void {
     };
 }
 
-/// Destroys the pointer's swipe and pinch gestures, ending one that
-/// goes on.
+/// Destroys the pointer's swipe and pinch gestures, cancelling one that
+/// goes on in the window it began on (as `cancelTouches` does fingers).
 fn dropGestures(w: *Window) void {
+    if (w.gesture_on) |to| to.events.push(.{ .gesture = .{ .kind = w.gesture_kind, .phase = .cancel, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
     const c = w.link();
     if (w.swipe != 0) c.request(w.swipe, op.gesture_destroy, .{}) catch {};
     if (w.pinch != 0) c.request(w.pinch, op.gesture_destroy, .{}) catch {};
@@ -1557,7 +1559,13 @@ fn dropGestures(w: *Window) void {
 fn handleTouch(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
     switch (opcode) {
         op.touch_down => {
-            _ = try r.uint(); // serial
+            // The latest input's serial: a copy, a popup's grab or a drag
+            // out from a tap goes through. A tablet tool's isn't kept:
+            // compositors check those requests against pointer, keyboard
+            // and touch serials (wlroots' seat serial checks).
+            const serial = try r.uint();
+            w.input_serial = serial;
+            w.press_serial = serial;
             const time = try r.uint();
             const surface = try r.uint();
             const id = try r.int();
@@ -1606,6 +1614,7 @@ fn handleGesture(w: *Window, kind: Event.Gesture.Kind, opcode: u16, r: *wire.Rea
             _ = try r.uint(); // time
             const over = w.windowOf(try r.uint()) orelse w;
             w.gesture_on = over.inputWindow();
+            w.gesture_kind = kind;
             w.gesture_fingers = try r.uint();
             w.gesture_scale = 1;
             w.gesture_on.?.events.push(.{ .gesture = .{ .kind = kind, .phase = .begin, .fingers = w.gesture_fingers } });
@@ -3941,6 +3950,39 @@ test "a seat losing its touchscreen cancels the fingers down" {
         .{ .touch = .{ .id = 0, .phase = .cancel, .x = 1, .y = 2 } },
     });
     try testing.expectEqual(0, w.touch);
+    w.close();
+    f.join();
+}
+
+test "a touch down's serial is the latest input's: a copy or a popup's grab from a tap goes through" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var tries: usize = 0;
+    while (w.touch == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(w.nextEvent().? == .resize);
+    try f.server.request(w.touch, 0, .{ @as(u32, 31), @as(u32, 5), w.surface, @as(i32, 0), fx(1), fx(2) }); // down
+    try expectEvents(&w, &.{.{ .touch = .{ .id = 0, .phase = .down, .x = 1, .y = 2, .time = 5 } }});
+    try testing.expectEqual(31, w.input_serial);
+    try testing.expectEqual(31, w.press_serial);
+    w.close();
+    f.join();
+}
+
+test "a gesture going on when the seat loses its pointer is cancelled" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .gestures = true };
+    defer f.closePool();
+    var w = try openWithPointer(&f);
+    try f.server.request(w.pinch, 0, .{ @as(u32, 3), @as(u32, 20), w.surface, @as(u32, 2) }); // begin
+    try f.server.request(w.pinch, 1, .{ @as(u32, 21), fx(0), fx(0), fx(2), fx(0) }); // update
+    try f.server.request(f.seat, 0, .{@as(u32, 0)}); // capabilities: none
+    try expectEvents(&w, &.{
+        .{ .gesture = .{ .kind = .pinch, .phase = .begin, .fingers = 2 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .scale = 2 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .cancel, .fingers = 2, .scale = 2 } },
+    });
+    try testing.expect(w.gesture_on == null);
     w.close();
     f.join();
 }

@@ -403,6 +403,20 @@ fn readAt(f: *File, off: usize, ref: Ref) Error!Object {
     return error.Malformed;
 }
 
+/// Whether the object `num` at `at` is an object stream: its
+/// dictionary read as it is, neither decrypted nor kept (a dictionary's
+/// names aren't encrypted).
+fn isObjStm(f: *File, at: usize, num: u32) Error!bool {
+    var p: syntax.Parser = .{ .s = f.bytes, .i = at, .a = f.a };
+    const r = f.indirectAt(&p) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (r.ref.num != num or r.object != .stream) return false;
+    const t = r.object.stream.dict.get("Type") orelse return false;
+    return t == .name and std.mem.eql(u8, t.name, "ObjStm");
+}
+
 fn objStm(f: *File, stm: u32) Error!?ObjStm {
     if (f.objstms.get(stm)) |o| return o;
     try f.objstms.put(f.a, stm, null); // a loop back here finds nothing
@@ -548,10 +562,9 @@ fn rebuild(f: *File) Error!void {
     var kit = found.keyIterator();
     while (kit.next()) |k| try nums.append(f.a, k.*);
     for (nums.items) |num| {
-        const o = try f.get(f.refTo(num));
-        if (o != .stream) continue;
-        const t = o.stream.dict.get("Type") orelse continue;
-        if (t != .name or !std.mem.eql(u8, t.name, "ObjStm")) continue;
+        // Only object streams are read whole (decrypted, charged once,
+        // kept by `objStm`); the rest are read again from the index.
+        if (!try f.isObjStm(found.get(num).?.at, num)) continue;
         const s = try f.objStm(num) orelse continue;
         for (s.pairs, 0..) |pr, idx| {
             const n = std.math.cast(u32, pr[0]) orelse continue;
@@ -814,6 +827,22 @@ test "an update whose older section won't load: the index rebuilt before the Enc
     const bytes = try std.fmt.allocPrint(a, "{s}xref\n0 1\n0000000000 65535 f \n9 1\n{d:0>10} 00000 n \ntrailer\n<< /Size 10 /Root 1 0 R /Encrypt 5 0 R /ID [<8a1f00c3b2d4e5f60718293a4b5c6d7e> <8a1f00c3b2d4e5f60718293a4b5c6d7e>] /Prev 99999999 >>\nstartxref\n{d}\n%%EOF\n", .{ head, obj_at, xref_at });
     var f = try open(a, bytes, .{});
     try testing.expect(f.crypt != null);
+    try testing.expect((try f.pages()).len > 0);
+}
+
+test "review of #830: an encrypted file's xref rebuilt decrypts nothing more than one that reads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = @embedFile("../testdata/pdf/aes128.pdf");
+    const whole = try open(a, base, .{});
+    // startxref pointing nowhere: the index rebuilt by scanning, twice
+    // (the second pass once the handler is known).
+    const at = std.mem.lastIndexOf(u8, base, "startxref").?;
+    const broken = try std.fmt.allocPrint(a, "{s}startxref\n1\n%%EOF\n", .{base[0..at]});
+    var f = try open(a, broken, .{});
+    try testing.expect(f.crypt != null);
+    try testing.expectEqual(whole.opts.max_kept - whole.kept_left, f.opts.max_kept - f.kept_left);
     try testing.expect((try f.pages()).len > 0);
 }
 
