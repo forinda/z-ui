@@ -4,7 +4,7 @@
 //! (pointer, keys, text, resize, close) into one `Event` type, and puts it
 //! in its window's `Queue`. Events injected by tests or the debug server go
 //! into the same queue, so the UI can't tell them apart from real input.
-//! See https://forinda.github.io/z-ui-website/design ("Input as data").
+//! See https://zui.forinda.org/design ("Input as data").
 //!
 //! Positions and sizes are in pixels, like the draw list: a backend
 //! multiplies the OS's logical coordinates by the window scale.
@@ -24,6 +24,17 @@ pub const Event = union(enum) {
     pointer_button: Button,
     /// The user scrolled (wheel, touchpad, ...).
     scroll: Scroll,
+    /// A finger went down on a touchscreen, moved, or lifted (`Ui` turns
+    /// the first finger's into taps and scrolling).
+    touch: Touch,
+    /// A touchpad gesture of several fingers: a swipe or a pinch, a step
+    /// at a time.
+    gesture: Gesture,
+    /// A tablet's pen (or eraser, brush...) came near, moved, touched,
+    /// lifted, pressed a button or went away, with its pressure and tilt.
+    /// `Ui` follows each with the pointer event it means (`Pen.pointer`),
+    /// so widgets work with a pen as with a mouse.
+    pen: Pen,
     /// The window got keyboard focus: keys go to it from now on.
     keyboard_enter,
     /// The window lost keyboard focus (keys held stop repeating).
@@ -105,6 +116,102 @@ pub const Event = union(enum) {
 
         /// What scrolled: a wheel, fingers on a touchpad, a knob.
         pub const Source = enum { unknown, wheel, finger, continuous, wheel_tilt };
+    };
+
+    /// A touch: one finger, the same `id` from its `down` to its `up`.
+    pub const Touch = struct {
+        /// The finger, as the system numbers it (another finger down at
+        /// the same time has another).
+        id: i32,
+        phase: Phase,
+        /// Where the finger is (for `up`, where it last was).
+        x: f32 = 0,
+        y: f32 = 0,
+        /// When it happened, in milliseconds from an arbitrary start (the
+        /// system's clock). 0 when unknown.
+        time: u32 = 0,
+
+        /// `cancel`: the system took every finger down for itself (a
+        /// gesture of its own); none of them lift.
+        pub const Phase = enum { down, motion, up, cancel };
+    };
+
+    /// A touchpad gesture's step (zwp_pointer_gestures_v1).
+    pub const Gesture = struct {
+        kind: Kind,
+        phase: Phase,
+        /// Fingers on the touchpad.
+        fingers: u32 = 0,
+        /// How far the fingers' centre moved since the last step, in
+        /// pixels.
+        dx: f32 = 0,
+        dy: f32 = 0,
+        /// A pinch's scale since it began: 1 at first, 2 twice as far
+        /// apart.
+        scale: f32 = 1,
+        /// A pinch's turn since the last step, in degrees, clockwise.
+        rotation: f32 = 0,
+
+        pub const Kind = enum { swipe, pinch };
+        /// `cancel`: it ended without being finished (a finger lifted
+        /// early): undo what it did.
+        pub const Phase = enum { begin, update, end, cancel };
+    };
+
+    /// A tablet tool's state at one step: what changed (`phase`) and all
+    /// it senses, as the system last said (tablet-v2's frame).
+    pub const Pen = struct {
+        tool: Tool,
+        phase: Phase,
+        /// Where it is, in pixels.
+        x: f32 = 0,
+        y: f32 = 0,
+        /// How hard it presses, 0 to 1; 0 for a tool that can't tell.
+        pressure: f32 = 0,
+        /// How far it is from the tablet, 0 (touching) to 1 (as far as
+        /// the tablet senses).
+        distance: f32 = 0,
+        /// Its tilt from upright, in degrees: positive x leans right,
+        /// positive y toward the user.
+        tilt_x: f32 = 0,
+        tilt_y: f32 = 0,
+        /// Its turn about its own axis, in degrees, clockwise.
+        rotation: f32 = 0,
+        /// A slider's place (an airbrush's finger wheel), -1 to 1.
+        slider: f32 = 0,
+        /// Touching the tablet.
+        down: bool = false,
+        /// `button`: which (its evdev code: BTN_STYLUS 0x14b, BTN_STYLUS2
+        /// 0x14c, BTN_STYLUS3 0x149), pressed or released.
+        button: u32 = 0,
+        pressed: bool = false,
+        /// When it happened, in milliseconds from an arbitrary start (the
+        /// system's clock). 0 when unknown.
+        time: u32 = 0,
+        /// Modifiers held (Shift and a touch extends a selection).
+        mods: keys.Mods = .{},
+
+        pub const Tool = enum { pen, eraser, brush, pencil, airbrush, finger, mouse, lens };
+        /// `enter`: it came near the window; `leave`: it went away.
+        pub const Phase = enum { enter, motion, down, up, button, leave };
+
+        /// The pointer event this step means: touching is the left
+        /// button; the stylus's first button the right one, its second the
+        /// middle one.
+        pub fn pointer(p: Pen) Event {
+            const at: Point = .{ .x = p.x, .y = p.y };
+            return switch (p.phase) {
+                .enter => .{ .pointer_enter = at },
+                .motion => .{ .pointer_motion = at },
+                .leave => .pointer_leave,
+                .down, .up => .{ .pointer_button = .{ .button = .left, .pressed = p.phase == .down, .x = p.x, .y = p.y, .time = p.time, .mods = p.mods } },
+                .button => .{ .pointer_button = .{ .button = switch (p.button) {
+                    0x14b => .right,
+                    0x14c => .middle,
+                    else => .other,
+                }, .pressed = p.pressed, .x = p.x, .y = p.y, .time = p.time, .mods = p.mods } },
+            };
+        }
     };
 
     /// A key pressed or released, with the modifiers held.
@@ -285,6 +392,30 @@ pub const Queue = struct {
 };
 
 const testing = std.testing;
+
+test "a pen step means a pointer event: touching the left button, the stylus buttons right and middle" {
+    const pen: Event.Pen = .{ .tool = .pen, .phase = .enter, .x = 3, .y = 4, .time = 9 };
+    var p = pen;
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 3, .y = 4 } }, p.pointer());
+    p.phase = .motion;
+    try testing.expectEqual(Event{ .pointer_motion = .{ .x = 3, .y = 4 } }, p.pointer());
+    p.phase = .down;
+    try testing.expectEqual(Event{ .pointer_button = .{ .button = .left, .pressed = true, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    p.phase = .up;
+    try testing.expectEqual(Event{ .pointer_button = .{ .button = .left, .pressed = false, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    p.phase = .button;
+    p.pressed = true;
+    for ([_]u32{ 0x14b, 0x14c, 0x149 }, [_]Event.MouseButton{ .right, .middle, .other }) |code, b| {
+        p.button = code;
+        try testing.expectEqual(Event{ .pointer_button = .{ .button = b, .pressed = true, .x = 3, .y = 4, .time = 9 } }, p.pointer());
+    }
+    p.phase = .leave;
+    try testing.expectEqual(Event.pointer_leave, p.pointer());
+    // The keys held go with its buttons: Shift and the pen extends.
+    p.phase = .down;
+    p.mods = .{ .shift = true };
+    try testing.expect(p.pointer().pointer_button.mods.shift);
+}
 
 test "events come out in order" {
     var q: Queue = .{};

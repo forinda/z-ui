@@ -31,7 +31,7 @@ In this order:
 
 1. **Decisions for the maintainer.** Everything the plan can't settle alone: a change to an existing public API, a
    breaking change (needs a `.changes/` file), a cache or format version bump another branch may also make, a
-   conflict between platform guidelines ([checklist](https://forinda.github.io/z-ui-website/design/ui-checklist),
+   conflict between platform guidelines ([checklist](https://zui.forinda.org/design/ui-checklist),
    "Where GNOME and KDE conflict": not settled in this story; name the story that will settle it, an open issue or
    a new one for the caller to file, and keep today's behaviour until then), anything the issue leaves open. Each with the options and your pick. Empty if
    there are none; say so.

@@ -19,8 +19,10 @@ const File = @import("File.zig");
 const syntax = @import("syntax.zig");
 const colorspace = @import("colorspace.zig");
 const jpeg = @import("../jpeg.zig");
+const icc = @import("../icc.zig");
 const Color = @import("../../render/color.zig").Color;
 const test_pdf = @import("test_pdf.zig");
+const test_icc = @import("../test_icc.zig");
 const testing = std.testing;
 
 const Dict = syntax.Dict;
@@ -80,8 +82,10 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     var pixels: []u32 = undefined;
     if (decoded.image) |img| {
         if (!std.mem.eql(u8, img.name, "DCTDecode")) return null;
-        // Placed as stored: Exif orientation isn't part of PDF's image model.
-        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4), .orient = false }) catch |e| switch (e) {
+        // Placed as stored: Exif orientation isn't part of PDF's image
+        // model, and the color space is the PDF's, not an embedded
+        // profile's.
+        const j = jpeg.decode(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4), .orient = false, .profile = false }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return null,
         };
@@ -98,6 +102,7 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
                 p.* = 0xff000000 | g << 16 | g << 8 | g;
             };
         }
+        if (space == .profiled and !alpha_only) space.profiled.mapPixels(pixels);
         if (alpha_only) for (pixels) |*p| {
             p.* &= 0xff;
         };
@@ -298,6 +303,34 @@ test "JPEG through zui's decoder; other image codecs left out" {
     const got = (try testImage(&arena, &.{try imageStream(a, try std.fmt.allocPrint(a, "/Width {d} /Height {d} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", .{ want.width, want.height }), bytes)}, red)).?;
     try testing.expectEqualSlices(u32, want.pixels, got.pixels);
     try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /JPXDecode", "xx")}, red));
+}
+
+test "a JPEG's colors are its PDF color space's: an ICCBased profile applies, the file's own doesn't" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = @embedFile("../testdata/jpeg/g444.jpg");
+    const want = try jpeg.decode(a, bytes, .{});
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&buf);
+    // The profile in an APP2 segment after SOI.
+    var seg: [2 + 2 + 14]u8 = undefined;
+    seg[0..2].* = .{ 0xff, 0xe2 };
+    std.mem.writeInt(u16, seg[2..4], @intCast(2 + 14 + prof.len), .big);
+    @memcpy(seg[4..16], "ICC_PROFILE\x00");
+    seg[16..18].* = .{ 1, 1 };
+    const tagged = try std.mem.concat(a, u8, &.{ bytes[0..2], &seg, prof, bytes[2..] });
+    const dims = try std.fmt.allocPrint(a, "/Width {d} /Height {d} /BitsPerComponent 8 /Filter /DCTDecode", .{ want.width, want.height });
+    const plain = (try testImage(&arena, &.{try imageStream(a, try std.fmt.allocPrint(a, "{s} /ColorSpace /DeviceRGB", .{dims}), tagged)}, red)).?;
+    try testing.expectEqualSlices(u32, want.pixels, plain.pixels);
+    const t = icc.Transform.init(try icc.parse(prof));
+    const mapped = try a.dupe(u32, want.pixels);
+    t.mapPixels(mapped);
+    const got = (try testImage(&arena, &.{
+        try imageStream(a, try std.fmt.allocPrint(a, "{s} /ColorSpace [/ICCBased 3 0 R]", .{dims}), bytes),
+        try std.fmt.allocPrint(a, "<< /N 3 /Length {d} >>\nstream\n{s}\nendstream", .{ prof.len, prof }),
+    }, red)).?;
+    try testing.expectEqualSlices(u32, mapped, got.pixels);
 }
 
 test "too big, too short, nonsense: null or zeros, never a crash" {

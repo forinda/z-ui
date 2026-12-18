@@ -23,6 +23,9 @@ pub const Options = struct {
     update: []const struct { num: u32, body: []const u8 } = &.{},
     /// Point startxref at nothing, so the xref must be rebuilt.
     broken_xref: bool = false,
+    /// More of the trailer (or xref stream) dictionary: `/Encrypt 5 0 R
+    /// /ID [...]`.
+    trailer: []const u8 = "",
 };
 
 /// Writes the file; the caller frees it.
@@ -80,7 +83,7 @@ pub fn build(gpa: std.mem.Allocator, o: Options) ![]u8 {
                 try rows.appendSlice(gpa, &.{ 0, 0 });
             }
         }
-        try out.print(gpa, "{d} 0 obj\n<< /Type /XRef /Size {d} /W [1 4 2] /Root {d} 0 R /Length {d} >>\nstream\n", .{ xnum, size, o.root, rows.items.len });
+        try out.print(gpa, "{d} 0 obj\n<< /Type /XRef /Size {d} /W [1 4 2] /Root {d} 0 R {s} /Length {d} >>\nstream\n", .{ xnum, size, o.root, o.trailer, rows.items.len });
         try out.appendSlice(gpa, rows.items);
         try out.appendSlice(gpa, "\nendstream\nendobj\n");
     } else {
@@ -88,7 +91,7 @@ pub fn build(gpa: std.mem.Allocator, o: Options) ![]u8 {
         for (1..size) |i| {
             if (offsets[i] == 0) try out.appendSlice(gpa, "0000000000 65535 f \n") else try out.print(gpa, "{d:0>10} 00000 n \n", .{offsets[i]});
         }
-        try out.print(gpa, "trailer\n<< /Size {d} /Root {d} 0 R >>\n", .{ size, o.root });
+        try out.print(gpa, "trailer\n<< /Size {d} /Root {d} 0 R {s} >>\n", .{ size, o.root, o.trailer });
     }
     // The fault goes in the last startxref, the one a reader starts from.
     try out.print(gpa, "startxref\n{d}\n%%EOF\n", .{if (o.broken_xref and o.update.len == 0) 999999 else xref_at});

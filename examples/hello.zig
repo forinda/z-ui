@@ -3,7 +3,7 @@
 //! The smallest zui app: a window with a line of text and a button that
 //! counts its clicks, one under the other (`zui.layout`). The getting
 //! started guide walks through it
-//! (https://forinda.github.io/z-ui-website/guide/getting-started).
+//! (https://zui.forinda.org/guide/getting-started).
 //!
 //! `zig build hello` runs it (Linux, Wayland).
 

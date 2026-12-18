@@ -33,7 +33,8 @@ pub const Forward = struct {
     };
 };
 
-const Tool = struct { name: []const u8, description: []const u8, schema: []const u8 };
+/// A tool as `tools/list` gives it: `schema` is its input's JSON Schema.
+pub const Tool = struct { name: []const u8, description: []const u8, schema: []const u8 };
 
 const point = "\"x\":{\"type\":\"number\",\"description\":\"pixels from the left\"},\"y\":{\"type\":\"number\",\"description\":\"pixels from the top\"}";
 /// The window a tool acts on (#562), as `windows` lists them.
@@ -53,10 +54,40 @@ const tools = [_]Tool{
     .{ .name = "windows", .description = "The app's open windows: id (0 is the main one), title, width and height (pixels), and whether it has the keyboard focus. The other tools take a window id.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
 };
 
+/// What an MCP server says of itself, and the tools it has.
+pub const Info = struct {
+    name: []const u8,
+    version: []const u8 = "0.1.0",
+    /// What the agent is told the server is for.
+    instructions: []const u8,
+    tools: []const Tool,
+};
+
+/// zui-mcp's.
+const zui_info: Info = .{
+    .name = "zui-mcp",
+    .instructions = "Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.",
+    .tools = &tools,
+};
+
 /// Handles one message (a line of JSON); returns the reply line (no
 /// newline), or null for a notification. `fwd.call(arena, method,
 /// params_json)` forwards a tool call.
 pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.Error!?[]const u8 {
+    const Calls = struct {
+        fwd: @TypeOf(fwd),
+        pub fn callTool(c: @This(), a: std.mem.Allocator, name: []const u8, args: ?std.json.Value) error{OutOfMemory}![]const u8 {
+            return forwardTool(a, c.fwd, name, args);
+        }
+    };
+    return handleWith(arena, line, zui_info, Calls{ .fwd = fwd });
+}
+
+/// Handles one message for the server `info` describes; tool calls go to
+/// `server.callTool(arena, name, arguments)`, which returns the call's
+/// result as JSON (`toolText`), its arguments an object or null, nested at
+/// most `max_depth`.
+pub fn handleWith(arena: std.mem.Allocator, line: []const u8, comptime info: Info, server: anytype) error{OutOfMemory}!?[]const u8 {
     const req = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch
         return try replyError(arena, "null", -32700, "parse error");
     if (req != .object) return try replyError(arena, "null", -32600, "invalid request");
@@ -77,14 +108,14 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
                 version = k;
             };
         };
-        return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"zui-mcp\",\"version\":\"0.1.0\"}},\"instructions\":\"Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.\"}}", .{version}));
+        return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"{s}\",\"version\":\"{s}\"}},\"instructions\":{s}}}", .{ version, info.name, info.version, try stringify(arena, info.instructions) }));
     }
     if (std.mem.eql(u8, method.string, "ping")) return try replyResult(arena, id, "{}");
     if (std.mem.eql(u8, method.string, "tools/list")) {
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         w.writeAll("{\"tools\":[") catch return error.OutOfMemory;
-        for (tools, 0..) |t, i| {
+        for (info.tools, 0..) |t, i| {
             if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
             w.print("{{\"name\":\"{s}\",\"description\":", .{t.name}) catch return error.OutOfMemory;
             std.json.Stringify.value(t.description, .{}, w) catch return error.OutOfMemory;
@@ -97,32 +128,85 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
         const p = params orelse return try replyError(arena, id, -32602, "params missing");
         const name = p.get("name") orelse return try replyError(arena, id, -32602, "tool name missing");
         if (name != .string) return try replyError(arena, id, -32602, "tool name missing");
-        const tool = for (tools) |t| {
+        const tool = for (info.tools) |t| {
             if (std.mem.eql(u8, t.name, name.string)) break t;
         } else return try replyError(arena, id, -32602, "unknown tool");
-        const args = if (p.get("arguments")) |a| blk: {
-            if (tooDeep(a)) return try replyError(arena, id, -32602, "arguments nested too deep");
-            break :blk try stringify(arena, a);
-        } else "{}";
-        const reply = fwd.call(arena, tool.name, args) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.DebugServerGone => return try replyResult(arena, id, try toolText(arena, "the app's debug server can't be reached (is the app running, built with its debug server?)", true)),
-            error.TimedOut => return try replyResult(arena, id, try toolText(arena, "the app didn't answer in time (busy, or wait_idle on an app that never idles)", true)),
-            error.BadReply => return try replyResult(arena, id, try toolText(arena, "the debug server's reply couldn't be read (too large, or not JSON-RPC)", true)),
-        };
-        switch (reply) {
-            .failed => |message| return try replyResult(arena, id, try toolText(arena, message, true)),
-            .result => |json| {
-                if (std.mem.eql(u8, tool.name, "screenshot")) {
-                    const shot = std.json.parseFromSliceLeaky(struct { png: []const u8, width: i64, height: i64 }, arena, json, .{ .ignore_unknown_fields = true }) catch
-                        return try replyResult(arena, id, try toolText(arena, "the debug server sent no picture", true));
-                    return try replyResult(arena, id, try std.fmt.allocPrint(arena, "{{\"content\":[{{\"type\":\"image\",\"data\":{s},\"mimeType\":\"image/png\"}},{{\"type\":\"text\",\"text\":\"{d}x{d} pixels\"}}]}}", .{ try stringify(arena, shot.png), shot.width, shot.height }));
-                }
-                return try replyResult(arena, id, try toolText(arena, json, false));
-            },
-        }
+        const args = p.get("arguments");
+        if (args) |a| if (tooDeep(a)) return try replyError(arena, id, -32602, "arguments nested too deep");
+        return try replyResult(arena, id, try server.callTool(arena, tool.name, args));
     }
     return try replyError(arena, id, -32601, "method not found");
+}
+
+/// A zui-mcp tool call, forwarded to the debug server.
+fn forwardTool(arena: std.mem.Allocator, fwd: anytype, name: []const u8, arguments: ?std.json.Value) error{OutOfMemory}![]const u8 {
+    const args = if (arguments) |a| try stringify(arena, a) else "{}";
+    const reply = fwd.call(arena, name, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.DebugServerGone => return toolText(arena, "the app's debug server can't be reached (is the app running, built with its debug server?)", true),
+        error.TimedOut => return toolText(arena, "the app didn't answer in time (busy, or wait_idle on an app that never idles)", true),
+        error.BadReply => return toolText(arena, "the debug server's reply couldn't be read (too large, or not JSON-RPC)", true),
+    };
+    switch (reply) {
+        .failed => |message| return toolText(arena, message, true),
+        .result => |json| {
+            if (std.mem.eql(u8, name, "screenshot")) {
+                const shot = std.json.parseFromSliceLeaky(struct { png: []const u8, width: i64, height: i64 }, arena, json, .{ .ignore_unknown_fields = true }) catch
+                    return toolText(arena, "the debug server sent no picture", true);
+                return std.fmt.allocPrint(arena, "{{\"content\":[{{\"type\":\"image\",\"data\":{s},\"mimeType\":\"image/png\"}},{{\"type\":\"text\",\"text\":\"{d}x{d} pixels\"}}]}}", .{ try stringify(arena, shot.png), shot.width, shot.height });
+            }
+            return toolText(arena, json, false);
+        },
+    }
+}
+
+/// Longest message read from the agent.
+const max_line = 1 << 20;
+
+/// MCP's stdio transport: reads messages from stdin, a line each, and
+/// writes `handleFn(arena, line, ctx)`'s replies to stdout, until stdin
+/// ends.
+pub fn serveStdio(gpa: std.mem.Allocator, ctx: anytype, comptime handleFn: anytype) !void {
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(gpa);
+    var buf: [64 << 10]u8 = undefined;
+    while (true) {
+        while (std.mem.indexOfScalar(u8, pending.items, '\n')) |end| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const line = std.mem.trim(u8, pending.items[0..end], " \t\r");
+            if (line.len > 0) if (try handleFn(arena.allocator(), line, ctx)) |reply| {
+                writeAll(reply);
+                writeAll("\n");
+            };
+            pending.replaceRangeAssumeCapacity(0, end + 1, &.{});
+        }
+        if (pending.items.len > max_line) {
+            std.log.err("a message over {d} bytes; stopping", .{max_line});
+            return;
+        }
+        const n = linux.read(0, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => if (n == 0) { // EOF: the agent is done; a last line without newline still counts
+                if (pending.items.len == 0 or pending.items[pending.items.len - 1] == '\n') return;
+                try pending.append(gpa, '\n');
+            } else try pending.appendSlice(gpa, buf[0..n]),
+            .INTR => {},
+            else => return error.ReadFailed,
+        }
+    }
+}
+
+fn writeAll(bytes: []const u8) void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = linux.write(1, bytes[done..].ptr, bytes.len - done);
+        switch (linux.errno(n)) {
+            .SUCCESS => done += n,
+            .INTR => {},
+            else => std.process.exit(1), // the agent went away
+        }
+    }
 }
 
 /// JSON nested deeper than this isn't written back out (std.json's
@@ -162,11 +246,13 @@ fn isContainer(v: std.json.Value) bool {
     return v == .array or v == .object;
 }
 
-fn toolText(arena: std.mem.Allocator, text: []const u8, is_error: bool) error{OutOfMemory}![]const u8 {
+/// A tool's result: its text, an error or not.
+pub fn toolText(arena: std.mem.Allocator, text: []const u8, is_error: bool) error{OutOfMemory}![]const u8 {
     return std.fmt.allocPrint(arena, "{{\"content\":[{{\"type\":\"text\",\"text\":{s}}}],\"isError\":{}}}", .{ try stringify(arena, text), is_error });
 }
 
-fn stringify(arena: std.mem.Allocator, v: anytype) error{OutOfMemory}![]const u8 {
+/// `v` as JSON.
+pub fn stringify(arena: std.mem.Allocator, v: anytype) error{OutOfMemory}![]const u8 {
     return std.json.Stringify.valueAlloc(arena, v, .{}) catch error.OutOfMemory;
 }
 

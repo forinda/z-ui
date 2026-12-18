@@ -14,7 +14,7 @@
 //!     l.solve(.{ .x = 0, .y = 0, .w = f.width, .h = f.height });
 //!     try zui.widgets.label(f, l.rect(name), "Name", .{});
 //!
-//! Design: https://forinda.github.io/z-ui-website/design (a widget is a
+//! Design: https://zui.forinda.org/design (a widget is a
 //! plain function; bigger widgets call smaller ones).
 
 const label_mod = @import("label.zig");

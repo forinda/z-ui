@@ -227,6 +227,15 @@ pub const media = struct {
     pub const jpeg = @import("media/jpeg.zig");
     /// GIF files, still or animated, decoded to whole frames.
     pub const gif = @import("media/gif.zig");
+    /// BMP files (and the bitmaps in ICO and CUR) decoded to pixels.
+    pub const bmp = @import("media/bmp.zig");
+    /// ICO and CUR files: the image nearest a size decoded.
+    pub const ico = @import("media/ico.zig");
+    /// WebP files, lossy and lossless, still or animated.
+    pub const webp = @import("media/webp.zig");
+    /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
+    /// JPEG and PDF images' embedded profiles go through.
+    pub const icc = @import("media/icc.zig");
     /// An animated image: whole frames with delays (`Animation.at`), as
     /// `gif.decode` gives and `widgets.animation` plays.
     pub const Animation = @import("media/animation.zig").Animation;
@@ -383,6 +392,7 @@ test {
     _ = @import("platform/app_id.zig");
     _ = @import("platform/formats.zig");
     _ = @import("core/wake.zig");
+    _ = @import("core/touch.zig");
     _ = @import("net/Net.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
@@ -404,11 +414,19 @@ test {
     _ = @import("media/jpeg.zig");
     _ = @import("media/animation.zig");
     _ = @import("media/gif.zig");
+    _ = @import("media/icc.zig");
+    _ = @import("media/bmp.zig");
+    _ = @import("media/ico.zig");
+    _ = @import("media/webp.zig");
+    _ = @import("media/vp8l.zig");
+    _ = @import("media/vp8.zig");
     _ = @import("media/xml.zig");
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
     _ = @import("media/pdf/filters.zig");
     _ = @import("media/pdf/File.zig");
+    _ = @import("media/pdf/crypt.zig");
+    _ = @import("media/pdf/type1.zig");
     _ = @import("media/pdf/encodings.zig");
     _ = @import("media/pdf/cmap.zig");
     _ = @import("media/pdf/font.zig");
@@ -449,6 +467,7 @@ test {
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
+        _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/Window.zig");
         _ = @import("platform/dbus/address.zig");
@@ -462,6 +481,8 @@ test {
     }
     _ = @import("render/color.zig");
     _ = @import("render/Bitmap.zig");
+    _ = @import("render/filter.zig");
+    _ = @import("render/blend.zig");
     _ = @import("render/TextContrast.zig");
     _ = @import("render/text_reference.zig");
     _ = @import("render/Rasterizer.zig");
@@ -494,6 +515,8 @@ test {
     _ = @import("text/joining.zig");
     _ = @import("text/indic.zig");
     _ = @import("font/indic.zig");
+    _ = @import("text/use.zig");
+    _ = @import("font/use.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

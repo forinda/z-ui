@@ -317,7 +317,7 @@ const shrinks: zui.layout.Size = .{ .kind = .grow, .min = 0 };
 const restart_message = "Settings changed. Restart to use them?";
 
 /// zui's docs: the about dialog's website.
-const website = "https://forinda.github.io/z-ui-website/";
+const website = "https://zui.forinda.org/";
 
 /// The Preferences dialog's pages, and the rows its search finds.
 const pref_pages = [_]zui.widgets.PreferencesPage{

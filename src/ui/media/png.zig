@@ -11,18 +11,21 @@
 //! zlib stream (`inflate`) of rows, each led by a filter byte saying how
 //! it was predicted from the pixels left of and above it. Interlaced
 //! images (Adam7) store seven smaller images, a coarse one first. tRNS
-//! can also name one gray or RGB color as transparent. gAMA gives the
-//! samples' gamma when they aren't sRGB.
+//! can also name one gray or RGB color as transparent. iCCP holds an ICC
+//! profile (zlib-compressed) the colors are in; without one, gAMA gives
+//! the samples' gamma when they aren't sRGB.
 //!
 //! Untrusted input: every length and value is checked; a malformed file
 //! is an error, never a crash, and the image size is capped before any
 //! pixel memory is taken.
-// ponytail: colors are taken as sRGB unless gAMA says otherwise; iCCP
-// profiles and cHRM are not applied (sRGB output only). 16-bit samples
-// are rounded to 8. APNG frames are not read (the first image is).
+// ponytail: colors are taken as sRGB unless an iCCP profile `icc` reads
+// or gAMA says otherwise; cHRM and cICP are not applied (sRGB output
+// only). 16-bit samples are rounded to 8 (through 12 bits for a gamma or
+// a profile). APNG frames are not read (the first image is).
 
 const std = @import("std");
 const inflate = @import("inflate.zig");
+const icc = @import("icc.zig");
 const srgb = @import("../render/color.zig");
 const Bitmap = @import("../render/Bitmap.zig");
 
@@ -129,6 +132,12 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     var key: ?[3]u16 = null;
     var gamma: ?u32 = null;
     var is_srgb = false;
+    // iCCP's profile, inflated: the first chunk's, if it reads.
+    var profile: ?[]u8 = null;
+    // PNG allows one iCCP; later ones aren't inflated again (each could
+    // inflate a megabyte only to fail its checksum).
+    var iccp_seen = false;
+    defer if (profile) |b| gpa.free(b);
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(gpa);
     var seen_idat = false;
@@ -190,8 +199,11 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
             gamma = std.mem.readInt(u32, data[0..4], .big);
         } else if (is(kind, "sRGB")) {
             is_srgb = true;
-            // iCCP: its profile isn't applied, so gAMA stays in effect
-            // (PNG §11.3.3.3: decoders without ICC support use gAMA).
+        } else if (is(kind, "iCCP")) {
+            // A name of 1 to 79 bytes, NUL, method 0, a zlib stream; one
+            // that doesn't read is ignored (gAMA and sRGB then apply).
+            if (!iccp_seen) profile = try iccProfile(gpa, data);
+            iccp_seen = true;
         } else if (kind[0] & 0x20 == 0) {
             return error.Unsupported; // an unknown critical chunk
         }
@@ -227,11 +239,25 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
 
     const pixels = try gpa.alloc(u32, std.math.mul(usize, w, ht) catch return error.TooLarge);
     errdefer gpa.free(pixels);
-    const levels = gammaTable(if (is_srgb) null else gamma);
+    // A profile for the image's color space wins over sRGB and gAMA
+    // (PNG §4.3's order: cICP, iCCP, sRGB, gAMA).
+    const xf: ?icc.Transform = xf: {
+        const p = icc.parse(profile orelse break :xf null) catch break :xf null;
+        const gray = h.kind == .gray or h.kind == .gray_alpha;
+        if (p.gray != gray) break :xf null;
+        break :xf icc.Transform.init(p);
+    };
+    const profiled = if (xf) |*t| !t.identity else false;
+    if (profiled) for (palette[0..palette_len]) |*c| {
+        const o = xf.?.map8(c[0..3].*);
+        c.* = .{ o[0], o[1], o[2], c[3] };
+    };
+    const gamma_used = if (is_srgb or xf != null) null else gamma;
+    const levels = gammaTable(gamma_used);
     // 16-bit samples get their gamma before they're cut to 8 bits (dark
     // linear ones would all be 0).
-    const wide = if (h.depth == 16) gammaTable16(if (is_srgb) null else gamma) else null;
-    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels, .levels16 = if (wide) |*t| t else null };
+    const wide = if (h.depth == 16) gammaTable16(gamma_used) else null;
+    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels, .levels16 = if (wide) |*t| t else null, .icc = if (profiled) &xf.? else null };
     var at: usize = 0;
     if (h.interlaced) {
         for (passes) |p| {
@@ -257,6 +283,17 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         }
     }
     return .{ .width = h.width, .height = h.height, .pixels = pixels };
+}
+
+/// The profile in iCCP chunk `data`, inflated (at most
+/// `icc.max_profile`), or null when it doesn't read.
+fn iccProfile(gpa: std.mem.Allocator, data: []const u8) error{OutOfMemory}!?[]u8 {
+    const name = std.mem.indexOfScalar(u8, data[0..@min(data.len, 80)], 0) orelse return null;
+    if (name == 0 or data.len < name + 2 or data[name + 1] != 0) return null;
+    return inflate.zlib(gpa, data[name + 2 ..], icc.max_profile) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
 }
 
 fn readHeader(data: []const u8, opts: Options) Error!Header {
@@ -362,6 +399,8 @@ const Convert = struct {
     levels: *const [256]u8,
     /// 16-bit samples with a gamma: by their top 12 bits.
     levels16: ?*const [4096]u8 = null,
+    /// The image's profile (the palette is converted already).
+    icc: ?*const icc.Transform = null,
 
     /// Sample `k` of a row (bit-packed below 8 bits, big-endian at 16).
     fn sample(c: *const Convert, row: []const u8, k: usize) u16 {
@@ -381,6 +420,17 @@ const Convert = struct {
     fn color(c: *const Convert, v: u16) u8 {
         if (c.levels16) |t| return t[v >> 4];
         return c.levels[c.to8(v)];
+    }
+
+    /// A color sample at 12 bits, for a profile.
+    fn level12(c: *const Convert, v: u16) u12 {
+        return if (c.h.depth == 16) @intCast(v >> 4) else icc.widen(c.to8(v));
+    }
+
+    /// Color samples through the profile, when there is one.
+    fn profiled(c: *const Convert, v: [3]u16) ?[3]u8 {
+        const t = c.icc orelse return null;
+        return t.map12(.{ c.level12(v[0]), c.level12(v[1]), c.level12(v[2]) });
     }
 
     /// A sample scaled to 8 bits.
@@ -409,20 +459,26 @@ const Convert = struct {
             },
             .gray => {
                 const v = s(c, row, x, n, 0);
-                const g = c.color(v);
+                const g = if (c.profiled(.{ v, v, v })) |o| o[0] else c.color(v);
                 const clear = if (c.key) |k| k[0] == v else false;
                 rgba = .{ g, g, g, if (clear) 0 else 255 };
             },
             .gray_alpha => {
-                const g = c.color(s(c, row, x, n, 0));
+                const v = s(c, row, x, n, 0);
+                const g = if (c.profiled(.{ v, v, v })) |o| o[0] else c.color(v);
                 rgba = .{ g, g, g, c.to8(s(c, row, x, n, 1)) };
             },
             .rgb => {
                 const v = [3]u16{ s(c, row, x, n, 0), s(c, row, x, n, 1), s(c, row, x, n, 2) };
                 const clear = if (c.key) |k| std.mem.eql(u16, &k, &v) else false;
-                rgba = .{ c.color(v[0]), c.color(v[1]), c.color(v[2]), if (clear) 0 else 255 };
+                const o = c.profiled(v) orelse .{ c.color(v[0]), c.color(v[1]), c.color(v[2]) };
+                rgba = .{ o[0], o[1], o[2], if (clear) 0 else 255 };
             },
-            .rgba => rgba = .{ c.color(s(c, row, x, n, 0)), c.color(s(c, row, x, n, 1)), c.color(s(c, row, x, n, 2)), c.to8(s(c, row, x, n, 3)) },
+            .rgba => {
+                const v = [3]u16{ s(c, row, x, n, 0), s(c, row, x, n, 1), s(c, row, x, n, 2) };
+                const o = c.profiled(v) orelse .{ c.color(v[0]), c.color(v[1]), c.color(v[2]) };
+                rgba = .{ o[0], o[1], o[2], c.to8(s(c, row, x, n, 3)) };
+            },
         }
         return Bitmap.pack(.{ .r = rgba[0], .g = rgba[1], .b = rgba[2], .a = rgba[3] });
     }
@@ -430,6 +486,7 @@ const Convert = struct {
 
 const testing = std.testing;
 const flate = std.compress.flate;
+const test_icc = @import("test_icc.zig");
 
 /// A PNG to build for a test: its samples (`channels` per pixel, in the
 /// stored depth's range), and the chunks around them.
@@ -444,8 +501,12 @@ const Spec = struct {
     trns: []const u8 = &.{},
     gama: ?u32 = null,
     srgb_chunk: bool = false,
-    /// An iCCP chunk (its profile isn't applied).
+    /// An iCCP chunk with an empty, broken profile.
     iccp_chunk: bool = false,
+    /// An iCCP chunk whose zlib stream fails its Adler-32.
+    iccp_bad_sum: bool = false,
+    /// An iCCP chunk with this profile.
+    profile: ?[]const u8 = null,
 };
 
 fn chunk(out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) !void {
@@ -568,6 +629,17 @@ fn build(s: Spec) ![]u8 {
     }
     if (s.srgb_chunk) try chunk(&out, "sRGB", &.{0});
     if (s.iccp_chunk) try chunk(&out, "iCCP", "p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01");
+    if (s.iccp_bad_sum) try chunk(&out, "iCCP", "p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x02");
+    if (s.profile) |prof| {
+        var pz: std.Io.Writer.Allocating = try .initCapacity(al, 64);
+        defer pz.deinit();
+        try pz.writer.writeAll("Adobe RGB\x00\x00");
+        var pw: [flate.max_window_len]u8 = undefined;
+        var pc = try flate.Compress.init(&pz.writer, &pw, .zlib, .default);
+        try pc.writer.writeAll(prof);
+        try pc.finish();
+        try chunk(&out, "iCCP", pz.written());
+    }
     try chunk(&out, "teXt", "Comment\x00skipped"); // ancillary: skipped
     if (s.plte.len > 0) try chunk(&out, "PLTE", std.mem.sliceAsBytes(s.plte));
     if (s.trns.len > 0) try chunk(&out, "tRNS", s.trns);
@@ -787,7 +859,81 @@ test "fuzz: any bytes decode or fail" {
     }.one, .{});
 }
 
-test "an iCCP profile isn't applied: gAMA still is" {
+/// The pixel lcms makes of Adobe RGB `rgb` (test_icc's table), within 1.
+fn expectAdobe(rgb: [3]u8, alpha: u8, got: u32) !void {
+    const want = for (test_icc.adobe_rgb_expected) |e| {
+        if (std.mem.eql(u8, &e[0], &rgb)) break e[1];
+    } else unreachable;
+    try testing.expectEqual(alpha, @as(u8, @truncate(got >> 24)));
+    // Opaque: premultiplied is straight.
+    const c = [3]u8{ @truncate(got >> 16), @truncate(got >> 8), @truncate(got) };
+    for (want, c) |w, g| try testing.expect(@abs(@as(i16, w) - g) <= 1);
+}
+
+test "an iCCP profile is applied, over gAMA and sRGB: Adobe RGB made sRGB" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&buf);
+    const bytes = try build(.{ .kind = .rgb, .depth = 8, .w = 2, .h = 1, .samples = &.{ 200, 100, 30, 30, 200, 60 }, .gama = 100000, .srgb_chunk = true, .profile = prof });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    try expectAdobe(.{ 200, 100, 30 }, 255, img.pixels[0]);
+    try expectAdobe(.{ 30, 200, 60 }, 255, img.pixels[1]);
+}
+
+test "an iCCP profile at 16 bits, with alpha, and on a palette" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&buf);
+    {
+        const bytes = try build(.{ .kind = .rgba, .depth = 16, .w = 1, .h = 1, .samples = &.{ 200 * 257, 100 * 257, 30 * 257, 65535 }, .profile = prof });
+        defer testing.allocator.free(bytes);
+        const img = try decode(testing.allocator, bytes, .{});
+        defer img.deinit(testing.allocator);
+        try expectAdobe(.{ 200, 100, 30 }, 255, img.pixels[0]);
+    }
+    {
+        const bytes = try build(.{ .kind = .indexed, .depth = 8, .w = 1, .h = 1, .samples = &.{0}, .plte = &.{.{ 10, 20, 200 }}, .profile = prof });
+        defer testing.allocator.free(bytes);
+        const img = try decode(testing.allocator, bytes, .{});
+        defer img.deinit(testing.allocator);
+        try expectAdobe(.{ 10, 20, 200 }, 255, img.pixels[0]);
+    }
+}
+
+test "only the first iCCP chunk is read: a second after a broken one is ignored, not inflated again" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&buf);
+    const bytes = try build(.{ .kind = .rgb, .depth = 8, .w = 1, .h = 1, .samples = &.{ 200, 100, 30 }, .iccp_bad_sum = true, .profile = prof });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(Bitmap.pack(.{ .r = 200, .g = 100, .b = 30, .a = 255 }), img.pixels[0]);
+}
+
+test "an iCCP profile for another color space is ignored" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.gray(&buf, 1.0);
+    const bytes = try build(.{ .kind = .rgb, .depth = 8, .w = 1, .h = 1, .samples = &.{ 200, 100, 30 }, .profile = prof });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(Bitmap.pack(.{ .r = 200, .g = 100, .b = 30, .a = 255 }), img.pixels[0]);
+}
+
+test "a gray image's iCCP profile: linear gray made sRGB" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.gray(&buf, 1.0);
+    const bytes = try build(.{ .kind = .gray_alpha, .depth = 8, .w = 1, .h = 1, .samples = &.{ 128, 255 }, .profile = prof });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    const want = srgb.encode(@intFromFloat(@round(128.0 / 255.0 * @as(f64, srgb.linear_max))));
+    const r: u8 = @truncate(img.pixels[0] >> 16);
+    try testing.expect(@abs(@as(i16, want) - r) <= 1);
+    try testing.expectEqual(r, @as(u8, @truncate(img.pixels[0])));
+}
+
+test "a broken iCCP profile is ignored: gAMA still applies" {
     const bytes = try build(.{ .kind = .gray, .depth = 8, .w = 1, .h = 1, .samples = &.{128}, .gama = 100000, .iccp_chunk = true });
     defer testing.allocator.free(bytes);
     const img = try decode(testing.allocator, bytes, .{});

@@ -54,6 +54,7 @@ const otl = @import("otl.zig");
 const sub = otl.sub;
 const be = otl.be;
 const indic = @import("indic.zig");
+const use_shaper = @import("use.zig");
 
 /// One glyph of the buffer substitution works on, the byte of the text
 /// it came from (its cluster), and its joining form (text/joining.zig):
@@ -77,6 +78,9 @@ pub const Item = struct {
     syllable: u16 = 0,
     cat: indic.Category = .x,
     pos: indic.Position = .end,
+    /// Its USE category (font/use.zig): what the Universal Shaping
+    /// Engine's reordering reads.
+    use: use_shaper.Category = .o,
     flags: Flags = .{},
 };
 
@@ -90,7 +94,16 @@ pub const Flags = packed struct(u8) {
     /// A default ignorable (ZWJ, ZWNJ, a bidi mark) drawn as nothing:
     /// positioning passes over it, as HarfBuzz's.
     ignorable: bool = false,
-    _: u3 = 0,
+    /// A multiple substitution's glyph after its first (HarfBuzz's
+    /// non-zero lig_comp): the USE shaper moves only the first.
+    part: bool = false,
+    /// A ZWJ among the default ignorables: GPOS's `mark` and `mkmk`
+    /// don't pass over it.
+    zwj: bool = false,
+    /// A ligature's component, gone from the buffer: skipped until the
+    /// lookup's pass ends and takes them all out at once (`Ctx.compact`),
+    /// so a pass of many ligatures stays linear.
+    gone: bool = false,
 };
 
 /// A cursive script's joining form, named by the feature that gives it:
@@ -205,10 +218,11 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
         ends[k] = used;
     }
     const list = sub(table, 0, be(u16, table, 8) orelse return 0) orelse return 0;
-    // Real fonts try a handful of subtables and rules per glyph and
-    // lookup; 64 is plenty (JetBrains Mono's 157 lookups match HarfBuzz on
-    // long lines), and a font built to make far more work stops there.
-    const budget: u64 = 4096 + 64 * @as(u64, used) * items.items.len;
+    // 64 a lookup or subtable a glyph is plenty (JetBrains Mono's 157
+    // lookups match HarfBuzz on long lines).
+    var indexes: [max_lookups]u16 = undefined;
+    for (wanted[0..used], indexes[0..used]) |w, *x| x.* = w.index;
+    const budget = otl.Lookup.budget(list, indexes[0..used], items.items.len);
     var c: Ctx = .{
         .gpa = gpa,
         .list = list,
@@ -232,6 +246,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
                     i -= 1;
                     if (stage.form == .none or items.items[i].form == stage.form) _ = try c.applyAt(index, i, 0);
                 }
+                c.compact();
                 continue;
             }
             var i: usize = 0;
@@ -242,6 +257,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
                 }
                 i = try c.applyAt(index, i, 0) orelse i + 1;
             }
+            c.compact();
         }
     }
     return budget - c.budget;
@@ -361,6 +377,8 @@ const Ctx = struct {
     /// With `probe`: a context with backtrack or lookahead never matches
     /// (HarfBuzz's zero_context); off, only its input is compared.
     zero_context: bool = true,
+    /// Glyphs marked `gone` and not yet taken out.
+    dead: usize = 0,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -385,10 +403,31 @@ const Ctx = struct {
         return c.items.items;
     }
 
+    /// The glyphs in the buffer, those `gone` aside: what a context
+    /// compares before and after a nested lookup.
+    pub fn live(c: *Ctx) usize {
+        return c.items.items.len - c.dead;
+    }
+
+    /// Takes the `gone` glyphs out, keeping the order of the rest: once,
+    /// after a lookup's pass.
+    fn compact(c: *Ctx) void {
+        if (c.dead == 0) return;
+        var w: usize = 0;
+        for (c.items.items) |g| {
+            if (g.flags.gone) continue;
+            c.items.items[w] = g;
+            w += 1;
+        }
+        c.items.shrinkRetainingCapacity(w);
+        c.dead = 0;
+    }
+
     /// The next glyph after `i` that `props` doesn't skip.
     pub fn next(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i + 1;
         while (j < c.glyphs().len) : (j += 1) {
+            if (c.glyphs()[j].flags.gone) continue;
             if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
             if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
         }
@@ -400,6 +439,7 @@ const Ctx = struct {
         var j = i;
         while (j > 0) {
             j -= 1;
+            if (c.glyphs()[j].flags.gone) continue;
             if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
             if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
         }
@@ -414,7 +454,7 @@ const Ctx = struct {
         const props = lookup.props;
         // A probe compares the glyphs as given (HarfBuzz's would_apply
         // skips nothing).
-        if (i >= c.glyphs().len or (!c.probe and c.gdef.skips(props, c.glyphs()[i].glyph))) return null;
+        if (i >= c.glyphs().len or c.glyphs()[i].flags.gone or (!c.probe and c.gdef.skips(props, c.glyphs()[i].glyph))) return null;
         // A joining form's stage acts on glyphs of that form only: a
         // context's nested lookups too, wherever its records point.
         if (c.form != .none and c.glyphs()[i].form != c.form) return null;
@@ -488,12 +528,15 @@ const Ctx = struct {
         const seq = sub(st, 0, be(u16, st, 6 + 2 * @as(usize, k)) orelse return null) orelse return null;
         const n = be(u16, seq, 0) orelse return null;
         if (n == 0 or 2 + 2 * @as(usize, n) > seq.len) return null;
+        // The buffer as it is, gone glyphs too: a pass can't outgrow it.
         if (c.glyphs().len + n - 1 > c.max_len) return null;
         var copy = c.glyphs()[i];
         copy.flags.substituted = true;
         copy.flags.multiplied = n > 1;
+        copy.flags.part = false;
         c.glyphs()[i] = copy;
         c.glyphs()[i].glyph = be(u16, seq, 2).?;
+        copy.flags.part = true;
         for (1..n) |j| {
             copy.glyph = be(u16, seq, 2 + 2 * j).?;
             try c.items.insert(c.gpa, i + j, copy);
@@ -544,11 +587,9 @@ const Ctx = struct {
             c.glyphs()[i].flags.substituted = true;
             c.glyphs()[i].flags.ligated = parts > 1;
             c.glyphs()[i].flags.multiplied = false;
-            var p: usize = parts;
-            while (p > 1) {
-                p -= 1;
-                _ = c.items.orderedRemove(at[p]);
-            }
+            c.glyphs()[i].flags.part = false;
+            for (at[1..parts]) |gone| c.glyphs()[gone].flags.gone = true;
+            c.dead += parts - 1;
             return i + 1;
         }
         return null;
@@ -859,6 +900,31 @@ test "ligatures: the first that matches, components merged into one cluster" {
     try testing.expectEqualSlices(u32, &.{ 0, 3, 4, 6 }, bs);
     // Ligatures off: nothing changes.
     try testing.expectEqualSlices(u16, &.{ 5, 5, 6 }, try run(gpa, &f, &.{ 5, 5, 6 }, .{ .ligatures = false }, null));
+}
+
+test "a pass of many ligatures takes linear time: components leave the buffer once a lookup is done" {
+    // Each ligature used to shift the rest of the buffer down: four times
+    // the text took sixteen times as long.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 50, .components = &.{6} }}})} },
+    }), null);
+    var times: [2]i96 = undefined;
+    for ([_]usize{ 20_000, 80_000 }, &times) |n, *t| {
+        const glyphs = try gpa.alloc(u16, 2 * n);
+        for (glyphs, 0..) |*g, k| g.* = if (k % 2 == 0) 5 else 6;
+        t.* = std.math.maxInt(i96);
+        for (0..3) |_| {
+            const start = std.Io.Clock.awake.now(testing.io);
+            const out = try run(gpa, &f, glyphs, .{}, null);
+            t.* = @min(t.*, start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds);
+            try testing.expectEqual(n, out.len);
+            try testing.expect(std.mem.allEqual(u16, out, 50));
+        }
+    }
+    try testing.expect(times[1] < 8 * times[0]);
 }
 
 test "multiple substitution: one glyph becomes several, same cluster" {
@@ -1187,6 +1253,97 @@ test "records after a nested lookup that changed the length index the changed in
         .{ .kind = 1, .subtables = &.{try single2(gpa, &.{ 3, 12 }, &.{ 33, 120 })} },
     }), null);
     try testing.expectEqualSlices(u16, &.{ 12, 33 }, try run(gpa, &g, &.{ 1, 2, 3 }, .{}, null));
+}
+
+test "a nested lookup that takes a glyph and adds one: later records find the input as changed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Input 1 2 3: a nested context makes 1 2 a ligature 12, then 12 13;
+    // the live count is the same, the input now 12 13 3, so position 2
+    // is the 3 (HarfBuzz's too).
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 2, .lookup = 4 } })} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2} }, &.{ .{ .at = 0, .lookup = 2 }, .{ .at = 0, .lookup = 3 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 12, .components = &.{2} }}})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{12}, &.{&.{ 12, 13 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{ 2, 3 }, &.{ 22, 33 })} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 12, 13, 33 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
+}
+
+test "a nested lookup adding a glyph past one a ligature took: later records find it (HarfBuzz's positions)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Input 1 2 3: 1 2 ligate to 12 (the input now 12 3), then a context
+    // at 12 expands the 3 into 30 31; position 1 is the 30.
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 0, .lookup = 2 }, .{ .at = 1, .lookup = 4 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 12, .components = &.{2} }}})} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{12}, &.{3} }, &.{.{ .at = 1, .lookup = 3 }})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{3}, &.{&.{ 30, 31 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{30}, &.{300})} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 12, 300, 31 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
+}
+
+test "a context ligating each of many pairs pays for the positions it walks, not the rest of the buffer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 5 6 → 50 by a nested ligature, 1000 times over: each pair's walk
+    // back is one position, so all of them ligate.
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{5}, &.{6} }, &.{.{ .at = 0, .lookup = 1 }})} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 50, .components = &.{6} }}})} },
+    }), null);
+    var input: [2000]u16 = undefined;
+    for (0..1000) |k| input[2 * k ..][0..2].* = .{ 5, 6 };
+    const out = try run(gpa, &f, &input, .{}, null);
+    try testing.expectEqual(1000, out.len);
+    for (out) |g| try testing.expectEqual(50, g);
+}
+
+test "a full context whose nested lookup takes a glyph and adds one keeps all its positions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 64 glyphs, 101 to 164: the first record ligates 101 102 into 200,
+    // then expands it into 200 201 (64 live still); the last applies at
+    // position 63, the 164.
+    var sets: [64][]const u16 = undefined;
+    var input: [64]u16 = undefined;
+    for (&sets, &input, 0..) |*set, *g, k| {
+        g.* = @intCast(101 + k);
+        set.* = try gpa.dupe(u16, &.{g.*});
+    }
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &sets, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 63, .lookup = 4 } })} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{101}, &.{102} }, &.{ .{ .at = 0, .lookup = 2 }, .{ .at = 0, .lookup = 3 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{101}, &.{&.{.{ .glyph = 200, .components = &.{102} }}})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{200}, &.{&.{ 200, 201 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{164}, &.{300})} },
+    }), null);
+    const out = try run(gpa, &f, &input, .{}, null);
+    try testing.expectEqual(64, out.len);
+    try testing.expectEqual(300, out[63]);
+}
+
+test "a context's records that change nothing count its positions once, not once each" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 50 records at 1, each a lookup that doesn't apply there.
+    var recs: [50]test_otl.Rec = undefined;
+    for (&recs) |*r| r.* = .{ .at = 0, .lookup = 1 };
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2} }, &recs)} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{9}, &.{90})} },
+    }), null);
+    otl.rank_scans = 0;
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, try run(gpa, &f, &.{ 1, 2 }, .{}, null));
+    try testing.expect(otl.rank_scans <= 1);
 }
 
 test "a null class definition offset reads as class 0 for every glyph" {

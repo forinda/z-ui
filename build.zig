@@ -30,6 +30,30 @@ pub fn build(b: *std.Build) void {
             }),
         });
         b.installArtifact(mcp);
+
+        // zui-docs-mcp: the published docs as MCP tools, for AI tools
+        // (stdio), with the examples' sources embedded.
+        const embedded = b.addWriteFiles();
+        var list: std.ArrayList(u8) = .empty;
+        list.appendSlice(b.allocator, "pub const names = [_][]const u8{") catch @panic("OOM");
+        for (example_names) |name| list.print(b.allocator, " \"{s}\",", .{name}) catch @panic("OOM");
+        list.appendSlice(b.allocator, " };\npub const sources = [_][]const u8{") catch @panic("OOM");
+        for (example_names) |name| {
+            _ = embedded.addCopyFile(b.path(b.fmt("examples/{s}.zig", .{name})), b.fmt("{s}.zig", .{name}));
+            list.print(b.allocator, " @embedFile(\"{s}.zig\"),", .{name}) catch @panic("OOM");
+        }
+        list.appendSlice(b.allocator, " };\n") catch @panic("OOM");
+        const docs_mcp = b.addExecutable(.{
+            .name = "zui-docs-mcp",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ui/docs_mcp_main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "docs_examples", .module = b.createModule(.{ .root_source_file = embedded.add("examples.zig", list.items) }) }},
+            }),
+        });
+        b.installArtifact(docs_mcp);
+        b.step("docs-mcp", "Build zui-docs-mcp, the docs as MCP tools for AI tools").dependOn(&b.addInstallArtifact(docs_mcp, .{}).step);
     }
 
     // API reference: Zig's autodoc for zui's public surface, a static
@@ -69,6 +93,7 @@ pub fn build(b: *std.Build) void {
         // The Indic shaping test's fonts and HarfBuzz's output, read at
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
+        for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
         test_step.dependOn(&run_tests.step);
     }
     // bench: zui's benchmarks (tools/bench), always a release build,
@@ -301,6 +326,16 @@ const indic_test_files = [_][]const u8{
     "expected.txt",                 "corpus.txt",                   "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
     "NotoSansGurmukhi-Regular.ttf", "NotoSansGujarati-Regular.ttf", "NotoSansOriya-Regular.ttf",      "NotoSansTamil-Regular.ttf",
     "NotoSansTelugu-Regular.ttf",   "NotoSansKannada-Regular.ttf",  "NotoSansMalayalam-Regular.ttf",
+};
+
+/// test/use's files `text/use.zig`'s test reads.
+const use_test_files = [_][]const u8{
+    "expected.txt",                    "corpus.txt",                    "NotoSansSinhala-Regular.ttf", "NotoSerifTibetan-Regular.ttf",
+    "NotoSansBalinese-Regular.ttf",    "NotoSansJavanese-Regular.ttf",  "NotoSansBatak-Regular.ttf",   "NotoSansChakma-Regular.ttf",
+    "NotoSansTaiTham-Regular.ttf",     "NotoSansSundanese-Regular.ttf", "NotoSansTirhuta-Regular.ttf", "NotoSansSharada-Regular.ttf",
+    "NotoSansBrahmi-Regular.ttf",      "NotoSansBuginese-Regular.ttf",  "NotoSansCham-Regular.ttf",    "NotoSansLepcha-Regular.ttf",
+    "NotoSansKhojki-Regular.ttf",      "NotoSansModi-Regular.ttf",      "NotoSansTakri-Regular.ttf",   "NotoSansLimbu-Regular.ttf",
+    "NotoSansMeeteiMayek-Regular.ttf", "NotoSansTaiViet-Regular.ttf",   "NotoSansTaiLe-Regular.ttf",   "NotoSansSaurashtra-Regular.ttf",
 };
 
 const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup" };

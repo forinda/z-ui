@@ -16,8 +16,10 @@
 const File = @This();
 
 const std = @import("std");
+const icc = @import("../icc.zig");
 const syntax = @import("syntax.zig");
 const filters = @import("filters.zig");
+const crypt_mod = @import("crypt.zig");
 const test_pdf = @import("test_pdf.zig");
 const testing = std.testing;
 
@@ -34,7 +36,8 @@ pub const Error = error{
     Malformed,
     /// The file ends where more was expected.
     End,
-    /// Encrypted (a later story).
+    /// Encrypted, and not with the Standard handler and an empty user
+    /// password (`crypt.zig`).
     Encrypted,
     /// A filter or feature not implemented.
     Unsupported,
@@ -94,6 +97,16 @@ kept_left: usize = 0,
 /// left of its budget (`beginPage`); otherwise no limit.
 page_left: usize = std.math.maxInt(usize),
 nesting: u8 = 0,
+/// ICC profiles' transforms by stream object (null: one that doesn't
+/// read), made once (`colorspace`).
+profiles: std.AutoHashMapUnmanaged(u32, ?*const icc.Transform) = .empty,
+/// An encrypted file's handler: every object read is decrypted.
+crypt: ?crypt_mod.Handler = null,
+/// The `Encrypt` dictionary's object, which isn't encrypted.
+crypt_num: ?u32 = null,
+/// The `Encrypt` dictionary itself, kept past a rebuilt trailer (its
+/// crypt filters name the methods of streams' own `/Crypt` filters).
+crypt_dict: ?Dict = null,
 
 /// Reads `bytes`' structure. Allocates with `a`, an arena the caller
 /// frees with everything read from the file; `bytes` must outlive it.
@@ -106,13 +119,101 @@ pub fn open(a: std.mem.Allocator, bytes: []const u8, opts: Options) Error!File {
         error.OutOfMemory => return error.OutOfMemory,
         else => false,
     };
-    if (f.trailer.get("Encrypt") != null) return error.Encrypted;
+    // An Encrypt dictionary the incomplete index lacks may still be in
+    // the file: given up on only once the index is rebuilt.
+    f.setUpCrypt() catch |e| if (complete or e != error.Encrypted) return e;
     if (!complete or !try f.usable()) {
         try f.rebuild();
-        if (f.trailer.get("Encrypt") != null) return error.Encrypted;
+        const had = f.crypt != null;
+        try f.setUpCrypt();
+        // Object streams scanned before the handler was known were read
+        // as ciphertext: scanned again.
+        if (!had and f.crypt != null) try f.rebuild();
         if (!try f.usable()) return error.Malformed;
     }
     return f;
+}
+
+/// Reads the trailer's `Encrypt` dictionary, if any, into the handler
+/// every object read after is decrypted with.
+fn setUpCrypt(f: *File) Error!void {
+    if (f.crypt != null) return;
+    const e = f.trailer.get("Encrypt") orelse return;
+    const enc = try f.dictOf(e) orelse return error.Encrypted;
+    const id: []const u8 = switch (try f.resolve(f.trailer.get("ID") orelse .null)) {
+        .array => |arr| if (arr.len > 0 and arr[0] == .string) arr[0].string else "",
+        else => "",
+    };
+    f.crypt = crypt_mod.Handler.init(enc, id) catch return error.Encrypted;
+    f.crypt_dict = enc;
+    if (e == .ref) f.crypt_num = e.ref.num;
+    // What was read on the way here was read as it is: read again.
+    f.cache.clearRetainingCapacity();
+    f.objstms.clearRetainingCapacity();
+}
+
+/// `o`, object `ref`, with its strings and stream decrypted.
+fn decrypted(f: *File, o: Object, ref: Ref) Error!Object {
+    const h = &(f.crypt orelse return o);
+    if (f.crypt_num == ref.num) return o;
+    return switch (o) {
+        .string => |x| .{ .string = try f.decryptBytes(h, ref, x, false) },
+        .array => |arr| blk: {
+            const out = try f.a.alloc(Object, arr.len);
+            for (arr, out) |x, *y| y.* = try f.decrypted(x, ref);
+            break :blk .{ .array = out };
+        },
+        .dict => |d| .{ .dict = try f.decryptedDict(d, ref) },
+        .stream => |st| blk: {
+            const d = try f.decryptedDict(st.dict, ref);
+            // Metadata left in the clear, or a stream naming the
+            // Identity crypt filter, stays as it is.
+            const t = st.dict.get("Type");
+            const own = try f.streamCrypt(st.dict);
+            const clear = (!h.metadata and t != null and t.? == .name and std.mem.eql(u8, t.?.name, "Metadata")) or (own != null and own.? == .none);
+            var with = h.*;
+            if (own) |m| with.streams = m;
+            break :blk .{ .stream = .{ .dict = d, .data = if (clear) st.data else try f.decryptBytes(&with, ref, st.data, true) } };
+        },
+        else => o,
+    };
+}
+
+/// `data` decrypted into the file's memory, charged to its budget
+/// (`Options.max_kept`): past it, `TooLarge` (the object reads as null).
+fn decryptBytes(f: *File, h: *const crypt_mod.Handler, ref: Ref, data: []const u8, stream: bool) Error![]const u8 {
+    // Identity: the bytes as they are, nothing made to charge.
+    if ((if (stream) h.streams else h.strings) == .none) return data;
+    if (data.len > f.kept_left) return error.TooLarge;
+    f.kept_left -= data.len;
+    return h.decrypt(f.a, ref, data, stream);
+}
+
+fn decryptedDict(f: *File, d: Dict, ref: Ref) Error!Dict {
+    const values = try f.a.alloc(Object, d.values.len);
+    for (d.values, values) |x, *y| y.* = try f.decrypted(x, ref);
+    return .{ .keys = d.keys, .values = values };
+}
+
+/// A stream's own crypt filter (`/Crypt` among its filters): its
+/// method, `none` for Identity (named, or by default); null: none named.
+fn streamCrypt(f: *File, d: Dict) Error!?crypt_mod.Method {
+    // Each entry as what it points at, as `decode` reads them.
+    const names = try f.resolve(d.get("Filter") orelse return null);
+    const parms: ?Object = if (d.get("DecodeParms") orelse d.get("DP")) |o| try f.resolve(o) else null;
+    const p: ?Object = switch (names) {
+        .name => |n| if (std.mem.eql(u8, n, "Crypt")) parms else return null,
+        .array => |arr| for (arr, 0..) |n_ref, i| {
+            const n = try f.resolve(n_ref);
+            if (n == .name and std.mem.eql(u8, n.name, "Crypt")) break if (parms) |ps| (if (ps == .array and i < ps.array.len) try f.resolve(ps.array[i]) else null) else null;
+        } else return null,
+        else => return null,
+    };
+    const name: ?Object = if (p) |x| (if (x == .dict) (if (x.dict.get("Name")) |nm| try f.resolve(nm) else null) else null) else null;
+    if (name == null or name.? != .name) return .none;
+    const enc = f.crypt_dict orelse try f.dictOf(f.trailer.get("Encrypt") orelse return .none) orelse return .none;
+    // One the handler doesn't name: the document's own method.
+    return crypt_mod.methodNamed(enc, name.?.name) catch null;
 }
 
 /// Whether the trailer leads to a catalog.
@@ -296,10 +397,24 @@ fn readAt(f: *File, off: usize, ref: Ref) Error!Object {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
-        if (r.ref.num == ref.num and r.ref.gen == ref.gen) return r.object;
+        if (r.ref.num == ref.num and r.ref.gen == ref.gen) return f.decrypted(r.object, ref);
         if (f.header == 0) break;
     }
     return error.Malformed;
+}
+
+/// Whether the object `num` at `at` is an object stream: its
+/// dictionary read as it is, neither decrypted nor kept (a dictionary's
+/// names aren't encrypted).
+fn isObjStm(f: *File, at: usize, num: u32) Error!bool {
+    var p: syntax.Parser = .{ .s = f.bytes, .i = at, .a = f.a };
+    const r = f.indirectAt(&p) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (r.ref.num != num or r.object != .stream) return false;
+    const t = r.object.stream.dict.get("Type") orelse return false;
+    return t == .name and std.mem.eql(u8, t.name, "ObjStm");
 }
 
 fn objStm(f: *File, stm: u32) Error!?ObjStm {
@@ -380,10 +495,12 @@ pub fn decode(f: *File, a: std.mem.Allocator, s: syntax.Stream, limit: usize) Er
     const names = if (s.dict.get("Filter")) |x| try f.resolve(x) else Object.null;
     const parms = if (s.dict.get("DecodeParms") orelse s.dict.get("DP")) |x| try f.resolve(x) else Object.null;
     switch (names) {
-        .name => |n| try list.append(a, .{ .name = n, .parms = try f.dictOf(parms) orelse .{} }),
+        .name => |n| if (!std.mem.eql(u8, n, "Crypt")) try list.append(a, .{ .name = n, .parms = try f.dictOf(parms) orelse .{} }),
         .array => |arr| for (arr, 0..) |x, i| {
             const n = try f.resolve(x);
             if (n != .name) return error.Malformed;
+            // Decryption is done as the object is read.
+            if (std.mem.eql(u8, n.name, "Crypt")) continue;
             const pm: ?Object = if (parms == .array and i < parms.array.len) parms.array[i] else null;
             try list.append(a, .{ .name = n.name, .parms = try f.dictOf(pm) orelse .{} });
         },
@@ -445,10 +562,9 @@ fn rebuild(f: *File) Error!void {
     var kit = found.keyIterator();
     while (kit.next()) |k| try nums.append(f.a, k.*);
     for (nums.items) |num| {
-        const o = try f.get(f.refTo(num));
-        if (o != .stream) continue;
-        const t = o.stream.dict.get("Type") orelse continue;
-        if (t != .name or !std.mem.eql(u8, t.name, "ObjStm")) continue;
+        // Only object streams are read whole (decrypted, charged once,
+        // kept by `objStm`); the rest are read again from the index.
+        if (!try f.isObjStm(found.get(num).?.at, num)) continue;
         const s = try f.objStm(num) orelse continue;
         for (s.pairs, 0..) |pr, idx| {
             const n = std.math.cast(u32, pr[0]) orelse continue;
@@ -698,6 +814,148 @@ test "not PDF, encrypted, or garbage: errors" {
     try testing.expectError(error.Encrypted, open(a, enc, .{}));
 }
 
+test "an update whose older section won't load: the index rebuilt before the Encrypt dictionary is given up on" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = @embedFile("../testdata/pdf/aes128.pdf");
+    // An update naming only object 9, its trailer's Prev past the end:
+    // the objects before it, the Encrypt dictionary too, missing.
+    const obj_at = base.len + 1;
+    const head = try std.fmt.allocPrint(a, "{s}\n9 0 obj\nnull\nendobj\n", .{base});
+    const xref_at = head.len;
+    const bytes = try std.fmt.allocPrint(a, "{s}xref\n0 1\n0000000000 65535 f \n9 1\n{d:0>10} 00000 n \ntrailer\n<< /Size 10 /Root 1 0 R /Encrypt 5 0 R /ID [<8a1f00c3b2d4e5f60718293a4b5c6d7e> <8a1f00c3b2d4e5f60718293a4b5c6d7e>] /Prev 99999999 >>\nstartxref\n{d}\n%%EOF\n", .{ head, obj_at, xref_at });
+    var f = try open(a, bytes, .{});
+    try testing.expect(f.crypt != null);
+    try testing.expect((try f.pages()).len > 0);
+}
+
+test "review of #830: an encrypted file's xref rebuilt decrypts nothing more than one that reads" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = @embedFile("../testdata/pdf/aes128.pdf");
+    const whole = try open(a, base, .{});
+    // startxref pointing nowhere: the index rebuilt by scanning, twice
+    // (the second pass once the handler is known).
+    const at = std.mem.lastIndexOf(u8, base, "startxref").?;
+    const broken = try std.fmt.allocPrint(a, "{s}startxref\n1\n%%EOF\n", .{base[0..at]});
+    var f = try open(a, broken, .{});
+    try testing.expect(f.crypt != null);
+    try testing.expectEqual(whole.opts.max_kept - whole.kept_left, f.opts.max_kept - f.kept_left);
+    try testing.expect((try f.pages()).len > 0);
+}
+
+test "Identity crypt filters pass bytes through, charging nothing" {
+    var f: File = .{ .a = testing.allocator, .bytes = "", .opts = .{}, .header = 0, .kept_left = 1 };
+    var h: crypt_mod.Handler = undefined;
+    h.streams = .none;
+    h.strings = .none;
+    const data = "longer than what's left";
+    try testing.expectEqual(data.ptr, (try f.decryptBytes(&h, .{ .num = 1, .gen = 0 }, data, true)).ptr);
+    try testing.expectEqual(data.ptr, (try f.decryptBytes(&h, .{ .num = 1, .gen = 0 }, data, false)).ptr);
+    try testing.expectEqual(1, f.kept_left);
+}
+
+test "a stream's own /Crypt filter: Identity left as it is, a named one's method used" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, text: []const u8) !Dict {
+            var p: syntax.Parser = .{ .s = text, .a = al };
+            return (try p.object()).dict;
+        }
+    }.f;
+    var f: File = .{ .a = a, .bytes = "", .opts = .{}, .header = 0 };
+    f.trailer = try parse(a, "<< /Encrypt << /Filter /Standard /V 4 /R 4 /CF << /StdCF << /CFM /AESV2 >> /Plain << /CFM /V2 >> >> /StmF /StdCF /StrF /StdCF >> >>");
+    const Case = struct { []const u8, ?crypt_mod.Method };
+    for ([_]Case{
+        .{ "<< /Filter /FlateDecode >>", null },
+        .{ "<< /Filter /Crypt >>", .none },
+        .{ "<< /Filter /Crypt /DecodeParms << /Name /Identity >> >>", .none },
+        .{ "<< /Filter /Crypt /DecodeParms << /Name /Plain >> >>", .rc4 },
+        .{ "<< /Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /StdCF >> null] >>", .aes128 },
+        .{ "<< /Filter [/FlateDecode /Crypt] /DecodeParms [null << /Name /Plain >>] >>", .rc4 },
+    }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
+    // Indirect filters and parameters are what they point at: 5 0 R is
+    // << /Name /StdCF >>, 6 0 R /Crypt, 7 0 R [/Crypt].
+    for ([_]struct { u32, []const u8 }{ .{ 5, "<< /Name /StdCF >>" }, .{ 6, "/Crypt" }, .{ 7, "[/Crypt]" } }) |o| {
+        try f.entries.put(a, o[0], .{ .offset = .{ .at = 0 } });
+        var p: syntax.Parser = .{ .s = o[1], .a = a };
+        try f.cache.put(a, o[0], try p.object());
+    }
+    for ([_]Case{
+        .{ "<< /Filter /Crypt /DecodeParms 5 0 R >>", .aes128 },
+        .{ "<< /Filter 6 0 R /DecodeParms << /Name /Plain >> >>", .rc4 },
+        .{ "<< /Filter 7 0 R /DecodeParms [5 0 R] >>", .aes128 },
+        .{ "<< /Filter [6 0 R] /DecodeParms [<< /Name 8 0 R >>] >>", .none },
+    }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
+    // A rebuilt trailer without Encrypt: the handler's dictionary, kept.
+    f.crypt_dict = (try f.dictOf(f.trailer.get("Encrypt").?)).?;
+    f.trailer = .{};
+    try testing.expectEqual(crypt_mod.Method.rc4, try f.streamCrypt(try parse(a, "<< /Filter /Crypt /DecodeParms << /Name /Plain >> >>")));
+}
+
+test "an encrypted file opens with the empty user password: its strings and streams decrypted" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Revision 3, RC4 128 (O, P and ID as crypt.zig's tests: U from
+    // Python's implementation).
+    const o_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    const id_hex = "0123456789abcdeffedcba9876543210";
+    const enc_body = "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -1028 /O <" ++ o_hex ++ "> /U <4a19fd9d58416e888987d1cccc2c957a00000000000000000000000000000000> >>";
+    var enc_parser: syntax.Parser = .{ .s = enc_body, .a = a };
+    var id: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&id, id_hex);
+    const h = try crypt_mod.Handler.init((try enc_parser.object()).dict, &id);
+    // RC4 both ways: what decrypts encrypts.
+    const hexOf = struct {
+        fn f(al: std.mem.Allocator, b: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(al, "{x}", .{b});
+        }
+    }.f;
+    const lang = try hexOf(a, try h.decrypt(a, .{ .num = 1, .gen = 0 }, "en-GB", false));
+    const page_data = "0 0 m 10 10 l S";
+    const stream = try h.decrypt(a, .{ .num = 4, .gen = 0 }, page_data, true);
+    // The Crypt filter's default is Identity: that stream is stored as it is.
+    const stream6 = page_data;
+    const objects = [_][]const u8{
+        try std.fmt.allocPrint(a, "<< /Type /Catalog /Pages 2 0 R /Lang <{s}> >>", .{lang}),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ stream.len, stream }),
+        enc_body,
+        try std.fmt.allocPrint(a, "<< /Length {d} /Filter /Crypt >>\nstream\n{s}\nendstream", .{ stream6.len, stream6 }),
+        try std.fmt.allocPrint(a, "<< /Length {d} /Filter [/Crypt] >>\nstream\n{s}\nendstream", .{ stream6.len, stream6 }),
+    };
+    // A table, a stream, and a broken one rebuilt by scanning (objects
+    // read on the way there are read again, decrypted).
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true } }) |shape| {
+        var f = try testFile(&arena, .{ .objects = &objects, .xref_stream = shape[0], .broken_xref = shape[1], .trailer = "/Encrypt 5 0 R /ID [<" ++ id_hex ++ "> <" ++ id_hex ++ ">]" });
+        const cat = (try f.dictOf(f.trailer.get("Root"))).?;
+        try testing.expectEqualStrings("en-GB", cat.get("Lang").?.string);
+        const s4 = try f.get(.{ .num = 4, .gen = 0 });
+        try testing.expectEqualStrings(page_data, (try f.decode(a, s4.stream, 1 << 20)).data);
+        // A stream naming the Crypt filter (Identity): read as it is, the
+        // filter skipped.
+        for ([_]u32{ 6, 7 }) |num| {
+            const sn = try f.get(.{ .num = num, .gen = 0 });
+            try testing.expectEqualStrings(page_data, (try f.decode(a, sn.stream, 1 << 20)).data);
+        }
+        // The Encrypt dictionary itself is read as it is.
+        try testing.expectEqualStrings(o_hex[0..2], try hexOf(a, (try f.dictOf(f.trailer.get("Encrypt"))).?.get("O").?.string[0..1]));
+    }
+    // Decrypted bytes count against the file's budget: the stream past it
+    // reads as nothing.
+    const small = try test_pdf.build(a, .{ .objects = &objects, .trailer = "/Encrypt 5 0 R /ID [<" ++ id_hex ++ "> <" ++ id_hex ++ ">]" });
+    var g = try open(a, small, .{ .max_kept = 8 });
+    try testing.expectEqual(Object.null, try g.get(.{ .num = 4, .gen = 0 }));
+    // Another ID: the empty password doesn't open it.
+    try testing.expectError(error.Encrypted, testFile(&arena, .{ .objects = &objects, .trailer = "/Encrypt 5 0 R /ID [<00> <00>]" }));
+}
+
 test "every prefix and thousands of mutations: a file or an error" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -707,9 +965,12 @@ test "every prefix and thousands of mutations: a file or an error" {
     defer testing.allocator.free(packed_file);
     var prng: std.Random.DefaultPrng = .init(2392);
     const r = prng.random();
-    const work = try testing.allocator.alloc(u8, @max(plain.len, packed_file.len));
+    // Encrypted files too: a broken Encrypt dictionary, IV or padding.
+    const aes128 = @embedFile("../testdata/pdf/aes128.pdf");
+    const aes256 = @embedFile("../testdata/pdf/aes256.pdf");
+    const work = try testing.allocator.alloc(u8, @max(plain.len, packed_file.len, aes128.len, aes256.len));
     defer testing.allocator.free(work);
-    for ([_][]const u8{ plain, packed_file }) |seed| {
+    for ([_][]const u8{ plain, packed_file, aes128, aes256 }) |seed| {
         for (0..seed.len + 3000) |i| {
             _ = arena.reset(.retain_capacity);
             const bytes = if (i < seed.len) seed[0..i] else blk: {

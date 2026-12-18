@@ -47,10 +47,11 @@
 //! mark, or any glyph with no advance after its base, is drawn from the
 //! base's pen, as HarfBuzz lays them out.
 // Indic scripts (#404) go through font/indic.zig in gsub.apply's place,
-// their text made ready as HarfBuzz's is (`indicItems`), and GPOS
-// kerns them. ponytail: ZWJ joins the cluster before it only in Indic
-// runs (HarfBuzz forms such clusters everywhere). No Unicode
-// normalization outside Indic runs: e + U+0301
+// the Universal Shaping Engine's (#779) through font/use.zig, their text
+// made ready as HarfBuzz's is (`indicItems`, `useItems`), and GPOS kerns
+// them. ponytail: marks and ZWJ join the cluster before them only in
+// Indic and USE scripts' runs (HarfBuzz forms such clusters
+// everywhere). No Unicode normalization outside them: e + U+0301
 // is é only where the font's GSUB composes it (HarfBuzz composes when
 // the font has the precomposed glyph).
 
@@ -68,6 +69,8 @@ const gpos = @import("../font/gpos.zig");
 const joining = @import("joining.zig");
 const indic = @import("indic.zig");
 const indic_shaper = @import("../font/indic.zig");
+const use = @import("use.zig");
+const use_shaper = @import("../font/use.zig");
 const category = @import("category.zig");
 const grapheme = @import("grapheme.zig");
 const Face = measure.Face;
@@ -240,13 +243,26 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }
         const tags = script.otTags(script_run.script);
         for (stretch.items) |*it| it.origin = it.byte;
-        const indic_run = indic.configOf(script_run.script) != null;
-        if (indic.configOf(script_run.script)) |cfg| {
+        // The USE scripts, and Indic text in a font made for USE (its
+        // script tag `dev3`...), as HarfBuzz routes them.
+        const use_run = if (indic.configOf(script_run.script) != null) use_shaper.newIndic(f.font, tags) else use.shapes(script_run.script) and use_shaper.takes(f.font, tags);
+        const indic_run = !use_run and indic.configOf(script_run.script) != null;
+        if (use_run) {
+            try useItems(gpa, f.font, text, &stretch);
+            try use_shaper.shape(gpa, f.font, &stretch, tags, f.ligatures);
+        } else if (indic_run) {
             try indicItems(gpa, f.font, text, &stretch, script_run.script);
-            try indic_shaper.shape(gpa, f.font, &stretch, cfg, tags, f.ligatures);
-        } else try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+            try indic_shaper.shape(gpa, f.font, &stretch, indic.configOf(script_run.script).?, tags, f.ligatures);
+        } else {
+            // A USE script's text in a font made for no script (`DFLT`):
+            // the default shaper, marks still in the cluster before them.
+            if (use.shapes(script_run.script)) markClusters(text, stretch.items);
+            try gsub.apply(gpa, f.font, &stretch, .{ .ligatures = f.ligatures, .script = tags, .joining = joins });
+        }
         if (hides) for (stretch.items) |*it| {
-            it.flags.ignorable = it.cat != .dotted_circle and ignorable(utf8.decode(text[it.origin..]).cp);
+            const cp = utf8.decode(text[it.origin..]).cp;
+            it.flags.ignorable = it.cat != .dotted_circle and ignorable(cp);
+            it.flags.zwj = it.flags.ignorable and cp == 0x200D;
         };
         // GPOS over the lead and the stretch; the lead's own positions
         // were taken with its stretch and are dropped.
@@ -254,7 +270,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         if (skip > 0) try lead.appendSlice(gpa, stretch.items);
         const positioned = if (skip > 0) lead.items else stretch.items;
         try places.resize(gpa, positioned.len);
-        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1, .zero_marks = !indic_run, .kern = indic_run });
+        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1, .zero_marks = !indic_run, .kern = indic_run or use_run });
         if (style_break) {
             const tail = positioned[positioned.len - @min(positioned.len, max_lead) ..];
             if (skip > 0) {
@@ -266,7 +282,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         } else lead.clearRetainingCapacity();
         // Indic text is kerned by GPOS with the rest (pairs across marks
         // as each lookup's flags say), not pair by pair here.
-        const kerning: ?kern.Kerning = if (f.font.fixed_pitch or indic_run) null else .init(f.font, tags);
+        const kerning: ?kern.Kerning = if (f.font.fixed_pitch or indic_run or use_run) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
         const space = if (hides) f.font.glyphIndex(' ') else 0;
         for (stretch.items, places.items[skip..]) |item, place_in| {
@@ -370,13 +386,7 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
     // Each step one pass, so hostile text costs linear time: where
     // dotted circles go, then the list built again with them and the
     // split vowel signs, then marks ordered, then letters composed.
-    const passed = struct {
-        // Vowel constraints pass over ignorables, not ZWJ or ZWNJ: those
-        // keep the two apart, as HarfBuzz's.
-        fn f(cp: u21) bool {
-            return ignorable(cp) and cp != 0x200C and cp != 0x200D;
-        }
-    }.f;
+    const passed = constraintPasses;
     const circle = try gpa.alloc(bool, items.items.len);
     defer gpa.free(circle);
     @memset(circle, false);
@@ -528,6 +538,208 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
         serial = if (serial == 8191) 1 else serial + 1;
         at = syl.end;
     }
+}
+
+/// What vowel constraints pass over: ignorables, not ZWJ or ZWNJ: those
+/// keep the two apart, as HarfBuzz's.
+fn constraintPasses(cp: u21) bool {
+    return ignorable(cp) and cp != 0x200C and cp != 0x200D;
+}
+
+/// A stretch made ready for the Universal Shaping Engine, as HarfBuzz
+/// prepares it: marks (and ZWJ) in the cluster before them, dotted
+/// circles in the vowel sequences the USE spec forbids, letters
+/// decomposed where the font has the parts, each run of marks in
+/// canonical order, marks composed back onto the letter before them
+/// where the font has the whole and the letter isn't a mark; then each
+/// glyph's USE category and syllable (CGJ, and ZWNJ before a mark,
+/// passed over by the grammar, in the syllable around them).
+fn useItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items: *std.ArrayList(gsub.Item)) error{OutOfMemory}!void {
+    const isMark = struct {
+        fn f(cp: u21) bool {
+            return switch (category.of(cp)) {
+                .mn, .mc, .me => true,
+                else => false,
+            };
+        }
+    }.f;
+    var cps: std.ArrayList(u21) = .empty;
+    defer cps.deinit(gpa);
+    try cps.ensureTotalCapacity(gpa, items.items.len);
+    for (items.items) |it| cps.appendAssumeCapacity(utf8.decode(text[it.origin..]).cp);
+    markClusters(text, items.items);
+    // Where dotted circles go, then the list built again with them and
+    // each letter decomposed: one pass each.
+    const circle = try gpa.alloc(bool, items.items.len);
+    defer gpa.free(circle);
+    @memset(circle, false);
+    {
+        var i: usize = 0;
+        while (i < items.items.len) : (i += 1) {
+            const last = use.invalidAt(cps.items, i, &constraintPasses) orelse continue;
+            circle[last] = true;
+            i = last;
+        }
+    }
+    var out: std.ArrayList(gsub.Item) = .empty;
+    errdefer out.deinit(gpa);
+    var out_cps: std.ArrayList(u21) = .empty;
+    defer out_cps.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, items.items.len);
+    try out_cps.ensureTotalCapacity(gpa, items.items.len);
+    for (items.items, cps.items, circle) |it, cp, dot| {
+        if (dot) {
+            var d = it;
+            d.glyph = font.glyphIndex(0x25CC);
+            try out.append(gpa, d);
+            try out_cps.append(gpa, 0x25CC);
+        }
+        var parts: [8]u21 = undefined;
+        const n = useDecompose(font, cp, &parts, 0);
+        if (n == 0) {
+            try out.append(gpa, it);
+            try out_cps.append(gpa, cp);
+            continue;
+        }
+        for (parts[0..n]) |part| {
+            var next = it;
+            next.glyph = font.glyphIndex(part);
+            try out.append(gpa, next);
+            try out_cps.append(gpa, part);
+        }
+    }
+    items.deinit(gpa);
+    items.* = out;
+    out = .empty;
+    std.mem.swap(std.ArrayList(u21), &cps, &out_cps);
+    // Canonical order, by HarfBuzz's classes: each run of marks with a
+    // class sorted by it, stably; a run longer than `max_marks` left.
+    {
+        const max_marks = 32;
+        var i: usize = 0;
+        while (i < items.items.len) {
+            if (use.classOf(cps.items[i]) == 0) {
+                i += 1;
+                continue;
+            }
+            var end = i;
+            while (end < items.items.len and use.classOf(cps.items[end]) != 0) end += 1;
+            if (end - i <= max_marks) for (i + 1..end) |a| {
+                var k = a;
+                const ccc = use.classOf(cps.items[k]);
+                while (k > i and use.classOf(cps.items[k - 1]) > ccc) : (k -= 1) {
+                    std.mem.swap(gsub.Item, &items.items[k], &items.items[k - 1]);
+                    std.mem.swap(u21, &cps.items[k], &cps.items[k - 1]);
+                }
+            };
+            i = end;
+        }
+    }
+    // A mark composed onto the letter before it (the starter) when
+    // nothing between blocks it, the letter isn't a mark itself (split
+    // vowel signs stay split) and the font has the whole. In place.
+    if (items.items.len > 0) {
+        var w: usize = 1;
+        var starter: usize = 0;
+        for (1..items.items.len) |r| {
+            const cp = cps.items[r];
+            if (isMark(cp) and (starter == w - 1 or use.classOf(cps.items[w - 1]) < use.classOf(cp)) and !isMark(cps.items[starter])) {
+                if (use.composition(cps.items[starter], cp)) |c| {
+                    const g = font.glyphIndex(c);
+                    if (g != 0) {
+                        const least = @min(items.items[starter].byte, items.items[r].byte);
+                        for (items.items[starter..w]) |*it| it.byte = least;
+                        items.items[starter].glyph = g;
+                        cps.items[starter] = c;
+                        continue;
+                    }
+                }
+            }
+            items.items[w] = items.items[r];
+            cps.items[w] = cp;
+            w += 1;
+            if (use.classOf(cp) == 0) starter = w - 1;
+        }
+        items.shrinkRetainingCapacity(w);
+        cps.shrinkRetainingCapacity(w);
+    }
+    // Categories, then syllables over what the grammar sees.
+    var cats: std.ArrayList(use.Category) = .empty;
+    defer cats.deinit(gpa);
+    var kept: std.ArrayList(usize) = .empty;
+    defer kept.deinit(gpa);
+    try cats.ensureTotalCapacity(gpa, items.items.len);
+    try kept.ensureTotalCapacity(gpa, items.items.len);
+    for (items.items, cps.items) |*it, cp| {
+        it.use = use.categoryOf(cp);
+        it.mask = 0;
+    }
+    {
+        // A ZWNJ is passed over when the next glyph the grammar sees is a
+        // mark: found walking back, so one pass.
+        var next_is_mark = false;
+        var i = items.items.len;
+        const pass = try gpa.alloc(bool, items.items.len);
+        defer gpa.free(pass);
+        while (i > 0) {
+            i -= 1;
+            const c = items.items[i].use;
+            pass[i] = c == .cgj or (c == .zwnj and next_is_mark);
+            if (c != .cgj) next_is_mark = isMark(cps.items[i]);
+        }
+        for (items.items, pass, 0..) |it, skip, k| if (!skip) {
+            cats.appendAssumeCapacity(it.use);
+            kept.appendAssumeCapacity(k);
+        };
+    }
+    // Glyphs before the first the grammar sees are in no syllable (0),
+    // as HarfBuzz leaves them.
+    var from: usize = if (kept.items.len > 0) kept.items[0] else items.items.len;
+    for (items.items[0..from]) |*it| it.syllable = 0;
+    var serial: u16 = 1;
+    var at: usize = 0;
+    while (at < cats.items.len) {
+        const syl = use.syllableAt(cats.items, at);
+        const to = if (syl.end < kept.items.len) kept.items[syl.end] else items.items.len;
+        for (items.items[from..to]) |*it| it.syllable = serial << 4 | @backingInt(syl.kind);
+        serial = if (serial == 4095) 1 else serial + 1;
+        from = to;
+        at = syl.end;
+    }
+}
+
+/// Marks and ZWJ in the cluster of the glyph before them, as HarfBuzz
+/// forms clusters.
+fn markClusters(text: []const u8, items: []gsub.Item) void {
+    if (items.len < 2) return;
+    for (items[1..], 1..) |*it, k| {
+        const cp = utf8.decode(text[it.origin..]).cp;
+        if (cp == 0x200D or switch (category.of(cp)) {
+            .mn, .mc, .me => true,
+            else => false,
+        }) it.byte = items[k - 1].byte;
+    }
+}
+
+/// `cp` decomposed as far as the font has the parts, into `out` from
+/// `n`: HarfBuzz's decompose, the first part further when it can be, a
+/// part the font lacks keeping it whole. The new length, or 0 when it
+/// stays whole.
+fn useDecompose(font: *const Font, cp: u21, out: *[8]u21, n: usize) usize {
+    const d = use.decomposition(cp) orelse return 0;
+    if (n + 2 > out.len) return 0;
+    if (d[1] != 0 and font.glyphIndex(d[1]) == 0) return 0;
+    var len = useDecompose(font, d[0], out, n);
+    if (len == 0) {
+        if (font.glyphIndex(d[0]) == 0) return 0;
+        out[n] = d[0];
+        len = n + 1;
+    }
+    if (d[1] != 0) {
+        out[len] = d[1];
+        len += 1;
+    }
+    return len;
 }
 
 /// Test-only: clusters stepped over by `insideCluster`.
@@ -856,6 +1068,30 @@ test "#648: shaping with no faces gives an empty run, not a panic" {
     defer testing.allocator.free(r.glyphs);
     try testing.expectEqual(0, r.glyphs.len);
     try testing.expectEqual(0, r.width);
+}
+
+test "USE vowel constraints: a ZWJ or ZWNJ between the two keeps them apart, other ignorables don't" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const cases = [_]struct { []const u8, usize }{
+        .{ "\u{0D85}\u{0DCF}", 3 }, // forbidden: a dotted circle before the sign
+        .{ "\u{0D85}\u{200D}\u{0DCF}", 3 },
+        .{ "\u{0D85}\u{200C}\u{0DCF}", 3 },
+        .{ "\u{0D85}\u{034F}\u{0DCF}", 4 }, // CGJ passed over
+    };
+    for (cases) |c| {
+        var items: std.ArrayList(gsub.Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var at: usize = 0;
+        while (at < c[0].len) {
+            const e = utf8.decode(c[0][at..]);
+            try items.append(testing.allocator, .{ .glyph = 0, .byte = @intCast(at), .origin = @intCast(at) });
+            at += e.len;
+        }
+        try useItems(testing.allocator, &f, c[0], &items);
+        try testing.expectEqual(c[1], items.items.len);
+    }
 }
 
 test "a run places each code point's glyph and remembers its byte" {
