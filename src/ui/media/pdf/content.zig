@@ -320,11 +320,22 @@ const Interp = struct {
             else => unreachable,
         };
         if (!it.maskFits()) {
+            // Drawn plain, but an image's opacity kept when a group of
+            // it alone fits (a shape's is in its paint).
             const g = it.gs;
+            const op = it.blend_opacity;
             it.gs.blend = .normal;
             it.gs.smask = null;
-            defer it.gs = g;
-            return it.add(item);
+            it.blend_opacity = 255;
+            defer {
+                it.gs = g;
+                it.blend_opacity = op;
+            }
+            const fade = op < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips and it.out.items.items.len + 3 <= it.limits.max_items;
+            if (fade) try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = op } });
+            try it.add(item);
+            if (fade) try it.out.items.append(it.a, .end_group);
+            return;
         }
         const masked = if (it.gs.smask) |m| m.items.len + 3 else 0;
         if (it.out.items.items.len + 3 + masked > it.limits.max_items) {
@@ -1721,6 +1732,19 @@ test "#451: a soft mask too deep to nest within the renderer's groups draws unma
         "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
     }, .{ .max_clips = 1 });
     try expectTags(&.{.shape}, out);
+}
+
+test "an image faded under a soft mask too deep to nest keeps its opacity" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRunWith(&arena, "/S gs BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI", &.{
+        "<< /ExtGState << /S << /ca 0.5 /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_clips = 1 });
+    try expectTags(&.{ .group, .image, .end_group }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(128, g.opacity);
+    try testing.expectEqual(DrawList.Mask.none, g.mask);
 }
 
 test "ExtGState: alpha and line width" {
