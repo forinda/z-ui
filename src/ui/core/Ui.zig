@@ -2696,6 +2696,11 @@ pub fn addEvent(ui: *Ui, e: Event) void {
             ui.pending.push(e);
             ui.pending.push(p.pointer());
         },
+        .resize => |r| {
+            if (ui.touches.scale == 0) ui.touches.scale = ui.scale;
+            ui.touches.rescale(r.scale);
+            ui.pending.push(e);
+        },
         else => ui.pending.push(e),
     }
 }
@@ -4695,6 +4700,37 @@ test "touch: a tap clicks, a drag scrolls what's under it, and a fling carries i
     try testing.expect(app.s.y > 300 and app.s.y < 400);
     try testing.expect(app.frames > 20); // a frame a step of the fling
     try testing.expect(!ui.touches.flinging());
+}
+
+test "touches read in the scale the events before them said: a queued resize counts at once" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.scale = 1;
+    ui.addEvent(.{ .resize = .{ .width = 100, .height = 100, .scale = 2 } });
+    // 12 px at scale 2 is 6 logical px: a tap, not a drag.
+    ui.addEvent(.{ .touch = .{ .id = 0, .phase = .down, .x = 10, .y = 10 } });
+    ui.addEvent(.{ .touch = .{ .id = 0, .phase = .motion, .x = 22, .y = 10 } });
+    ui.addEvent(.{ .touch = .{ .id = 0, .phase = .up, .x = 22, .y = 10 } });
+    var clicks: u32 = 0;
+    var scrolls: u32 = 0;
+    while (ui.pending.pop()) |e| switch (e) {
+        .pointer_button => clicks += 1,
+        .scroll => scrolls += 1,
+        else => {},
+    };
+    try testing.expectEqual(2, clicks); // press and release
+    try testing.expectEqual(0, scrolls);
+}
+
+test "a finger held while the scale changes keeps its place: no scroll from the change" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.scale = 1;
+    ui.addEvent(.{ .touch = .{ .id = 0, .phase = .down, .x = 10, .y = 10 } });
+    ui.addEvent(.{ .resize = .{ .width = 100, .height = 100, .scale = 2 } });
+    // The same spot, now in pixels twice as small.
+    ui.addEvent(.{ .touch = .{ .id = 0, .phase = .motion, .x = 20, .y = 20 } });
+    while (ui.pending.pop()) |e| try testing.expect(e != .scroll);
 }
 
 test "#460: a pen's steps reach the frame, each followed by the pointer event it means" {

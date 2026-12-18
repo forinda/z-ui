@@ -51,6 +51,10 @@ pub const Touches = struct {
     samples: [8]Sample = undefined,
     sample_count: usize = 0,
     fling: ?Fling = null,
+    /// The window's scale as the events taken so far said (`rescale`):
+    /// a resize queued counts from the events after it, before the frame
+    /// that applies it. 0: none said yet.
+    scale: f32 = 0,
 
     const State = enum { idle, pressed, dragging };
     const Sample = struct { t: i64, x: f32, y: f32 };
@@ -69,7 +73,7 @@ pub const Touches = struct {
     /// pixels per logical pixel; `fling` whether a lift while moving may
     /// fling (off under reduced motion).
     pub fn feed(t: *Touches, e: Event.Touch, now: i64, scale: f32, fling: bool, q: *event.Queue) void {
-        const s = if (scale > 0) scale else 1;
+        const s = if (t.scale > 0) t.scale else if (scale > 0) scale else 1;
         const at: Event.Point = .{ .x = e.x, .y = e.y };
         // A sample's time: the event's, when it has one, so the speed
         // doesn't depend on when the frame loop read it.
@@ -78,7 +82,7 @@ pub const Touches = struct {
             .down => {
                 if (t.state != .idle) return; // another finger: left out
                 t.fling = null; // a touch stops a fling
-                t.* = .{ .state = .pressed, .id = e.id, .start = at, .last = at, .down_time = e.time };
+                t.* = .{ .state = .pressed, .id = e.id, .start = at, .last = at, .down_time = e.time, .scale = t.scale };
                 t.sample(when, at);
                 q.push(.{ .pointer_motion = at });
             },
@@ -122,7 +126,7 @@ pub const Touches = struct {
     /// it goes on (another frame wanted).
     pub fn tick(t: *Touches, now: i64, scale: f32, q: *event.Queue) bool {
         const f = &(t.fling orelse return false);
-        const s = if (scale > 0) scale else 1;
+        const s = if (t.scale > 0) t.scale else if (scale > 0) scale else 1;
         const dt: f32 = @floatFromInt(@max(now - f.t0, 0));
         const decay = @exp(-dt / time_constant);
         // The distance a speed decaying from v covers by dt: v·τ·(1 − e^(−dt/τ)).
@@ -148,7 +152,31 @@ pub const Touches = struct {
 
     /// Forgets the finger and any fling (its window's input blocked).
     pub fn reset(t: *Touches) void {
-        t.* = .{};
+        t.* = .{ .scale = t.scale };
+    }
+
+    /// The window's scale is now `s` (a `resize` taken): a finger held
+    /// and a fling going on keep their places and speed in it.
+    pub fn rescale(t: *Touches, s: f32) void {
+        if (!(s > 0)) return;
+        if (t.scale > 0 and s != t.scale) {
+            const k = s / t.scale;
+            for ([_]*Event.Point{ &t.start, &t.last }) |p| {
+                p.x *= k;
+                p.y *= k;
+            }
+            for (t.samples[0..t.sample_count]) |*m| {
+                m.x *= k;
+                m.y *= k;
+            }
+            if (t.fling) |*f| {
+                f.vx *= k;
+                f.vy *= k;
+                f.done_x *= k;
+                f.done_y *= k;
+            }
+        }
+        t.scale = s;
     }
 
     /// `reset`, and the pointer the finger or fling made leaves (onto
