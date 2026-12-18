@@ -1255,6 +1255,23 @@ test "records after a nested lookup that changed the length index the changed in
     try testing.expectEqualSlices(u16, &.{ 12, 33 }, try run(gpa, &g, &.{ 1, 2, 3 }, .{}, null));
 }
 
+test "a nested lookup that takes a glyph and adds one: later records find the input as changed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Input 1 2 3: a nested context makes 1 2 a ligature 12, then 12 13;
+    // the live count is the same, the input now 12 13 3, so position 2
+    // is the 3 (HarfBuzz's too).
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 2, .lookup = 4 } })} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2} }, &.{ .{ .at = 0, .lookup = 2 }, .{ .at = 0, .lookup = 3 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 12, .components = &.{2} }}})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{12}, &.{&.{ 12, 13 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{ 2, 3 }, &.{ 22, 33 })} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 12, 13, 33 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
+}
+
 test "a null class definition offset reads as class 0 for every glyph" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

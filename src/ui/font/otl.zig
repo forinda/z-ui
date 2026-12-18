@@ -424,37 +424,51 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
-        const before = c.live();
+        const len_before = c.glyphs().len;
+        const live_before = c.live();
         _ = try c.applyAt(lookup, at[seq_index], depth + 1);
-        const after = c.live();
-        if (after == before) continue;
-        if (after > before) {
-            const added = @min(after - before, max_context - n);
-            const shift = after - before;
+        // Glyphs added (a multiple substitution) and glyphs taken (a
+        // ligature's components, marked gone where they stand: GSUB's
+        // `Item.flags.gone`) are told apart, as one lookup may do both
+        // with the live count unchanged.
+        const inserted = c.glyphs().len - len_before;
+        if (inserted == 0 and c.live() == live_before) continue;
+        if (inserted > 0) {
+            const added = @min(inserted, max_context - n);
             // Later positions move right; the added glyphs follow.
             var k = n;
             while (k > seq_index + 1) {
                 k -= 1;
-                if (k + added < max_context) at[k + added] = at[k] + shift;
+                if (k + added < max_context) at[k + added] = at[k] + inserted;
             }
             for (1..added + 1) |a| at[seq_index + a] = at[seq_index] + a;
             n += added;
-            end += shift;
-        } else {
-            // ponytail: taken to be the input positions after this one,
-            // as HarfBuzz's apply_lookup does (its TODO, discussion
-            // 3538): a nested ligature with other lookup flags that eats a
-            // glyph the match skipped drops a later input position
-            // instead. Exact needs the lookup to say which it removed.
-            // A ligature's components stay where they were, marked gone
-            // (GSUB's `Item.flags.gone`): positions don't move.
-            const removed = before - after;
-            const gone = @min(removed, n - seq_index - 1);
-            for (seq_index + 1..n - gone) |k| at[k] = at[k + gone];
-            n -= gone;
+            end += inserted;
+        }
+        if (c.live() != live_before + inserted) {
+            // Positions whose glyph is now gone leave the sequence; later
+            // records index it as changed (HarfBuzz's apply_lookup, which
+            // drops the positions after this one: the same unless a
+            // nested ligature took a glyph the match skipped).
+            const g = c.glyphs();
+            var w: usize = seq_index + 1;
+            for (seq_index + 1..n) |k| {
+                if (at[k] < g.len and isGone(g[at[k]])) continue;
+                at[w] = at[k];
+                w += 1;
+            }
+            n = w;
         }
     }
     return @min(@max(end, i + 1), c.glyphs().len);
+}
+
+/// Whether a buffer's glyph was taken by a ligature (GSUB's items;
+/// GPOS's never are).
+fn isGone(item: anytype) bool {
+    const T = @TypeOf(item);
+    if (!@hasField(T, "flags") or !@hasField(@FieldType(T, "flags"), "gone")) return false;
+    return item.flags.gone;
 }
 
 /// The class of `glyph` in class definition `def`; class 0 for every
