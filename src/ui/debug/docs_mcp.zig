@@ -43,6 +43,12 @@ pub const max_cached = 64 << 20;
 pub const ttl_ms = 15 * 60 * 1000;
 /// The most results a search gives.
 pub const max_results = 20;
+/// The longest query a search takes, in bytes, and the most words.
+pub const max_query = 256;
+pub const max_words = 8;
+/// The most page text a search scans, in bytes times the query's words;
+/// past it, the rest of the pages by title alone.
+pub const max_search_work = 64 << 20;
 
 /// Why a source couldn't give a URL's bytes.
 pub const GetError = error{
@@ -104,6 +110,8 @@ pub fn Docs(comptime Source: type) type {
         /// The most page text kept (`max_cached`); a page past it is read
         /// for the call alone.
         budget: usize = max_cached,
+        /// What a search may scan (`max_search_work`).
+        search_work: usize = max_search_work,
         read_at: i64 = 0,
         /// Why the last call was refused (`error.Refused`).
         why: []const u8 = "",
@@ -157,8 +165,15 @@ pub fn Docs(comptime Source: type) type {
             if (std.mem.eql(u8, name, "search_docs")) {
                 const query = std.mem.trim(u8, argString(args, "query") orelse "", " \t\r\n");
                 if (query.len == 0) return d.refuse("query is missing");
+                if (query.len > max_query) return d.refuse("query is too long");
+                var words: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeAny(u8, query, " \t\r\n");
+                while (it.next()) |word| {
+                    if (words.items.len == max_words) return d.refuse("query has too many words");
+                    try words.append(arena, word);
+                }
                 const limit: usize = if (argInt(args, "limit")) |n| @intCast(std.math.clamp(n, 1, max_results)) else 5;
-                return d.search(arena, pages, query, limit);
+                return d.search(arena, pages, query, words.items, limit);
             }
             if (std.mem.eql(u8, name, "features")) {
                 const page = find(pages, "/design/features") orelse return error.NotFound;
@@ -224,7 +239,7 @@ pub fn Docs(comptime Source: type) type {
             return kept;
         }
 
-        fn search(d: *D, arena: std.mem.Allocator, pages: []const Page, query: []const u8, limit: usize) RunError![]const u8 {
+        fn search(d: *D, arena: std.mem.Allocator, pages: []const Page, query: []const u8, words: []const []const u8, limit: usize) RunError![]const u8 {
             const Hit = struct { path: []const u8, title: []const u8, score: f32, lines: []const []const u8 };
             var hits: std.ArrayList(Hit) = .empty;
             // The site unreachable (down, slow, timing out): the rest by
@@ -234,12 +249,14 @@ pub fn Docs(comptime Source: type) type {
             // A page past the cache's budget read once: no more (each
             // would stay in the call's memory).
             var room = true;
+            // Each word scans the text once: within the budget.
+            var work = d.search_work;
             for (pages) |p| {
                 var score: f32 = 0;
                 if (fuzzy.score(query, p.title)) |s| score += 10 + @max(s, 0);
                 // ponytail: past `max_cached` a search reads no more pages
                 // (the site is ~40 of them); evict by use if it grows.
-                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and room and d.cached < d.budget) read: {
+                const whole: []const u8 = if (work == 0) "" else if (d.bodies.get(p.path)) |b| b else if (reachable and room and d.cached < d.budget) read: {
                     const t = d.body(arena, p) catch |err| break :read err;
                     if (d.bodies.get(p.path) == null) room = false;
                     break :read t;
@@ -251,12 +268,13 @@ pub fn Docs(comptime Source: type) type {
                         break :blk "";
                     },
                 } else "";
+                const text = if (whole.len *| words.len <= work) whole else "";
+                work -= text.len * words.len;
                 var lines: std.ArrayList([]const u8) = .empty;
                 var it = std.mem.splitScalar(u8, text, '\n');
                 while (it.next()) |line| {
                     var found: usize = 0;
-                    var words = std.mem.tokenizeAny(u8, query, " \t");
-                    while (words.next()) |word| found += count(line, word);
+                    for (words) |word| found += count(line, word);
                     if (found == 0) continue;
                     score += @floatFromInt(found);
                     if (lines.items.len < 3) try lines.append(arena, cut(std.mem.trim(u8, line, " \t\r"), 200));
@@ -534,6 +552,23 @@ test "what was read is kept for a quarter of an hour, then read again" {
     fake.now = ttl_ms;
     _ = try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}");
     try testing.expectEqual(4, fake.gets);
+}
+
+test "a search's query is bounded, and its scan of page text within a work budget: past it, titles alone" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: Fake = .{ .files = &files };
+    var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
+    defer d.deinit();
+    const long = try arena.allocator().alloc(u8, max_query + 1);
+    @memset(long, 'a');
+    try testing.expect((try call(&d, arena.allocator(), "search_docs", try std.fmt.allocPrint(arena.allocator(), "{{\"query\":\"{s}\"}}", .{long}))).err);
+    try testing.expect((try call(&d, arena.allocator(), "search_docs", "{\"query\":\"a b c d e f g h i\"}")).err);
+    // No work left: nothing is read, only titles match.
+    d.search_work = 0;
+    const Hit = struct { path: []const u8, lines: []const []const u8 };
+    const got = try std.json.parseFromSliceLeaky([]const Hit, arena.allocator(), (try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}")).text, .{ .ignore_unknown_fields = true });
+    for (got) |h| try testing.expectEqual(0, h.lines.len);
 }
 
 test "a page past the cache's budget is read for its call alone, not kept" {
