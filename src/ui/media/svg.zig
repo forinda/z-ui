@@ -783,7 +783,8 @@ const Walker = struct {
             var box = itemsBounds(contentOf(w.items.items[start + 1 ..]));
             // The element's box in its own user space: what masks' and
             // filters' objectBoundingBox units are of.
-            const own_box: ?Box = if (shape) boundsOf(segs) else if (box) |b| userBox(b, t) else null;
+            // Its geometry, not cut by clips nor grown by filters inside.
+            const own_box: ?Box = if (shape) boundsOf(segs) else if (geometryBounds(contentOf(w.items.items[start + 1 ..]))) |b| userBox(b, t) else null;
             // A filter's region is all it may draw in, past what it draws.
             if (filter_node) |fi| box = if (own_box) |ob| if (w.regionOf(w.x.node(fi), "filterUnits", ob)) |r| docBox(r, t) else null else null;
             if (mask) |mi| if (box) |b| {
@@ -1499,6 +1500,39 @@ fn userBox(b: Box, t: Transform) ?Box {
 }
 
 /// The box around what `items` draw, in user space.
+/// The shapes' bounds in `items`, masks' left out: geometry, as an
+/// object bounding box is (SVG 2 §8.10), whatever clips or filters do.
+fn geometryBounds(items: []const Item) ?Box {
+    var box: ?Box = null;
+    // Per open group: whether its mask's items are being read.
+    // Nesting is far shallower (`max_groups` open); deeper ones untracked.
+    var in_mask: [64]bool = undefined;
+    var depth: usize = 0;
+    var masked: usize = 0; // open groups reading their mask
+    for (items) |it| switch (it) {
+        .group => |g| {
+            if (depth < in_mask.len) {
+                in_mask[depth] = g.mask;
+                if (g.mask) masked += 1;
+            }
+            depth += 1;
+        },
+        .end_mask => if (depth > 0 and depth <= in_mask.len and in_mask[depth - 1]) {
+            in_mask[depth - 1] = false;
+            masked -= 1;
+        },
+        .end => if (depth > 0) {
+            depth -= 1;
+            if (depth < in_mask.len and in_mask[depth]) masked -= 1;
+        },
+        .shape => |p| if (masked == 0) if (path.bounds(p)) |b| {
+            const r: Box = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+            box = if (box) |x| join(x, r) else r;
+        },
+    };
+    return box;
+}
+
 /// A group's items past its mask's (up to its `end_mask`), if it has one.
 fn contentOf(items: []const Item) []const Item {
     var depth: usize = 0;
@@ -3025,6 +3059,15 @@ test "a child's mask doesn't widen its parent's box: a group counts as its own b
     const outer = doc.items[0].group;
     // The rect's box, out to whole pixels; not the mask's 100.
     try testing.expect(outer.box.w < 10 and outer.box.h < 10);
+}
+
+test "an ancestor's object bounding box is its content's geometry, not cut by a child's clip" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><clipPath id="c"><rect width="2" height="2"/></clipPath><filter id="f"><feOffset dx="0"/></filter><g filter="url(#f)"><g clip-path="url(#c)"><rect width="10" height="10"/></g></g></svg>
+    , .{});
+    defer doc.deinit();
+    // The filter's region, 120% of the 10 × 10 box, not of the 2 × 2 clip.
+    try testing.expect(doc.items[0].group.box.w >= 12);
 }
 
 test "a blur of one axis on a turned element blurs along the axis it turned to" {
