@@ -3325,6 +3325,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         while (ui.pending.pop()) |e| if (!isInput(e)) kept.push(e);
         ui.pending = kept;
         ui.touches.cancel(&ui.pending);
+        // A press held lets go: its release won't come through (no click).
+        if (ui.input.active != .none) {
+            ui.input.active = .none;
+            loop.touch();
+        }
         if (ui.pending.len > 0) loop.touch();
     }
     const queued = ui.pending.len;
@@ -7820,6 +7825,29 @@ test "a fling going on when a modal dialog opens over its window stops there" {
     try testing.expectEqual(at_open, app.scrolls);
     // The finger's pointer left, as a fling that ends leaves.
     try testing.expectEqual(1, app.leaves);
+}
+
+test "a press held as a modal dialog opens over its window lets go: its release can't come" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(ui.input.active != .none);
+    _ = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = true });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 1, .y = 1 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(Id.none, ui.input.active);
+    try testing.expectEqual(0, app.clicks[0]);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
