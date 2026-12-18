@@ -219,9 +219,11 @@ fn decodeAt(gpa: std.mem.Allocator, dib: []const u8, pixels_at: ?usize, opts: Op
     switch (h.comp) {
         compression.rle8, compression.rle4 => rle(data, h.comp == compression.rle4, w, ht, palette[0..pal_len], out),
         else => {
+            var rows: usize = 0;
             for (0..ht) |row| {
                 const at = row * stride;
                 if (at + stride > data.len) break;
+                rows += 1;
                 const src = data[at..][0..stride];
                 const y = if (h.top_down) row else ht - 1 - row;
                 const dst = out[y * w ..][0..w];
@@ -245,9 +247,11 @@ fn decodeAt(gpa: std.mem.Allocator, dib: []const u8, pixels_at: ?usize, opts: Op
                     else => unreachable,
                 }
             }
-            // Alpha that is 0 everywhere is no alpha.
-            if (h.masks[3] != 0 and !uses_alpha) for (out) |*p| {
-                p.* |= 0xff000000;
+            // Alpha that is 0 everywhere is no alpha: in the rows there
+            // are (those a short file lacks stay transparent).
+            if (h.masks[3] != 0 and !uses_alpha) for (0..rows) |row| {
+                const y = if (h.top_down) row else ht - 1 - row;
+                for (out[y * w ..][0..w]) |*p| p.* |= 0xff000000;
             };
         },
     }
@@ -319,7 +323,7 @@ fn rle(data: []const u8, four: bool, w: usize, ht: usize, palette: []const u32, 
             },
             else => {
                 // Absolute: `v` indices as they are, padded to 2 bytes.
-                const bytes: usize = if (four) (v + 1) / 2 else v;
+                const bytes: usize = if (four) (@as(usize, v) + 1) / 2 else v;
                 if (i + bytes > data.len) return;
                 for (0..v) |k| {
                     const b = data[i + if (four) k / 2 else k];
@@ -629,6 +633,33 @@ test "embedded profiles: only when the header says so, and only inside the heade
     std.mem.writeInt(u32, v5[56..60], 0x4d424544, .little);
     std.mem.writeInt(u32, v5[112..116], 1 << 20, .little);
     try testing.expectEqual(plain, (try decode(a, try file(a, v5, "", rows), .{})).pixels[0]);
+}
+
+test "an RLE4 absolute run of 255 pixels, the longest, decodes without overflow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hb: [124]u8 = undefined;
+    const pal = "\x00\x00\xff\x00" ++ "\x00\xff\x00\x00";
+    const R = pix(.{ 255, 0, 0, 255 });
+    const G = pix(.{ 0, 255, 0, 255 });
+    // 255 indices in 128 bytes (0 1 0 1 ... 0), already even: no pad.
+    const run = try a.alloc(u8, 132);
+    @memset(run, 0x01);
+    @memcpy(run[0..2], "\x00\xff");
+    @memcpy(run[130..], "\x00\x01");
+    const img = try decode(a, try file(a, info(&hb, 40, 255, 1, 4, 2, 2), pal, run), .{});
+    for (img.pixels, 0..) |p, x| try testing.expectEqual(if (x % 2 == 0) R else G, p);
+}
+
+test "a 32-bit file cut short: the rows it lacks stay transparent though its alpha is all 0" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hb: [124]u8 = undefined;
+    // 1×2, bottom up, one row given: blue with alpha 0.
+    const img = try decode(a, try file(a, info(&hb, 40, 1, 2, 32, 0, 0), "", "\xff\x00\x00\x00"), .{});
+    try testing.expectEqualSlices(u32, &.{ 0, pix(.{ 0, 0, 255, 255 }) }, img.pixels);
 }
 
 test "RLE: past the palette, a jump across and up, an odd RLE4 absolute run, the end of the bitmap, top-down RLE8" {
