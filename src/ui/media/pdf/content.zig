@@ -858,12 +858,15 @@ const Interp = struct {
             it.cur = cur;
             it.clip_rule = clip_rule;
         }
-        it.drawForm(g.stream, if (gref == .ref) gref.ref.num else null, res) catch |e| {
+        const ran = it.drawForm(g.stream, if (gref == .ref) gref.ref.num else null, res) catch |e| {
             it.out = out;
             return e;
         };
         while (it.saved.items.len > floor) try it.restore(floor);
         it.out = out;
+        // Its form refused (nested too deep, unreadable): no mask, not an
+        // empty one (which would hide all it masks).
+        if (!ran) return;
         var depth_c: usize = 0;
         var depth_g: usize = 0;
         var max_c: usize = 0;
@@ -921,25 +924,25 @@ const Interp = struct {
         const key: ?u32 = if (ref == .ref) ref.ref.num else null;
         if (std.mem.eql(u8, sub.name, "Image")) return it.drawImage(o.stream, res, key);
         if (!std.mem.eql(u8, sub.name, "Form")) return;
-        return it.drawForm(o.stream, key, res);
+        _ = try it.drawForm(o.stream, key, res);
     }
 
     /// Runs form `s` (`key`, its object number, keeps it decoded for the
     /// page), with `res` as the resources it falls back on.
-    fn drawForm(it: *Interp, s: syntax.Stream, key: ?u32, res: Dict) IErr!void {
-        if (it.forms >= it.limits.max_forms) return;
+    fn drawForm(it: *Interp, s: syntax.Stream, key: ?u32, res: Dict) IErr!bool {
+        if (it.forms >= it.limits.max_forms) return false;
         const o: Object = .{ .stream = s };
         // Decoded once a page, however often it's drawn.
         const data = (if (key) |k| it.form_data.get(k) else null) orelse decoded: {
             const d = (it.file.decode(it.a, o.stream, 64 << 20) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return,
+                else => return false,
             }).data;
             if (key) |k| try it.form_data.put(it.a, k, d);
             break :decoded d;
         };
         const floor = it.saved.items.len;
-        if (!try it.save()) return;
+        if (!try it.save()) return false;
         const m = try matrixOf(it.file, o.stream.dict.get("Matrix")) orelse Transform.identity;
         it.gs.ctm = m.then(it.gs.ctm);
         const base = it.base;
@@ -989,6 +992,7 @@ const Interp = struct {
         // Restore what the form left saved, then the state from before it.
         while (it.saved.items.len > floor) try it.restore(floor);
         it.base = base;
+        return true;
     }
 
     /// Draws image `s`; `key`, its object number, keeps it decoded for
@@ -1472,9 +1476,9 @@ pub fn runWith(file: *File, cache: *Cache, a: std.mem.Allocator, resources: Dict
     for (forms) |form| {
         it.saved.clearRetainingCapacity();
         it.gs = .{ .ctm = form.ctm.then(ctm) };
-        it.drawForm(form.stream, null, resources) catch |e| switch (e) {
+        _ = it.drawForm(form.stream, null, resources) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {},
+            else => false,
         };
         it.closeTo(0) catch return error.OutOfMemory;
     }
@@ -1745,6 +1749,16 @@ test "an image faded under a soft mask too deep to nest keeps its opacity" {
     const g = out.items.items[0].group;
     try testing.expectEqual(128, g.opacity);
     try testing.expectEqual(DrawList.Mask.none, g.mask);
+}
+
+test "a soft mask whose form can't run (forms nested too deep) isn't installed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRunWith(&arena, "/S gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_forms = 0 });
+    try expectTags(&.{.shape}, out);
 }
 
 test "ExtGState: alpha and line width" {
