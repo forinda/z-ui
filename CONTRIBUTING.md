@@ -3,8 +3,8 @@
 Thanks for helping. z-ui is a young project built from scratch on purpose: the point is to understand every layer,
 from the Wayland socket to the font rasterizer. The most useful contributions right now are stories from the
 [milestones](https://github.com/forinda/z-ui/milestones), bug reports with a small reproduction, and feedback on the
-design on the website: [Design](https://forinda.github.io/z-ui-website/design). All docs live there
-([Writing docs](https://forinda.github.io/z-ui-website/guide/writing-docs)).
+design on the website: [Design](https://zui.forinda.org/design). All docs live there
+([Writing docs](https://zui.forinda.org/guide/writing-docs)).
 
 ## Before you start
 
@@ -36,7 +36,7 @@ zig fmt src tools examples test build.zig
 | `src/ui/core/` | frame loop: per-frame arena, draw list, render, present |
 | `tools/` | generators for Unicode tables |
 | `examples/` | small apps on zui, built and tested with everything else |
-| `docs/` | `README.md`: points to the website (https://forinda.github.io/z-ui-website/), where design, roadmap, features and the how-it-works notes live |
+| `docs/` | `README.md`: points to the website (https://zui.forinda.org/), where design, roadmap, features and the how-it-works notes live |
 
 [AGENTS.md](AGENTS.md) has the full layout and the rules the code follows. They apply to people as much as to AI tools.
 

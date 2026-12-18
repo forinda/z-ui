@@ -5,17 +5,23 @@
 //!
 //! Spec: ISO 32000-1 (PDF 1.7), 8.6 Colour spaces.
 //!
-//! ponytail: ICC profiles aren't applied: an ICCBased space is read as
-//! the device space with its number of components, CalGray and CalRGB as
-//! DeviceGray and DeviceRGB, and CMYK is converted naively (no profile).
-//! Lab uses its white point without chromatic adaptation.
+//! An ICCBased space's profile, when `icc` reads it (matrix/TRC RGB or
+//! gray), makes its colors sRGB.
+//!
+//! ponytail: other ICC profiles (CMYK, LUT ones) aren't applied: such an
+//! ICCBased space is read as its Alternate or the device space with its
+//! number of components; CalGray and CalRGB as DeviceGray and DeviceRGB,
+//! and CMYK is converted naively (no profile). Lab uses its white point
+//! without chromatic adaptation.
 
 const std = @import("std");
 const File = @import("File.zig");
 const syntax = @import("syntax.zig");
 const function = @import("function.zig");
+const icc = @import("../icc.zig");
 const Color = @import("../../render/color.zig").Color;
 const test_pdf = @import("test_pdf.zig");
+const test_icc = @import("../test_icc.zig");
 const testing = std.testing;
 
 /// A color space.
@@ -33,12 +39,15 @@ pub const Space = union(enum) {
     tinted: struct { n: u8, alt: *const Space, tint: function.Function },
     /// Paint with a pattern: `base` colors an uncolored tiling pattern.
     pattern: ?*const Space,
+    /// An ICCBased space with a profile `icc` applies (gray or RGB).
+    profiled: *const icc.Transform,
 
     /// How many components a color in this space has.
     pub fn components(s: Space) usize {
         return switch (s) {
             .gray, .indexed => 1,
             .rgb, .lab => 3,
+            .profiled => |t| if (t.gray) 1 else 3,
             .cmyk => 4,
             .tinted => |t| t.n,
             .pattern => |b| if (b) |x| x.components() else 0,
@@ -87,6 +96,10 @@ pub const Space = union(enum) {
                 return t.alt.color(out[0..t.alt.components()]);
             },
             .pattern => |b| if (b) |x| x.color(c) else rgbColor(0, 0, 0),
+            .profiled => |t| {
+                const o = t.mapFloat(v[0..if (t.gray) 1 else 3]);
+                return .{ .r = o[0], .g = o[1], .b = o[2] };
+            },
         };
     }
 };
@@ -186,6 +199,9 @@ fn parseDepth(file: *File, a: std.mem.Allocator, o_in: syntax.Object, resources:
     if (eql(name, &.{"ICCBased"})) {
         if (args.len == 0) return null;
         const d = try file.dictOf(args[0]) orelse return null;
+        const n_icc = (try file.resolve(d.get("N") orelse .null)).number() orelse 3;
+        if (args[0] == .ref and (n_icc == 1 or n_icc == 3)) if (try profileOf(file, args[0].ref)) |t|
+            if (t.gray == (n_icc == 1)) return .{ .profiled = t };
         if (d.get("Alternate")) |alt| if (try parseDepth(file, a, alt, resources, depth + 1)) |s| return s;
         const n = (try file.resolve(d.get("N") orelse .null)).number() orelse 3;
         return if (n == 1) .gray else if (n == 4) .cmyk else .rgb;
@@ -227,6 +243,36 @@ fn parseDepth(file: *File, a: std.mem.Allocator, o_in: syntax.Object, resources:
     return null;
 }
 
+/// The most profiles a file has made (more are read as their device
+/// space).
+const max_profiles = 64;
+
+/// The transform of the ICC profile in stream object `ref`, made once a
+/// file and kept in its memory (charged to its budget); null when it
+/// doesn't read or there's no room.
+fn profileOf(file: *File, ref: syntax.Ref) File.Error!?*const icc.Transform {
+    if (file.profiles.get(ref.num)) |t| return t;
+    if (file.profiles.count() >= max_profiles) return null;
+    const t: ?*const icc.Transform = made: {
+        const st = switch (try file.resolve(.{ .ref = ref })) {
+            .stream => |st| st,
+            else => break :made null,
+        };
+        const data = (file.decode(file.a, st, icc.max_profile) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => break :made null,
+        }).data;
+        const p = icc.parse(data) catch break :made null;
+        if (file.kept_left < @sizeOf(icc.Transform)) break :made null;
+        file.kept_left -= @sizeOf(icc.Transform);
+        const x = try file.a.create(icc.Transform);
+        x.* = .init(p);
+        break :made x;
+    };
+    try file.profiles.put(file.a, ref.num, t);
+    return t;
+}
+
 /// Most components a color has (DeviceN's limit).
 pub const max_components = function.max_io;
 
@@ -262,6 +308,43 @@ test "device spaces, and ICCBased and Cal spaces read as them" {
     try testing.expectEqual(1, (try spaceOf(file, "[/CalGray << /WhitePoint [1 1 1] >>]", null)).?.components());
     try testing.expectEqual(.pattern, std.meta.activeTag((try spaceOf(file, "/Pattern", null)).?));
     try testing.expectEqual(null, try spaceOf(file, "/Nonsense", null));
+}
+
+/// An object of `prof` as an ICCBased stream with `/N n`.
+fn iccObject(a: std.mem.Allocator, prof: []const u8, n: u8, extra: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "<< /N {d} {s} /Length {d} >>\nstream\n{s}\nendstream", .{ n, extra, prof.len, prof });
+}
+
+test "ICCBased: a matrix/TRC profile makes the colors sRGB, as lcms does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [1024]u8 = undefined;
+    const adobe = test_icc.adobeRgb(&buf);
+    var gbuf: [1024]u8 = undefined;
+    const file = try testFile(&arena, &.{
+        try iccObject(a, adobe, 3, "/Alternate /DeviceGray"),
+        try iccObject(a, test_icc.gray(&gbuf, 1.0), 1, ""),
+        try iccObject(a, adobe, 1, ""),
+    });
+    const rgb = (try spaceOf(file, "[/ICCBased 2 0 R]", null)).?;
+    try testing.expectEqual(3, rgb.components());
+    for (test_icc.adobe_rgb_expected) |e| {
+        var c: [3]f32 = undefined;
+        for (&c, e[0]) |*x, v| x.* = @as(f32, @floatFromInt(v)) / 255;
+        const got = rgb.color(&c);
+        for (e[1], [3]u8{ got.r, got.g, got.b }) |w, g| try testing.expect(@abs(@as(i16, w) - g) <= 1);
+    }
+    // A gray profile: linear gray.
+    const gray = (try spaceOf(file, "[/ICCBased 3 0 R]", null)).?;
+    try testing.expectEqual(1, gray.components());
+    try expectColor(.{ 188, 188, 188 }, gray.color(&.{0.5}));
+    // A profile not of N's components: by N, as before.
+    try expectColor(.{ 128, 128, 128 }, (try spaceOf(file, "[/ICCBased 4 0 R]", null)).?.color(&.{0.5}));
+    // In a palette too.
+    const idx = (try spaceOf(file, "[/Indexed [/ICCBased 2 0 R] 0 <c8641e>]", null)).?;
+    const got = idx.color(&.{0});
+    try testing.expect(@abs(@as(i16, 227) - got.r) <= 1 and @abs(@as(i16, 13) - got.b) <= 1);
 }
 
 test "indexed, separation and DeviceN: through a palette or a tint function" {

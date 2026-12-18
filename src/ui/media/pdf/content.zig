@@ -20,8 +20,10 @@
 //! ponytail: tiling patterns fill with a flat gray; shadings other than
 //! axial and radial fill with their middle color; a radial shading's
 //! start circle is a point; clipping text render modes (4–7) don't clip;
-//! blend modes and soft masks in ExtGState are ignored; a group nesting
-//! deeper than the renderer allows (`max_groups`) draws unclipped.
+//! a group nesting deeper than the renderer allows (`max_groups`) draws
+//! unclipped, and a blend mode or soft mask that would go past it draws
+//! as normal, unmasked; a soft mask's transfer function (TR) is ignored
+//! and its backdrop (BC) read only as gray or RGB.
 
 const std = @import("std");
 const File = @import("File.zig");
@@ -33,6 +35,7 @@ const image = @import("image.zig");
 const cmap = @import("cmap.zig");
 const path = @import("../../render/path.zig");
 const Color = @import("../../render/color.zig").Color;
+const DrawList = @import("../../render/DrawList.zig");
 const test_pdf = @import("test_pdf.zig");
 const testing = std.testing;
 
@@ -52,8 +55,11 @@ pub const Item = union(enum) {
     clip: Box,
     end_clip,
     /// What follows, up to the matching `end_group`, is drawn as a group
-    /// (within `box`) put back through `clip` at `opacity`.
-    group: struct { box: Box, clip: ?path.Path, opacity: u8 = 255 },
+    /// (within `box`) put back through `clip` at `opacity`, blended with
+    /// what's beneath by `blend`. With a `mask`, the items up to `end_mask`
+    /// are the mask (8.4.5, 11.6.5 soft masks), the rest the group.
+    group: struct { box: Box, clip: ?path.Path, opacity: u8 = 255, mask: DrawList.Mask = .none, blend: DrawList.Blend = .normal },
+    end_mask,
     end_group,
     /// An image: `transform` maps the unit square to page space, the
     /// image's first row along y = 1.
@@ -128,11 +134,27 @@ const GState = struct {
     stroke: Ink = .{},
     line: path.Stroke = .{},
     text: TextState = .{},
+    /// ExtGState's BM and SMask: each object painted is blended, or
+    /// masked, with what's beneath (11.3.5, 11.6.5.2).
+    blend: DrawList.Blend = .normal,
+    smask: ?*const SoftMask = null,
     /// How many clips and groups were open when it was saved.
     opened: usize = 0,
 };
 
 const Opened = enum { clip, group };
+
+/// A soft mask's items, drawn once when the graphics state set it (in
+/// page space), put under each object it masks; how deep its clips and
+/// groups nest.
+const SoftMask = struct {
+    items: []const Item,
+    kind: DrawList.Mask,
+    clips: usize,
+    groups: usize,
+    /// A luminosity mask's backdrop (BC), under its items.
+    backdrop: ?Color = null,
+};
 const GlyphKey = struct { font: usize, glyph: u16 };
 
 /// Fonts and glyph outlines, kept from page to page: they live in the
@@ -242,6 +264,9 @@ const Interp = struct {
     images: std.AutoHashMapUnmanaged(u32, ?image.Image) = .empty,
     /// Content bytes read so far (`Limits.max_scan`).
     scanned: usize = 0,
+    /// The opacity of the next blended or masked object's group (an
+    /// image's fill alpha: shapes carry theirs in their paint).
+    blend_opacity: u8 = 255,
 
     /// Adds a clip or group and notes it open; false if items ran out,
     /// so nothing will close it.
@@ -257,11 +282,69 @@ const Interp = struct {
     }
 
     fn add(it: *Interp, item: Item) IErr!void {
+        if ((item == .shape or item == .image) and (it.gs.blend != .normal or it.gs.smask != null)) return it.addBlended(item);
         if (it.out.items.items.len >= it.limits.max_items) {
             it.full = true;
             return;
         }
         try it.out.items.append(it.a, item);
+    }
+
+    /// Whether a group with the graphics state's soft mask fits within
+    /// the renderer's nesting.
+    fn maskFits(it: *Interp) bool {
+        const m = it.gs.smask;
+        const clips = if (m) |sm| sm.clips else 0;
+        const groups = if (m) |sm| sm.groups else 0;
+        return it.groups + 1 + groups <= it.limits.max_groups and it.opened.items.len + 1 + clips <= it.limits.max_clips;
+    }
+
+    /// After a group's start: the soft mask's items, then `end_mask`.
+    fn maskItems(it: *Interp, box: Box) IErr!void {
+        const m = it.gs.smask orelse return;
+        try it.out.items.ensureUnusedCapacity(it.a, m.items.len + 2);
+        if (m.backdrop) |bc| if (bc.a != 0) {
+            const rect = try it.a.dupe(path.Segment, &.{ .{ .move = .{ .x = box.x, .y = box.y } }, .{ .line = .{ .x = box.x + box.w, .y = box.y } }, .{ .line = .{ .x = box.x + box.w, .y = box.y + box.h } }, .{ .line = .{ .x = box.x, .y = box.y + box.h } }, .close });
+            it.out.items.appendAssumeCapacity(.{ .shape = .{ .segments = rect, .paint = .{ .solid = bc } } });
+        };
+        it.out.items.appendSliceAssumeCapacity(m.items);
+        it.out.items.appendAssumeCapacity(.end_mask);
+    }
+
+    /// One object blended or masked by the graphics state: a group of
+    /// its own (a later object is blended with this one as painted).
+    fn addBlended(it: *Interp, item: Item) IErr!void {
+        const box: Box = switch (item) {
+            .shape => |sh| if (path.bounds(sh)) |r| .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h } else return,
+            .image => |img| bounds(&.{ img.transform.apply(.{ .x = 0, .y = 0 }), img.transform.apply(.{ .x = 1, .y = 0 }), img.transform.apply(.{ .x = 1, .y = 1 }), img.transform.apply(.{ .x = 0, .y = 1 }) }),
+            else => unreachable,
+        };
+        if (!it.maskFits()) {
+            // Drawn plain, but an image's opacity kept when a group of
+            // it alone fits (a shape's is in its paint).
+            const g = it.gs;
+            const op = it.blend_opacity;
+            it.gs.blend = .normal;
+            it.gs.smask = null;
+            it.blend_opacity = 255;
+            defer {
+                it.gs = g;
+                it.blend_opacity = op;
+            }
+            const fade = op < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips and it.out.items.items.len + 3 <= it.limits.max_items;
+            if (fade) try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = op } });
+            try it.add(item);
+            if (fade) try it.out.items.append(it.a, .end_group);
+            return;
+        }
+        const masked = if (it.gs.smask) |m| m.items.len + 3 else 0;
+        if (it.out.items.items.len + 3 + masked > it.limits.max_items) {
+            it.full = true;
+            return;
+        }
+        try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = it.blend_opacity, .mask = if (it.gs.smask) |m| m.kind else .none, .blend = it.gs.blend } });
+        try it.maskItems(box);
+        try it.out.items.appendSlice(it.a, &.{ item, .end_group });
     }
 
     /// The last `n` operands as numbers, or null.
@@ -714,6 +797,8 @@ const Interp = struct {
         if (try n(it.file, d.get("ML"))) |v| it.gs.line.miter_limit = v;
         if (try n(it.file, d.get("CA"))) |v| it.gs.stroke.alpha = v;
         if (try n(it.file, d.get("ca"))) |v| it.gs.fill.alpha = v;
+        if (d.get("BM")) |bm| it.gs.blend = try blendOf(it.file, bm);
+        if (d.get("SMask")) |sm| try it.softMask(sm, res);
         const dash = try it.file.resolve(d.get("D") orelse .null);
         if (dash == .array and dash.array.len == 2) {
             const arr = try it.file.resolve(dash.array[0]);
@@ -738,6 +823,88 @@ const Interp = struct {
         };
     }
 
+    /// SMask: None, or a dictionary whose form `G` is drawn now, in the
+    /// current CTM, from an initial graphics state (11.6.5.2).
+    fn softMask(it: *Interp, o: Object, res: Dict) IErr!void {
+        const sm = try it.file.resolve(o);
+        if (sm == .name) {
+            if (std.mem.eql(u8, sm.name, "None")) it.gs.smask = null;
+            return;
+        }
+        const d = try it.file.dictOf(sm) orelse return;
+        const kind_name = try it.file.resolve(d.get("S") orelse .null);
+        if (kind_name != .name) return;
+        const kind: DrawList.Mask = if (std.mem.eql(u8, kind_name.name, "Alpha")) .alpha else if (std.mem.eql(u8, kind_name.name, "Luminosity")) .luminance else return;
+        const gref = d.get("G") orelse return;
+        const g = try it.file.resolve(gref);
+        if (g != .stream) return;
+        var mo: Output = .{};
+        const out = it.out;
+        const floor = it.saved.items.len;
+        if (!try it.save()) return;
+        it.gs = .{ .ctm = it.gs.ctm, .line = .{ .width = 1 } };
+        it.out = &mo;
+        // The path under construction isn't the mask's: kept aside.
+        const segs = it.segs;
+        const start = it.start;
+        const cur = it.cur;
+        const clip_rule = it.clip_rule;
+        it.segs = .empty;
+        it.cur = null;
+        it.clip_rule = null;
+        defer {
+            it.segs = segs;
+            it.start = start;
+            it.cur = cur;
+            it.clip_rule = clip_rule;
+        }
+        const ran = it.drawForm(g.stream, if (gref == .ref) gref.ref.num else null, res) catch |e| {
+            it.out = out;
+            return e;
+        };
+        while (it.saved.items.len > floor) try it.restore(floor);
+        it.out = out;
+        // Its form refused (nested too deep, unreadable): no mask, not an
+        // empty one (which would hide all it masks).
+        if (!ran) return;
+        var depth_c: usize = 0;
+        var depth_g: usize = 0;
+        var max_c: usize = 0;
+        var max_g: usize = 0;
+        for (mo.items.items) |item| switch (item) {
+            .clip, .group => {
+                depth_c += 1;
+                if (item == .group) depth_g += 1;
+                max_c = @max(max_c, depth_c);
+                max_g = @max(max_g, depth_g);
+            },
+            .end_clip => depth_c -|= 1,
+            .end_group => {
+                depth_c -|= 1;
+                depth_g -|= 1;
+            },
+            else => {},
+        };
+        var backdrop: ?Color = null;
+        if (kind == .luminance) if (try it.file.resolve(d.get("BC") orelse .null) == .array) {
+            const bc = (try it.file.resolve(d.get("BC").?)).array;
+            var v: [3]f32 = undefined;
+            for (bc[0..@min(bc.len, 3)], 0..) |x, i| {
+                const f = (try it.file.resolve(x)).number() orelse 0;
+                v[i] = if (std.math.isFinite(f)) @floatCast(std.math.clamp(f, 0, 1)) else 0;
+            }
+            const space: colorspace.Space = switch (bc.len) {
+                1 => .gray,
+                3 => .rgb,
+                else => .gray,
+            };
+            if (bc.len == 1 or bc.len == 3) backdrop = space.color(v[0..bc.len]);
+        };
+        const m = try it.a.create(SoftMask);
+        m.* = .{ .items = mo.items.items, .kind = kind, .clips = max_c, .groups = max_g, .backdrop = backdrop };
+        it.gs.smask = m;
+    }
+
     fn setDash(it: *Interp, arr: []const Object, phase: f64) IErr!void {
         const dashes = try it.a.alloc(f32, @min(arr.len, 32));
         for (dashes, arr[0..dashes.len]) |*x, e| {
@@ -756,18 +923,29 @@ const Interp = struct {
         if (sub != .name) return;
         const key: ?u32 = if (ref == .ref) ref.ref.num else null;
         if (std.mem.eql(u8, sub.name, "Image")) return it.drawImage(o.stream, res, key);
-        if (!std.mem.eql(u8, sub.name, "Form") or it.forms >= it.limits.max_forms) return;
+        if (!std.mem.eql(u8, sub.name, "Form")) return;
+        _ = try it.drawForm(o.stream, key, res);
+    }
+
+    /// Runs form `s` (`key`, its object number, keeps it decoded for the
+    /// page), with `res` as the resources it falls back on.
+    fn drawForm(it: *Interp, s: syntax.Stream, key: ?u32, res: Dict) IErr!bool {
+        if (it.forms >= it.limits.max_forms) return false;
+        const o: Object = .{ .stream = s };
         // Decoded once a page, however often it's drawn.
         const data = (if (key) |k| it.form_data.get(k) else null) orelse decoded: {
             const d = (it.file.decode(it.a, o.stream, 64 << 20) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return,
+                else => return false,
             }).data;
             if (key) |k| try it.form_data.put(it.a, k, d);
             break :decoded d;
         };
+        // Past the scan budget it wouldn't run: refused, as `exec` would
+        // leave it.
+        if (it.scanned +| data.len > it.limits.max_scan) return false;
         const floor = it.saved.items.len;
-        if (!try it.save()) return;
+        if (!try it.save()) return false;
         const m = try matrixOf(it.file, o.stream.dict.get("Matrix")) orelse Transform.identity;
         it.gs.ctm = m.then(it.gs.ctm);
         const base = it.base;
@@ -787,7 +965,8 @@ const Interp = struct {
         // in effect, which inside starts again at 1.
         const grouped = try isTransparencyGroup(it.file, o.stream.dict);
         const alpha: u8 = @intFromFloat(@round(std.math.clamp(it.gs.fill.alpha, 0, 1) * 255));
-        if (grouped and alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips) {
+        const effects = alpha < 255 or it.gs.blend != .normal or it.gs.smask != null;
+        if (grouped and effects and it.maskFits() and it.out.items.items.len + 2 + (if (it.gs.smask) |sm| sm.items.len + 1 else 0) <= it.limits.max_items) {
             const bb = try it.file.rect(o.stream.dict.get("BBox")) orelse [4]f64{ -1e5, -1e5, 1e5, 1e5 };
             const t = it.gs.ctm;
             const x0: f32 = @floatCast(bb[0]);
@@ -795,9 +974,13 @@ const Interp = struct {
             const x1: f32 = @floatCast(bb[2]);
             const y1: f32 = @floatCast(bb[3]);
             const corners = [4]Point{ t.apply(.{ .x = x0, .y = y0 }), t.apply(.{ .x = x1, .y = y0 }), t.apply(.{ .x = x1, .y = y1 }), t.apply(.{ .x = x0, .y = y1 }) };
-            if (try it.open(.{ .group = .{ .box = bounds(&corners), .clip = null, .opacity = alpha } }, .group)) {
+            const box = bounds(&corners);
+            if (try it.open(.{ .group = .{ .box = box, .clip = null, .opacity = alpha, .mask = if (it.gs.smask) |sm| sm.kind else .none, .blend = it.gs.blend } }, .group)) {
+                try it.maskItems(box);
                 it.gs.fill.alpha = 1;
                 it.gs.stroke.alpha = 1;
+                it.gs.blend = .normal;
+                it.gs.smask = null;
             }
         } else if (grouped) {
             // ponytail: past the group limit the alpha goes to each shape.
@@ -812,6 +995,7 @@ const Interp = struct {
         // Restore what the form left saved, then the state from before it.
         while (it.saved.items.len > floor) try it.restore(floor);
         it.base = base;
+        return true;
     }
 
     /// Draws image `s`; `key`, its object number, keeps it decoded for
@@ -830,7 +1014,12 @@ const Interp = struct {
         } orelse return;
         const t = it.gs.ctm;
         const alpha: u8 = @intFromFloat(@round(std.math.clamp(it.gs.fill.alpha, 0, 1) * 255));
-        var faded = alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips;
+        // Blended or masked: its group takes the opacity too, so the
+        // blend sees the page, not a faded layer of its own.
+        const blended = it.gs.blend != .normal or it.gs.smask != null;
+        it.blend_opacity = if (blended) alpha else 255;
+        defer it.blend_opacity = 255;
+        var faded = !blended and alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips;
         if (faded) {
             const corners = [4]Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
             const before = it.out.items.items.len;
@@ -1185,6 +1374,30 @@ const Interp = struct {
     }
 };
 
+/// A blend mode: a name, or an array of names of which the first known
+/// one counts (11.6.3); unknown ones are Normal.
+fn blendOf(file: *File, o: Object) IErr!DrawList.Blend {
+    const v = try file.resolve(o);
+    const names: []const Object = switch (v) {
+        .name => &.{v},
+        .array => |arr| arr,
+        else => return .normal,
+    };
+    for (names) |x| {
+        const n = try file.resolve(x);
+        if (n != .name) continue;
+        const pdf_names = [_]struct { []const u8, DrawList.Blend }{
+            .{ "Normal", .normal },         .{ "Compatible", .normal },    .{ "Multiply", .multiply },     .{ "Screen", .screen },
+            .{ "Overlay", .overlay },       .{ "Darken", .darken },        .{ "Lighten", .lighten },       .{ "ColorDodge", .color_dodge },
+            .{ "ColorBurn", .color_burn },  .{ "HardLight", .hard_light }, .{ "SoftLight", .soft_light },  .{ "Difference", .difference },
+            .{ "Exclusion", .exclusion },   .{ "Hue", .hue },              .{ "Saturation", .saturation }, .{ "Color", .color },
+            .{ "Luminosity", .luminosity },
+        };
+        for (pdf_names) |pn| if (std.mem.eql(u8, pn[0], n.name)) return pn[1];
+    }
+    return .normal;
+}
+
 fn isTransparencyGroup(file: *File, d: Dict) IErr!bool {
     const g = try file.dictOf(d.get("Group")) orelse return false;
     const s = try file.resolve(g.get("S") orelse .null);
@@ -1247,12 +1460,31 @@ pub fn matrixOf(file: *File, o: ?Object) File.Error!?Transform {
 /// makes is allocated with `a` (an arena: freed all at once); fonts and
 /// outlines go in `cache`, in the file's arena.
 pub fn run(file: *File, cache: *Cache, a: std.mem.Allocator, resources: Dict, content: []const u8, ctm: Transform, out: *Output, limits: Limits) Error!void {
+    return runWith(file, cache, a, resources, content, &.{}, ctm, out, limits);
+}
+
+/// A form drawn after the content: an annotation's appearance, `ctm`
+/// mapping it onto the page (12.5.5).
+pub const Form = struct { stream: syntax.Stream, ctm: Transform };
+
+/// `run`, then `forms` over what it drew, each from the initial graphics
+/// state but its CTM, all within the same limits.
+pub fn runWith(file: *File, cache: *Cache, a: std.mem.Allocator, resources: Dict, content: []const u8, forms: []const Form, ctm: Transform, out: *Output, limits: Limits) Error!void {
     var it: Interp = .{ .file = file, .cache = cache, .a = a, .out = out, .limits = limits, .gs = .{ .ctm = ctm }, .base = ctm };
     it.exec(content, resources) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     };
     it.closeTo(0) catch return error.OutOfMemory;
+    for (forms) |form| {
+        it.saved.clearRetainingCapacity();
+        it.gs = .{ .ctm = form.ctm.then(ctm) };
+        _ = it.drawForm(form.stream, null, resources) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
+        it.closeTo(0) catch return error.OutOfMemory;
+    }
 }
 
 /// Runs `content` with object 2 as its resources (object 1 a catalog).
@@ -1429,6 +1661,118 @@ test "text positioning: TL, T*, ', \", Tm, Tz and Ts" {
     try testing.expectEqual(50 + 6 + 3 + 2.5 + 5 + 3, it[2].shape.transform.e);
     try testing.expectEqual(5, it[3].shape.transform.a); // Tz 50
     try testing.expectEqual(64 + 4, it[3].shape.transform.f); // T*, then the rise
+}
+
+test "#451: ExtGState's BM blends each object painted, in a group of its own; Q puts Normal back" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "q /M gs 0 0 10 10 re f Q 0 0 1 1 re f q /A gs 0 0 1 1 re f Q", &.{"<< /ExtGState << /M << /BM /Multiply >> /A << /BM [/Nonsense /Screen] >> >> >>"});
+    try expectTags(&.{ .group, .shape, .end_group, .shape, .group, .shape, .end_group }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(DrawList.Blend.multiply, g.blend);
+    try testing.expectEqual(DrawList.Mask.none, g.mask);
+    // The group is around the shape, a pixel out.
+    try testing.expect(g.box.x <= 0 and g.box.x >= -2 and g.box.w >= 10 and g.box.w <= 14);
+    try testing.expectEqual(DrawList.Blend.screen, out.items.items[4].group.blend);
+}
+
+test "an image faded and blended: one group with both, blending with the page, not with a faded layer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "q /M gs BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q", &.{"<< /ExtGState << /M << /BM /Multiply /ca 0.5 >> >> >>"});
+    try expectTags(&.{ .group, .image, .end_group }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(DrawList.Blend.multiply, g.blend);
+    try testing.expectEqual(128, g.opacity);
+}
+
+test "#451: a soft mask: its form drawn once in the CTM of gs, under every object it masks; None ends it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "2 0 0 2 0 0 cm /S gs 0 0 5 5 re f 1 1 2 2 re f /N gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R /BC [0.5] >> >> /N << /SMask /None >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency >> /Length 23 >>\nstream\n1 g 0 0 2 5 re f\nendstream",
+    });
+    // Each masked object: group, backdrop, the form's clip and square, end_mask, the object.
+    try expectTags(&.{ .group, .shape, .clip, .shape, .end_clip, .end_mask, .shape, .end_group, .group, .shape, .clip, .shape, .end_clip, .end_mask, .shape, .end_group, .shape }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(DrawList.Mask.luminance, g.mask);
+    // The backdrop: gray 0.5 over the object's box.
+    try testing.expectEqual(Color{ .r = 128, .g = 128, .b = 128, .a = 255 }, out.items.items[1].shape.paint.solid);
+    // The mask's square in the CTM gs had: twice its size.
+    const sq = out.items.items[3].shape;
+    try testing.expectEqual(@as(f32, 2), sq.transform.a);
+    try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255, .a = 255 }, sq.paint.solid);
+}
+
+test "a soft mask set between a path and its paint leaves the path to be painted" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "0 0 10 10 re /S gs f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency >> /Length 23 >>\nstream\n1 g 0 0 2 5 re f\nendstream",
+    });
+    // Masked: the group, the mask's clip and square, end_mask, then the rectangle.
+    try expectTags(&.{ .group, .clip, .shape, .end_clip, .end_mask, .shape, .end_group }, out);
+}
+
+test "#451: an alpha soft mask, and a transparency group put down through the mask and blend as a whole" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "/S gs /X Do", &.{
+        "<< /ExtGState << /S << /BM /Darken /SMask << /S /Alpha /G 3 0 R >> >> >> /XObject << /X 4 0 R >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Group << /S /Transparency >> /Length 25 >>\nstream\n0 0 5 5 re f 1 1 1 1 re f\nendstream",
+    });
+    // One group for the form: its clip, the mask, then both shapes plain.
+    try expectTags(&.{ .clip, .group, .clip, .shape, .end_clip, .end_mask, .shape, .shape, .end_group, .end_clip }, out);
+    const g = out.items.items[1].group;
+    try testing.expectEqual(DrawList.Mask.alpha, g.mask);
+    try testing.expectEqual(DrawList.Blend.darken, g.blend);
+}
+
+test "#451: a soft mask too deep to nest within the renderer's groups draws unmasked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRunWith(&arena, "/S gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_clips = 1 });
+    try expectTags(&.{.shape}, out);
+}
+
+test "an image faded under a soft mask too deep to nest keeps its opacity" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRunWith(&arena, "/S gs BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI", &.{
+        "<< /ExtGState << /S << /ca 0.5 /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_clips = 1 });
+    try expectTags(&.{ .group, .image, .end_group }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(128, g.opacity);
+    try testing.expectEqual(DrawList.Mask.none, g.mask);
+}
+
+test "a soft mask whose form is past the scan budget isn't installed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The page's 19 bytes fit; the form's 12 more don't.
+    const out = try testRunWith(&arena, "/S gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_scan = 20 });
+    try expectTags(&.{.shape}, out);
+}
+
+test "a soft mask whose form can't run (forms nested too deep) isn't installed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRunWith(&arena, "/S gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_forms = 0 });
+    try expectTags(&.{.shape}, out);
 }
 
 test "ExtGState: alpha and line width" {

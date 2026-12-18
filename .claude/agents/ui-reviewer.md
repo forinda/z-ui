@@ -17,7 +17,7 @@ Bash only reads (`git diff`, `git log`, `git show`, `git status`, fetching the c
 
 ## The rules
 
-The checklist is the [Desktop UI review checklist](https://forinda.github.io/z-ui-website/design/ui-checklist).
+The checklist is the [Desktop UI review checklist](https://zui.forinda.org/design/ui-checklist).
 Read its source: `../z-ui-website/src/pages/design/ui-checklist.md` if a website checkout sits beside this repo,
 else `curl -fsS https://raw.githubusercontent.com/forinda/z-ui-website/main/src/pages/design/ui-checklist.md`.
 If neither source can be read, stop and report "Checklist unavailable" with what failed; don't review without it.

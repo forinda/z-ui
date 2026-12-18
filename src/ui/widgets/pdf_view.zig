@@ -453,7 +453,7 @@ test "#240: out of memory reading a page leaves nothing half kept" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    const run = struct {
         fn run(gpa: std.mem.Allocator, u: *t_ui.TestUi, b: []const u8) !void {
             var doc = try pdf.Document.open(gpa, b, .{});
             defer doc.deinit();
@@ -463,7 +463,19 @@ test "#240: out of memory reading a page leaves nothing half kept" {
             _ = try pdfView(&f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &view, .{ .find = "o" });
             try f.end();
         }
-    }.run, .{ &t, bytes });
+    }.run;
+    // Each allocation failed in turn: an OOM error, or (a block grown in
+    // place, so fewer allocations: checkAllAllocationFailures calls that
+    // nondeterministic) a clean result; never another error, never a leak.
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        if (run(fa.allocator(), &t, bytes)) |_| {
+            if (!fa.has_induced_failure) break;
+            return error.SwallowedOutOfMemoryError;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(i > 5);
 }
 
 test "#240: pages drawn this frame are kept past max_kept; the page in a gap at the middle is the next one" {

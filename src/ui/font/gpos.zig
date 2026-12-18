@@ -152,9 +152,9 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
             n += 1;
         };
         const lookups = all[0..n];
-        // Real fonts try a handful of subtables and rules per glyph and
-        // lookup; a font built to make far more work stops there.
-        const budget: u64 = 4096 + 64 * @as(u64, lookups.len) * items.len;
+        var manual_buf: [max_lookups]u16 = undefined;
+        const manual = otl.featureLookups(table, options.script, &.{ "mark".*, "mkmk".* }, false, &manual_buf);
+        const budget = otl.Lookup.budget(list, lookups, items.len);
         c.list = list;
         c.budget = budget;
         // The buffer's lowest and highest glyph: a lookup that can't
@@ -168,6 +168,7 @@ fn applyWork(f: *const Font, items: []const Item, out: []Position, options: Opti
         for (lookups) |index| {
             const range = c.startRange(index) orelse continue;
             if (range[1] < lo or range[0] > hi) continue;
+            c.manual_zwj = sortedHas(manual, index);
             var i: usize = 0;
             while (i < items.len and c.budget > 0) {
                 const g = items[i].glyph;
@@ -221,18 +222,18 @@ fn resolve(out: []Position, rtl: bool) void {
             const parent = out[j];
             switch (out[i].kind) {
                 .mark => {
-                    var x = out[i].x_offset + parent.x_offset;
+                    var x = out[i].x_offset +| parent.x_offset;
                     if (rtl) {
                         if (j < i) {
-                            for (out[j + 1 .. i + 1]) |p| x += p.advance;
-                        } else for (out[i + 1 .. j + 1]) |p| x -= p.advance;
+                            for (out[j + 1 .. i + 1]) |p| x +|= p.advance;
+                        } else for (out[i + 1 .. j + 1]) |p| x -|= p.advance;
                     } else if (j < i) {
-                        for (out[j..i]) |p| x -= p.advance;
-                    } else for (out[i..j]) |p| x += p.advance;
+                        for (out[j..i]) |p| x -|= p.advance;
+                    } else for (out[i..j]) |p| x +|= p.advance;
                     out[i].x_offset = x;
-                    out[i].y_offset += parent.y_offset;
+                    out[i].y_offset +|= parent.y_offset;
                 },
-                .cursive => out[i].y_offset += parent.y_offset,
+                .cursive => out[i].y_offset +|= parent.y_offset,
                 .none => {},
             }
             out[i].attach = 0;
@@ -267,6 +268,9 @@ const Ctx = struct {
     rtl: bool,
     /// Work left: subtables, rules and glyphs tried.
     budget: u64,
+    /// The lookup applied is a `mark` or `mkmk` one: a ZWJ stops the
+    /// search for what a mark attaches to, as HarfBuzz's manual joiners.
+    manual_zwj: bool = false,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -279,6 +283,11 @@ const Ctx = struct {
     }
 
     /// The buffer.
+    /// The glyphs in the buffer: positioning never adds or takes any.
+    pub fn live(c: *Ctx) usize {
+        return c.glyphs().len;
+    }
+
     pub fn glyphs(c: *Ctx) []const Item {
         return c.items;
     }
@@ -394,9 +403,11 @@ const Ctx = struct {
             const v: i32 = be(i16, data, field).?; // fits: checked above
             field += 2;
             switch (bit) {
-                0 => p.x_offset += v,
-                1 => p.y_offset += v,
-                2 => p.advance += v,
+                // Saturating: aliased subtables can add a value many
+                // times over.
+                0 => p.x_offset +|= v,
+                1 => p.y_offset +|= v,
+                2 => p.advance +|= v,
                 else => {}, // y advance: vertical text only
             }
         }
@@ -426,18 +437,18 @@ const Ctx = struct {
         // screen gives up as much, so the anchors still meet.
         var between: i32 = 0;
         for (p + 1..i) |j| if (!c.gdef.isMark(c.items[j].glyph)) {
-            between += out[j].advance;
+            between +|= out[j].advance;
         };
         if (!c.rtl) {
-            out[p].advance = exit[0] + out[p].x_offset - between;
-            const d = entry[0] + out[i].x_offset;
-            out[i].advance -= d;
-            out[i].x_offset -= d;
+            out[p].advance = (exit[0] +| out[p].x_offset) -| between;
+            const d = entry[0] +| out[i].x_offset;
+            out[i].advance -|= d;
+            out[i].x_offset -|= d;
         } else {
-            const d = exit[0] + out[p].x_offset;
-            out[p].advance -= d;
-            out[p].x_offset -= d;
-            out[i].advance = entry[0] + out[i].x_offset - between;
+            const d = exit[0] +| out[p].x_offset;
+            out[p].advance -|= d;
+            out[p].x_offset -|= d;
+            out[i].advance = (entry[0] +| out[i].x_offset) -| between;
         }
         // Across: one glyph hangs from the other. The RightToLeft flag
         // (0x1) makes the later glyph the root, as Arabic needs (its
@@ -494,6 +505,7 @@ const Ctx = struct {
         const mark = c.markRecord(st, i) orelse return null;
         if (!c.spend(1)) return null;
         const j = c.prev(.{ .flag = props.flag & ~@as(u16, 0xe), .set = props.set }, i) orelse return null;
+        for (j + 1..i) |k| if (c.stops(k)) return null;
         if (!c.gdef.isMark(c.items[j].glyph)) return null;
         const mark2 = otl.coverageIndex(sub(st, 0, be(u16, st, 4) orelse return null) orelse return null, c.items[j].glyph) orelse return null;
         const marks2 = sub(st, 0, be(u16, st, 10) orelse return null) orelse return null;
@@ -523,9 +535,15 @@ const Ctx = struct {
         for (0..max_steps) |_| {
             if (j == 0 or !c.spend(1)) return null;
             j -= 1;
-            if (!c.items[j].flags.ignorable and !c.gdef.isMark(c.items[j].glyph)) return j;
+            if (c.stops(j) or !c.items[j].flags.ignorable and !c.gdef.isMark(c.items[j].glyph)) return j;
         }
         return null;
+    }
+
+    /// Whether glyph `j` is a ZWJ a `mark` or `mkmk` lookup's search
+    /// stops at (and attaches nothing to).
+    fn stops(c: *const Ctx, j: usize) bool {
+        return c.manual_zwj and c.items[j].flags.zwj;
     }
 
     /// Hangs mark `i` from glyph `j`: anchor `at` on `to`.
@@ -754,6 +772,44 @@ fn expectPlaced(want: []const [3]i32, got: []const Position) !void {
         try testing.expectEqual(w, placed(g));
         try testing.expectEqual(0, g.attach); // resolved
     }
+}
+
+test "values that add up past i32 saturate, never overflow (lookups aliased into a long chain)" {
+    var out = [_]Position{.{ .x_offset = std.math.maxInt(i32) - 10, .y_offset = std.math.minInt(i32) + 10, .advance = std.math.maxInt(i32) - 10 }};
+    var c: Ctx = .{ .list = &.{}, .gdef = .{}, .items = &.{}, .out = &out, .rtl = false, .budget = 100 };
+    // Format 0x7: x placement, y placement, x advance; +32767, -32768, +32767.
+    const value = [_]u8{ 0x7f, 0xff, 0x80, 0x00, 0x7f, 0xff };
+    try testing.expect(c.adjust(0, &value, 0, 0x7));
+    try testing.expectEqual(std.math.maxInt(i32), out[0].x_offset);
+    try testing.expectEqual(std.math.minInt(i32), out[0].y_offset);
+    try testing.expectEqual(std.math.maxInt(i32), out[0].advance);
+}
+
+test "a font whose contexts add one glyph's values past i32 shapes, its sums saturated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // A context of 5 records, each a context of 16,000 records of +32767
+    // to the first glyph: 80,000 of them, past i32. Its lookup holds 64
+    // copies, which the budget (by subtables) counts over 63 glyphs.
+    const inner = try gpa.alloc(test_otl.Rec, 16000);
+    @memset(inner, .{ .at = 0, .lookup = 1 });
+    const five: [5]test_otl.Rec = @splat(.{ .at = 0, .lookup = 2 });
+    const outer = try test_otl.context3(gpa, &.{&.{1}}, &five);
+    const copies = try gpa.alloc([]const u8, 64);
+    @memset(copies, outer);
+    const f = try test_otl.fontWith(gpa, .{
+        .gpos = try gposTable(gpa, &.{.{ .tag = "dist", .lookups = &.{0} }}, &.{
+            .{ .kind = 7, .subtables = copies },
+            .{ .kind = 1, .subtables = &.{try singlePos(gpa, &.{1}, &.{.{ 32767, 32767, 32767 }})} },
+            // Last: its 64 KB can't put another's offset out of reach.
+            .{ .kind = 7, .subtables = &.{try test_otl.context3(gpa, &.{&.{1}}, inner)} },
+        }),
+    });
+    const glyphs = try gpa.alloc(u16, 63);
+    @memset(glyphs, 1);
+    const got = try positions(gpa, &f, glyphs, .{});
+    try testing.expectEqual(std.math.maxInt(i32), got[0].x_offset);
 }
 
 test "without GPOS: advances from hmtx, marks (GDEF class 3) take none" {

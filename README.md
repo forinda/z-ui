@@ -9,10 +9,10 @@
 zui is a desktop UI framework written from scratch in Zig: no browser engine, no C libraries, not even libc.<br />
 It speaks to the OS itself, draws its own pixels and reads its own fonts.
 
-[**Getting started**](https://forinda.github.io/z-ui-website/guide/getting-started) &nbsp;·&nbsp;
-[Examples](https://forinda.github.io/z-ui-website/guide/examples) &nbsp;·&nbsp;
-[How it works](https://forinda.github.io/z-ui-website/how-it-works) &nbsp;·&nbsp;
-[Features](https://forinda.github.io/z-ui-website/design/features) &nbsp;·&nbsp;
+[**Getting started**](https://zui.forinda.org/guide/getting-started) &nbsp;·&nbsp;
+[Examples](https://zui.forinda.org/guide/examples) &nbsp;·&nbsp;
+[How it works](https://zui.forinda.org/how-it-works) &nbsp;·&nbsp;
+[Features](https://zui.forinda.org/design/features) &nbsp;·&nbsp;
 [API reference](https://forinda.github.io/z-ui/)
 
 [![CI](https://github.com/forinda/z-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/forinda/z-ui/actions/workflows/ci.yml)
@@ -20,12 +20,12 @@ It speaks to the OS itself, draws its own pixels and reads its own fonts.
 ![Zig 0.17](https://img.shields.io/badge/zig-0.17-fda51d?style=flat-square)
 [![MIT](https://img.shields.io/badge/license-MIT-181d24?style=flat-square)](LICENSE)
 
-<a href="https://forinda.github.io/z-ui-website/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/widgets.png" alt="zui's widgets example: a sidebar file tree, tabs, a sortable table, controls, a color picker and a code view with a gutter" width="100%" /></a>
+<a href="https://zui.forinda.org/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/widgets.png" alt="zui's widgets example: a sidebar file tree, tabs, a sortable table, controls, a color picker and a code view with a gutter" width="100%" /></a>
 
 </div>
 
 > **Pre-alpha.** Nothing is stable yet. zui runs on Linux (Wayland) today: v0.1.0 makes it usable there, v1.0 ships
-> apps on Linux, Windows and macOS. [Where it stands](https://forinda.github.io/z-ui-website/design/features).
+> apps on Linux, Windows and macOS. [Where it stands](https://zui.forinda.org/design/features).
 
 ## What it is
 
@@ -47,9 +47,9 @@ everything from the window to the glyph in one codebase you can read.
 
 <table>
 <tr>
-<td width="33%"><a href="https://forinda.github.io/z-ui-website/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/form.png" alt="The form example: a sign-up form with validation errors" /></a></td>
-<td width="33%"><a href="https://forinda.github.io/z-ui-website/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/signup.png" alt="The signup example: a sign-up in steps with a step indicator" /></a></td>
-<td width="33%"><a href="https://forinda.github.io/z-ui-website/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/todo.png" alt="The todo example: a list of items with checkboxes" /></a></td>
+<td width="33%"><a href="https://zui.forinda.org/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/form.png" alt="The form example: a sign-up form with validation errors" /></a></td>
+<td width="33%"><a href="https://zui.forinda.org/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/signup.png" alt="The signup example: a sign-up in steps with a step indicator" /></a></td>
+<td width="33%"><a href="https://zui.forinda.org/guide/examples"><img src="https://raw.githubusercontent.com/forinda/z-ui-website/main/public/examples/todo.png" alt="The todo example: a list of items with checkboxes" /></a></td>
 </tr>
 <tr>
 <td align="center"><code>zig build form</code></td>
@@ -145,7 +145,7 @@ pub fn main(init: std.process.Init) !void {
 zig build run
 ```
 
-[Getting started](https://forinda.github.io/z-ui-website/guide/getting-started) walks through it line by line;
+[Getting started](https://zui.forinda.org/guide/getting-started) walks through it line by line;
 [`examples/hello.zig`](examples/hello.zig) is the same app with its test. What changed in each release:
 [CHANGELOG.md](CHANGELOG.md).
 
@@ -164,7 +164,7 @@ zig build test       # all tests
 
 Fixes are welcome at any size. [CONTRIBUTING.md](CONTRIBUTING.md) covers setting up, the workflow (tests first, one
 story per pull request) and testing on Windows; [AGENTS.md](AGENTS.md) maps every file. Docs live on the
-[website](https://forinda.github.io/z-ui-website/) ([repository](https://github.com/forinda/z-ui-website)), and a change in behaviour comes with a pull
+[website](https://zui.forinda.org/) ([repository](https://github.com/forinda/z-ui-website)), and a change in behaviour comes with a pull
 request there.
 
 ## License

@@ -20,13 +20,25 @@
 //! display, visibility, color/currentColor; linear and radial
 //! gradients (units, transforms, spread, href); clipPath; transforms;
 //! viewBox; `<style>` sheets with simple selectors (type, class, id);
-//! var() with a fallback (the fallback is used).
+//! var() with a fallback (the fallback is used); masks (luminance, their
+//! region, `maskContentUnits`); filters of feGaussianBlur, feOffset,
+//! feFlood, feDropShadow, feMerge and feComposite (over, in, out, atop,
+//! xor), results by name; text and tspan (x, y, dx, dy: their first
+//! values; font-size, text-anchor), shaped with the caller's fonts
+//! (`Options.faces`; none, no text) and filled and stroked as shapes.
 //!
 //! Untrusted input: a malformed document is an error, never a crash;
 //! elements, the shapes drawn (`use` can multiply them) and their
 //! segments are capped.
-// ponytail: no text, images, patterns or markers (left out), and no
-// masks or filters (what they apply to draws as if they weren't there).
+// ponytail: no images, patterns or markers (left out). A filter with a
+// primitive not listed above draws its element unfiltered; primitive
+// subregions and primitiveUnits objectBoundingBox are ignored, a filter's
+// lengths scaled by the drawing's mean scale. Text: font-family and
+// font-weight don't pick faces (the caller's, in order), text-anchor
+// moves the whole element, not each chunk, no textPath, rotate or
+// textLength, and a gradient's box is its chunk's. Masks and filters on
+// groups take the box of what they draw in the group's user space (exact
+// under scaling and moving; a turned group's is the box around it).
 // A clip path is its shapes' outlines joined into one path (by the first
 // shape's clip-rule), and one on a group (not a shape) with
 // objectBoundingBox units is ignored. Groups nest at most 8 deep in the
@@ -44,6 +56,10 @@ const Bitmap = @import("../render/Bitmap.zig");
 const Rasterizer = @import("../render/Rasterizer.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const software = @import("../render/software.zig");
+const golden = @import("../render/golden.zig");
+const Font = @import("../font/Font.zig");
+const text_measure = @import("../text/measure.zig");
+const text_run = @import("../text/run.zig");
 
 const Point = path.Point;
 const Transform = path.Transform;
@@ -64,6 +80,9 @@ pub const Options = struct {
     max_shapes: usize = 1 << 18,
     /// Most path segments in all (gradient stops count too).
     max_segments: usize = 1 << 21,
+    /// Most work read again at each use: a filter's children visited, a
+    /// text's bytes scanned.
+    max_work: usize = 1 << 24,
     /// Most groups (layers for opacity and clip paths); past it, opacity
     /// is folded into the shapes' paint and clip paths are dropped.
     max_groups: usize = 256,
@@ -71,6 +90,9 @@ pub const Options = struct {
     /// `color` properties: what a page around it would give (an icon's
     /// tint).
     color: Color = .{ .r = 0, .g = 0, .b = 0 },
+    /// The fonts text is drawn in, the first that has each character
+    /// (`run.shape`). None: text is left out.
+    faces: []const text_measure.Face = &.{},
 };
 
 /// A rectangle in the document's user space.
@@ -92,8 +114,11 @@ pub const Item = union(enum) {
     /// A path (its transform the element's).
     shape: path.Path,
     /// The items up to the matching `end` drawn as a group: `box` around
-    /// what they draw, put back through `clip` at `opacity`.
-    group: struct { box: Box, clip: ?path.Path, opacity: u8 },
+    /// what they draw, put back through `clip` at `opacity`. With
+    /// `mask`, the items up to `end_mask` draw its mask; `filter`'s
+    /// lengths are in the document's user space.
+    group: struct { box: Box, clip: ?path.Path, opacity: u8, mask: bool = false, filter: []const DrawList.FilterStep = &.{} },
+    end_mask,
     end,
 };
 
@@ -144,15 +169,25 @@ pub const Document = struct {
                 var clip = g.clip;
                 if (clip) |*c| c.transform = c.transform.then(v);
                 // The layer covers what the group draws (v only scales and
-                // moves), a pixel more each way, within `rect`.
+                // moves), a pixel more each way, within `rect`; a filter's
+                // is its region, no more.
                 const a = v.apply(.{ .x = g.box.x, .y = g.box.y });
                 const b = v.apply(.{ .x = g.box.x + g.box.w, .y = g.box.y + g.box.h });
-                const x0 = @max(rect.x, @min(a.x, b.x) - 1);
-                const y0 = @max(rect.y, @min(a.y, b.y) - 1);
-                const x1 = @min(rect.x + rect.w, @max(a.x, b.x) + 1);
-                const y1 = @min(rect.y + rect.h, @max(a.y, b.y) + 1);
-                try sink.add(.{ .push_group = .{ .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity } });
+                const pad: f32 = if (g.filter.len > 0) 0 else 1;
+                const x0 = @max(rect.x, @min(a.x, b.x) - pad);
+                const y0 = @max(rect.y, @min(a.y, b.y) - pad);
+                const x1 = @min(rect.x + rect.w, @max(a.x, b.x) + pad);
+                const y1 = @min(rect.y + rect.h, @max(a.y, b.y) + pad);
+                try sink.add(.{ .push_group = .{
+                    .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) },
+                    .clip = clip,
+                    .opacity = g.opacity,
+                    .mask = if (g.mask) .luminance else .none,
+                    .filter = g.filter,
+                    .filter_scale = @sqrt(@abs(v.a * v.d - v.b * v.c)),
+                } });
             },
+            .end_mask => try sink.add(.end_mask),
             .end => try sink.add(.pop_group),
         };
         try sink.add(.pop_clip);
@@ -405,13 +440,19 @@ const Style = struct {
     color: Color = black,
     visible: bool = true,
     clip_rule: path.FillRule = .non_zero,
+    font_size: f32 = 16,
+    anchor: Anchor = .start,
 };
+
+const Anchor = enum { start, middle, end };
 
 /// The properties that don't inherit.
 const Own = struct {
     opacity: f32 = 1,
     hidden: bool = false, // display: none
     clip: ?[]const u8 = null, // a clipPath's id
+    mask: ?[]const u8 = null, // a mask's id
+    filter: ?[]const u8 = null, // a filter's id
     stop_color: ?Paint = null,
     stop_opacity: f32 = 1,
 };
@@ -432,6 +473,8 @@ const Walker = struct {
     items: std.ArrayList(Item) = .empty,
     shapes: usize = 0,
     segments: usize = 0,
+    /// Work done again at each use (`Options.max_work`).
+    work: usize = 0,
     /// Groups open now, and made in all.
     groups: usize = 0,
     groups_made: usize = 0,
@@ -444,6 +487,24 @@ const Walker = struct {
     nusing: usize = 0,
     /// Each element's parent (the root's is itself).
     parents: []const u32 = &.{},
+    /// The masks whose content is being walked, innermost last.
+    masks: [max_groups]u32 = undefined,
+    nmasks: usize = 0,
+    /// The geometry of groups left out because they draw nothing (wholly
+    /// clipped or masked), in the document's space, at the item index
+    /// they would have started at: still part of their ancestors' object
+    /// bounding boxes.
+    dropped: std.ArrayList(struct { at: usize, box: Box }) = .empty,
+
+    /// The geometry of what's after item `start` (a group's content):
+    /// its shapes', and the dropped groups' there, mask content aside.
+    fn geometryAfter(w: *const Walker, start: usize) ?Box {
+        var box = geometryBounds(contentOf(w.items.items[start + 1 ..]));
+        for (w.dropped.items) |d| if (d.at > start) {
+            box = if (box) |b| join(b, d.box) else d.box;
+        };
+        return box;
+    }
 
     /// The style element `i` has from its ancestors and itself, as if
     /// drawn where it is (a gradient's, for its stops).
@@ -509,7 +570,7 @@ const Walker = struct {
     }
 
     fn property(w: *Walker, st: *Style, own: *Own, parent: *const Style, name: []const u8, value: []const u8) Allocator.Error!void {
-        const P = enum { fill, @"fill-opacity", @"fill-rule", stroke, @"stroke-opacity", @"stroke-width", @"stroke-linecap", @"stroke-linejoin", @"stroke-miterlimit", @"stroke-dasharray", @"stroke-dashoffset", color, visibility, display, opacity, @"clip-path", @"clip-rule", @"stop-color", @"stop-opacity" };
+        const P = enum { fill, @"fill-opacity", @"fill-rule", stroke, @"stroke-opacity", @"stroke-width", @"stroke-linecap", @"stroke-linejoin", @"stroke-miterlimit", @"stroke-dasharray", @"stroke-dashoffset", color, visibility, display, opacity, @"clip-path", @"clip-rule", @"stop-color", @"stop-opacity", @"font-size", @"text-anchor", mask, filter };
         const p = std.meta.stringToEnum(P, name) orelse return;
         // var(--x, fallback): no custom properties here, so the fallback.
         // Without one, or `inherit`: the parent's value (unset).
@@ -530,6 +591,10 @@ const Walker = struct {
                 .color => st.color = parent.color,
                 .visibility => st.visible = parent.visible,
                 .@"clip-rule" => st.clip_rule = parent.clip_rule,
+                .@"font-size" => st.font_size = parent.font_size,
+                .@"text-anchor" => st.anchor = parent.anchor,
+                .mask => own.mask = null,
+                .filter => own.filter = null,
                 // ponytail: these don't inherit; unset is their initial
                 // value, and `inherit` is taken as that too.
                 .display => own.hidden = false,
@@ -588,6 +653,14 @@ const Walker = struct {
                 own.opacity = x;
             },
             .@"clip-path" => own.clip = urlId(v),
+            .mask => own.mask = urlId(v),
+            .filter => own.filter = urlId(v),
+            .@"font-size" => if (fontSize(v, parent.font_size)) |x| if (x >= 0) {
+                st.font_size = x;
+            },
+            .@"text-anchor" => if (std.meta.stringToEnum(Anchor, v)) |x| {
+                st.anchor = x;
+            },
             .@"stop-color" => own.stop_color = paintOf(v),
             .@"stop-opacity" => if (opacityOf(v)) |x| {
                 own.stop_opacity = x;
@@ -650,7 +723,7 @@ const Walker = struct {
         // A shape's outline first: an objectBoundingBox clip needs its box.
         var segs: []const Segment = &.{};
         const shape = switch (kind) {
-            .svg, .g, .a, .use, .symbol, .@"switch" => false,
+            .svg, .g, .a, .use, .symbol, .@"switch", .text => false,
             else => true,
         };
         if (shape) {
@@ -662,17 +735,39 @@ const Walker = struct {
         if (own.clip) |id| if (w.ids.get(id)) |ci| if (std.mem.eql(u8, local(w.x.node(ci).name), "clipPath")) {
             clip = try w.clipOf(ci, t, if (shape) boundsOf(segs) else null);
         };
+        // A filter: its steps; one with no primitives draws nothing, one
+        // that isn't there or that we can't run draws the element as is.
+        var filter: []const DrawList.FilterStep = &.{};
+        var filter_node: ?u32 = null;
+        if (own.filter) |id| if (w.ids.get(id)) |fi| if (std.mem.eql(u8, local(w.x.node(fi).name), "filter")) {
+            switch (try w.filterOf(fi, t)) {
+                .ignored => {},
+                .hidden => return,
+                .steps => |x| {
+                    filter = x;
+                    filter_node = fi;
+                },
+            }
+        };
+        // A mask, unless it's being drawn already (one inside itself).
+        var mask: ?u32 = null;
+        if (own.mask) |id| if (w.ids.get(id)) |mi| if (std.mem.eql(u8, local(w.x.node(mi).name), "mask")) {
+            for (w.masks[0..w.nmasks]) |m| {
+                if (m == mi) break;
+            } else mask = mi;
+        };
         // A shape painted once (a fill or a stroke) takes its opacity in
         // its paint: the same picture, no layer.
         const twice = shape and st.visible and st.fill != .none and st.stroke != .none and st.stroke_width > 0;
-        const wanted = clip != null or (own.opacity < 1 and (twice or !shape));
+        const wanted = clip != null or mask != null or filter.len > 0 or (own.opacity < 1 and (twice or !shape));
         // ponytail: past the group budget or depth, opacity is folded
-        // into each shape (overlaps show through) and clip paths dropped.
+        // into each shape (overlaps show through) and clip paths, masks
+        // and filters dropped.
         const grouped = wanted and w.groups < max_groups and w.groups_made < w.opts.max_groups;
         var inner = fold;
         const start = w.items.items.len;
         if (grouped) {
-            try w.items.append(w.a, .{ .group = .{ .box = undefined, .clip = clip, .opacity = unit(own.opacity) } });
+            try w.items.append(w.a, .{ .group = .{ .box = undefined, .clip = clip, .opacity = unit(own.opacity), .mask = mask != null, .filter = filter } });
             w.groups += 1;
             w.groups_made += 1;
         } else {
@@ -685,27 +780,325 @@ const Walker = struct {
                 // The first child that can draw; conditions aren't
                 // checked, but required extensions are taken as missing.
                 const kn = w.x.node(k);
-                if (std.meta.stringToEnum(Kind, local(kn.name)) == null or kn.attr("requiredExtensions") != null) continue;
+                const kid_kind = std.meta.stringToEnum(Kind, local(kn.name));
+                if (kid_kind == null or kn.attr("requiredExtensions") != null) continue;
+                // Text without faces can't draw: the next one is tried.
+                if (kid_kind.? == .text and w.opts.faces.len == 0) continue;
                 try w.element(k, &st, t, inner, false);
                 break;
             },
             .use => try w.use(n, &st, t, inner),
             .symbol => {},
+            .text => try w.text(n, &st, t, inner),
             else => try w.paint(segs, &st, t, inner),
         }
         if (grouped) {
+            // The group's box: around what it draws (not its mask),
+            // within its clip.
+            var box = itemsBounds(contentOf(w.items.items[start + 1 ..]));
+            // The element's box in its own user space: what masks' and
+            // filters' objectBoundingBox units are of.
+            // Its geometry, not cut by clips nor grown by filters inside.
+            const own_box: ?Box = if (shape) boundsOf(segs) else if (w.geometryAfter(start)) |b| userBox(b, t) else null;
+            // A filter's region is all it may draw in, past what it draws.
+            if (filter_node) |fi| box = if (own_box) |ob| if (w.regionOf(w.x.node(fi), "filterUnits", ob)) |r| docBox(r, t) else null else null;
+            if (mask) |mi| if (box) |b| {
+                const region = if (own_box) |ob| w.regionOf(w.x.node(mi), "maskUnits", ob) else null;
+                // A filter's layer stays its region: the mask is put on
+                // its result (an offset may move what it holds into it).
+                const cut = if (region) |r| intersect(b, docBox(r, t)) else null;
+                if (filter_node == null) box = cut;
+                if (cut != null) try w.maskItems(mi, t, own_box.?, region.?, box.?, start + 1) else box = null;
+            };
             w.groups -= 1;
-            // The group's box: around what it draws, within its clip.
-            var box = itemsBounds(w.items.items[start + 1 ..]);
-            if (clip) |c| box = if (path.bounds(c)) |cb| intersect(box, .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h }) else null;
+            // A filter's layer isn't cut to its clip either: the clip is
+            // put on the filter's result, as the renderer does.
+            if (clip) |c| {
+                const cut = if (path.bounds(c)) |cb| intersect(box, .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h }) else null;
+                if (cut == null) box = null else if (filter_node == null) box = cut;
+            }
             if (box) |b| {
                 w.items.items[start].group.box = b;
                 try w.items.append(w.a, .end);
-            } else w.items.shrinkRetainingCapacity(start); // draws nothing
+            } else {
+                // Draws nothing, but its geometry stays its ancestors'
+                // (not a mask's content's: no ancestor's box).
+                // A mask's content's is kept while its traversal lasts
+                // (`maskItems` drops it after), so it grows no other box.
+                const geo = w.geometryAfter(start);
+                var k: usize = 0;
+                for (w.dropped.items) |d| if (d.at <= start) {
+                    w.dropped.items[k] = d;
+                    k += 1;
+                };
+                w.dropped.shrinkRetainingCapacity(k);
+                w.items.shrinkRetainingCapacity(start);
+                if (geo) |g| try w.dropped.append(w.a, .{ .at = start, .box = g });
+            }
         }
     }
 
-    const Kind = enum { svg, g, a, use, symbol, @"switch", path, rect, circle, ellipse, line, polyline, polygon };
+    const Kind = enum { svg, g, a, use, symbol, @"switch", text, path, rect, circle, ellipse, line, polyline, polygon };
+
+    const FilterRef = union(enum) { ignored, hidden, steps: []const DrawList.FilterStep };
+
+    /// A filter element's primitives as steps, their lengths through
+    /// `t` (the user space of the element it filters) into the
+    /// document's.
+    fn filterOf(w: *Walker, fi: u32, t: Transform) Error!FilterRef {
+        const fnode = w.x.node(fi);
+        var steps: std.ArrayList(DrawList.FilterStep) = .empty;
+        var names: [DrawList.max_filter_steps]?[]const u8 = @splat(null);
+        const Prim = enum { feGaussianBlur, feOffset, feFlood, feDropShadow, feMerge, feComposite };
+        for (fnode.kids) |k| {
+            if (steps.items.len == DrawList.max_filter_steps) break;
+            const kn = w.x.node(k);
+            // Its attributes are read again at each use, its inputs
+            // compared with each result named before.
+            try w.spend(1 + kn.name.len + attrBytes(kn) * (1 + steps.items.len));
+            const prim = std.meta.stringToEnum(Prim, local(kn.name)) orelse {
+                if (std.mem.startsWith(u8, local(kn.name), "fe")) return .ignored;
+                continue;
+            };
+            const done = names[0..steps.items.len];
+            var step: DrawList.FilterStep = .{ .in = inputOf(kn.attr("in"), done) orelse return .ignored, .op = undefined };
+            switch (prim) {
+                .feGaussianBlur => {
+                    const d = blurAxes(t, deviation(kn.attr("stdDeviation"), 0));
+                    step.op = .{ .blur = .{ .x = d[0], .y = d[1] } };
+                },
+                .feOffset => {
+                    const o = along(t, w.numOr(kn, "dx", 0, 0), w.numOr(kn, "dy", 0, 0));
+                    step.op = .{ .offset = .{ .x = o.x, .y = o.y } };
+                },
+                .feFlood => step.op = .{ .flood = floodOf(kn) },
+                .feDropShadow => {
+                    const d = blurAxes(t, deviation(kn.attr("stdDeviation"), 2));
+                    const o = along(t, w.numOr(kn, "dx", 0, 2), w.numOr(kn, "dy", 0, 2));
+                    step.op = .{ .drop_shadow = .{ .dx = o.x, .dy = o.y, .x = d[0], .y = d[1], .color = floodOf(kn) } };
+                },
+                .feMerge => {
+                    step.op = .{ .merge = .{} };
+                    const m = &step.op.merge;
+                    for (kn.kids) |mk| {
+                        const mn = w.x.node(mk);
+                        try w.spend(1 + mn.name.len + attrBytes(mn) * (1 + steps.items.len));
+                        if (!std.mem.eql(u8, local(mn.name), "feMergeNode") or m.len == DrawList.max_merge) continue;
+                        m.inputs[m.len] = inputOf(mn.attr("in"), done) orelse return .ignored;
+                        m.len += 1;
+                    }
+                },
+                .feComposite => {
+                    step.op = .{ .composite = std.meta.stringToEnum(DrawList.CompositeOp, trim(kn.attr("operator") orelse "over")) orelse return .ignored };
+                    step.in2 = inputOf(kn.attr("in2"), done) orelse return .ignored;
+                },
+            }
+            // Trimmed once here: each later input compares with it as
+            // it is, no more than the input's own (charged) bytes.
+            names[steps.items.len] = if (kn.attr("result")) |r| trim(r) else null;
+            try steps.append(w.a, step);
+        }
+        if (steps.items.len == 0) return .hidden;
+        return .{ .steps = steps.items };
+    }
+
+    /// The bytes of `n`'s attributes, names and values: what reading
+    /// them costs.
+    fn attrBytes(n: *const xml.Node) usize {
+        var bytes: usize = 0;
+        for (n.attrs) |a| bytes +|= a.name.len + a.value.len;
+        return bytes;
+    }
+
+    /// A mask's or filter's region (x, y, width, height in `units`:
+    /// objectBoundingBox by default, of `ob`; else user space), null
+    /// when it's empty.
+    fn regionOf(w: *const Walker, n: *const xml.Node, units: []const u8, ob: Box) ?Box {
+        const user = if (n.attr(units)) |u| std.mem.eql(u8, trim(u), "userSpaceOnUse") else false;
+        const r: Box = if (user) .{
+            .x = w.numOr(n, "x", w.vb.w, -0.1 * w.vb.w),
+            .y = w.numOr(n, "y", w.vb.h, -0.1 * w.vb.h),
+            .w = w.numOr(n, "width", w.vb.w, 1.2 * w.vb.w),
+            .h = w.numOr(n, "height", w.vb.h, 1.2 * w.vb.h),
+        } else blk: {
+            const f = struct {
+                fn of(nn: *const xml.Node, name: []const u8, d: f32) f32 {
+                    return if (nn.attr(name)) |s| fraction(s) orelse d else d;
+                }
+            }.of;
+            break :blk .{
+                .x = ob.x + f(n, "x", -0.1) * ob.w,
+                .y = ob.y + f(n, "y", -0.1) * ob.h,
+                .w = f(n, "width", 1.2) * ob.w,
+                .h = f(n, "height", 1.2) * ob.h,
+            };
+        };
+        return if (r.w > 0 and r.h > 0 and std.math.isFinite(r.x + r.y + r.w + r.h)) r else null;
+    }
+
+    /// Walks a mask's content (in `t`, or `ob`'s box with
+    /// maskContentUnits objectBoundingBox) and puts it before the group's
+    /// content at `at`, then `end_mask`. Outside `region` the mask is
+    /// black: a frame around it, as far as the layer (`box`) goes.
+    fn maskItems(w: *Walker, mi: u32, t: Transform, ob: Box, region: Box, box: Box, at: usize) Error!void {
+        const from = w.items.items.len;
+        w.masks[w.nmasks] = mi;
+        w.nmasks += 1;
+        defer w.nmasks -= 1;
+        // The content's dropped geometry is its own ancestors' alone.
+        const dropped = w.dropped.items.len;
+        defer w.dropped.shrinkRetainingCapacity(@min(dropped, w.dropped.items.len));
+        const mn = w.x.node(mi);
+        var ct = t;
+        if (mn.attr("maskContentUnits")) |u| if (std.mem.eql(u8, trim(u), "objectBoundingBox")) {
+            ct = (Transform{ .a = ob.w, .d = ob.h, .e = ob.x, .f = ob.y }).then(t);
+        };
+        const st = try w.inheritedStyle(mi);
+        for (mn.kids) |k| try w.element(k, &st, ct, 1, false);
+        w.segments += 10;
+        if (w.segments > w.opts.max_segments) return error.TooLarge;
+        const segs = try w.a.alloc(Segment, 10);
+        const m = box.w + box.h + 16;
+        const o: Box = .{ .x = box.x - m, .y = box.y - m, .w = box.w + 2 * m, .h = box.h + 2 * m };
+        const corners = [4]Point{ .{ .x = 0, .y = 0 }, .{ .x = 1, .y = 0 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 1 } };
+        for (corners, 0..) |c, i| {
+            const op: Point = .{ .x = o.x + c.x * o.w, .y = o.y + c.y * o.h };
+            const rp = t.apply(.{ .x = region.x + c.x * region.w, .y = region.y + c.y * region.h });
+            segs[i] = if (i == 0) .{ .move = op } else .{ .line = op };
+            segs[5 + i] = if (i == 0) .{ .move = rp } else .{ .line = rp };
+        }
+        segs[4] = .close;
+        segs[9] = .close;
+        try w.items.append(w.a, .{ .shape = .{ .segments = segs, .paint = .{ .solid = black }, .rule = .even_odd } });
+        try w.items.append(w.a, .end_mask);
+        std.mem.rotate(Item, w.items.items[at..], from - at);
+    }
+
+    /// A run of text in one style and where it starts.
+    const Chunk = struct { text: std.ArrayList(u8) = .empty, st: Style, x: ?f32, y: ?f32, dx: f32, dy: f32, opacity: f32 = 1 };
+    /// Where the next character goes, as set by the last x, y, dx, dy
+    /// read, and whether the text so far ends in a space.
+    const Pen = struct { x: ?f32 = null, y: ?f32 = null, dx: f32 = 0, dy: f32 = 0, space: bool = true };
+
+    /// A text element: its characters (and its tspans', in order, in
+    /// their styles) with white space collapsed (`xml:space` default),
+    /// shaped in the caller's faces, each chunk's glyph outlines a shape.
+    fn text(w: *Walker, n: *const xml.Node, st: *const Style, t: Transform, fold: f32) Error!void {
+        if (w.opts.faces.len == 0) return;
+        var chunks: std.ArrayList(Chunk) = .empty;
+        var pen: Pen = .{};
+        try w.gather(n, st, &chunks, &pen, 1);
+        // Trailing spaces off.
+        var i = chunks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = &chunks.items[i].text;
+            while (c.items.len > 0 and c.items[c.items.len - 1] == ' ') c.items.len -= 1;
+            if (c.items.len > 0) break;
+        }
+        var x: f32 = 0;
+        var y: f32 = 0;
+        var start_x: ?f32 = null;
+        const first = w.items.items.len;
+        for (chunks.items) |*c| {
+            // Trimmed away: its position moves nothing.
+            if (c.text.items.len == 0) continue;
+            if (c.x) |v| x = v;
+            if (c.y) |v| y = v;
+            x += c.dx;
+            y += c.dy;
+            if (start_x == null) start_x = x;
+            if (c.st.font_size == 0) continue; // no ink, no advance
+            const r = try text_run.shape(w.a, w.opts.faces, c.text.items, c.st.font_size, null);
+            const segs = try w.glyphOutlines(r, x, y);
+            x += r.width;
+            // Unseen, it keeps its place. ponytail: a tspan's opacity
+            // scales its fill and stroke, not the two as one group.
+            if (c.opacity == 0 or segs.len == 0) continue;
+            var cst = c.st;
+            cst.fill_opacity *= c.opacity;
+            cst.stroke_opacity *= c.opacity;
+            try w.paint(segs, &cst, t, fold);
+        }
+        const width = x - (start_x orelse 0);
+        const shift: f32 = switch (st.anchor) {
+            .start => 0,
+            .middle => width / 2,
+            .end => width,
+        };
+        if (shift != 0) for (w.items.items[first..]) |*it| {
+            it.shape.transform = Transform.translation(-shift, 0).then(it.shape.transform);
+        };
+    }
+
+    /// Reads `n`'s text and its tspans' into `chunks`.
+    fn gather(w: *Walker, n: *const xml.Node, st: *const Style, chunks: *std.ArrayList(Chunk), pen: *Pen, opacity: f32) Error!void {
+        if (firstOf(n.attr("x"), w.vb.w)) |v| pen.x = v;
+        if (firstOf(n.attr("y"), w.vb.h)) |v| pen.y = v;
+        if (firstOf(n.attr("dx"), w.vb.w)) |v| pen.dx += v;
+        if (firstOf(n.attr("dy"), w.vb.h)) |v| pen.dy += v;
+        var from: usize = 0;
+        for (n.kids, 0..) |k, ki| {
+            const at = @max(from, @min(if (ki < n.kid_at.len) n.kid_at[ki] else n.text.len, n.text.len));
+            try w.addText(chunks, st, pen, n.text[from..at], opacity);
+            from = at;
+            const kn = w.x.node(k);
+            const name = local(kn.name);
+            if (!std.mem.eql(u8, name, "tspan") and !std.mem.eql(u8, name, "a")) continue;
+            w.shapes += 1;
+            if (w.shapes > w.opts.max_shapes) return error.TooLarge;
+            var kst = st.*;
+            var kown: Own = .{};
+            try w.styleOf(kn, &kst, &kown);
+            if (kown.hidden) continue;
+            try w.gather(kn, &kst, chunks, pen, opacity * kown.opacity);
+        }
+        try w.addText(chunks, st, pen, n.text[from..], opacity);
+    }
+
+    /// Takes `n` units of `Options.max_work`.
+    fn spend(w: *Walker, n: usize) Error!void {
+        w.work +|= n;
+        if (w.work > w.opts.max_work) return error.TooLarge;
+    }
+
+    fn addText(w: *Walker, chunks: *std.ArrayList(Chunk), st: *const Style, pen: *Pen, raw: []const u8, opacity: f32) Error!void {
+        try w.spend(raw.len + 1);
+        var c: Chunk = .{ .st = st.*, .x = pen.x, .y = pen.y, .dx = pen.dx, .dy = pen.dy, .opacity = opacity };
+        for (raw) |ch| {
+            if (ch == '\n') continue;
+            const sp = ch == ' ' or ch == '\t' or ch == '\r';
+            if (sp and pen.space) continue;
+            try c.text.append(w.a, if (sp) ' ' else ch);
+            pen.space = sp;
+        }
+        // Nothing: the position waits for the next character.
+        if (c.text.items.len == 0) return;
+        pen.* = .{ .space = pen.space };
+        try chunks.append(w.a, c);
+    }
+
+    /// A shaped run's glyph outlines, its pen at (x, y), in user space.
+    fn glyphOutlines(w: *Walker, r: text_run.Run, x: f32, y: f32) Error![]const Segment {
+        var segs: std.ArrayList(Segment) = .empty;
+        const room = w.opts.max_segments -| w.segments;
+        for (r.glyphs) |g| {
+            const face = for (w.opts.faces) |f| {
+                if (f.id == g.font) break f;
+            } else continue;
+            const k = r.size / @as(f32, @floatFromInt(face.font.units_per_em));
+            const kept = segs.items.len;
+            var sink: GlyphSink = .{ .segs = &segs, .a = w.a, .room = room, .ox = x + g.x + g.dx, .oy = y + g.dy, .k = k };
+            face.font.outline(w.a, g.glyph, &sink) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => segs.items.len = kept, // a glyph that doesn't read: left out
+            };
+            if (sink.failed) return error.OutOfMemory;
+            if (sink.over) return error.TooLarge;
+        }
+        w.segments += segs.items.len;
+        return segs.items;
+    }
 
     /// Draws what a `use` element refers to, unless it's already being
     /// drawn through one (a loop) or uses nest too deep.
@@ -811,6 +1204,7 @@ const Walker = struct {
     fn paint(w: *Walker, segs: []const Segment, st: *const Style, t: Transform, fold: f32) Error!void {
         if (!st.visible) return;
         const box = boundsOf(segs);
+        const before = w.items.items.len;
         if (try w.resolve(st.fill, st.fill_opacity * fold, box, st.color)) |p|
             try w.items.append(w.a, .{ .shape = .{ .segments = segs, .paint = p, .rule = st.fill_rule, .transform = t } });
         if (st.stroke_width > 0) if (try w.resolve(st.stroke, st.stroke_opacity * fold, box, st.color)) |p|
@@ -822,6 +1216,8 @@ const Walker = struct {
                 .dashes = st.dashes,
                 .dash_offset = st.dash_offset,
             } } });
+        // Painting nothing, its geometry is still its ancestors'.
+        if (w.items.items.len == before) if (box) |b| try w.dropped.append(w.a, .{ .at = before, .box = docBox(b, t) });
     }
 
     /// Paint as drawn, or null for nothing.
@@ -1016,14 +1412,221 @@ const Walker = struct {
     }
 };
 
+/// Takes a glyph's outline (font units, y up) into user space.
+const GlyphSink = struct {
+    segs: *std.ArrayList(Segment),
+    a: Allocator,
+    room: usize,
+    ox: f32,
+    oy: f32,
+    k: f32,
+    over: bool = false,
+    failed: bool = false,
+
+    fn add(s: *GlyphSink, seg: Segment) void {
+        if (s.segs.items.len >= s.room) {
+            s.over = true;
+            return;
+        }
+        s.segs.append(s.a, seg) catch {
+            s.failed = true;
+        };
+    }
+    fn at(s: *const GlyphSink, p: Font.Point) Point {
+        return .{ .x = s.ox + p.x * s.k, .y = s.oy - p.y * s.k };
+    }
+    pub fn moveTo(s: *GlyphSink, p: Font.Point) void {
+        s.add(.{ .move = s.at(p) });
+    }
+    pub fn lineTo(s: *GlyphSink, p: Font.Point) void {
+        s.add(.{ .line = s.at(p) });
+    }
+    pub fn quadTo(s: *GlyphSink, c: Font.Point, p: Font.Point) void {
+        s.add(.{ .quad = .{ .c = s.at(c), .to = s.at(p) } });
+    }
+    pub fn close(s: *GlyphSink) void {
+        s.add(.close);
+    }
+    /// Past the budget: a composite glyph stops here.
+    pub fn full(s: *const GlyphSink) bool {
+        return s.over or s.failed;
+    }
+};
+
+/// A filter primitive's input: SourceGraphic, SourceAlpha, an earlier
+/// result by name (the last of that name), else the one before. Null
+/// for inputs we don't have (BackgroundImage, FillPaint...).
+fn inputOf(attr: ?[]const u8, names: []const ?[]const u8) ?DrawList.FilterInput {
+    const v = trim(attr orelse "");
+    if (v.len == 0) return if (names.len == 0) .source else .previous;
+    if (std.mem.eql(u8, v, "SourceGraphic")) return .source;
+    if (std.mem.eql(u8, v, "SourceAlpha")) return .source_alpha;
+    var i = names.len;
+    while (i > 0) {
+        i -= 1;
+        if (names[i]) |nm| if (std.mem.eql(u8, nm, v)) return .{ .result = @intCast(i) };
+    }
+    const Other = enum { BackgroundImage, BackgroundAlpha, FillPaint, StrokePaint };
+    if (std.meta.stringToEnum(Other, v) != null) return null;
+    return .previous;
+}
+
+/// Deviations along the user space's axes as the document's: each
+/// user axis's turned and scaled deviation projected on x and on y.
+/// ponytail: exact for quarter turns, scales and flips; a blur turned
+/// otherwise isn't separable, so it's taken as along the nearer axes.
+fn blurAxes(t: Transform, d: [2]f32) [2]f32 {
+    return .{ std.math.hypot(t.a * d[0], t.c * d[1]), std.math.hypot(t.b * d[0], t.d * d[1]) };
+}
+
+/// stdDeviation: one number for both axes or two; negative or not a
+/// number is `d`... none.
+fn deviation(attr: ?[]const u8, d: f32) [2]f32 {
+    var sc: Scan = .{ .s = attr orelse return .{ d, d } };
+    const x = sc.number() orelse return .{ d, d };
+    const y = sc.number() orelse x;
+    return .{ @max(0, x), @max(0, y) };
+}
+
+/// A vector (an offset) through `t`'s scale and turn, not its move.
+fn along(t: Transform, x: f32, y: f32) Point {
+    return .{ .x = t.a * x + t.c * y, .y = t.b * x + t.d * y };
+}
+
+/// flood-color and flood-opacity, from attributes or the style
+/// attribute (which wins).
+fn floodOf(n: *const xml.Node) Color {
+    var c = black;
+    var op: f32 = 1;
+    if (n.attr("flood-color")) |v| c = colorOf(v) orelse c;
+    if (n.attr("flood-opacity")) |v| op = opacityOf(v) orelse op;
+    var it = std.mem.splitScalar(u8, n.attr("style") orelse "", ';');
+    while (it.next()) |d| {
+        const colon = std.mem.indexOfScalar(u8, d, ':') orelse continue;
+        const name = trim(d[0..colon]);
+        const v = trim(d[colon + 1 ..]);
+        if (std.mem.eql(u8, name, "flood-color")) c = colorOf(v) orelse c;
+        if (std.mem.eql(u8, name, "flood-opacity")) op = opacityOf(v) orelse op;
+    }
+    return fade(c, op);
+}
+
+/// The first of a list of lengths (x="10 20 30"), or null.
+fn firstOf(attr: ?[]const u8, ref: f32) ?f32 {
+    var it = std.mem.tokenizeAny(u8, attr orelse return null, ", \t\r\n");
+    return length(it.next() orelse return null, ref);
+}
+
+/// The box around `b`'s corners through `t`.
+fn docBox(b: Box, t: Transform) Box {
+    const ps = [4]Point{
+        t.apply(.{ .x = b.x, .y = b.y }),
+        t.apply(.{ .x = b.x + b.w, .y = b.y }),
+        t.apply(.{ .x = b.x, .y = b.y + b.h }),
+        t.apply(.{ .x = b.x + b.w, .y = b.y + b.h }),
+    };
+    var x0 = ps[0].x;
+    var y0 = ps[0].y;
+    var x1 = x0;
+    var y1 = y0;
+    for (ps[1..]) |p| {
+        x0 = @min(x0, p.x);
+        y0 = @min(y0, p.y);
+        x1 = @max(x1, p.x);
+        y1 = @max(y1, p.y);
+    }
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// A box in the document's space back in `t`'s user space (the box
+/// around it there); null when `t` flattens it.
+fn userBox(b: Box, t: Transform) ?Box {
+    const det = t.a * t.d - t.b * t.c;
+    if (!(@abs(det) > 1e-12) or !std.math.isFinite(det)) return null;
+    const inv: Transform = .{
+        .a = t.d / det,
+        .b = -t.b / det,
+        .c = -t.c / det,
+        .d = t.a / det,
+        .e = (t.c * t.f - t.d * t.e) / det,
+        .f = (t.b * t.e - t.a * t.f) / det,
+    };
+    return docBox(b, inv);
+}
+
 /// The box around what `items` draw, in user space.
+/// The shapes' bounds in `items`, masks' left out: geometry, as an
+/// object bounding box is (SVG 2 §8.10), whatever clips or filters do.
+fn geometryBounds(items: []const Item) ?Box {
+    var box: ?Box = null;
+    // Per open group: whether its mask's items are being read.
+    // Nesting is far shallower (`max_groups` open); deeper ones untracked.
+    var in_mask: [64]bool = undefined;
+    var depth: usize = 0;
+    var masked: usize = 0; // open groups reading their mask
+    for (items) |it| switch (it) {
+        .group => |g| {
+            if (depth < in_mask.len) {
+                in_mask[depth] = g.mask;
+                if (g.mask) masked += 1;
+            }
+            depth += 1;
+        },
+        .end_mask => if (depth > 0 and depth <= in_mask.len and in_mask[depth - 1]) {
+            in_mask[depth - 1] = false;
+            masked -= 1;
+        },
+        .end => if (depth > 0) {
+            depth -= 1;
+            if (depth < in_mask.len and in_mask[depth]) masked -= 1;
+        },
+        .shape => |p| if (masked == 0) if (path.bounds(unstroked(p))) |b| {
+            // Less the pixel of reach `bounds` pads with: geometry alone.
+            const r: Box = .{ .x = b.x + 1, .y = b.y + 1, .w = @max(b.w - 2, 0), .h = @max(b.h - 2, 0) };
+            box = if (box) |x| join(x, r) else r;
+        },
+    };
+    return box;
+}
+
+fn unstroked(p: path.Path) path.Path {
+    var q = p;
+    q.stroke = null;
+    return q;
+}
+
+/// A group's items past its mask's (up to its `end_mask`), if it has one.
+fn contentOf(items: []const Item) []const Item {
+    var depth: usize = 0;
+    for (items, 0..) |it, i| switch (it) {
+        .group => depth += 1,
+        .end => depth -|= 1,
+        .end_mask => if (depth == 0) return items[i + 1 ..],
+        .shape => {},
+    };
+    return items;
+}
+
 fn itemsBounds(items: []const Item) ?Box {
     var box: ?Box = null;
-    for (items) |it| {
-        const r: Box = switch (it) {
+    var i: usize = 0;
+    while (i < items.len) : (i += 1) {
+        const r: Box = switch (items[i]) {
             .shape => |p| if (path.bounds(p)) |b| .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h } else continue,
-            .group => |g| g.box,
-            .end => continue,
+            // A group is its box: what's inside, its mask too, skipped.
+            .group => |g| blk: {
+                var depth: usize = 1;
+                while (depth > 0 and i + 1 < items.len) {
+                    i += 1;
+                    switch (items[i]) {
+                        .group => depth += 1,
+                        .end => depth -= 1,
+                        else => {},
+                    }
+                }
+                break :blk g.box;
+            },
+            .end_mask, .end => continue,
         };
         box = if (box) |b| join(b, r) else r;
     }
@@ -1200,6 +1803,17 @@ fn length(s: []const u8, ref: f32) ?f32 {
     const per: f32 = if (unit_name.len == 0 or std.mem.eql(u8, unit_name, "px")) 1 else if (std.mem.eql(u8, unit_name, "%")) ref / 100 else if (std.mem.eql(u8, unit_name, "pt")) 4.0 / 3.0 else if (std.mem.eql(u8, unit_name, "pc")) 16 else if (std.mem.eql(u8, unit_name, "mm")) 96.0 / 25.4 else if (std.mem.eql(u8, unit_name, "cm")) 96.0 / 2.54 else if (std.mem.eql(u8, unit_name, "in")) 96 else if (std.mem.eql(u8, unit_name, "em")) 16 else if (std.mem.eql(u8, unit_name, "ex")) 8 else return null;
     const r = v * per;
     return if (std.math.isFinite(r)) r else null;
+}
+
+/// A font size: a length, em and ex of the parent's size, as % is.
+fn fontSize(s: []const u8, parent: f32) ?f32 {
+    const t = trim(s);
+    for ([_]struct { []const u8, f32 }{ .{ "em", 1 }, .{ "ex", 0.5 } }) |u| if (std.mem.endsWith(u8, t, u[0])) {
+        const v = length(t[0 .. t.len - u[0].len], 0) orelse return null;
+        const r = v * u[1] * parent;
+        return if (std.math.isFinite(r)) r else null;
+    };
+    return length(t, parent);
 }
 
 /// A length that isn't a percentage (the root's width and height).
@@ -2231,4 +2845,543 @@ test "review of #369: a use in a clip path clips by what it refers to, moved and
         \\........
         \\
     );
+}
+
+const bundled = @import("../font/bundled.zig");
+
+test "masks: what they draw white shows, black hides, gray by its luminance" {
+    try expectPicture(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><mask id="m"><rect width="4" height="8" fill="#fff"/></mask><rect width="8" height="8" fill="#fff" mask="url(#m)"/></svg>
+    , 8,
+        \\####....
+        \\####....
+        \\####....
+        \\####....
+        \\####....
+        \\####....
+        \\####....
+        \\####....
+        \\
+    );
+    const gray = try render(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="8" height="8"><rect width="8" height="8" fill="#808080"/></mask><rect width="8" height="8" fill="#fff" mask="url(#m)"/></svg>
+    , 8);
+    defer testing.allocator.free(gray);
+    const half = try render(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><g opacity="0.502"><rect width="8" height="8" fill="#fff"/><rect width="1" height="1" fill="#fff"/></g></svg>
+    , 8);
+    defer testing.allocator.free(half);
+    try testing.expectEqual(half[3 * 8 + 3], gray[3 * 8 + 3]);
+    // The mask's region (in its user space here) cuts what shows.
+    try expectPicture(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><mask id="m" maskUnits="userSpaceOnUse" x="2" y="0" width="2" height="8"><rect width="8" height="8" fill="#fff"/></mask><rect width="8" height="8" fill="#fff" mask="url(#m)"/></svg>
+    , 8,
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\
+    );
+}
+
+test "filters: primitives read into steps, lengths in the document's units, results by name" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><filter id="f">
+        \\<feGaussianBlur stdDeviation="2 3" result="b"/><feOffset in="b" dx="1" dy="2"/>
+        \\<feFlood flood-color="red" flood-opacity="0.5"/><feComposite operator="in" in2="SourceAlpha"/>
+        \\<feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+        \\<feDropShadow dx="1" dy="1" stdDeviation="1" flood-color="#00f"/>
+        \\</filter><g transform="scale(2)"><rect width="4" height="4" filter="url(#f)"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    const g = doc.items[0].group;
+    // The region: the box 10% bigger each way, in the document's space.
+    for ([_]f32{ g.box.x, g.box.y, g.box.w, g.box.h }, [_]f32{ -0.8, -0.8, 9.6, 9.6 }) |got, want|
+        try testing.expectApproxEqAbs(want, got, 1e-4);
+    const st = g.filter;
+    try testing.expectEqual(6, st.len);
+    try testing.expectEqual(DrawList.FilterInput.source, st[0].in);
+    try testing.expectEqual(4, st[0].op.blur.x);
+    try testing.expectEqual(6, st[0].op.blur.y);
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[1].in);
+    try testing.expectEqual(2, st[1].op.offset.x);
+    try testing.expectEqual(4, st[1].op.offset.y);
+    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0, .a = 128 }, st[2].op.flood);
+    try testing.expectEqual(DrawList.CompositeOp.in, st[3].op.composite);
+    try testing.expectEqual(DrawList.FilterInput.previous, st[3].in);
+    try testing.expectEqual(DrawList.FilterInput.source_alpha, st[3].in2);
+    try testing.expectEqual(2, st[4].op.merge.len);
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[4].op.merge.inputs[0]);
+    try testing.expectEqual(DrawList.FilterInput.source, st[4].op.merge.inputs[1]);
+    try testing.expectEqual(2, st[5].op.drop_shadow.dx);
+    try testing.expectEqual(2, st[5].op.drop_shadow.x);
+    try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 255 }, st[5].op.drop_shadow.color);
+    try testing.expect(doc.items[1] == .shape);
+    try testing.expect(doc.items[2] == .end);
+}
+
+test "filters: a primitive not supported draws the element unfiltered; one with no primitives hides it" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><filter id="f"><feColorMatrix type="saturate" values="0"/></filter><filter id="e"/><rect width="4" height="4" filter="url(#f)"/><rect width="4" height="4" filter="url(#e)"/></svg>
+    , .{});
+    defer doc.deinit();
+    try testing.expectEqual(1, doc.items.len);
+    try testing.expect(doc.items[0] == .shape);
+}
+
+test "a blur spreads past the shape, within the filter region" {
+    const px = try render(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><filter id="f"><feGaussianBlur stdDeviation="1"/></filter><rect x="8" y="8" width="8" height="8" fill="#fff" filter="url(#f)"/></svg>
+    , 24);
+    defer testing.allocator.free(px);
+    try testing.expect(px[12 * 24 + 7] != 0xff000000);
+    try testing.expect(px[12 * 24 + 8] != 0xffffffff);
+    try testing.expectEqual(0xffffffff, px[12 * 24 + 12]);
+    // Out past the region (8 × 10% = 0.8 beyond the box): untouched.
+    try testing.expectEqual(0xff000000, px[12 * 24 + 6]);
+}
+
+/// The bundled Inter as a face for text tests.
+fn interFace(font: *Font) !text_measure.Face {
+    font.* = try Font.parse(bundled.sans);
+    return .{ .font = font, .id = 0 };
+}
+
+/// What `doc` draws: the box around its shapes' outlines, in user
+/// space (`path.bounds` pads a pixel for anti-aliasing).
+fn inkOf(doc: *const Document) ?Box {
+    var box: ?Box = null;
+    for (doc.items) |it| {
+        const b = docBox(boundsOf(it.shape.segments) orelse continue, it.shape.transform);
+        box = if (box) |x| join(x, b) else b;
+    }
+    return box;
+}
+
+test "text: no faces, nothing drawn; with them, glyph outlines filled like shapes" {
+    const src =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><text x="2" y="15" font-size="12" fill="#fff">Hi</text></svg>
+    ;
+    var none = try parse(testing.allocator, src, .{});
+    defer none.deinit();
+    try testing.expectEqual(0, none.items.len);
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    var doc = try parse(testing.allocator, src, .{ .faces = &.{face} });
+    defer doc.deinit();
+    try testing.expectEqual(1, doc.items.len);
+    try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, doc.items[0].shape.paint.solid);
+    const ink = inkOf(&doc).?;
+    // "Hi" at 12: from the pen at 2, cap height about 8.7 above 15.
+    try testing.expect(ink.x >= 2 and ink.x < 4);
+    try testing.expect(ink.y > 5 and ink.y < 7.5);
+    try testing.expectApproxEqAbs(@as(f32, 15), ink.y + ink.h, 0.01);
+    try testing.expect(ink.x + ink.w < 16);
+}
+
+test "text: anchored at its end or middle, tspans in order with their own style, spaces collapsed" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    const ink = struct {
+        fn of(f: text_measure.Face, src: []const u8) !Box {
+            var d = try parse(testing.allocator, src, .{ .faces = &.{f} });
+            defer d.deinit();
+            return inkOf(&d).?;
+        }
+    }.of;
+    const start = try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="30" y="15">Ab</text></svg>
+    );
+    const end = try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="30" y="15" text-anchor="end">Ab</text></svg>
+    );
+    const middle = try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="30" y="15" text-anchor="middle">Ab</text></svg>
+    );
+    try testing.expect(end.x + end.w <= 30.01 and end.x + end.w > 28);
+    // Trailing white space isn't text: it doesn't move the end.
+    const spaced = try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="30" y="15" text-anchor="end">Ab   </text></svg>
+    );
+    try testing.expectApproxEqAbs(end.x, spaced.x, 0.01);
+    // The middle is half as far back as the end.
+    try testing.expectApproxEqAbs(start.x - 2 * (start.x - middle.x), end.x, 0.01);
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15" fill="#fff">  A <tspan fill="red" dy="-2">B</tspan>
+        \\   D  </text></svg>
+    , .{ .faces = &.{face} });
+    defer doc.deinit();
+    try testing.expectEqual(3, doc.items.len);
+    const a = boundsOf(doc.items[0].shape.segments).?;
+    const b = boundsOf(doc.items[1].shape.segments).?;
+    const c = boundsOf(doc.items[2].shape.segments).?;
+    try testing.expectEqual(Color{ .r = 255, .g = 0, .b = 0 }, doc.items[1].shape.paint.solid);
+    try testing.expectEqual(Color{ .r = 255, .g = 255, .b = 255 }, doc.items[2].shape.paint.solid);
+    // In order, a space between each (collapsed from runs of white).
+    try testing.expect(a.x + a.w < b.x and b.x + b.w < c.x);
+    try testing.expect(b.x - (a.x + a.w) > 3);
+    // One space each: leading ones dropped, runs collapsed.
+    try testing.expect(a.x < 3);
+    // A space is about 4.5 wide at 16, two 9.
+    try testing.expect(b.x - (a.x + a.w) < 8 and c.x - (b.x + b.w) < 8);
+    // dy moves B up and what follows it too (D: flat on its baseline).
+    try testing.expectApproxEqAbs(a.y + a.h - 2, b.y + b.h, 0.01);
+    try testing.expectApproxEqAbs(a.y + a.h - 2, c.y + c.h, 0.01);
+}
+
+test "text: a trimmed chunk doesn't move the pen; font-size 0 and em; switch without faces; tspan opacity" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    const ink = struct {
+        fn of(f: text_measure.Face, src: []const u8) !?Box {
+            var d = try parse(testing.allocator, src, .{ .faces = &.{f} });
+            defer d.deinit();
+            return inkOf(&d);
+        }
+    }.of;
+    const plain = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="50" y="15" text-anchor="end">A</text></svg>
+    )).?;
+    const trailing = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="50" y="15" text-anchor="end">A<tspan dx="40"> </tspan></text></svg>
+    )).?;
+    try testing.expectApproxEqAbs(plain.x, trailing.x, 0.01);
+    // font-size 0: nothing drawn, not the inherited size.
+    try testing.expectEqual(null, try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15" font-size="0">A</text></svg>
+    ));
+    // 1em is the parent's size, as 100% is.
+    const pct = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 40"><g font-size="30"><text x="2" y="35" font-size="100%">A</text></g></svg>
+    )).?;
+    const em = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 40"><g font-size="30"><text x="2" y="35" font-size="1em">A</text></g></svg>
+    )).?;
+    try testing.expectApproxEqAbs(pct.h, em.h, 0.01);
+    // A switch without faces passes its text by for what can draw.
+    var sw = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><switch><text>Label</text><rect width="8" height="8"/></switch></svg>
+    , .{});
+    defer sw.deinit();
+    try testing.expectEqual(1, sw.items.len);
+    // A tspan at opacity 0 isn't painted, and keeps its place.
+    var op = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15">A<tspan opacity="0">B</tspan>C</text></svg>
+    , .{ .faces = &.{face} });
+    defer op.deinit();
+    var all = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15">ABC</text></svg>
+    , .{ .faces = &.{face} });
+    defer all.deinit();
+    try testing.expectEqual(2, op.items.len);
+    try testing.expectApproxEqAbs(boundsOf(all.items[0].shape.segments).?.x + boundsOf(all.items[0].shape.segments).?.w, boundsOf(op.items[1].shape.segments).?.x + boundsOf(op.items[1].shape.segments).?.w, 0.01);
+}
+
+test "a filter's children and a text's bytes, read again at every use, are charged to a budget" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    // A filter with many children that aren't primitives, used often.
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(testing.allocator);
+    try f.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\">");
+    for (0..2000) |_| try f.appendSlice(testing.allocator, "<desc/>");
+    try f.appendSlice(testing.allocator, "<feOffset dx=\"1\"/></filter>");
+    for (0..2000) |_| try f.appendSlice(testing.allocator, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try f.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, f.items, .{ .max_work = 1_000_000 }));
+    // An feMerge of many children, used often.
+    var m: std.ArrayList(u8) = .empty;
+    defer m.deinit(testing.allocator);
+    try m.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\"><feMerge>");
+    for (0..2000) |_| try m.appendSlice(testing.allocator, "<desc/>");
+    try m.appendSlice(testing.allocator, "</feMerge></filter>");
+    for (0..2000) |_| try m.appendSlice(testing.allocator, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try m.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, m.items, .{ .max_work = 1_000_000 }));
+    // A text of white space, used often: nothing drawn, every byte read.
+    var u: std.ArrayList(u8) = .empty;
+    defer u.deinit(testing.allocator);
+    try u.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><defs><text id=\"t\">");
+    for (0..5000) |_| try u.append(testing.allocator, ' ');
+    try u.appendSlice(testing.allocator, "</text></defs>");
+    for (0..1000) |_| try u.appendSlice(testing.allocator, "<use href=\"#t\"/>");
+    try u.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, u.items, .{ .faces = &.{face}, .max_work = 1_000_000 }));
+}
+
+test "a child's mask doesn't widen its parent's box: a group counts as its own box" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="#fff"/></mask><g opacity="0.5"><rect width="4" height="4" mask="url(#m)"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    const outer = doc.items[0].group;
+    // The rect's box, out to whole pixels; not the mask's 100.
+    try testing.expect(outer.box.w < 10 and outer.box.h < 10);
+}
+
+test "an ancestor's object bounding box is its content's geometry, not cut by a child's clip" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><clipPath id="c"><rect width="2" height="2"/></clipPath><filter id="f"><feOffset dx="0"/></filter><g filter="url(#f)"><g clip-path="url(#c)"><rect width="10" height="10"/></g></g></svg>
+    , .{});
+    defer doc.deinit();
+    // The filter's region, 120% of the 10 × 10 box, not of the 2 × 2 clip.
+    try testing.expect(doc.items[0].group.box.w >= 12 and doc.items[0].group.box.w <= 13);
+}
+
+test "an ancestor's object bounding box keeps a child's geometry its clip or mask hides wholly: the flood still fills" {
+    for ([_][]const u8{
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><clipPath id="c"><rect width="5" height="5"/></clipPath><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><g clip-path="url(#c)"><rect x="20" y="20" width="20" height="20"/></g></g></svg>
+        ,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="5" height="5"><rect width="5" height="5" fill="#fff"/></mask><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><g mask="url(#m)"><rect x="20" y="20" width="20" height="20"/></g></g></svg>
+    }) |src| {
+        var doc = try parse(testing.allocator, src, .{});
+        defer doc.deinit();
+        try testing.expect(doc.items.len > 0);
+        // 120% of the 20 × 20 box, from 18.
+        const b = doc.items[0].group.box;
+        try testing.expect(b.w >= 24 and b.w <= 25);
+        try testing.expect(b.x >= 17 and b.x <= 18);
+    }
+}
+
+test "an ancestor's object bounding box keeps a child that paints nothing: the flood still fills" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="20" y="20" width="20" height="20" fill="none"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    try testing.expect(doc.items.len > 0);
+    const b = doc.items[0].group.box;
+    try testing.expect(b.w >= 24 and b.w <= 25);
+    try testing.expect(b.x >= 17 and b.x <= 18);
+}
+
+test "inside a mask, a flood around a child its clip hides wholly still fills, and the mask's geometry stays its own" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><clipPath id="c"><rect width="5" height="5"/></clipPath><filter id="f"><feFlood flood-color="#fff"/></filter>
+        \\<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><g filter="url(#f)"><g clip-path="url(#c)"><rect x="20" y="20" width="20" height="20"/></g></g></mask>
+        \\<g mask="url(#m)"><rect x="60" y="60" width="10" height="10"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    // The masked group, then its mask's content: the flood's group, 120%
+    // of the 20 × 20 box from 18.
+    try testing.expect(doc.items.len > 1);
+    const flood = doc.items[1].group.box;
+    try testing.expect(flood.w >= 24 and flood.w <= 25);
+    try testing.expect(flood.x >= 17 and flood.x <= 18);
+}
+
+test "a filter's children's names, read at each use, are charged to the work budget" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><filter id=\"f\"><");
+    try src.appendNTimes(gpa, 'a', 10_000);
+    try src.appendSlice(gpa, "/><feMerge><");
+    try src.appendNTimes(gpa, 'b', 10_000);
+    try src.appendSlice(gpa, "/></feMerge></filter>");
+    for (0..20) |_| try src.appendSlice(gpa, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try src.appendSlice(gpa, "</svg>");
+    try testing.expectError(error.TooLarge, parse(gpa, src.items, .{ .max_work = 100_000 }));
+}
+
+test "a filter's attributes, read again at each use, are charged to the work budget" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><filter id=\"f\"><feOffset in=\"");
+    try src.appendNTimes(gpa, ' ', 10_000);
+    try src.appendSlice(gpa, "SourceGraphic\"/></filter>");
+    for (0..20) |_| try src.appendSlice(gpa, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try src.appendSlice(gpa, "</svg>");
+    try testing.expectError(error.TooLarge, parse(gpa, src.items, .{ .max_work = 100_000 }));
+}
+
+test "a result named with spaces around it is found by inputs naming it without them" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><filter id="f">
+        \\<feGaussianBlur stdDeviation="1" result="   b   "/><feOffset in="b" dx="1"/><feMerge><feMergeNode in=" b "/></feMerge>
+        \\</filter><rect width="4" height="4" filter="url(#f)"/></svg>
+    , .{});
+    defer doc.deinit();
+    const st = doc.items[0].group.filter;
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[1].in);
+    try testing.expectEqual(DrawList.FilterInput{ .result = 0 }, st[2].op.merge.inputs[0]);
+}
+
+test "an ancestor's object bounding box leaves out strokes: geometry, as the shape's own" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="30" y="30" width="10" height="10" stroke="black" stroke-width="10"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    const b = doc.items[0].group.box;
+    try testing.expect(b.w >= 12 and b.w <= 13);
+    try testing.expect(b.x >= 28 and b.x <= 29);
+}
+
+test "a filtered group's layer is its filter's region, not cut to its clip or mask: what an offset moves in stays" {
+    for ([_][]const u8{
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><clipPath id="c"><rect x="20" width="10" height="10"/></clipPath><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="10"><feOffset dx="20"/></filter><rect x="2" width="4" height="10" filter="url(#f)" clip-path="url(#c)"/></svg>
+        ,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><mask id="m" maskUnits="userSpaceOnUse" x="20" y="0" width="10" height="10"><rect width="40" height="10" fill="#fff"/></mask><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="10"><feOffset dx="20"/></filter><rect x="2" width="4" height="10" filter="url(#f)" mask="url(#m)"/></svg>
+    }) |src| {
+        var doc = try parse(testing.allocator, src, .{});
+        defer doc.deinit();
+        const b = doc.items[0].group.box;
+        // The source at 2..6 is in the layer, and where it moves, 22..26.
+        try testing.expect(b.x <= 2 and b.x + b.w >= 26);
+    }
+}
+
+test "a blur of one axis on a turned element blurs along the axis it turned to" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><filter id="f"><feGaussianBlur stdDeviation="4 0"/><feDropShadow stdDeviation="2 0"/></filter><rect x="10" y="10" width="8" height="8" transform="rotate(90 14 14)" filter="url(#f)"/></svg>
+    , .{});
+    defer doc.deinit();
+    const steps = doc.items[0].group.filter;
+    try testing.expectApproxEqAbs(@as(f32, 0), steps[0].op.blur.x, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 4), steps[0].op.blur.y, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0), steps[1].op.drop_shadow.x, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 2), steps[1].op.drop_shadow.y, 1e-4);
+}
+
+test "masks and filters that refer to themselves or nest past the budget are cut, never endless" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><mask id="m"><rect width="8" height="8" fill="#fff" mask="url(#m)"/><use href="#r"/></mask><rect id="r" width="8" height="8" fill="#fff" mask="url(#m)"/></svg>
+    , .{ .faces = &.{face} });
+    defer doc.deinit();
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(testing.allocator);
+    try big.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\">");
+    for (0..40) |_| try big.appendSlice(testing.allocator, "<feOffset dx=\"1\"/>");
+    try big.appendSlice(testing.allocator, "</filter><rect width=\"4\" height=\"4\" filter=\"url(#f)\"/></svg>");
+    var many = try parse(testing.allocator, big.items, .{});
+    defer many.deinit();
+    try testing.expectEqual(DrawList.max_filter_steps, many.items[0].group.filter.len);
+    // Text past the segment budget: too large.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    try long.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>");
+    for (0..2000) |_| try long.appendSlice(testing.allocator, "Wombat ");
+    try long.appendSlice(testing.allocator, "</text></svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, long.items, .{ .faces = &.{face}, .max_segments = 10_000 }));
+}
+
+test "masks, filters and text: every prefix and thousands of mutations, a document or an error, never a crash" {
+    const al = testing.allocator;
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    const seed =
+        \\<svg viewBox="0 0 8 8"><mask id="m" maskContentUnits="objectBoundingBox" x="0" width="1"><rect width=".5" height="1" fill="#ccc"/></mask>
+        \\<filter id="f" filterUnits="userSpaceOnUse" x="-1" y="-1" width="10" height="10"><feGaussianBlur stdDeviation="0.5 1" result="b"/><feOffset in="b" dx="1"/>
+        \\<feFlood style="flood-color:red;flood-opacity:.4"/><feComposite operator="in" in2="SourceAlpha"/><feMerge><feMergeNode in="b"/><feMergeNode/></feMerge><feDropShadow/></filter>
+        \\<g mask="url(#m)" filter="url(#f)" transform="rotate(10)"><text x="1 2" y="6" dy="-1" font-size="5" text-anchor="middle" fill="#fff">A<tspan dx="1" fill="red" style="text-anchor:end">b</tspan> c</text></g>
+        \\<rect width="3" height="3" mask="url(#m)" filter="url(#f)" stroke="#0f0"/></svg>
+    ;
+    var prng: std.Random.DefaultPrng = .init(450);
+    const r = prng.random();
+    var work: [seed.len]u8 = undefined;
+    var list: DrawList = .{};
+    defer list.deinit(al);
+    var px: [16 * 16]u32 = undefined;
+    var bmp: Bitmap = .{ .pixels = &px, .width = 16, .height = 16, .stride = 16 };
+    var ras = try Rasterizer.init(al, 1, 1);
+    defer ras.deinit(al);
+    var cache = GlyphCache.init(al, 1 << 16);
+    defer cache.deinit();
+    var drawn: usize = 0;
+    for (0..seed.len + 2000) |i| {
+        const bytes = if (i < seed.len) seed[0..i] else blk: {
+            @memcpy(&work, seed);
+            for (0..1 + r.uintLessThan(usize, 4)) |_| work[r.uintLessThan(usize, work.len)] = switch (r.uintLessThan(u8, 3)) {
+                0 => "0123456789.-e,#()% <>/\"'"[r.uintLessThan(usize, 24)],
+                else => r.int(u8),
+            };
+            break :blk &work;
+        };
+        var doc = parse(al, bytes, .{ .faces = &.{face} }) catch continue;
+        defer doc.deinit();
+        list.clear();
+        try doc.draw(.{ .x = 0, .y = 0, .w = 16, .h = 16 }, ListSink{ .list = &list });
+        try software.render(al, list.commands.items, &bmp, &ras, &cache);
+        drawn += 1;
+    }
+    // Most mutants still parse: the drawing code ran on them.
+    try testing.expect(drawn > 500);
+}
+
+test "out of memory while reading masks, filters and text: an error, nothing leaked" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    const src =
+        \\<svg viewBox="0 0 8 8"><mask id="m"><rect width="4" height="8" fill="#fff"/></mask><filter id="f"><feGaussianBlur stdDeviation="1" result="b"/><feMerge><feMergeNode in="b"/></feMerge></filter>
+        \\<text x="1" y="6" mask="url(#m)" filter="url(#f)">Hi<tspan dy="1">!</tspan></text></svg>
+    ;
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(al: Allocator, s: []const u8, fc: text_measure.Face) !void {
+            var doc = try parse(al, s, .{ .faces = &.{fc} });
+            doc.deinit();
+        }
+    }.f, .{ src, face });
+}
+
+test "a filter's lengths scale with the drawing" {
+    try expectPicture(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="4"><feOffset dx="2"/></filter><rect width="1" height="1" fill="#fff" filter="url(#f)"/></svg>
+    , 8,
+        \\....##..
+        \\....##..
+        \\........
+        \\........
+        \\........
+        \\........
+        \\........
+        \\........
+        \\
+    );
+}
+
+test "a mask's content in objectBoundingBox units is in fractions of what it masks" {
+    try expectPicture(
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><mask id="m" maskContentUnits="objectBoundingBox"><rect width=".5" height="1" fill="#fff"/></mask><rect x="2" width="4" height="8" fill="#fff" mask="url(#m)"/></svg>
+    , 8,
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\..##....
+        \\
+    );
+}
+
+test "masks, filters and text drawn: checked by hand against librsvg 2.61" {
+    const al = testing.allocator;
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    var doc = try parse(al,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 120" width="160" height="120"><rect width="160" height="120" fill="#ffffff"/><mask id="m"><rect x="0" y="0" width="70" height="50" fill="#fff"/><circle cx="35" cy="25" r="12" fill="#000"/><rect x="0" y="35" width="70" height="15" fill="#808080"/></mask><filter id="b"><feGaussianBlur stdDeviation="3"/></filter><filter id="s" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="3" dy="3" stdDeviation="2" flood-color="#000" flood-opacity="0.6"/></filter><filter id="g"><feGaussianBlur in="SourceAlpha" stdDeviation="2" result="blur"/><feOffset in="blur" dx="2" dy="2" result="off"/><feFlood flood-color="#3060c0"/><feComposite operator="in" in2="off"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><rect x="10" y="10" width="60" height="40" fill="#d03030" mask="url(#m)"/><rect x="90" y="15" width="40" height="30" fill="#30a050" filter="url(#b)"/><rect x="15" y="68" width="45" height="35" rx="6" fill="#e0b020" filter="url(#s)"/><text x="110" y="95" font-size="24" text-anchor="middle" fill="#202020" filter="url(#g)">Zig<tspan fill="#c03080" dy="-4">!</tspan></text></svg>
+    , .{ .faces = &.{face} });
+    defer doc.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(al);
+    try doc.draw(.{ .x = 0, .y = 0, .w = 320, .h = 240 }, ListSink{ .list = &list });
+    const px = try al.alloc(u32, 320 * 240);
+    defer al.free(px);
+    @memset(px, 0xff000000);
+    const b: Bitmap = .{ .pixels = px, .width = 320, .height = 240, .stride = 320 };
+    var r = try Rasterizer.init(al, 1, 1);
+    defer r.deinit(al);
+    var cache = GlyphCache.init(al, 1 << 20);
+    defer cache.deinit();
+    var bb = b;
+    try software.render(al, list.commands.items, &bb, &r, &cache);
+    try golden.expectMatches(b, "svg_effects");
 }

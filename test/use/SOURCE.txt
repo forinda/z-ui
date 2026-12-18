@@ -1,0 +1,26 @@
+Test data for zui's Universal Shaping Engine (src/ui/text/use.zig's
+tests). Not part of zui's package: build.zig.zon ships src/ only.
+
+Fonts: Noto Sans Sinhala, Balinese, Javanese, Batak, Chakma, Tai Tham,
+Sundanese, Tirhuta, Sharada, Brahmi, Buginese, Cham, Lepcha, Khojki,
+Modi, Takri, Limbu, Meetei Mayek, Tai Viet, Tai Le and Saurashtra, and
+Noto Serif Tibetan, Regular, as Ubuntu's fonts-noto-core
+20201225-2build1 installs them (/usr/share/fonts/truetype/noto/).
+Copyright The Noto Project Authors; SIL Open Font License 1.1
+(Noto-OFL.txt).
+
+corpus.txt: a script tag and a text per line, tab between: words, then
+strings made at random from each script's block (random.seed(779):
+built from the block's USE categories, bases most often, with ZWJ,
+ZWNJ, CGJ and U+25CC now and then, 25 per script; random.seed(7): any
+code points of the block, 15 per script). Made by corpus.py from
+src/ui/text/use_tables.zig, run here:
+
+    python3 -I corpus.py ../../src/ui/text/use_tables.zig > corpus.txt
+
+expected.txt: HarfBuzz 12.3.2's output for each line (Ubuntu's
+libharfbuzz0b, through GObject introspection, gir1.2-harfbuzz-0.0):
+glyph@cluster+advance+x offset+y offset per glyph, in font units.
+Made by shape.py, run here:
+
+    python3 -I shape.py > expected.txt

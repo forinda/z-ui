@@ -13,6 +13,7 @@
 //! .../gdef
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// `glyph`'s index in a coverage table, null when not covered.
 pub fn coverageIndex(table: []const u8, glyph: u16) ?u16 {
@@ -170,6 +171,22 @@ pub const Lookup = struct {
         const set = if (flag & 0x10 != 0) be(u16, data, 6 + 2 * @as(usize, count)) orelse return null else 0;
         return .{ .data = data, .kind = be(u16, data, 0).?, .props = .{ .flag = flag, .set = set }, .count = count };
     }
+
+    /// The work budget of applying `lookups` of `list` to `len` glyphs:
+    /// real fonts try a handful of subtables and rules per glyph and
+    /// lookup or subtable (Noto Sans Balinese's `dist`: 337 subtables);
+    /// a font built to make far more work stops there. A lookup counts
+    /// the subtables its bytes can hold, at most `max_subtables`.
+    pub fn budget(list: []const u8, lookups: []const u16, len: usize) u64 {
+        var units: u64 = lookups.len;
+        for (lookups) |index| if (at(list, index)) |l| {
+            units += @min(l.count, (l.data.len -| 6) / 2, max_subtables);
+        };
+        return 4096 +| 64 *| units *| len;
+    }
+
+    /// The most subtables of a lookup the budget counts.
+    pub const max_subtables = 512;
 
     /// Subtable `k` and its type, an extension (lookup type `ext`: 7 in
     /// GSUB, 9 in GPOS) seen through; null when unreadable.
@@ -397,47 +414,96 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     }
     // Matched: apply each record at its input position. A nested
     // lookup that changes the buffer's length (GSUB only) changes the
-    // input sequence too, as in HarfBuzz: glyphs a multiple substitution
-    // adds join it after the position, glyphs a ligature takes leave
-    // it; later records index the sequence as changed.
+    // input sequence too, as HarfBuzz's apply_lookup does it: positions
+    // are counted as HarfBuzz's buffer holds glyphs, without those a
+    // ligature took (GSUB's `Item.flags.gone`, which stay where they
+    // stood here), moved by the change in that count, then found in the
+    // buffer again; later records index the sequence as changed.
     var n = n_input;
     var end = at[n - 1] + 1;
+    // Each position as glyphs not taken, from the first's: counted once,
+    // kept by the arithmetic below as records change the buffer. GPOS's
+    // buffer never changes length: none counted.
+    var rank: [max_context]usize = undefined;
+    const Item = @typeInfo(@TypeOf(c.glyphs())).pointer.child;
+    const takes = comptime @hasField(Item, "flags") and @hasField(@FieldType(Item, "flags"), "gone");
+    if (takes) {
+        if (builtin.is_test) rank_scans += 1;
+        if (!c.spend(at[n - 1] - at[0])) return @min(@max(end, i + 1), c.glyphs().len);
+        const g = c.glyphs();
+        var live: usize = 0;
+        var p = at[0];
+        for (0..n) |k| {
+            while (p < at[k]) : (p += 1) {
+                if (!isGone(g[p])) live += 1;
+            }
+            rank[k] = live;
+        }
+    }
     for (0..count) |r| {
         // Each record is work, applied or not.
         if (!c.spend(1)) break;
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
-        const before = c.glyphs().len;
+        const len_before = c.glyphs().len;
+        const live_before = c.live();
         _ = try c.applyAt(lookup, at[seq_index], depth + 1);
-        const after = c.glyphs().len;
-        if (after == before) continue;
-        if (after > before) {
-            const added = @min(after - before, max_context - n);
-            const shift = after - before;
-            // Later positions move right; the added glyphs follow.
-            var k = n;
-            while (k > seq_index + 1) {
-                k -= 1;
-                if (k + added < max_context) at[k + added] = at[k] + shift;
+        const inserted = c.glyphs().len - len_before;
+        if (inserted == 0 and c.live() == live_before) continue;
+        if (!takes) continue; // GPOS: nothing moves
+        end += inserted;
+        // HarfBuzz's arithmetic on the counted positions.
+        const delta: isize = @as(isize, @intCast(c.live())) - @as(isize, @intCast(live_before));
+        if (delta != 0) {
+            const next: usize = @as(usize, seq_index) + 1;
+            if (delta > 0) {
+                const d: usize = @intCast(delta);
+                if (n + d > max_context) break; // as HarfBuzz: no more records
+                std.mem.copyBackwards(usize, rank[next + d .. n + d], rank[next..n]);
+                for (next..next + d) |k| rank[k] = rank[k - 1] + 1;
+                for (next + d..n + d) |k| rank[k] += d;
+                n += d;
+            } else {
+                const d: usize = @min(@as(usize, @intCast(-delta)), n - next);
+                std.mem.copyForwards(usize, rank[next .. n - d], rank[next + d .. n]);
+                n -= d;
+                for (next..n) |k| rank[k] -|= @as(usize, @intCast(-delta));
             }
-            for (1..added + 1) |a| at[seq_index + a] = at[seq_index] + a;
-            n += added;
-            end += shift;
-        } else {
-            // ponytail: taken to be the input positions after this one,
-            // as HarfBuzz's apply_lookup does (its TODO, discussion
-            // 3538): a nested ligature with other lookup flags that eats a
-            // glyph the match skipped drops a later input position
-            // instead. Exact needs the lookup to say which it removed.
-            const removed = before - after;
-            const gone = @min(removed, n - seq_index - 1);
-            for (seq_index + 1..n - gone) |k| at[k] = at[k + gone] - removed;
-            n -= gone;
-            end -= @min(end - at[seq_index] - 1, removed);
         }
+        // Back to the buffer: the glyph not taken at each count from the
+        // first position (which a nested lookup keeps: it applies there
+        // or after it).
+        const g = c.glyphs();
+        var live: usize = 0;
+        var p = at[0];
+        var w: usize = 0;
+        for (0..n) |k| {
+            while (p < g.len and (isGone(g[p]) or live < rank[k])) : (p += 1) {
+                if (!isGone(g[p])) live += 1;
+            }
+            if (p >= g.len or (w > 0 and p <= at[w - 1])) break;
+            at[w] = p;
+            w += 1;
+        }
+        n = w;
+        // The walk back, as work: the positions it went over, so a short
+        // context near the start doesn't pay for the whole buffer.
+        if (!c.spend((@min(p, g.len) -| at[0]) + 1)) break;
+        if (n == 0) break;
     }
     return @min(@max(end, i + 1), c.glyphs().len);
+}
+
+/// How often a context counted its positions (tests).
+pub var rank_scans: usize = 0;
+
+/// Whether a buffer's glyph was taken by a ligature (GSUB's items;
+/// GPOS's never are).
+fn isGone(item: anytype) bool {
+    const T = @TypeOf(item);
+    if (!@hasField(T, "flags") or !@hasField(@FieldType(T, "flags"), "gone")) return false;
+    return item.flags.gone;
 }
 
 /// The class of `glyph` in class definition `def`; class 0 for every
@@ -480,4 +546,15 @@ pub fn sub(bytes: []const u8, base: usize, off: usize) ?[]const u8 {
 pub fn be(comptime T: type, bytes: []const u8, off: usize) ?T {
     if (off > bytes.len or bytes.len - off < @sizeOf(T)) return null;
     return std.mem.readInt(T, bytes[off..][0..@sizeOf(T)], .big);
+}
+
+const testing = std.testing;
+
+test "the work budget counts only the subtables a lookup's bytes can hold, at most max_subtables each" {
+    // A lookup list of one lookup at offset 4: type 1, flag 0, a count of
+    // 65535 subtables, and room for two offsets.
+    const list = [_]u8{ 0, 1, 0, 4, 0, 1, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+    try testing.expectEqual(@as(u64, 4096 + 64 * (1 + 2) * 10), Lookup.budget(&list, &.{0}, 10));
+    // Huge lengths saturate rather than wrap.
+    try testing.expectEqual(std.math.maxInt(u64), Lookup.budget(&list, &.{0}, std.math.maxInt(usize)));
 }

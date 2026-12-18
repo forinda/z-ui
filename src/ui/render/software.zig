@@ -30,6 +30,8 @@ const Bitmap = @import("Bitmap.zig");
 const Rasterizer = @import("Rasterizer.zig");
 const damage = @import("damage.zig");
 const DrawList = @import("DrawList.zig");
+const filters = @import("filter.zig");
+const blend_mod = @import("blend.zig");
 const Color = @import("color.zig").Color;
 const srgb = @import("color.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
@@ -112,6 +114,13 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
     const has_images = for (cmds) |cmd| {
         if (cmd == .image and shrinks(cmd.image)) break true;
     } else false;
+    // A filter reads its whole layer (a blur reaches across bands): drawn
+    // on one thread.
+    // ponytail: the whole list on one thread; a filtered group drawn
+    // first and the bands after it if filters get common in big frames.
+    const has_filter = for (cmds) |cmd| {
+        if (cmd == .push_group and cmd.push_group.filter.len > 0) break true;
+    } else false;
     const shrunk = try gpa.alloc(?ImageCache.Shrunk, if (has_images) cmds.len else 0);
     defer gpa.free(shrunk);
     try prepareImages(cmds, clip, images, shrunk);
@@ -125,7 +134,7 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, ta
     // bands from memory at once wait on it (#748).
     const pixels = height * @as(usize, @intCast(clip.x1 - clip.x0));
     const bands = @min(@max(2 * wanted, pixels / band_pixels), max_bands, height / min_band_rows, pixels / min_band_pixels);
-    if (wanted <= 1 or bands <= 1) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
+    if (wanted <= 1 or bands <= 1 or has_filter) return drawRows(gpa, cmds, target, area, alone, r, .{ .cache = glyphs }, shrunk, null);
     const workers = @min(wanted, bands);
 
     // Threads drawing at once only read the glyph cache: every glyph
@@ -501,7 +510,10 @@ const Glyphs = union(enum) {
 /// empty or null: averaged here).
 /// `only`: the indices of the commands to draw, in order (`binCommands`:
 /// those that may draw in the band, and every clip and group); null, all.
-fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, band: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk, only: ?[]const u32) Error!void {
+fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, rows_drawn: Rows, r: *Rasterizer, glyphs: Glyphs, shrunk: []const ?ImageCache.Shrunk, only: ?[]const u32) Error!void {
+    // The rows drawn: the band's, or every row inside a filtered group
+    // (it is filtered whole).
+    var band = rows_drawn;
     // Each entry: the clip and exact edges to go back to, whether a
     // group pushed it (pop_group's), and a soft clip's saved edge pixels.
     var stack: [max_clips]Pushed = undefined;
@@ -513,7 +525,10 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
     var ng: usize = 0;
     var scratch: Scratch = .{};
     defer scratch.deinit(gpa);
-    defer for (groups[0..ng]) |g| gpa.free(g.pixels);
+    defer for (groups[0..ng]) |g| {
+        gpa.free(g.pixels);
+        if (g.mask) |m| gpa.free(m);
+    };
     var clip = clipOf(area, target);
     // The clip's exact edges; those crossing pixels are covered in part
     // by the soft clips open.
@@ -573,6 +588,15 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             if (depth == max_clips or ng == max_groups) return error.UnbalancedClip;
             stack[depth] = .{ .clip = clip, .edges = edges, .group = true, .soft = null };
             depth += 1;
+            const outer = clip;
+            const outer_band = band;
+            const filtered = g.filter.len > 0;
+            // A filter reaches across its whole region: the layer is all
+            // of `rect` on the target, whatever the clip, in every row.
+            if (filtered) {
+                clip = .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height };
+                band = .{ .y0 = std.math.minInt(i32), .y1 = std.math.maxInt(i32) };
+            }
             // ponytail: a group's rect rounds to whole pixels (its clip
             // path, when set, is what's anti-aliased; SVG and PDF set
             // one); its edges soft as push_clip's if a group without a
@@ -585,23 +609,40 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             };
             clip.x1 = @max(clip.x0, clip.x1);
             clip.y1 = @max(clip.y0, clip.y1);
-            edges = edges.cut(.{ .x = @floatFromInt(clip.x0), .y = @floatFromInt(clip.y0), .w = @floatFromInt(clip.x1 - clip.x0), .h = @floatFromInt(clip.y1 - clip.y0) });
+            const whole_px: DrawList.Rect = .{ .x = @floatFromInt(clip.x0), .y = @floatFromInt(clip.y0), .w = @floatFromInt(clip.x1 - clip.x0), .h = @floatFromInt(clip.y1 - clip.y0) };
+            edges = if (filtered) .of(clip) else edges.cut(whole_px);
             // The layer holds only the band's rows of it.
             drawn = band.of(clip);
             const w: usize = @intCast(drawn.x1 - drawn.x0);
             const h: usize = @intCast(drawn.y1 - drawn.y0);
             const px = try gpa.alloc(u32, w * h);
+            errdefer gpa.free(px);
             @memset(px, 0);
-            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip };
+            const mask: ?[]u32 = if (g.mask != .none) try gpa.alloc(u32, w * h) else null;
+            if (mask) |m| @memset(m, 0);
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .mask_kind = g.mask, .masking = g.mask != .none, .blend = g.blend, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
             ng += 1;
-            surface = .{ .bmp = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
+            // A mask draws first, into a layer of its own.
+            surface = .{ .bmp = .{ .pixels = mask orelse px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
+            view = surface.view(drawn);
+        },
+        .end_mask => {
+            if (ng == 0 or !groups[ng - 1].masking or !stack[depth - 1].group) return error.UnbalancedClip;
+            const g = &groups[ng - 1];
+            g.masking = false;
+            surface.bmp.pixels = g.pixels;
             view = surface.view(drawn);
         },
         .pop_group => {
-            if (depth == 0 or !stack[depth - 1].group) return error.UnbalancedClip;
+            if (depth == 0 or !stack[depth - 1].group or groups[ng - 1].masking) return error.UnbalancedClip;
             ng -= 1;
             const g = groups[ng];
-            defer gpa.free(g.pixels);
+            defer {
+                gpa.free(g.pixels);
+                if (g.mask) |m| gpa.free(m);
+            }
+            if (g.filter.len > 0) try filters.apply(gpa, g.pixels, @intCast(g.layer.x1 - g.layer.x0), @intCast(g.layer.y1 - g.layer.y0), g.filter, g.filter_scale);
+            band = g.band;
             surface = g.prev;
             depth -= 1;
             clip = stack[depth].clip;
@@ -1294,36 +1335,91 @@ const Group = struct {
     layer: Clip,
     opacity: u8,
     clip: ?path.Path,
+    /// The mask's layer, as big; null without one.
+    mask: ?[]u32 = null,
+    mask_kind: DrawList.Mask = .none,
+    /// Drawing the mask still (before `end_mask`).
+    masking: bool = false,
+    blend: DrawList.Blend = .normal,
+    filter: []const DrawList.FilterStep = &.{},
+    filter_scale: f32 = 1,
+    /// The clip and rows around it: where the layer goes.
+    outer: Clip,
+    band: Rows,
 };
+
+/// A mask pixel's luminance times its alpha (premultiplied sRGB, as SVG's
+/// luminance mask reads it: sRGB coefficients over the sRGB values).
+fn luminance(p: u32) u32 {
+    const rf: f32 = @floatFromInt(p >> 16 & 0xff);
+    const gf: f32 = @floatFromInt(p >> 8 & 0xff);
+    const bf: f32 = @floatFromInt(p & 0xff);
+    return @intFromFloat(@min(255, @round(0.2125 * rf + 0.7154 * gf + 0.0721 * bf)));
+}
 
 /// Puts a group's layer on `dst`: each pixel at the group's opacity,
 /// times the clip path's coverage there.
 fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Surface, g: Group) Error!void {
     const w: usize = @intCast(g.layer.x1 - g.layer.x0);
-    const h: usize = @intCast(g.layer.y1 - g.layer.y0);
-    if (w == 0 or h == 0 or g.opacity == 0) return;
-    var view = dst.view(g.layer);
+    // Only where the clip and rows around it let it go (a filtered
+    // group's layer reaches past them).
+    const into = g.band.of(g.outer);
+    const put: Clip = .{
+        .x0 = @max(g.layer.x0, into.x0),
+        .y0 = @max(g.layer.y0, into.y0),
+        .x1 = @max(@max(g.layer.x0, into.x0), @min(g.layer.x1, into.x1)),
+        .y1 = @max(@max(g.layer.y0, into.y0), @min(g.layer.y1, into.y1)),
+    };
+    const pw: usize = @intCast(put.x1 - put.x0);
+    const ph: usize = @intCast(put.y1 - put.y0);
+    if (pw == 0 or ph == 0 or g.opacity == 0) return;
+    var view = dst.view(put);
     var cov: ?Coverage = null;
-    if (g.clip) |cp| cov = try pathCoverage(gpa, r, scratch, g.area, g.layer, cp) orelse return;
-    for (0..h) |y| for (0..w) |x| {
-        const src = g.pixels[y * w + x];
+    if (g.clip) |cp| cov = try pathCoverage(gpa, r, scratch, g.area, put, cp) orelse return;
+    const dx: usize = @intCast(put.x0 - g.layer.x0);
+    const dy: usize = @intCast(put.y0 - g.layer.y0);
+    for (0..ph) |y| for (0..pw) |x| {
+        const i = (y + dy) * w + x + dx;
+        const src = g.pixels[i];
         const a: u8 = @intCast(src >> 24);
         if (a == 0) continue;
         var m: u32 = g.opacity;
         if (cov) |c| {
-            const px = g.layer.x0 + @as(i32, @intCast(x)) - c.ox;
-            const py = g.layer.y0 + @as(i32, @intCast(y)) - c.oy;
+            const px = put.x0 + @as(i32, @intCast(x)) - c.ox;
+            const py = put.y0 + @as(i32, @intCast(y)) - c.oy;
             if (px < 0 or py < 0 or px >= c.w or py >= c.h) continue;
             m = (m * c.a[@as(usize, @intCast(py)) * c.w + @as(usize, @intCast(px))] + 127) / 255;
         }
+        if (g.mask) |mk| m = (m * (if (g.mask_kind == .alpha) mk[i] >> 24 else luminance(mk[i])) + 127) / 255;
         if (m == 0) continue;
         const un = struct {
             fn f(v: u32, alpha: u8) u8 {
                 return @intCast(@min(255, ((v & 0xff) * 255 + alpha / 2) / alpha));
             }
         }.f;
-        view.blend(@intCast(x), @intCast(y), .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a }, @intCast(m));
+        var c: Color = .{ .r = un(src >> 16, a), .g = un(src >> 8, a), .b = un(src, a), .a = a };
+        if (g.blend != .normal) c = blended(g.blend, view.pixels[y * view.stride + x], c);
+        view.blend(@intCast(x), @intCast(y), c, @intCast(m));
     };
+}
+
+/// `c` as it is put over `under` (premultiplied) in a blend mode: in
+/// straight sRGB values, as PDF blends device colors.
+fn blended(mode: DrawList.Blend, under: u32, c: Color) Color {
+    const ab: u32 = under >> 24;
+    if (ab == 0) return c;
+    const f = struct {
+        fn of(v: u32, a: u32) f32 {
+            return @as(f32, @floatFromInt(@min(255, ((v & 0xff) * 255 + a / 2) / a))) / 255;
+        }
+        fn byte(v: f32) u8 {
+            return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+        }
+    };
+    const cb = .{ f.of(under >> 16, ab), f.of(under >> 8, ab), f.of(under, ab) };
+    const cs = .{ @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255, @as(f32, @floatFromInt(c.b)) / 255 };
+    const out = blend_mod.mix(mode, cb, @as(f32, @floatFromInt(ab)) / 255, cs);
+    return .{ .r = f.byte(out[0]), .g = f.byte(out[1]), .b = f.byte(out[2]), .a = c.a };
 }
 
 /// `from..to` cut to `0..len`, as indexes.
@@ -2583,6 +2679,170 @@ test "a group clips like push_clip, and clips inside it work" {
         .pop_clip,
     });
     try testing.expectEqualSlices(u32, &want, &px);
+}
+
+test "a mask: what it draws white shows the group, black hides it, gray halves it, a color by its luminance" {
+    const full: DrawList.Command = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
+    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .mask = .luminance } };
+    const half = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }})), &half);
+    const gray = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0x808080) } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff80) } }})), &gray);
+    // Red's luminance: 0.2125 × 255 = 54.
+    const red = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff36) } }})), &red);
+    // Nothing drawn in the mask: nothing shows.
+    const none = try draw(&.{ g, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{})), &none);
+}
+
+fn whiteRect(x: f32, y: f32, w: f32, h: f32) DrawList.Command {
+    return .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
+}
+
+fn filterGroup(steps: []const DrawList.FilterStep) DrawList.Command {
+    return .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .filter = steps } };
+}
+
+test "filters: offset, flood composited into the source, merge, a drop shadow" {
+    const moved = try draw(&.{ filterGroup(&.{.{ .op = .{ .offset = .{ .x = 2, .y = 1 } } }}), whiteRect(0, 0, 2, 2), .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{whiteRect(2, 1, 2, 2)})), &moved);
+    const red: Color = .hex(0xff0000);
+    const tinted = try draw(&.{ filterGroup(&.{ .{ .op = .{ .flood = red } }, .{ .in2 = .source, .op = .{ .composite = .in } } }), whiteRect(1, 1, 3, 2), .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 3, .h = 2 }, .color = red } }})), &tinted);
+    // Outside the source: the flood alone.
+    const outside = try draw(&.{ filterGroup(&.{ .{ .op = .{ .flood = red } }, .{ .in2 = .source, .op = .{ .composite = .out } } }), whiteRect(0, 0, 8, 4), .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 4, .w = 8, .h = 4 }, .color = red } }})), &outside);
+    var merge: DrawList.FilterStep = .{ .op = .{ .merge = .{} } };
+    merge.op.merge.inputs[0] = .{ .result = 0 };
+    merge.op.merge.inputs[1] = .source;
+    merge.op.merge.len = 2;
+    const twice = try draw(&.{ filterGroup(&.{ .{ .in = .source, .op = .{ .offset = .{ .x = 4, .y = 0 } } }, merge }), whiteRect(0, 0, 2, 2), .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{ whiteRect(0, 0, 2, 2), whiteRect(4, 0, 2, 2) })), &twice);
+    const shadow = try draw(&.{ filterGroup(&.{.{ .op = .{ .drop_shadow = .{ .dx = 2, .dy = 0, .x = 0, .y = 0, .color = red } } }}), whiteRect(0, 0, 3, 2), .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{ .{ .rect = .{ .rect = .{ .x = 2, .y = 0, .w = 3, .h = 2 }, .color = red } }, whiteRect(0, 0, 3, 2) })), &shadow);
+    // The source's alpha, black.
+    const alpha = try draw(&.{ filterGroup(&.{ .{ .in = .source_alpha, .op = .{ .offset = .{ .x = 0, .y = 0 } } }, .{ .op = .{ .composite = .over }, .in2 = .{ .result = 0 } } }), .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{})), &alpha);
+}
+
+test "a blur: spread evenly both ways, nothing gained or lost, out to the filter region" {
+    var big: [32 * 32]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &big, .width = 32, .height = 32, .stride = 32 };
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2.5, .y = 2.5 } } }};
+    try drawInto(&b, &.{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
+        .{ .rect = .{ .rect = .{ .x = 14, .y = 14, .w = 4, .h = 4 }, .color = white } },
+        .pop_group,
+    });
+    const px = struct {
+        fn f(p: []const u32, x: usize, y: usize) u8 {
+            return @truncate(p[y * 32 + x]);
+        }
+    }.f;
+    // Symmetric about the square's middle, falling away from it.
+    for (0..16) |i| {
+        try testing.expectEqual(px(&big, i, 15), px(&big, 31 - i, 16));
+        try testing.expectEqual(px(&big, 15, i), px(&big, 16, 31 - i));
+    }
+    try testing.expect(px(&big, 15, 15) < 255);
+    try testing.expect(px(&big, 15, 15) > px(&big, 11, 15));
+    try testing.expect(px(&big, 9, 15) > 0);
+    try testing.expectEqual(0, px(&big, 0, 15));
+}
+
+test "a filtered group is filtered whole even when only part of it is drawn" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 3, .y = 1 } } }};
+    const cmds = [_]DrawList.Command{
+        .{ .push_clip = .{ .x = 0, .y = 0, .w = 32, .h = 32 } },
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
+        .{ .rect = .{ .rect = .{ .x = 4, .y = 4, .w = 8, .h = 24 }, .color = white } },
+        .pop_group,
+        .pop_clip,
+    };
+    var whole: [32 * 32]u32 = @splat(black);
+    var a: Bitmap = .{ .pixels = &whole, .width = 32, .height = 32, .stride = 32 };
+    try renderArea(testing.allocator, &cmds, &a, .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, &r, &glyphs);
+    var part: [32 * 32]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &part, .width = 32, .height = 32, .stride = 32 };
+    const area: damage.Area = .{ .x0 = 10, .y0 = 6, .x1 = 20, .y1 = 12 };
+    try renderArea(testing.allocator, &cmds, &b, area, &r, &glyphs);
+    for (0..32) |y| for (0..32) |x| {
+        const in = x >= 10 and x < 20 and y >= 6 and y < 12;
+        try testing.expectEqual(if (in) whole[y * 32 + x] else black, part[y * 32 + x]);
+    };
+}
+
+test "a blend mode mixes a group with what's beneath; an alpha mask reads only alpha" {
+    const al = testing.allocator;
+    var px: [4]u32 = undefined;
+    var b: Bitmap = .{ .pixels = &px, .width = 2, .height = 2, .stride = 2 };
+    var r = try Rasterizer.init(al, 1, 1);
+    defer r.deinit(al);
+    var cache = GlyphCache.init(al, 1 << 16);
+    defer cache.deinit();
+    const back = [_]DrawList.Command{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } }};
+    // Multiply: white beneath gray keeps gray; a gray layer over gray
+    // multiplies in sRGB values: 0x80 × 0x80 / 255 = 0x40.
+    const cmds = back ++ [_]DrawList.Command{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .blend = .multiply } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } },
+        .pop_group,
+    };
+    @memset(&px, 0xff000000);
+    try render(al, &cmds, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xff404040), px[0]);
+    // Screen over the same: 1 − (1 − ½)² ≈ 0xc0.
+    var screen = cmds;
+    screen[1].push_group.blend = .screen;
+    try render(al, &screen, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xffc0c0c0), px[0]);
+    // An alpha mask: a black mask at half alpha shows half the group
+    // (a luminance one would show nothing).
+    const masked = [_]DrawList.Command{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .mask = .alpha } },
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hexa(0x00000080) } },
+        .end_mask,
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0xffffff) } },
+        .pop_group,
+    };
+    @memset(&px, 0xff000000);
+    try render(al, &masked, &b, &r, &cache);
+    const half = px[0] & 0xff;
+    try testing.expect(half > 0x90 and half < 0xd0);
+    var lum = masked;
+    lum[0].push_group.mask = .luminance;
+    @memset(&px, 0xff000000);
+    try render(al, &lum, &b, &r, &cache);
+    try testing.expectEqual(@as(u32, 0xff000000), px[0]);
+}
+
+test "masks and filters drawn on threads are the same as on one" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var pool: std.Io.Threaded = .init(testing.allocator, .{});
+    defer pool.deinit();
+    var threads: Threads = .{ .count = 4, .io = pool.io() };
+    defer threads.deinit(testing.allocator);
+    // Blurred further than a band is tall: a thread drawing only its
+    // band's commands would miss what spills into it.
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 4, .y = 16 } } }};
+    const cmds = [_]DrawList.Command{
+        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .mask = .luminance } },
+        .{ .rect = .{ .rect = .{ .x = 20, .y = 30, .w = 200, .h = 100 }, .color = .hex(0xa0a0a0) } },
+        .end_mask,
+        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .color = .hex(0x3366cc) } },
+        .pop_group,
+        .{ .push_group = .{ .rect = .{ .x = 10, .y = 100, .w = 280, .h = 190 }, .filter = &blur } },
+        .{ .rect = .{ .rect = .{ .x = 50, .y = 180, .w = 100, .h = 3 }, .color = white } },
+        .pop_group,
+    };
+    try expectThreadedSame(&cmds, 300, 300, .{ .x0 = 0, .y0 = 0, .x1 = 300, .y1 = 300 }, &glyphs, &threads);
+    try expectThreadedSame(&cmds, 300, 300, .{ .x0 = 40, .y0 = 120, .x1 = 260, .y1 = 200 }, &glyphs, &threads);
 }
 
 test "groups and clips must nest" {
