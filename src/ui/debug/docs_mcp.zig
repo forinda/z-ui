@@ -35,7 +35,7 @@ pub const max_index = 1 << 20;
 /// The most pages `pages.json` may list; past it, `Malformed`.
 pub const max_pages = 1000;
 /// The most page text kept at once; a search past it reads no more
-/// pages.
+/// pages, a page read past it isn't kept.
 // ponytail: one budget for the whole cache; per-page eviction if the
 // site ever outgrows it.
 pub const max_cached = 64 << 20;
@@ -101,6 +101,9 @@ pub fn Docs(comptime Source: type) type {
         pages: ?[]const Page = null,
         bodies: std.StringHashMapUnmanaged([]const u8) = .empty,
         cached: usize = 0,
+        /// The most page text kept (`max_cached`); a page past it is read
+        /// for the call alone.
+        budget: usize = max_cached,
         read_at: i64 = 0,
         /// Why the last call was refused (`error.Refused`).
         why: []const u8 = "",
@@ -149,7 +152,7 @@ pub fn Docs(comptime Source: type) type {
             if (std.mem.eql(u8, name, "read_page")) {
                 const path = argString(args, "path") orelse return d.refuse("path is missing");
                 const page = find(pages, path) orelse return d.refuse("no such page; list_pages lists them");
-                return d.body(page);
+                return d.body(arena, page);
             }
             if (std.mem.eql(u8, name, "search_docs")) {
                 const query = std.mem.trim(u8, argString(args, "query") orelse "", " \t\r\n");
@@ -159,7 +162,7 @@ pub fn Docs(comptime Source: type) type {
             }
             if (std.mem.eql(u8, name, "features")) {
                 const page = find(pages, "/design/features") orelse return error.NotFound;
-                return d.features(arena, try d.body(page), argString(args, "area"));
+                return d.features(arena, try d.body(arena, page), argString(args, "area"));
             }
             unreachable; // mcp.handleWith calls only `info.tools`
         }
@@ -205,11 +208,13 @@ pub fn Docs(comptime Source: type) type {
             return kept.items;
         }
 
-        /// A page's markdown, read once while the cache holds.
-        fn body(d: *D, page: Page) RunError![]const u8 {
+        /// A page's markdown, read once while the cache holds; past its
+        /// budget, read into `arena` for this call alone.
+        fn body(d: *D, arena: std.mem.Allocator, page: Page) RunError![]const u8 {
             if (d.bodies.get(page.path)) |b| return b;
             const bytes = try d.source.get(d.gpa, page.markdown, max_page);
             defer d.gpa.free(bytes);
+            if (bytes.len > d.budget -| d.cached) return arena.dupe(u8, bytes);
             const a = d.cache.allocator();
             const kept = try a.dupe(u8, bytes);
             try d.bodies.put(a, page.path, kept);
@@ -229,7 +234,7 @@ pub fn Docs(comptime Source: type) type {
                 if (fuzzy.score(query, p.title)) |s| score += 10 + @max(s, 0);
                 // ponytail: past `max_cached` a search reads no more pages
                 // (the site is ~40 of them); evict by use if it grows.
-                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and d.cached < max_cached) d.body(p) catch |err| switch (err) {
+                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and d.cached < d.budget) d.body(arena, p) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.NotFound, error.TooLarge => "", // searched by title alone
                     else => blk: {
@@ -520,6 +525,20 @@ test "what was read is kept for a quarter of an hour, then read again" {
     fake.now = ttl_ms;
     _ = try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}");
     try testing.expectEqual(4, fake.gets);
+}
+
+test "a page past the cache's budget is read for its call alone, not kept" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: Fake = .{ .files = &files };
+    var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
+    defer d.deinit();
+    d.budget = 1;
+    const first = try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}");
+    const again = try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}");
+    try testing.expectEqualStrings(first.text, again.text);
+    try testing.expectEqual(3, fake.gets); // pages.json, the page twice
+    try testing.expectEqual(0, d.cached);
 }
 
 test "search_docs ranks pages by title and the query's words, with the lines matched" {
