@@ -80,6 +80,9 @@ pub const Options = struct {
     max_shapes: usize = 1 << 18,
     /// Most path segments in all (gradient stops count too).
     max_segments: usize = 1 << 21,
+    /// Most work read again at each use: a filter's children visited, a
+    /// text's bytes scanned.
+    max_work: usize = 1 << 24,
     /// Most groups (layers for opacity and clip paths); past it, opacity
     /// is folded into the shapes' paint and clip paths are dropped.
     max_groups: usize = 256,
@@ -470,6 +473,8 @@ const Walker = struct {
     items: std.ArrayList(Item) = .empty,
     shapes: usize = 0,
     segments: usize = 0,
+    /// Work done again at each use (`Options.max_work`).
+    work: usize = 0,
     /// Groups open now, and made in all.
     groups: usize = 0,
     groups_made: usize = 0,
@@ -801,7 +806,7 @@ const Walker = struct {
     /// A filter element's primitives as steps, their lengths through
     /// `t` (the user space of the element it filters) into the
     /// document's.
-    fn filterOf(w: *Walker, fi: u32, t: Transform) Allocator.Error!FilterRef {
+    fn filterOf(w: *Walker, fi: u32, t: Transform) Error!FilterRef {
         const fnode = w.x.node(fi);
         var steps: std.ArrayList(DrawList.FilterStep) = .empty;
         var names: [DrawList.max_filter_steps]?[]const u8 = @splat(null);
@@ -810,6 +815,7 @@ const Walker = struct {
         const Prim = enum { feGaussianBlur, feOffset, feFlood, feDropShadow, feMerge, feComposite };
         for (fnode.kids) |k| {
             if (steps.items.len == DrawList.max_filter_steps) break;
+            try w.spend(1);
             const kn = w.x.node(k);
             const prim = std.meta.stringToEnum(Prim, local(kn.name)) orelse {
                 if (std.mem.startsWith(u8, local(kn.name), "fe")) return .ignored;
@@ -997,7 +1003,14 @@ const Walker = struct {
         try w.addText(chunks, st, pen, n.text[from..], opacity);
     }
 
-    fn addText(w: *Walker, chunks: *std.ArrayList(Chunk), st: *const Style, pen: *Pen, raw: []const u8, opacity: f32) Allocator.Error!void {
+    /// Takes `n` units of `Options.max_work`.
+    fn spend(w: *Walker, n: usize) Error!void {
+        w.work +|= n;
+        if (w.work > w.opts.max_work) return error.TooLarge;
+    }
+
+    fn addText(w: *Walker, chunks: *std.ArrayList(Chunk), st: *const Style, pen: *Pen, raw: []const u8, opacity: f32) Error!void {
+        try w.spend(raw.len + 1);
         var c: Chunk = .{ .st = st.*, .x = pen.x, .y = pen.y, .dx = pen.dx, .dy = pen.dy, .opacity = opacity };
         for (raw) |ch| {
             if (ch == '\n') continue;
@@ -2937,6 +2950,29 @@ test "text: a trimmed chunk doesn't move the pen; font-size 0 and em; switch wit
     defer all.deinit();
     try testing.expectEqual(2, op.items.len);
     try testing.expectApproxEqAbs(boundsOf(all.items[0].shape.segments).?.x + boundsOf(all.items[0].shape.segments).?.w, boundsOf(op.items[1].shape.segments).?.x + boundsOf(op.items[1].shape.segments).?.w, 0.01);
+}
+
+test "a filter's children and a text's bytes, read again at every use, are charged to a budget" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    // A filter with many children that aren't primitives, used often.
+    var f: std.ArrayList(u8) = .empty;
+    defer f.deinit(testing.allocator);
+    try f.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\">");
+    for (0..2000) |_| try f.appendSlice(testing.allocator, "<desc/>");
+    try f.appendSlice(testing.allocator, "<feOffset dx=\"1\"/></filter>");
+    for (0..2000) |_| try f.appendSlice(testing.allocator, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try f.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, f.items, .{ .max_work = 1_000_000 }));
+    // A text of white space, used often: nothing drawn, every byte read.
+    var u: std.ArrayList(u8) = .empty;
+    defer u.deinit(testing.allocator);
+    try u.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><defs><text id=\"t\">");
+    for (0..5000) |_| try u.append(testing.allocator, ' ');
+    try u.appendSlice(testing.allocator, "</text></defs>");
+    for (0..1000) |_| try u.appendSlice(testing.allocator, "<use href=\"#t\"/>");
+    try u.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, u.items, .{ .faces = &.{face}, .max_work = 1_000_000 }));
 }
 
 test "masks and filters that refer to themselves or nest past the budget are cut, never endless" {
