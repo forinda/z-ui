@@ -150,6 +150,11 @@ pub const Touches = struct {
         return t.fling != null;
     }
 
+    /// Whether a finger is held or a fling goes on.
+    pub fn active(t: *const Touches) bool {
+        return t.state != .idle or t.fling != null;
+    }
+
     /// Forgets the finger and any fling (its window's input blocked).
     pub fn reset(t: *Touches) void {
         t.* = .{ .scale = t.scale };
@@ -182,7 +187,7 @@ pub const Touches = struct {
     /// `reset`, and the pointer the finger or fling made leaves (onto
     /// `q`), as a fling's end leaves it. Nothing when there was none.
     pub fn cancel(t: *Touches, q: *event.Queue) void {
-        const had = t.state != .idle or t.fling != null;
+        const had = t.active();
         t.reset();
         if (had) q.push(.pointer_leave);
     }

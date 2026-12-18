@@ -2693,14 +2693,15 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         .touch => |t| ui.touches.feed(t, ui.clock_ms, ui.scale, !(ui.reduced_motion orelse ui.system.reduceMotion()), &ui.pending),
         // A pen is heard as itself (pressure, tilt...), then as a pointer.
         .pen => |p| {
-            if (ui.touches.flinging()) ui.touches.reset(); // the pen has the pointer: a fling stops
+            if (ui.touches.active()) ui.touches.reset(); // the pen has the pointer: a finger or fling lets go
             ui.pending.push(e);
             ui.pending.push(p.pointer());
         },
-        // The mouse has the pointer: a fling stops (its scrolls would go
-        // where the mouse is), the pointer left to the mouse.
+        // The mouse has the pointer: a finger held or a fling lets go
+        // (its scrolls would go where the mouse is, its lift take the
+        // mouse's pointer away), the pointer left to the mouse.
         .pointer_enter, .pointer_motion, .pointer_button, .scroll => {
-            if (ui.touches.flinging()) ui.touches.reset();
+            if (ui.touches.active()) ui.touches.reset();
             ui.pending.push(e);
         },
         .resize => |r| {
@@ -7892,6 +7893,21 @@ test "a fling stops when the mouse takes the pointer, or reduced motion comes on
         try ui.run(std.testing.io, &w, &app, App.build);
         try testing.expect(!ui.touches.flinging());
         try testing.expectEqual(then, app.scrolls);
+    }
+}
+
+test "a finger held when the mouse or a pen takes the pointer is let go: its later moves scroll nothing, its lift leaves nothing" {
+    for ([_]bool{ false, true }) |by_pen| {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.addEvent(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+        ui.addEvent(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 40, .time = 110 } });
+        while (ui.pending.pop()) |_| {}
+        if (by_pen) ui.addEvent(.{ .pen = .{ .tool = .pen, .phase = .motion, .x = 5, .y = 5 } }) else ui.addEvent(.{ .pointer_motion = .{ .x = 5, .y = 5 } });
+        while (ui.pending.pop()) |_| {}
+        ui.addEvent(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 10, .time = 120 } });
+        ui.addEvent(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 10, .time = 400 } });
+        try testing.expectEqual(0, ui.pending.len);
     }
 }
 
