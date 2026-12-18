@@ -14,6 +14,7 @@
 // would resample.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const DrawList = @import("DrawList.zig");
 const Bitmap = @import("Bitmap.zig");
 const color = @import("color.zig");
@@ -177,14 +178,17 @@ fn whole(v: f32, size: usize) i64 {
 fn blur(a: std.mem.Allocator, px: []Px, w: usize, h: usize, sx: f32, sy: f32) !void {
     const line = try a.alloc(Px, @max(w, h));
     const work = try a.alloc(Px, @max(workLen(w, sx), workLen(h, sy)));
+    // A narrow layer's lines through the blur's kernel, worked out once.
+    const kx: ?[]f32 = if (w > 0 and direct(w, sx)) try kernelOf(a, w, sx) else null;
+    const ky: ?[]f32 = if (h > 0 and direct(h, sy)) try kernelOf(a, h, sy) else null;
     if (sx > 0 and std.math.isFinite(sx)) for (0..h) |y| {
         for (0..w) |x| line[x] = px[y * w + x];
-        blurLine(line[0..w], work, sx);
+        if (kx) |k| blurDirect(line[0..w], work, k) else blurLine(line[0..w], work, sx);
         for (0..w) |x| px[y * w + x] = line[x];
     };
     if (sy > 0 and std.math.isFinite(sy)) for (0..w) |x| {
         for (0..h) |y| line[y] = px[y * w + x];
-        blurLine(line[0..h], work, sy);
+        if (ky) |k| blurDirect(line[0..h], work, k) else blurLine(line[0..h], work, sy);
         for (0..h) |y| px[y * w + x] = line[y];
     };
 }
@@ -201,6 +205,44 @@ fn padOf(sigma: f32) usize {
 }
 
 const max_pad = 4096;
+
+/// The weights of a blur of `sigma` (2 or more) at offsets -(n-1)..n-1
+/// (`n - 1` the middle): a unit's spread by the box passes.
+fn kernelOf(a: std.mem.Allocator, n: usize, sigma: f32) ![]f32 {
+    const len = 2 * n - 1;
+    const line = try a.alloc(Px, len);
+    defer a.free(line);
+    const work = try a.alloc(Px, workLen(len, sigma));
+    defer a.free(work);
+    @memset(line, .{ 0, 0, 0, 0 });
+    line[n - 1] = .{ 1, 0, 0, 0 };
+    blurLine(line, work, sigma);
+    const k = try a.alloc(f32, len);
+    for (k, line) |*x, p| x.* = p[0];
+    return k;
+}
+
+/// `v` blurred through `kernel` (from `kernelOf(v.len, ..)`); `work`
+/// at least `v.len` long.
+fn blurDirect(v: []Px, work: []Px, kernel: []const f32) void {
+    const tmp = work[0..v.len];
+    @memcpy(tmp, v);
+    for (v, 0..) |*o, i| {
+        var acc: Px = .{ 0, 0, 0, 0 };
+        for (tmp, 0..) |p, j| add(&acc, p, kernel[i + v.len - 1 - j]);
+        o.* = acc;
+    }
+}
+
+/// Whether a line of `n` is cheaper blurred through its kernel (n² a
+/// line) than by the box passes over its room past the ends.
+// ponytail: between the two, a line of ~160 still visits ~160 values a
+// pixel at the widest room; a closed form of the three boxes would make
+// every line O(n).
+fn direct(n: usize, sigma: f32) bool {
+    if (!(sigma >= 2) or !std.math.isFinite(sigma)) return false;
+    return n * n < 3 * (n + 2 * padOf(sigma));
+}
 
 /// What `blurLine` needs as `work` for a line of `n` at `sigma`.
 fn workLen(n: usize, sigma: f32) usize {
@@ -268,7 +310,11 @@ fn add(acc: *Px, p: Px, wk: f32) void {
 
 /// A box blur in place: each value the mean of `left` before it,
 /// itself and `right` after it (outside: transparent).
+/// Values a box pass visits, for tests.
+var box_visits: usize = 0;
+
 fn box(v: []Px, tmp: []Px, left: usize, right: usize) void {
+    if (builtin.is_test) box_visits += v.len;
     @memcpy(tmp, v);
     const n = left + right + 1;
     const inv = 1 / @as(f32, @floatFromInt(n));
@@ -304,6 +350,39 @@ test "blurs keep what they spread: the sum stays when nothing falls off the ends
         for (v) |p| sum += p[3];
         try testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-4);
         try testing.expect(v[32][3] < 1);
+    }
+}
+
+test "a blur far wider than a narrow layer does no work across room past its ends, line by line" {
+    // 1 × 2048, σ 3000 across: each line one pixel, its room 4096 a side.
+    const px = try testing.allocator.alloc(Px, 2048);
+    defer testing.allocator.free(px);
+    for (px, 0..) |*p, i| p.* = .{ 0, 0, 0, if (i % 2 == 0) 1 else 0 };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    box_visits = 0;
+    try blur(arena.allocator(), px, 1, 2048, 3000, 0);
+    try testing.expect(box_visits < 100_000);
+    // As the box passes give it.
+    var one = [1]Px{.{ 0, 0, 0, 1 }};
+    const work = try testing.allocator.alloc(Px, workLen(1, 3000));
+    defer testing.allocator.free(work);
+    blurLine(&one, work, 3000);
+    try testing.expectApproxEqAbs(one[0][3], px[0][3], 1e-6);
+}
+
+test "a narrow line blurred through its kernel blurs as the box passes do" {
+    const v0 = [5]Px{ .{ 0, 0, 0, 1 }, .{ 0.2, 0, 0, 0.5 }, .{ 0, 0, 0, 0 }, .{ 0, 0.3, 0, 0.3 }, .{ 0, 0, 0, 1 } };
+    for ([_]f32{ 2, 3.3, 10, 40 }) |sigma| {
+        var a = v0;
+        const work = try testing.allocator.alloc(Px, workLen(a.len, sigma));
+        defer testing.allocator.free(work);
+        blurLine(&a, work, sigma);
+        const k = try kernelOf(testing.allocator, a.len, sigma);
+        defer testing.allocator.free(k);
+        var b = v0;
+        blurDirect(&b, work, k);
+        for (a, b) |x, y| for (0..4) |c| try testing.expectApproxEqAbs(x[c], y[c], 1e-5);
     }
 }
 
