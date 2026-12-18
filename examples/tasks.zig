@@ -1828,6 +1828,8 @@ test "tasks: a card due tomorrow turns late at midnight" {
 }
 
 test "tasks: an issue made late in the evening keeps its day when edited" {
+    // Off Linux the local zone is UTC, whatever TZ says.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     const h = try Harness.create(true);
     defer h.destroy();
     var env: std.process.Environ.Map = .init(testing.allocator);
