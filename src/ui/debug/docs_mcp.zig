@@ -214,6 +214,8 @@ pub fn Docs(comptime Source: type) type {
             if (d.bodies.get(page.path)) |b| return b;
             const bytes = try d.source.get(d.gpa, page.markdown, max_page);
             defer d.gpa.free(bytes);
+            // Tool text is a JSON string: a page that isn't UTF-8 isn't one.
+            if (!std.unicode.utf8ValidateSlice(bytes)) return error.Malformed;
             if (bytes.len > d.budget -| d.cached) return arena.dupe(u8, bytes);
             const a = d.cache.allocator();
             const kept = try a.dupe(u8, bytes);
@@ -229,14 +231,21 @@ pub fn Docs(comptime Source: type) type {
             // title alone, so a search waits on one failed read, not one
             // per page. A page gone (404) doesn't stop it.
             var reachable = true;
+            // A page past the cache's budget read once: no more (each
+            // would stay in the call's memory).
+            var room = true;
             for (pages) |p| {
                 var score: f32 = 0;
                 if (fuzzy.score(query, p.title)) |s| score += 10 + @max(s, 0);
                 // ponytail: past `max_cached` a search reads no more pages
                 // (the site is ~40 of them); evict by use if it grows.
-                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and d.cached < d.budget) d.body(arena, p) catch |err| switch (err) {
+                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and room and d.cached < d.budget) read: {
+                    const t = d.body(arena, p) catch |err| break :read err;
+                    if (d.bodies.get(p.path) == null) room = false;
+                    break :read t;
+                } catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.NotFound, error.TooLarge => "", // searched by title alone
+                    error.NotFound, error.TooLarge, error.Malformed => "", // searched by title alone
                     else => blk: {
                         reachable = false;
                         break :blk "";
@@ -636,6 +645,31 @@ test "a search reads the pages it can, past one that's gone" {
     const r = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}");
     try testing.expect(!r.err);
     try testing.expect(std.mem.indexOf(u8, r.text, "/guide/getting-started") != null);
+}
+
+test "a page that isn't UTF-8 is an error to read and left out of a search, which goes on" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var some = files;
+    some[1].body = "# z-ui\n\xff\xfe button\n";
+    var fake: Fake = .{ .files = &some };
+    var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
+    defer d.deinit();
+    try testing.expect((try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}")).err);
+    const r = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}");
+    try testing.expect(!r.err);
+    try testing.expect(std.mem.indexOf(u8, r.text, "/guide/getting-started") != null);
+}
+
+test "a search reads no more pages once one didn't fit the cache's budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: Fake = .{ .files = &files };
+    var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
+    defer d.deinit();
+    d.budget = 1;
+    _ = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}");
+    try testing.expectEqual(2, fake.gets); // pages.json, one page
 }
 
 test "a search stops reading pages once the site is unreachable, so one slow site holds up one read, not all" {
