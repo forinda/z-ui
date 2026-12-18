@@ -850,8 +850,10 @@ const Walker = struct {
         const Prim = enum { feGaussianBlur, feOffset, feFlood, feDropShadow, feMerge, feComposite };
         for (fnode.kids) |k| {
             if (steps.items.len == DrawList.max_filter_steps) break;
-            try w.spend(1);
             const kn = w.x.node(k);
+            // Its attributes are read again at each use, its inputs
+            // compared with each result named before.
+            try w.spend(1 + attrBytes(kn) * (1 + steps.items.len));
             const prim = std.meta.stringToEnum(Prim, local(kn.name)) orelse {
                 if (std.mem.startsWith(u8, local(kn.name), "fe")) return .ignored;
                 continue;
@@ -877,8 +879,8 @@ const Walker = struct {
                     step.op = .{ .merge = .{} };
                     const m = &step.op.merge;
                     for (kn.kids) |mk| {
-                        try w.spend(1);
                         const mn = w.x.node(mk);
+                        try w.spend(1 + attrBytes(mn) * (1 + steps.items.len));
                         if (!std.mem.eql(u8, local(mn.name), "feMergeNode") or m.len == DrawList.max_merge) continue;
                         m.inputs[m.len] = inputOf(mn.attr("in"), done) orelse return .ignored;
                         m.len += 1;
@@ -894,6 +896,14 @@ const Walker = struct {
         }
         if (steps.items.len == 0) return .hidden;
         return .{ .steps = steps.items };
+    }
+
+    /// The bytes of `n`'s attributes, names and values: what reading
+    /// them costs.
+    fn attrBytes(n: *const xml.Node) usize {
+        var bytes: usize = 0;
+        for (n.attrs) |a| bytes +|= a.name.len + a.value.len;
+        return bytes;
     }
 
     /// A mask's or filter's region (x, y, width, height in `units`:
@@ -3126,6 +3136,18 @@ test "an ancestor's object bounding box keeps a child's geometry its clip or mas
         try testing.expect(b.w >= 24 and b.w <= 25);
         try testing.expect(b.x >= 17 and b.x <= 18);
     }
+}
+
+test "a filter's attributes, read again at each use, are charged to the work budget" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><filter id=\"f\"><feOffset in=\"");
+    try src.appendNTimes(gpa, ' ', 10_000);
+    try src.appendSlice(gpa, "SourceGraphic\"/></filter>");
+    for (0..20) |_| try src.appendSlice(gpa, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try src.appendSlice(gpa, "</svg>");
+    try testing.expectError(error.TooLarge, parse(gpa, src.items, .{ .max_work = 100_000 }));
 }
 
 test "an ancestor's object bounding box leaves out strokes: geometry, as the shape's own" {
