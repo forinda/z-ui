@@ -186,10 +186,16 @@ fn str(o: ?syntax.Object) ?[]const u8 {
 fn methodOf(enc: Dict, which: []const u8) Error!Method {
     const name = enc.get(which) orelse return .none;
     if (name != .name) return error.Unsupported;
-    if (std.mem.eql(u8, name.name, "Identity")) return .none;
+    return methodNamed(enc, name.name);
+}
+
+/// The method of the crypt filter named `name` in `enc`'s `CF`
+/// (`Identity`: none).
+pub fn methodNamed(enc: Dict, name: []const u8) Error!Method {
+    if (std.mem.eql(u8, name, "Identity")) return .none;
     const cf = enc.get("CF") orelse return error.Unsupported;
     if (cf != .dict) return error.Unsupported;
-    const f = cf.dict.get(name.name) orelse return error.Unsupported;
+    const f = cf.dict.get(name) orelse return error.Unsupported;
     if (f != .dict) return error.Unsupported;
     const cfm = f.dict.get("CFM") orelse return .none;
     if (cfm != .name) return error.Unsupported;

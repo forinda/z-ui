@@ -165,8 +165,11 @@ fn decrypted(f: *File, o: Object, ref: Ref) Error!Object {
             // Metadata left in the clear, or a stream naming the
             // Identity crypt filter, stays as it is.
             const t = st.dict.get("Type");
-            const clear = (!h.metadata and t != null and t.? == .name and std.mem.eql(u8, t.?.name, "Metadata")) or identityCrypt(st.dict);
-            break :blk .{ .stream = .{ .dict = d, .data = if (clear) st.data else try f.decryptBytes(h, ref, st.data, true) } };
+            const own = try f.streamCrypt(st.dict);
+            const clear = (!h.metadata and t != null and t.? == .name and std.mem.eql(u8, t.?.name, "Metadata")) or (own != null and own.? == .none);
+            var with = h.*;
+            if (own) |m| with.streams = m;
+            break :blk .{ .stream = .{ .dict = d, .data = if (clear) st.data else try f.decryptBytes(&with, ref, st.data, true) } };
         },
         else => o,
     };
@@ -186,17 +189,23 @@ fn decryptedDict(f: *File, d: Dict, ref: Ref) Error!Dict {
     return .{ .keys = d.keys, .values = values };
 }
 
-/// Whether a stream's filters include `/Crypt` with the Identity filter
-/// (named, or by default).
-fn identityCrypt(d: Dict) bool {
-    const names = d.get("Filter") orelse return false;
-    const list: []const Object = switch (names) {
-        .name => &.{names},
-        .array => |arr| arr,
-        else => return false,
+/// A stream's own crypt filter (`/Crypt` among its filters): its
+/// method, `none` for Identity (named, or by default); null: none named.
+fn streamCrypt(f: *File, d: Dict) Error!?crypt_mod.Method {
+    const names = d.get("Filter") orelse return null;
+    const parms = d.get("DecodeParms") orelse d.get("DP");
+    const p: ?Object = switch (names) {
+        .name => |n| if (std.mem.eql(u8, n, "Crypt")) parms else return null,
+        .array => |arr| for (arr, 0..) |n, i| {
+            if (n == .name and std.mem.eql(u8, n.name, "Crypt")) break if (parms) |ps| (if (ps == .array and i < ps.array.len) ps.array[i] else null) else null;
+        } else return null,
+        else => return null,
     };
-    for (list) |n| if (n == .name and std.mem.eql(u8, n.name, "Crypt")) return true;
-    return false;
+    const name = if (p) |x| (if (x == .dict) x.dict.get("Name") else null) else null;
+    if (name == null or name.? != .name) return .none;
+    const enc = try f.dictOf(f.trailer.get("Encrypt") orelse return .none) orelse return .none;
+    // One the handler doesn't name: the document's own method.
+    return crypt_mod.methodNamed(enc, name.?.name) catch null;
 }
 
 /// Whether the trailer leads to a catalog.
@@ -798,6 +807,29 @@ test "an update whose older section won't load: the index rebuilt before the Enc
     var f = try open(a, bytes, .{});
     try testing.expect(f.crypt != null);
     try testing.expect((try f.pages()).len > 0);
+}
+
+test "a stream's own /Crypt filter: Identity left as it is, a named one's method used" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = struct {
+        fn f(al: std.mem.Allocator, text: []const u8) !Dict {
+            var p: syntax.Parser = .{ .s = text, .a = al };
+            return (try p.object()).dict;
+        }
+    }.f;
+    var f: File = .{ .a = a, .bytes = "", .opts = .{}, .header = 0 };
+    f.trailer = try parse(a, "<< /Encrypt << /Filter /Standard /V 4 /R 4 /CF << /StdCF << /CFM /AESV2 >> /Plain << /CFM /V2 >> >> /StmF /StdCF /StrF /StdCF >> >>");
+    const Case = struct { []const u8, ?crypt_mod.Method };
+    for ([_]Case{
+        .{ "<< /Filter /FlateDecode >>", null },
+        .{ "<< /Filter /Crypt >>", .none },
+        .{ "<< /Filter /Crypt /DecodeParms << /Name /Identity >> >>", .none },
+        .{ "<< /Filter /Crypt /DecodeParms << /Name /Plain >> >>", .rc4 },
+        .{ "<< /Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /StdCF >> null] >>", .aes128 },
+        .{ "<< /Filter [/FlateDecode /Crypt] /DecodeParms [null << /Name /Plain >>] >>", .rc4 },
+    }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
 }
 
 test "an encrypted file opens with the empty user password: its strings and streams decrypted" {
