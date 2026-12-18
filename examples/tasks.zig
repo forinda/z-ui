@@ -201,9 +201,13 @@ pub const Draft = struct {
 };
 const D = zui.Form(Draft);
 
+/// A description's limit, in characters: room for notes, steps and
+/// links.
+const max_description = 10_000;
+
 const draft_rules = [_]D.PathRules{
     D.rule("title", &.{ .required, .minLen(3), .maxLen(120) }),
-    D.rule("description", &.{.maxLen(4000)}),
+    D.rule("description", &.{.maxLen(max_description)}),
     D.rule("due", &.{.date(null, null)}),
 };
 
@@ -232,6 +236,50 @@ const pref_pages = [_]zui.widgets.PreferencesPage{
 };
 const style_names = [_][]const u8{ "Follow the desktop", "Light", "Dark" };
 const filter_names = [_][]const u8{ "All", "Open", "Done" };
+const sort_names = [_][]const u8{ "Newest first", "Title", "Priority", "Due date", "Last updated" };
+const nav_names = [_][]const u8{ "Issues", "Preferences" };
+
+const Rect = zui.DrawList.Rect;
+
+/// A status's color: the dot in its pill (a mark, not text).
+fn statusColor(f: *const zui.Ui.Frame, st: Status) zui.Color {
+    const c = f.theme.colors;
+    return switch (st) {
+        .todo => c.text_muted,
+        .in_progress => c.accent,
+        // GNOME's green.
+        .done => if (f.theme.scheme == .dark) .hex(0x57e389) else .hex(0x26a269),
+    };
+}
+
+/// A pill: a dot of `color` and `text`, on the background tinted by it.
+fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void {
+    const s = f.scale;
+    try f.add(.{ .rect = .{ .rect = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
+    const d = @round(8 * s);
+    const pad = @round(10 * s);
+    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + pad, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d }, .color = color, .radius = .all(d / 2) } });
+    const x = rect.x + pad + d + @round(6 * s);
+    try zui.widgets.label(f, .{ .x = x, .y = rect.y, .w = @max(0, rect.x + rect.w - x - pad), .h = rect.h }, text, .{ .role = .caption, .color = f.theme.colors.text });
+}
+
+/// The app's mark: a checklist on an accent tile `size` logical pixels
+/// a side.
+fn logo(f: *zui.Ui.Frame, rect: Rect) !void {
+    const c = f.theme.colors;
+    try f.add(.{ .rect = .{ .rect = rect, .color = c.accent, .radius = .all(@round(rect.w * 0.24)) } });
+    const inset = @round(rect.w * 0.22);
+    try zui.widgets.icon(f, .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset }, zui.icons.lucide.list_checks, .{ .color = c.on_accent, .size = rect.w - 2 * inset });
+}
+
+/// A card: a soft shadow, the surface, a hairline edge.
+fn card(f: *zui.Ui.Frame, rect: Rect) !void {
+    const c = f.theme.colors;
+    const r = f.theme.radii.lg * f.scale;
+    try f.add(.{ .shadow = .{ .rect = .{ .x = rect.x, .y = rect.y + @round(4 * f.scale), .w = rect.w, .h = rect.h }, .color = zui.Color.hexa(0x00000030), .blur = @round(16 * f.scale), .radius = .all(r) } });
+    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(r) } });
+    try f.add(.{ .border = .{ .rect = rect, .color = c.border.fade(0.6), .width = @max(1, @round(f.scale)), .radius = .all(r) } });
+}
 
 /// The app's state; `build` draws a frame from it.
 pub const App = struct {
@@ -257,8 +305,13 @@ pub const App = struct {
 
     search: Text = .empty,
     filter: usize = 0,
-    selection: zui.widgets.Selection = .{},
-    sort: ?zui.widgets.Sort = null,
+    /// The issue row selected in the list, and the order rows are in
+    /// (`sort_names`).
+    selected: usize = 0,
+    sort: usize = 0,
+    /// The sidebar's selected page (only Issues is one: Preferences is
+    /// a dialog).
+    nav: usize = 0,
 
     prefs_open: bool = false,
     prefs: zui.widgets.Preferences = .{},
@@ -400,7 +453,7 @@ pub const App = struct {
         const w = zui.widgets;
         const L = zui.layout;
         const s = f.scale;
-        const pad = @round(f.theme.spacing.lg * s);
+        const pad = @round(f.theme.spacing.xl * s);
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
 
@@ -413,58 +466,152 @@ pub const App = struct {
             if (!app.problem_shown) app.problem = null;
         }
 
-        // A header, the table with the issue's form beside it, a status
-        // bar.
-        var l: L.Layout = .init(f.arena);
-        const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
-        const header = try l.node(window, .{ .width = .grow, .padding = .all(pad), .gap = gap, .cross_align = .center });
-        const title = try l.node(header, .{ .content = try w.labelContent(f, "Issues", .{ .role = .title }) });
-        const search = try l.node(header, .{ .width = .{ .kind = .grow, .min = @round(120 * s) }, .height = .fixed(h) });
-        const filter = try l.node(header, .{ .width = .fixed(@round(220 * s)), .height = .fixed(h) });
-        const new = try l.node(header, .{ .width = .fixed(@round(110 * s)), .height = .fixed(h) });
-        const prefs = try l.node(header, .{ .width = .fixed(@round(120 * s)), .height = .fixed(h) });
-        const body = try l.node(window, .{ .width = .grow, .height = .{ .kind = .grow, .min = 0 }, .padding = .{ .left = pad, .right = pad, .bottom = pad }, .gap = pad });
-        const table = try l.node(body, .{ .width = .grow, .height = .grow });
-        const panel = if (app.editing != .none) try l.node(body, .{ .width = .fixed(@round(380 * s)), .height = .grow }) else null;
-        const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
-        l.solve(area);
-
-        try w.label(f, l.rect(title), "Issues", .{ .role = .title });
-        _ = try w.searchField(f, @src(), l.rect(search), app.gpa, &app.search, .{ .label = "Search issues", .placeholder = "Search issues" });
-        _ = try w.segmented(f, @src(), l.rect(filter), &filter_names, &app.filter, .{ .label = "Show" });
-        if (try w.button(f, @src(), l.rect(new), "New Issue", .{ .kind = .primary })) try app.startNew(f);
-        if (try w.button(f, @src(), l.rect(prefs), "Preferences", .{})) app.prefs_open = true;
-
-        try app.issueTable(f, l.rect(table));
-        if (panel) |p| try app.issueForm(f, l.rect(p), save_now);
-
         var open: usize = 0;
         for (app.store.issues.items) |it| open += @intFromBool(it.status != .done);
-        const counts = try std.fmt.allocPrint(f.arena, "{d} open, {d} done", .{ open, app.store.issues.items.len - open });
-        try w.statusBar(f, l.rect(status), &.{counts}, &.{app.config.getString("profile.name") orelse ""});
+        const counts = try std.fmt.allocPrint(f.arena, "{d} open · {d} done", .{ open, app.store.issues.items.len - open });
+
+        // The issue's form slides in from the right while one is edited.
+        const drawer_t: f32 = if (app.editing == .none) 0 else try f.animateFrom(f.id(@src(), 0), 0, 1, zui.animate.transition);
+
+        // A sidebar; beside it a header, a bar of filters, and the issues
+        // with the form's drawer.
+        var l: L.Layout = .init(f.arena);
+        const window = try l.node(.none, .{ .width = .grow, .height = .grow });
+        const side = try l.node(window, .{ .width = .fixed(@round(232 * s)), .height = .grow });
+        const page = try l.node(window, .{ .dir = .column, .width = .grow, .height = .grow, .padding = .all(pad), .gap = @round(f.theme.spacing.lg * s) });
+        const header = try l.node(page, .{ .width = .grow, .gap = gap, .cross_align = .center });
+        const heading = try l.node(header, .{ .dir = .column, .width = .grow });
+        const title = try l.node(heading, .{ .content = try w.labelContent(f, "Issues", .{ .role = .title }) });
+        const sub = try l.node(heading, .{ .content = try w.labelContent(f, counts, .{ .role = .caption }) });
+        const search = try l.node(header, .{ .width = .fixed(@round(280 * s)), .height = .fixed(h) });
+        const new = try l.node(header, .{ .width = .fixed(@round(120 * s)), .height = .fixed(h) });
+        const bar = try l.node(page, .{ .width = .grow, .gap = gap, .cross_align = .center });
+        const filter = try l.node(bar, .{ .width = .fixed(@round(240 * s)), .height = .fixed(@round(h * 1.4)) });
+        _ = try l.node(bar, .{ .width = .grow });
+        const sort_label = try l.node(bar, .{ .content = try w.labelContent(f, "Sort by", .{ .role = .caption }) });
+        const sort = try l.node(bar, .{ .width = .fixed(@round(160 * s)), .height = .fixed(h) });
+        const body = try l.node(page, .{ .width = .grow, .height = .{ .kind = .grow, .min = 0 }, .gap = if (drawer_t > 0) pad else 0 });
+        const list = try l.node(body, .{ .width = .grow, .height = .grow });
+        const drawer = if (drawer_t > 0) try l.node(body, .{ .width = .fixed(@round(drawer_w * s * drawer_t)), .height = .grow }) else null;
+        l.solve(area);
+
+        try app.sidebar(f, l.rect(side), open);
+        try w.label(f, l.rect(title), "Issues", .{ .role = .title });
+        try w.label(f, l.rect(sub), counts, .{ .role = .caption });
+        _ = try w.searchField(f, @src(), l.rect(search), app.gpa, &app.search, .{ .label = "Search issues", .placeholder = "Search issues" });
+        if (try w.button(f, @src(), l.rect(new), "New Issue", .{ .kind = .primary })) try app.startNew(f);
+        // The filter as tabs over the issues: a line under the bar, the
+        // chosen tab's underline sliding along it.
+        const fb = l.rect(bar);
+        try f.add(.{ .rect = .{ .rect = .{ .x = fb.x, .y = fb.y + fb.h - @max(1, @round(s)), .w = fb.w, .h = @max(1, @round(s)) }, .color = f.theme.colors.border.fade(0.5) } });
+        _ = try w.tabs(f, @src(), l.rect(filter), &filter_names, &app.filter, .{ .label = "Show" });
+        try w.label(f, l.rect(sort_label), "Sort by", .{ .role = .caption });
+        _ = try w.dropdown(f, @src(), l.rect(sort), &sort_names, &app.sort, .{ .label = "Sort by" });
+
+        try app.issueList(f, l.rect(list));
+        if (drawer) |d| {
+            // Laid out at its full width from its left edge, cut to what
+            // has slid in.
+            const r = l.rect(d);
+            try f.add(.{ .push_clip = .{ .x = r.x, .y = r.y - pad, .w = r.w + pad, .h = r.h + 2 * pad } });
+            try app.issueForm(f, .{ .x = r.x, .y = r.y, .w = @round(drawer_w * s), .h = r.h }, save_now);
+            try f.add(.pop_clip);
+        }
 
         try app.preferences(f);
         if (try w.toasts(f, @src(), &app.toasts)) |id| if (id == app.undo_toast) try app.undoDelete();
     }
 
+    /// The form's drawer, in logical pixels.
+    const drawer_w = 420;
+
+    /// The sidebar: the app's mark, its pages, and who's using it.
+    fn sidebar(app: *App, f: *zui.Ui.Frame, rect: Rect, open: usize) !void {
+        const w = zui.widgets;
+        const L = zui.layout;
+        const c = f.theme.colors;
+        const s = f.scale;
+        const pad = @round(f.theme.spacing.lg * s);
+        try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
+        try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + rect.w - @max(1, @round(s)), .y = rect.y, .w = @max(1, @round(s)), .h = rect.h }, .color = c.border.fade(0.5) } });
+
+        const name = app.config.getString("profile.name") orelse "";
+        const email = app.config.getString("profile.email") orelse "";
+        var l: L.Layout = .init(f.arena);
+        const col = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .padding = .all(pad), .gap = pad });
+        const brand = try l.node(col, .{ .width = .grow, .gap = @round(f.theme.spacing.md * s), .cross_align = .center });
+        const mark = try l.node(brand, .{ .width = .fixed(@round(32 * s)), .height = .fixed(@round(32 * s)) });
+        const app_name = try l.node(brand, .{ .content = try w.labelContent(f, "Tasks", .{ .role = .heading }) });
+        const nav = try l.node(col, .{ .width = .grow, .height = .fixed(@round(2 * 40 * s)) });
+        _ = try l.node(col, .{ .height = .grow });
+        const me = try l.node(col, .{ .width = .grow, .gap = @round(f.theme.spacing.md * s), .cross_align = .center });
+        const avatar = try l.node(me, .{ .width = .fixed(@round(36 * s)), .height = .fixed(@round(36 * s)) });
+        const who = try l.node(me, .{ .dir = .column, .width = .{ .kind = .grow, .min = 0 } });
+        const who_name = try l.node(who, .{ .width = .grow, .content = try w.labelContent(f, name, .{ .weight = .semibold }) });
+        const who_email = try l.node(who, .{ .width = .grow, .content = try w.labelContent(f, email, .{ .role = .caption }) });
+        l.solve(rect);
+
+        try logo(f, l.rect(mark));
+        try w.label(f, l.rect(app_name), "Tasks", .{ .role = .heading });
+
+        // The pages: Issues, and Preferences (a dialog, so the selection
+        // stays on Issues).
+        var list = try w.beginList(f, @src(), l.rect(nav), nav_names.len, &app.nav, .{ .label = "Pages", .row_h = 40 });
+        while (try list.next()) |row| {
+            const r = row.inner();
+            const ip = @round(10 * s);
+            const isz = @round(18 * s);
+            const ic: Rect = .{ .x = r.x + ip, .y = @round(r.y + (r.h - isz) / 2), .w = isz, .h = isz };
+            try w.icon(f, ic, if (row.index == 0) zui.icons.lucide.list_todo else zui.icons.lucide.settings, .{ .size = isz });
+            const tx = ic.x + isz + ip;
+            try w.label(f, .{ .x = tx, .y = r.y, .w = r.x + r.w - tx - ip, .h = r.h }, nav_names[row.index], .{});
+            if (row.index == 0) try w.label(f, .{ .x = tx, .y = r.y, .w = r.x + r.w - tx - ip, .h = r.h }, try std.fmt.allocPrint(f.arena, "{d}", .{open}), .{ .role = .caption, .@"align" = .end });
+        }
+        const res = try list.end();
+        if (res.pressed orelse res.activated) |k| if (k == 1) {
+            app.prefs_open = true;
+            app.nav = 0;
+        };
+
+        // Who's using it: initials on an accent disc.
+        const a = l.rect(avatar);
+        try f.add(.{ .rect = .{ .rect = a, .color = c.accent, .radius = .all(a.w / 2) } });
+        var initials: [2]u8 = undefined;
+        var n: usize = 0;
+        var words = std.mem.tokenizeScalar(u8, name, ' ');
+        while (words.next()) |word| if (n < 2) {
+            initials[n] = std.ascii.toUpper(word[0]);
+            n += 1;
+        };
+        try w.label(f, a, initials[0..n], .{ .role = .caption, .color = c.on_accent, .weight = .semibold, .@"align" = .center });
+        try w.label(f, l.rect(who_name), name, .{ .weight = .semibold });
+        try w.label(f, l.rect(who_email), email, .{ .role = .caption });
+    }
+
     // -- The first run: the profile. ----------------------------------
 
+    /// The first run: the app's mark, a welcome, and the profile on a
+    /// card, all in the middle of the window.
     fn welcome(app: *App, f: *zui.Ui.Frame) !void {
         const w = zui.widgets;
         const L = zui.layout;
         const s = f.scale;
         const pad = @round(f.theme.spacing.xl * s);
+        const width = @round(420 * s);
+        const intro = "Set up your profile to start. Your key numbers your issues: ZUI-1, ZUI-2 and on.";
         var l: L.Layout = .init(f.arena);
-        const page = try l.node(.none, .{ .width = .grow, .height = .grow, .main_align = .center, .padding = .all(pad) });
-        const col = try l.node(page, .{ .dir = .column, .width = .{ .kind = .grow, .max = @round(440 * s) }, .gap = @round(f.theme.spacing.md * s) });
-        const title = try l.node(col, .{ .content = try w.labelContent(f, "Welcome to Tasks", .{ .role = .title }) });
-        const intro = "Set up your profile. Your key numbers your issues: ZUI-1, ZUI-2 and on.";
-        const text = try l.node(col, .{ .width = .grow, .content = try w.labelContent(f, intro, .{ .wrap = true }) });
-        const fields = try l.node(col, .{ .width = .grow, .height = .fixed(profileHeight(f)) });
+        const page = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .main_align = .center, .cross_align = .center, .padding = .all(pad), .gap = @round(f.theme.spacing.lg * s) });
+        const mark = try l.node(page, .{ .width = .fixed(@round(72 * s)), .height = .fixed(@round(72 * s)) });
+        const title = try l.node(page, .{ .width = .fixed(width), .content = try w.labelContent(f, "Welcome to Tasks", .{ .role = .title }) });
+        const text = try l.node(page, .{ .width = .fixed(width), .content = try w.labelContent(f, intro, .{ .wrap = true, .color = f.theme.colors.text_muted }) });
+        const box = try l.node(page, .{ .width = .fixed(width), .height = .fixed(profileHeight(f) + 3 * pad), .padding = .all(pad) });
+        const fields = try l.node(box, .{ .width = .grow, .height = .grow });
         l.solve(f.content);
-        try w.label(f, l.rect(title), "Welcome to Tasks", .{ .role = .title });
-        try w.label(f, l.rect(text), intro, .{ .wrap = true });
-        if (try app.profileFields(f, l.rect(fields), "Start")) app.has_profile = true;
+        try logo(f, l.rect(mark));
+        try w.label(f, l.rect(title), "Welcome to Tasks", .{ .role = .title, .@"align" = .center });
+        try w.label(f, l.rect(text), intro, .{ .wrap = true, .@"align" = .center, .color = f.theme.colors.text_muted });
+        try card(f, l.rect(box));
+        if (try app.profileFields(f, l.rect(fields), "Get Started", true)) app.has_profile = true;
     }
 
     fn profileHeight(f: *const zui.Ui.Frame) f32 {
@@ -474,29 +621,29 @@ pub const App = struct {
         return 3 * (h * 2.4) + h + @round(f.theme.spacing.md * f.scale);
     }
 
-    /// The profile's fields and a button saying `action`; true once
-    /// they're saved.
-    fn profileFields(app: *App, f: *zui.Ui.Frame, rect: zui.DrawList.Rect, action: []const u8) !bool {
+    /// The profile's fields and a button saying `action` (as wide as
+    /// they are when `wide`); true once they're saved.
+    fn profileFields(app: *App, f: *zui.Ui.Frame, rect: Rect, action: []const u8, wide: bool) !bool {
         const w = zui.widgets;
         const L = zui.layout;
         const form = &app.profile;
         const h = w.controlHeight(f);
         const ctl = try w.fixedContent(f, 0, h);
-        const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "" };
+        const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "", placeholder: []const u8 = "" };
         const rows = [_]Row{
-            .{ .path = "name", .label = "Name" },
-            .{ .path = "email", .label = "Email" },
-            .{ .path = "key", .label = "Key", .hint = "2 to 5 capital letters, like ZUI." },
+            .{ .path = "name", .label = "Name", .placeholder = "Ada Lovelace" },
+            .{ .path = "email", .label = "Email", .placeholder = "ada@example.org" },
+            .{ .path = "key", .label = "Key", .hint = "2 to 5 capital letters, like ZUI.", .placeholder = "ZUI" },
         };
         var l: L.Layout = .init(f.arena);
         const col = try l.node(.none, .{ .dir = .column, .width = .grow, .gap = @round(f.theme.spacing.sm * f.scale) });
         var nodes: [rows.len]L.Node = undefined;
         for (rows, &nodes) |r, *n| n.* = try l.node(col, .{ .width = .grow, .content = try P.fieldContent(f, r.label, ctl, .{ .hint = r.hint }) });
-        const button = try l.node(col, .{ .width = .fixed(@round(140 * f.scale)), .height = .fixed(h) });
+        const button = try l.node(col, .{ .width = if (wide) .grow else .fixed(@round(140 * f.scale)), .height = .fixed(h) });
         l.solve(rect);
         inline for (rows, nodes, 0..) |r, n, k| {
             const fld = try form.field(f, r.path, .{}, l.rect(n), r.label, .{ .hint = r.hint });
-            const typed = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .key = k, .max_len = 254 });
+            const typed = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .key = k, .max_len = 254, .placeholder = r.placeholder });
             try form.endField(f, fld);
             if (typed.submitted) return app.saveProfile(f);
         }
@@ -536,66 +683,104 @@ pub const App = struct {
         }
         const By = struct {
             issues: []const Issue,
-            sort: ?zui.widgets.Sort,
+            sort: usize,
             fn less(by: @This(), a: usize, b: usize) bool {
                 const x = by.issues[a];
                 const y = by.issues[b];
-                const s = by.sort orelse return x.number > y.number; // newest first
-                const order: std.math.Order = switch (s.column) {
+                const order: std.math.Order = switch (by.sort) {
                     1 => std.ascii.orderIgnoreCase(x.title, y.title),
-                    2 => std.math.order(@backingInt(x.status), @backingInt(y.status)),
-                    3 => std.math.order(@backingInt(x.priority), @backingInt(y.priority)),
-                    // No due date goes last; ISO dates sort as text.
-                    4 => if (x.due.len == 0 or y.due.len == 0) std.math.order(@intFromBool(x.due.len == 0), @intFromBool(y.due.len == 0)) else std.mem.order(u8, x.due, y.due),
-                    5 => std.math.order(x.updated, y.updated),
-                    else => std.math.order(x.number, y.number),
+                    // Highest first.
+                    2 => std.math.order(@backingInt(y.priority), @backingInt(x.priority)),
+                    // Soonest first, none last; ISO dates sort as text.
+                    3 => if (x.due.len == 0 or y.due.len == 0) std.math.order(@intFromBool(x.due.len == 0), @intFromBool(y.due.len == 0)) else std.mem.order(u8, x.due, y.due),
+                    // Most recent first.
+                    4 => std.math.order(y.updated, x.updated),
+                    else => .eq,
                 };
-                const o = if (order == .eq) std.math.order(x.number, y.number) else order;
-                return if (s.descending) o == .gt else o == .lt;
+                // Ties, and Newest first: the newest first.
+                return if (order == .eq) x.number > y.number else order == .lt;
             }
         };
         std.sort.pdq(usize, out.items, By{ .issues = app.store.issues.items, .sort = app.sort }, By.less);
         return out.items;
     }
 
-    fn issueTable(app: *App, f: *zui.Ui.Frame, rect: zui.DrawList.Rect) !void {
+    /// The issues as cards: key and title, the description's first line,
+    /// status, priority, when it's due and when it last changed.
+    fn issueList(app: *App, f: *zui.Ui.Frame, rect: Rect) !void {
         const w = zui.widgets;
+        const c = f.theme.colors;
+        const s = f.scale;
         const rows = try app.visible(f.arena);
-        if (rows.len == 0) {
-            const msg = if (app.store.issues.items.len == 0) "No issues yet. New Issue (Ctrl+N) makes one." else "No issues match.";
-            try w.label(f, rect, msg, .{ .color = f.theme.colors.text_muted, .@"align" = .center });
-            return;
-        }
-        const columns = [_]w.Column{
-            .{ .label = "Key", .width = .{ .fixed = 80 } },
-            .{ .label = "Title", .width = .{ .grow = 1 }, .min = 120 },
-            .{ .label = "Status", .width = .{ .fixed = 110 } },
-            .{ .label = "Priority", .width = .{ .fixed = 90 } },
-            .{ .label = "Due", .width = .{ .fixed = 110 } },
-            .{ .label = "Updated", .width = .{ .fixed = 120 } },
-        };
-        app.selection.at = @min(app.selection.at, rows.len - 1);
-        app.selection.anchor = app.selection.at;
+        if (rows.len == 0) return app.empty(f, rect);
+        app.selected = @min(app.selected, rows.len - 1);
         const today = f.today();
-        var t = try w.beginTable(f, @src(), rect, &columns, rows.len, &app.selection, &app.sort, .{ .label = "Issues" });
-        while (try t.next()) |row| {
+        const pad = @round(f.theme.spacing.lg * s);
+        const line = @round(f.theme.text.body * s * 1.5);
+        var list = try w.beginList(f, @src(), rect, rows.len, &app.selected, .{ .label = "Issues", .row_h = 76 });
+        while (try list.next()) |row| {
             const it = app.store.issues.items[rows[row.index]];
-            try w.label(f, try row.cell(0), try std.fmt.allocPrint(f.arena, "{s}-{d}", .{ app.key(), it.number }), .{});
-            try w.label(f, try row.cell(1), it.title, .{});
-            try w.label(f, try row.cell(2), status_names[@backingInt(it.status)], .{});
-            try w.label(f, try row.cell(3), priority_names[@backingInt(it.priority)], .{});
+            const r = row.inner();
+            // A hairline between cards.
+            try f.add(.{ .rect = .{ .rect = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
+            const top = @round(r.y + (r.h - 2 * line) / 2);
+            // Right: status and priority, then due and updated.
+            const right_w = @round(250 * s);
+            const rx = r.x + r.w - pad - right_w;
+            const pill_w = @round(118 * s);
+            try pill(f, .{ .x = rx, .y = top + @round(2 * s), .w = pill_w, .h = line - @round(4 * s) }, statusColor(f, it.status), status_names[@backingInt(it.status)]);
+            const pr: Rect = .{ .x = rx + pill_w + @round(12 * s), .y = top, .w = right_w - pill_w - @round(12 * s), .h = line };
+            const isz = @round(16 * s);
+            try w.icon(f, .{ .x = pr.x, .y = @round(pr.y + (line - isz) / 2), .w = isz, .h = isz }, switch (it.priority) {
+                .high => zui.icons.lucide.chevrons_up,
+                .medium => zui.icons.lucide.equal,
+                .low => zui.icons.lucide.chevron_down,
+            }, .{ .size = isz, .color = if (it.priority == .high) c.invalid else c.text_muted });
+            try w.label(f, .{ .x = pr.x + isz + @round(6 * s), .y = pr.y, .w = @max(0, pr.w - isz - @round(6 * s)), .h = line }, priority_names[@backingInt(it.priority)], .{ .role = .caption, .color = c.text });
+            const second: Rect = .{ .x = rx, .y = top + line, .w = pill_w, .h = line };
             if (time.iso.parseDate(it.due)) |due| {
                 // Overdue, unless done: in the error color.
                 const late = it.status != .done and due.epochDays() < today.epochDays();
                 var buf: [64]u8 = undefined;
                 var out: std.Io.Writer = .fixed(&buf);
+                try out.writeAll("Due ");
                 try time.format(&out, due, .{ .date = .medium });
-                try w.label(f, try row.cell(4), try f.arena.dupe(u8, out.buffered()), .{ .color = if (late) f.theme.colors.invalid else null });
-            } else |_| _ = try row.cell(4);
-            try w.timeLabel(f, @src(), try row.cell(5), time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number });
+                try w.label(f, second, try f.arena.dupe(u8, out.buffered()), .{ .role = .caption, .color = if (late) c.invalid else null });
+            } else |_| {}
+            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text.small, .color = c.text_muted });
+
+            // Left: key and title, the description's first line.
+            const lx = r.x + pad;
+            const lw = @max(0, rx - lx - pad);
+            const key_w = @round(64 * s);
+            try w.label(f, .{ .x = lx, .y = top, .w = key_w, .h = line }, try std.fmt.allocPrint(f.arena, "{s}-{d}", .{ app.key(), it.number }), .{ .role = .caption });
+            try w.label(f, .{ .x = lx + key_w, .y = top, .w = @max(0, lw - key_w), .h = line }, it.title, .{ .weight = .semibold });
+            const first = std.mem.sliceTo(it.description, '\n');
+            if (first.len > 0) try w.label(f, .{ .x = lx + key_w, .y = top + line, .w = @max(0, lw - key_w), .h = line }, first, .{ .role = .caption });
         }
-        const r = try t.end();
-        if (r.pressed orelse r.activated) |k| if (k < rows.len) try app.openIssue(f, app.store.issues.items[rows[k]].number);
+        const res = try list.end();
+        if (res.pressed orelse res.activated) |k| if (k < rows.len) try app.openIssue(f, app.store.issues.items[rows[k]].number);
+    }
+
+    /// No issues, or none the search and filter let through.
+    fn empty(app: *App, f: *zui.Ui.Frame, rect: Rect) !void {
+        const w = zui.widgets;
+        const L = zui.layout;
+        const s = f.scale;
+        const none = app.store.issues.items.len == 0;
+        const head = if (none) "No issues yet" else "No issues match.";
+        const text = if (none) "Track what needs doing: New Issue (Ctrl+N) makes one." else "Try other words, or show all issues.";
+        var l: L.Layout = .init(f.arena);
+        const col = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .main_align = .center, .cross_align = .center, .gap = @round(f.theme.spacing.md * s) });
+        const ic = try l.node(col, .{ .width = .fixed(@round(48 * s)), .height = .fixed(@round(48 * s)) });
+        const a = try l.node(col, .{ .content = try w.labelContent(f, head, .{ .role = .heading }) });
+        const b = try l.node(col, .{ .content = try w.labelContent(f, text, .{}) });
+        const btn = if (none) try l.node(col, .{ .width = .fixed(@round(140 * s)), .height = .fixed(w.controlHeight(f)) }) else null;
+        l.solve(rect);
+        try w.icon(f, l.rect(ic), zui.icons.lucide.inbox, .{ .size = @round(48 * s), .color = f.theme.colors.text_muted });
+        try w.label(f, l.rect(a), head, .{ .role = .heading, .@"align" = .center });
+        try w.label(f, l.rect(b), text, .{ .color = f.theme.colors.text_muted, .@"align" = .center });
+        if (btn) |n| if (try w.button(f, @src(), l.rect(n), "New Issue", .{ .key = 1 })) try app.startNew(f);
     }
 
     // -- An issue's form. -----------------------------------------------
@@ -618,34 +803,61 @@ pub const App = struct {
         app.editing = .{ .issue = number };
     }
 
-    fn issueForm(app: *App, f: *zui.Ui.Frame, rect: zui.DrawList.Rect, save_now: bool) !void {
+    /// The issue's form on a card: a header with its actions, then its
+    /// details and planning.
+    fn issueForm(app: *App, f: *zui.Ui.Frame, rect: Rect, save_now: bool) !void {
         const w = zui.widgets;
         const L = zui.layout;
         const form = &app.draft;
+        const c = f.theme.colors;
         const s = f.scale;
         const h = w.controlHeight(f);
-        const gap = @round(f.theme.spacing.sm * s);
+        const gap = @round(f.theme.spacing.md * s);
+        const pad = @round(f.theme.spacing.xl * s);
         const heading = switch (app.editing) {
-            .issue => |n| try std.fmt.allocPrint(f.arena, "{s}-{d}", .{ app.key(), n }),
+            .issue => |n| try std.fmt.allocPrint(f.arena, "Edit {s}-{d}", .{ app.key(), n }),
             else => "New Issue",
         };
-        const inner = try w.beginPanel(f, rect, .{ .title = heading });
-        defer w.endPanel(f);
         const ctl = try w.fixedContent(f, 0, h);
+        // Six lines, scrolling past them.
+        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text.body * s * 1.5 * 6) + h / 2), .{});
         var l: L.Layout = .init(f.arena);
-        const col = try l.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
+        // As tall as it is, from the top: the window's bottom corner,
+        // where toasts show, stays clear.
+        const col = try l.node(.none, .{ .dir = .column, .width = .grow, .padding = .all(pad), .gap = gap });
+        const head = try l.node(col, .{ .width = .grow, .cross_align = .center, .gap = gap });
+        const head_label = try l.node(head, .{ .width = .grow, .content = try w.labelContent(f, heading, .{ .role = .heading }) });
+        // The actions at the top: a toast in the window's corner never
+        // covers them.
+        const delete = if (app.editing == .issue) try l.node(head, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) }) else null;
+        const save = try l.node(head, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
+        const close = try l.node(head, .{ .width = .fixed(h), .height = .fixed(h) });
+        const details = try l.node(col, .{ .content = try w.labelContent(f, "Details", .{ .role = .caption, .weight = .semibold }) });
         const title = try l.node(col, .{ .width = .grow, .content = try D.fieldContent(f, "Title", ctl, .{}) });
-        const desc = try l.node(col, .{ .width = .grow, .content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, h * 3), .{}) });
+        const desc = try l.node(col, .{ .width = .grow, .content = desc_content });
+        const planning = try l.node(col, .{ .content = try w.labelContent(f, "Planning", .{ .role = .caption, .weight = .semibold }) });
         const pair = try l.node(col, .{ .width = .grow, .gap = gap });
         const status = try l.node(pair, .{ .width = .grow, .content = try D.fieldContent(f, "Status", ctl, .{}) });
         const priority = try l.node(pair, .{ .width = .grow, .content = try D.fieldContent(f, "Priority", ctl, .{}) });
         const due = try l.node(col, .{ .width = .grow, .content = try D.fieldContent(f, "Due", try w.dateFieldContent(f, .{}), .{ .hint = w.date_field_hint }) });
-        const buttons = try l.node(col, .{ .width = .grow, .gap = gap, .main_align = .end });
-        const delete = if (app.editing == .issue) try l.node(buttons, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) }) else null;
-        const cancel = try l.node(buttons, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
-        const save = try l.node(buttons, .{ .width = .fixed(@round(80 * s)), .height = .fixed(h) });
-        l.solve(inner);
+        l.solve(rect);
+        const box = l.rect(col);
+        try card(f, box);
+        try f.beginNode(.{ .role = .group, .label = heading, .bounds = box });
+        defer f.endNode();
 
+        try w.label(f, l.rect(head_label), heading, .{ .role = .heading });
+        // Delete: a destructive action, an outline in the error color.
+        if (delete) |d| if (try w.button(f, @src(), l.rect(d), "Delete", .{ .kind = .primary, .variant = .outline, .style = .{ .colors = .{ .accent = c.invalid } } })) {
+            try app.deleteIssue();
+            return;
+        };
+        const save_pressed = try w.button(f, @src(), l.rect(save), "Save", .{ .kind = .primary });
+        if (try w.iconButton(f, @src(), l.rect(close), zui.icons.lucide.x, "Close", .{ .variant = .flat })) {
+            app.editing = .none;
+            return;
+        }
+        try w.label(f, l.rect(details), "Details", .{ .role = .caption, .weight = .semibold });
         {
             const fld = try form.field(f, "title", .{}, l.rect(title), "Title", .{});
             const typed = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .max_len = 120, .placeholder = "What needs doing?" });
@@ -657,9 +869,13 @@ pub const App = struct {
         }
         {
             const fld = try form.field(f, "description", .{}, l.rect(desc), "Description", .{});
-            _ = try w.textArea(f, @src(), fld.control, form.gpa, fld.value, .{ .label = "Description", .max_len = 4000 });
+            _ = try w.textArea(f, @src(), fld.control, form.gpa, fld.value, .{ .label = "Description", .max_len = max_description, .placeholder = "Steps, links, what done looks like…" });
             try form.endField(f, fld);
         }
+        // A line between the issue and its planning.
+        const pl = l.rect(planning);
+        try f.add(.{ .rect = .{ .rect = .{ .x = pl.x, .y = pl.y - @round(gap / 2), .w = l.rect(col).w - 2 * pad, .h = @max(1, @round(s)) }, .color = c.border.fade(0.5) } });
+        try w.label(f, pl, "Planning", .{ .role = .caption, .weight = .semibold });
         {
             const fld = try form.field(f, "status", .{}, l.rect(status), "Status", .{});
             var k: usize = @backingInt(fld.value.*);
@@ -683,12 +899,8 @@ pub const App = struct {
             }
             try form.endField(f, fld);
         }
-        if (delete) |d| if (try w.button(f, @src(), l.rect(d), "Delete", .{ .variant = .outline })) {
-            try app.deleteIssue();
-            return;
-        };
-        if (try w.button(f, @src(), l.rect(cancel), "Cancel", .{})) app.editing = .none;
-        if (try w.button(f, @src(), l.rect(save), "Save", .{ .kind = .primary }) or save_now) try app.saveIssue(f);
+        // Saved once its fields have taken this frame's input.
+        if (save_pressed or save_now) try app.saveIssue(f);
     }
 
     /// Checks the form and, when it passes, saves the issue.
@@ -715,8 +927,8 @@ pub const App = struct {
         if (app.editing == .new) app.store.next_number += 1;
         app.persist();
         form.finish();
-        try form.reset(v.*); // saved: nothing changed since
-        app.editing = .{ .issue = number };
+        // Saved: the drawer closes, the toast says so.
+        app.editing = .none;
         var buf: [64]u8 = undefined;
         _ = app.toasts.show(std.fmt.bufPrint(&buf, "Saved {s}-{d}", .{ app.key(), number }) catch "Saved", .{});
     }
@@ -774,7 +986,7 @@ pub const App = struct {
                 }
                 _ = try g.end();
             } else if (std.mem.eql(u8, p.name, "profile")) {
-                _ = try app.profileFields(f, .{ .x = body.x, .y = body.y, .w = body.w, .h = profileHeight(f) }, "Save Profile");
+                _ = try app.profileFields(f, .{ .x = body.x, .y = body.y, .w = body.w, .h = profileHeight(f) }, "Save Profile", false);
             }
         }
         try w.endPreferencesDialog(f, &d);
@@ -887,7 +1099,7 @@ const Harness = struct {
     /// A fresh window for the next step's input.
     fn window(h: *Harness) !*Headless {
         if (h.w) |*w| w.close();
-        h.w = try .open(testing.allocator, 1100, 700, 1);
+        h.w = try .open(testing.allocator, 1280, 800, 1);
         h.w.?.wall_ns = h.wall;
         return &h.w.?;
     }
@@ -895,6 +1107,9 @@ const Harness = struct {
     /// Builds frames until nothing more is due.
     fn run(h: *Harness) !void {
         if (h.w == null) _ = try h.window();
+        try h.ui.run(testing.io, &h.w.?, &h.app, App.build);
+        // What slides or fades in (the form's drawer, a bar) settles.
+        h.w.?.advance(400);
         try h.ui.run(testing.io, &h.w.?, &h.app, App.build);
     }
 
@@ -941,29 +1156,29 @@ test "tasks: the first run asks for a profile, checks it, and keeps it" {
     const h = try Harness.create(false);
     defer h.destroy();
     try h.run();
-    try testing.expect(h.has(.{ .role = .button, .label = "Start" }));
+    try testing.expect(h.has(.{ .role = .button, .label = "Get Started" }));
     var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
     defer audit.deinit();
     try audit.expectAccessible(.{});
 
     // Nothing typed: each field says what it needs.
-    try h.click(.{ .role = .button, .label = "Start" });
+    try h.click(.{ .role = .button, .label = "Get Started" });
     try testing.expect(!h.app.has_profile);
     try testing.expectEqual(3, try h.count(.{ .role = .alert, .label = "This is required." }));
 
     try h.fill(.{ .role = .text_input, .label = "Name" }, "Ada Lovelace");
     try h.fill(.{ .role = .text_input, .label = "Email" }, "ada at example");
     try h.fill(.{ .role = .text_input, .label = "Key" }, "zui");
-    try h.click(.{ .role = .button, .label = "Start" });
+    try h.click(.{ .role = .button, .label = "Get Started" });
     try testing.expect(h.has(.{ .role = .alert, .label = "Enter an email address, like name@example.org." }));
 
     try h.fill(.{ .role = .text_input, .label = "Email" }, "ada@example.org");
-    try h.click(.{ .role = .button, .label = "Start" });
+    try h.click(.{ .role = .button, .label = "Get Started" });
     try testing.expect(!h.app.has_profile);
     try testing.expect(h.has(.{ .role = .alert, .label = "Use 2 to 5 capital letters, like ZUI." }));
 
     try h.fill(.{ .role = .text_input, .label = "Key" }, "ZUI");
-    try h.click(.{ .role = .button, .label = "Start" });
+    try h.click(.{ .role = .button, .label = "Get Started" });
     try testing.expect(h.app.has_profile);
 
     // Saved: the next launch has it.
@@ -1079,6 +1294,12 @@ test "tasks: a title too short is refused; an issue edited keeps its number and 
     try h.press(.s, .{ .ctrl = true });
     try testing.expect(h.has(.{ .role = .alert, .label = "At least 3 characters." }));
     try testing.expectEqualStrings("Write the tutorial", h.app.store.issues.items[0].title);
+    {
+        // The drawer open, an error showing: still accessible.
+        var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .target_size, .label = "Choose Date" }} });
+    }
 
     // The next day: edited, it keeps its number and when it was made.
     h.wall += std.time.ns_per_day;
@@ -1095,14 +1316,14 @@ test "tasks: the filter and the search choose the rows" {
     const h = try Harness.create(true);
     defer h.destroy();
     try twoIssues(h);
-    try h.click(.{ .role = .radio, .label = "Open" });
+    try h.click(.{ .role = .tab, .label = "Open" });
     try testing.expect(h.has(.{ .role = .label, .label = "ZUI-1" }));
     try testing.expect(!h.has(.{ .role = .label, .label = "ZUI-2" }));
-    try h.click(.{ .role = .radio, .label = "Done" });
+    try h.click(.{ .role = .tab, .label = "Done" });
     try testing.expect(!h.has(.{ .role = .label, .label = "ZUI-1" }));
     try testing.expect(h.has(.{ .role = .label, .label = "ZUI-2" }));
 
-    try h.click(.{ .role = .radio, .label = "All" });
+    try h.click(.{ .role = .tab, .label = "All" });
     try h.fill(.{ .role = .search_input, .label = "Search issues" }, "BUILD");
     try h.press(.enter, .{});
     try testing.expect(!h.has(.{ .role = .label, .label = "ZUI-1" }));
