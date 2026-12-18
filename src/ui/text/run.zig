@@ -386,13 +386,7 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
     // Each step one pass, so hostile text costs linear time: where
     // dotted circles go, then the list built again with them and the
     // split vowel signs, then marks ordered, then letters composed.
-    const passed = struct {
-        // Vowel constraints pass over ignorables, not ZWJ or ZWNJ: those
-        // keep the two apart, as HarfBuzz's.
-        fn f(cp: u21) bool {
-            return ignorable(cp) and cp != 0x200C and cp != 0x200D;
-        }
-    }.f;
+    const passed = constraintPasses;
     const circle = try gpa.alloc(bool, items.items.len);
     defer gpa.free(circle);
     @memset(circle, false);
@@ -546,6 +540,12 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
     }
 }
 
+/// What vowel constraints pass over: ignorables, not ZWJ or ZWNJ: those
+/// keep the two apart, as HarfBuzz's.
+fn constraintPasses(cp: u21) bool {
+    return ignorable(cp) and cp != 0x200C and cp != 0x200D;
+}
+
 /// A stretch made ready for the Universal Shaping Engine, as HarfBuzz
 /// prepares it: marks (and ZWJ) in the cluster before them, dotted
 /// circles in the vowel sequences the USE spec forbids, letters
@@ -576,7 +576,7 @@ fn useItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items: 
     {
         var i: usize = 0;
         while (i < items.items.len) : (i += 1) {
-            const last = use.invalidAt(cps.items, i, &ignorable) orelse continue;
+            const last = use.invalidAt(cps.items, i, &constraintPasses) orelse continue;
             circle[last] = true;
             i = last;
         }
@@ -1068,6 +1068,30 @@ test "#648: shaping with no faces gives an empty run, not a panic" {
     defer testing.allocator.free(r.glyphs);
     try testing.expectEqual(0, r.glyphs.len);
     try testing.expectEqual(0, r.width);
+}
+
+test "USE vowel constraints: a ZWJ or ZWNJ between the two keeps them apart, other ignorables don't" {
+    var t: TestFont = .{};
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    const cases = [_]struct { []const u8, usize }{
+        .{ "\u{0D85}\u{0DCF}", 3 }, // forbidden: a dotted circle before the sign
+        .{ "\u{0D85}\u{200D}\u{0DCF}", 3 },
+        .{ "\u{0D85}\u{200C}\u{0DCF}", 3 },
+        .{ "\u{0D85}\u{034F}\u{0DCF}", 4 }, // CGJ passed over
+    };
+    for (cases) |c| {
+        var items: std.ArrayList(gsub.Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var at: usize = 0;
+        while (at < c[0].len) {
+            const e = utf8.decode(c[0][at..]);
+            try items.append(testing.allocator, .{ .glyph = 0, .byte = @intCast(at), .origin = @intCast(at) });
+            at += e.len;
+        }
+        try useItems(testing.allocator, &f, c[0], &items);
+        try testing.expectEqual(c[1], items.items.len);
+    }
 }
 
 test "a run places each code point's glyph and remembers its byte" {

@@ -222,18 +222,18 @@ fn resolve(out: []Position, rtl: bool) void {
             const parent = out[j];
             switch (out[i].kind) {
                 .mark => {
-                    var x = out[i].x_offset + parent.x_offset;
+                    var x = out[i].x_offset +| parent.x_offset;
                     if (rtl) {
                         if (j < i) {
-                            for (out[j + 1 .. i + 1]) |p| x += p.advance;
-                        } else for (out[i + 1 .. j + 1]) |p| x -= p.advance;
+                            for (out[j + 1 .. i + 1]) |p| x +|= p.advance;
+                        } else for (out[i + 1 .. j + 1]) |p| x -|= p.advance;
                     } else if (j < i) {
-                        for (out[j..i]) |p| x -= p.advance;
-                    } else for (out[i..j]) |p| x += p.advance;
+                        for (out[j..i]) |p| x -|= p.advance;
+                    } else for (out[i..j]) |p| x +|= p.advance;
                     out[i].x_offset = x;
-                    out[i].y_offset += parent.y_offset;
+                    out[i].y_offset +|= parent.y_offset;
                 },
-                .cursive => out[i].y_offset += parent.y_offset,
+                .cursive => out[i].y_offset +|= parent.y_offset,
                 .none => {},
             }
             out[i].attach = 0;
@@ -403,9 +403,11 @@ const Ctx = struct {
             const v: i32 = be(i16, data, field).?; // fits: checked above
             field += 2;
             switch (bit) {
-                0 => p.x_offset += v,
-                1 => p.y_offset += v,
-                2 => p.advance += v,
+                // Saturating: aliased subtables can add a value many
+                // times over.
+                0 => p.x_offset +|= v,
+                1 => p.y_offset +|= v,
+                2 => p.advance +|= v,
                 else => {}, // y advance: vertical text only
             }
         }
@@ -435,18 +437,18 @@ const Ctx = struct {
         // screen gives up as much, so the anchors still meet.
         var between: i32 = 0;
         for (p + 1..i) |j| if (!c.gdef.isMark(c.items[j].glyph)) {
-            between += out[j].advance;
+            between +|= out[j].advance;
         };
         if (!c.rtl) {
-            out[p].advance = exit[0] + out[p].x_offset - between;
-            const d = entry[0] + out[i].x_offset;
-            out[i].advance -= d;
-            out[i].x_offset -= d;
+            out[p].advance = (exit[0] +| out[p].x_offset) -| between;
+            const d = entry[0] +| out[i].x_offset;
+            out[i].advance -|= d;
+            out[i].x_offset -|= d;
         } else {
-            const d = exit[0] + out[p].x_offset;
-            out[p].advance -= d;
-            out[p].x_offset -= d;
-            out[i].advance = entry[0] + out[i].x_offset - between;
+            const d = exit[0] +| out[p].x_offset;
+            out[p].advance -|= d;
+            out[p].x_offset -|= d;
+            out[i].advance = (entry[0] +| out[i].x_offset) -| between;
         }
         // Across: one glyph hangs from the other. The RightToLeft flag
         // (0x1) makes the later glyph the root, as Arabic needs (its
@@ -770,6 +772,17 @@ fn expectPlaced(want: []const [3]i32, got: []const Position) !void {
         try testing.expectEqual(w, placed(g));
         try testing.expectEqual(0, g.attach); // resolved
     }
+}
+
+test "values that add up past i32 saturate, never overflow (lookups aliased into a long chain)" {
+    var out = [_]Position{.{ .x_offset = std.math.maxInt(i32) - 10, .y_offset = std.math.minInt(i32) + 10, .advance = std.math.maxInt(i32) - 10 }};
+    var c: Ctx = .{ .list = &.{}, .gdef = .{}, .items = &.{}, .out = &out, .rtl = false, .budget = 100 };
+    // Format 0x7: x placement, y placement, x advance; +32767, -32768, +32767.
+    const value = [_]u8{ 0x7f, 0xff, 0x80, 0x00, 0x7f, 0xff };
+    try testing.expect(c.adjust(0, &value, 0, 0x7));
+    try testing.expectEqual(std.math.maxInt(i32), out[0].x_offset);
+    try testing.expectEqual(std.math.minInt(i32), out[0].y_offset);
+    try testing.expectEqual(std.math.maxInt(i32), out[0].advance);
 }
 
 test "without GPOS: advances from hmtx, marks (GDEF class 3) take none" {
