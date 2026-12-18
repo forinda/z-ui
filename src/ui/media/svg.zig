@@ -841,6 +841,7 @@ const Walker = struct {
                     step.op = .{ .merge = .{} };
                     const m = &step.op.merge;
                     for (kn.kids) |mk| {
+                        try w.spend(1);
                         const mn = w.x.node(mk);
                         if (!std.mem.eql(u8, local(mn.name), "feMergeNode") or m.len == DrawList.max_merge) continue;
                         m.inputs[m.len] = inputOf(mn.attr("in"), done) orelse return .ignored;
@@ -2996,6 +2997,15 @@ test "a filter's children and a text's bytes, read again at every use, are charg
     for (0..2000) |_| try f.appendSlice(testing.allocator, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
     try f.appendSlice(testing.allocator, "</svg>");
     try testing.expectError(error.TooLarge, parse(testing.allocator, f.items, .{ .max_work = 1_000_000 }));
+    // An feMerge of many children, used often.
+    var m: std.ArrayList(u8) = .empty;
+    defer m.deinit(testing.allocator);
+    try m.appendSlice(testing.allocator, "<svg xmlns=\"http://www.w3.org/2000/svg\"><filter id=\"f\"><feMerge>");
+    for (0..2000) |_| try m.appendSlice(testing.allocator, "<desc/>");
+    try m.appendSlice(testing.allocator, "</feMerge></filter>");
+    for (0..2000) |_| try m.appendSlice(testing.allocator, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try m.appendSlice(testing.allocator, "</svg>");
+    try testing.expectError(error.TooLarge, parse(testing.allocator, m.items, .{ .max_work = 1_000_000 }));
     // A text of white space, used often: nothing drawn, every byte read.
     var u: std.ArrayList(u8) = .empty;
     defer u.deinit(testing.allocator);
