@@ -176,44 +176,71 @@ fn whole(v: f32, size: usize) i64 {
 /// axis with none (0, negative, not a number) isn't blurred.
 fn blur(a: std.mem.Allocator, px: []Px, w: usize, h: usize, sx: f32, sy: f32) !void {
     const line = try a.alloc(Px, @max(w, h));
-    const tmp = try a.alloc(Px, @max(w, h));
+    const work = try a.alloc(Px, @max(workLen(w, sx), workLen(h, sy)));
     if (sx > 0 and std.math.isFinite(sx)) for (0..h) |y| {
         for (0..w) |x| line[x] = px[y * w + x];
-        blurLine(line[0..w], tmp[0..w], sx);
+        blurLine(line[0..w], work, sx);
         for (0..w) |x| px[y * w + x] = line[x];
     };
     if (sy > 0 and std.math.isFinite(sy)) for (0..w) |x| {
         for (0..h) |y| line[y] = px[y * w + x];
-        blurLine(line[0..h], tmp[0..h], sy);
+        blurLine(line[0..h], work, sy);
         for (0..h) |y| px[y * w + x] = line[y];
     };
+}
+
+/// The room a box blur reaches past each end of the line and still
+/// brings back by its later passes (two windows' reach).
+// ponytail: at most `max_pad` a side; what a wider blur spreads past it
+// is lost (a little fainter there than a Gaussian over a longer line).
+fn padOf(sigma: f32) usize {
+    const s = @min(sigma, max_sigma);
+    if (!(s >= 2)) return 0;
+    const d: usize = @intFromFloat(@floor(s * 3 * @sqrt(2 * std.math.pi) / 4 + 0.5));
+    return @min(2 * (d / 2 + 1), max_pad);
+}
+
+const max_pad = 4096;
+
+/// What `blurLine` needs as `work` for a line of `n` at `sigma`.
+fn workLen(n: usize, sigma: f32) usize {
+    const s = if (std.math.isFinite(sigma) and sigma > 0) sigma else 0;
+    return 2 * (n + 2 * padOf(s));
 }
 
 /// The largest standard deviation blurred as asked.
 const max_sigma = 1e6;
 
-/// Blurs one row or column in place (`tmp` as long).
-fn blurLine(v: []Px, tmp: []Px, sigma: f32) void {
-    // Wider than the line, the boxes' windows reach past its ends (what
-    // falls there is lost): the strength stays.
-    // ponytail: what spreads past the ends between the three passes is
-    // lost, not brought back by the next (a little fainter than a
-    // Gaussian over a longer line); padding the line would keep it. Capped only so the
-    // windows' sizes fit; past it every value is near nothing anyway.
+/// Blurs one row or column in place, `work` at least `workLen(v.len,
+/// sigma)` long.
+fn blurLine(v: []Px, work: []Px, sigma: f32) void {
+    // Capped only so the windows' sizes fit; past it every value is near
+    // nothing anyway.
     const s = @min(sigma, max_sigma);
     // Too small to move anything (and its square would underflow).
     if (s < 0.01) return;
     if (s >= 2) {
+        // The three boxes over the line with room past its ends, so what
+        // one pass spreads there the next brings back, as over a longer
+        // line (the layer's outside transparent).
+        const pad = padOf(s);
+        const n = v.len + 2 * pad;
+        const buf = work[0..n];
+        const tmp = work[n..][0..n];
+        @memset(buf, .{ 0, 0, 0, 0 });
+        @memcpy(buf[pad..][0..v.len], v);
         const d: usize = @intFromFloat(@floor(s * 3 * @sqrt(2 * std.math.pi) / 4 + 0.5));
         if (d % 2 == 1) {
-            for (0..3) |_| box(v, tmp, d / 2, d / 2);
+            for (0..3) |_| box(buf, tmp, d / 2, d / 2);
         } else {
-            box(v, tmp, d / 2, d / 2 - 1);
-            box(v, tmp, d / 2 - 1, d / 2);
-            box(v, tmp, d / 2, d / 2);
+            box(buf, tmp, d / 2, d / 2 - 1);
+            box(buf, tmp, d / 2 - 1, d / 2);
+            box(buf, tmp, d / 2, d / 2);
         }
+        @memcpy(v, buf[pad..][0..v.len]);
         return;
     }
+    const tmp = work[0..v.len];
     // A true Gaussian, out to 3σ.
     const r: usize = @intFromFloat(@ceil(3 * s));
     var weights: [7]f32 = undefined; // r ≤ 6 for σ < 2
@@ -270,8 +297,9 @@ test "blurs keep what they spread: the sum stays when nothing falls off the ends
     for ([_]f32{ 0.5, 1, 1.9, 2, 3.3, 6 }) |sigma| {
         var v: [64]Px = @splat(.{ 0, 0, 0, 0 });
         v[32] = .{ 0.5, 0.25, 0, 1 };
-        var tmp: [64]Px = undefined;
-        blurLine(&v, &tmp, sigma);
+        const work = try testing.allocator.alloc(Px, workLen(v.len, sigma));
+        defer testing.allocator.free(work);
+        blurLine(&v, work, sigma);
         var sum: f32 = 0;
         for (v) |p| sum += p[3];
         try testing.expectApproxEqAbs(@as(f32, 1), sum, 1e-4);
@@ -288,19 +316,19 @@ test "pixels through linear light and back are as they were" {
 test "a blur wider than its line keeps its strength; one too small to show leaves the line as it is" {
     // A one-pixel line, σ 10: the pixel spread as over a long line, not as σ 1.
     var one = [1]Px{.{ 0, 0, 0, 1 }};
-    var tmp1: [1]Px = undefined;
-    blurLine(&one, &tmp1, 10);
+    const work = try testing.allocator.alloc(Px, workLen(201, 10));
+    defer testing.allocator.free(work);
+    blurLine(&one, work, 10);
     var long: [201]Px = @splat(.{ 0, 0, 0, 0 });
     long[100] = .{ 0, 0, 0, 1 };
-    var tmp2: [201]Px = undefined;
-    blurLine(&long, &tmp2, 10);
-    // No more opaque than the long line's (it was 0.4, as σ 1).
-    try testing.expect(one[0][3] <= long[100][3]);
-    try testing.expect(long[100][3] < 0.05);
+    blurLine(&long, work, 10);
+    // As the long line's middle: what spread past the ends between the
+    // passes comes back (271/6859; it was 1/6859 cut at each pass).
+    try testing.expectApproxEqAbs(long[100][3], one[0][3], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 271.0 / 6859.0), one[0][3], 1e-6);
     // σ 1e-30: no NaN, the line unchanged.
     var v = [3]Px{ .{ 0, 0, 0, 0 }, .{ 0.5, 0.25, 0, 1 }, .{ 0, 0, 0, 0 } };
-    var tmp3: [3]Px = undefined;
-    blurLine(&v, &tmp3, 1e-30);
+    blurLine(&v, work, 1e-30);
     try testing.expectEqual(Px{ 0.5, 0.25, 0, 1 }, v[1]);
     try testing.expectEqual(Px{ 0, 0, 0, 0 }, v[0]);
 }
