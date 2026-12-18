@@ -778,8 +778,9 @@ const Walker = struct {
             else => try w.paint(segs, &st, t, inner),
         }
         if (grouped) {
-            // The group's box: around what it draws, within its clip.
-            var box = itemsBounds(w.items.items[start + 1 ..]);
+            // The group's box: around what it draws (not its mask),
+            // within its clip.
+            var box = itemsBounds(contentOf(w.items.items[start + 1 ..]));
             // The element's box in its own user space: what masks' and
             // filters' objectBoundingBox units are of.
             const own_box: ?Box = if (shape) boundsOf(segs) else if (box) |b| userBox(b, t) else null;
@@ -1491,12 +1492,37 @@ fn userBox(b: Box, t: Transform) ?Box {
 }
 
 /// The box around what `items` draw, in user space.
+/// A group's items past its mask's (up to its `end_mask`), if it has one.
+fn contentOf(items: []const Item) []const Item {
+    var depth: usize = 0;
+    for (items, 0..) |it, i| switch (it) {
+        .group => depth += 1,
+        .end => depth -|= 1,
+        .end_mask => if (depth == 0) return items[i + 1 ..],
+        .shape => {},
+    };
+    return items;
+}
+
 fn itemsBounds(items: []const Item) ?Box {
     var box: ?Box = null;
-    for (items) |it| {
-        const r: Box = switch (it) {
+    var i: usize = 0;
+    while (i < items.len) : (i += 1) {
+        const r: Box = switch (items[i]) {
             .shape => |p| if (path.bounds(p)) |b| .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h } else continue,
-            .group => |g| g.box,
+            // A group is its box: what's inside, its mask too, skipped.
+            .group => |g| blk: {
+                var depth: usize = 1;
+                while (depth > 0 and i + 1 < items.len) {
+                    i += 1;
+                    switch (items[i]) {
+                        .group => depth += 1,
+                        .end => depth -= 1,
+                        else => {},
+                    }
+                }
+                break :blk g.box;
+            },
             .end_mask, .end => continue,
         };
         box = if (box) |b| join(b, r) else r;
@@ -2973,6 +2999,16 @@ test "a filter's children and a text's bytes, read again at every use, are charg
     for (0..1000) |_| try u.appendSlice(testing.allocator, "<use href=\"#t\"/>");
     try u.appendSlice(testing.allocator, "</svg>");
     try testing.expectError(error.TooLarge, parse(testing.allocator, u.items, .{ .faces = &.{face}, .max_work = 1_000_000 }));
+}
+
+test "a child's mask doesn't widen its parent's box: a group counts as its own box" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><rect width="100" height="100" fill="#fff"/></mask><g opacity="0.5"><rect width="4" height="4" mask="url(#m)"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    const outer = doc.items[0].group;
+    // The rect's box, out to whole pixels; not the mask's 100.
+    try testing.expect(outer.box.w < 10 and outer.box.h < 10);
 }
 
 test "masks and filters that refer to themselves or nest past the budget are cut, never endless" {
