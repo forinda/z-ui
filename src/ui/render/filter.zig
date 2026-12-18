@@ -189,10 +189,20 @@ fn blur(a: std.mem.Allocator, px: []Px, w: usize, h: usize, sx: f32, sy: f32) !v
     };
 }
 
+/// The largest standard deviation blurred as asked.
+const max_sigma = 1e6;
+
 /// Blurs one row or column in place (`tmp` as long).
 fn blurLine(v: []Px, tmp: []Px, sigma: f32) void {
-    // Wider than the line: the line's own length is as far as it reaches.
-    const s = @min(sigma, @as(f32, @floatFromInt(v.len)));
+    // Wider than the line, the boxes' windows reach past its ends (what
+    // falls there is lost): the strength stays.
+    // ponytail: what spreads past the ends between the three passes is
+    // lost, not brought back by the next (a little fainter than a
+    // Gaussian over a longer line); padding the line would keep it. Capped only so the
+    // windows' sizes fit; past it every value is near nothing anyway.
+    const s = @min(sigma, max_sigma);
+    // Too small to move anything (and its square would underflow).
+    if (s < 0.01) return;
     if (s >= 2) {
         const d: usize = @intFromFloat(@floor(s * 3 * @sqrt(2 * std.math.pi) / 4 + 0.5));
         if (d % 2 == 1) {
@@ -273,6 +283,26 @@ test "pixels through linear light and back are as they were" {
     for ([_]u32{ 0, 0xff000000, 0xffffffff, 0xff336699, 0x80402010, 0x01010101 }) |p| {
         try testing.expectEqual(p, fromLinear(toLinear(p)));
     }
+}
+
+test "a blur wider than its line keeps its strength; one too small to show leaves the line as it is" {
+    // A one-pixel line, σ 10: the pixel spread as over a long line, not as σ 1.
+    var one = [1]Px{.{ 0, 0, 0, 1 }};
+    var tmp1: [1]Px = undefined;
+    blurLine(&one, &tmp1, 10);
+    var long: [201]Px = @splat(.{ 0, 0, 0, 0 });
+    long[100] = .{ 0, 0, 0, 1 };
+    var tmp2: [201]Px = undefined;
+    blurLine(&long, &tmp2, 10);
+    // No more opaque than the long line's (it was 0.4, as σ 1).
+    try testing.expect(one[0][3] <= long[100][3]);
+    try testing.expect(long[100][3] < 0.05);
+    // σ 1e-30: no NaN, the line unchanged.
+    var v = [3]Px{ .{ 0, 0, 0, 0 }, .{ 0.5, 0.25, 0, 1 }, .{ 0, 0, 0, 0 } };
+    var tmp3: [3]Px = undefined;
+    blurLine(&v, &tmp3, 1e-30);
+    try testing.expectEqual(Px{ 0.5, 0.25, 0, 1 }, v[1]);
+    try testing.expectEqual(Px{ 0, 0, 0, 0 }, v[0]);
 }
 
 test "hostile values: not a number, huge offsets and blurs, a result named before it's made" {
