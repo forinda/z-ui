@@ -127,7 +127,8 @@ pub const Type1 = struct {
                 if (i < subrs.items.len) subrs.items[i] = try decryptCharstring(a, bin, len_iv);
             } else if (mode == .chars and tok.len > 1 and tok[0] == '/') {
                 const bin = try tk.binary() orelse continue;
-                if (names.items.len == max_glyphs) return error.Malformed;
+                // Room kept for a .notdef made below.
+                if (names.items.len == max_glyphs - 1) return error.Malformed;
                 try names.append(a, tok[1..]);
                 try strings.append(a, try decryptCharstring(a, bin, len_iv));
             }
@@ -152,14 +153,16 @@ pub const Type1 = struct {
         t.subrs = subrs.items;
     }
 
-    /// The first `eexec` in `data` not in a comment.
+    /// The first `eexec` in `data` not in a comment, in one pass.
     fn eexecAt(data: []const u8) ?usize {
-        var from: usize = 0;
-        while (std.mem.indexOfPos(u8, data, from, "eexec")) |at| : (from = at + 1) {
-            const line = if (std.mem.lastIndexOfAny(u8, data[0..at], "\r\n")) |nl| nl + 1 else 0;
-            // ponytail: a % inside a string on that line reads as a comment.
-            if (std.mem.indexOfScalar(u8, data[line..at], '%') == null) return at;
-        }
+        var comment = false;
+        for (data, 0..) |c, i| switch (c) {
+            '\r', '\n' => comment = false,
+            // ponytail: a % inside a string reads as a comment's start.
+            '%' => comment = true,
+            'e' => if (!comment and std.mem.startsWith(u8, data[i..], "eexec")) return i,
+            else => {},
+        };
         return null;
     }
 
