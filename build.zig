@@ -303,4 +303,4 @@ const indic_test_files = [_][]const u8{
     "NotoSansTelugu-Regular.ttf",   "NotoSansKannada-Regular.ttf",  "NotoSansMalayalam-Regular.ttf",
 };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks" };
