@@ -76,6 +76,14 @@ pub const Handler = struct {
                 h.streams = try methodOf(enc, "StmF");
                 h.strings = try methodOf(enc, "StrF");
                 h.len = if (v == 5) 32 else 16;
+                // RC4 under V 4: the crypt filter's Length, bits by the
+                // spec, bytes as Acrobat writes it (MuPDF reads both).
+                if (v == 4 and (h.streams == .rc4 or h.strings == .rc4)) {
+                    const n = cfLength(enc, if (h.streams == .rc4) "StmF" else "StrF") orelse 128;
+                    const bytes = if (n <= 16) n else if (@mod(n, 8) == 0) @divExact(n, 8) else 0;
+                    if (bytes < 5 or bytes > 16) return error.Unsupported;
+                    h.len = @intCast(bytes);
+                }
                 if ((h.streams == .aes256 or h.strings == .aes256) != (v == 5)) return error.Unsupported;
             },
             else => return error.Unsupported,
@@ -192,6 +200,17 @@ fn methodOf(enc: Dict, which: []const u8) Error!Method {
         .AESV2 => .aes128,
         .AESV3 => .aes256,
     };
+}
+
+/// The `Length` of the crypt filter `which` (`StmF`, `StrF`) names.
+fn cfLength(enc: Dict, which: []const u8) ?i64 {
+    const name = enc.get(which) orelse return null;
+    if (name != .name) return null;
+    const cf = enc.get("CF") orelse return null;
+    if (cf != .dict) return null;
+    const f = cf.dict.get(name.name) orelse return null;
+    if (f != .dict) return null;
+    return int(f.dict.get("Length"));
 }
 
 /// Algorithm 2: the file key from the empty password.
@@ -436,6 +455,24 @@ test "revision 4 with AESV2: each object's key salted, padding off" {
     // Cut short or not whole blocks: nothing, never a read past the end.
     try testing.expectEqualStrings("", try h.decrypt(a, .{ .num = 7, .gen = 0 }, data[0..20], true));
     try testing.expectEqualStrings("", try h.decrypt(a, .{ .num = 7, .gen = 0 }, data[0..16], true));
+}
+
+test "revision 4 with RC4 (V2): the crypt filter's Length sets the key, in bytes or bits" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { i64, usize }{ .{ 5, 5 }, .{ 40, 5 }, .{ 16, 16 }, .{ 128, 16 } }) |c| {
+        const k = key(&test_o, @bitCast(@as(i32, -1028)), &test_id, 4, c[1], true);
+        const u = userCheck(k[0..c[1]], 4, &test_id);
+        const cf = try testDict(a, &.{.{ "StdCF", .{ .dict = try testDict(a, &.{ .{ "CFM", .{ .name = "V2" } }, .{ "Length", .{ .integer = c[0] } } }) } }});
+        const enc = try testDict(a, &.{
+            .{ "Filter", .{ .name = "Standard" } }, .{ "V", .{ .integer = 4 } }, .{ "R", .{ .integer = 4 } }, .{ "P", .{ .integer = -1028 } },
+            .{ "O", .{ .string = &test_o } },       .{ "U", .{ .string = &u } }, .{ "CF", .{ .dict = cf } },  .{ "StmF", .{ .name = "StdCF" } },
+            .{ "StrF", .{ .name = "StdCF" } },
+        });
+        const h = try Handler.init(enc, &test_id);
+        try testing.expectEqual(c[1], h.len);
+    }
 }
 
 test "revision 3 RC4 objects: a key per object number and generation" {

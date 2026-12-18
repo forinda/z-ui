@@ -116,10 +116,16 @@ pub fn open(a: std.mem.Allocator, bytes: []const u8, opts: Options) Error!File {
         error.OutOfMemory => return error.OutOfMemory,
         else => false,
     };
-    try f.setUpCrypt();
+    // An Encrypt dictionary the incomplete index lacks may still be in
+    // the file: given up on only once the index is rebuilt.
+    f.setUpCrypt() catch |e| if (complete or e != error.Encrypted) return e;
     if (!complete or !try f.usable()) {
         try f.rebuild();
+        const had = f.crypt != null;
         try f.setUpCrypt();
+        // Object streams scanned before the handler was known were read
+        // as ciphertext: scanned again.
+        if (!had and f.crypt != null) try f.rebuild();
         if (!try f.usable()) return error.Malformed;
     }
     return f;
@@ -776,6 +782,22 @@ test "not PDF, encrypted, or garbage: errors" {
     const bytes = try test_pdf.build(a, .{ .objects = &three_pages });
     const enc = try std.mem.replaceOwned(u8, a, bytes, "trailer\n<< /Size", "trailer\n<< /Encrypt << /Filter /Standard >> /Size");
     try testing.expectError(error.Encrypted, open(a, enc, .{}));
+}
+
+test "an update whose older section won't load: the index rebuilt before the Encrypt dictionary is given up on" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = @embedFile("../testdata/pdf/aes128.pdf");
+    // An update naming only object 9, its trailer's Prev past the end:
+    // the objects before it, the Encrypt dictionary too, missing.
+    const obj_at = base.len + 1;
+    const head = try std.fmt.allocPrint(a, "{s}\n9 0 obj\nnull\nendobj\n", .{base});
+    const xref_at = head.len;
+    const bytes = try std.fmt.allocPrint(a, "{s}xref\n0 1\n0000000000 65535 f \n9 1\n{d:0>10} 00000 n \ntrailer\n<< /Size 10 /Root 1 0 R /Encrypt 5 0 R /ID [<8a1f00c3b2d4e5f60718293a4b5c6d7e> <8a1f00c3b2d4e5f60718293a4b5c6d7e>] /Prev 99999999 >>\nstartxref\n{d}\n%%EOF\n", .{ head, obj_at, xref_at });
+    var f = try open(a, bytes, .{});
+    try testing.expect(f.crypt != null);
+    try testing.expect((try f.pages()).len > 0);
 }
 
 test "an encrypted file opens with the empty user password: its strings and streams decrypted" {
