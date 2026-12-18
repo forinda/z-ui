@@ -117,12 +117,16 @@ fn decodeFrames(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, most: 
     if (@as(u64, cw) * ch > opts.max_pixels) return error.TooLarge;
 
     var profile: ?icc.Transform = null;
+    // Only the first ICCP is read (RFC 9649 lets later ones be ignored):
+    // each would sample its curves again.
+    var iccp_seen = false;
     var alpha: ?Chunk = null;
     var animated: ?Animated = null;
     errdefer if (animated) |*an| an.deinit(gpa);
     while (try chunks.next()) |c| {
         if (is(c, "ICCP")) {
-            if (profile == null and c.data.len <= icc.max_profile) {
+            defer iccp_seen = true;
+            if (!iccp_seen and c.data.len <= icc.max_profile) {
                 if (icc.parse(c.data)) |p| {
                     if (!p.gray) {
                         const t = icc.Transform.init(p);
@@ -435,6 +439,19 @@ test "an ICCP chunk's profile is applied to a lossy image" {
         moved = moved or got != p;
     }
     try testing.expect(moved);
+}
+
+test "only the first ICCP chunk is read: a second after a broken one is ignored" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = @embedFile("testdata/webp/lossy_text.webp");
+    var pbuf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&pbuf);
+    const x = vp8x(0x20, 64, 48);
+    const img = try decode(a, try riffFile(a, &.{ .{ "VP8X", &x }, .{ "ICCP", "broken" }, .{ "ICCP", prof }, .{ "VP8 ", lossyChunk(file) } }), .{});
+    const plain = try decode(a, file, .{});
+    try testing.expectEqualSlices(u32, plain.pixels, img.pixels);
 }
 
 test "malformed containers, frames outside the canvas, caps, truncation and byte flips" {

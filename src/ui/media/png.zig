@@ -134,6 +134,9 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     var is_srgb = false;
     // iCCP's profile, inflated: the first chunk's, if it reads.
     var profile: ?[]u8 = null;
+    // PNG allows one iCCP; later ones aren't inflated again (each could
+    // inflate a megabyte only to fail its checksum).
+    var iccp_seen = false;
     defer if (profile) |b| gpa.free(b);
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(gpa);
@@ -199,7 +202,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         } else if (is(kind, "iCCP")) {
             // A name of 1 to 79 bytes, NUL, method 0, a zlib stream; one
             // that doesn't read is ignored (gAMA and sRGB then apply).
-            if (profile == null) profile = try iccProfile(gpa, data);
+            if (!iccp_seen) profile = try iccProfile(gpa, data);
+            iccp_seen = true;
         } else if (kind[0] & 0x20 == 0) {
             return error.Unsupported; // an unknown critical chunk
         }
@@ -499,6 +503,8 @@ const Spec = struct {
     srgb_chunk: bool = false,
     /// An iCCP chunk with an empty, broken profile.
     iccp_chunk: bool = false,
+    /// An iCCP chunk whose zlib stream fails its Adler-32.
+    iccp_bad_sum: bool = false,
     /// An iCCP chunk with this profile.
     profile: ?[]const u8 = null,
 };
@@ -623,6 +629,7 @@ fn build(s: Spec) ![]u8 {
     }
     if (s.srgb_chunk) try chunk(&out, "sRGB", &.{0});
     if (s.iccp_chunk) try chunk(&out, "iCCP", "p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x01");
+    if (s.iccp_bad_sum) try chunk(&out, "iCCP", "p\x00\x00\x78\x9c\x03\x00\x00\x00\x00\x02");
     if (s.profile) |prof| {
         var pz: std.Io.Writer.Allocating = try .initCapacity(al, 64);
         defer pz.deinit();
@@ -891,6 +898,16 @@ test "an iCCP profile at 16 bits, with alpha, and on a palette" {
         defer img.deinit(testing.allocator);
         try expectAdobe(.{ 10, 20, 200 }, 255, img.pixels[0]);
     }
+}
+
+test "only the first iCCP chunk is read: a second after a broken one is ignored, not inflated again" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.adobeRgb(&buf);
+    const bytes = try build(.{ .kind = .rgb, .depth = 8, .w = 1, .h = 1, .samples = &.{ 200, 100, 30 }, .iccp_bad_sum = true, .profile = prof });
+    defer testing.allocator.free(bytes);
+    const img = try decode(testing.allocator, bytes, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(Bitmap.pack(.{ .r = 200, .g = 100, .b = 30, .a = 255 }), img.pixels[0]);
 }
 
 test "an iCCP profile for another color space is ignored" {
