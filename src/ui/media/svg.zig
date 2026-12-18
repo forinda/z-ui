@@ -823,7 +823,9 @@ const Walker = struct {
             } else {
                 // Draws nothing, but its geometry stays its ancestors'
                 // (not a mask's content's: no ancestor's box).
-                const geo = if (w.nmasks == 0) w.geometryAfter(start) else null;
+                // A mask's content's is kept while its traversal lasts
+                // (`maskItems` drops it after), so it grows no other box.
+                const geo = w.geometryAfter(start);
                 var k: usize = 0;
                 for (w.dropped.items) |d| if (d.at <= start) {
                     w.dropped.items[k] = d;
@@ -853,7 +855,7 @@ const Walker = struct {
             const kn = w.x.node(k);
             // Its attributes are read again at each use, its inputs
             // compared with each result named before.
-            try w.spend(1 + attrBytes(kn) * (1 + steps.items.len));
+            try w.spend(1 + kn.name.len + attrBytes(kn) * (1 + steps.items.len));
             const prim = std.meta.stringToEnum(Prim, local(kn.name)) orelse {
                 if (std.mem.startsWith(u8, local(kn.name), "fe")) return .ignored;
                 continue;
@@ -880,7 +882,7 @@ const Walker = struct {
                     const m = &step.op.merge;
                     for (kn.kids) |mk| {
                         const mn = w.x.node(mk);
-                        try w.spend(1 + attrBytes(mn) * (1 + steps.items.len));
+                        try w.spend(1 + mn.name.len + attrBytes(mn) * (1 + steps.items.len));
                         if (!std.mem.eql(u8, local(mn.name), "feMergeNode") or m.len == DrawList.max_merge) continue;
                         m.inputs[m.len] = inputOf(mn.attr("in"), done) orelse return .ignored;
                         m.len += 1;
@@ -943,6 +945,9 @@ const Walker = struct {
         w.masks[w.nmasks] = mi;
         w.nmasks += 1;
         defer w.nmasks -= 1;
+        // The content's dropped geometry is its own ancestors' alone.
+        const dropped = w.dropped.items.len;
+        defer w.dropped.shrinkRetainingCapacity(@min(dropped, w.dropped.items.len));
         const mn = w.x.node(mi);
         var ct = t;
         if (mn.attr("maskContentUnits")) |u| if (std.mem.eql(u8, trim(u), "objectBoundingBox")) {
@@ -1199,6 +1204,7 @@ const Walker = struct {
     fn paint(w: *Walker, segs: []const Segment, st: *const Style, t: Transform, fold: f32) Error!void {
         if (!st.visible) return;
         const box = boundsOf(segs);
+        const before = w.items.items.len;
         if (try w.resolve(st.fill, st.fill_opacity * fold, box, st.color)) |p|
             try w.items.append(w.a, .{ .shape = .{ .segments = segs, .paint = p, .rule = st.fill_rule, .transform = t } });
         if (st.stroke_width > 0) if (try w.resolve(st.stroke, st.stroke_opacity * fold, box, st.color)) |p|
@@ -1210,6 +1216,8 @@ const Walker = struct {
                 .dashes = st.dashes,
                 .dash_offset = st.dash_offset,
             } } });
+        // Painting nothing, its geometry is still its ancestors'.
+        if (w.items.items.len == before) if (box) |b| try w.dropped.append(w.a, .{ .at = before, .box = docBox(b, t) });
     }
 
     /// Paint as drawn, or null for nothing.
@@ -3138,6 +3146,46 @@ test "an ancestor's object bounding box keeps a child's geometry its clip or mas
         try testing.expect(b.w >= 24 and b.w <= 25);
         try testing.expect(b.x >= 17 and b.x <= 18);
     }
+}
+
+test "an ancestor's object bounding box keeps a child that paints nothing: the flood still fills" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="20" y="20" width="20" height="20" fill="none"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    try testing.expect(doc.items.len > 0);
+    const b = doc.items[0].group.box;
+    try testing.expect(b.w >= 24 and b.w <= 25);
+    try testing.expect(b.x >= 17 and b.x <= 18);
+}
+
+test "inside a mask, a flood around a child its clip hides wholly still fills, and the mask's geometry stays its own" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><clipPath id="c"><rect width="5" height="5"/></clipPath><filter id="f"><feFlood flood-color="#fff"/></filter>
+        \\<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><g filter="url(#f)"><g clip-path="url(#c)"><rect x="20" y="20" width="20" height="20"/></g></g></mask>
+        \\<g mask="url(#m)"><rect x="60" y="60" width="10" height="10"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    // The masked group, then its mask's content: the flood's group, 120%
+    // of the 20 × 20 box from 18.
+    try testing.expect(doc.items.len > 1);
+    const flood = doc.items[1].group.box;
+    try testing.expect(flood.w >= 24 and flood.w <= 25);
+    try testing.expect(flood.x >= 17 and flood.x <= 18);
+}
+
+test "a filter's children's names, read at each use, are charged to the work budget" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><filter id=\"f\"><");
+    try src.appendNTimes(gpa, 'a', 10_000);
+    try src.appendSlice(gpa, "/><feMerge><");
+    try src.appendNTimes(gpa, 'b', 10_000);
+    try src.appendSlice(gpa, "/></feMerge></filter>");
+    for (0..20) |_| try src.appendSlice(gpa, "<rect width=\"1\" height=\"1\" filter=\"url(#f)\"/>");
+    try src.appendSlice(gpa, "</svg>");
+    try testing.expectError(error.TooLarge, parse(gpa, src.items, .{ .max_work = 100_000 }));
 }
 
 test "a filter's attributes, read again at each use, are charged to the work budget" {
