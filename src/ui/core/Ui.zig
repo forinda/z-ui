@@ -2704,6 +2704,10 @@ pub fn addEvent(ui: *Ui, e: Event) void {
             if (ui.touches.active()) ui.touches.reset();
             ui.pending.push(e);
         },
+        // The mouse leaving while a finger has the pointer (unplugged
+        // mid-drag): the pointer is the finger's, which leaves as it
+        // lifts.
+        .pointer_leave => if (!ui.touches.active()) ui.pending.push(e),
         .resize => |r| {
             if (ui.touches.scale == 0) ui.touches.scale = ui.scale;
             ui.touches.rescale(r.scale);
@@ -7912,6 +7916,21 @@ test "a finger held when the mouse or a pen takes the pointer is let go: its lat
         ui.addEvent(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 10, .time = 400 } });
         try testing.expectEqual(0, ui.pending.len);
     }
+}
+
+test "the mouse leaving while a finger has the pointer leaves the finger's: its drag still scrolls" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.addEvent(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+    ui.addEvent(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 40, .time = 110 } });
+    while (ui.pending.pop()) |_| {}
+    ui.addEvent(.pointer_leave); // a mouse unplugged mid-drag
+    try testing.expectEqual(0, ui.pending.len);
+    try testing.expect(ui.touches.active());
+    ui.addEvent(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 10, .time = 120 } });
+    var scrolled = false;
+    while (ui.pending.pop()) |e| scrolled = scrolled or e == .scroll;
+    try testing.expect(scrolled);
 }
 
 test "a fling steps only when a frame can take the step: none pile up in the queue to outlive a cancel" {
