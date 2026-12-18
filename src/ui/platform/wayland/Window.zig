@@ -1560,9 +1560,7 @@ fn handleTouch(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
     switch (opcode) {
         op.touch_down => {
             // The latest input's serial: a copy, a popup's grab or a drag
-            // out from a tap goes through. A tablet tool's isn't kept:
-            // compositors check those requests against pointer, keyboard
-            // and touch serials (wlroots' seat serial checks).
+            // out from a tap goes through.
             const serial = try r.uint();
             w.input_serial = serial;
             w.press_serial = serial;
@@ -1739,7 +1737,12 @@ fn handleTool(w: *Window, t: *PenTool, opcode: u16, r: *wire.Reader) Error!void 
         },
         op.tool_proximity_out => t.pending.leave = true,
         op.tool_down => {
-            _ = try r.uint(); // serial
+            // The latest input's serial, as a tap's: compositors take a
+            // tool's down for a copy or a popup's grab (wlroots registers
+            // it as a seat serial; Mutter grabs from a tablet).
+            const serial = try r.uint();
+            w.input_serial = serial;
+            w.press_serial = serial;
             st.down = true;
             t.pending.down = true;
         },
@@ -3882,6 +3885,10 @@ test "a pen's events, gathered per frame: in, pressure and tilt as it moves, dow
         .{ .pen = .{ .tool = .pen, .phase = .up, .x = 18, .y = 30, .distance = 1, .tilt_x = 30, .tilt_y = -15, .time = 130 } },
         .{ .pen = .{ .tool = .pen, .phase = .leave, .x = 18, .y = 30, .distance = 1, .tilt_x = 30, .tilt_y = -15, .time = 130 } },
     });
+    // The down's serial is the latest input's, as a tap's: a copy or a
+    // popup's grab from a pen goes through. Its button's isn't kept.
+    try testing.expectEqual(2, w.input_serial);
+    try testing.expectEqual(2, w.press_serial);
     w.close();
     f.join();
 }
