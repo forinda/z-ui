@@ -230,7 +230,7 @@ pub fn Docs(comptime Source: type) type {
             const bytes = try d.source.get(d.gpa, page.markdown, max_page);
             defer d.gpa.free(bytes);
             // Tool text is a JSON string: a page that isn't UTF-8 isn't one.
-            if (!std.unicode.utf8ValidateSlice(bytes)) return error.Malformed;
+            if (!std.unicode.utf8ValidateSlice(bytes)) return d.refuse("the docs site's page isn't UTF-8 text");
             if (bytes.len > d.budget -| d.cached) return arena.dupe(u8, bytes);
             const a = d.cache.allocator();
             const kept = try a.dupe(u8, bytes);
@@ -262,7 +262,7 @@ pub fn Docs(comptime Source: type) type {
                     break :read t;
                 } catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.NotFound, error.TooLarge, error.Malformed => "", // searched by title alone
+                    error.NotFound, error.TooLarge, error.Malformed, error.Refused => "", // searched by title alone
                     else => blk: {
                         reachable = false;
                         break :blk "";
@@ -690,7 +690,11 @@ test "a page that isn't UTF-8 is an error to read and left out of a search, whic
     var fake: Fake = .{ .files = &some };
     var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
     defer d.deinit();
-    try testing.expect((try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}")).err);
+    // Said of the page, not of pages.json, which read.
+    const bad = try call(&d, arena.allocator(), "read_page", "{\"path\":\"/\"}");
+    try testing.expect(bad.err);
+    try testing.expect(std.mem.indexOf(u8, bad.text, "pages.json") == null);
+    try testing.expect(std.mem.indexOf(u8, bad.text, "UTF-8") != null);
     const r = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}");
     try testing.expect(!r.err);
     try testing.expect(std.mem.indexOf(u8, r.text, "/guide/getting-started") != null);
