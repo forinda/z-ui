@@ -1313,6 +1313,22 @@ test "a full context whose nested lookup takes a glyph and adds one keeps all it
     try testing.expectEqual(300, out[63]);
 }
 
+test "a context's records that change nothing count its positions once, not once each" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 50 records at 1, each a lookup that doesn't apply there.
+    var recs: [50]test_otl.Rec = undefined;
+    for (&recs) |*r| r.* = .{ .at = 0, .lookup = 1 };
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2} }, &recs)} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{9}, &.{90})} },
+    }), null);
+    otl.rank_scans = 0;
+    try testing.expectEqualSlices(u16, &.{ 1, 2 }, try run(gpa, &f, &.{ 1, 2 }, .{}, null));
+    try testing.expect(otl.rank_scans <= 1);
+}
+
 test "a null class definition offset reads as class 0 for every glyph" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

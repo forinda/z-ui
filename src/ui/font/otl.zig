@@ -13,6 +13,7 @@
 //! .../gdef
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// `glyph`'s index in a coverage table, null when not covered.
 pub fn coverageIndex(table: []const u8, glyph: u16) ?u16 {
@@ -420,30 +421,37 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     // buffer again; later records index the sequence as changed.
     var n = n_input;
     var end = at[n - 1] + 1;
+    // Each position as glyphs not taken, from the first's: counted once,
+    // kept by the arithmetic below as records change the buffer. GPOS's
+    // buffer never changes length: none counted.
+    var rank: [max_context]usize = undefined;
+    const Item = @typeInfo(@TypeOf(c.glyphs())).pointer.child;
+    const takes = comptime @hasField(Item, "flags") and @hasField(@FieldType(Item, "flags"), "gone");
+    if (takes) {
+        if (builtin.is_test) rank_scans += 1;
+        if (!c.spend(at[n - 1] - at[0])) return @min(@max(end, i + 1), c.glyphs().len);
+        const g = c.glyphs();
+        var live: usize = 0;
+        var p = at[0];
+        for (0..n) |k| {
+            while (p < at[k]) : (p += 1) {
+                if (!isGone(g[p])) live += 1;
+            }
+            rank[k] = live;
+        }
+    }
     for (0..count) |r| {
         // Each record is work, applied or not.
         if (!c.spend(1)) break;
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
-        // Each position as glyphs not taken, from the first's.
-        var rank: [max_context]usize = undefined;
-        {
-            const g = c.glyphs();
-            var live: usize = 0;
-            var p = at[0];
-            for (0..n) |k| {
-                while (p < at[k]) : (p += 1) {
-                    if (!isGone(g[p])) live += 1;
-                }
-                rank[k] = live;
-            }
-        }
         const len_before = c.glyphs().len;
         const live_before = c.live();
         _ = try c.applyAt(lookup, at[seq_index], depth + 1);
         const inserted = c.glyphs().len - len_before;
         if (inserted == 0 and c.live() == live_before) continue;
+        if (!takes) continue; // GPOS: nothing moves
         end += inserted;
         // HarfBuzz's arithmetic on the counted positions.
         const delta: isize = @as(isize, @intCast(c.live())) - @as(isize, @intCast(live_before));
@@ -470,6 +478,7 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         var live: usize = 0;
         var p = at[0];
         var w: usize = 0;
+        if (!c.spend(g.len - at[0])) break; // the walk back, as work
         for (0..n) |k| {
             while (p < g.len and (isGone(g[p]) or live < rank[k])) : (p += 1) {
                 if (!isGone(g[p])) live += 1;
@@ -483,6 +492,9 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     }
     return @min(@max(end, i + 1), c.glyphs().len);
 }
+
+/// How often a context counted its positions (tests).
+pub var rank_scans: usize = 0;
 
 /// Whether a buffer's glyph was taken by a ligature (GSUB's items;
 /// GPOS's never are).
