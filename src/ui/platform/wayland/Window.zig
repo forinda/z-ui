@@ -1788,7 +1788,6 @@ fn handleTool(w: *Window, t: *PenTool, opcode: u16, r: *wire.Reader) Error!void 
 /// lifting, leaving, in that order, each with its state at the frame's
 /// end (in the window's pixels).
 fn penFrame(w: *Window, t: *PenTool, time: u32) void {
-    _ = w;
     defer {
         t.pending = .{};
         t.button_count = 0;
@@ -1799,6 +1798,7 @@ fn penFrame(w: *Window, t: *PenTool, time: u32) void {
     p.x = t.x * s;
     p.y = t.y * s;
     p.time = time;
+    p.mods = w.keys.currentMods();
     t.state.time = time;
     const n = t.pending;
     const tell = struct {

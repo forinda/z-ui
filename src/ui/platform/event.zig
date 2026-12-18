@@ -188,6 +188,8 @@ pub const Event = union(enum) {
         /// When it happened, in milliseconds from an arbitrary start (the
         /// system's clock). 0 when unknown.
         time: u32 = 0,
+        /// Modifiers held (Shift and a touch extends a selection).
+        mods: keys.Mods = .{},
 
         pub const Tool = enum { pen, eraser, brush, pencil, airbrush, finger, mouse, lens };
         /// `enter`: it came near the window; `leave`: it went away.
@@ -202,12 +204,12 @@ pub const Event = union(enum) {
                 .enter => .{ .pointer_enter = at },
                 .motion => .{ .pointer_motion = at },
                 .leave => .pointer_leave,
-                .down, .up => .{ .pointer_button = .{ .button = .left, .pressed = p.phase == .down, .x = p.x, .y = p.y, .time = p.time } },
+                .down, .up => .{ .pointer_button = .{ .button = .left, .pressed = p.phase == .down, .x = p.x, .y = p.y, .time = p.time, .mods = p.mods } },
                 .button => .{ .pointer_button = .{ .button = switch (p.button) {
                     0x14b => .right,
                     0x14c => .middle,
                     else => .other,
-                }, .pressed = p.pressed, .x = p.x, .y = p.y, .time = p.time } },
+                }, .pressed = p.pressed, .x = p.x, .y = p.y, .time = p.time, .mods = p.mods } },
             };
         }
     };
@@ -409,6 +411,10 @@ test "a pen step means a pointer event: touching the left button, the stylus but
     }
     p.phase = .leave;
     try testing.expectEqual(Event.pointer_leave, p.pointer());
+    // The keys held go with its buttons: Shift and the pen extends.
+    p.phase = .down;
+    p.mods = .{ .shift = true };
+    try testing.expect(p.pointer().pointer_button.mods.shift);
 }
 
 test "events come out in order" {
