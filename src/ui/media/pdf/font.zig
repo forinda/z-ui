@@ -338,12 +338,59 @@ fn streamData(file: *File, o: ?syntax.Object, limit: usize) Error!?[]const u8 {
     return if (d.image == null) d.data else null;
 }
 
+/// An allocator charging what it hands out to a budget (`File.kept_left`),
+/// failing past it (`over`). Nothing is given back: the document's arena
+/// keeps it all until the document closes.
+const Charged = struct {
+    child: std.mem.Allocator,
+    left: *usize,
+    over: bool = false,
+
+    fn allocator(c: *Charged) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = std.mem.Allocator.noFree } };
+    }
+
+    fn take(c: *Charged, n: usize) bool {
+        if (n > c.left.*) {
+            c.over = true;
+            return false;
+        }
+        c.left.* -= n;
+        return true;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *Charged = @ptrCast(@alignCast(ctx));
+        if (!c.take(len)) return null;
+        return c.child.rawAlloc(len, al, ra);
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
+        const c: *Charged = @ptrCast(@alignCast(ctx));
+        if (len > m.len and !c.take(len - m.len)) return false;
+        return c.child.rawResize(m, al, len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        const c: *Charged = @ptrCast(@alignCast(ctx));
+        if (len > m.len and !c.take(len - m.len)) return null;
+        return c.child.rawRemap(m, al, len, ra);
+    }
+};
+
 /// The embedded font program in descriptor `fd`, parsed.
 fn program(file: *File, fd: ?Dict) Error!?Face {
     const d = fd orelse return null;
     if (try streamData(file, d.get("FontFile"), max_program)) |data| {
-        return .{ .type1 = Type1.parse(file.a, data) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
+        const s = try file.resolve(d.get("FontFile").?);
+        const len1: ?usize = if (s.stream.dict.get("Length1")) |l| len: {
+            const n = (try file.resolve(l)).number() orelse break :len null;
+            break :len if (n >= 0 and n < @as(f64, @floatFromInt(data.len))) @intFromFloat(n) else null;
+        } else null;
+        // What it decrypts stays with the document: charged to its budget.
+        var charged: Charged = .{ .child = file.a, .left = &file.kept_left };
+        return .{ .type1 = Type1.parse(charged.allocator(), data, len1) catch |e| switch (e) {
+            error.OutOfMemory => if (charged.over) return null else return error.OutOfMemory,
             else => return null,
         } };
     }
@@ -748,6 +795,30 @@ test "#451: a Type 1 program (FontFile): its glyphs drawn, widths from hsbw, nam
         "<< /Length 4 >>\nstream\njunk\nendstream",
     });
     try testing.expect(broken.fallback);
+}
+
+test "a Type 1 program's decoding is charged to the document's budget" {
+    const type1 = @import("type1.zig");
+    const op = type1.op;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data = try type1.testProgram(a, &.{.{ "A", &.{ 0, 600, op.hsbw, op.endchar } }}, &.{}, false);
+    const all = try std.mem.concat(a, []const u8, &.{ &.{"<< /Type /Catalog /Pages 99 0 R >>"}, &.{
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+T /FontDescriptor 3 0 R >>",
+        "<< /Type /FontDescriptor /Flags 4 /FontFile 4 0 R >>",
+        try stream(a, "", data),
+    } });
+    var file = try File.open(a, try test_pdf.build(a, .{ .objects = all }), .{});
+    const d = try file.dictOf(.{ .ref = .{ .num = 2, .gen = 0 } }) orelse return error.TestNoFont;
+    const before = file.kept_left;
+    const f = try load(&file, d);
+    try testing.expect(!f.fallback);
+    try testing.expect(file.kept_left < before);
+    // Too little left: the program isn't read, the bundled font stands in.
+    file.kept_left = 8;
+    const g = try load(&file, d);
+    try testing.expect(g.fallback);
 }
 
 test "a Type0 font: Identity-H, W widths, CIDToGIDMap, ToUnicode" {

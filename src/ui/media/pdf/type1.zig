@@ -48,13 +48,29 @@ pub const Type1 = struct {
     scale: f32 = 0.001,
 
     /// Parses `data` (clear text, then the eexec part, binary or hex).
-    pub fn parse(a: std.mem.Allocator, data: []const u8) Error!Type1 {
-        const at = std.mem.indexOf(u8, data, "eexec") orelse return error.Malformed;
-        const clear = data[0..at];
+    /// `len1`: the clear part's length (the stream's `Length1`), taken
+    /// when that part ends with `eexec`; else the first `eexec` outside a
+    /// comment starts the encrypted part.
+    pub fn parse(a: std.mem.Allocator, data: []const u8, len1: ?usize) Error!Type1 {
+        var start: usize = undefined;
+        var clear: []const u8 = undefined;
+        if (len1 != null and len1.? > 0 and len1.? < data.len and
+            std.mem.endsWith(u8, std.mem.trimEnd(u8, data[0..len1.?], " \t\r\n"), "eexec"))
+        {
+            clear = data[0..len1.?];
+            start = len1.?;
+            // A length that stops at eexec: the white space after it too.
+            if (!isSpace(data[start - 1])) {
+                while (start < data.len and isSpace(data[start])) start += 1;
+            }
+        } else {
+            const at = eexecAt(data) orelse return error.Malformed;
+            clear = data[0..at];
+            start = at + "eexec".len;
+            while (start < data.len and isSpace(data[start])) start += 1;
+        }
         var t: Type1 = .{ .names = &.{}, .charstrings = &.{}, .subrs = &.{} };
         t.readClear(clear);
-        var start = at + "eexec".len;
-        while (start < data.len and isSpace(data[start])) start += 1;
         const private = try decryptEexec(a, data[start..]);
         try t.readPrivate(a, private);
         return t;
@@ -117,9 +133,34 @@ pub const Type1 = struct {
             }
         }
         if (names.items.len == 0) return error.Malformed;
+        // .notdef first, made when missing: glyph 0 is "no glyph"
+        // everywhere (sfnt and CFF fonts' rule), never a real one.
+        var notdef: ?usize = null;
+        for (names.items, 0..) |n, i| if (std.mem.eql(u8, n, ".notdef")) {
+            notdef = i;
+            break;
+        };
+        if (notdef) |i| {
+            std.mem.swap([]const u8, &names.items[0], &names.items[i]);
+            std.mem.swap([]const u8, &strings.items[0], &strings.items[i]);
+        } else {
+            try names.insert(a, 0, ".notdef");
+            try strings.insert(a, 0, "");
+        }
         t.names = names.items;
         t.charstrings = strings.items;
         t.subrs = subrs.items;
+    }
+
+    /// The first `eexec` in `data` not in a comment.
+    fn eexecAt(data: []const u8) ?usize {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, data, from, "eexec")) |at| : (from = at + 1) {
+            const line = if (std.mem.lastIndexOfAny(u8, data[0..at], "\r\n")) |nl| nl + 1 else 0;
+            // ponytail: a % inside a string on that line reads as a comment.
+            if (std.mem.indexOfScalar(u8, data[line..at], '%') == null) return at;
+        }
+        return null;
     }
 
     /// The glyph named `name`.
@@ -138,10 +179,11 @@ pub const Type1 = struct {
         return if (g < t.names.len) t.names[g] else null;
     }
 
-    /// Glyph `g`'s advance, in glyph units (its `hsbw` or `sbw`).
+    /// Glyph `g`'s advance, in glyph units (its `hsbw` or `sbw`: the run
+    /// stops there).
     pub fn advance(t: *const Type1, g: u16) f32 {
         var pen: NoPen = .{};
-        var r: Run(NoPen) = .{ .t = t, .pen = &pen };
+        var r: Run(NoPen) = .{ .t = t, .pen = &pen, .width_only = true };
         r.glyph(g, 0, 0, false) catch {};
         return r.width;
     }
@@ -187,6 +229,8 @@ fn Run(comptime Pen: type) type {
         done: bool = false,
         /// Inside seac: its glyphs may not use it again.
         in_seac: bool = false,
+        /// Stop at the width (`advance`).
+        width_only: bool = false,
 
         fn glyph(r: *R, g: u16, ox: f32, oy: f32, accent: bool) error{Malformed}!void {
             if (g >= r.t.charstrings.len) return error.Malformed;
@@ -307,6 +351,7 @@ fn Run(comptime Pen: type) type {
                         r.y = r.oy;
                         r.width = a[1];
                         r.n = 0;
+                        if (r.width_only) r.done = true;
                     },
                     14 => { // endchar
                         r.done = true;
@@ -368,6 +413,7 @@ fn Run(comptime Pen: type) type {
                     r.y = r.oy + a[1];
                     r.width = a[2];
                     r.n = 0;
+                    if (r.width_only) r.done = true;
                 },
                 12 => { // div
                     if (r.n < 2) return error.Malformed;
@@ -687,7 +733,7 @@ test "a glyph's outline: hsbw's side bearing, lines, curves, closed; its width; 
             // Two-byte negatives, vhcurveto and hvcurveto.
             .{ "N", &.{ 0, 250, op.hsbw, -500, -1000, op.rmoveto, 10, 20, 30, 40, op.vhcurveto, 50, 60, 70, 80, op.hvcurveto, op.endchar } },
         }, &.{}, hex);
-        const t = try Type1.parse(a, data);
+        const t = try Type1.parse(a, data, null);
         try testing.expectEqual(@as(f32, 0.001), t.scale);
         const g = t.glyphForCode('A').?;
         try testing.expectEqualStrings("A", t.glyphName(g).?);
@@ -709,7 +755,7 @@ test "a glyph's outline: hsbw's side bearing, lines, curves, closed; its width; 
         // StandardEncoding names A at 65 too.
         const std_enc = try std.mem.replaceOwned(u8, a, data, "/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 65 /A put\ndup 66 /B put\nreadonly def", "/Encoding StandardEncoding def");
         try testing.expect(std_enc.len < data.len);
-        try testing.expectEqual(g, (try Type1.parse(a, std_enc)).glyphForCode('A').?);
+        try testing.expectEqual(g, (try Type1.parse(a, std_enc, null)).glyphForCode('A').?);
     }
     // lenIV -1: charstrings in the clear.
     try testing.expectEqualStrings("xyz", try decryptCharstring(a, "xyz", -1));
@@ -739,7 +785,7 @@ test "subroutines, flex through OtherSubrs, hint replacement, div; seac puts the
         // A seac whose base is a seac (C, code 67): refused.
         .{ "E", &.{ 0, 900, op.hsbw, 0, 0, 0, 67, 65, op.seac } },
     }, &subrs, false);
-    const t = try Type1.parse(a, data);
+    const t = try Type1.parse(a, data, null);
     var rec: Rec = .{ .a = a };
     try t.outline(t.glyphNamed("A").?, &rec);
     // Move, the subroutine's line, two flex curves, div's line (300), closed.
@@ -759,12 +805,51 @@ test "subroutines, flex through OtherSubrs, hint replacement, div; seac puts the
     try testing.expectError(error.Malformed, t.outline(t.glyphNamed("E").?, &rec));
 }
 
+test ".notdef is always glyph 0, so 0 never names a real glyph; one is made when the program has none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try Type1.parse(a, try testProgram(a, &.{
+        .{ "B", &.{ 0, 450, op.hsbw, op.endchar } },
+        .{ ".notdef", &.{ 0, 250, op.hsbw, op.endchar } },
+        .{ "A", &.{ 0, 600, op.hsbw, op.endchar } },
+    }, &.{}, false), null);
+    try testing.expectEqual(0, first.glyphNamed(".notdef"));
+    try testing.expect(first.glyphNamed("B").? != 0);
+    try testing.expectEqual(450, first.advance(first.glyphNamed("B").?));
+    const none = try Type1.parse(a, try testProgram(a, &.{.{ "B", &.{ 0, 450, op.hsbw, op.endchar } }}, &.{}, false), null);
+    try testing.expectEqual(0, none.glyphNamed(".notdef"));
+    try testing.expectEqual(1, none.glyphNamed("B"));
+}
+
+test "a glyph's width is its first hsbw's: nothing after it is run for it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t = try Type1.parse(a, try testProgram(a, &.{.{ "A", &.{ 0, 600, op.hsbw, 0, 700, op.hsbw, op.endchar } }}, &.{}, false), null);
+    try testing.expectEqual(600, t.advance(t.glyphNamed("A").?));
+}
+
+test "the eexec part starts where Length1 says, or else at an eexec outside comments" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try testProgram(a, &.{.{ "A", &.{ 0, 600, op.hsbw, op.endchar } }}, &.{}, false);
+    const nl = std.mem.indexOfScalar(u8, plain, '\n').? + 1;
+    const data = try std.mem.concat(a, u8, &.{ plain[0..nl], "% decrypted by eexec below\n", plain[nl..] });
+    const len1 = std.mem.indexOf(u8, data, "currentfile eexec\n").? + "currentfile eexec\n".len;
+    for ([_]?usize{ len1, null }) |l| {
+        const t = try Type1.parse(a, data, l);
+        try testing.expectEqual(600, t.advance(t.glyphNamed("A").?));
+    }
+}
+
 test "broken programs and hostile charstrings: an error or a partial outline, never a crash" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectError(error.Malformed, Type1.parse(a, "no encrypted part"));
-    try testing.expectError(error.Malformed, Type1.parse(a, "eexec\nab"));
+    try testing.expectError(error.Malformed, Type1.parse(a, "no encrypted part", null));
+    try testing.expectError(error.Malformed, Type1.parse(a, "eexec\nab", null));
     // A second Subrs array: refused, so repeats can't add up past max_subrs.
     {
         var priv: std.ArrayList(u8) = .empty;
@@ -776,11 +861,11 @@ test "broken programs and hostile charstrings: an error or a partial outline, ne
         const enc = try a.alloc(u8, priv.items.len);
         encrypt(55665, priv.items, enc);
         const two = try std.mem.concat(a, u8, &.{ "currentfile eexec\n", enc });
-        try testing.expectError(error.Malformed, Type1.parse(a, two));
+        try testing.expectError(error.Malformed, Type1.parse(a, two, null));
         // One array reads.
         const one = try std.mem.replaceOwned(u8, a, priv.items, "/Subrs 4 array /Subrs 4 array", "/Subrs 4 array               ");
         encrypt(55665, one, enc);
-        _ = try Type1.parse(a, try std.mem.concat(a, u8, &.{ "currentfile eexec\n", enc }));
+        _ = try Type1.parse(a, try std.mem.concat(a, u8, &.{ "currentfile eexec\n", enc }), null);
     }
     // A subroutine calling itself, a seac inside a seac, a callsubr out of
     // range, a stack overflow, a count past the stack.
@@ -794,7 +879,7 @@ test "broken programs and hostile charstrings: an error or a partial outline, ne
         .{ "C", &overflow },
         .{ "D", &.{ 1, 2, 30, 4, op.callothersubr } },
     }, &subrs, false);
-    const t = try Type1.parse(a, data);
+    const t = try Type1.parse(a, data, null);
     for (0..t.names.len) |g| {
         var rec: Rec = .{ .a = a };
         try testing.expectError(error.Malformed, t.outline(@intCast(g), &rec));
@@ -810,7 +895,7 @@ test "broken programs and hostile charstrings: an error or a partial outline, ne
             for (0..1 + r.uintLessThan(usize, 3)) |_| work[r.uintLessThan(usize, good.len)] = r.int(u8);
             break :blk work;
         };
-        const tf = Type1.parse(a, bytes) catch continue;
+        const tf = Type1.parse(a, bytes, null) catch continue;
         for (0..tf.names.len) |g| {
             var rec: Rec = .{ .a = a };
             tf.outline(@intCast(g), &rec) catch {};
