@@ -264,6 +264,9 @@ const Interp = struct {
     images: std.AutoHashMapUnmanaged(u32, ?image.Image) = .empty,
     /// Content bytes read so far (`Limits.max_scan`).
     scanned: usize = 0,
+    /// The opacity of the next blended or masked object's group (an
+    /// image's fill alpha: shapes carry theirs in their paint).
+    blend_opacity: u8 = 255,
 
     /// Adds a clip or group and notes it open; false if items ran out,
     /// so nothing will close it.
@@ -328,7 +331,7 @@ const Interp = struct {
             it.full = true;
             return;
         }
-        try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .mask = if (it.gs.smask) |m| m.kind else .none, .blend = it.gs.blend } });
+        try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = it.blend_opacity, .mask = if (it.gs.smask) |m| m.kind else .none, .blend = it.gs.blend } });
         try it.maskItems(box);
         try it.out.items.appendSlice(it.a, &.{ item, .end_group });
     }
@@ -993,7 +996,12 @@ const Interp = struct {
         } orelse return;
         const t = it.gs.ctm;
         const alpha: u8 = @intFromFloat(@round(std.math.clamp(it.gs.fill.alpha, 0, 1) * 255));
-        var faded = alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips;
+        // Blended or masked: its group takes the opacity too, so the
+        // blend sees the page, not a faded layer of its own.
+        const blended = it.gs.blend != .normal or it.gs.smask != null;
+        it.blend_opacity = if (blended) alpha else 255;
+        defer it.blend_opacity = 255;
+        var faded = !blended and alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips;
         if (faded) {
             const corners = [4]Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
             const before = it.out.items.items.len;
@@ -1648,6 +1656,16 @@ test "#451: ExtGState's BM blends each object painted, in a group of its own; Q 
     // The group is around the shape, a pixel out.
     try testing.expect(g.box.x <= 0 and g.box.x >= -2 and g.box.w >= 10 and g.box.w <= 14);
     try testing.expectEqual(DrawList.Blend.screen, out.items.items[4].group.blend);
+}
+
+test "an image faded and blended: one group with both, blending with the page, not with a faded layer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const out = try testRun(&arena, "q /M gs BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q", &.{"<< /ExtGState << /M << /BM /Multiply /ca 0.5 >> >> >>"});
+    try expectTags(&.{ .group, .image, .end_group }, out);
+    const g = out.items.items[0].group;
+    try testing.expectEqual(DrawList.Blend.multiply, g.blend);
+    try testing.expectEqual(128, g.opacity);
 }
 
 test "#451: a soft mask: its form drawn once in the CTM of gs, under every object it masks; None ends it" {
