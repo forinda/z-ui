@@ -151,6 +151,14 @@ pub const Touches = struct {
         t.* = .{};
     }
 
+    /// `reset`, and the pointer the finger or fling made leaves (onto
+    /// `q`), as a fling's end leaves it. Nothing when there was none.
+    pub fn cancel(t: *Touches, q: *event.Queue) void {
+        const had = t.state != .idle or t.fling != null;
+        t.reset();
+        if (had) q.push(.pointer_leave);
+    }
+
     fn sample(t: *Touches, when: i64, at: Event.Point) void {
         if (t.sample_count == t.samples.len) {
             std.mem.copyForwards(Sample, t.samples[0 .. t.samples.len - 1], t.samples[1..]);

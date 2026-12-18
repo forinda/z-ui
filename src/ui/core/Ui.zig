@@ -3304,7 +3304,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     while (window.nextEvent()) |e| {
         log.debug("event {f}", .{e});
         if (blocked and isInput(e)) {
-            if (e == .touch) ui.touches.reset(); // no fling under a modal
+            if (e == .touch) ui.touches.cancel(&ui.pending); // no fling under a modal
             continue;
         }
         ui.addEvent(e);
@@ -3313,7 +3313,15 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     }
     // A fling's step, and another frame while it goes on; none under a
     // modal dialog (one going on as it opens stops there).
-    if (blocked and ui.touches.flinging()) ui.touches.reset();
+    if (blocked) {
+        // Input queued before the dialog opened (a fling's scrolls) goes
+        // nowhere either.
+        var kept: event.Queue = .{ .dropped = ui.pending.dropped };
+        while (ui.pending.pop()) |e| if (!isInput(e)) kept.push(e);
+        ui.pending = kept;
+        ui.touches.cancel(&ui.pending);
+        if (ui.pending.len > 0) loop.touch();
+    }
     const queued = ui.pending.len;
     if (ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
         loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| fling_step_ms);
@@ -7749,9 +7757,12 @@ test "a fling going on when a modal dialog opens over its window stops there" {
     defer ui.deinit();
     const App = struct {
         scrolls: u32 = 0,
+        leaves: u32 = 0,
         fn build(app: *@This(), f: *Frame) !void {
-            if (f.window_id == .main) for (f.events) |e| if (e == .scroll) {
-                app.scrolls += 1;
+            if (f.window_id == .main) for (f.events) |e| switch (e) {
+                .scroll => app.scrolls += 1,
+                .pointer_leave => app.leaves += 1,
+                else => {},
             };
         }
     };
@@ -7771,6 +7782,8 @@ test "a fling going on when a modal dialog opens over its window stops there" {
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expect(!ui.touches.flinging());
     try testing.expectEqual(at_open, app.scrolls);
+    // The finger's pointer left, as a fling that ends leaves.
+    try testing.expectEqual(1, app.leaves);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
