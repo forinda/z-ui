@@ -98,7 +98,7 @@ pub fn chain3(gpa: std.mem.Allocator, back: []const []const u16, input: []const 
 pub fn context3(gpa: std.mem.Allocator, input: []const []const u16, recs: []const Rec) ![]const u8 {
     var b = bytes(gpa);
     try b.u16s(&.{ 3, @intCast(input.len), @intCast(recs.len) });
-    var fields: [8]usize = undefined;
+    var fields: [64]usize = undefined;
     for (input, 0..) |_, i| fields[i] = try b.offset();
     for (recs) |r| try b.u16s(&.{ r.at, r.lookup });
     for (input, 0..) |c, i| try b.child(fields[i], 0, try coverage(gpa, c));

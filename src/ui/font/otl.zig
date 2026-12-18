@@ -413,9 +413,11 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
     }
     // Matched: apply each record at its input position. A nested
     // lookup that changes the buffer's length (GSUB only) changes the
-    // input sequence too, as in HarfBuzz: glyphs a multiple substitution
-    // adds join it after the position, glyphs a ligature takes leave
-    // it; later records index the sequence as changed.
+    // input sequence too, as HarfBuzz's apply_lookup does it: positions
+    // are counted as HarfBuzz's buffer holds glyphs, without those a
+    // ligature took (GSUB's `Item.flags.gone`, which stay where they
+    // stood here), moved by the change in that count, then found in the
+    // buffer again; later records index the sequence as changed.
     var n = n_input;
     var end = at[n - 1] + 1;
     for (0..count) |r| {
@@ -424,41 +426,60 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
+        // Each position as glyphs not taken, from the first's.
+        var rank: [max_context]usize = undefined;
+        {
+            const g = c.glyphs();
+            var live: usize = 0;
+            var p = at[0];
+            for (0..n) |k| {
+                while (p < at[k]) : (p += 1) {
+                    if (!isGone(g[p])) live += 1;
+                }
+                rank[k] = live;
+            }
+        }
         const len_before = c.glyphs().len;
         const live_before = c.live();
         _ = try c.applyAt(lookup, at[seq_index], depth + 1);
-        // Glyphs added (a multiple substitution) and glyphs taken (a
-        // ligature's components, marked gone where they stand: GSUB's
-        // `Item.flags.gone`) are told apart, as one lookup may do both
-        // with the live count unchanged.
         const inserted = c.glyphs().len - len_before;
         if (inserted == 0 and c.live() == live_before) continue;
-        if (inserted > 0) {
-            const added = @min(inserted, max_context - n);
-            // Later positions move right; the added glyphs follow.
-            var k = n;
-            while (k > seq_index + 1) {
-                k -= 1;
-                if (k + added < max_context) at[k + added] = at[k] + inserted;
+        end += inserted;
+        // HarfBuzz's arithmetic on the counted positions.
+        const delta: isize = @as(isize, @intCast(c.live())) - @as(isize, @intCast(live_before));
+        if (delta != 0) {
+            const next: usize = @as(usize, seq_index) + 1;
+            if (delta > 0) {
+                const d: usize = @intCast(delta);
+                if (n + d > max_context) break; // as HarfBuzz: no more records
+                std.mem.copyBackwards(usize, rank[next + d .. n + d], rank[next..n]);
+                for (next..next + d) |k| rank[k] = rank[k - 1] + 1;
+                for (next + d..n + d) |k| rank[k] += d;
+                n += d;
+            } else {
+                const d: usize = @min(@as(usize, @intCast(-delta)), n - next);
+                std.mem.copyForwards(usize, rank[next .. n - d], rank[next + d .. n]);
+                n -= d;
+                for (next..n) |k| rank[k] -|= @as(usize, @intCast(-delta));
             }
-            for (1..added + 1) |a| at[seq_index + a] = at[seq_index] + a;
-            n += added;
-            end += inserted;
         }
-        if (c.live() != live_before + inserted) {
-            // Positions whose glyph is now gone leave the sequence; later
-            // records index it as changed (HarfBuzz's apply_lookup, which
-            // drops the positions after this one: the same unless a
-            // nested ligature took a glyph the match skipped).
-            const g = c.glyphs();
-            var w: usize = seq_index + 1;
-            for (seq_index + 1..n) |k| {
-                if (at[k] < g.len and isGone(g[at[k]])) continue;
-                at[w] = at[k];
-                w += 1;
+        // Back to the buffer: the glyph not taken at each count from the
+        // first position (which a nested lookup keeps: it applies there
+        // or after it).
+        const g = c.glyphs();
+        var live: usize = 0;
+        var p = at[0];
+        var w: usize = 0;
+        for (0..n) |k| {
+            while (p < g.len and (isGone(g[p]) or live < rank[k])) : (p += 1) {
+                if (!isGone(g[p])) live += 1;
             }
-            n = w;
+            if (p >= g.len or (w > 0 and p <= at[w - 1])) break;
+            at[w] = p;
+            w += 1;
         }
+        n = w;
+        if (n == 0) break;
     }
     return @min(@max(end, i + 1), c.glyphs().len);
 }

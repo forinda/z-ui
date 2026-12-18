@@ -1272,6 +1272,47 @@ test "a nested lookup that takes a glyph and adds one: later records find the in
     try testing.expectEqualSlices(u16, &.{ 12, 13, 33 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
 }
 
+test "a nested lookup adding a glyph past one a ligature took: later records find it (HarfBuzz's positions)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // Input 1 2 3: 1 2 ligate to 12 (the input now 12 3), then a context
+    // at 12 expands the 3 into 30 31; position 1 is the 30.
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{1}, &.{2}, &.{3} }, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 0, .lookup = 2 }, .{ .at = 1, .lookup = 4 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{1}, &.{&.{.{ .glyph = 12, .components = &.{2} }}})} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{12}, &.{3} }, &.{.{ .at = 1, .lookup = 3 }})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{3}, &.{&.{ 30, 31 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{30}, &.{300})} },
+    }), null);
+    try testing.expectEqualSlices(u16, &.{ 12, 300, 31 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
+}
+
+test "a full context whose nested lookup takes a glyph and adds one keeps all its positions" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 64 glyphs, 101 to 164: the first record ligates 101 102 into 200,
+    // then expands it into 200 201 (64 live still); the last applies at
+    // position 63, the 164.
+    var sets: [64][]const u16 = undefined;
+    var input: [64]u16 = undefined;
+    for (&sets, &input, 0..) |*set, *g, k| {
+        g.* = @intCast(101 + k);
+        set.* = try gpa.dupe(u16, &.{g.*});
+    }
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &sets, &.{ .{ .at = 0, .lookup = 1 }, .{ .at = 63, .lookup = 4 } })} },
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{101}, &.{102} }, &.{ .{ .at = 0, .lookup = 2 }, .{ .at = 0, .lookup = 3 } })} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{101}, &.{&.{.{ .glyph = 200, .components = &.{102} }}})} },
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{200}, &.{&.{ 200, 201 }})} },
+        .{ .kind = 1, .subtables = &.{try single2(gpa, &.{164}, &.{300})} },
+    }), null);
+    const out = try run(gpa, &f, &input, .{}, null);
+    try testing.expectEqual(64, out.len);
+    try testing.expectEqual(300, out[63]);
+}
+
 test "a null class definition offset reads as class 0 for every glyph" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
