@@ -220,14 +220,22 @@ pub fn Docs(comptime Source: type) type {
         fn search(d: *D, arena: std.mem.Allocator, pages: []const Page, query: []const u8, limit: usize) RunError![]const u8 {
             const Hit = struct { path: []const u8, title: []const u8, score: f32, lines: []const []const u8 };
             var hits: std.ArrayList(Hit) = .empty;
+            // The site unreachable (down, slow, timing out): the rest by
+            // title alone, so a search waits on one failed read, not one
+            // per page. A page gone (404) doesn't stop it.
+            var reachable = true;
             for (pages) |p| {
                 var score: f32 = 0;
                 if (fuzzy.score(query, p.title)) |s| score += 10 + @max(s, 0);
                 // ponytail: past `max_cached` a search reads no more pages
                 // (the site is ~40 of them); evict by use if it grows.
-                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (d.cached < max_cached) d.body(p) catch |err| switch (err) {
+                const text: []const u8 = if (d.bodies.get(p.path)) |b| b else if (reachable and d.cached < max_cached) d.body(p) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => "", // a page gone: searched by title alone
+                    error.NotFound, error.TooLarge => "", // searched by title alone
+                    else => blk: {
+                        reachable = false;
+                        break :blk "";
+                    },
                 } else "";
                 var lines: std.ArrayList([]const u8) = .empty;
                 var it = std.mem.splitScalar(u8, text, '\n');
@@ -355,8 +363,10 @@ pub const Http = struct {
     net: *Net,
     io: Io,
 
+    /// No redirect is followed: one could lead anywhere, the machine's
+    /// own services too, and its body be served as the site's.
     pub fn get(h: *Http, gpa: std.mem.Allocator, url: []const u8, limit: usize) GetError![]u8 {
-        const id = h.net.fetch(.{ .url = url, .limits = .{ .body_bytes = limit }, .timeouts = .{ .total_ms = 60_000 } }, h.nowMs()) catch |err| switch (err) {
+        const id = h.net.fetch(.{ .url = url, .limits = .{ .body_bytes = limit, .redirects = 0 }, .timeouts = .{ .total_ms = 60_000 } }, h.nowMs()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.Unreachable,
         };
@@ -600,12 +610,27 @@ test "a search reads the pages it can, past one that's gone" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var some = files;
-    some[1].body = error.Unreachable;
+    some[1].body = error.NotFound;
     var fake: Fake = .{ .files = &some };
     var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
     defer d.deinit();
     const r = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"button\"}");
     try testing.expect(!r.err);
+    try testing.expect(std.mem.indexOf(u8, r.text, "/guide/getting-started") != null);
+}
+
+test "a search stops reading pages once the site is unreachable, so one slow site holds up one read, not all" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var some = files;
+    some[1].body = error.Unreachable;
+    var fake: Fake = .{ .files = &some };
+    var d = Docs(*Fake).init(testing.allocator, &fake, test_site, &test_examples);
+    defer d.deinit();
+    const r = try call(&d, arena.allocator(), "search_docs", "{\"query\":\"getting\"}");
+    try testing.expect(!r.err);
+    try testing.expectEqual(2, fake.gets); // pages.json, the first page
+    // By title alone.
     try testing.expect(std.mem.indexOf(u8, r.text, "/guide/getting-started") != null);
 }
 
@@ -685,6 +710,43 @@ test "over HTTP: a page's body, a 404 not found, one past its limit too large, a
     const url = server.url(&buf, "/p.md");
     server.stop(); // nobody listens there now
     try testing.expectError(error.Unreachable, h.get(testing.allocator, url, 16));
+}
+
+test "over HTTP: a redirect isn't followed, not even to the site, so no page comes from elsewhere" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const io = testing.io;
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = io;
+    var h: Http = .{ .net = &net, .io = io };
+    var site: TestServer = try .start(io);
+    defer site.stop();
+    var private: TestServer = try .start(io);
+    defer private.stop();
+    const serve = struct {
+        fn f(s: *TestServer) !void {
+            const conn = try s.accept();
+            _ = try conn.readRequest();
+            try conn.send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret");
+            TestServer.done(conn);
+        }
+    }.f;
+    var served = try io.concurrent(serve, .{&private});
+    var buf: [64]u8 = undefined;
+    var to_buf: [64]u8 = undefined;
+    var got = try io.concurrent(Http.get, .{ &h, testing.allocator, site.url(&buf, "/p.md"), 16 });
+    const conn = try site.accept();
+    _ = try conn.readRequest();
+    var answer: [256]u8 = undefined;
+    try conn.send(try std.fmt.bufPrint(&answer, "HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\n\r\n", .{private.url(&to_buf, "/private")}));
+    TestServer.done(conn);
+    const result = got.await(io);
+    defer if (result) |body| testing.allocator.free(body) else |_| {};
+    // The private server still waits: release it.
+    if (result) |_| {} else |_| testing.allocator.free(try h.get(testing.allocator, private.url(&to_buf, "/private"), 16));
+    try served.await(io);
+    try testing.expectError(error.Unreachable, result);
 }
 
 test "live: the published docs list their pages and read one (ZUI_DOCS_LIVE=1)" {
