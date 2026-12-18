@@ -941,6 +941,9 @@ const Interp = struct {
             if (key) |k| try it.form_data.put(it.a, k, d);
             break :decoded d;
         };
+        // Past the scan budget it wouldn't run: refused, as `exec` would
+        // leave it.
+        if (it.scanned +| data.len > it.limits.max_scan) return false;
         const floor = it.saved.items.len;
         if (!try it.save()) return false;
         const m = try matrixOf(it.file, o.stream.dict.get("Matrix")) orelse Transform.identity;
@@ -1749,6 +1752,17 @@ test "an image faded under a soft mask too deep to nest keeps its opacity" {
     const g = out.items.items[0].group;
     try testing.expectEqual(128, g.opacity);
     try testing.expectEqual(DrawList.Mask.none, g.mask);
+}
+
+test "a soft mask whose form is past the scan budget isn't installed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // The page's 19 bytes fit; the form's 12 more don't.
+    const out = try testRunWith(&arena, "/S gs 0 0 1 1 re f", &.{
+        "<< /ExtGState << /S << /SMask << /S /Luminosity /G 3 0 R >> >> >> >>",
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 5 5] /Length 12 >>\nstream\n0 0 2 5 re f\nendstream",
+    }, .{ .max_scan = 20 });
+    try expectTags(&.{.shape}, out);
 }
 
 test "a soft mask whose form can't run (forms nested too deep) isn't installed" {
