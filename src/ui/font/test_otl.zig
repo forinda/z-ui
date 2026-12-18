@@ -233,7 +233,7 @@ pub fn layoutScripts(gpa: std.mem.Allocator, scripts: []const Script, features: 
         for (lookups, 0..) |lk, i| {
             var q = bytes(gpa);
             try q.u16s(&.{ lk.kind, lk.flag, @intCast(lk.subtables.len) });
-            var sf: [8]usize = undefined;
+            var sf: [64]usize = undefined;
             for (lk.subtables, 0..) |_, j| sf[j] = try q.offset();
             if (lk.flag & 0x10 != 0) try q.u16s(&.{lk.set});
             for (lk.subtables, 0..) |st, j| try q.child(sf[j], 0, st);

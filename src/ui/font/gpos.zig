@@ -785,6 +785,33 @@ test "values that add up past i32 saturate, never overflow (lookups aliased into
     try testing.expectEqual(std.math.maxInt(i32), out[0].advance);
 }
 
+test "a font whose contexts add one glyph's values past i32 shapes, its sums saturated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // A context of 5 records, each a context of 16,000 records of +32767
+    // to the first glyph: 80,000 of them, past i32. Its lookup holds 64
+    // copies, which the budget (by subtables) counts over 63 glyphs.
+    const inner = try gpa.alloc(test_otl.Rec, 16000);
+    @memset(inner, .{ .at = 0, .lookup = 1 });
+    const five: [5]test_otl.Rec = @splat(.{ .at = 0, .lookup = 2 });
+    const outer = try test_otl.context3(gpa, &.{&.{1}}, &five);
+    const copies = try gpa.alloc([]const u8, 64);
+    @memset(copies, outer);
+    const f = try test_otl.fontWith(gpa, .{
+        .gpos = try gposTable(gpa, &.{.{ .tag = "dist", .lookups = &.{0} }}, &.{
+            .{ .kind = 7, .subtables = copies },
+            .{ .kind = 1, .subtables = &.{try singlePos(gpa, &.{1}, &.{.{ 32767, 32767, 32767 }})} },
+            // Last: its 64 KB can't put another's offset out of reach.
+            .{ .kind = 7, .subtables = &.{try test_otl.context3(gpa, &.{&.{1}}, inner)} },
+        }),
+    });
+    const glyphs = try gpa.alloc(u16, 63);
+    @memset(glyphs, 1);
+    const got = try positions(gpa, &f, glyphs, .{});
+    try testing.expectEqual(std.math.maxInt(i32), got[0].x_offset);
+}
+
 test "without GPOS: advances from hmtx, marks (GDEF class 3) take none" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
