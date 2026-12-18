@@ -811,8 +811,6 @@ const Walker = struct {
         const fnode = w.x.node(fi);
         var steps: std.ArrayList(DrawList.FilterStep) = .empty;
         var names: [DrawList.max_filter_steps]?[]const u8 = @splat(null);
-        const sx = std.math.hypot(t.a, t.b);
-        const sy = std.math.hypot(t.c, t.d);
         const Prim = enum { feGaussianBlur, feOffset, feFlood, feDropShadow, feMerge, feComposite };
         for (fnode.kids) |k| {
             if (steps.items.len == DrawList.max_filter_steps) break;
@@ -826,8 +824,8 @@ const Walker = struct {
             var step: DrawList.FilterStep = .{ .in = inputOf(kn.attr("in"), done) orelse return .ignored, .op = undefined };
             switch (prim) {
                 .feGaussianBlur => {
-                    const d = deviation(kn.attr("stdDeviation"), 0);
-                    step.op = .{ .blur = .{ .x = d[0] * sx, .y = d[1] * sy } };
+                    const d = blurAxes(t, deviation(kn.attr("stdDeviation"), 0));
+                    step.op = .{ .blur = .{ .x = d[0], .y = d[1] } };
                 },
                 .feOffset => {
                     const o = along(t, w.numOr(kn, "dx", 0, 0), w.numOr(kn, "dy", 0, 0));
@@ -835,9 +833,9 @@ const Walker = struct {
                 },
                 .feFlood => step.op = .{ .flood = floodOf(kn) },
                 .feDropShadow => {
-                    const d = deviation(kn.attr("stdDeviation"), 2);
+                    const d = blurAxes(t, deviation(kn.attr("stdDeviation"), 2));
                     const o = along(t, w.numOr(kn, "dx", 0, 2), w.numOr(kn, "dy", 0, 2));
-                    step.op = .{ .drop_shadow = .{ .dx = o.x, .dy = o.y, .x = d[0] * sx, .y = d[1] * sy, .color = floodOf(kn) } };
+                    step.op = .{ .drop_shadow = .{ .dx = o.x, .dy = o.y, .x = d[0], .y = d[1], .color = floodOf(kn) } };
                 },
                 .feMerge => {
                     step.op = .{ .merge = .{} };
@@ -1414,6 +1412,14 @@ fn inputOf(attr: ?[]const u8, names: []const ?[]const u8) ?DrawList.FilterInput 
     const Other = enum { BackgroundImage, BackgroundAlpha, FillPaint, StrokePaint };
     if (std.meta.stringToEnum(Other, v) != null) return null;
     return .previous;
+}
+
+/// Deviations along the user space's axes as the document's: each
+/// user axis's turned and scaled deviation projected on x and on y.
+/// ponytail: exact for quarter turns, scales and flips; a blur turned
+/// otherwise isn't separable, so it's taken as along the nearer axes.
+fn blurAxes(t: Transform, d: [2]f32) [2]f32 {
+    return .{ std.math.hypot(t.a * d[0], t.c * d[1]), std.math.hypot(t.b * d[0], t.d * d[1]) };
 }
 
 /// stdDeviation: one number for both axes or two; negative or not a
@@ -3009,6 +3015,18 @@ test "a child's mask doesn't widen its parent's box: a group counts as its own b
     const outer = doc.items[0].group;
     // The rect's box, out to whole pixels; not the mask's 100.
     try testing.expect(outer.box.w < 10 and outer.box.h < 10);
+}
+
+test "a blur of one axis on a turned element blurs along the axis it turned to" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><filter id="f"><feGaussianBlur stdDeviation="4 0"/><feDropShadow stdDeviation="2 0"/></filter><rect x="10" y="10" width="8" height="8" transform="rotate(90 14 14)" filter="url(#f)"/></svg>
+    , .{});
+    defer doc.deinit();
+    const steps = doc.items[0].group.filter;
+    try testing.expectApproxEqAbs(@as(f32, 0), steps[0].op.blur.x, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 4), steps[0].op.blur.y, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0), steps[1].op.drop_shadow.x, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 2), steps[1].op.drop_shadow.y, 1e-4);
 }
 
 test "masks and filters that refer to themselves or nest past the budget are cut, never endless" {
