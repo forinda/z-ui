@@ -528,7 +528,8 @@ const Ctx = struct {
         const seq = sub(st, 0, be(u16, st, 6 + 2 * @as(usize, k)) orelse return null) orelse return null;
         const n = be(u16, seq, 0) orelse return null;
         if (n == 0 or 2 + 2 * @as(usize, n) > seq.len) return null;
-        if (c.live() + n - 1 > c.max_len) return null;
+        // The buffer as it is, gone glyphs too: a pass can't outgrow it.
+        if (c.glyphs().len + n - 1 > c.max_len) return null;
         var copy = c.glyphs()[i];
         copy.flags.substituted = true;
         copy.flags.multiplied = n > 1;
