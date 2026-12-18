@@ -362,19 +362,29 @@ const Charged = struct {
     fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
         const c: *Charged = @ptrCast(@alignCast(ctx));
         if (!c.take(len)) return null;
-        return c.child.rawAlloc(len, al, ra);
+        return c.child.rawAlloc(len, al, ra) orelse {
+            c.left.* += len; // refused below: nothing kept
+            return null;
+        };
     }
 
     fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) bool {
         const c: *Charged = @ptrCast(@alignCast(ctx));
-        if (len > m.len and !c.take(len - m.len)) return false;
-        return c.child.rawResize(m, al, len, ra);
+        const more = len -| m.len;
+        if (!c.take(more)) return false;
+        if (c.child.rawResize(m, al, len, ra)) return true;
+        c.left.* += more;
+        return false;
     }
 
     fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
         const c: *Charged = @ptrCast(@alignCast(ctx));
-        if (len > m.len and !c.take(len - m.len)) return null;
-        return c.child.rawRemap(m, al, len, ra);
+        const more = len -| m.len;
+        if (!c.take(more)) return null;
+        return c.child.rawRemap(m, al, len, ra) orelse {
+            c.left.* += more;
+            return null;
+        };
     }
 };
 
@@ -476,15 +486,17 @@ pub fn load(file: *File, d: Dict) Error!Font {
                 }
             },
             .cff => |*cf| {
-                if (name) |n| g = cf.glyphNamed(n) orelse 0;
-                if (g == 0) g = cf.glyphForCode(c) orelse 0;
+                // A name found is the glyph, .notdef (0) too.
+                const named = if (name) |n| cf.glyphNamed(n) else null;
+                g = named orelse (cf.glyphForCode(c) orelse 0);
                 if (u == 0) if (cf.glyphName(g)) |n| {
                     u = encodings.unicode(n) orelse 0;
                 };
             },
             .type1 => |*t| {
-                if (name) |n| g = t.glyphNamed(n) orelse 0;
-                if (g == 0) g = t.glyphForCode(c) orelse 0;
+                // A name found is the glyph, .notdef (0) too.
+                const named = if (name) |n| t.glyphNamed(n) else null;
+                g = named orelse (t.glyphForCode(c) orelse 0);
                 if (u == 0) if (t.glyphName(g)) |n| {
                     u = encodings.unicode(n) orelse 0;
                 };
@@ -788,6 +800,13 @@ test "#451: a Type 1 program (FontFile): its glyphs drawn, widths from hsbw, nam
         prog,
     });
     try testing.expectEqual(2, d.glyph(codeOf('A')));
+    // Differences naming .notdef: glyph 0, not the code's own glyph.
+    const nd = try testFont(&arena, &.{
+        "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+T /Encoding << /Differences [65 /.notdef] >> /FontDescriptor 3 0 R >>",
+        "<< /Type /FontDescriptor /Flags 4 /FontFile 4 0 R >>",
+        prog,
+    });
+    try testing.expectEqual(0, nd.glyph(codeOf('A')));
     // A broken program: the bundled font, as before.
     const broken = try testFont(&arena, &.{
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 3 0 R >>",
@@ -815,6 +834,14 @@ test "a Type 1 program's decoding is charged to the document's budget" {
     const f = try load(&file, d);
     try testing.expect(!f.fallback);
     try testing.expect(file.kept_left < before);
+    // A growth the allocator below refuses gives its charge back.
+    {
+        var left: usize = 100;
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        var c: Charged = .{ .child = failing.allocator(), .left = &left };
+        try testing.expectError(error.OutOfMemory, c.allocator().alloc(u8, 40));
+        try testing.expectEqual(100, left);
+    }
     // Too little left: the program isn't read, the bundled font stands in.
     file.kept_left = 8;
     const g = try load(&file, d);
