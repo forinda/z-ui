@@ -198,16 +198,18 @@ fn decryptedDict(f: *File, d: Dict, ref: Ref) Error!Dict {
 /// A stream's own crypt filter (`/Crypt` among its filters): its
 /// method, `none` for Identity (named, or by default); null: none named.
 fn streamCrypt(f: *File, d: Dict) Error!?crypt_mod.Method {
-    const names = d.get("Filter") orelse return null;
-    const parms = d.get("DecodeParms") orelse d.get("DP");
+    // Each entry as what it points at, as `decode` reads them.
+    const names = try f.resolve(d.get("Filter") orelse return null);
+    const parms: ?Object = if (d.get("DecodeParms") orelse d.get("DP")) |o| try f.resolve(o) else null;
     const p: ?Object = switch (names) {
         .name => |n| if (std.mem.eql(u8, n, "Crypt")) parms else return null,
-        .array => |arr| for (arr, 0..) |n, i| {
-            if (n == .name and std.mem.eql(u8, n.name, "Crypt")) break if (parms) |ps| (if (ps == .array and i < ps.array.len) ps.array[i] else null) else null;
+        .array => |arr| for (arr, 0..) |n_ref, i| {
+            const n = try f.resolve(n_ref);
+            if (n == .name and std.mem.eql(u8, n.name, "Crypt")) break if (parms) |ps| (if (ps == .array and i < ps.array.len) try f.resolve(ps.array[i]) else null) else null;
         } else return null,
         else => return null,
     };
-    const name = if (p) |x| (if (x == .dict) x.dict.get("Name") else null) else null;
+    const name: ?Object = if (p) |x| (if (x == .dict) (if (x.dict.get("Name")) |nm| try f.resolve(nm) else null) else null) else null;
     if (name == null or name.? != .name) return .none;
     const enc = f.crypt_dict orelse try f.dictOf(f.trailer.get("Encrypt") orelse return .none) orelse return .none;
     // One the handler doesn't name: the document's own method.
@@ -846,6 +848,19 @@ test "a stream's own /Crypt filter: Identity left as it is, a named one's method
         .{ "<< /Filter /Crypt /DecodeParms << /Name /Plain >> >>", .rc4 },
         .{ "<< /Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /StdCF >> null] >>", .aes128 },
         .{ "<< /Filter [/FlateDecode /Crypt] /DecodeParms [null << /Name /Plain >>] >>", .rc4 },
+    }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
+    // Indirect filters and parameters are what they point at: 5 0 R is
+    // << /Name /StdCF >>, 6 0 R /Crypt, 7 0 R [/Crypt].
+    for ([_]struct { u32, []const u8 }{ .{ 5, "<< /Name /StdCF >>" }, .{ 6, "/Crypt" }, .{ 7, "[/Crypt]" } }) |o| {
+        try f.entries.put(a, o[0], .{ .offset = .{ .at = 0 } });
+        var p: syntax.Parser = .{ .s = o[1], .a = a };
+        try f.cache.put(a, o[0], try p.object());
+    }
+    for ([_]Case{
+        .{ "<< /Filter /Crypt /DecodeParms 5 0 R >>", .aes128 },
+        .{ "<< /Filter 6 0 R /DecodeParms << /Name /Plain >> >>", .rc4 },
+        .{ "<< /Filter 7 0 R /DecodeParms [5 0 R] >>", .aes128 },
+        .{ "<< /Filter [6 0 R] /DecodeParms [<< /Name 8 0 R >>] >>", .none },
     }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
     // A rebuilt trailer without Encrypt: the handler's dictionary, kept.
     f.crypt_dict = (try f.dictOf(f.trailer.get("Encrypt").?)).?;
