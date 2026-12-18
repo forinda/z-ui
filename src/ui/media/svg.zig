@@ -490,6 +490,21 @@ const Walker = struct {
     /// The masks whose content is being walked, innermost last.
     masks: [max_groups]u32 = undefined,
     nmasks: usize = 0,
+    /// The geometry of groups left out because they draw nothing (wholly
+    /// clipped or masked), in the document's space, at the item index
+    /// they would have started at: still part of their ancestors' object
+    /// bounding boxes.
+    dropped: std.ArrayList(struct { at: usize, box: Box }) = .empty,
+
+    /// The geometry of what's after item `start` (a group's content):
+    /// its shapes', and the dropped groups' there, mask content aside.
+    fn geometryAfter(w: *const Walker, start: usize) ?Box {
+        var box = geometryBounds(contentOf(w.items.items[start + 1 ..]));
+        for (w.dropped.items) |d| if (d.at > start) {
+            box = if (box) |b| join(b, d.box) else d.box;
+        };
+        return box;
+    }
 
     /// The style element `i` has from its ancestors and itself, as if
     /// drawn where it is (a gradient's, for its stops).
@@ -784,7 +799,7 @@ const Walker = struct {
             // The element's box in its own user space: what masks' and
             // filters' objectBoundingBox units are of.
             // Its geometry, not cut by clips nor grown by filters inside.
-            const own_box: ?Box = if (shape) boundsOf(segs) else if (geometryBounds(contentOf(w.items.items[start + 1 ..]))) |b| userBox(b, t) else null;
+            const own_box: ?Box = if (shape) boundsOf(segs) else if (w.geometryAfter(start)) |b| userBox(b, t) else null;
             // A filter's region is all it may draw in, past what it draws.
             if (filter_node) |fi| box = if (own_box) |ob| if (w.regionOf(w.x.node(fi), "filterUnits", ob)) |r| docBox(r, t) else null else null;
             if (mask) |mi| if (box) |b| {
@@ -805,7 +820,19 @@ const Walker = struct {
             if (box) |b| {
                 w.items.items[start].group.box = b;
                 try w.items.append(w.a, .end);
-            } else w.items.shrinkRetainingCapacity(start); // draws nothing
+            } else {
+                // Draws nothing, but its geometry stays its ancestors'
+                // (not a mask's content's: no ancestor's box).
+                const geo = if (w.nmasks == 0) w.geometryAfter(start) else null;
+                var k: usize = 0;
+                for (w.dropped.items) |d| if (d.at <= start) {
+                    w.dropped.items[k] = d;
+                    k += 1;
+                };
+                w.dropped.shrinkRetainingCapacity(k);
+                w.items.shrinkRetainingCapacity(start);
+                if (geo) |g| try w.dropped.append(w.a, .{ .at = start, .box = g });
+            }
         }
     }
 
@@ -3083,6 +3110,22 @@ test "an ancestor's object bounding box is its content's geometry, not cut by a 
     defer doc.deinit();
     // The filter's region, 120% of the 10 × 10 box, not of the 2 × 2 clip.
     try testing.expect(doc.items[0].group.box.w >= 12 and doc.items[0].group.box.w <= 13);
+}
+
+test "an ancestor's object bounding box keeps a child's geometry its clip or mask hides wholly: the flood still fills" {
+    for ([_][]const u8{
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><clipPath id="c"><rect width="5" height="5"/></clipPath><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><g clip-path="url(#c)"><rect x="20" y="20" width="20" height="20"/></g></g></svg>
+        ,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="5" height="5"><rect width="5" height="5" fill="#fff"/></mask><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><g mask="url(#m)"><rect x="20" y="20" width="20" height="20"/></g></g></svg>
+    }) |src| {
+        var doc = try parse(testing.allocator, src, .{});
+        defer doc.deinit();
+        try testing.expect(doc.items.len > 0);
+        // 120% of the 20 × 20 box, from 18.
+        const b = doc.items[0].group.box;
+        try testing.expect(b.w >= 24 and b.w <= 25);
+        try testing.expect(b.x >= 17 and b.x <= 18);
+    }
 }
 
 test "an ancestor's object bounding box leaves out strokes: geometry, as the shape's own" {
