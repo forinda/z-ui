@@ -104,6 +104,9 @@ profiles: std.AutoHashMapUnmanaged(u32, ?*const icc.Transform) = .empty,
 crypt: ?crypt_mod.Handler = null,
 /// The `Encrypt` dictionary's object, which isn't encrypted.
 crypt_num: ?u32 = null,
+/// The `Encrypt` dictionary itself, kept past a rebuilt trailer (its
+/// crypt filters name the methods of streams' own `/Crypt` filters).
+crypt_dict: ?Dict = null,
 
 /// Reads `bytes`' structure. Allocates with `a`, an arena the caller
 /// frees with everything read from the file; `bytes` must outlive it.
@@ -142,6 +145,7 @@ fn setUpCrypt(f: *File) Error!void {
         else => "",
     };
     f.crypt = crypt_mod.Handler.init(enc, id) catch return error.Encrypted;
+    f.crypt_dict = enc;
     if (e == .ref) f.crypt_num = e.ref.num;
     // What was read on the way here was read as it is: read again.
     f.cache.clearRetainingCapacity();
@@ -203,7 +207,7 @@ fn streamCrypt(f: *File, d: Dict) Error!?crypt_mod.Method {
     };
     const name = if (p) |x| (if (x == .dict) x.dict.get("Name") else null) else null;
     if (name == null or name.? != .name) return .none;
-    const enc = try f.dictOf(f.trailer.get("Encrypt") orelse return .none) orelse return .none;
+    const enc = f.crypt_dict orelse try f.dictOf(f.trailer.get("Encrypt") orelse return .none) orelse return .none;
     // One the handler doesn't name: the document's own method.
     return crypt_mod.methodNamed(enc, name.?.name) catch null;
 }
@@ -830,6 +834,10 @@ test "a stream's own /Crypt filter: Identity left as it is, a named one's method
         .{ "<< /Filter [/Crypt /FlateDecode] /DecodeParms [<< /Name /StdCF >> null] >>", .aes128 },
         .{ "<< /Filter [/FlateDecode /Crypt] /DecodeParms [null << /Name /Plain >>] >>", .rc4 },
     }) |c| try testing.expectEqual(c[1], try f.streamCrypt(try parse(a, c[0])));
+    // A rebuilt trailer without Encrypt: the handler's dictionary, kept.
+    f.crypt_dict = (try f.dictOf(f.trailer.get("Encrypt").?)).?;
+    f.trailer = .{};
+    try testing.expectEqual(crypt_mod.Method.rc4, try f.streamCrypt(try parse(a, "<< /Filter /Crypt /DecodeParms << /Name /Plain >> >>")));
 }
 
 test "an encrypted file opens with the empty user password: its strings and streams decrypted" {
