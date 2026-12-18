@@ -100,14 +100,15 @@ fn le24(b: []const u8) u32 {
 fn decodeFrames(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, most: usize) Error!Animation {
     if (bytes.len < 12 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WEBP")) return error.Malformed;
     const riff = std.mem.readInt(u32, bytes[4..8], .little);
-    // The RIFF size counts "WEBP"; less is no file, more is cut to the bytes.
-    if (riff < 4) return error.Malformed;
-    var chunks: Chunks = .{ .bytes = bytes[12..@intCast(@min(bytes.len, 8 + @as(u64, riff)))] };
+    // The RIFF size counts "WEBP"; less is no file, a file cut short of it
+    // is refused (its last frames lost), bytes past it are ignored.
+    if (riff < 4 or 8 + @as(u64, riff) > bytes.len) return error.Malformed;
+    var chunks: Chunks = .{ .bytes = bytes[12..@intCast(8 + @as(u64, riff))] };
     const first = try chunks.next() orelse return error.Malformed;
 
     if (!is(first, "VP8X")) {
         // A simple file: one bitstream.
-        const img = try frame(gpa, null, first, null, opts.max_pixels);
+        const img = try frame(gpa, null, first, null, opts.max_pixels, null);
         return still(gpa, img);
     }
     if (first.data.len < 10) return error.Malformed;
@@ -147,7 +148,7 @@ fn decodeFrames(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, most: 
             alpha = c;
         } else if (is(c, "VP8 ") or is(c, "VP8L")) {
             if (animated != null) return error.Malformed;
-            const img = try frame(gpa, alpha, c, if (profile) |*p| p else null, opts.max_pixels);
+            const img = try frame(gpa, alpha, c, if (profile) |*p| p else null, opts.max_pixels, .{ cw, ch });
             if (img.width != cw or img.height != ch) {
                 img.deinit(gpa);
                 return error.Malformed;
@@ -169,8 +170,16 @@ fn still(gpa: std.mem.Allocator, img: Image) Error!Animation {
 }
 
 /// A bitstream chunk (and a lossy one's alpha) to premultiplied pixels,
-/// through the profile.
-fn frame(gpa: std.mem.Allocator, alpha: ?Chunk, bits: Chunk, profile: ?*const icc.Transform, max_pixels: u64) Error!Image {
+/// through the profile. With `want`, a bitstream of another size is
+/// refused before it's decoded.
+fn frame(gpa: std.mem.Allocator, alpha: ?Chunk, bits: Chunk, profile: ?*const icc.Transform, max_pixels: u64, want: ?[2]u32) Error!Image {
+    if (want) |size| {
+        const got: [2]u32 = if (is(bits, "VP8L")) got: {
+            const hd = try vp8l.header(bits.data);
+            break :got .{ hd.width, hd.height };
+        } else if (is(bits, "VP8 ")) try vp8.size(bits.data) else return error.Malformed;
+        if (got[0] != size[0] or got[1] != size[1]) return error.Malformed;
+    }
     var w: u32 = undefined;
     var h: u32 = undefined;
     var px: []u32 = undefined;
@@ -264,7 +273,7 @@ const Animated = struct {
         var sub: Chunks = .{ .bytes = data[16..] };
         var alpha: ?Chunk = null;
         const img = while (try sub.next()) |c| {
-            if (is(c, "ALPH")) alpha = c else if (is(c, "VP8 ") or is(c, "VP8L")) break try frame(gpa, alpha, c, profile, opts.max_pixels);
+            if (is(c, "ALPH")) alpha = c else if (is(c, "VP8 ") or is(c, "VP8L")) break try frame(gpa, alpha, c, profile, opts.max_pixels, .{ fw, fh });
         } else return error.Malformed;
         defer img.deinit(gpa);
         if (img.width != fw or img.height != fh) return error.Malformed;
@@ -454,6 +463,37 @@ test "only the first ICCP chunk is read: a second after a broken one is ignored"
     try testing.expectEqualSlices(u32, plain.pixels, img.pixels);
 }
 
+test "a bitstream of another size than its canvas or frame is refused before it's decoded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = @embedFile("testdata/webp/lossy_text.webp"); // 64×48
+    // The same area, other sides.
+    const x = vp8x(0x00, 48, 64);
+    const bytes = try riffFile(a, &.{ .{ "VP8X", &x }, .{ "VP8 ", lossyChunk(file) } });
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.Malformed, decode(failing.allocator(), bytes, .{}));
+    // An animation frame whose box disagrees with its bitstream.
+    var anim = try a.dupe(u8, @embedFile("testdata/webp/anim.webp"));
+    const frame_w = 12 + 18 + 14 + 8 + 6; // VP8X, ANIM, the ANMF header, x and y
+    anim[frame_w] -%= 1;
+    var failing2: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.Malformed, decodeAnimation(failing2.allocator(), anim, .{}));
+}
+
+test "a file cut short of the RIFF size it declares is refused; bytes past it are ignored" {
+    const src = @embedFile("testdata/webp/anim.webp");
+    const frames_at = 12 + 18 + 14; // after VP8X and ANIM
+    const first = frames_at + 8 + std.mem.readInt(u32, src[frames_at + 4 ..][0..4], .little);
+    const end = first + (first - frames_at) % 2;
+    try testing.expectError(error.Malformed, decodeAnimation(testing.allocator, src[0..end], .{}));
+    // Past the declared end: ignored.
+    const longer = try std.mem.concat(testing.allocator, u8, &.{ src, "trailing" });
+    defer testing.allocator.free(longer);
+    const an = try decodeAnimation(testing.allocator, longer, .{});
+    an.deinit(testing.allocator);
+}
+
 test "malformed containers, frames outside the canvas, caps, truncation and byte flips" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -539,7 +579,7 @@ test "a frame that doesn't blend replaces its rectangle, transparent pixels too"
     const fw = le24(data[6..9]) + 1;
     const fh = le24(data[9..12]) + 1;
     var sub: Chunks = .{ .bytes = data[16..] };
-    const img = try frame(a, null, (try sub.next()).?, null, 1 << 20);
+    const img = try frame(a, null, (try sub.next()).?, null, 1 << 20, null);
     var transparent = false;
     for (0..fh) |r| {
         try testing.expectEqualSlices(u32, img.pixels[r * fw ..][0..fw], an.frames[1].pixels[(y + r) * an.width + x ..][0..fw]);
