@@ -1525,12 +1525,19 @@ fn geometryBounds(items: []const Item) ?Box {
             depth -= 1;
             if (depth < in_mask.len and in_mask[depth]) masked -= 1;
         },
-        .shape => |p| if (masked == 0) if (path.bounds(p)) |b| {
-            const r: Box = .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h };
+        .shape => |p| if (masked == 0) if (path.bounds(unstroked(p))) |b| {
+            // Less the pixel of reach `bounds` pads with: geometry alone.
+            const r: Box = .{ .x = b.x + 1, .y = b.y + 1, .w = @max(b.w - 2, 0), .h = @max(b.h - 2, 0) };
             box = if (box) |x| join(x, r) else r;
         },
     };
     return box;
+}
+
+fn unstroked(p: path.Path) path.Path {
+    var q = p;
+    q.stroke = null;
+    return q;
 }
 
 /// A group's items past its mask's (up to its `end_mask`), if it has one.
@@ -3067,7 +3074,17 @@ test "an ancestor's object bounding box is its content's geometry, not cut by a 
     , .{});
     defer doc.deinit();
     // The filter's region, 120% of the 10 × 10 box, not of the 2 × 2 clip.
-    try testing.expect(doc.items[0].group.box.w >= 12);
+    try testing.expect(doc.items[0].group.box.w >= 12 and doc.items[0].group.box.w <= 13);
+}
+
+test "an ancestor's object bounding box leaves out strokes: geometry, as the shape's own" {
+    var doc = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><filter id="f"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="30" y="30" width="10" height="10" stroke="black" stroke-width="10"/></g></svg>
+    , .{});
+    defer doc.deinit();
+    const b = doc.items[0].group.box;
+    try testing.expect(b.w >= 12 and b.w <= 13);
+    try testing.expect(b.x >= 28 and b.x <= 29);
 }
 
 test "a blur of one axis on a turned element blurs along the axis it turned to" {
