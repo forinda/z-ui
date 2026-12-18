@@ -635,7 +635,7 @@ const Walker = struct {
             .@"clip-path" => own.clip = urlId(v),
             .mask => own.mask = urlId(v),
             .filter => own.filter = urlId(v),
-            .@"font-size" => if (length(v, parent.font_size)) |x| if (x > 0) {
+            .@"font-size" => if (fontSize(v, parent.font_size)) |x| if (x >= 0) {
                 st.font_size = x;
             },
             .@"text-anchor" => if (std.meta.stringToEnum(Anchor, v)) |x| {
@@ -760,7 +760,10 @@ const Walker = struct {
                 // The first child that can draw; conditions aren't
                 // checked, but required extensions are taken as missing.
                 const kn = w.x.node(k);
-                if (std.meta.stringToEnum(Kind, local(kn.name)) == null or kn.attr("requiredExtensions") != null) continue;
+                const kid_kind = std.meta.stringToEnum(Kind, local(kn.name));
+                if (kid_kind == null or kn.attr("requiredExtensions") != null) continue;
+                // Text without faces can't draw: the next one is tried.
+                if (kid_kind.? == .text and w.opts.faces.len == 0) continue;
                 try w.element(k, &st, t, inner, false);
                 break;
             },
@@ -913,7 +916,7 @@ const Walker = struct {
     }
 
     /// A run of text in one style and where it starts.
-    const Chunk = struct { text: std.ArrayList(u8) = .empty, st: Style, x: ?f32, y: ?f32, dx: f32, dy: f32 };
+    const Chunk = struct { text: std.ArrayList(u8) = .empty, st: Style, x: ?f32, y: ?f32, dx: f32, dy: f32, opacity: f32 = 1 };
     /// Where the next character goes, as set by the last x, y, dx, dy
     /// read, and whether the text so far ends in a space.
     const Pen = struct { x: ?f32 = null, y: ?f32 = null, dx: f32 = 0, dy: f32 = 0, space: bool = true };
@@ -925,7 +928,7 @@ const Walker = struct {
         if (w.opts.faces.len == 0) return;
         var chunks: std.ArrayList(Chunk) = .empty;
         var pen: Pen = .{};
-        try w.gather(n, st, &chunks, &pen);
+        try w.gather(n, st, &chunks, &pen, 1);
         // Trailing spaces off.
         var i = chunks.items.len;
         while (i > 0) {
@@ -939,16 +942,24 @@ const Walker = struct {
         var start_x: ?f32 = null;
         const first = w.items.items.len;
         for (chunks.items) |*c| {
+            // Trimmed away: its position moves nothing.
+            if (c.text.items.len == 0) continue;
             if (c.x) |v| x = v;
             if (c.y) |v| y = v;
             x += c.dx;
             y += c.dy;
             if (start_x == null) start_x = x;
-            if (c.text.items.len == 0) continue;
+            if (c.st.font_size == 0) continue; // no ink, no advance
             const r = try text_run.shape(w.a, w.opts.faces, c.text.items, c.st.font_size, null);
             const segs = try w.glyphOutlines(r, x, y);
             x += r.width;
-            if (segs.len > 0) try w.paint(segs, &c.st, t, fold);
+            // Unseen, it keeps its place. ponytail: a tspan's opacity
+            // scales its fill and stroke, not the two as one group.
+            if (c.opacity == 0 or segs.len == 0) continue;
+            var cst = c.st;
+            cst.fill_opacity *= c.opacity;
+            cst.stroke_opacity *= c.opacity;
+            try w.paint(segs, &cst, t, fold);
         }
         const width = x - (start_x orelse 0);
         const shift: f32 = switch (st.anchor) {
@@ -962,7 +973,7 @@ const Walker = struct {
     }
 
     /// Reads `n`'s text and its tspans' into `chunks`.
-    fn gather(w: *Walker, n: *const xml.Node, st: *const Style, chunks: *std.ArrayList(Chunk), pen: *Pen) Error!void {
+    fn gather(w: *Walker, n: *const xml.Node, st: *const Style, chunks: *std.ArrayList(Chunk), pen: *Pen, opacity: f32) Error!void {
         if (firstOf(n.attr("x"), w.vb.w)) |v| pen.x = v;
         if (firstOf(n.attr("y"), w.vb.h)) |v| pen.y = v;
         if (firstOf(n.attr("dx"), w.vb.w)) |v| pen.dx += v;
@@ -970,7 +981,7 @@ const Walker = struct {
         var from: usize = 0;
         for (n.kids, 0..) |k, ki| {
             const at = @max(from, @min(if (ki < n.kid_at.len) n.kid_at[ki] else n.text.len, n.text.len));
-            try w.addText(chunks, st, pen, n.text[from..at]);
+            try w.addText(chunks, st, pen, n.text[from..at], opacity);
             from = at;
             const kn = w.x.node(k);
             const name = local(kn.name);
@@ -981,13 +992,13 @@ const Walker = struct {
             var kown: Own = .{};
             try w.styleOf(kn, &kst, &kown);
             if (kown.hidden) continue;
-            try w.gather(kn, &kst, chunks, pen);
+            try w.gather(kn, &kst, chunks, pen, opacity * kown.opacity);
         }
-        try w.addText(chunks, st, pen, n.text[from..]);
+        try w.addText(chunks, st, pen, n.text[from..], opacity);
     }
 
-    fn addText(w: *Walker, chunks: *std.ArrayList(Chunk), st: *const Style, pen: *Pen, raw: []const u8) Allocator.Error!void {
-        var c: Chunk = .{ .st = st.*, .x = pen.x, .y = pen.y, .dx = pen.dx, .dy = pen.dy };
+    fn addText(w: *Walker, chunks: *std.ArrayList(Chunk), st: *const Style, pen: *Pen, raw: []const u8, opacity: f32) Allocator.Error!void {
+        var c: Chunk = .{ .st = st.*, .x = pen.x, .y = pen.y, .dx = pen.dx, .dy = pen.dy, .opacity = opacity };
         for (raw) |ch| {
             if (ch == '\n') continue;
             const sp = ch == ' ' or ch == '\t' or ch == '\r';
@@ -1650,6 +1661,17 @@ fn length(s: []const u8, ref: f32) ?f32 {
     const per: f32 = if (unit_name.len == 0 or std.mem.eql(u8, unit_name, "px")) 1 else if (std.mem.eql(u8, unit_name, "%")) ref / 100 else if (std.mem.eql(u8, unit_name, "pt")) 4.0 / 3.0 else if (std.mem.eql(u8, unit_name, "pc")) 16 else if (std.mem.eql(u8, unit_name, "mm")) 96.0 / 25.4 else if (std.mem.eql(u8, unit_name, "cm")) 96.0 / 2.54 else if (std.mem.eql(u8, unit_name, "in")) 96 else if (std.mem.eql(u8, unit_name, "em")) 16 else if (std.mem.eql(u8, unit_name, "ex")) 8 else return null;
     const r = v * per;
     return if (std.math.isFinite(r)) r else null;
+}
+
+/// A font size: a length, em and ex of the parent's size, as % is.
+fn fontSize(s: []const u8, parent: f32) ?f32 {
+    const t = trim(s);
+    for ([_]struct { []const u8, f32 }{ .{ "em", 1 }, .{ "ex", 0.5 } }) |u| if (std.mem.endsWith(u8, t, u[0])) {
+        const v = length(t[0 .. t.len - u[0].len], 0) orelse return null;
+        const r = v * u[1] * parent;
+        return if (std.math.isFinite(r)) r else null;
+    };
+    return length(t, parent);
 }
 
 /// A length that isn't a percentage (the root's width and height).
@@ -2867,6 +2889,54 @@ test "text: anchored at its end or middle, tspans in order with their own style,
     // dy moves B up and what follows it too (D: flat on its baseline).
     try testing.expectApproxEqAbs(a.y + a.h - 2, b.y + b.h, 0.01);
     try testing.expectApproxEqAbs(a.y + a.h - 2, c.y + c.h, 0.01);
+}
+
+test "text: a trimmed chunk doesn't move the pen; font-size 0 and em; switch without faces; tspan opacity" {
+    var font: Font = undefined;
+    const face = try interFace(&font);
+    const ink = struct {
+        fn of(f: text_measure.Face, src: []const u8) !?Box {
+            var d = try parse(testing.allocator, src, .{ .faces = &.{f} });
+            defer d.deinit();
+            return inkOf(&d);
+        }
+    }.of;
+    const plain = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="50" y="15" text-anchor="end">A</text></svg>
+    )).?;
+    const trailing = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="50" y="15" text-anchor="end">A<tspan dx="40"> </tspan></text></svg>
+    )).?;
+    try testing.expectApproxEqAbs(plain.x, trailing.x, 0.01);
+    // font-size 0: nothing drawn, not the inherited size.
+    try testing.expectEqual(null, try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15" font-size="0">A</text></svg>
+    ));
+    // 1em is the parent's size, as 100% is.
+    const pct = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 40"><g font-size="30"><text x="2" y="35" font-size="100%">A</text></g></svg>
+    )).?;
+    const em = (try ink(face,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 90 40"><g font-size="30"><text x="2" y="35" font-size="1em">A</text></g></svg>
+    )).?;
+    try testing.expectApproxEqAbs(pct.h, em.h, 0.01);
+    // A switch without faces passes its text by for what can draw.
+    var sw = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><switch><text>Label</text><rect width="8" height="8"/></switch></svg>
+    , .{});
+    defer sw.deinit();
+    try testing.expectEqual(1, sw.items.len);
+    // A tspan at opacity 0 isn't painted, and keeps its place.
+    var op = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15">A<tspan opacity="0">B</tspan>C</text></svg>
+    , .{ .faces = &.{face} });
+    defer op.deinit();
+    var all = try parse(testing.allocator,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 20"><text x="2" y="15">ABC</text></svg>
+    , .{ .faces = &.{face} });
+    defer all.deinit();
+    try testing.expectEqual(2, op.items.len);
+    try testing.expectApproxEqAbs(boundsOf(all.items[0].shape.segments).?.x + boundsOf(all.items[0].shape.segments).?.w, boundsOf(op.items[1].shape.segments).?.x + boundsOf(op.items[1].shape.segments).?.w, 0.01);
 }
 
 test "masks and filters that refer to themselves or nest past the budget are cut, never endless" {
