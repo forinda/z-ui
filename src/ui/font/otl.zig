@@ -424,9 +424,9 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         const seq_index = be(u16, data, recs + 4 * r) orelse break;
         const lookup = be(u16, data, recs + 4 * r + 2) orelse break;
         if (seq_index >= n) continue;
-        const before = c.glyphs().len;
+        const before = c.live();
         _ = try c.applyAt(lookup, at[seq_index], depth + 1);
-        const after = c.glyphs().len;
+        const after = c.live();
         if (after == before) continue;
         if (after > before) {
             const added = @min(after - before, max_context - n);
@@ -446,11 +446,12 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
             // 3538): a nested ligature with other lookup flags that eats a
             // glyph the match skipped drops a later input position
             // instead. Exact needs the lookup to say which it removed.
+            // A ligature's components stay where they were, marked gone
+            // (GSUB's `Item.flags.gone`): positions don't move.
             const removed = before - after;
             const gone = @min(removed, n - seq_index - 1);
-            for (seq_index + 1..n - gone) |k| at[k] = at[k + gone] - removed;
+            for (seq_index + 1..n - gone) |k| at[k] = at[k + gone];
             n -= gone;
-            end -= @min(end - at[seq_index] - 1, removed);
         }
     }
     return @min(@max(end, i + 1), c.glyphs().len);

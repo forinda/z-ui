@@ -283,6 +283,11 @@ const Ctx = struct {
     }
 
     /// The buffer.
+    /// The glyphs in the buffer: positioning never adds or takes any.
+    pub fn live(c: *Ctx) usize {
+        return c.glyphs().len;
+    }
+
     pub fn glyphs(c: *Ctx) []const Item {
         return c.items;
     }

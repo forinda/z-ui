@@ -100,7 +100,10 @@ pub const Flags = packed struct(u8) {
     /// A ZWJ among the default ignorables: GPOS's `mark` and `mkmk`
     /// don't pass over it.
     zwj: bool = false,
-    _: u1 = 0,
+    /// A ligature's component, gone from the buffer: skipped until the
+    /// lookup's pass ends and takes them all out at once (`Ctx.compact`),
+    /// so a pass of many ligatures stays linear.
+    gone: bool = false,
 };
 
 /// A cursive script's joining form, named by the feature that gives it:
@@ -243,6 +246,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
                     i -= 1;
                     if (stage.form == .none or items.items[i].form == stage.form) _ = try c.applyAt(index, i, 0);
                 }
+                c.compact();
                 continue;
             }
             var i: usize = 0;
@@ -253,6 +257,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
                 }
                 i = try c.applyAt(index, i, 0) orelse i + 1;
             }
+            c.compact();
         }
     }
     return budget - c.budget;
@@ -372,6 +377,8 @@ const Ctx = struct {
     /// With `probe`: a context with backtrack or lookahead never matches
     /// (HarfBuzz's zero_context); off, only its input is compared.
     zero_context: bool = true,
+    /// Glyphs marked `gone` and not yet taken out.
+    dead: usize = 0,
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -396,10 +403,31 @@ const Ctx = struct {
         return c.items.items;
     }
 
+    /// The glyphs in the buffer, those `gone` aside: what a context
+    /// compares before and after a nested lookup.
+    pub fn live(c: *Ctx) usize {
+        return c.items.items.len - c.dead;
+    }
+
+    /// Takes the `gone` glyphs out, keeping the order of the rest: once,
+    /// after a lookup's pass.
+    fn compact(c: *Ctx) void {
+        if (c.dead == 0) return;
+        var w: usize = 0;
+        for (c.items.items) |g| {
+            if (g.flags.gone) continue;
+            c.items.items[w] = g;
+            w += 1;
+        }
+        c.items.shrinkRetainingCapacity(w);
+        c.dead = 0;
+    }
+
     /// The next glyph after `i` that `props` doesn't skip.
     pub fn next(c: *Ctx, props: otl.Props, i: usize) ?usize {
         var j = i + 1;
         while (j < c.glyphs().len) : (j += 1) {
+            if (c.glyphs()[j].flags.gone) continue;
             if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
             if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
         }
@@ -411,6 +439,7 @@ const Ctx = struct {
         var j = i;
         while (j > 0) {
             j -= 1;
+            if (c.glyphs()[j].flags.gone) continue;
             if (c.per_syllable and c.glyphs()[j].syllable != c.glyphs()[i].syllable) return null;
             if (!c.gdef.skips(props, c.glyphs()[j].glyph)) return j;
         }
@@ -425,7 +454,7 @@ const Ctx = struct {
         const props = lookup.props;
         // A probe compares the glyphs as given (HarfBuzz's would_apply
         // skips nothing).
-        if (i >= c.glyphs().len or (!c.probe and c.gdef.skips(props, c.glyphs()[i].glyph))) return null;
+        if (i >= c.glyphs().len or c.glyphs()[i].flags.gone or (!c.probe and c.gdef.skips(props, c.glyphs()[i].glyph))) return null;
         // A joining form's stage acts on glyphs of that form only: a
         // context's nested lookups too, wherever its records point.
         if (c.form != .none and c.glyphs()[i].form != c.form) return null;
@@ -499,7 +528,7 @@ const Ctx = struct {
         const seq = sub(st, 0, be(u16, st, 6 + 2 * @as(usize, k)) orelse return null) orelse return null;
         const n = be(u16, seq, 0) orelse return null;
         if (n == 0 or 2 + 2 * @as(usize, n) > seq.len) return null;
-        if (c.glyphs().len + n - 1 > c.max_len) return null;
+        if (c.live() + n - 1 > c.max_len) return null;
         var copy = c.glyphs()[i];
         copy.flags.substituted = true;
         copy.flags.multiplied = n > 1;
@@ -558,11 +587,8 @@ const Ctx = struct {
             c.glyphs()[i].flags.ligated = parts > 1;
             c.glyphs()[i].flags.multiplied = false;
             c.glyphs()[i].flags.part = false;
-            var p: usize = parts;
-            while (p > 1) {
-                p -= 1;
-                _ = c.items.orderedRemove(at[p]);
-            }
+            for (at[1..parts]) |gone| c.glyphs()[gone].flags.gone = true;
+            c.dead += parts - 1;
             return i + 1;
         }
         return null;
@@ -873,6 +899,31 @@ test "ligatures: the first that matches, components merged into one cluster" {
     try testing.expectEqualSlices(u32, &.{ 0, 3, 4, 6 }, bs);
     // Ligatures off: nothing changes.
     try testing.expectEqualSlices(u16, &.{ 5, 5, 6 }, try run(gpa, &f, &.{ 5, 5, 6 }, .{ .ligatures = false }, null));
+}
+
+test "a pass of many ligatures takes linear time: components leave the buffer once a lookup is done" {
+    // Each ligature used to shift the rest of the buffer down: four times
+    // the text took sixteen times as long.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 50, .components = &.{6} }}})} },
+    }), null);
+    var times: [2]i96 = undefined;
+    for ([_]usize{ 20_000, 80_000 }, &times) |n, *t| {
+        const glyphs = try gpa.alloc(u16, 2 * n);
+        for (glyphs, 0..) |*g, k| g.* = if (k % 2 == 0) 5 else 6;
+        t.* = std.math.maxInt(i96);
+        for (0..3) |_| {
+            const start = std.Io.Clock.awake.now(testing.io);
+            const out = try run(gpa, &f, glyphs, .{}, null);
+            t.* = @min(t.*, start.durationTo(std.Io.Clock.awake.now(testing.io)).nanoseconds);
+            try testing.expectEqual(n, out.len);
+            try testing.expect(std.mem.allEqual(u16, out, 50));
+        }
+    }
+    try testing.expect(times[1] < 8 * times[0]);
 }
 
 test "multiple substitution: one glyph becomes several, same cluster" {
