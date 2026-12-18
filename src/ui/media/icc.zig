@@ -79,7 +79,8 @@ pub const Curve = union(enum) {
                 };
             },
         };
-        return if (std.math.isFinite(y)) std.math.clamp(y, 0, 1) else 0;
+        // Out of range clips (ICC.1 10.18), an infinity too; NaN is 0.
+        return if (std.math.isNan(y)) 0 else std.math.clamp(y, 0, 1);
     }
 
     fn pow(x: f32, g: f32) f32 {
@@ -123,6 +124,10 @@ pub fn parse(bytes: []const u8) Error!Profile {
     const tags: Tags = .{ .prof = prof, .count = count };
     // Every entry in the table must lie inside the profile.
     for (0..count) |k| _ = try tags.entry(k);
+    // An AToB transform takes precedence over matrix/TRC and gray TRC
+    // (ICC.1 8.10.2, 8.3): a LUT we don't read.
+    for ([_]*const [4]u8{ "A2B0", "A2B1", "A2B2", "D2B0", "D2B1", "D2B2" }) |sig|
+        if (try tags.find(sig) != null) return error.Unsupported;
 
     var p: Profile = .{ .gray = gray, .curves = undefined, .matrix = undefined };
     if (gray) {
@@ -220,8 +225,9 @@ pub const Transform = struct {
     /// Each channel's curve at 12-bit levels, as `srgb.Linear`.
     lin: [3][4096]srgb.Linear,
     matrix: [3][3]f32,
-    /// Converting changes no 8-bit color by more than 1 (an sRGB
-    /// profile): callers may skip it.
+    /// Converting changes no color, of any channel's 12-bit levels, mixed
+    /// or not, by more than one 8-bit level (an sRGB profile): callers may
+    /// skip it, 16-bit samples too.
     identity: bool,
 
     /// The transform of `p`.
@@ -284,12 +290,32 @@ pub const Transform = struct {
     }
 
     fn isIdentity(t: *const Transform) bool {
-        for (0..256) |k| {
-            const v: u8 = @intCast(k);
-            const probes = [_][3]u8{ .{ v, v, v }, .{ v, 0, 0 }, .{ 0, v, 0 }, .{ 0, 0, v } };
-            for (probes) |want| {
-                const got = t.map8(want);
-                for (want, got) |a, b| if (@abs(@as(i16, a) - b) > 1) return false;
+        if (t.gray) return false;
+        // Each output channel r is m[r]·l: linear in the other channels'
+        // linear values, so its worst error at a level of its own is with
+        // each of them at its curve's least or greatest value.
+        var lo: [3]f32 = undefined;
+        var hi: [3]f32 = undefined;
+        for (0..3) |c| {
+            lo[c] = std.math.floatMax(f32);
+            hi[c] = 0;
+            for (t.lin[c]) |v| {
+                lo[c] = @min(lo[c], @as(f32, @floatFromInt(v)));
+                hi[c] = @max(hi[c], @as(f32, @floatFromInt(v)));
+            }
+        }
+        for (0..3) |r| {
+            const a = (r + 1) % 3;
+            const b = (r + 2) % 3;
+            const m = t.matrix[r];
+            for (t.lin[r], 0..) |v, k| {
+                const want: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(k)) * 255 / 4095));
+                const own = m[r] * @as(f32, @floatFromInt(v));
+                for ([_]f32{ lo[a], hi[a] }) |la| for ([_]f32{ lo[b], hi[b] }) |lb| {
+                    const y = std.math.clamp(own + m[a] * la + m[b] * lb, 0, srgb.linear_max);
+                    const got: i32 = srgb.encode(@intFromFloat(@round(y)));
+                    if (@abs(got - want) > 1) return false;
+                };
             }
         }
         return true;
@@ -303,6 +329,54 @@ pub fn widen(v: u8) u12 {
 
 const testing = std.testing;
 const test_icc = @import("test_icc.zig");
+
+test "a parametric curve past 1 clips to 1, not 0 (an infinity is past 1)" {
+    // Type 1, g 32, a 16, b 0: 16^32 overflows to infinity at x = 1.
+    const c: Curve = .{ .parametric = .{ .kind = 1, .p = .{ 32, 16, 0, 0, 0, 0, 0 } } };
+    try testing.expectEqual(1, c.eval(1));
+    try testing.expectEqual(1, c.eval(0.5));
+    try testing.expectEqual(0, c.eval(0));
+}
+
+test "a profile with an AToB transform beside its matrix is unsupported: the LUT comes first" {
+    var buf: [1024]u8 = undefined;
+    var with: [2048]u8 = undefined;
+    const base = test_icc.srgb(&buf);
+    for ([_]*const [4]u8{ "A2B0", "A2B1" }) |sig| {
+        const prof = test_icc.withTag(&with, base, sig, "mft2\x00\x00\x00\x00");
+        try testing.expectError(error.Unsupported, parse(prof));
+    }
+}
+
+test "near-identity colorants that shift a mixed color aren't taken as the identity" {
+    var buf: [1024]u8 = undefined;
+    const prof = test_icc.srgb(&buf);
+    // 250/65536 of green's X moved to red's: the white point stays.
+    test_icc.addFixed(prof, "gXYZ", 0, -250);
+    test_icc.addFixed(prof, "rXYZ", 0, 250);
+    const t = Transform.init(try parse(prof));
+    try testing.expect(!t.identity);
+    const got = t.map8(.{ 248, 16, 0 });
+    try testing.expect(got[1] < 15 or got[1] > 17);
+}
+
+test "a curve that differs from sRGB only at 12-bit levels 8-bit ones never reach isn't the identity (16-bit samples reach it)" {
+    var buf: [32768]u8 = undefined;
+    var table: [12 + 2 * 4096]u8 = @splat(0);
+    @memcpy(table[0..4], "curv");
+    std.mem.writeInt(u32, table[8..12], 4096, .big);
+    const srgb_curve: Curve = .{ .parametric = .{ .kind = 3, .p = .{ 2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0, 0 } } };
+    for (0..4096) |k| {
+        const y = srgb_curve.eval(@as(f32, @floatFromInt(k)) / 4095);
+        std.mem.writeInt(u16, table[12 + 2 * k ..][0..2], @intFromFloat(@round(y * 65535)), .big);
+    }
+    const exact = Transform.init(try parse(test_icc.srgbWithCurve(&buf, &table)));
+    try testing.expect(exact.identity);
+    // Level 2048: between widen(127) = 2039 and widen(128) = 2056.
+    std.mem.writeInt(u16, table[12 + 2 * 2048 ..][0..2], 0, .big);
+    const off = Transform.init(try parse(test_icc.srgbWithCurve(&buf, &table)));
+    try testing.expect(!off.identity);
+}
 
 test "an sRGB profile is the identity" {
     var buf: [1024]u8 = undefined;

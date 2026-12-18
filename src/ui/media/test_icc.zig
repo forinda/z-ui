@@ -78,6 +78,45 @@ pub fn srgb(buf: []u8) []u8 {
     });
 }
 
+/// sRGB's colorants with `curve` (a whole `curv` or `para` tag) for each
+/// channel.
+pub fn srgbWithCurve(buf: []u8, curve: []const u8) []u8 {
+    return build(buf, "RGB ", &.{
+        .{ .sig = "rXYZ", .data = &xyz(.{ 0.4360747, 0.2225045, 0.0139322 }) },
+        .{ .sig = "gXYZ", .data = &xyz(.{ 0.3850649, 0.7168786, 0.0971045 }) },
+        .{ .sig = "bXYZ", .data = &xyz(.{ 0.1430804, 0.0606169, 0.7141733 }) },
+        .{ .sig = "rTRC", .data = curve },
+        .{ .sig = "gTRC", .data = curve },
+        .{ .sig = "bTRC", .data = curve },
+    });
+}
+
+/// `prof` again in `buf` with one more tag, `sig` holding `data`.
+pub fn withTag(buf: []u8, prof: []const u8, sig: *const [4]u8, data: []const u8) []u8 {
+    const count = std.mem.readInt(u32, prof[128..132], .big);
+    var tags: [16]Tag = undefined;
+    for (0..count) |k| {
+        const e = prof[132 + 12 * k ..][0..12];
+        const at = std.mem.readInt(u32, e[4..8], .big);
+        const len = std.mem.readInt(u32, e[8..12], .big);
+        tags[k] = .{ .sig = e[0..4], .data = prof[at..][0..len] };
+    }
+    tags[count] = .{ .sig = sig, .data = data };
+    return build(buf, prof[16..20], tags[0 .. count + 1]);
+}
+
+/// Adds `delta`/65536 to component `k` of XYZ tag `sig` in place.
+pub fn addFixed(prof: []u8, sig: *const [4]u8, k: usize, delta: i32) void {
+    const count = std.mem.readInt(u32, prof[128..132], .big);
+    for (0..count) |n| {
+        const e = prof[132 + 12 * n ..][0..12];
+        if (!std.mem.eql(u8, e[0..4], sig)) continue;
+        const at = std.mem.readInt(u32, e[4..8], .big) + 8 + 4 * k;
+        const v = std.mem.readInt(i32, prof[at..][0..4], .big);
+        std.mem.writeInt(i32, prof[at..][0..4], v + delta, .big);
+    }
+}
+
 /// Adobe RGB (1998): gamma 563/256 and its D50 colorants.
 pub fn adobeRgb(buf: []u8) []u8 {
     const c = gammaCurve(563);
