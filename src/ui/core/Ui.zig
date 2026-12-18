@@ -2693,8 +2693,15 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         .touch => |t| ui.touches.feed(t, ui.clock_ms, ui.scale, !(ui.reduced_motion orelse ui.system.reduceMotion()), &ui.pending),
         // A pen is heard as itself (pressure, tilt...), then as a pointer.
         .pen => |p| {
+            if (ui.touches.flinging()) ui.touches.reset(); // the pen has the pointer: a fling stops
             ui.pending.push(e);
             ui.pending.push(p.pointer());
+        },
+        // The mouse has the pointer: a fling stops (its scrolls would go
+        // where the mouse is), the pointer left to the mouse.
+        .pointer_enter, .pointer_motion, .pointer_button, .scroll => {
+            if (ui.touches.flinging()) ui.touches.reset();
+            ui.pending.push(e);
         },
         .resize => |r| {
             if (ui.touches.scale == 0) ui.touches.scale = ui.scale;
@@ -3331,6 +3338,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             loop.touch();
         }
         if (ui.pending.len > 0) loop.touch();
+    }
+    // Reduced motion come on: a fling going on stops.
+    if (ui.touches.flinging() and (ui.reduced_motion orelse ui.system.reduceMotion())) {
+        ui.touches.cancel(&ui.pending);
+        loop.touch();
     }
     const queued = ui.pending.len;
     if (ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
@@ -7848,6 +7860,39 @@ test "a press held as a modal dialog opens over its window lets go: its release 
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     try testing.expectEqual(Id.none, ui.input.active);
     try testing.expectEqual(0, app.clicks[0]);
+}
+
+test "a fling stops when the mouse takes the pointer, or reduced motion comes on" {
+    for ([_]bool{ false, true }) |by_motion| {
+        const Headless = @import("../platform/headless/Window.zig");
+        var w: Headless = try .open(testing.allocator, 100, 100, 1);
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        const App = struct {
+            scrolls: u32 = 0,
+            fn build(app: *@This(), f: *Frame) !void {
+                for (f.events) |e| if (e == .scroll) {
+                    app.scrolls += 1;
+                };
+            }
+        };
+        var app: App = .{};
+        w.inject(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+        for (1..6) |k| w.inject(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 80 - 10 * @as(f32, @floatFromInt(k)), .time = 100 + 10 * @as(u32, @intCast(k)) } });
+        w.inject(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 30, .time = 150 } });
+        w.advance(40);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        try testing.expect(ui.touches.flinging());
+        if (by_motion) w.inject(.{ .pointer_motion = .{ .x = 5, .y = 5 } }) else ui.reduced_motion = true;
+        w.advance(20);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        const then = app.scrolls;
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        try testing.expect(!ui.touches.flinging());
+        try testing.expectEqual(then, app.scrolls);
+    }
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
