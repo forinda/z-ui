@@ -5,6 +5,7 @@
 //! Spec: RFC 6386, "VP8 Data Format and Decoding Guide" (key frames
 //! only: WebP holds one; its reference decoder, §20, settles the exact
 //! arithmetic); the conversion to RGB is libwebp's, what browsers show.
+//! https://www.rfc-editor.org/rfc/rfc6386
 //!
 //! A key frame is a 10-byte header (frame tag, start code, size), a
 //! first partition read with a boolean (arithmetic) decoder: the frame
@@ -71,6 +72,7 @@ pub const Yuv = struct {
     y_stride: usize,
     uv_stride: usize,
 
+    /// Frees the three planes, with the allocator `decodeYuv` was given.
     pub fn deinit(p: *Yuv, gpa: std.mem.Allocator) void {
         gpa.free(p.y);
         gpa.free(p.u);
@@ -96,14 +98,29 @@ const Bools = struct {
     value: u32 = 0,
     range: u32 = 255,
     bit_count: u4 = 0,
+    /// Bytes wanted past the end, at most 2. The value reads a byte ahead,
+    /// so the second is where libwebp's reader sets `eof_`.
+    missed: u2 = 0,
 
     fn init(data: []const u8) Bools {
         var b: Bools = .{ .data = data };
-        if (data.len >= 2) {
-            b.value = @as(u32, data[0]) << 8 | data[1];
-            b.pos = 2;
-        }
+        for (0..2) |_| b.load();
         return b;
+    }
+
+    fn load(b: *Bools) void {
+        if (b.pos < b.data.len) {
+            b.value = b.value << 8 | b.data[b.pos];
+            b.pos += 1;
+        } else {
+            b.value <<= 8;
+            b.missed +|= 1;
+        }
+    }
+
+    /// The partition ran out: the frame needs more than it holds.
+    fn eof(b: *const Bools) bool {
+        return b.missed == 2;
     }
 
     fn get(b: *Bools, prob: u8) bool {
@@ -124,7 +141,7 @@ const Bools = struct {
                 if (b.pos < b.data.len) {
                     b.value |= b.data[b.pos];
                     b.pos += 1;
-                }
+                } else b.missed +|= 1;
             }
         }
         return one;
@@ -313,10 +330,12 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
     var bd = Bools.init(data[10..][0..part0_len]);
     var probs: [4][8][3][11]u8 = undefined;
     const fh = readHeader(&bd, &probs);
+    if (bd.eof()) return error.Malformed;
     const hdr = fh.hdr;
     const parts_n = fh.parts_n;
     var parts: [8]Bools = undefined;
     try partitions(data[10 + part0_len ..], parts_n, &parts);
+    for (parts[0..parts_n]) |*p| if (p.eof()) return error.Malformed;
     const quants = quantsOf(&hdr, fh.q_index, fh.q_deltas);
 
     // Planes with a border: 127 above, 129 left (§12.2, §20.14).
@@ -425,6 +444,9 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
         const row = (16 * my + 16) * yuv.y_stride;
         @memset(yuv.y[row + 16 * mbw + 1 ..][0..4], yuv.y[row + 16 * mbw]);
     }
+    // Data ran out on the way (libwebp: "Premature end-of-file").
+    if (bd.eof()) return error.Malformed;
+    for (parts[0..parts_n]) |*p| if (p.eof()) return error.Malformed;
     if (hdr.level != 0) loopFilter(&yuv, filters, mbw, mbh, hdr.simple);
     return yuv;
 }
@@ -433,12 +455,13 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
 fn filterOf(hdr: *const Header, seg: usize, ymode: u8, any: bool) Filter {
     var level = hdr.level;
     if (hdr.segmentation) level = if (hdr.absolute) hdr.seg_filter[seg] else level + hdr.seg_filter[seg];
-    level = std.math.clamp(level, 0, 63);
+    // Clamped once, after the deltas, as libwebp (RFC 6386's sample
+    // decoder clamps before them too).
     if (hdr.deltas) {
         level += hdr.ref_delta[0];
         if (ymode == b_pred) level += hdr.mode_delta[0];
-        level = std.math.clamp(level, 0, 63);
     }
+    level = std.math.clamp(level, 0, 63);
     var interior = level;
     if (hdr.sharpness != 0) {
         interior >>= if (hdr.sharpness > 4) 2 else 1;
@@ -1118,9 +1141,24 @@ test "loop filter levels: segments, deltas for 4×4 macroblocks, sharpness, thre
     try testing.expectEqual(0, filterOf(&h, 1, dc_pred, false).level);
     h.absolute = true;
     try testing.expectEqual(30, filterOf(&h, 0, dc_pred, false).level);
-    // Segment level 70 clamped to 63 before a delta of -10.
+    // Clamped once, after every delta, as libwebp's
+    // PrecomputeFilterStrengths (RFC 6386's sample clamps twice): segment
+    // level 70 and a delta of -10 are 60, not 53.
     h = .{ .segmentation = true, .absolute = true, .seg_filter = .{ 70, 0, 0, 0 }, .deltas = true, .ref_delta = .{ -10, 0, 0, 0 } };
-    try testing.expectEqual(53, filterOf(&h, 0, dc_pred, false).level);
+    try testing.expectEqual(60, filterOf(&h, 0, dc_pred, false).level);
+    // 20 - 30 + 10 is 0: no filtering, not 10.
+    h = .{ .level = 20, .segmentation = true, .seg_filter = .{ -30, 0, 0, 0 }, .deltas = true, .ref_delta = .{ 10, 0, 0, 0 } };
+    try testing.expectEqual(0, filterOf(&h, 0, dc_pred, false).level);
+}
+
+test "a frame whose partitions run out is refused before its planes are allocated" {
+    // A shown 1×1 key frame, its first partition 0 bytes long.
+    const empty = [_]u8{ 0x10, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0 };
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.Malformed, decodeYuv(failing.allocator(), &empty, 1 << 20));
+    // A first partition of zeros and no token partition.
+    const no_tokens = [_]u8{ 0x10 | 4 << 5, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0, 0, 0, 0, 0 };
+    try testing.expectError(error.Malformed, decodeYuv(failing.allocator(), &no_tokens, 1 << 20));
 }
 
 test "4×4 prediction: each mode as RFC 6386's reference code computes it" {

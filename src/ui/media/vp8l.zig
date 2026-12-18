@@ -4,6 +4,7 @@
 //! pixels.
 //!
 //! Spec: RFC 9649 §3, "Specification for WebP Lossless Bitstream".
+//! https://www.rfc-editor.org/rfc/rfc9649#section-3
 //!
 //! A VP8L stream is a header (signature 0x2f, 14-bit width and height
 //! less one, an alpha hint, version 0) and an image stream: transforms

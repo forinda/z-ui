@@ -4,6 +4,7 @@
 //!
 //! Spec: RFC 9649 §2, "WebP Container Specification"; the bitstreams in
 //! `vp8.zig` (lossy, RFC 6386) and `vp8l.zig` (lossless, RFC 9649 §3).
+//! https://www.rfc-editor.org/rfc/rfc9649#section-2
 //!
 //! A WebP file is a RIFF file of chunks. A simple one holds a 'VP8 ' or
 //! 'VP8L' chunk. An extended one starts with 'VP8X' (the canvas size and
