@@ -2419,7 +2419,7 @@ fn tookInput(f: *const Frame) bool {
 /// scrolls, pastes), which can change the app's state mid-build.
 fn actsOn(events: []const Event) bool {
     for (events) |e| switch (e) {
-        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop, .drag_end => return true,
+        .pointer_button, .scroll, .key, .text, .preedit, .paste, .drop, .drag_end, .touch, .gesture, .pen => return true,
         else => {},
     };
     return false;
@@ -3311,7 +3311,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.touch();
         if (e == .close) closing = true;
     }
-    // A fling's step, and another frame while it goes on.
+    // A fling's step, and another frame while it goes on; none under a
+    // modal dialog (one going on as it opens stops there).
+    if (blocked and ui.touches.flinging()) ui.touches.reset();
     const queued = ui.pending.len;
     if (ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
         loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| fling_step_ms);
@@ -4484,6 +4486,13 @@ test "a layer's regions take input before the base's beneath them" {
         try f.end();
         if (frame == 1) try testing.expect(top.clicked and !base.clicked);
     }
+}
+
+test "touchpad gestures, pens and touches are input a frame acts on: it's built again before it's shown" {
+    try testing.expect(actsOn(&.{.{ .gesture = .{ .kind = .pinch, .phase = .update, .scale = 1.5 } }}));
+    try testing.expect(actsOn(&.{.{ .pen = .{ .tool = .pen, .phase = .motion, .pressure = 0.5 } }}));
+    try testing.expect(actsOn(&.{.{ .touch = .{ .id = 1, .phase = .down } }}));
+    try testing.expect(!actsOn(&.{.{ .pointer_motion = .{ .x = 1, .y = 1 } }}));
 }
 
 test "a frame that took input is built again before it is shown: what the input changed is drawn, even above it" {
@@ -7730,6 +7739,38 @@ test "#459: a finger whose lift a modal dialog swallowed doesn't keep later taps
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     try testing.expectEqual(1, app.clicks[0]);
+}
+
+test "a fling going on when a modal dialog opens over its window stops there" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        scrolls: u32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id == .main) for (f.events) |e| if (e == .scroll) {
+                app.scrolls += 1;
+            };
+        }
+    };
+    var app: App = .{};
+    // A drag up 50 px in 50 ms, lifted moving: a fling.
+    w.inject(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+    for (1..6) |k| w.inject(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 80 - 10 * @as(f32, @floatFromInt(k)), .time = 100 + 10 * @as(u32, @intCast(k)) } });
+    w.inject(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 30, .time = 150 } });
+    w.advance(40);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(ui.touches.flinging());
+    _ = try ui.openWindow(.{ .width = 4, .height = 4, .parent = .main, .modal = true });
+    w.advance(20);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const at_open = app.scrolls;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(!ui.touches.flinging());
+    try testing.expectEqual(at_open, app.scrolls);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
