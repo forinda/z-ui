@@ -120,7 +120,7 @@ const Bools = struct {
 
     /// The partition ran out: the frame needs more than it holds.
     fn eof(b: *const Bools) bool {
-        return b.missed == 2;
+        return b.missed >= 2;
     }
 
     fn get(b: *Bools, prob: u8) bool {
@@ -296,6 +296,8 @@ fn partitions(rest: []const u8, n: usize, parts: *[8]Bools) Error!void {
         else
             rest.len - at;
         if (len > rest.len - at) return error.Malformed;
+        // libwebp's ParsePartitions: the last holds something.
+        if (i == n - 1 and len == 0) return error.Malformed;
         parts[i] = Bools.init(rest[at..][0..len]);
         at += len;
     }
@@ -335,12 +337,15 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
     const parts_n = fh.parts_n;
     var parts: [8]Bools = undefined;
     try partitions(data[10 + part0_len ..], parts_n, &parts);
-    for (parts[0..parts_n]) |*p| if (p.eof()) return error.Malformed;
     const quants = quantsOf(&hdr, fh.q_index, fh.q_deltas);
 
     // Planes with a border: 127 above, 129 left (§12.2, §20.14).
     const mbw: usize = (w + 15) / 16;
     const mbh: usize = (h + 15) / 16;
+    // The partitions rows read (row r reads r mod n); one that no row
+    // reads may be empty, as libwebp takes it (the last never is).
+    const used = parts[0..@min(parts_n, mbh)];
+    for (used) |*p| if (p.eof()) return error.Malformed;
     var yuv: Yuv = .{
         .width = w,
         .height = h,
@@ -446,7 +451,7 @@ pub fn decodeYuv(gpa: std.mem.Allocator, data: []const u8, max_pixels: u64) Erro
     }
     // Data ran out on the way (libwebp: "Premature end-of-file").
     if (bd.eof()) return error.Malformed;
-    for (parts[0..parts_n]) |*p| if (p.eof()) return error.Malformed;
+    for (used) |*p| if (p.eof()) return error.Malformed;
     if (hdr.level != 0) loopFilter(&yuv, filters, mbw, mbh, hdr.simple);
     return yuv;
 }
@@ -1161,6 +1166,53 @@ test "a frame whose partitions run out is refused before its planes are allocate
     try testing.expectError(error.Malformed, decodeYuv(failing.allocator(), &no_tokens, 1 << 20));
 }
 
+test "a first partition that ran out stays run out however much more is read" {
+    // An empty first partition, then token data of zeros.
+    var frame: [42]u8 = @splat(0);
+    frame[0..10].* = .{ 0x10, 0, 0, 0x9d, 0x01, 0x2a, 1, 0, 1, 0 };
+    try testing.expectError(error.Malformed, decodeYuv(testing.allocator, &frame, 1 << 20));
+}
+
+test "token partitions no macroblock row reads may be empty (libwebp); the last isn't" {
+    const gpa = testing.allocator;
+    var e: TestEncoder = .{};
+    defer e.out.deinit(gpa);
+    try putUint(&e, gpa, 0, 2); // color space, clamping
+    try e.put(gpa, 128, false); // no segmentation
+    try e.put(gpa, 128, false); // normal filter
+    try putUint(&e, gpa, 0, 6); // level
+    try putUint(&e, gpa, 0, 3); // sharpness
+    try e.put(gpa, 128, false); // no deltas
+    try putUint(&e, gpa, 2, 2); // 4 partitions
+    try putUint(&e, gpa, 10, 7);
+    for (0..5) |_| try putInt(&e, gpa, null, 4);
+    try e.put(gpa, 128, false); // refresh entropy probs
+    for (tables.coeff_update_probs) |t| for (t) |b| for (b) |c| for (c) |p| try e.put(gpa, p, false);
+    try e.put(gpa, 128, true); // skip flags
+    try putUint(&e, gpa, 1, 8); // almost surely skipped
+    // The one macroblock: skipped, DC prediction for Y and UV.
+    try e.put(gpa, 1, true);
+    try e.put(gpa, 145, true);
+    try e.put(gpa, 156, false);
+    try e.put(gpa, 163, false);
+    try e.put(gpa, 142, false);
+    try e.flush(gpa);
+    const p0 = e.out.items;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(gpa);
+    const tag: u32 = 0x10 | @as(u32, @intCast(p0.len)) << 5;
+    try frame.appendSlice(gpa, &.{ @truncate(tag), @truncate(tag >> 8), @truncate(tag >> 16), 0x9d, 0x01, 0x2a, 1, 0, 1, 0 });
+    try frame.appendSlice(gpa, p0);
+    // Partition sizes 4, 0, 0, then the last: 4 bytes.
+    try frame.appendSlice(gpa, &.{ 4, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try frame.appendNTimes(gpa, 0, 8);
+    var yuv = try decodeYuv(gpa, frame.items, 1 << 20);
+    yuv.deinit(gpa);
+    // The last empty: refused.
+    frame.shrinkRetainingCapacity(frame.items.len - 4);
+    try testing.expectError(error.Malformed, decodeYuv(gpa, frame.items, 1 << 20));
+}
+
 test "4×4 prediction: each mode as RFC 6386's reference code computes it" {
     // From a port of §20.14's predict.c, for these edges.
     const a = [8]u8{ 10, 200, 30, 180, 50, 160, 70, 140 };
@@ -1207,7 +1259,9 @@ test "partition sizes: each within what follows the size table" {
     try partitions("\x02\x00\x00abcd", 2, &parts);
     try testing.expectEqual(2, parts[0].data.len);
     try testing.expectEqual(2, parts[1].data.len);
-    try partitions("\x04\x00\x00abcd", 2, &parts);
+    // The last empty: refused, as libwebp does.
+    try testing.expectError(error.Malformed, partitions("\x04\x00\x00abcd", 2, &parts));
+    try partitions("\x03\x00\x00abcd", 2, &parts);
     try testing.expectError(error.Malformed, partitions("\x05\x00\x00abcd", 2, &parts));
     try testing.expectError(error.Malformed, partitions("\x01\x00\x00a\x05\x00\x00bc", 3, &parts));
     try testing.expectError(error.Malformed, partitions("\x01\x00", 2, &parts));
