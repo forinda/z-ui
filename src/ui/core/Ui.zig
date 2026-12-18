@@ -3346,7 +3346,10 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.touch();
     }
     const queued = ui.pending.len;
-    if (ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
+    // A fling steps only when a frame can take the step: its distance is
+    // worked out from its start, so a later step catches up, and none
+    // waits in the queue to outlive a cancel.
+    if (window.canDraw() and ui.touches.tick(ui.clock_ms, ui.scale, &ui.pending)) {
         loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| fling_step_ms);
     }
     if (ui.pending.len != queued) loop.touch();
@@ -7909,6 +7912,37 @@ test "a finger held when the mouse or a pen takes the pointer is let go: its lat
         ui.addEvent(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 10, .time = 400 } });
         try testing.expectEqual(0, ui.pending.len);
     }
+}
+
+test "a fling steps only when a frame can take the step: none pile up in the queue to outlive a cancel" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    w.frame_ms = 300; // frames far apart: the fling's turns come between them
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        most: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            var n: usize = 0;
+            for (f.events) |e| n += @intFromBool(e == .scroll);
+            app.most = @max(app.most, n);
+            // Something that changes: each frame is presented, and the
+            // next waits for its callback.
+            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = @floatFromInt(f.serial % 50 + 1), .h = 1 }, .color = .hex(0xffffff) } });
+        }
+    };
+    var app: App = .{};
+    w.inject(.{ .touch = .{ .id = 1, .phase = .down, .x = 50, .y = 80, .time = 100 } });
+    for (1..6) |k| w.inject(.{ .touch = .{ .id = 1, .phase = .motion, .x = 50, .y = 80 - 10 * @as(f32, @floatFromInt(k)), .time = 100 + 10 * @as(u32, @intCast(k)) } });
+    w.inject(.{ .touch = .{ .id = 1, .phase = .up, .x = 50, .y = 30, .time = 150 } });
+    w.advance(40);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(ui.touches.flinging());
+    app.most = 0; // the drag's own scrolls came together
+    w.advance(100); // a frame, then 100 ms when none can draw
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(1, app.most);
 }
 
 test "#230: closing the other window closes it alone; the main one runs on" {
