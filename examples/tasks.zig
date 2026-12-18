@@ -3,16 +3,18 @@
 //! An issue tracker for one person, on zui: the website's Tasks
 //! tutorial builds it step by step (https://zui.forinda.org/tutorials/tasks).
 //!
-//! - A profile set up on the first run (`zui.Form`: name, email, a key
-//!   like ZUI that numbers the issues ZUI-1, ZUI-2...), kept in the
-//!   app's config file (`zui.Settings`).
-//! - A table of issues (`widgets.beginTable`): sorted by a click on a
-//!   column, filtered (All, Open, Done) and searched; when each was
-//!   updated as "2 hours ago" (`widgets.timeLabel`).
-//! - An issue's form beside it: title, description, status, priority
-//!   and a due date typed as words ("next fri") or picked
-//!   (`widgets.dateField`); rules per field and a check across fields
-//!   (the due date can't come before the issue was made: `zui.time`).
+//! - A first run that asks who you are, centred under the app's mark
+//!   (`zui.Form`: name, email, a key like ZUI that numbers the issues
+//!   ZUI-1, ZUI-2...), kept in the app's config file (`zui.Settings`).
+//! - A sidebar (the mark, the pages, who's using it) beside the issues
+//!   as cards (`widgets.beginList`): status pills, priority, when each
+//!   is due and was updated ("2 hours ago": `widgets.timeLabel`);
+//!   filtered by tabs (All, Open, Done), searched and sorted.
+//! - An issue's form in a drawer sliding in beside them: title, a long
+//!   description, status, priority and a due date typed as words ("next
+//!   fri") or picked (`widgets.dateField`); rules per field and a check
+//!   across fields (the due date can't come before the issue was made:
+//!   `zui.time`).
 //! - Issues saved as JSON in the app's data directory, written whole to
 //!   a new file and renamed over the old (never half written); a file
 //!   that doesn't read is kept aside, not overwritten.
@@ -237,9 +239,19 @@ const pref_pages = [_]zui.widgets.PreferencesPage{
 const style_names = [_][]const u8{ "Follow the desktop", "Light", "Dark" };
 const filter_names = [_][]const u8{ "All", "Open", "Done" };
 const sort_names = [_][]const u8{ "Newest first", "Title", "Priority", "Due date", "Last updated" };
+/// The sidebar's pages: Issues, and Preferences (a dialog).
 const nav_names = [_][]const u8{ "Issues", "Preferences" };
+const nav_icons = [_]zui.icons.Icon{ zui.icons.lucide.list_todo, zui.icons.lucide.settings };
 
 const Rect = zui.DrawList.Rect;
+
+/// A control's height: 36 logical pixels, as web forms have them, over
+/// zui's denser default (the text's line and a little).
+// ponytail: widgets that size themselves (the date field) keep zui's;
+// a theme token for it is #841.
+fn controlH(f: *const zui.Ui.Frame) f32 {
+    return @max(zui.widgets.controlHeight(f), @round(36 * f.scale));
+}
 
 /// A status's color: the dot in its pill (a mark, not text).
 fn statusColor(f: *const zui.Ui.Frame, st: Status) zui.Color {
@@ -255,6 +267,9 @@ fn statusColor(f: *const zui.Ui.Frame, st: Status) zui.Color {
 /// A pill: a dot of `color` and `text`, on the background tinted by it.
 fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void {
     const s = f.scale;
+    // Tinted over the surface, not over what's behind (a selected
+    // row's fill): the text reads the same on any row.
+    try f.add(.{ .rect = .{ .rect = rect, .color = f.theme.colors.surface, .radius = .all(rect.h / 2) } });
     try f.add(.{ .rect = .{ .rect = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
     const d = @round(8 * s);
     const pad = @round(10 * s);
@@ -433,6 +448,10 @@ pub const App = struct {
 
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         f.title = "Tasks";
+        // Roomier than zui's dense default, as web apps are: every
+        // spacing token half again.
+        try f.pushStyle(.{ .padding = 12 });
+        defer f.popTheme();
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
         if (!app.has_profile) return app.welcome(f);
@@ -455,7 +474,7 @@ pub const App = struct {
         const s = f.scale;
         const pad = @round(f.theme.spacing.xl * s);
         const gap = @round(f.theme.spacing.sm * s);
-        const h = w.controlHeight(f);
+        const h = controlH(f);
 
         // A problem with the files: a bar over the rest.
         var area = f.content;
@@ -542,7 +561,7 @@ pub const App = struct {
         const brand = try l.node(col, .{ .width = .grow, .gap = @round(f.theme.spacing.md * s), .cross_align = .center });
         const mark = try l.node(brand, .{ .width = .fixed(@round(32 * s)), .height = .fixed(@round(32 * s)) });
         const app_name = try l.node(brand, .{ .content = try w.labelContent(f, "Tasks", .{ .role = .heading }) });
-        const nav = try l.node(col, .{ .width = .grow, .height = .fixed(@round(2 * 40 * s)) });
+        const nav = try l.node(col, .{ .width = .grow, .height = .fixed(@round(nav_names.len * 40 * s)) });
         _ = try l.node(col, .{ .height = .grow });
         const me = try l.node(col, .{ .width = .grow, .gap = @round(f.theme.spacing.md * s), .cross_align = .center });
         const avatar = try l.node(me, .{ .width = .fixed(@round(36 * s)), .height = .fixed(@round(36 * s)) });
@@ -554,15 +573,14 @@ pub const App = struct {
         try logo(f, l.rect(mark));
         try w.label(f, l.rect(app_name), "Tasks", .{ .role = .heading });
 
-        // The pages: Issues, and Preferences (a dialog, so the selection
-        // stays on Issues).
+        // The pages; the selection stays on Issues.
         var list = try w.beginList(f, @src(), l.rect(nav), nav_names.len, &app.nav, .{ .label = "Pages", .row_h = 40 });
         while (try list.next()) |row| {
             const r = row.inner();
             const ip = @round(10 * s);
             const isz = @round(18 * s);
             const ic: Rect = .{ .x = r.x + ip, .y = @round(r.y + (r.h - isz) / 2), .w = isz, .h = isz };
-            try w.icon(f, ic, if (row.index == 0) zui.icons.lucide.list_todo else zui.icons.lucide.settings, .{ .size = isz });
+            try w.icon(f, ic, nav_icons[row.index], .{ .size = isz });
             const tx = ic.x + isz + ip;
             try w.label(f, .{ .x = tx, .y = r.y, .w = r.x + r.w - tx - ip, .h = r.h }, nav_names[row.index], .{});
             if (row.index == 0) try w.label(f, .{ .x = tx, .y = r.y, .w = r.x + r.w - tx - ip, .h = r.h }, try std.fmt.allocPrint(f.arena, "{d}", .{open}), .{ .role = .caption, .@"align" = .end });
@@ -617,8 +635,8 @@ pub const App = struct {
     fn profileHeight(f: *const zui.Ui.Frame) f32 {
         // Three fields of a label, a control and a message line, then
         // the button.
-        const h = zui.widgets.controlHeight(f);
-        return 3 * (h * 2.4) + h + @round(f.theme.spacing.md * f.scale);
+        const h = controlH(f);
+        return 3 * (h * 2.4) + h + 2 * @round(f.theme.spacing.md * f.scale);
     }
 
     /// The profile's fields and a button saying `action` (as wide as
@@ -627,7 +645,7 @@ pub const App = struct {
         const w = zui.widgets;
         const L = zui.layout;
         const form = &app.profile;
-        const h = w.controlHeight(f);
+        const h = controlH(f);
         const ctl = try w.fixedContent(f, 0, h);
         const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "", placeholder: []const u8 = "" };
         const rows = [_]Row{
@@ -639,6 +657,9 @@ pub const App = struct {
         const col = try l.node(.none, .{ .dir = .column, .width = .grow, .gap = @round(f.theme.spacing.sm * f.scale) });
         var nodes: [rows.len]L.Node = undefined;
         for (rows, &nodes) |r, *n| n.* = try l.node(col, .{ .width = .grow, .content = try P.fieldContent(f, r.label, ctl, .{ .hint = r.hint }) });
+        // Room above the button as between fields, whose message lines
+        // keep some below them.
+        _ = try l.node(col, .{ .height = .fixed(@round(f.theme.spacing.md * f.scale)) });
         const button = try l.node(col, .{ .width = if (wide) .grow else .fixed(@round(140 * f.scale)), .height = .fixed(h) });
         l.solve(rect);
         inline for (rows, nodes, 0..) |r, n, k| {
@@ -664,7 +685,7 @@ pub const App = struct {
         return true;
     }
 
-    // -- The table. -----------------------------------------------------
+    // -- The issues. ----------------------------------------------------
 
     /// The issues the search and filter let through, sorted: indexes
     /// into the store.
@@ -721,6 +742,8 @@ pub const App = struct {
         while (try list.next()) |row| {
             const it = app.store.issues.items[rows[row.index]];
             const r = row.inner();
+            // Quiet text, but full strength on the selected row's fill.
+            const muted = if (row.selected) c.text else c.text_muted;
             // A hairline between cards.
             try f.add(.{ .rect = .{ .rect = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
             const top = @round(r.y + (r.h - 2 * line) / 2);
@@ -745,18 +768,18 @@ pub const App = struct {
                 var out: std.Io.Writer = .fixed(&buf);
                 try out.writeAll("Due ");
                 try time.format(&out, due, .{ .date = .medium });
-                try w.label(f, second, try f.arena.dupe(u8, out.buffered()), .{ .role = .caption, .color = if (late) c.invalid else null });
+                try w.label(f, second, try f.arena.dupe(u8, out.buffered()), .{ .role = .caption, .color = if (late and !row.selected) c.invalid else muted });
             } else |_| {}
-            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text.small, .color = c.text_muted });
+            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text.small, .color = muted });
 
             // Left: key and title, the description's first line.
             const lx = r.x + pad;
             const lw = @max(0, rx - lx - pad);
             const key_w = @round(64 * s);
-            try w.label(f, .{ .x = lx, .y = top, .w = key_w, .h = line }, try std.fmt.allocPrint(f.arena, "{s}-{d}", .{ app.key(), it.number }), .{ .role = .caption });
+            try w.label(f, .{ .x = lx, .y = top, .w = key_w, .h = line }, try std.fmt.allocPrint(f.arena, "{s}-{d}", .{ app.key(), it.number }), .{ .role = .caption, .color = muted });
             try w.label(f, .{ .x = lx + key_w, .y = top, .w = @max(0, lw - key_w), .h = line }, it.title, .{ .weight = .semibold });
             const first = std.mem.sliceTo(it.description, '\n');
-            if (first.len > 0) try w.label(f, .{ .x = lx + key_w, .y = top + line, .w = @max(0, lw - key_w), .h = line }, first, .{ .role = .caption });
+            if (first.len > 0) try w.label(f, .{ .x = lx + key_w, .y = top + line, .w = @max(0, lw - key_w), .h = line }, first, .{ .role = .caption, .color = muted });
         }
         const res = try list.end();
         if (res.pressed orelse res.activated) |k| if (k < rows.len) try app.openIssue(f, app.store.issues.items[rows[k]].number);
@@ -775,7 +798,7 @@ pub const App = struct {
         const ic = try l.node(col, .{ .width = .fixed(@round(48 * s)), .height = .fixed(@round(48 * s)) });
         const a = try l.node(col, .{ .content = try w.labelContent(f, head, .{ .role = .heading }) });
         const b = try l.node(col, .{ .content = try w.labelContent(f, text, .{}) });
-        const btn = if (none) try l.node(col, .{ .width = .fixed(@round(140 * s)), .height = .fixed(w.controlHeight(f)) }) else null;
+        const btn = if (none) try l.node(col, .{ .width = .fixed(@round(140 * s)), .height = .fixed(controlH(f)) }) else null;
         l.solve(rect);
         try w.icon(f, l.rect(ic), zui.icons.lucide.inbox, .{ .size = @round(48 * s), .color = f.theme.colors.text_muted });
         try w.label(f, l.rect(a), head, .{ .role = .heading, .@"align" = .center });
@@ -811,7 +834,7 @@ pub const App = struct {
         const form = &app.draft;
         const c = f.theme.colors;
         const s = f.scale;
-        const h = w.controlHeight(f);
+        const h = controlH(f);
         const gap = @round(f.theme.spacing.md * s);
         const pad = @round(f.theme.spacing.xl * s);
         const heading = switch (app.editing) {
@@ -819,8 +842,8 @@ pub const App = struct {
             else => "New Issue",
         };
         const ctl = try w.fixedContent(f, 0, h);
-        // Six lines, scrolling past them.
-        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text.body * s * 1.5 * 6) + h / 2), .{});
+        // Five lines, scrolling past them.
+        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text.body * s * 1.5 * 5) + h / 2), .{});
         var l: L.Layout = .init(f.arena);
         // As tall as it is, from the top: the window's bottom corner,
         // where toasts show, stays clear.
@@ -1290,6 +1313,12 @@ test "tasks: a title too short is refused; an issue edited keeps its number and 
 
     try h.click(.{ .role = .label, .label = "ZUI-1" });
     try testing.expect(h.app.editing == .issue and h.app.editing.issue == 1);
+    {
+        // The row clicked is selected and focused: its text still reads.
+        var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .target_size, .label = "Choose Date" }} });
+    }
     try h.fill(.{ .role = .text_input, .label = "Title" }, "ab");
     try h.press(.s, .{ .ctrl = true });
     try testing.expect(h.has(.{ .role = .alert, .label = "At least 3 characters." }));
