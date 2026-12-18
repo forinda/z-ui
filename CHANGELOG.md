@@ -10,6 +10,87 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
+### Added
+
+- **examples:** tasks, a small issue tracker ([#842](https://github.com/forinda/z-ui/pull/842))
+- **debug:** zui-docs-mcp serves the published docs to AI tools over MCP ([#828](https://github.com/forinda/z-ui/pull/828))
+- **wayland:** tablet pens arrive as pen events with pressure, tilt and the eraser, and work as a pointer ([#827](https://github.com/forinda/z-ui/pull/827))
+- **wayland:** touchscreens tap, scroll and fling; touchpad swipes and pinches arrive as gesture events ([#826](https://github.com/forinda/z-ui/pull/826))
+- **text:** the Universal Shaping Engine for Sinhala, Tibetan, Balinese and the other USE scripts ([#825](https://github.com/forinda/z-ui/pull/825))
+- **media:** PDF encryption, blend modes, soft masks, annotations and Type 1 fonts ([#822](https://github.com/forinda/z-ui/pull/822))
+- **media:** SVG masks, filters and text ([#783](https://github.com/forinda/z-ui/pull/783))
+- **media:** WebP, BMP and ICO decoders ([#782](https://github.com/forinda/z-ui/pull/782))
+- **media:** ICC color profiles for PNG, JPEG and PDF images ([#781](https://github.com/forinda/z-ui/pull/781))
+
+### Fixed
+
+- **core:** the mouse leaving while a finger has the pointer leaves the finger's
+- **wayland:** a pen gone to another window within a frame leaves the first
+- **svg:** unpainted and masked geometry kept for filter regions; filter names charged
+- **font:** a context's walk back pays for the positions it goes over
+- **debug:** docs-mcp says a page isn't UTF-8, not that pages.json didn't read
+- **wayland:** a pen's down serial is the latest input's, as a tap's
+- fifth review round: PDF repair decrypts once, SVG result names trimmed once, gestures cancelled with the pointer, touch serials kept
+- **media:** SVG: a filter's attributes, read again at each use, are charged to the work budget
+- **media:** SVG: a group its clip or mask hides wholly keeps its geometry in its ancestors' object bounding box
+- **media:** PDF: a stream's indirect /Filter and /DecodeParms are resolved before its crypt method is chosen
+- **media:** PDF: a form past the scan budget is refused, so its soft mask isn't installed
+- **font:** a context counts its positions once, its walks charged to the work budget; GPOS counts none
+- **debug:** zui-docs-mcp: a search's query is bounded and its scan of page text kept within a work budget
+- **core:** a fling steps only when a frame can take the step, so reduced motion coming on leaves none queued
+- **core:** a finger held when the mouse or a pen takes the pointer lets go, as a fling does
+- **media:** SVG: a filtered element's layer isn't cut to its clip or mask, which go on the filter's result
+- **render:** a blur far wider than a narrow layer works each line through its kernel, not across its room
+- **font:** a nested lookup's changes move a context's positions as HarfBuzz's, a ligature's taken glyphs left out
+- **media:** SVG: an object bounding box leaves out strokes and the renderer's padding
+- **media:** PDF: a soft mask whose form was refused isn't installed
+- **media:** PDF: Identity crypt filters charge nothing to the budget
+- **debug:** zui-docs-mcp: a page that isn't UTF-8 is an error, a search reads no more once a page didn't fit the cache
+- **core:** a fling stops when the mouse or a pen takes the pointer, or reduced motion comes on
+- **core:** a press held as a modal dialog opens over its window lets go
+- **wayland:** a pen's buttons carry the modifiers held
+- **core:** touches read in the scale the events before them said; a finger or fling keeps its place when it changes
+- **font:** a nested lookup that takes a glyph and adds one leaves later records the input as changed
+- **render:** a box blur keeps what spreads past its line's ends between passes
+- **media:** SVG: an object bounding box is its content's geometry, not cut by a child's clip
+- **media:** SVG: feMerge's children charged to the work budget too
+- **debug:** zui-docs-mcp keeps no page past its cache budget, read_page's too
+- **media:** PDF: the Encrypt dictionary kept past a rebuilt trailer, for streams' named crypt filters
+- **media:** PDF: an image under a soft mask too deep to nest keeps its opacity
+- **media:** PDF fonts: a name found is its glyph, .notdef too; a growth refused gives its budget back
+- **core:** a touch or fling cut by a modal dialog lets its pointer leave, input queued before it opened dropped
+- **media:** VP8: a partition that ran out stays run out, partitions no row reads may be empty, the last never
+- **media:** PDF: an image faded and blended draws in one group, blending with the page
+- **media:** XML: an element's text past 4 GiB is too large, not a trap
+- **media:** SVG: a blur's axes follow the element's turn (quarter turns exact)
+- **media:** SVG: a mask's geometry doesn't widen its group's or ancestors' boxes
+- **media:** SVG: a filter's children and a text's bytes, read again at each use, charged to a work budget (Options.max_work)
+- **core:** touch, gesture and pen input builds a frame again before it's shown; a fling stops when a modal dialog opens over its window
+- **media:** SVG text: trimmed chunks don't move the pen, font-size 0 and em, a switch passes text by without faces, tspan opacity
+- **render:** a blur wider than its layer keeps its strength, one too small to show leaves it as it is
+- **media:** PDF: a soft mask set between a path and its paint leaves the path to be painted
+- **media:** PDF: a stream's named /Crypt filter decrypts with its own method
+- **media:** PDF: R4 RC4 keys of the crypt filter's length, the index rebuilt before an Encrypt dictionary is given up on, object streams scanned again once it's known
+- **media:** PDF Type 1: room kept for the .notdef made, eexec found in one pass
+- **media:** PDF Type 1: .notdef is glyph 0, widths read to hsbw only, the eexec part found by Length1 or outside comments, decoding charged to the document's budget
+- **debug:** zui-docs-mcp follows no redirect, a search reads no more pages once the site is unreachable
+- **font:** GPOS values saturate past i32, USE vowel constraints kept apart by ZWJ and ZWNJ
+- **media:** VP8: the loop filter level clamped once as libwebp, partitions that run out refused
+- **media:** WebP: a bitstream of another size than its box refused before decoding, a file cut short of its RIFF size refused
+- **media:** PNG and WebP read only their first ICC profile chunk
+- **media:** ICC: curves past 1 clip to 1, AToB profiles unsupported, the identity checked at every 12-bit level and mixed colors
+- **font:** a pass's buffer stays within its cap, gone glyphs counted
+- **media:** BMP: a 255-pixel RLE4 run doesn't overflow, a short 32-bit file's missing rows stay transparent
+- **font:** a pass of many ligatures takes linear time: components leave the buffer once the lookup is done
+
+### Other
+
+- **Masks in draw lists and SVG items**: `DrawList.Command` and `zui.media.svg.Item` have a new `end_mask` tag (a
+  group with a `mask` draws its mask up to it, then its content). A renderer or a walk over SVG items that switches on
+  every tag adds a case for it: skip it when you don't draw masks, or start drawing the group's content there.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added
@@ -345,7 +426,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/forinda/z-ui/releases/tag/v0.11.0
 [0.10.0]: https://github.com/forinda/z-ui/releases/tag/v0.10.0
 [0.9.0]: https://github.com/forinda/z-ui/releases/tag/v0.9.0
 [0.8.0]: https://github.com/forinda/z-ui/releases/tag/v0.8.0
