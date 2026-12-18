@@ -190,7 +190,8 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Doc
             if (stack.items.len > 0) {
                 const parent = &nodes.items[stack.getLast()];
                 try parent.kids.append(a, id);
-                try parent.kid_at.append(a, @intCast(parent.text.items.len));
+                // Text past 4 GiB in one element: too large, not a trap.
+                try parent.kid_at.append(a, std.math.cast(u32, parent.text.items.len) orelse return error.TooLarge);
             }
             if (closed) {
                 if (stack.items.len == 0) done = true;
