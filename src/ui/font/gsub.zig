@@ -1288,6 +1288,23 @@ test "a nested lookup adding a glyph past one a ligature took: later records fin
     try testing.expectEqualSlices(u16, &.{ 12, 300, 31 }, try run(gpa, &f, &.{ 1, 2, 3 }, .{}, null));
 }
 
+test "a context ligating each of many pairs pays for the positions it walks, not the rest of the buffer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // 5 6 → 50 by a nested ligature, 1000 times over: each pair's walk
+    // back is one position, so all of them ligate.
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "calt", .lookups = &.{0} }}, &.{
+        .{ .kind = 5, .subtables = &.{try context3(gpa, &.{ &.{5}, &.{6} }, &.{.{ .at = 0, .lookup = 1 }})} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 50, .components = &.{6} }}})} },
+    }), null);
+    var input: [2000]u16 = undefined;
+    for (0..1000) |k| input[2 * k ..][0..2].* = .{ 5, 6 };
+    const out = try run(gpa, &f, &input, .{}, null);
+    try testing.expectEqual(1000, out.len);
+    for (out) |g| try testing.expectEqual(50, g);
+}
+
 test "a full context whose nested lookup takes a glyph and adds one keeps all its positions" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

@@ -478,7 +478,6 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
         var live: usize = 0;
         var p = at[0];
         var w: usize = 0;
-        if (!c.spend(g.len - at[0])) break; // the walk back, as work
         for (0..n) |k| {
             while (p < g.len and (isGone(g[p]) or live < rank[k])) : (p += 1) {
                 if (!isGone(g[p])) live += 1;
@@ -488,6 +487,9 @@ fn matchAndApply(c: anytype, props: Props, i: usize, seqs: [3]Seq, first_in_inpu
             w += 1;
         }
         n = w;
+        // The walk back, as work: the positions it went over, so a short
+        // context near the start doesn't pay for the whole buffer.
+        if (!c.spend((@min(p, g.len) -| at[0]) + 1)) break;
         if (n == 0) break;
     }
     return @min(@max(end, i + 1), c.glyphs().len);
