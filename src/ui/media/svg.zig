@@ -789,11 +789,19 @@ const Walker = struct {
             if (filter_node) |fi| box = if (own_box) |ob| if (w.regionOf(w.x.node(fi), "filterUnits", ob)) |r| docBox(r, t) else null else null;
             if (mask) |mi| if (box) |b| {
                 const region = if (own_box) |ob| w.regionOf(w.x.node(mi), "maskUnits", ob) else null;
-                box = if (region) |r| intersect(b, docBox(r, t)) else null;
-                if (box) |mb| try w.maskItems(mi, t, own_box.?, region.?, mb, start + 1);
+                // A filter's layer stays its region: the mask is put on
+                // its result (an offset may move what it holds into it).
+                const cut = if (region) |r| intersect(b, docBox(r, t)) else null;
+                if (filter_node == null) box = cut;
+                if (cut != null) try w.maskItems(mi, t, own_box.?, region.?, box.?, start + 1) else box = null;
             };
             w.groups -= 1;
-            if (clip) |c| box = if (path.bounds(c)) |cb| intersect(box, .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h }) else null;
+            // A filter's layer isn't cut to its clip either: the clip is
+            // put on the filter's result, as the renderer does.
+            if (clip) |c| {
+                const cut = if (path.bounds(c)) |cb| intersect(box, .{ .x = cb.x, .y = cb.y, .w = cb.w, .h = cb.h }) else null;
+                if (cut == null) box = null else if (filter_node == null) box = cut;
+            }
             if (box) |b| {
                 w.items.items[start].group.box = b;
                 try w.items.append(w.a, .end);
@@ -3085,6 +3093,20 @@ test "an ancestor's object bounding box leaves out strokes: geometry, as the sha
     const b = doc.items[0].group.box;
     try testing.expect(b.w >= 12 and b.w <= 13);
     try testing.expect(b.x >= 28 and b.x <= 29);
+}
+
+test "a filtered group's layer is its filter's region, not cut to its clip or mask: what an offset moves in stays" {
+    for ([_][]const u8{
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><clipPath id="c"><rect x="20" width="10" height="10"/></clipPath><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="10"><feOffset dx="20"/></filter><rect x="2" width="4" height="10" filter="url(#f)" clip-path="url(#c)"/></svg>
+        ,
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><mask id="m" maskUnits="userSpaceOnUse" x="20" y="0" width="10" height="10"><rect width="40" height="10" fill="#fff"/></mask><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="10"><feOffset dx="20"/></filter><rect x="2" width="4" height="10" filter="url(#f)" mask="url(#m)"/></svg>
+    }) |src| {
+        var doc = try parse(testing.allocator, src, .{});
+        defer doc.deinit();
+        const b = doc.items[0].group.box;
+        // The source at 2..6 is in the layer, and where it moves, 22..26.
+        try testing.expect(b.x <= 2 and b.x + b.w >= 26);
+    }
 }
 
 test "a blur of one axis on a turned element blurs along the axis it turned to" {
