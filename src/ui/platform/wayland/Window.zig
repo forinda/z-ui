@@ -905,10 +905,13 @@ pub fn close(w: *Window) void {
                 t.on = null;
             };
             if (first.gesture_on == w) first.gesture_on = null;
-            for (&first.tools) |*t| if (t.on == w) {
-                t.on = null;
-                t.pending = .{};
-            };
+            for (&first.tools) |*t| {
+                if (t.left == w) t.left = null;
+                if (t.on == w) {
+                    t.on = null;
+                    t.pending = .{};
+                }
+            }
             // Its drops untaken go with it: a window opened later at
             // the same address mustn't get them.
             while (first.clipboard.dropData(&w.events) != null) first.clipboard.takeDrop(&w.events);
@@ -1651,6 +1654,10 @@ fn handleGesture(w: *Window, kind: Event.Gesture.Kind, opcode: u16, r: *wire.Rea
 const PenTool = struct {
     id: u32 = 0,
     on: ?*Window = null,
+    /// The window it went from to another within this frame, told
+    /// `leave` at `left_at` (logical, there) before the new one's enter.
+    left: ?*Window = null,
+    left_at: [2]f32 = .{ 0, 0 },
     origin: [2]f32 = .{ 0, 0 },
     /// Logical, in its window.
     x: f32 = 0,
@@ -1730,6 +1737,12 @@ fn handleTool(w: *Window, t: *PenTool, opcode: u16, r: *wire.Reader) Error!void 
             _ = try r.uint(); // serial
             _ = try r.uint(); // tablet
             const over = w.windowOf(try r.uint()) orelse w;
+            // From another window with no out between: that one hears
+            // its leave (tablet-v2 lets a tool move without one).
+            if (t.on) |was| if (was != over.inputWindow() and t.left == null) {
+                t.left = was;
+                t.left_at = .{ t.x, t.y };
+            };
             t.on = over.inputWindow();
             t.origin = over.surfaceOrigin();
             t.pending.enter = true;
@@ -1803,6 +1816,16 @@ fn penFrame(w: *Window, t: *PenTool, time: u32) void {
     defer {
         t.pending = .{};
         t.button_count = 0;
+        t.left = null;
+    }
+    if (t.left) |was| {
+        var e = t.state;
+        e.phase = .leave;
+        e.x = t.left_at[0] * was.pixelScale();
+        e.y = t.left_at[1] * was.pixelScale();
+        e.time = time;
+        e.mods = w.keys.currentMods();
+        was.events.push(.{ .pen = e });
     }
     const to = t.on orelse return; // not near a window of ours
     const s = to.pixelScale();
@@ -3889,6 +3912,37 @@ test "a pen's events, gathered per frame: in, pressure and tilt as it moves, dow
     // popup's grab from a pen goes through. Its button's isn't kept.
     try testing.expectEqual(2, w.input_serial);
     try testing.expectEqual(2, w.press_serial);
+    w.close();
+    f.join();
+}
+
+test "a pen gone from one window to another within a frame leaves the first where it last was" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .tablet = true };
+    defer f.closePool();
+    const tool: u32 = 0xff000003;
+    var w = try openWithTool(&f, tool, 0x140);
+    const o = try w.openWindow("second", 30, 20);
+    try f.server.request(tool, 6, .{ @as(u32, 1), @as(u32, 0), w.surface }); // proximity_in
+    try f.server.request(tool, 10, .{ fx(4), fx(5) });
+    try f.server.request(tool, 18, .{@as(u32, 10)});
+    try f.server.request(tool, 6, .{ @as(u32, 2), @as(u32, 0), o.surface }); // in to the second, no out
+    try f.server.request(tool, 10, .{ fx(1), fx(2) });
+    try f.server.request(tool, 18, .{@as(u32, 11)});
+    try settle(&w);
+    var pens: [4]Event.Pen = undefined;
+    var n: usize = 0;
+    while (w.nextEvent()) |e| if (e == .pen and n < pens.len) {
+        pens[n] = e.pen;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expectEqual(.enter, pens[0].phase);
+    try testing.expectEqual(.leave, pens[1].phase);
+    try testing.expectEqual(4, pens[1].x);
+    try testing.expectEqual(5, pens[1].y);
+    const in = while (o.nextEvent()) |e| (if (e == .pen) break e.pen) else return error.TestExpectedEqual;
+    try testing.expectEqual(.enter, in.phase);
+    o.close();
     w.close();
     f.join();
 }
