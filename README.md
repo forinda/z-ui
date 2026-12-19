@@ -65,7 +65,7 @@ counting its clicks:
 
 ```sh
 zig init --minimal
-zig fetch --save git+https://github.com/forinda/z-ui#v0.5.0
+zig fetch --save git+https://github.com/forinda/z-ui#v0.11.0
 ```
 
 `build.zig`: an executable importing zui's `zui` module.
