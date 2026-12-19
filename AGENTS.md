@@ -250,8 +250,10 @@ Claude Code setup in `.claude/`:
 
 - **Agents** (`agents/`): `planner` (read-only; returns a story's plan, decisions for the maintainer first) and
   read-only reviewers: `ui-reviewer`, `a11y-reviewer`, `protocol-reviewer` (Wayland, D-Bus, portals, AT-SPI),
-  `text-reviewer` (fonts, text, media, time).
-- **Skill** `skills/story/SKILL.md`: a story from issue to PR, and which reviewers run for which paths.
+  `text-reviewer` (fonts, text, media, time); `zui-content` (YouTube titles, descriptions, tags, five thumbnail
+  variants and posters for zui's streams, from the repo's facts; drafts only; swala's is `swala-content` there).
+- **Skills** (`skills/`): `story` (a story from issue to PR, and which reviewers run for which paths), and
+  `zui-content`, the agent run inline in the conversation: it reads the agent's file, which stays the one source.
 - **Hooks** (`settings.json`, scripts in `hooks/`): `zig fmt --check` on each edited `.zig` file; a refusal of
   `git commit` and `gh` text naming projects outside this work; for the planner and reviewers (in their frontmatter),
   `read-only-bash.sh`: Bash commands that only read. `.claude/settings.local.json` is yours, gitignored.
