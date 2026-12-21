@@ -199,8 +199,8 @@ pub const max_pixels = 16383;
 pub const Error = error{OutOfMemory};
 
 /// A buffer to draw the next frame into; the same fields as a Wayland
-/// window's frame.
-pub const Frame = struct {
+/// window's `Buffer`.
+pub const Buffer = struct {
     pixels: []u32,
     width: i32,
     height: i32,
@@ -364,13 +364,13 @@ pub fn retire(w: *Window) void {
 }
 
 /// The buffer to draw into, holding the last frame.
-pub fn frame(w: *Window) Error!Frame {
+pub fn frame(w: *Window) Error!Buffer {
     return .{ .pixels = w.pixels, .width = w.width, .height = w.height, .scale = w.scale, .stride = @intCast(w.width) };
 }
 
 /// Records the frame as shown, with the areas it changed (`damage`;
 /// null: all of it).
-pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
+pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
     _ = f; // drawn in place: the frame's pixels are the window's
     w.askFrame();
     w.presented += 1;

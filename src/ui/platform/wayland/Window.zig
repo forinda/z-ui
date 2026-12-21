@@ -266,7 +266,7 @@ xdg_surface: u32 = 0,
 toplevel: u32 = 0,
 
 /// Window size in logical pixels (surface coordinates), from the last
-/// configure; `Frame` has the buffer size in physical pixels. A configure of 0 means
+/// configure; `Buffer` has the buffer size in physical pixels. A configure of 0 means
 /// "you choose": the restore size (`setSize`, else the default), within `limits`.
 width: i32 = 0,
 height: i32 = 0,
@@ -323,7 +323,7 @@ committed_width: i32 = 0,
 committed_height: i32 = 0,
 
 pool: Pool = .{},
-buffers: [2]Buffer = .{ .{}, .{} },
+buffers: [2]ShmBuffer = .{ .{}, .{} },
 /// Set once the compositor sent xdg_surface.configure and we acked it.
 configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
@@ -534,7 +534,7 @@ pub const Pool = struct {
 };
 
 /// One of the two shared memory buffers frames are drawn into.
-pub const Buffer = struct {
+pub const ShmBuffer = struct {
     id: u32 = 0,
     /// Byte offset of this buffer in the pool.
     offset: usize = 0,
@@ -544,7 +544,7 @@ pub const Buffer = struct {
 
 /// A buffer to draw the next frame into. Pixels are ARGB8888: one u32
 /// per pixel, 0xAARRGGBB, premultiplied alpha, rows `stride` pixels apart.
-pub const Frame = struct {
+pub const Buffer = struct {
     pixels: []u32,
     /// Size in pixels: the logical window size times `scale`.
     width: i32,
@@ -982,7 +982,7 @@ pub fn close(w: *Window) void {
 /// Returns a free buffer at the current window size to draw into.
 /// Blocks (dispatching events) while the compositor holds both buffers.
 /// Contents are whatever was drawn into that buffer last time.
-pub fn frame(w: *Window) Error!Frame {
+pub fn frame(w: *Window) Error!Buffer {
     const pw = w.pixelSize(w.width);
     const ph = w.pixelSize(w.height);
     if (w.pool.width != pw or w.pool.height != ph) try w.createPool(pw, ph);
@@ -2202,7 +2202,7 @@ pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 /// areas changed since the frame shown before; null for all of it), ask
 /// for a frame callback, commit. The buffer stays busy until the compositor
 /// releases it; `canDraw` is false until the frame callback fires.
-pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
+pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
     const b = &w.buffers[f.buffer];
     const c = w.link();
     // A popup is shown with its window's frames, paced by that one's.
@@ -2846,7 +2846,7 @@ pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]Wind
 /// corner at `x`, `y` in the window's pixels (the box's place less the
 /// margin), and whether it must be drawn whole and shown (`fresh`: new
 /// buffers, a configure not committed yet).
-pub const PopupFrame = struct { frame: Frame, x: i32, y: i32, fresh: bool };
+pub const PopupFrame = struct { frame: Buffer, x: i32, y: i32, fresh: bool };
 
 /// A buffer to draw popup `key` into, at its window's scale; null until
 /// the compositor placed it, and once it closed it.
@@ -2866,7 +2866,7 @@ pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
 
 /// Shows popup `key`'s frame (`popupFrame`), `damage` as `present`'s.
 /// Popups opening from it can be made after this (`syncPopups`).
-pub fn presentPopup(w: *Window, key: u64, f: Frame, damage: ?[]const Area) Error!void {
+pub fn presentPopup(w: *Window, key: u64, f: Buffer, damage: ?[]const Area) Error!void {
     const p = w.popupOf(key) orelse return;
     try p.present(f, damage);
     p.role.?.mapped = true;
