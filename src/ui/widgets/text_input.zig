@@ -266,7 +266,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.anchor = boundary(text.items, st.anchor);
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .max_len = opts.max_len, .password = opts.password, .history = if (opts.password) null else opts.history };
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const x0 = textX(f, rect);
     // Input this frame: the caret shows, its blink starts over.
     var input = false;
@@ -415,7 +415,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     }
     if (f.faces.len == 0) return;
 
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const x0 = textX(f, rect);
     const kept = @min(rect.w, @max(0, @round(opts.trailing * f.scale)));
     const inner_w = @max(0, rect.w - kept - 2 * (x0 - rect.x));

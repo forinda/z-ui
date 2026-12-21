@@ -83,7 +83,7 @@ pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     try f.pushStyle(opts.style);
     defer f.popTheme();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
-    try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg, .directional = opts.directional });
+    try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
     return pressed;
 }
 
@@ -128,7 +128,7 @@ pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core
 /// A button's size for layout: its label with the theme's large spacing
 /// on each side, a control high (`common.controlHeight`).
 pub fn content(f: *Ui.Frame, text: []const u8) error{OutOfMemory}!layout.Content {
-    const w = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    const w = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * f.scale) else 0;
     return common.fixedContent(f, @ceil(w + 2 * f.theme.spacing.lg * f.scale), common.controlHeight(f));
 }
 

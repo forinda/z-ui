@@ -263,8 +263,8 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             try chevron(f, .{ .x = text.x + text.w - gap, .y = row.y, .w = gap, .h = row_h }, fg);
             try label.draw(f, .{ .x = text.x, .y = text.y, .w = @max(0, text.w - 2 * gap), .h = text.h }, it.label, .{ .color = fg });
         } else if (it.shortcut.len > 0) {
-            const sw = @ceil(measure.width(f.faces, it.shortcut, f.theme.text.small * s));
-            try label.draw(f, text, it.shortcut, .{ .size = f.theme.text.small, .color = if (lit) c.on_accent else c.text_muted, .@"align" = .end });
+            const sw = @ceil(measure.width(f.faces, it.shortcut, f.theme.text_sizes.caption * s));
+            try label.draw(f, text, it.shortcut, .{ .size = f.theme.text_sizes.caption, .color = if (lit) c.on_accent else c.text_muted, .@"align" = .end });
             try label.draw(f, .{ .x = text.x, .y = text.y, .w = @max(0, text.w - sw - gap), .h = text.h }, it.label, .{ .color = fg });
         } else try label.draw(f, text, it.label, .{ .color = fg });
         // Its submenu, inside this popup: a press in it keeps this open.
@@ -417,8 +417,8 @@ fn width(f: *const Ui.Frame, items: []const Item) f32 {
     for (items) |it| {
         if (it.separator) continue;
         checks = checks or it.checked != null;
-        var w = measure.width(f.faces, it.label, f.theme.text.body * s);
-        if (it.items.len > 0) w += 2 * gap else if (it.shortcut.len > 0) w += 2 * gap + measure.width(f.faces, it.shortcut, f.theme.text.small * s);
+        var w = measure.width(f.faces, it.label, f.theme.text_sizes.body * s);
+        if (it.items.len > 0) w += 2 * gap else if (it.shortcut.len > 0) w += 2 * gap + measure.width(f.faces, it.shortcut, f.theme.text_sizes.caption * s);
         widest = @max(widest, w);
     }
     return @ceil(widest + (if (checks) row_h else gap) + gap);
@@ -601,7 +601,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     };
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
-    const text_px = f.theme.text.body * s;
+    const text_px = f.theme.text_sizes.body * s;
     const c = f.theme.colors;
     try f.pushId(id);
     const tids = try f.arena.alloc(Id, menus_.len);

@@ -82,7 +82,7 @@ pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     var last: usize = 0;
     for (items, widths, 0..) |it, *w, k| {
         w.* = switch (it) {
-            .action => |a| @ceil(measure.width(f.faces, textOf(a), f.theme.text.body * s)) + 2 * pad,
+            .action => |a| @ceil(measure.width(f.faces, textOf(a), f.theme.text_sizes.body * s)) + 2 * pad,
             .separator => pad,
             .spacer => 0,
         };

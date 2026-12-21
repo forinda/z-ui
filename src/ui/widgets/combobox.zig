@@ -203,7 +203,7 @@ fn chipIcon(f: *const Ui.Frame) f32 {
 }
 
 fn chipWidth(f: *const Ui.Frame, text: []const u8) f32 {
-    const tw = if (f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text.small * f.scale)) else 0;
+    const tw = if (f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text_sizes.caption * f.scale)) else 0;
     const pad = @round(f.theme.spacing.md * f.scale);
     return pad + tw + @round(f.theme.spacing.sm * f.scale) + chipIcon(f) + @round(f.theme.spacing.sm * f.scale);
 }
@@ -580,7 +580,7 @@ fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, dis
     const size = chipIcon(f);
     try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = .all(rect.h / 2) } });
     const x_rect: Rect = .{ .x = rect.x + rect.w - gap - size, .y = @round(rect.y + (rect.h - size) / 2), .w = size, .h = size };
-    try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text.small });
+    try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text_sizes.caption });
     const x_id: Id = .of(owner, @src(), k);
     const i = if (disabled) Interaction{} else try f.interact(x_id, x_rect, .{ .click = true });
     try f.describe(.{ .id = if (disabled) .none else x_id, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Remove {s}", .{text}), .bounds = x_rect, .disabled = disabled });

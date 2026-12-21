@@ -149,10 +149,10 @@ fn fill(f: *Ui.Frame, id: Id, i: Interaction, rect: Rect, radii: Radii, look: Lo
 /// The icon and text, together centered in `rect`.
 fn face(f: *Ui.Frame, rect: Rect, text: []const u8, ic: ?Icon, fg: @import("../render/color.zig").Color) !void {
     const s = f.scale;
-    const size = f.theme.text.title;
+    const size = f.theme.text_sizes.title;
     const icon_w: f32 = if (ic != null) @round(size * s) else 0;
     const gap: f32 = if (ic != null and text.len > 0) @round(f.theme.spacing.sm * s) else 0;
-    const text_w: f32 = if (text.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text.body * s)) else 0;
+    const text_w: f32 = if (text.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text_sizes.body * s)) else 0;
     const x = @round(rect.x + @max(0, rect.w - icon_w - gap - text_w) / 2);
     if (ic) |what| try icon_mod.icon(f, .{ .x = x, .y = rect.y, .w = icon_w, .h = rect.h }, what, .{ .size = size, .color = fg });
     if (text.len > 0) try label.draw(f, .{ .x = x + icon_w + gap, .y = rect.y, .w = @max(0, rect.x + rect.w - (x + icon_w + gap)), .h = rect.h }, text, .{ .color = fg });

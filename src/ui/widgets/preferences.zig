@@ -188,7 +188,7 @@ pub const Group = struct {
         const s = f.scale;
         const arrow: f32 = if (opts.end_icon != null) @round(icon_size * s) else 0;
         const gap: f32 = if (opts.end_icon != null and opts.value.len > 0) @round(f.theme.spacing.sm * s) else 0;
-        const value_w = if (opts.value.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, opts.value, f.theme.text.body * s)) else 0;
+        const value_w = if (opts.value.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, opts.value, f.theme.text_sizes.body * s)) else 0;
         const end_w = @min(value_w + gap + arrow, @round(g.rect.w / 2));
         const p = try g.row(id, title, opts, opts.activatable, end_w, common.controlHeight(f));
         const takes = opts.activatable and !opts.disabled;
@@ -234,7 +234,7 @@ pub const Group = struct {
         const gap = @round(f.theme.spacing.sm * s);
         var widest: f32 = 0;
         if (f.faces.len > 0) for (options) |o| {
-            widest = @max(widest, @ceil(measure.width(f.faces, o, f.theme.text.body * s)));
+            widest = @max(widest, @ceil(measure.width(f.faces, o, f.theme.text_sizes.body * s)));
         };
         const p = try g.row(id, title, opts, true, @min(widest + gap + arrow, @round(g.rect.w / 2)), common.controlHeight(f));
         if (opts.disabled) {
@@ -341,7 +341,7 @@ pub const Group = struct {
         const s = f.scale;
         const ic: f32 = if (opts.icon != null) @round(icon_size * s) else 0;
         const gap: f32 = if (opts.icon != null) @round(f.theme.spacing.sm * s) else 0;
-        const tw = if (f.faces.len > 0) @min(@ceil(measure.width(f.faces, title, f.theme.text.body * s)), @max(0, p.rect.w - ic - gap)) else 0;
+        const tw = if (f.faces.len > 0) @min(@ceil(measure.width(f.faces, title, f.theme.text_sizes.body * s)), @max(0, p.rect.w - ic - gap)) else 0;
         const x = @round(p.rect.x + (p.rect.w - ic - gap - tw) / 2);
         if (opts.icon) |i| try icon_mod.icon(f, .{ .x = x, .y = p.rect.y, .w = ic, .h = p.rect.h }, i, .{ .size = icon_size, .color = color });
         try label.draw(f, .{ .x = x + ic + gap, .y = p.rect.y, .w = tw, .h = p.rect.h }, title, .{ .color = color });
@@ -448,8 +448,8 @@ pub const Group = struct {
         const root = try l.node(.none, .{ .width = .fixed(rect.w), .height = .fixed(rect.h), .padding = .xy(pad, 0), .gap = pad, .cross_align = .center });
         const prefix: layout.Node = if (opts.icon != null) try l.node(root, .{ .width = .fixed(icon_px), .height = .fixed(icon_px) }) else .none;
         const labels = try l.node(root, .{ .dir = .column, .width = .{ .kind = .grow, .min = 0 } });
-        const title_n = try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.body)) });
-        const sub_n: layout.Node = if (opts.subtitle.len > 0) try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text.small)) }) else .none;
+        const title_n = try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text_sizes.body)) });
+        const sub_n: layout.Node = if (opts.subtitle.len > 0) try l.node(labels, .{ .width = .grow, .height = .fixed(lineHeight(f, f.theme.text_sizes.caption)) }) else .none;
         const ctl = common.controlHeight(f);
         // The row's parts never pass its right edge: the labels give way
         // first (to 0), then the suffix (left out), then the end (down
@@ -478,7 +478,7 @@ pub const Group = struct {
         }
         if (sub_n != .none) {
             try f.describe(.{ .id = p.subtitle_id, .role = .label, .label = opts.subtitle, .bounds = l.rect(sub_n), .disabled = muted });
-            try label.draw(f, l.rect(sub_n), opts.subtitle, .{ .size = f.theme.text.small, .color = c.text_muted });
+            try label.draw(f, l.rect(sub_n), opts.subtitle, .{ .size = f.theme.text_sizes.caption, .color = c.text_muted });
         }
         return p;
     }
@@ -577,7 +577,7 @@ fn lineHeight(f: *const Ui.Frame, size: f32) f32 {
 /// The title's and description's lines and the gap under them (pixels).
 fn headerHeight(f: *const Ui.Frame, title: []const u8, description: []const u8) struct { f32, f32, f32 } {
     const title_h = if (title.len > 0) lineHeight(f, f.theme.textStyle(.heading).size) else 0;
-    const desc_h = if (description.len > 0) lineHeight(f, f.theme.text.small) else 0;
+    const desc_h = if (description.len > 0) lineHeight(f, f.theme.text_sizes.caption) else 0;
     const gap: f32 = if (title.len > 0 or description.len > 0) @round(f.theme.spacing.md * f.scale) else 0;
     return .{ title_h, desc_h, gap };
 }

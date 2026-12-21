@@ -84,7 +84,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const c = f.theme.colors;
     const radius = f.theme.radii.md * s;
     const edge = @max(1, @round(s));
-    const icon_w = @round(f.theme.text.body * s);
+    const icon_w = @round(f.theme.text_sizes.body * s);
     const pad = @round(f.theme.spacing.md * s);
     const lead = pad + icon_w; // the icon's room, before the text's own pad
     const clear_w = @min(rect.h, @round(rect.w / 3));
@@ -93,7 +93,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The box (the field draws none: its rect starts after the icon).
     try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
     try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-    try icon_mod.icon(f, .{ .x = rect.x + pad, .y = rect.y, .w = icon_w, .h = rect.h }, lucide.search, .{ .size = f.theme.text.body, .color = c.text_muted });
+    try icon_mod.icon(f, .{ .x = rect.x + pad, .y = rect.y, .w = icon_w, .h = rect.h }, lucide.search, .{ .size = f.theme.text_sizes.body, .color = c.text_muted });
 
     // The clear button, while there's text: before the field, so a click
     // on it is taken this frame (a click only; not a Tab stop).
@@ -102,7 +102,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (text.items.len > 0 and !opts.disabled) {
         const ci = try f.interact(clear_id, clear, .{ .click = true });
         try f.describe(.{ .id = clear_id, .role = .button, .label = "Clear", .bounds = clear });
-        try icon_mod.icon(f, clear, lucide.x, .{ .size = f.theme.text.body, .color = if (ci.hovered) c.text else c.text_muted });
+        try icon_mod.icon(f, clear, lucide.x, .{ .size = f.theme.text_sizes.body, .color = if (ci.hovered) c.text else c.text_muted });
         if (ci.clicked) {
             text.clearRetainingCapacity();
             cleared = true;

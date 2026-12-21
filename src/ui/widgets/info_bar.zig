@@ -334,7 +334,7 @@ fn geometry(f: *Ui.Frame, opts: Options) error{OutOfMemory}!Geometry {
     const buttons = try f.arena.alloc(f32, opts.actions.len);
     var fixed = pad + icon_px + pad + pad;
     for (opts.actions, buttons) |a, *w| {
-        const text = if (f.faces.len > 0) measure.width(f.faces, a.label, f.theme.text.body * s) else 0;
+        const text = if (f.faces.len > 0) measure.width(f.faces, a.label, f.theme.text_sizes.body * s) else 0;
         w.* = @ceil(text) + 2 * inner;
         fixed += pad + w.*;
     }

@@ -926,7 +926,7 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
     const pad = @round(f.theme.spacing.sm * s);
     const gap = @round(f.theme.spacing.xs * s);
     const ctl = common.controlHeight(f);
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const inner = @round(f.theme.spacing.lg * s);
     const widthOf = struct {
         fn of(fr: *const Ui.Frame, text: []const u8, z: f32) f32 {

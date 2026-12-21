@@ -192,7 +192,7 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const clean = try cleaned(f.arena, text, spans);
     var links: std.ArrayList(Clean) = .empty;
     for (clean) |c| if (c.span.link != null) try links.append(f.arena, c);
-    const size = (opts.size orelse f.theme.text.body) * f.scale;
+    const size = (opts.size orelse f.theme.text_sizes.body) * f.scale;
     const laid: ?Laid = if (f.faces.len == 0) null else try lay(f, rect, text, clean, size);
 
     // Regions: the text (when selectable), then each link's parts over
@@ -528,7 +528,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
 pub fn content(f: *Ui.Frame, text: []const u8, spans: []const Span, opts: Options) error{OutOfMemory}!layout.Content {
     var c = try label.content(f, text, .{ .size = opts.size, .wrap = true });
     const m = try f.arena.create(Measured);
-    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text.body) * f.scale };
+    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text_sizes.body) * f.scale };
     c.ctx = m;
     c.height = Measured.height;
     return c;

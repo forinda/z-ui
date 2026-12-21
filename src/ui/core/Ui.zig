@@ -9266,7 +9266,7 @@ test "#639 golden: a label, a button and a checkbox at zoom 1.5, drawn sharp at 
         var f = try t.frame(240 * zoom, 110 * zoom, 1);
         try testing.expectEqual(zoom, f.scale);
         const s = f.scale;
-        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text.body * s, null)).width;
+        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text_sizes.body * s, null)).width;
         try widgets.label(&f, .{ .x = 8 * s, .y = 8 * s, .w = 224 * s, .h = 24 * s }, "Zoomed, not stretched", .{});
         _ = try widgets.button(&f, @src(), .{ .x = 8 * s, .y = 40 * s, .w = 100 * s, .h = 32 * s }, "Open", .{});
         var on = true;

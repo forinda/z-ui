@@ -131,7 +131,7 @@ pub const App = struct {
         const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
         const bar = try l.node(window, .{ .width = .grow, .height = .fixed(h) });
         const middle = try l.node(window, .{ .width = .grow, .height = shrinks });
-        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
+        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
         // In the window less its title bar, when zui draws one.
         l.solve(f.content);
 
@@ -686,9 +686,9 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     const h = w.controlHeight(f);
     const gap = @round(f.theme.spacing.sm * s);
     const text_size: f32 = switch (app.size) {
-        .small => f.theme.text.small,
-        .medium => f.theme.text.body,
-        .large => f.theme.text.title,
+        .small => f.theme.text_sizes.caption,
+        .medium => f.theme.text_sizes.body,
+        .large => f.theme.text_sizes.title,
     };
     const text = if (app.tab == 0)
         try std.fmt.allocPrint(f.arena, "Pressed {d} times. Inserted: {s}. This text wraps at the panel's edge when \"Wrap text\" is checked, and ends in an ellipsis when not.", .{ app.clicks, app.picked })

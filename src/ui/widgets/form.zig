@@ -1480,7 +1480,7 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     try icon.icon(f, .{ .x = rect.x + pad, .y = y, .w = row, .h = row }, lucide.circle_alert, .{ .size = 16, .weight = 1.5, .color = c.invalid });
     try label_mod.draw(f, .{ .x = x, .y = y, .w = w, .h = row }, title, .{ .color = c.invalid });
     y += row;
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     for (items, 0..) |it, k| {
         if (y + row > rect.y + rect.h) break;
         const r: Rect = .{ .x = x, .y = y, .w = w, .h = row };
@@ -1511,7 +1511,7 @@ pub fn formErrorsContent(f: *Ui.Frame, form: anytype) error{OutOfMemory}!layout.
 }
 
 fn rowHeight(f: *const Ui.Frame) f32 {
-    return @round(f.theme.text.body * 1.75 * f.scale);
+    return @round(f.theme.text_sizes.body * 1.75 * f.scale);
 }
 
 /// What the summary lists (see `formErrors`), in the frame's arena.

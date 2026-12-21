@@ -420,7 +420,7 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
-        const h = @round(f.theme.text.body * f.scale * 1.5);
+        const h = @round(f.theme.text_sizes.body * f.scale * 1.5);
         try label.draw(f, .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = h }, opts.title, .{});
         top += h + @round(f.theme.spacing.sm * f.scale);
     }
@@ -441,10 +441,10 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
     try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
     try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
     if (f.faces.len == 0) return;
-    const size = f.theme.text.small * f.scale;
+    const size = f.theme.text_sizes.caption * f.scale;
     const pad = @round(f.theme.spacing.md * f.scale);
     const gap = @round(f.theme.spacing.lg * f.scale);
-    const opts: label.Options = .{ .size = f.theme.text.small, .color = c.text_muted };
+    const opts: label.Options = .{ .size = f.theme.text_sizes.caption, .color = c.text_muted };
     try f.add(.{ .push_clip = rect });
     // The end's items first (the cursor's place matters more than the
     // branch); the start's get the room left, the last one cut short.

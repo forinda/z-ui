@@ -258,7 +258,7 @@ pub fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     }
     if (message_id == .none) return;
     const m = fld.message_rect;
-    const small = f.theme.text.small;
+    const small = f.theme.text_sizes.caption;
     if (err) |e| {
         const ic: Rect = .{ .x = m.x, .y = m.y, .w = m.h, .h = m.h };
         try f.describe(.{ .id = message_id, .role = .alert, .label = e, .bounds = m });
@@ -314,8 +314,8 @@ const Geometry = struct {
 fn geometry(f: *const Ui.Frame, label: []const u8, opts: Options) Geometry {
     const s = f.scale;
     const gap = @round(f.theme.spacing.sm * s);
-    const label_h = lineHeight(f, label, f.theme.text.body * s);
-    const message_h = @max(lineHeight(f, opts.hint, f.theme.text.small * s), @round(icon_size * s));
+    const label_h = lineHeight(f, label, f.theme.text_sizes.body * s);
+    const message_h = @max(lineHeight(f, opts.hint, f.theme.text_sizes.caption * s), @round(icon_size * s));
     const has_message = opts.hint.len > 0 or opts.@"error" != null;
     return .{
         .label_h = label_h,
@@ -333,7 +333,7 @@ fn lineHeight(f: *const Ui.Frame, text: []const u8, size: f32) f32 {
 
 fn labelWidth(f: *const Ui.Frame, label: []const u8, opts: Options) f32 {
     if (f.faces.len == 0) return 0;
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const star: f32 = if (opts.required) measure.width(f.faces, " *", size) else 0;
     return @ceil(measure.width(f.faces, label, size) + star);
 }

@@ -156,10 +156,10 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         const r: Rect = .{ .x = in_row.x + pad_x, .y = in_row.y, .w = @max(0, in_row.w - 2 * pad_x), .h = in_row.h };
         const lit = try common.matched(f, query.items, item.label);
         if (item.detail.len > 0) {
-            const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
+            const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text_sizes.caption * s)));
             try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
             // Described too: a screen reader reads the row's shortcut.
-            try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text.small, .color = c.text_muted, .@"align" = .end });
+            try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text_sizes.caption, .color = c.text_muted, .@"align" = .end });
         } else try label.label(f, r, item.label, .{ .highlight = lit });
     }
     if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });

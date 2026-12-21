@@ -184,7 +184,7 @@ fn facesOf(f: *const Ui.Frame, opts: Options) []const Face {
 
 fn columns(f: *const Ui.Frame, count: usize, opts: Options) Columns {
     const s = f.scale;
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const pad = @round(f.theme.spacing.sm * s);
     // The widest digit, so any number fits whatever the face.
     var digit_w: f32 = 0;
@@ -224,7 +224,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const c = f.theme.colors;
     const cols = columns(f, lines.count, opts);
     const faces = facesOf(f, opts);
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     var clicks: std.ArrayList(Click) = .empty;
 
     try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
@@ -270,7 +270,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         switch (m.mark) {
             .icon => |ic| {
                 hot = .{ .x = rect.x + cols.icon_x, .y = ln.y, .w = cols.icon_w, .h = lines.row_h };
-                try icon.icon(f, hot, ic, .{ .size = f.theme.text.body * 0.85, .color = m.color orelse c.text });
+                try icon.icon(f, hot, ic, .{ .size = f.theme.text_sizes.body * 0.85, .color = m.color orelse c.text });
             },
             .bar => |ch| {
                 const color = m.color orelse switch (ch) {
@@ -290,7 +290,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             },
             .fold => |folded| {
                 hot = .{ .x = rect.x + cols.fold_x, .y = ln.y, .w = cols.fold_w, .h = lines.row_h };
-                try icon.icon(f, hot, if (folded) lucide.chevron_right else lucide.chevron_down, .{ .size = f.theme.text.body * 0.85, .color = m.color orelse c.text_muted });
+                try icon.icon(f, hot, if (folded) lucide.chevron_right else lucide.chevron_down, .{ .size = f.theme.text_sizes.body * 0.85, .color = m.color orelse c.text_muted });
             },
         }
         if (m.label.len == 0 or claimed[at] & tag != 0) continue;

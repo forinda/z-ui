@@ -841,7 +841,7 @@ pub const App = struct {
         var index = shown orelse 0;
         const today = f.today();
         const pad = @round(f.theme.spacing.lg * s);
-        const line = @round(f.theme.text.body * s * 1.5);
+        const line = @round(f.theme.text_sizes.body * s * 1.5);
         var list = try w.beginList(f, @src(), rect, rows.len, &index, .{ .label = "Issues", .row_h = 76, .none_selected = shown == null });
         while (try list.next()) |row| {
             const it = app.store.issues.items[rows[row.index]];
@@ -876,7 +876,7 @@ pub const App = struct {
                 // Turning late at midnight: a frame then.
                 if (it.status != .done and !late) f.redrawAt(f.nextLocalMidnight());
             } else |_| {}
-            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text.small, .color = muted });
+            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text_sizes.caption, .color = muted });
 
             // Left: key and title, the description's first line.
             const lx = r.x + pad;
@@ -966,7 +966,7 @@ pub const App = struct {
         // The fields, laid out from the top of a view under the header.
         const ctl = try w.fixedContent(f, 0, h);
         // Five lines, scrolling past them.
-        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text.body * s * 1.5 * 5) + h / 2), .{});
+        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text_sizes.body * s * 1.5 * 5) + h / 2), .{});
         var l: L.Layout = .init(f.arena);
         const col = try l.node(.none, .{ .dir = .column, .width = .grow, .padding = .{ .left = pad, .right = pad, .bottom = pad }, .gap = gap });
         const details = try l.node(col, .{ .content = try w.labelContent(f, "Details", .{ .role = .caption, .weight = .semibold }) });

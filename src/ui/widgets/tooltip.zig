@@ -209,13 +209,13 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     }
 
     const s = f.scale;
-    const size = f.theme.text.small * s;
+    const size = f.theme.text_sizes.caption * s;
     const pad_x = @round(f.theme.spacing.md * s);
     const pad_y = @round(f.theme.spacing.xs * s);
     // Wrapped at `max_width` (newlines always), the box as wide as its
     // widest line and as tall as its lines.
     const wraps = opts.max_width != null;
-    const lc = try label.content(f, text, .{ .size = f.theme.text.small, .wrap = wraps });
+    const lc = try label.content(f, text, .{ .size = f.theme.text_sizes.caption, .wrap = wraps });
     // Never wider than the window: placed, it would be cut to it.
     const room = @max(0, f.width - 2 * pad_x);
     const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
@@ -240,9 +240,9 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const c = f.theme.colors;
     try f.add(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
-        try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
+        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center });
     } else {
-        try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text.small, .color = c.background, .wrap = wraps });
+        try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .wrap = wraps });
     }
     try common.endFade(f, fading);
     try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
@@ -1374,7 +1374,7 @@ test "#626: a long tooltip wraps at its maximum width and grows down; its node k
     const box = shown(&f).?;
     const pad = 2 * @round(f.theme.spacing.md);
     try testing.expect(box.w <= 240 + pad);
-    const line = @ceil(measure.lineMetricsFor(f.faces, long_tip, f.theme.text.small).height);
+    const line = @ceil(measure.lineMetricsFor(f.faces, long_tip, f.theme.text_sizes.caption).height);
     try testing.expect(box.h >= 3 * line);
     for (f.semantics.nodes.items) |n| if (n.role == .tooltip) try testing.expectEqualStrings(long_tip, n.label);
     // Short text keeps its own width, one line.
@@ -1390,7 +1390,7 @@ test "#626: newlines start new lines; with no maximum width a tooltip stays on o
     try t.init();
     defer t.deinit();
     const f = try restOn(&t, target, "Save\nCtrl+S", .{});
-    const line = @ceil(measure.lineMetricsFor(f.faces, "Save", f.theme.text.small).height);
+    const line = @ceil(measure.lineMetricsFor(f.faces, "Save", f.theme.text_sizes.caption).height);
     try testing.expect(shown(&f).?.h >= 2 * line);
     var t2: t_ui.TestUi = undefined;
     try t2.init();
@@ -1559,6 +1559,6 @@ test "review of #719: in a window narrower than its maximum width a tooltip wrap
     try testing.expect(box.w <= 160);
     const pad_x = @round(f.theme.spacing.md);
     const pad_y = @round(f.theme.spacing.xs);
-    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text.small, .wrap = true });
+    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text_sizes.caption, .wrap = true });
     try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
 }

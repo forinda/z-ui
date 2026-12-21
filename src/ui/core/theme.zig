@@ -50,7 +50,7 @@ pub const Theme = struct {
     colors: Colors,
     spacing: Spacing = .{},
     radii: Radii = .{},
-    text: TextSizes = .{},
+    text_sizes: TextSizes = .{},
     /// How code is colored, by what each token is (`Syntax`). The
     /// presets' colors are held to 4.5:1 on `colors.background` only.
     // ponytail: selected code keeps its colors, some under 4.5:1 on
@@ -148,7 +148,7 @@ pub const Theme = struct {
     pub const Radii = struct { sm: f32 = 2, md: f32 = 4, lg: f32 = 8, full: f32 = 9999 };
 
     /// Text sizes: captions, body text, code, section headings, titles.
-    pub const TextSizes = struct { small: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, title: f32 = 20 };
+    pub const TextSizes = struct { caption: f32 = 12, body: f32 = 14, code: f32 = 14, heading: f32 = 15, title: f32 = 20 };
 
     /// The type scale: what a piece of text is, for its size, weight and
     /// color (`textStyle`; `widgets.label`'s `role`).
@@ -165,16 +165,16 @@ pub const Theme = struct {
     /// A role's text: size in logical pixels, weight and color.
     pub const TextStyle = struct { size: f32, weight: Weight, color: Color };
 
-    /// `role`'s style in this theme: a title bold at `text.title`, a
-    /// heading semibold at `text.heading`, body text regular, a caption
-    /// at `text.small` in `text_muted` (libadwaita's `.title-2`,
+    /// `role`'s style in this theme: a title bold at `text_sizes.title`, a
+    /// heading semibold at `text_sizes.heading`, body text regular, a caption
+    /// at `text_sizes.caption` in `text_muted` (libadwaita's `.title-2`,
     /// `.heading`, `.caption`).
     pub fn textStyle(t: Theme, role: TextRole) TextStyle {
         return switch (role) {
-            .title => .{ .size = t.text.title, .weight = .bold, .color = t.colors.text },
-            .heading => .{ .size = t.text.heading, .weight = .semibold, .color = t.colors.text },
-            .body => .{ .size = t.text.body, .weight = .regular, .color = t.colors.text },
-            .caption => .{ .size = t.text.small, .weight = .regular, .color = t.colors.text_muted },
+            .title => .{ .size = t.text_sizes.title, .weight = .bold, .color = t.colors.text },
+            .heading => .{ .size = t.text_sizes.heading, .weight = .semibold, .color = t.colors.text },
+            .body => .{ .size = t.text_sizes.body, .weight = .regular, .color = t.colors.text },
+            .caption => .{ .size = t.text_sizes.caption, .weight = .regular, .color = t.colors.text_muted },
         };
     }
 
@@ -648,7 +648,7 @@ pub const Theme = struct {
             };
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
         if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
-        if (s.text_size) |z| scaleTo(&out.text, "body", z, &.{ "small", "body", "code", "heading", "title" });
+        if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
         return out;
     }
 
@@ -686,7 +686,7 @@ pub const Style = struct {
     /// this, the other steps scaled with it.
     padding: ?f32 = null,
     /// Text size in logical pixels: the theme's body size
-    /// (`text.body`) becomes this, the small, code and title sizes
+    /// (`text_sizes.body`) becomes this, the caption, code and title sizes
     /// scaled with it.
     text_size: ?f32 = null,
 
@@ -1062,11 +1062,11 @@ test "high contrast keeps a theme's accent and syntax hues, raised to 7:1, and i
     const orange: Color = .hex(0xed5b00);
     for ([_]Theme{ .dark, .light }) |base| {
         var own = base.withAccent(orange);
-        own.text.body = 16;
+        own.text_sizes.body = 16;
         own.exempt = &.{.{ .fg = .{ .color = .text_muted }, .bg = .background }};
         const t = own.highContrast();
         try expectAaa(&t);
-        try testing.expectEqual(16, t.text.body);
+        try testing.expectEqual(16, t.text_sizes.body);
         try testing.expectEqual(0, t.exempt.len); // nothing below the bar on purpose
         const a = t.colors.accent;
         try testing.expect(a.r > a.g and a.g > a.b); // still orange
@@ -1197,7 +1197,7 @@ test "a style's radius, padding and text size set the medium token and scale the
     const t = Theme.dark.styled(.{ .radius = 8, .padding = 4, .text_size = 21 });
     try testing.expectEqual(Theme.Radii{ .sm = 4, .md = 8, .lg = 16, .full = 9999 }, t.radii);
     try testing.expectEqual(Theme.Spacing{ .xs = 1, .sm = 2, .md = 4, .lg = 6, .xl = 8, .xxl = 12 }, t.spacing);
-    try testing.expectEqual(Theme.TextSizes{ .small = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text);
+    try testing.expectEqual(Theme.TextSizes{ .caption = 18, .body = 21, .code = 21, .heading = 22.5, .title = 30 }, t.text_sizes);
     // A theme whose medium token is 0 takes the value for every step;
     // a negative one is 0.
     var flat = Theme.dark;

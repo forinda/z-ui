@@ -326,7 +326,7 @@ fn clipX(r: Rect, within: Rect) Rect {
 fn solve(f: *Ui.Frame, columns: []const Column, dragged: []const *?f32, view_w: f32) error{OutOfMemory}![]Place {
     const places = try f.arena.alloc(Place, columns.len);
     const pad = @round(f.theme.spacing.md * f.scale);
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     var used: f32 = 0;
     var weights: f32 = 0;
     for (columns, places, dragged) |col, *p, d| {

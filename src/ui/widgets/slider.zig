@@ -44,7 +44,7 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const hi = if (finite) @max(min, max) else 0;
     const step: ?f32 = if (opts.step) |s| (if (s > 0 and std.math.isFinite(s)) s else null) else null;
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
-    const r = @round(f.theme.text.body * f.scale / 2);
+    const r = @round(f.theme.text_sizes.body * f.scale / 2);
     const x0 = rect.x + r;
     const travel = @max(0, rect.w - 2 * r);
     const old = value.*;

@@ -76,7 +76,7 @@ pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
     const s = f.scale;
     const gap = @round(f.theme.spacing.md * s);
     const line_w = @max(1, @round(s));
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const d = @min(@round(24 * s), rect.h);
     const cy = rect.y + rect.h / 2;
     const share = rect.w / @as(f32, @floatFromInt(list.len));

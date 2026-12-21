@@ -136,7 +136,7 @@ pub fn shortcutsDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, o
             }
             const title = if (searching) "Results" else sections[e.section].title;
             if (!searching) {
-                try label.draw(f, .{ .x = x, .y = y, .w = w, .h = row_h }, title, .{ .size = f.theme.text.small, .color = f.theme.colors.text_muted });
+                try label.draw(f, .{ .x = x, .y = y, .w = w, .h = row_h }, title, .{ .size = f.theme.text_sizes.caption, .color = f.theme.colors.text_muted });
                 y += row_h;
             }
             try f.beginNode(.{ .id = .none, .role = .list, .label = title, .bounds = .{ .x = x, .y = y, .w = w, .h = row_h } });

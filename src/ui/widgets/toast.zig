@@ -133,7 +133,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
     const s = f.scale;
     const pad = @round(f.theme.spacing.lg * s);
     const gap = @round(f.theme.spacing.sm * s);
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const ctl_h = common.controlHeight(f);
     const h = ctl_h + 2 * gap;
     const margin = @round(f.theme.spacing.xl * s);

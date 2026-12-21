@@ -229,7 +229,7 @@ fn metrics(f: *const Ui.Frame) struct { ch: f32, gap: f32, xs: f32, cell_w: f32,
     const cell_h = @max(@round(32 * s), ch);
     var title_w: f32 = 0;
     if (f.faces.len > 0) {
-        const size = f.theme.text.body * s;
+        const size = f.theme.text_sizes.body * s;
         for (month_names) |m| title_w = @max(title_w, measure.width(f.faces, m, size));
         title_w += measure.width(f.faces, " 8888", size);
     }
@@ -620,7 +620,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         if (!opts.disabled) try f.add(.{ .rect = .{ .bounds = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
         if (title_i.focused) try common.focusRing(f, tr, radius);
         const cs = chevron_size * f.scale;
-        const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text.body * f.scale) else 0;
+        const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text_sizes.body * f.scale) else 0;
         const gap = @round(f.theme.spacing.xs * f.scale);
         const x0 = @round(tr.x + (tr.w - tw - gap - cs) / 2);
         try label.draw(f, .{ .x = x0, .y = tr.y, .w = tw + 1, .h = tr.h }, title_text, .{});
@@ -990,7 +990,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     fld.opts.hint = try std.fmt.allocPrint(f.arena, "{f}", .{shortWords(st.said.?)});
     const offer = try std.fmt.allocPrint(f.arena, "Did you mean {f}?", .{shortWords(o)});
     const m = fld.message_rect;
-    const small = f.theme.text.small;
+    const small = f.theme.text_sizes.caption;
     const tw = if (f.faces.len > 0) measure.width(f.faces, fld.opts.hint, small * f.scale) else 0;
     const ow = if (f.faces.len > 0) measure.width(f.faces, offer, small * f.scale) else 0;
     const x = @min(m.x + m.w, m.x + tw + @round(f.theme.spacing.sm * f.scale));
@@ -1096,9 +1096,9 @@ pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.C
     defer f.popTheme();
     const s = f.scale;
     const ch = common.controlHeight(f);
-    const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text.body * s) else 0;
+    const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text_sizes.body * s) else 0;
     const boxed = @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch);
-    const small = f.theme.text.small * s;
+    const small = f.theme.text_sizes.caption * s;
     // The widest of what the message line says: a reading, the other
     // reading offered after one shown short, a refusal after the icon.
     var said: f32 = 0;
@@ -1136,7 +1136,7 @@ pub const TimeOptions = struct {
 /// The width of a part showing `text` (pixels): its text and a text
 /// field's padding.
 fn partWidth(f: *const Ui.Frame, text: []const u8) f32 {
-    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * f.scale) else 0;
     return @ceil(tw + 2 * f.theme.spacing.md * f.scale);
 }
 
@@ -2494,7 +2494,7 @@ test "#431 fix 13: date and time fields' content fits their text, the digits unc
     defer t.deinit();
     var f = try t.frame(400, 400, 1);
     defer f.end() catch {};
-    const size = f.theme.text.body;
+    const size = f.theme.text_sizes.body;
     const pad = 2 * f.theme.spacing.sm;
     const dc = try dateFieldContent(&f, .{});
     try testing.expect(dc.max_width >= measure.width(f.faces, "2026-12-09", size) + pad + common.controlHeight(&f));

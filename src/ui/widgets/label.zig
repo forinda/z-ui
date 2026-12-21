@@ -352,7 +352,7 @@ test "#697: a label's role sets its size, weight and color, each unless the opti
     defer t.deinit();
     const theme = @import("../core/theme.zig").Theme.dark;
     const cap = try firstGlyph(&t, .{ .role = .caption });
-    try testing.expectEqual(theme.text.small, cap.size);
+    try testing.expectEqual(theme.text_sizes.caption, cap.size);
     try testing.expectEqual(theme.colors.text_muted, cap.color);
     const title = try firstGlyph(&t, .{ .role = .title, .color = theme.colors.accent, .size = 30 });
     try testing.expectEqual(30, title.size);
@@ -567,7 +567,7 @@ test "cut to as many bytes as it had, ellipsis and all: the ellipsis isn't highl
     var f = try t.frame(200, 40, 1);
     const accent = f.theme.colors.accent;
     // "WWWW" (4 bytes) fits only as "W…" (4 bytes too).
-    const size = f.theme.text.body;
+    const size = f.theme.text_sizes.body;
     const w = measure.width(f.faces, "W", size) + measure.width(f.faces, ellipsis, size) + 0.5;
     try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 40 }, "WWWW", .{ .highlight = &.{.{ .start = 1, .end = 2, .color = accent }} });
     var lit: usize = 0;

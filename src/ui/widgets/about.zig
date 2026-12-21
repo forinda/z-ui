@@ -180,7 +180,7 @@ fn scrolled(f: *Ui.Frame, st: *State, page: Page, view: Rect, top: bool, about: 
     const sc = try f.state(Scroll, sid);
     // The page's height last frame (pixels): how far it scrolls.
     const content_h = try f.state(f32, .of(sid, @src(), 0));
-    const bounds: Scroll.Bounds = .{ .hit = view, .view = view, .content_w = view.w, .content_h = content_h.*, .step = 3 * lineHeight(f, f.theme.text.body), .bar = bar };
+    const bounds: Scroll.Bounds = .{ .hit = view, .view = view, .content_w = view.w, .content_h = content_h.*, .step = 3 * lineHeight(f, f.theme.text_sizes.body), .bar = bar };
     try sc.update(f, sid, bounds);
     const regions = if (f.input) |inp| inp.next.items.len else 0;
     try sc.begin(f, view);
@@ -231,10 +231,10 @@ fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions
         try icon_mod.icon(f, .{ .x = @round(at.x + (at.w - side) / 2), .y = y, .w = side, .h = side }, ic, .{ .size = icon_size });
         y += side + gap;
     }
-    const title_h = lineHeight(f, f.theme.text.title);
+    const title_h = lineHeight(f, f.theme.text_sizes.title);
     try label.label(f, .{ .x = at.x, .y = y, .w = at.w, .h = title_h }, about.name, .{ .role = .title, .@"align" = .center });
     y += title_h;
-    const body_h = lineHeight(f, f.theme.text.body);
+    const body_h = lineHeight(f, f.theme.text_sizes.body);
     if (about.developer.len > 0) {
         try label.label(f, .{ .x = at.x, .y = y, .w = at.w, .h = body_h }, about.developer, .{ .color = c.text_muted, .@"align" = .center });
         y += body_h;
@@ -243,7 +243,7 @@ fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions
         // A pill in the accent, as `AdwAboutDialog`'s version.
         y += gap;
         const pad = @round(f.theme.spacing.md * s);
-        const tw = if (f.faces.len > 0) @ceil(measure.width(f.faces, about.version, f.theme.text.body * s)) else 0;
+        const tw = if (f.faces.len > 0) @ceil(measure.width(f.faces, about.version, f.theme.text_sizes.body * s)) else 0;
         const w = @min(tw + 2 * pad, at.w);
         const pill: Rect = .{ .x = @round(at.x + (at.w - w) / 2), .y = y, .w = w, .h = body_h + 2 * @round(f.theme.spacing.xs * s) };
         try f.add(.{ .border = .{ .bounds = pill, .color = c.accent, .width = @max(1, @round(s)), .radius = .all(pill.h / 2) } });
@@ -303,7 +303,7 @@ fn legalPage(f: *Ui.Frame, at: Rect, about: About, opts: AboutOptions) !f32 {
     }
     if (opts.notices) {
         const intro = "Built with zui, which includes:";
-        const h = lineHeight(f, f.theme.text.body);
+        const h = lineHeight(f, f.theme.text_sizes.body);
         try label.label(f, .{ .x = at.x, .y = y, .w = at.w, .h = h }, intro, .{ .color = f.theme.colors.text_muted });
         y += h + @round(f.theme.spacing.md * f.scale);
         for (notices) |n| {
@@ -317,8 +317,8 @@ fn legalPage(f: *Ui.Frame, at: Rect, about: About, opts: AboutOptions) !f32 {
 /// `heading` over `text` wrapped to `at`'s width, a group named by the
 /// heading. Returns its height (pixels).
 fn textSection(f: *Ui.Frame, at: Rect, heading: []const u8, text: []const u8) !f32 {
-    const head_h = lineHeight(f, f.theme.text.body);
-    const opts: label.Options = .{ .size = f.theme.text.small, .wrap = true, .color = f.theme.colors.text_muted };
+    const head_h = lineHeight(f, f.theme.text_sizes.body);
+    const opts: label.Options = .{ .size = f.theme.text_sizes.caption, .wrap = true, .color = f.theme.colors.text_muted };
     const content = try label.content(f, text, opts);
     const text_h = @ceil(content.height(content.ctx, at.w));
     const gap = @round(f.theme.spacing.sm * f.scale);

@@ -164,7 +164,7 @@ fn route(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, opts: Optio
 /// The mark at the start of `rect`: as high as body text, `aspect` times
 /// as wide, centered in the rect's height, on whole pixels.
 fn markRect(f: *const Ui.Frame, rect: Rect, aspect: f32) Rect {
-    const h = @round(f.theme.text.body * f.scale);
+    const h = @round(f.theme.text_sizes.body * f.scale);
     return .{ .x = rect.x, .y = @round(rect.y + (rect.h - h) / 2), .w = @round(h * aspect), .h = h };
 }
 

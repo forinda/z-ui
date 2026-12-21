@@ -177,7 +177,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var sel = old;
     const c = f.theme.colors;
     const s = f.scale;
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const pad = f.theme.spacing.lg * s;
     const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it

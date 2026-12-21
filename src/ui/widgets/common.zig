@@ -112,7 +112,7 @@ pub fn focusRing(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void 
 /// The height of a one-line control (button, text field): a line of body
 /// text and the theme's small spacing above and below, whole pixels.
 pub fn controlHeight(f: *const Ui.Frame) f32 {
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const line = if (f.faces.len > 0) measure.lineMetrics(f.faces[0].font, size).height else size * 1.25;
     return @ceil(line + 2 * f.theme.spacing.sm * f.scale);
 }

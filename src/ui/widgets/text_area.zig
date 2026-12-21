@@ -622,7 +622,7 @@ const Layout = struct {
 /// its styles, not its colors), so an edit reshapes only the paragraph
 /// it's in, and a recolor nothing.
 fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds: []const Fold) error{OutOfMemory}!Layout {
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const count = std.mem.count(u8, text, "\n") + 1;
     const hidden = try resolveFolds(f.arena, folds, count);
     var spans: std.ArrayList(FoldSpan) = .empty;
@@ -1634,7 +1634,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     var sels: std.ArrayList([2]usize) = .empty;
     for (ms) |mk| if (mk.cur.caret != mk.cur.anchor) try sels.append(f.arena, .{ @min(mk.cur.caret, mk.cur.anchor), @max(mk.cur.caret, mk.cur.anchor) });
     const sel_color = if (i.focused) c.selection else c.selection_unfocused;
-    const nl_w = @round(f.theme.text.body * f.scale / 3);
+    const nl_w = @round(f.theme.text_sizes.body * f.scale / 3);
     const base = if (ed.opts.disabled) c.text_muted else c.text;
     const under = underlineAt(f);
     for (l.lines) |ln| {
@@ -1744,7 +1744,7 @@ fn piecesOf(arena: std.mem.Allocator, ln: Line, line_text: []const u8, fl: Flat)
 
 /// The primary face's underline at the body size, in whole pixels.
 fn underlineAt(f: *const Ui.Frame) measure.Underline {
-    return underlineMetrics(f, f.theme.text.body);
+    return underlineMetrics(f, f.theme.text_sizes.body);
 }
 
 /// The underline for the frame's faces at text size `size` (logical
@@ -2707,7 +2707,7 @@ test "#734: a cluster or ligature only partly concealed is a bullet whole: no gl
     const ffi = std.mem.indexOf(u8, t, "ffi").?;
     a.opts.spans = &.{ .{ .start = 2, .end = 4, .conceal = true }, .{ .start = fi + 1, .end = fi + 2, .conceal = true }, .{ .start = ffi + 2, .end = ffi + 3, .conceal = true } };
     try a.frame();
-    const bullet = (try a.f.textRun(a.f.faces, "\u{2022}", a.f.theme.text.body * a.f.scale, .ltr)).glyphs[0].glyph;
+    const bullet = (try a.f.textRun(a.f.faces, "\u{2022}", a.f.theme.text_sizes.body * a.f.scale, .ltr)).glyphs[0].glyph;
     const run = (try a.lines()).lines[0].run;
     // The b goes with its mark; the f's only inside a ligature.
     const hidden = [_]usize{ 1, 2, 3, fi + 1, ffi + 2 };
