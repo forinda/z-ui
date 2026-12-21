@@ -176,7 +176,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             const b: Rect = .{ .x = box.x + box.w - gap - act_w, .y = box.y + gap, .w = act_w, .h = ctl_h };
             if (try button.button(f, @src(), b, e.action(), .{ .key = e.id })) acted = e.id;
         }
-        try common.endFade(f, fading);
+        try fading.end();
     }
     try f.popLayer();
     f.popId();

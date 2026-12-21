@@ -244,7 +244,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     } else {
         try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .wrap = wraps });
     }
-    try common.endFade(f, fading);
+    try fading.end();
     try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
     f.relate(widget, .described_by, tip_id);
     // Shown by the pointer, its box hides what's beneath from the
@@ -507,7 +507,7 @@ const Keyed = struct {
         _ = try button(&f, @src(), .{ .x = 200, .y = 50, .w = 80, .h = 30 }, "Open", .{});
         if (cover) {
             var open = true;
-            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
         }
         try f.end();
         return f;
@@ -654,7 +654,7 @@ const Picture = struct {
         if (clipped) try f.add(.pop_clip);
         if (cover) {
             var open = true;
-            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
         }
         try f.end();
         return f;
@@ -685,7 +685,7 @@ test "#586: a picture's tooltip doesn't show through a popup over it, nor where 
 fn pictureAfterPopup(t: *t_ui.TestUi, scale: f32, extra: usize, at: Rect, pointer: @import("../platform/event.zig").Event.Point) !Ui.Frame {
     var f = try t.frame(400, 300, 1);
     var open = true;
-    if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+    if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
     try f.end();
     t.ui.addEvent(.{ .pointer_motion = pointer });
     f = try t.frame(400, 300, scale);
@@ -763,10 +763,10 @@ const InDialog = struct {
         const dialog = @import("dialog.zig");
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
-        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |_| {
+        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |dlg| {
             _ = try button(&f, @src(), target, "Save", .{});
             try tooltip(&f, @src(), target, "Save the file", .{});
-            try dialog.endDialog(&f);
+            try dlg.end();
         }
         try f.end();
         return f;
@@ -802,7 +802,7 @@ const WithPopup = struct {
         var f = try t.frame(400, 300, 1);
         _ = try button(&f, @src(), target, "Save", .{});
         try tooltip(&f, @src(), target, "Save the file", .{});
-        if (try popup.beginPopup(&f, @src(), &open, .{ .x = 250, .y = 150, .w = 10, .h = 10 }, 100, 60, .{})) |_| try popup.endPopup(&f);
+        if (try popup.beginPopup(&f, @src(), &open, .{ .x = 250, .y = 150, .w = 10, .h = 10 }, 100, 60, .{})) |pop| try pop.end();
         try f.end();
         return f;
     }
@@ -876,14 +876,14 @@ const LabelInDialog = struct {
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
         var open = true;
-        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |_| {
+        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |dlg| {
             _ = try f.interact(f.id(@src(), 0), target, .{ .click = true });
             const id = f.id(@src(), 0);
             try f.describe(.{ .id = id, .role = .label, .label = "5 min ago", .bounds = target });
             try tooltip(&f, @src(), target, "At 14:05", .{ .widget = id, .delay_ms = 0 });
             var up = cover;
-            if (try popup.beginPopup(&f, @src(), &up, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
-            try dialog.endDialog(&f);
+            if (try popup.beginPopup(&f, @src(), &up, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
+            try dlg.end();
         }
         try f.end();
         return f;

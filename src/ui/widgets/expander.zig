@@ -5,7 +5,7 @@
 //!
 //!     const e = try zui.widgets.beginExpander(f, @src(), header, "Advanced", &app.advanced, .{ .content_height = 80 });
 //!     if (e.content) |r| try buildAdvanced(f, r); // only while open
-//!     try zui.widgets.endExpander(f, e);
+//!     try e.end();
 //!     // what follows goes e.height below the header's top
 //!
 //!     var a = try zui.widgets.beginAccordion(f, @src(), rect, &app.sections, .{ .single = true });
@@ -52,6 +52,14 @@ pub const Options = struct {
 
 /// An expander being built (`beginExpander`); give it to `endExpander`.
 pub const Expander = struct {
+    /// Ends the expander: its content's clip, and the part not shown yet
+    /// kept from input.
+    pub fn end(v: Expander) error{OutOfMemory}!void {
+        return endExpander(v.f, v);
+    }
+
+    /// The frame it was begun in, for `end`.
+    f: *Ui.Frame,
     /// Where to build the content, at its full height (pixels); null
     /// while closed: build nothing.
     content: ?Rect,
@@ -78,14 +86,21 @@ pub fn beginExpander(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
 }
 
 /// Ends what `beginExpander` started (whether or not it's open).
-pub fn endExpander(f: *Ui.Frame, e: Expander) error{OutOfMemory}!void {
+fn endExpander(f: *Ui.Frame, e: Expander) error{OutOfMemory}!void {
     if (e.content == null) return;
-    try endReveal(f, .{ .id = e.id, .hidden = e.hidden, .regions_from = e.regions_from });
+    try endReveal(f, .{ .f = f, .id = e.id, .hidden = e.hidden, .regions_from = e.regions_from });
     f.endNode();
 }
 
 /// Content being revealed (`beginReveal`); give it to `endReveal`.
 pub const Reveal = struct {
+    /// Ends the reveal: the part not shown yet takes no input, nor Tab.
+    pub fn end(v: Reveal) error{OutOfMemory}!void {
+        return endReveal(v.f, v);
+    }
+
+    /// The frame it was begun in, for `end`.
+    f: *Ui.Frame,
     /// Whose reveal: its blocking region's id derives from it.
     id: Id,
     /// The part not shown yet (pixels); null once all shows.
@@ -100,7 +115,7 @@ pub const Reveal = struct {
 /// (an expander's header, an expander row). Returns the height shown.
 pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemory}!struct { Reveal, f32 } {
     const shown = @round(content.h * t);
-    var r: Reveal = .{ .id = id };
+    var r: Reveal = .{ .f = f, .id = id };
     if (f.input) |in| r.regions_from = in.next.items.len;
     if (shown < content.h) {
         try f.add(.{ .push_clip = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown } });
@@ -111,7 +126,7 @@ pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemor
 
 /// Ends what `beginReveal` started: the part not shown yet takes no
 /// input, nor Tab.
-pub fn endReveal(f: *Ui.Frame, r: Reveal) error{OutOfMemory}!void {
+fn endReveal(f: *Ui.Frame, r: Reveal) error{OutOfMemory}!void {
     const h = r.hidden orelse return;
     try f.add(.pop_clip);
     // Nor does Tab land on a control wholly in it; one shown again
@@ -159,7 +174,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
     const tx = rect.x + 2 * pad + box;
     try label.draw(f, .{ .x = tx, .y = rect.y, .w = @max(0, rect.x + rect.w - pad - tx), .h = rect.h }, title, .{});
 
-    var e: Expander = .{ .content = null, .height = rect.h, .toggled = toggled, .id = id };
+    var e: Expander = .{ .f = f, .content = null, .height = rect.h, .toggled = toggled, .id = id };
     if (!open.*) return e;
     const full = @max(0, @round(content_height * f.scale)); // NaN is 0
     const content: Rect = .{ .x = rect.x, .y = rect.y + rect.h, .w = rect.w, .h = full };
@@ -219,7 +234,7 @@ pub const Accordion = struct {
     }
 
     fn close(a: *Accordion) error{OutOfMemory}!void {
-        if (a.current) |e| try endExpander(a.f, e);
+        if (a.current) |e| try e.end();
         a.current = null;
     }
 };
@@ -300,7 +315,7 @@ const Scene = struct {
         s.e = try beginExpander(&s.f, @src(), head, "Advanced", &s.open, .{ .content_height = 100 });
         s.pressed = false;
         if (s.e.content) |r| s.pressed = try button.button(&s.f, @src(), .{ .x = r.x, .y = r.y + 70, .w = 80, .h = 24 }, "Reset", .{});
-        try endExpander(&s.f, s.e);
+        try s.e.end();
     }
 };
 
@@ -620,7 +635,7 @@ test "golden: an expander and an accordion, dark and light" {
             var f = try t.frame(240, 220, 1);
             const e = try beginExpander(&f, @src(), .{ .x = 8, .y = 8, .w = 224, .h = 28 }, "Advanced", &open, .{ .content_height = 28 });
             if (e.content) |r| try label.label(&f, .{ .x = r.x + 28, .y = r.y, .w = r.w - 28, .h = r.h }, "Shown while open", .{ .color = f.theme.colors.text_muted });
-            try endExpander(&f, e);
+            try e.end();
             var a = try beginAccordion(&f, @src(), .{ .x = 8, .y = 8 + e.height + 8, .w = 224, .h = 0 }, &sections, .{ .single = true });
             _ = try a.section("General", 28);
             if (try a.section("Fonts", 28)) |r| try label.label(&f, .{ .x = r.x + 28, .y = r.y, .w = r.w - 28, .h = r.h }, "Inter, 14 px", .{ .color = f.theme.colors.text_muted });

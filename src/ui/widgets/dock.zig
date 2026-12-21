@@ -11,7 +11,7 @@
 //!         if (eql(u8, id, "terminal")) try terminal(f, p.rect);
 //!         if (eql(u8, id, "problems")) try problems(f, p.rect);
 //!     }
-//!     try zui.widgets.endDock(f, &v);
+//!     try v.end();
 //!
 //! Each area is a strip of its panels' tabs (closable, reorderable,
 //! scrolling past its width) and a menu (the panels, Move to another
@@ -146,6 +146,11 @@ const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false };
 
 /// A dock being built: its center, then each area shown (`next`).
 pub const DockView = struct {
+    /// Ends the dock, after its areas.
+    pub fn end(v: *DockView) !void {
+        return endDock(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     d: *Dock,
@@ -356,7 +361,7 @@ fn sizeOf(size: f32, length: f32, scale: f32, opts: Options) f32 {
 }
 
 /// Ends the dock `beginDock` started, after its areas.
-pub fn endDock(f: *Ui.Frame, v: *DockView) !void {
+fn endDock(f: *Ui.Frame, v: *DockView) !void {
     while (try v.next()) |_| {}
     const st = v.st;
     if (st.hand == 0) {
@@ -685,7 +690,7 @@ const Scene = struct {
             const id = s.d.panels[p.panel].id;
             _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
-        try endDock(&s.f, &v);
+        try v.end();
         try s.f.end();
     }
 
@@ -1099,7 +1104,7 @@ test "golden: dock areas (bottom and left, a badge, the divider), dark, light an
         while (try v.next()) |p| {
             _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, s.d.panels[p.panel].id, .{ .key = p.panel });
         }
-        try endDock(&s.f, &v);
+        try v.end();
         const bm = try s.t.render(&s.f);
         defer testing.allocator.free(bm.pixels);
         try golden.expectMatches(bm, gname);

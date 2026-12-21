@@ -204,7 +204,8 @@ pub const App = struct {
         // in it (Catppuccin's crust on dark; on light a paler surface).
         const dark = f.theme.scheme == .dark;
         const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
-        const side = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
+        const sidebar = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
+        const side = sidebar.rect;
         // In it, one control a row; the three buttons share theirs.
         var cl: L.Layout = .init(f.arena);
         const controls = try cl.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
@@ -285,7 +286,7 @@ pub const App = struct {
         try w.label(f, cl.rect(ink_label), "Ink", .{});
         _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a), .name = "Green" }, .{ .color = .hex(0x3584e4), .name = "Blue" }, .{ .color = .hex(0xf6d32d), .name = "Yellow" } } });
         try w.tooltip(f, @src(), cl.rect(ink), "The ink's color: Escape in the picker puts it back", .{});
-        w.endPanel(f);
+        sidebar.end();
 
         // The main area: tabs over a panel, a margin around both.
         var ml: L.Layout = .init(f.arena);
@@ -296,7 +297,8 @@ pub const App = struct {
         // The tab shown controls the panel below: a tab panel, by its id.
         const shown_id = f.id(@src(), 0);
         _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings", "Code" }, &app.tab, .{ .label = "Views", .panel = shown_id });
-        const body = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
+        const shown_panel = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
+        const body = shown_panel.rect;
         const status = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
@@ -305,7 +307,7 @@ pub const App = struct {
             6 => try code(app, f, body),
             else => try preview(app, f, body, shown_id),
         };
-        w.endPanel(f);
+        shown_panel.end();
         try w.statusBar(f, l.rect(status_bar), &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
     }
 };
@@ -382,7 +384,7 @@ fn preferences(app: *App, f: *zui.Ui.Frame) !void {
             _ = try g.end();
         }
     }
-    try w.endPreferencesDialog(f, &d);
+    try d.end();
 }
 
 /// The Settings tab: rows opening the Preferences dialog and About, a
@@ -414,10 +416,10 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // message line, in words.
     var df = try w.beginField(f, @src(), dl.rect(due), "Due", .{ .hint = w.date_field_hint });
     _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 }, .field = &df });
-    try w.endField(f, df);
+    try df.end();
     const tf = try w.beginField(f, @src(), dl.rect(at), "Time", .{});
     _ = try w.timeField(f, @src(), tf.control, &app.at, .{ .label = "Time" });
-    try w.endField(f, tf);
+    try tf.end();
     // When the window opened, as a time label: "now", then "1 minute
     // ago" and on, its text changing only when it must; focused (Tab)
     // or hovered it shows the date and time in full.
@@ -731,7 +733,8 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     // The popup: built last of the main area, drawn above everything.
     // Its size is the outside: the items plus the popup's padding.
     const popup_pad = @round(f.theme.spacing.sm * s);
-    if (try w.beginPopup(f, @src(), &app.menu_open, l.rect(menu), @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
+    if (try w.beginPopup(f, @src(), &app.menu_open, l.rect(menu), @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |pop| {
+        const in = pop.rect;
         // Inside, its items one under the other.
         var il: L.Layout = .init(f.arena);
         const items = try il.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
@@ -742,7 +745,7 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
             app.picked = item;
             app.menu_open = false;
         };
-        try w.endPopup(f);
+        try pop.end();
     }
 
     return std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});

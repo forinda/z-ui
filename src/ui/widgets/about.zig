@@ -152,7 +152,8 @@ pub fn aboutDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     defer f.popId();
     const s = f.scale;
     const title = try std.fmt.allocPrint(f.arena, "About {s}", .{about.name});
-    const in = try dialog.beginDialog(f, @src(), open, @round(dialog_w * s), @round(dialog_h * s), .{ .label = title }) orelse return res;
+    const dlg = try dialog.beginDialog(f, @src(), open, @round(dialog_w * s), @round(dialog_h * s), .{ .label = title }) orelse return res;
+    const in = dlg.rect;
     const bar_h = common.controlHeight(f);
     const gap = @round(f.theme.spacing.md * s);
 
@@ -164,8 +165,8 @@ pub fn aboutDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
         const view: Rect = .{ .x = p.rect.x, .y = p.rect.y + gap, .w = p.rect.w, .h = @max(0, p.rect.h - gap) };
         try scrolled(f, st, page, view, !p.leaving, about, opts, &res);
     }
-    try navigation.endNavigationView(f, &nv);
-    try dialog.endDialog(f);
+    try nv.end();
+    try dlg.end();
     st.was_open = open.*;
     return res;
 }

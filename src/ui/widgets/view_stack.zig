@@ -12,7 +12,7 @@
 //!         if (eql(u8, p.name, "general")) try general(f, p.rect);
 //!         if (eql(u8, p.name, "fonts")) try fonts(f, p.rect);
 //!     }
-//!     try zui.widgets.endViewStack(f, &vs);
+//!     try vs.end();
 //!
 //! The app keeps which page is shown (a name) and builds only the pages
 //! `next` gives: the shown one, and while the stack changes page the one
@@ -75,6 +75,11 @@ pub const Built = struct {
 
 /// A stack being built: `next` gives its pages, `endViewStack` ends it.
 pub const ViewStack = struct {
+    /// Ends the stack, after its pages.
+    pub fn end(v: *ViewStack) error{OutOfMemory}!void {
+        return endViewStack(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     rect: Rect,
@@ -235,7 +240,7 @@ pub fn beginViewStack(f: *Ui.Frame, id: Id, rect: Rect, pages: []const Page, sho
 }
 
 /// Ends the stack `beginViewStack` started, after its pages.
-pub fn endViewStack(f: *Ui.Frame, s: *ViewStack) error{OutOfMemory}!void {
+fn endViewStack(f: *Ui.Frame, s: *ViewStack) error{OutOfMemory}!void {
     try s.close();
     if (s.from != null and s.opts.transition != .crossfade) try f.add(.pop_clip);
 }
@@ -314,7 +319,7 @@ const Scene = struct {
             const r: Rect = .{ .x = p.rect.x + 20, .y = p.rect.y + 20, .w = 80, .h = 24 };
             if (try button.button(&s.f, @src(), r, p.name, .{ .key = std.hash.Wyhash.hash(0, p.name) })) s.pressed = p.name;
         }
-        try endViewStack(&s.f, &vs);
+        try vs.end();
     }
 
     /// Clicks the middle of the `which`th node of `role`.
@@ -562,7 +567,7 @@ test "golden: a view stack with its switcher, dark and light" {
         _ = try viewSwitcher(&f, @src(), .{ .x = 8, .y = 8, .w = 224, .h = 28 }, &test_pages, &shown, .{ .stack = stack, .kind = if (k == 0) .tabs else .segmented });
         var vs = try beginViewStack(&f, stack, .{ .x = 8, .y = 44, .w = 224, .h = 68 }, &test_pages, shown, .{});
         while (try vs.next()) |p| try label.label(&f, .{ .x = p.rect.x, .y = p.rect.y, .w = p.rect.w, .h = 24 }, "Inter, 14 px", .{});
-        try endViewStack(&f, &vs);
+        try vs.end();
         const b = try t.render(&f);
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);

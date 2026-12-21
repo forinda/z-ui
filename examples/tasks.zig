@@ -1195,7 +1195,7 @@ pub const App = struct {
                 _ = try app.profileFields(f, .{ .x = body.x, .y = body.y, .w = body.w, .h = profileHeight(f) }, "Save Profile", false);
             }
         }
-        try w.endPreferencesDialog(f, &d);
+        try d.end();
     }
 };
 

@@ -266,11 +266,12 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const inner_h = height(f, opts);
 
     const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
-    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |inner| {
+    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |pop| {
+        const inner = pop.rect;
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
         if (try body(f, pid, inner, value, opts, true, &st.pick)) changed = true;
-        try popup.endPopup(f);
+        try pop.end();
     }
     f.popId();
     if (was_open and !st.open) {
@@ -410,7 +411,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     // the field takes it, inside the picker still.
     if (p.eye == null and f.input.?.focused == eyeId(pid)) f.focus(fieldId(pid));
     // Disabled: drawn dimmed, as a group at half opacity.
-    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
+    const dim: ?common.Fade = if (opts.disabled) try common.beginFade(f, rect, 0.5) else null;
     const before = value.*;
     var hsv = st.hsv;
     var a: u8 = if (opts.alpha) value.a else 255;
@@ -610,7 +611,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         f.endFocusGroup();
     }
     f.endNode();
-    try common.endFade(f, dim);
+    if (dim) |d| try d.end();
     return !std.meta.eql(before, value.*);
 }
 

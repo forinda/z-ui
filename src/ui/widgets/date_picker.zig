@@ -440,7 +440,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
     if (had_focus or (grab and !opts.disabled)) f.focus(current(st, gid));
 
     const m = metrics(f);
-    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
+    const dim: ?common.Fade = if (opts.disabled) try common.beginFade(f, rect, 0.5) else null;
     const c = f.theme.colors;
 
     // Laid out: a header row (two buttons, the month, two buttons) over
@@ -670,7 +670,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         f.endNode();
     }
     f.endNode();
-    try common.endFade(f, dim);
+    if (dim) |d| try d.end();
     out.changed = !eql(before, value.*);
     return out;
 }
@@ -896,12 +896,13 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     }
     const cw, const chh = calendarSize(f);
     const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
-    if (try popup.beginPopup(f, @src(), &st.open, rect, cw + pad2, chh + pad2, .{ .role = .dialog, .label = name })) |inner| {
+    if (try popup.beginPopup(f, @src(), &st.open, rect, cw + pad2, chh + pad2, .{ .role = .dialog, .label = name })) |pop| {
+        const inner = pop.rect;
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
         const b = try body(f, pid, inner, value, opts, true, grab);
         if (back) f.focus(current(try f.state(State, pid), gridId(pid)));
-        try popup.endPopup(f);
+        try pop.end();
         if (b.picked) {
             st.open = false;
             st.refocus = true;
@@ -1877,7 +1878,7 @@ fn inFieldFrame(t: *t_ui.TestUi, v: *?PlainDate, opts: Options) !struct { Ui.Fra
     var o = opts;
     o.field = &fld;
     const r = try dateField(&f, @src(), fld.control, v, o);
-    try field_mod.endField(&f, fld);
+    try fld.end();
     return .{ f, r };
 }
 
@@ -2140,7 +2141,7 @@ test "review of #588: a field with no hint has no message line: the reading is o
     var f = try t.frame(400, 420, 1);
     var fld = try field_mod.beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 60 }, "Due", .{});
     _ = try dateField(&f, @src(), fld.control, &v, .{ .label = "Due", .field = &fld });
-    try field_mod.endField(&f, fld);
+    try fld.end();
     try f.end();
     try testing.expect(nodeOf(&f, .label, "Wednesday 9 December 2026") == null);
     try testing.expectEqualStrings("Wednesday 9 December 2026", nodeOf(&f, .text_input, "Due").?.description);

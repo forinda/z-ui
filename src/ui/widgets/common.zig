@@ -161,21 +161,27 @@ pub fn appear(f: *Ui.Frame, key: Id) error{OutOfMemory}!f32 {
     };
 }
 
-/// Draws what comes until `endFade` at opacity `t` (0..1), within
+/// Draws what comes until its `end` at opacity `t` (0..1), within
 /// `area`: a group (`push_group`) while `t` is short of 1, nothing at 1,
-/// so a settled widget draws as it would without it. Returns whether
-/// `endFade` is due.
-pub fn beginFade(f: *Ui.Frame, area: Rect, t: f32) error{OutOfMemory}!bool {
-    if (t >= 1) return false;
+/// so a settled widget draws as it would without it.
+pub fn beginFade(f: *Ui.Frame, area: Rect, t: f32) error{OutOfMemory}!Fade {
+    if (t >= 1) return .{ .f = f, .began = false };
     const k = if (t > 0) t else 0;
     try f.add(.{ .push_group = .{ .bounds = area, .opacity = @intFromFloat(@round(255 * k)) } });
-    return true;
+    return .{ .f = f, .began = true };
 }
 
-/// Ends what `beginFade` started, when it returned true.
-pub fn endFade(f: *Ui.Frame, began: bool) error{OutOfMemory}!void {
-    if (began) try f.add(.pop_group);
-}
+/// A fade `beginFade` started.
+pub const Fade = struct {
+    f: *Ui.Frame,
+    /// Whether a group was pushed (`t` short of 1).
+    began: bool,
+
+    /// Ends the fade.
+    pub fn end(d: Fade) error{OutOfMemory}!void {
+        if (d.began) try d.f.add(.pop_group);
+    }
+};
 
 /// `r` grown by `d` on every side: a shadow's reach.
 pub fn grow(r: Rect, d: f32) Rect {

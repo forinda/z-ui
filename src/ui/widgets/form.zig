@@ -956,7 +956,7 @@ pub fn Form(comptime T: type) type {
                 control = r.id;
                 break;
             };
-            try field_mod.endField(f, fld.field);
+            try fld.field.end();
             try form.asyncField(f, fld.path, control, fld.field.state);
             // Nothing built: no field (its path still counts).
             const invalid = own_invalid orelse return;

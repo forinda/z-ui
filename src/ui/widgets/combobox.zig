@@ -536,10 +536,11 @@ const Builder = struct {
         const row_h = common.controlHeight(f);
         const pad = @round(f.theme.spacing.sm * s);
         const shown: f32 = @floatFromInt(@max(1, @min(b.opts.rows, b.matches.len)));
-        const inner = (try popup.beginPopup(f, @src(), &st.open, rect, rect.w, shown * row_h + 2 * pad, .{})) orelse {
+        const pop = (try popup.beginPopup(f, @src(), &st.open, rect, rect.w, shown * row_h + 2 * pad, .{})) orelse {
             st.active = null;
             return;
         };
+        const inner = pop.rect;
         var sel = st.active orelse 0;
         var l = try list.beginList(f, @src(), inner, b.matches.len, &sel, .{ .label = b.opts.label, .row_h = row_h / s, .focusable = false, .none_selected = st.active == null });
         const pad_x = @round(f.theme.spacing.md * s);
@@ -566,7 +567,7 @@ const Builder = struct {
             st.active = k;
             try b.pick(b.matches[k], pressAt(f, l.id));
         };
-        try popup.endPopup(f);
+        try pop.end();
     }
 };
 

@@ -41,9 +41,10 @@ const State = struct {
 
 /// Starts a dialog `w` × `h` pixels in the middle of `Frame.content`,
 /// over the window dimmed, when `open`; returns the rectangle for its
-/// content (below its title), or null when closed. Escape closes it
-/// (`open` false). Build its content, then call `endDialog`.
-pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, w: f32, h: f32, opts: Options) (error{OutOfMemory} || Store.Error)!?Rect {
+/// content (below its title) in a `DialogView`, or null when closed.
+/// Escape closes it (`open` false). Build its content, then call its
+/// `end`.
+pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, w: f32, h: f32, opts: Options) (error{OutOfMemory} || Store.Error)!?DialogView {
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     if (!open.*) {
@@ -83,8 +84,21 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
         try label.draw(f, .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = th }, opts.title, .{});
         top += th + @round(f.theme.spacing.sm * s);
     }
-    return .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = @max(0, panel.y + panel.h - pad - top) };
+    return .{ .f = f, .rect = .{ .x = panel.x + pad, .y = top, .w = @max(0, panel.w - 2 * pad), .h = @max(0, panel.y + panel.h - pad - top) } };
 }
+
+/// A dialog `beginDialog` started.
+pub const DialogView = struct {
+    f: *Ui.Frame,
+    /// The room for its content, below its title (pixels).
+    rect: Rect,
+
+    /// Ends the dialog. Escape closes it here, after its content: a
+    /// popup or a dialog in it takes the Escape first.
+    pub fn end(d: DialogView) error{OutOfMemory}!void {
+        return endDialog(d.f);
+    }
+};
 
 /// Whether the innermost dialog being built is on top: its backdrop
 /// the topmost trap, so Escape and the keys are its.
@@ -95,7 +109,7 @@ pub fn onTop(f: *Ui.Frame) bool {
 
 /// Ends the dialog `beginDialog` started. Escape closes it here, after
 /// its content: a popup or a dialog in it takes the Escape first.
-pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
+fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an endDialog without beginDialog
     f.popId();
     // Escape is the dialog's on top (its backdrop the topmost trap), when
@@ -149,10 +163,11 @@ const App = struct {
     ok: usize = 0,
     fn build(app: *App, f: *Ui.Frame) !void {
         if (try button(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, "Beneath", .{})) app.beneath += 1;
-        if (try beginDialog(f, @src(), &app.open, panel_w, panel_h, .{ .title = "Rename" })) |in| {
+        if (try beginDialog(f, @src(), &app.open, panel_w, panel_h, .{ .title = "Rename" })) |dlg| {
+            const in = dlg.rect;
             if (try button(f, @src(), .{ .x = in.x, .y = in.y + in.h - 30, .w = 60, .h = 30 }, "OK", .{})) app.ok += 1;
             _ = try button(f, @src(), .{ .x = in.x + 70, .y = in.y + in.h - 30, .w = 60, .h = 30 }, "Cancel", .{});
-            try endDialog(f);
+            try dlg.end();
         }
         try f.end();
     }
@@ -227,11 +242,10 @@ test "Escape closes a popup in the dialog first, then the dialog" {
         open: bool = true,
         menu: bool = true,
         fn build(m: *@This(), f: *Ui.Frame) !void {
-            if (try beginDialog(f, @src(), &m.open, panel_w, panel_h, .{ .title = "Rename" })) |in| {
-                if (try @import("popup.zig").beginPopup(f, @src(), &m.menu, in, 50, 50, .{ .label = "Choices" })) |_| {
-                    try @import("popup.zig").endPopup(f);
-                }
-                try endDialog(f);
+            if (try beginDialog(f, @src(), &m.open, panel_w, panel_h, .{ .title = "Rename" })) |dlg| {
+                const in = dlg.rect;
+                if (try @import("popup.zig").beginPopup(f, @src(), &m.menu, in, 50, 50, .{ .label = "Choices" })) |pop| try pop.end();
+                try dlg.end();
             }
             try f.end();
         }
@@ -263,10 +277,10 @@ test "Escape closes the innermost dialog only, and a popup over a dialog before 
         menu: bool = false,
         fn build(m: *@This(), f: *Ui.Frame) !void {
             // A popup opened beneath, before the dialog: drawn over it.
-            if (try popup.beginPopup(f, @src(), &m.menu, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, 50, 50, .{ .label = "Beneath" })) |_| try popup.endPopup(f);
-            if (try beginDialog(f, @src(), &m.outer, 300, 200, .{ .title = "Outer" })) |_| {
-                if (try beginDialog(f, @src(), &m.inner, panel_w, panel_h, .{ .title = "Inner" })) |_| try endDialog(f);
-                try endDialog(f);
+            if (try popup.beginPopup(f, @src(), &m.menu, .{ .x = 0, .y = 0, .w = 10, .h = 10 }, 50, 50, .{ .label = "Beneath" })) |pop| try pop.end();
+            if (try beginDialog(f, @src(), &m.outer, 300, 200, .{ .title = "Outer" })) |dlg| {
+                if (try beginDialog(f, @src(), &m.inner, panel_w, panel_h, .{ .title = "Inner" })) |inner| try inner.end();
+                try dlg.end();
             }
             try f.end();
         }
@@ -301,9 +315,10 @@ test "dialogs built by one call in a loop keep their content apart" {
     defer t.deinit();
     var open = [_]bool{ true, true };
     var f = try t.frame(400, 300, 1);
-    for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k, .title = "Same" })) |in| {
+    for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k, .title = "Same" })) |dlg| {
+        const in = dlg.rect;
         _ = try button(&f, @src(), in, "OK", .{});
-        try endDialog(&f);
+        try dlg.end();
     };
     try f.end();
     var ids: [2]@import("../core/id.zig").Id = undefined;
@@ -324,7 +339,7 @@ test "of two dialogs side by side, Escape closes the one on top" {
     for (0..3) |frame_n| {
         if (frame_n == 2) t_ui.key(&t.ui, .escape);
         var f = try t.frame(400, 300, 1);
-        for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k })) |_| try endDialog(&f);
+        for (&open, 0..) |*o, k| if (try beginDialog(&f, @src(), o, panel_w, panel_h, .{ .key = k })) |dlg| try dlg.end();
         try f.end();
     }
     try testing.expect(open[0]);
@@ -335,13 +350,15 @@ const Nested = struct {
     outer: bool = true,
     inner: bool = true,
     fn build(n: *Nested, f: *Ui.Frame) !void {
-        if (try beginDialog(f, @src(), &n.outer, 300, 200, .{ .title = "Outer" })) |in| {
+        if (try beginDialog(f, @src(), &n.outer, 300, 200, .{ .title = "Outer" })) |dlg| {
+            const in = dlg.rect;
             _ = try button(f, @src(), .{ .x = in.x, .y = in.y, .w = 60, .h = 30 }, "Outer button", .{});
-            if (try beginDialog(f, @src(), &n.inner, panel_w, panel_h, .{ .title = "Inner" })) |in2| {
+            if (try beginDialog(f, @src(), &n.inner, panel_w, panel_h, .{ .title = "Inner" })) |inner| {
+                const in2 = inner.rect;
                 _ = try button(f, @src(), .{ .x = in2.x, .y = in2.y, .w = 60, .h = 30 }, "Inner button", .{});
-                try endDialog(f);
+                try inner.end();
             }
-            try endDialog(f);
+            try dlg.end();
         }
         try f.end();
     }

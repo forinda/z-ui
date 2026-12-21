@@ -9,7 +9,7 @@
 //!             if (eql(u8, p.name, "general")) try general(f, p.rect, &app.prefs); // a row: try app.prefs.push(f, "advanced", "Advanced")
 //!             if (eql(u8, p.name, "advanced")) try advanced(f, p.rect);
 //!         }
-//!         try zui.widgets.endPreferencesDialog(f, d);
+//!         try d.end();
 //!     }
 //!
 //! A modal dialog within the window, its title at the top. On the left a
@@ -166,6 +166,11 @@ const Haystack = struct {
 
 /// A preferences dialog being built: `next` gives its pages.
 pub const PreferencesDialog = struct {
+    /// Ends the dialog, after its page.
+    pub fn end(v: *PreferencesDialog) !void {
+        return endPreferencesDialog(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     gpa: std.mem.Allocator,
@@ -174,6 +179,8 @@ pub const PreferencesDialog = struct {
     opts: Options,
     /// The dialog's inside (below its title).
     inside: Rect,
+    /// The dialog it is in, ended by `end`.
+    dialog: dialog.DialogView,
     view: navigation.NavigationView,
     /// The first node of the page shown, once `next` gave it.
     page_nodes: ?usize = null,
@@ -222,10 +229,11 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
     const margin = 2 * @round(f.theme.spacing.xl * s);
     const dw = @round(@min(dialog_w * s, @max(0, f.width - margin)));
     const dh = @round(@min(dialog_h * s, @max(0, f.height - margin)));
-    const in = try dialog.beginDialog(f, @src(), open, dw, dh, .{ .title = opts.title }) orelse {
+    const dlg = try dialog.beginDialog(f, @src(), open, dw, dh, .{ .title = opts.title }) orelse {
         f.popId();
         return null;
     };
+    const in = dlg.rect;
     const narrow = in.w / s < narrow_width;
     if (prefs.nav.len == 0) {
         prefs.narrow = narrow;
@@ -233,7 +241,7 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
     } else if (narrow != prefs.narrow) {
         fold(prefs, pages, narrow);
     }
-    var d: PreferencesDialog = .{ .f = f, .id = id, .gpa = gpa, .prefs = prefs, .pages = pages, .opts = opts, .inside = in, .view = undefined, .opts_open = open };
+    var d: PreferencesDialog = .{ .f = f, .id = id, .gpa = gpa, .prefs = prefs, .pages = pages, .opts = opts, .inside = in, .dialog = dlg, .view = undefined, .opts_open = open };
     var body = in;
     if (!narrow) {
         const side = @round(@min(sidebar_w * s, in.w * 0.4));
@@ -342,8 +350,8 @@ fn isControl(r: Role) bool {
 
 /// Ends the dialog `beginPreferencesDialog` started: its close button,
 /// then the row a search picked focused once its page holds it.
-pub fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
-    try navigation.endNavigationView(f, &d.view);
+fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
+    try d.view.end();
     const prefs = d.prefs;
     if (d.seeking()) |row| {
         // The row's control: named by the title, as its label and its
@@ -378,7 +386,7 @@ pub fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
     const th = common.controlHeight(f);
     const y = in.y - th - @round(f.theme.spacing.sm * f.scale);
     if (try button.iconButton(f, @src(), .{ .x = in.x + in.w - th, .y = y, .w = th, .h = th }, lucide.x, "Close", .{ .variant = .flat })) d.opts_open.* = false;
-    try dialog.endDialog(f);
+    try d.dialog.end();
     f.popId();
 }
 
@@ -458,7 +466,7 @@ const Scene = struct {
                     _ = try g.end();
                 }
             }
-            try endPreferencesDialog(f, &d);
+            try d.end();
         }
         if (!s.rendering) try f.end();
     }

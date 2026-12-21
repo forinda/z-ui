@@ -6610,7 +6610,7 @@ test "#392: Ui.run: a menu on a popup surface of its own, drawn there with its s
         fn build(app: *@This(), fr: *Ui.Frame) !void {
             try fr.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
             try testing.expect(fr.popup_native);
-            if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |_| try widgets.endPopup(fr);
+            if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |pop| try pop.end();
             // Placed: this frame shows it; then the user clicks another app.
             for (fr.popup_places) |p| if (p.box != null and !app.shown) {
                 app.shown = true;

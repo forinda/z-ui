@@ -382,7 +382,7 @@ pub const Group = struct {
         g.in_expander = false;
         const sub = g.sub orelse return;
         g.sub = null;
-        try expander.endReveal(g.f, sub.reveal);
+        try sub.reveal.end();
         g.f.endNode();
         // As far as it shows; the last row's fill rounds only when the
         // last row shows whole.

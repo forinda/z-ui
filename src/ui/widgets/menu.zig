@@ -190,11 +190,12 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     const w = @max(o.min_w, width(f, items) + 2 * pad);
     const value = if (st.highlight) |k| try std.fmt.allocPrint(f.arena, "{d}", .{k}) else "";
     try f.pushId(id);
-    const in = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value }) orelse {
+    const pop = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value }) orelse {
         f.popId();
         try close(f, id, st, o);
         return .{};
     };
+    const in = pop.rect;
     // Taller than the room it got: its items scroll in `in`.
     const scroll_id = Id.of(id, @src(), 0);
     const sc = try f.state(Scroll, scroll_id);
@@ -286,7 +287,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         try sc.end(f);
         try sc.bars(f, scroll_id, bounds, f.theme.scrollbar());
     }
-    try popup.endPopup(f);
+    try pop.end();
     f.popId();
     if (enter) if (enter_at) |k| if (k < items.len and !items[k].disabled and !items[k].separator) {
         res.chosen = k;
@@ -953,7 +954,7 @@ test "a dialog over a context menu's area keeps its right clicks; a button benea
         fn build(app: *@This(), f: *Ui.Frame) !?usize {
             _ = try button(f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 30 }, "Beneath", .{});
             const r = try contextMenu(f, @src(), whole, &edit, .{ .label = "Edit" });
-            if (try dialog.beginDialog(f, @src(), &app.open, 200, 120, .{ .title = "Rename" })) |_| try dialog.endDialog(f);
+            if (try dialog.beginDialog(f, @src(), &app.open, 200, 120, .{ .title = "Rename" })) |dlg| try dlg.end();
             try f.end();
             return if (r) |p| p.item else null;
         }
@@ -1832,9 +1833,10 @@ test "with a modal dialog up, the menu bar's keys and the Menu key open nothing 
             _ = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, &mnemonic_menus, .{});
             _ = try contextMenu(f, @src(), whole, &edit, .{ .label = "Ctx" });
             const dialog = @import("dialog.zig");
-            if (try dialog.beginDialog(f, @src(), &open, 200, 120, .{ .title = "Rename" })) |r| {
+            if (try dialog.beginDialog(f, @src(), &open, 200, 120, .{ .title = "Rename" })) |dlg| {
+                const r = dlg.rect;
                 _ = try @import("button.zig").button(f, @src(), .{ .x = r.x, .y = r.y, .w = 60, .h = 30 }, "OK", .{});
-                try dialog.endDialog(f);
+                try dlg.end();
             }
             try f.end();
         }

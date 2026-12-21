@@ -107,10 +107,11 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     const w = @min(opts.width * s, @max(0, f.width - 4 * gap));
     const h = 2 * pad + field_h + gap + @as(f32, @floatFromInt(shown_rows)) * row_h;
     const anchor: Rect = .{ .x = @round((f.width - w) / 2), .y = @round(f.height / 8), .w = w, .h = 0 };
-    const in = try popup.beginPopup(f, @src(), open, anchor, w, h, .{ .label = opts.label }) orelse {
+    const pop = try popup.beginPopup(f, @src(), open, anchor, w, h, .{ .label = opts.label }) orelse {
         st.close(f);
         return null;
     };
+    const in = pop.rect;
 
     // Up, Down and the pages typed in the field move the selection.
     var move: isize = 0;
@@ -171,7 +172,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         if (res.activated) |k| chosen = matches[k];
     }
     if (opts.highlighted) |out| out.* = if (matches.len > 0) matches[st.selected] else null;
-    try popup.endPopup(f);
+    try pop.end();
 
     if (chosen) |k| {
         open.* = false;

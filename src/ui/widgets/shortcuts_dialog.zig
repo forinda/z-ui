@@ -88,7 +88,8 @@ pub fn shortcutsDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, o
     const margin = 2 * @round(f.theme.spacing.xl * s);
     const dw = @round(@min(dialog_w * s, @max(0, f.width - margin)));
     const dh = @round(@min(dialog_h * s, @max(0, f.height - margin)));
-    const in = try dialog.beginDialog(f, @src(), open, dw, dh, .{ .title = opts.title }) orelse return;
+    const dlg = try dialog.beginDialog(f, @src(), open, dw, dh, .{ .title = opts.title }) orelse return;
+    const in = dlg.rect;
     const row_h = common.controlHeight(f);
     const gap = @round(f.theme.spacing.md * s);
 
@@ -156,7 +157,7 @@ pub fn shortcutsDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, o
     try sc.end(f);
     st.content_h = y + @as(f32, @floatCast(sc.y)) - view.y;
     try sc.bars(f, sid, bounds, f.theme.scrollbar());
-    try dialog.endDialog(f);
+    try dlg.end();
 }
 
 const testing = std.testing;
