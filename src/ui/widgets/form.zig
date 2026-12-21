@@ -1150,7 +1150,7 @@ pub fn Form(comptime T: type) type {
             } else false;
             if (!later) return false;
             for (f.events, 0..) |e, n| {
-                if (e != .key or !e.key.pressed or e.key.repeat or e.key.key != .enter) continue;
+                if (e != .key or !e.key.pressed or e.key.repeat or e.key.sym != .enter) continue;
                 const m = e.key.mods;
                 if (m.ctrl or m.alt or m.super or m.shift) continue;
                 const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
@@ -3125,7 +3125,7 @@ test "#531: Enter means Next on a step that isn't the last; not from a text area
     // Ctrl+Enter isn't Enter.
     s.click(findNode(&s.f, .text_input, "Email").?.bounds);
     try s.frame();
-    s.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
     s.enter = true;
     try s.frame();
     try testing.expect(!s.entered);

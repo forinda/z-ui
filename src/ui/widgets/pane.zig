@@ -84,7 +84,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        want = switch (e.key.key) {
+        want = switch (e.key.sym) {
             .right, .down => within(want, lo, hi) + step,
             .left, .up => within(want, lo, hi) - step,
             .home => lo,
@@ -212,7 +212,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, did, i)) {
             const m = e.key.mods;
             if (m.ctrl or m.alt or m.super) continue;
-            switch (e.key.key) {
+            switch (e.key.sym) {
                 .right, .down => want = within(want orelse lay.px[k], lo, hi) + step,
                 .left, .up => want = within(want orelse lay.px[k], lo, hi) - step,
                 .home => want = lo,

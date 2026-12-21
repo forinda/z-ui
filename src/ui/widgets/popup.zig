@@ -145,7 +145,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     for (f.events) |e| switch (e) {
         // The innermost popup takes Escape: a menu with a submenu open
         // stays.
-        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0 and !f.escape_taken) {
+        .key => |k| if (k.pressed and k.sym == .escape and st.nested_len == 0 and !f.escape_taken) {
             open.* = false;
             f.escape_taken = true;
         },

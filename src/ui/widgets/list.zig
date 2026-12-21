@@ -298,7 +298,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
         const s = selected.*;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down => selected.* = @min(s + 1, count - 1),
             .up => selected.* = s -| 1,
             .page_down => selected.* = s + @min(page, count - 1 - s),
@@ -320,7 +320,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         moved = true;
         // A move without Shift starts the range over; Enter and the
         // tree's keys leave it.
-        const moves = switch (e.key.key) {
+        const moves = switch (e.key.sym) {
             .enter, .right, .left => false,
             else => true,
         };
@@ -685,7 +685,7 @@ test "held Enter activates once; Right and Left do nothing in a plain list" {
     try x.frame(100, .{});
     t_ui.key(&x.t.ui, .tab);
     try x.frame(100, .{});
-    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    x.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .repeat = true } });
     try x.frame(100, .{});
     try testing.expectEqual(null, x.result.activated);
     // Scrolled away from the selection: Right and Left leave the view be.

@@ -123,7 +123,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
         f.redraw_in = @min(f.redraw_in orelse left, left);
         k += 1;
     }
-    if (list.len > 0 and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+    if (list.len > 0 and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) {
         list.remove(list.len - 1);
         f.escape_taken = true;
         break;

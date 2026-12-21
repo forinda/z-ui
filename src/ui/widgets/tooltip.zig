@@ -146,7 +146,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         }
     }
     if (st.dismissed == null and (over or keyed)) for (f.events, 0..) |e, i| {
-        if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
+        if (e != .key or !e.key.pressed or e.key.sym != .escape or e.key.repeat) continue;
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super or m.shift) continue;
         // The key went to the widget (focused), or to none in the test
@@ -932,7 +932,7 @@ const Later = struct {
     fn field(f: *Ui.Frame) !void {
         const id = f.id(@src(), 0);
         _ = try f.interact(id, field_rect, .{ .click = true, .focus = true });
-        for (f.events, 0..) |e, i| if (e == .key and e.key.pressed and e.key.key == .escape and i < f.targets.len and f.targets[i] == id and !f.escape_taken) {
+        for (f.events, 0..) |e, i| if (e == .key and e.key.pressed and e.key.sym == .escape and i < f.targets.len and f.targets[i] == id and !f.escape_taken) {
             f.escape_taken = true;
             got += 1;
         };

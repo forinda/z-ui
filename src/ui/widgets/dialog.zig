@@ -101,7 +101,7 @@ pub fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     // Escape is the dialog's on top (its backdrop the topmost trap), when
     // no popup over it took it.
     if (!f.escape_taken and f.input.?.topTrap() == st.id) for (f.events) |e| {
-        if (e == .key and e.key.pressed and e.key.key == .escape) {
+        if (e == .key and e.key.pressed and e.key.sym == .escape) {
             st.open.* = false;
             f.escape_taken = true;
         }

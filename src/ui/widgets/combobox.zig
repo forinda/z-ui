@@ -478,7 +478,7 @@ const Builder = struct {
         if (m.ctrl or m.super) return;
         const count = b.matches.len;
         const page = @max(1, b.opts.rows);
-        switch (k.key) {
+        switch (k.sym) {
             .down => if (m.alt) {
                 st.open = true;
             } else if (!st.open) {

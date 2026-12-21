@@ -93,7 +93,7 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
             // Sent to a member: a frame built by hand has no targets.
             const from = if (f.targets.len == f.events.len) f.targets[k] else in.focused;
             if (from == .none or from != in.focused) continue;
-            const to = step(in.neighbours(id), e.key.key, opts) orelse continue;
+            const to = step(in.neighbours(id), e.key.sym, opts) orelse continue;
             if (to == from) continue;
             f.focusAfter(to, k);
             in.focus_by_key = true;

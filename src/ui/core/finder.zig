@@ -183,8 +183,8 @@ pub fn hover(w: *Window, n: Node) void {
 
 /// `k` pressed (and released) with `mods`, to whatever has the keys.
 pub fn press(w: *Window, k: Key, mods: Mods) void {
-    w.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } });
-    w.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = false } });
+    w.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = false } });
 }
 
 /// `s` typed, to whatever has the keys.

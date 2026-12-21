@@ -4044,12 +4044,12 @@ test "typing and arrows send TextChanged and TextCaretMoved, by characters" {
                     app.w.inject(.{ .text = .init("Zoë") });
                 },
                 3 => {
-                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
-                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = false } });
+                    app.w.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = false } });
                 },
                 5 => {
-                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = true } });
-                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = false } });
+                    app.w.inject(.{ .key = .{ .sym = .backspace, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .sym = .backspace, .code = 0, .pressed = false } });
                 },
                 else => {},
             }
@@ -4426,8 +4426,8 @@ test "#427: a combobox's active option takes the focus event; hiding the list gi
         text: std.ArrayList(u8) = .empty,
         frames: u32 = 0,
         fn press(app: *@This(), k: @import("../key.zig").Key) void {
-            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
-            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+            app.w.inject(.{ .key = .{ .sym = k, .code = 0, .pressed = true } });
+            app.w.inject(.{ .key = .{ .sym = k, .code = 0, .pressed = false } });
         }
         fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
             const opts = [_][]const u8{ "Kenya", "Uganda" };

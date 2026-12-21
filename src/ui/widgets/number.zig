@@ -144,7 +144,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 fn firstEdit(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
     for (f.events, 0..) |e, n| switch (e) {
         .text, .preedit, .paste => if (common.sentTo(f, n, tid, i)) return n,
-        .key => |k| if (k.pressed and k.key != .up and k.key != .down and k.key != .tab and common.sentTo(f, n, tid, i)) return n,
+        .key => |k| if (k.pressed and k.sym != .up and k.sym != .down and k.sym != .tab and common.sentTo(f, n, tid, i)) return n,
         else => {},
     };
     return f.events.len;
@@ -161,9 +161,9 @@ fn stepAll(f: *const Ui.Frame, st: *State, tid: Id, i: Interaction, value: *f64,
         var dir: f64 = 0;
         switch (e) {
             .key => |k| if (k.pressed and !k.mods.ctrl and !k.mods.alt and !k.mods.super and common.sentTo(f, n, tid, i)) {
-                if (k.key == .tab) away = true;
-                if (k.key == .up) dir = 1;
-                if (k.key == .down) dir = -1;
+                if (k.sym == .tab) away = true;
+                if (k.sym == .up) dir = 1;
+                if (k.sym == .down) dir = -1;
             },
             .pointer_button => |b| if (b.pressed and b.button == .left and n < f.targets.len and f.targets[n] != tid) {
                 away = true;

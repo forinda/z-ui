@@ -363,7 +363,7 @@ pub fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
     // sub-page, then the search cleared, wherever the focus is; else
     // `endDialog` closes it.
     if (!f.escape_taken and dialog.onTop(f)) for (f.events) |e| {
-        if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
+        if (e != .key or !e.key.pressed or e.key.sym != .escape or e.key.repeat) continue;
         if (prefs.nav.len > 1) {
             prefs.nav.pop();
         } else if (prefs.query.items.len > 0) {

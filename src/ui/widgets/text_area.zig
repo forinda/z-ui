@@ -1119,8 +1119,8 @@ const Editor = struct {
         const m = k.mods;
         const st = ed.st;
         // Several carets: Ctrl+Alt+Up/Down add one, Escape leaves one.
-        if (m.ctrl and m.alt and !m.shift and !m.super and (k.key == .up or k.key == .down)) return ed.addRow(k.key == .down);
-        if (k.key == .escape and st.more_n > 0 and !ed.f.escape_taken and !m.ctrl and !m.alt and !m.shift and !m.super) {
+        if (m.ctrl and m.alt and !m.shift and !m.super and (k.sym == .up or k.sym == .down)) return ed.addRow(k.sym == .down);
+        if (k.sym == .escape and st.more_n > 0 and !ed.f.escape_taken and !m.ctrl and !m.alt and !m.shift and !m.super) {
             st.more_n = 0;
             ed.f.escape_taken = true;
             return;
@@ -1129,7 +1129,7 @@ const Editor = struct {
         const t = ed.text.items;
         const has_sel = ed.anySelected();
         const editable = !ed.opts.read_only;
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right, .up, .down, .page_up, .page_down, .home, .end => {
                 if (st.more_n == 0) return ed.moveKey(k);
                 // Each caret moves on its own; those that meet merge.
@@ -1149,8 +1149,8 @@ const Editor = struct {
         // Kept by Up, Down, Page Up and Page Down only.
         st.goal_x = null;
         for (st.more[0..st.more_n]) |*c| c.goal_x = null;
-        switch (k.key) {
-            .backspace, .delete => if (editable) try ed.erase(k.key == .backspace, m.ctrl),
+        switch (k.sym) {
+            .backspace, .delete => if (editable) try ed.erase(k.sym == .backspace, m.ctrl),
             .enter => if (m.ctrl) {
                 ed.result.submitted = true;
             } else if (editable and try ed.insert("\n")) {
@@ -1166,7 +1166,7 @@ const Editor = struct {
             // Asked of the caller, who owns the folds.
             .bracket_left, .bracket_right => if (m.ctrl and m.shift) {
                 const l = try ed.lines();
-                try ed.toggles.append(ed.f.arena, .{ .line = l.lines[l.lineOf(.{ .at = st.caret, .up = st.upstream })].para, .fold = k.key == .bracket_left });
+                try ed.toggles.append(ed.f.arena, .{ .line = l.lines[l.lineOf(.{ .at = st.caret, .up = st.upstream })].para, .fold = k.sym == .bracket_left });
             },
             .c => if (m.ctrl and has_sel) {
                 _ = try ed.f.copy(try ed.selectedAll());
@@ -1192,9 +1192,9 @@ const Editor = struct {
         const st = ed.st;
         const goal = st.goal_x;
         st.goal_x = null; // kept by Up, Down, Page Up and Page Down only
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right => {
-                const left = k.key == .left;
+                const left = k.sym == .left;
                 if (st.caret != st.anchor and !m.shift) {
                     try ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
@@ -1209,7 +1209,7 @@ const Editor = struct {
                 st.goal_x = goal;
                 const l = try ed.lines();
                 const page: isize = @max(1, @as(isize, @intFromFloat(@floor(ed.view_h / l.line_h))));
-                const by: isize = switch (k.key) {
+                const by: isize = switch (k.sym) {
                     .up => -1,
                     .down => 1,
                     .page_up => -page,
@@ -1218,10 +1218,10 @@ const Editor = struct {
                 try ed.vertical(by, m.shift);
             },
             .home, .end => {
-                const to: Place = if (m.ctrl) .{ .at = if (k.key == .home) 0 else t.len } else blk: {
+                const to: Place = if (m.ctrl) .{ .at = if (k.sym == .home) 0 else t.len } else blk: {
                     const l = try ed.lines();
                     const line = l.lineOf(.{ .at = st.caret, .up = st.upstream });
-                    break :blk if (k.key == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
+                    break :blk if (k.sym == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
                 };
                 try ed.moveTo(to, m.shift);
             },

@@ -310,7 +310,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and common.sentTo(f, n, id, i)) {
             const mods = e.key.mods;
             if (mods.ctrl or mods.alt or mods.super) continue;
-            if (e.key.key == .space or e.key.key == .enter) try clicks.append(f.arena, .{ .line = click.line, .on = click.on, .at = n });
+            if (e.key.sym == .space or e.key.sym == .enter) try clicks.append(f.arena, .{ .line = click.line, .on = click.on, .at = n });
         };
     }
     if (group) f.endFocusGroup();

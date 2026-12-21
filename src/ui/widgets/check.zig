@@ -432,7 +432,7 @@ test "Space held down flips a checkbox once, not on every repeat" {
     f = try t.frame(200, 100, 1);
     _ = try tick(&f, "A", &on, .{});
     for (0..3) |k| {
-        t.ui.addEvent(.{ .key = .{ .key = .space, .code = 0, .pressed = true, .repeat = k > 0 } });
+        t.ui.addEvent(.{ .key = .{ .sym = .space, .code = 0, .pressed = true, .repeat = k > 0 } });
         f = try t.frame(200, 100, 1);
         _ = try tick(&f, "A", &on, .{});
         try testing.expect(on);

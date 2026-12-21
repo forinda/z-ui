@@ -348,7 +348,7 @@ fn nameOf(opts: Options) []const u8 {
 
 /// Whether Escape was pressed this frame.
 fn escaped(f: *const Ui.Frame) bool {
-    for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) return true;
+    for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) return true;
     return false;
 }
 
@@ -659,7 +659,7 @@ fn lastPointer(f: *const Ui.Frame) usize {
 /// Space), the last one.
 fn lastEventFor(f: *const Ui.Frame, id: Id, i: Interaction) usize {
     var at: usize = lastPointer(f);
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.key == .space and common.sentTo(f, n, id, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.sym == .space and common.sentTo(f, n, id, i)) {
         at = n;
     };
     return at;
@@ -668,7 +668,7 @@ fn lastEventFor(f: *const Ui.Frame, id: Id, i: Interaction) usize {
 /// The index of the last Enter sent to the field `tid`.
 fn enterAt(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
     var at: usize = 0;
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.key == .enter and common.sentTo(f, n, tid, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.sym == .enter and common.sentTo(f, n, tid, i)) {
         at = n;
     };
     return at;
@@ -698,7 +698,7 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: 
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .right => s = onStep(s + 0.01),
             .left => s = onStep(s - 0.01),
             .up => v = onStep(v + 0.01),
@@ -709,7 +709,7 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: 
             .end => s = 1,
             else => continue,
         }
-        part = switch (e.key.key) {
+        part = switch (e.key.sym) {
             .up, .down, .page_up, .page_down => true,
             else => false,
         };
@@ -749,7 +749,7 @@ fn stripEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, now: f32, lo: 
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        const by: f32 = switch (e.key.key) {
+        const by: f32 = switch (e.key.sym) {
             .right, .up => 1,
             .left, .down => -1,
             .page_up => 10,

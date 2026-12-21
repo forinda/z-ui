@@ -84,7 +84,7 @@ pub fn keyPressed(f: *const Ui.Frame, id: Id, i: Interaction, keys: []const Key,
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and (repeat or !e.key.repeat) and sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        for (keys) |k| if (e.key.key == k) return true;
+        for (keys) |k| if (e.key.sym == k) return true;
     };
     return false;
 }

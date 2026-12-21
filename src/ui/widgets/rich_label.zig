@@ -352,7 +352,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
     if (m.alt or m.super) return;
     const lo = @min(st.caret, st.anchor);
     const hi = @max(st.caret, st.anchor);
-    switch (k.key) {
+    switch (k.sym) {
         .enter => if (!m.ctrl and !k.repeat) if (to.link) |l| try activated.append(f.arena, l),
         .c => if (m.ctrl) {
             if (lo < hi) {
@@ -366,7 +366,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
             st.caret = text.len;
         },
         .left, .right => if (selectable) {
-            const left = k.key == .left;
+            const left = k.sym == .left;
             if (lo < hi and !m.shift) {
                 st.caret = if (left) lo else hi;
             } else {
@@ -378,7 +378,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
             if (!m.shift) st.anchor = st.caret;
         },
         .home, .end => if (selectable) {
-            st.caret = if (k.key == .home) 0 else text.len;
+            st.caret = if (k.sym == .home) 0 else text.len;
             if (!m.shift) st.anchor = st.caret;
         },
         else => {},

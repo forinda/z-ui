@@ -544,7 +544,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         if (mods.ctrl or mods.alt or mods.super) continue;
         if (st.years) {
             // Escape goes back to the days, unchanged.
-            if (e.key.key == .escape) {
+            if (e.key.sym == .escape) {
                 if (f.escape_taken) continue;
                 f.escape_taken = true;
                 st.years = false;
@@ -555,7 +555,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
             if (to_title) continue;
             const y: i32 = st.year;
             const col_at = @mod(y, year_cols);
-            const next: i32 = switch (e.key.key) {
+            const next: i32 = switch (e.key.sym) {
                 .right => y + 1,
                 .left => y - 1,
                 .down => y + year_cols,
@@ -578,7 +578,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         } else {
             const d = st.focus;
             const wd: i32 = @mod(@as(i32, @backingInt(d.weekday())) - @backingInt(opts.first_weekday), 7);
-            const next: PlainDate = switch (e.key.key) {
+            const next: PlainDate = switch (e.key.sym) {
                 .right => fromDays(d.epochDays() + 1),
                 .left => fromDays(d.epochDays() - 1),
                 .down => fromDays(d.epochDays() + 7),
@@ -888,7 +888,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var back = false;
     if (st.open and !grab) {
         const cs = try f.state(State, pid);
-        if (cs.years) for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape and !f.escape_taken) {
+        if (cs.years) for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape and !f.escape_taken) {
             f.escape_taken = true;
             cs.years = false;
             back = true;
@@ -1080,7 +1080,7 @@ fn shortWords(d: PlainDate) Spelled {
 }
 
 fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
-    if (k.key == .down and k.mods.alt and !k.mods.ctrl and !k.mods.shift) @as(*bool, @ptrCast(ctx)).* = true;
+    if (k.sym == .down and k.mods.alt and !k.mods.ctrl and !k.mods.shift) @as(*bool, @ptrCast(ctx)).* = true;
 }
 
 /// The date field's button's name.
@@ -1219,7 +1219,7 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
             if (e != .key or !e.key.pressed or !common.sentTo(f, n, id, i)) continue;
             const mods = e.key.mods;
             if (mods.ctrl or mods.alt or mods.super) continue;
-            switch (e.key.key) {
+            switch (e.key.sym) {
                 .up, .down, .space => pm.* = !pm.*,
                 .a => pm.* = false,
                 .p => pm.* = true,

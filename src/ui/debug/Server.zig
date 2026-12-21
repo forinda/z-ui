@@ -625,8 +625,8 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
                 if (std.mem.eql(u8, v.string, "ctrl")) mods.ctrl = true else if (std.mem.eql(u8, v.string, "shift")) mods.shift = true else if (std.mem.eql(u8, v.string, "alt")) mods.alt = true else if (std.mem.eql(u8, v.string, "super")) mods.super = true else return s.invalid(client, id);
             }
         };
-        window.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } });
-        window.inject(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = false } });
+        window.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } });
+        window.inject(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = false } });
     } else if (std.mem.eql(u8, m, "scroll")) {
         const x = number(params, "x") orelse return s.invalid(client, id);
         const y = number(params, "y") orelse return s.invalid(client, id);

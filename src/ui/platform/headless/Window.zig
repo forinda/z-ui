@@ -936,7 +936,7 @@ test "time passes only when given: a held key repeats after the delay, at the ra
     _ = w.nextEvent();
     w.repeat_rate = 25; // every 40 ms
     w.repeat_delay = 600;
-    const a: Event.Key = .{ .key = .unknown, .code = 30, .pressed = true };
+    const a: Event.Key = .{ .sym = .unknown, .code = 30, .pressed = true };
     w.pressKey(a, "a");
     try testing.expectEqual(Event{ .key = a }, w.nextEvent().?);
     try testing.expectEqualStrings("a", w.nextEvent().?.text.slice());

@@ -233,23 +233,23 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .key => |k| if (n > 0 and k.pressed and common.sentTo(f, ev, id, i)) {
                 const m = k.mods;
                 if (m.alt or m.super) continue;
-                if (m.ctrl and !m.shift and k.key == .w and !k.repeat) {
+                if (m.ctrl and !m.shift and k.sym == .w and !k.repeat) {
                     if (!opts.closable or kind == .move) continue;
                     kind = .close;
                     n_closed = addOnce(closed, n_closed, sel);
-                } else if (m.ctrl and m.shift and (k.key == .page_up or k.key == .page_down)) {
+                } else if (m.ctrl and m.shift and (k.sym == .page_up or k.sym == .page_down)) {
                     if (!opts.reorder or kind == .close) continue;
                     // Keys move the chosen tab; another tab moving in the
                     // same frame isn't one move.
                     if (moved) |mv| if (mv.to != sel) continue;
-                    const to = if (k.key == .page_down) @min(sel + 1, n - 1) else sel -| 1;
+                    const to = if (k.sym == .page_down) @min(sel + 1, n - 1) else sel -| 1;
                     if (to == sel) continue;
                     kind = .move;
                     const from = if (moved) |mv| mv.from else sel; // not in the result location: it reads `moved`
                     moved = .{ .from = from, .to = to };
                     sel = to;
                 } else if (!m.ctrl and !m.shift) {
-                    sel = switch (k.key) {
+                    sel = switch (k.sym) {
                         .right => (sel + 1) % n,
                         .left => (sel + n - 1) % n,
                         .home => 0,
@@ -1125,10 +1125,10 @@ test "#432: out of memory in any frame of closes and moves comes back as an erro
             ui.reduced_motion = true;
             var sel: usize = 1;
             const steps = [_]@import("../platform/event.zig").Event{
-                .{ .key = .{ .key = .tab, .code = 0, .pressed = true } },
-                .{ .key = .{ .key = .page_down, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } },
-                .{ .key = .{ .key = .w, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } },
-                .{ .key = .{ .key = .right, .code = 0, .pressed = true } },
+                .{ .key = .{ .sym = .tab, .code = 0, .pressed = true } },
+                .{ .key = .{ .sym = .page_down, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } },
+                .{ .key = .{ .sym = .w, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } },
+                .{ .key = .{ .sym = .right, .code = 0, .pressed = true } },
             };
             for (steps) |e| {
                 ui.addEvent(e);

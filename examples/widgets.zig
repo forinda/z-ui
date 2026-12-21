@@ -520,10 +520,10 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // from the frame: the toolbar's `action.dispatch` already ran.
     for (f.events) |e| if (e == .key and e.key.pressed) {
         const m = e.key.mods;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .f => if (m.ctrl and !m.shift and !m.alt) fb.show(false),
             .h => if (m.ctrl and !m.shift and !m.alt) fb.show(true),
-            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.key == .f3) != m.ctrl) {
+            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.sym == .f3) != m.ctrl) {
                 app.match = if (m.shift) (app.match + hits.len - 1) % hits.len else (app.match + 1) % hits.len;
                 go = true;
             },
@@ -1092,13 +1092,13 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     defer w2.close();
     click(&w2, area);
     w2.inject(.{ .text = .init("first") });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     w2.inject(.{ .text = .init("second") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqualStrings("first\nsecond", app.notes.items);
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("first\n", app.notes.items);
 }
@@ -1159,11 +1159,11 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     try ui.run(testing.io, &w1, &app, App.build);
     // Ctrl+F: the bar, its field focused; typing searches the code.
     const steps = [_]struct { []const zui.Event, []const u8 }{
-        .{ &.{.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
+        .{ &.{.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
         .{ &.{.{ .text = .init("area") }}, "1 of 2" },
-        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
-        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
-        .{ &.{.{ .key = .{ .key = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
+        .{ &.{.{ .key = .{ .sym = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
+        .{ &.{.{ .key = .{ .sym = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
     };
     for (steps) |step| {
         var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1182,13 +1182,13 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     // Ctrl+H: the replace row; "size" for every "area".
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
     click(&w3, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
     w3.inject(.{ .text = .init("size") });
-    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(std.mem.indexOf(u8, app.code.items, "area") == null);
     try testing.expect(std.mem.indexOf(u8, app.code.items, "size(3, 4)") != null);
@@ -1196,7 +1196,7 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     // Escape: closed, the focus back in the code.
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
-    w4.inject(.{ .key = .{ .key = .escape, .code = 0, .pressed = true } });
+    w4.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(find(&ui, .group, "Find") == null);
     try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
@@ -1213,7 +1213,7 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     defer app.deinit();
     const frames = [_][]const zui.Event{
         &.{},
-        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
         &.{.{ .text = .init("area") }},
     };
     for (frames) |events| {
@@ -1230,7 +1230,7 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     // Enter in Replace, then more typed there: "size" goes in, not "sized".
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     w2.inject(.{ .text = .init("d") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(std.mem.startsWith(u8, app.code.items, "fn size(w: f32"));
@@ -1238,9 +1238,9 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     // four bytes go, not five.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     click(&w3, find(&ui, .text_input, "Find").?.bounds);
-    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .end, .code = 0, .pressed = true } });
     w3.inject(.{ .text = .init("x") });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("areax", app.find_bar.query.items);
@@ -1258,7 +1258,7 @@ test "widgets: two Replaces, then the query changed, in one frame: both replace 
     defer app.deinit();
     const frames = [_][]const zui.Event{
         &.{},
-        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
         &.{.{ .text = .init("area") }},
     };
     for (frames) |events| {
@@ -1275,10 +1275,10 @@ test "widgets: two Replaces, then the query changed, in one frame: both replace 
     const returns = std.mem.count(u8, app.code.items, "return");
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     click(&w2, find(&ui, .text_input, "Find").?.bounds);
-    w2.inject(.{ .key = .{ .key = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     w2.inject(.{ .text = .init("return") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqualStrings("return", app.find_bar.query.items);
@@ -1319,7 +1319,7 @@ test "widgets: the Code tab folds blocks: the second function starts folded; its
     // Find a match inside it: it opens, the match selected.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
@@ -1410,7 +1410,7 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     try ui.run(testing.io, &w, &app, App.build);
     var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w1.close();
-    w1.inject(.{ .key = .{ .key = .comma, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w1.inject(.{ .key = .{ .sym = .comma, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w1, &app, App.build);
     try testing.expect(app.prefs_open);
     try testing.expect(find(&ui, .list, "Pages") != null);
@@ -1455,7 +1455,7 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     try testing.expect(find(&ui, .list_item, "Appearance \u{203a} Text size") != null);
     var w8: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w8.close();
-    w8.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w8.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w8, &app, App.build);
     try testing.expect(find(&ui, .combobox, "Text size").?.state.focused);
 }
@@ -1480,7 +1480,7 @@ test "widgets: a search finds rows that are hidden: one in a closed expander ope
         try ui.run(testing.io, &w2, &app, App.build);
         var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
         defer w3.close();
-        w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+        w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
         w3.advance(500);
         try ui.run(testing.io, &w3, &app, App.build);
         try testing.expect(find(&ui, .@"switch", row).?.state.focused);
@@ -1561,7 +1561,7 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
     click(&w2, label);
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(2, app.file);
     try testing.expect(app.open[2]);
@@ -1569,27 +1569,27 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     // Left on it closes it again.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(!app.open[2]);
     // Left again, on a closed folder: up to its parent, "ui".
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
-    w4.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+    w4.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expectEqual(1, app.file);
     // Right on an open folder: into its first child.
     var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w5.close();
-    w5.inject(.{ .key = .{ .key = .right, .code = 0, .pressed = true } });
+    w5.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w5, &app, App.build);
     try testing.expectEqual(2, app.file);
     // Enter opens "widgets" and Down, in the same frame, selects the row
     // after it then: "editor", which stays selected as rows move under it.
     var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w6.close();
-    w6.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
-    w6.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
+    w6.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
+    w6.inject(.{ .key = .{ .sym = .down, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w6, &app, App.build);
     try testing.expect(app.open[2]);
     try testing.expectEqualStrings("editor", files[app.file].name);
@@ -1843,7 +1843,7 @@ test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content
     for (cases) |c| {
         var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
         defer w.close();
-        w.inject(.{ .key = .{ .key = c.key, .code = 0, .mods = c.mods, .pressed = true } });
+        w.inject(.{ .key = .{ .sym = c.key, .code = 0, .mods = c.mods, .pressed = true } });
         try ui.run(testing.io, &w, &app, App.build);
         try testing.expectApproxEqAbs(c.zoom, ui.zoom, 0.001);
     }

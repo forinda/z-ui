@@ -510,9 +510,9 @@ const Editor = struct {
         const t = ed.text.items;
         const st = ed.st;
         const has_sel = st.caret != st.anchor;
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right => {
-                const left = k.key == .left;
+                const left = k.sym == .left;
                 if (has_sel and !m.shift) {
                     ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
@@ -525,7 +525,7 @@ const Editor = struct {
             .backspace, .delete => {
                 const before: edit.TextHistory.Caret = .{ .caret = st.caret, .anchor = st.anchor };
                 if (!has_sel) {
-                    const back = k.key == .backspace;
+                    const back = k.sym == .backspace;
                     st.anchor = if (m.ctrl) ed.word(st.caret, back) else if (back) prevCluster(t, st.caret) else nextCluster(t, st.caret);
                 }
                 if (try ed.replaceFrom("", before)) ed.result.changed = true;

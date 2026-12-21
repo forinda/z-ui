@@ -119,7 +119,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and n < f.targets.len and f.targets[n] == field_id) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down => move += 1,
             .up => move -= 1,
             .page_down => move += page,
@@ -467,7 +467,7 @@ test "Enter pressed, then held to repeat, in one frame: the press chooses" {
     defer x.deinit();
     try x.frame();
     t_ui.key(&x.t.ui, .enter);
-    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    x.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .repeat = true } });
     try x.frame();
     try testing.expectEqual(0, x.chosen.?);
 }

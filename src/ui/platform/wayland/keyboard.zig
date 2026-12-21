@@ -155,7 +155,7 @@ pub const Keyboard = struct {
             return;
         };
         const mods = km.modsOf(kb.mods);
-        q.push(.{ .key = .{ .key = km.keyOf(keycode, kb.group), .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } });
+        q.push(.{ .key = .{ .sym = km.keyOf(keycode, kb.group), .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } });
         if (!pressed) return;
         if (mods.ctrl or mods.alt or mods.super) { // shortcuts
             kb.dead = null;
@@ -275,7 +275,7 @@ fn keyboard() Keyboard {
 }
 
 fn expectKey(q: *event.Queue, k: keys.Key, code: u32, mods: keys.Mods, pressed: bool, repeat: bool) !void {
-    try testing.expectEqual(Event{ .key = .{ .key = k, .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } }, q.pop().?);
+    try testing.expectEqual(Event{ .key = .{ .sym = k, .code = code, .mods = mods, .pressed = pressed, .repeat = repeat } }, q.pop().?);
 }
 
 fn expectText(q: *event.Queue, text: []const u8) !void {

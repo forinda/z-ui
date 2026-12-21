@@ -69,7 +69,7 @@ const Escape = struct {
 
     fn onKey(ctx: *anyopaque, _: usize, k: Event.Key) text_input.KeyHook.Error!void {
         const e: *Escape = @ptrCast(@alignCast(ctx));
-        if (!k.pressed or k.key != .escape or e.f.escape_taken or e.text.items.len == 0) return;
+        if (!k.pressed or k.sym != .escape or e.f.escape_taken or e.text.items.len == 0) return;
         e.text.clearRetainingCapacity();
         e.cleared = true;
         e.f.escape_taken = true;
@@ -170,7 +170,7 @@ const Scene = struct {
         s.f = try s.t.frame(300, 60, 1);
         s.r = try searchField(&s.f, @src(), at, testing.allocator, &s.text, .{});
         s.escape_left = false;
-        for (s.f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+        for (s.f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) {
             s.escape_left = !s.f.escape_taken;
         };
         try s.f.end();

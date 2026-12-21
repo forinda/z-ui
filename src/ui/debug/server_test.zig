@@ -36,7 +36,7 @@ const App = struct {
                 @memcpy(app.typed[app.typed_len..][0..t.len], t.slice());
                 app.typed_len += t.len;
             },
-            .key => |k| if (k.pressed and k.key == .enter and k.mods.ctrl) {
+            .key => |k| if (k.pressed and k.sym == .enter and k.mods.ctrl) {
                 app.keys += 1;
             },
             .scroll => app.scrolls += 1,

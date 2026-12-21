@@ -217,7 +217,7 @@ pub const Event = union(enum) {
     /// A key pressed or released, with the modifiers held.
     pub const Key = struct {
         /// Which key, by what the layout puts on it (see `key.zig`).
-        key: keys.Key = .unknown,
+        sym: keys.Key = .unknown,
         /// The platform's code for the physical key (evdev on Linux).
         code: u32,
         /// Modifiers held when it happened.
@@ -303,7 +303,7 @@ pub const Event = union(enum) {
             .text => |t| try w.print("text \"{s}\"", .{t.slice()}),
             .preedit => |p| try w.print("preedit \"{s}\" cursor {?d}", .{ p.slice(), p.cursor }),
             .key => |k| {
-                try w.print("key {t} ({d}) {s}", .{ k.key, k.code, if (k.repeat) "repeat" else if (k.pressed) "down" else "up" });
+                try w.print("key {t} ({d}) {s}", .{ k.sym, k.code, if (k.repeat) "repeat" else if (k.pressed) "down" else "up" });
                 var sep: []const u8 = " ";
                 const info = @typeInfo(keys.Mods).@"struct";
                 inline for (info.field_names, info.field_types) |name, T| {
@@ -468,8 +468,8 @@ test "keys print compactly: name, code, state, modifiers" {
     var buf: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try w.print("{f}|{f}", .{
-        Event{ .key = .{ .key = .o, .code = 24, .pressed = true } },
-        Event{ .key = .{ .key = .tab, .code = 15, .mods = .{ .shift = true, .ctrl = true }, .pressed = true, .repeat = true } },
+        Event{ .key = .{ .sym = .o, .code = 24, .pressed = true } },
+        Event{ .key = .{ .sym = .tab, .code = 15, .mods = .{ .shift = true, .ctrl = true }, .pressed = true, .repeat = true } },
     });
     try testing.expectEqualStrings("key o (24) down|key tab (15) repeat shift+ctrl", w.buffered());
 }

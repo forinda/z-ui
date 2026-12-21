@@ -161,7 +161,7 @@ fn face(f: *Ui.Frame, rect: Rect, text: []const u8, ic: ?Icon, fg: @import("../r
 /// Alt+Down sent to `id`: open its menu (WAI-ARIA's combobox key, GTK's
 /// split button).
 fn altDown(f: *const Ui.Frame, id: Id, i: Interaction) bool {
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and e.key.key == .down and e.key.mods.alt and !e.key.mods.ctrl and common.sentTo(f, n, id, i)) return true;
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and e.key.sym == .down and e.key.mods.alt and !e.key.mods.ctrl and common.sentTo(f, n, id, i)) return true;
     return false;
 }
 

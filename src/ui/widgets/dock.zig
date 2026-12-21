@@ -384,7 +384,7 @@ fn keys(v: *DockView, focused: Id) !void {
         if (ev != .key or !ev.key.pressed) continue;
         const m = ev.key.mods;
         const to = if (f.targets.len == f.events.len) f.targets[n] else focused;
-        switch (ev.key.key) {
+        switch (ev.key.sym) {
             .page_up, .page_down => if (m.ctrl and !m.shift and !m.alt and !m.super) {
                 const k = partAt(v.st, f, to) orelse continue;
                 if (k == 0) continue;
@@ -393,7 +393,7 @@ fn keys(v: *DockView, focused: Id) !void {
                 const count = v.d.panels.len;
                 var i = a.active;
                 for (0..count) |_| {
-                    i = if (ev.key.key == .page_down) (i + 1) % count else (i + count - 1) % count;
+                    i = if (ev.key.sym == .page_down) (i + 1) % count else (i + count - 1) % count;
                     if (openIn(v.d, e, i)) break;
                 }
                 a.active = i;
@@ -489,7 +489,7 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
             .right => .right,
             .bottom => .down,
         };
-        const k = ev.key.key;
+        const k = ev.key.sym;
         if (k == grow or k == shrink) {
             const now = want orelse px;
             want = now + if (k == grow) step else -step;

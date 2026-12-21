@@ -151,7 +151,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, f.interaction(id))) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down, .up, .home, .end => |k| {
                 st.highlight = switch (k) {
                     .down => step(items, st.highlight, 1),
@@ -486,7 +486,7 @@ pub fn contextMenu(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, area:
 fn isMenuKey(k: @import("../platform/event.zig").Event.Key) bool {
     const m = k.mods;
     if (m.ctrl or m.alt or m.super) return false;
-    return (k.key == .menu and !m.shift) or (k.key == .f10 and m.shift);
+    return (k.sym == .menu and !m.shift) or (k.sym == .f10 and m.shift);
 }
 
 /// Widget `id`'s area last frame, if it had one.
@@ -620,7 +620,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const reachable = menus_.len > 0 and f.input.?.inTrap(tids[0]);
     if (opts.keys and reachable) for (f.events, 0..) |e, n| switch (e) {
         .key => |k| {
-            if (k.key == .alt_left or k.key == .alt_right) {
+            if (k.sym == .alt_left or k.sym == .alt_right) {
                 if (k.pressed and !k.repeat) {
                     st.alt_down = true;
                     st.alt_alone = true;
@@ -635,13 +635,13 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             st.alt_alone = false;
             const m = k.mods;
             if (m.ctrl or m.super) continue;
-            if (k.key == .f10 and !m.alt and !m.shift) {
+            if (k.sym == .f10 and !m.alt and !m.shift) {
                 if (!k.repeat) toggle(f, st, tids, n);
                 continue;
             }
             const on_title = if (st.keyed) |at| st.open == null and n < f.targets.len and f.targets[n] == tids[at] else false;
             // Alt+letter anywhere, or the letter alone on a title.
-            if ((m.alt or on_title) and !m.shift) if (letter(k.key)) |ch| {
+            if ((m.alt or on_title) and !m.shift) if (letter(k.sym)) |ch| {
                 for (marks, 0..) |mk, at| if (mk.key == ch) {
                     openByKeys(f, st, menus_, mids, at, n, 1);
                     break;
@@ -650,10 +650,10 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             };
             if (!on_title or m.alt) continue;
             const at = st.keyed.?;
-            switch (k.key) {
+            switch (k.sym) {
                 .left, .right => {
                     const len: isize = @intCast(menus_.len);
-                    const next: usize = @intCast(@mod(@as(isize, @intCast(at)) + @as(isize, if (k.key == .left) -1 else 1), len));
+                    const next: usize = @intCast(@mod(@as(isize, @intCast(at)) + @as(isize, if (k.sym == .left) -1 else 1), len));
                     st.keyed = next;
                     f.focusAfter(tids[next], n);
                 },
@@ -1589,7 +1589,7 @@ fn keyFocused(f: *const Ui.Frame, name: []const u8) bool {
 }
 
 fn release(t: *t_ui.TestUi, k: Key) void {
-    t.ui.addEvent(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+    t.ui.addEvent(.{ .key = .{ .sym = k, .code = 0, .pressed = false } });
 }
 
 /// A frame with a text field focused and the bar.
@@ -2257,7 +2257,7 @@ test "#763: popupMenu through widgets: opened by the app, Enter picks its first 
     open = true; // a key of the app's, say
     try Run.frame(&t, &open, &owner, &picked);
     try testing.expect(open);
-    t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     release(&t, .enter);
     try Run.frame(&t, &open, &owner, &picked);
     try testing.expectEqual(@as(usize, 0), picked.?.item);

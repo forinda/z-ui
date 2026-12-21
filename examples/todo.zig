@@ -155,7 +155,7 @@ test "todo: type, add with Enter and the button, check one off" {
     defer w2.close();
     click(&w2, field);
     w2.inject(.{ .text = .init("Buy milk") });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(1, app.items.items.len);
     try testing.expectEqualStrings("Buy milk", app.items.items[0].text);

@@ -184,7 +184,7 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
     // The mouse's back button over the view.
     for (f.events) |e| switch (e) {
         .pointer_button => |b| if (b.button == .back and b.pressed and b.x >= rect.x and b.y >= rect.y and b.x < rect.x + rect.w and b.y < rect.y + rect.h) nav.pop(),
-        .key => |k| if (focused_in and k.pressed and k.key == .left and k.mods.alt and !k.mods.ctrl and !k.mods.shift) nav.pop(),
+        .key => |k| if (focused_in and k.pressed and k.sym == .left and k.mods.alt and !k.mods.ctrl and !k.mods.shift) nav.pop(),
         else => {},
     };
     if (nav.top()) |t| try label.label(f, .{ .x = head.x + bar_h, .y = head.y, .w = @max(0, head.w - 2 * bar_h), .h = head.h }, t.title(), .{ .@"align" = .center });
@@ -217,7 +217,7 @@ pub fn endNavigationView(f: *Ui.Frame, v: *NavigationView) error{OutOfMemory}!vo
     // old one, so another frame shows the new.
     if (nav.changes != v.changes) f.redraw = true;
     if (v.focused_in and !f.escape_taken and nav.len > 1) for (f.events) |e| {
-        if (e == .key and e.key.pressed and e.key.key == .escape and !e.key.repeat) {
+        if (e == .key and e.key.pressed and e.key.sym == .escape and !e.key.repeat) {
             nav.pop();
             f.escape_taken = true;
             f.redraw = true;

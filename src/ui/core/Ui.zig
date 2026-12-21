@@ -544,7 +544,7 @@ fn editKey(op: EditOp) Event {
         .undo => .{ .z, ctrl },
         .redo => .{ .z, .{ .ctrl = true, .shift = true } },
     };
-    return .{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } };
+    return .{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } };
 }
 
 pub const WindowOptions = struct {
@@ -1937,7 +1937,7 @@ pub const Frame = struct {
                 // where that put it, and stays there.
                 if (t.* != was) return;
                 // A Tab that moved it (a text area keeps its Tabs).
-                if (e == .key and e.key.key == .tab and e.key.pressed and f.input.?.focused != was) return;
+                if (e == .key and e.key.sym == .tab and e.key.pressed and f.input.?.focused != was) return;
                 t.* = widget;
             },
             else => {},
@@ -3934,7 +3934,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var escape_taken = false;
     if (ui.drags.active) |a| for (events) |e| {
         if (releases(e, a.byDrop()) != null) break;
-        if (e == .key and e.key.pressed and e.key.key == .escape) {
+        if (e == .key and e.key.pressed and e.key.sym == .escape) {
             if (a.exported) ui.drags.cancel_out = true;
             ui.drags.stop();
             escape_taken = true;
@@ -4296,7 +4296,7 @@ test "focusAfter: keys after a shortcut go where it moved the focus; those befor
     f.focus(widgetId(&f, 0));
     try f.end();
     ui.addEvent(.{ .text = .init("a") });
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .pressed = true } });
     ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
     ui.addEvent(.{ .text = .init("b") });
     f = try ui.begin(100, 100, 1);
@@ -4318,9 +4318,9 @@ test "#650: focusAfter retargets from the shortcut's own target, and keeps a lat
     _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .text = .init("c") });
-    ui.addEvent(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .tab, .code = 0, .pressed = true } });
     ui.addEvent(.{ .text = .init("x") });
     f = try ui.begin(100, 100, 1);
     const a = widgetId(&f, 0);
@@ -4347,7 +4347,7 @@ test "review of #650: focusAfter leaves the focus where a later click put it" {
     _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 20 } });
@@ -4368,7 +4368,7 @@ test "review of #658: a click on the focused widget after the shortcut keeps the
     _ = try f.interact(widgetId(&f, 0), ra, .{ .click = true, .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 20, .y = 20 } });
@@ -4390,7 +4390,7 @@ test "review of #658: focus a handler gave before focusAfter doesn't stop it: th
     _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .text = .init("c") });
     f = try ui.begin(100, 100, 1);
     const field = widgetId(&f, 2);
@@ -4971,7 +4971,7 @@ test "Escape cancels a drag out, and the platform is told; no end is heard" {
     var app: DragOutApp = .{};
     try app.dragOut(&ui, &w);
     try testing.expect(w.outgoing != null);
-    try app.frame(&ui, &w, &.{.{ .key = .{ .key = .escape, .code = 1, .pressed = true } }});
+    try app.frame(&ui, &w, &.{.{ .key = .{ .sym = .escape, .code = 1, .pressed = true } }});
     try testing.expect(!app.dragging);
     try testing.expectEqual(null, w.outgoing);
     try testing.expectEqual(1, w.drags_cancelled);
@@ -6013,7 +6013,7 @@ test "the tray: registered after the first frame asking, a click and a menu choi
                 try w.uint32(0);
                 _ = try app.bus.call(.{ .path = "/MenuBar", .interface = "com.canonical.dbusmenu", .member = "Event" }, .{ .signature = "isvu", .bytes = body.items });
                 // A shortcut in the same frame as the tray's: both heard.
-                app.win.pressKey(.{ .code = 24, .key = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
+                app.win.pressKey(.{ .code = 24, .sym = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
             }
             if (app.fired < 2) f.redraw_in = 50;
         }
@@ -7034,7 +7034,7 @@ test "#534: a left press after a release waits for the next frame, so each frame
         .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } },
         .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 1, .y = 1 } },
     };
-    const key: Event = .{ .key = .{ .key = .a, .code = 0, .pressed = true } };
+    const key: Event = .{ .key = .{ .sym = .a, .code = 0, .pressed = true } };
     for (click ++ [_]Event{key} ++ click ++ [_]Event{key}) |e| ui.addEvent(e);
     var f = try ui.begin(10, 10, 1);
     try testing.expectEqual(3, f.events.len); // the first click and the key after it
@@ -7339,7 +7339,7 @@ test "review of #487: a token that comes with input reaches the window" {
             app.frames += 1;
             if (app.frames != 1) return;
             try app.t.open("tok");
-            app.win.inject(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+            app.win.inject(.{ .key = .{ .sym = .f, .code = 0, .pressed = true } });
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -8322,7 +8322,7 @@ test "#230: input to both windows in one turn: each frame hears its own window's
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     clickAt(&w, 1, 1);
-    w.inject(.{ .key = .{ .key = .a, .code = 30, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .a, .code = 30, .pressed = true } });
     clickAt(ui.platformWindow(Headless, other).?, 1, 1);
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
@@ -9283,7 +9283,7 @@ const ZoomKeys = struct {
     main_scale: f32 = 0,
     other_scale: f32 = 0,
     fn build(app: *ZoomKeys, f: *Frame) !void {
-        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .equal) f.setZoom(f.zoom + 0.5);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .equal) f.setZoom(f.zoom + 0.5);
         if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
         try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
@@ -9301,7 +9301,7 @@ test "#639: Frame.setZoom zooms the window its frame is for: the main one's ever
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
         const target = if (in_main) &w else ui.platformWindow(Headless, other).?;
-        target.inject(.{ .key = .{ .key = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        target.inject(.{ .key = .{ .sym = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
         try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), app.main_scale);
@@ -9350,7 +9350,7 @@ const EditApp = struct {
     cuts: u32 = 0,
     fn build(app: *EditApp, f: *Frame) !void {
         for (std.enums.values(EditOp), 0..) |op, k| app.caps[k] = f.canEdit(op);
-        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .f5) f.edit(app.op.?);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .f5) f.edit(app.op.?);
         const action = @import("action.zig");
         const acts = [_]action.Action{.{ .name = "cut", .label = "Cut", .shortcut = .ctrl(.x) }};
         defer for (action.dispatch(f, &acts) catch &.{}) |_| {
@@ -9384,7 +9384,7 @@ test "#665: an Edit menu acts on the focused text field: select all, cut, paste,
     try testing.expect(!app.can(.cut) and !app.can(.copy)); // no selection
     for ([_]struct { EditOp, []const u8 }{ .{ .select_all, "hello" }, .{ .cut, "" }, .{ .paste, "hello" }, .{ .paste, "hellohello" }, .{ .undo, "hello" }, .{ .redo, "hellohello" } }) |c| {
         app.op = c[0];
-        w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+        w.inject(.{ .key = .{ .sym = .f5, .code = 0, .pressed = true } });
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, EditApp.build);
         try testing.expectEqualStrings(c[1], app.text.items);
@@ -9474,7 +9474,7 @@ test "#665: nothing is sent where the keys don't go to a field: a password's cut
     // its own Ctrl+X doesn't fire again.
     app.op = .cut;
     try ui.run(std.testing.io, &w, &app, EditApp.build);
-    w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .f5, .code = 0, .pressed = true } });
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, EditApp.build);
     try testing.expectEqual(0, app.cuts);
@@ -9519,7 +9519,7 @@ test "review of #762: a large text's edits made in a frame built again after inp
     var app: App = .{};
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, App.build);
-    w.inject(.{ .key = .{ .key = .a, .code = 30, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .a, .code = 30, .pressed = true } });
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expect(app.carried);

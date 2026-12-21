@@ -53,7 +53,7 @@ pub const Shortcut = struct {
 
     /// Whether `e` is this shortcut going down (repeats aren't).
     pub fn matches(s: Shortcut, e: Event.Key) bool {
-        return e.pressed and !e.repeat and e.key == s.key and held(e.mods) == held(s.mods);
+        return e.pressed and !e.repeat and e.sym == s.key and held(e.mods) == held(s.mods);
     }
 
     /// Writes it as menus show it: "Ctrl+Shift+S", "F3", "Alt+Enter".
@@ -145,13 +145,13 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     }
     const m = e.mods;
     if (m.alt or m.super) return false;
-    if (m.ctrl) return switch (e.key) {
+    if (m.ctrl) return switch (e.sym) {
         .a, .c, .x, .v, .z, .y, .left, .right, .up, .down, .home, .end, .backspace, .delete, .enter => true,
         // A text area moves by pages with Ctrl held too; one-line fields leave them.
         .page_up, .page_down => node.state.multiline,
         else => false,
     };
-    return switch (e.key) {
+    return switch (e.sym) {
         .escape, .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => false,
         .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20, .f21, .f22, .f23, .f24 => false,
         else => true,
@@ -237,13 +237,13 @@ test "shortcuts read as menus show them" {
 
 test "a shortcut matches its key with exactly its modifiers, locks aside, and not repeats" {
     const s: Shortcut = .ctrl(.s);
-    try testing.expect(s.matches(.{ .key = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }));
-    try testing.expect(s.matches(.{ .key = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true, .caps_lock = true, .num_lock = true } }));
-    try testing.expect(!s.matches(.{ .key = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true, .shift = true } }));
-    try testing.expect(!s.matches(.{ .key = .s, .code = 0, .pressed = true }));
-    try testing.expect(!s.matches(.{ .key = .s, .code = 0, .pressed = false, .mods = .{ .ctrl = true } }));
-    try testing.expect(!s.matches(.{ .key = .s, .code = 0, .pressed = true, .repeat = true, .mods = .{ .ctrl = true } }));
-    try testing.expect(!s.matches(.{ .key = .d, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }));
+    try testing.expect(s.matches(.{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }));
+    try testing.expect(s.matches(.{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true, .caps_lock = true, .num_lock = true } }));
+    try testing.expect(!s.matches(.{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true, .shift = true } }));
+    try testing.expect(!s.matches(.{ .sym = .s, .code = 0, .pressed = true }));
+    try testing.expect(!s.matches(.{ .sym = .s, .code = 0, .pressed = false, .mods = .{ .ctrl = true } }));
+    try testing.expect(!s.matches(.{ .sym = .s, .code = 0, .pressed = true, .repeat = true, .mods = .{ .ctrl = true } }));
+    try testing.expect(!s.matches(.{ .sym = .d, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }));
 }
 
 const save = 0;
@@ -275,7 +275,7 @@ test "a shortcut triggers its action once, a held key doesn't again, and a disab
     var acts = testActions(true);
 
     t_ui.keyWith(&t.ui, .s, .{ .ctrl = true });
-    t.ui.addEvent(.{ .key = .{ .key = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true, .repeat = true } });
+    t.ui.addEvent(.{ .key = .{ .sym = .s, .code = 0, .mods = .{ .ctrl = true }, .pressed = true, .repeat = true } });
     try shortcutsOnly(&t, &acts, &got);
     try testing.expectEqualSlices(usize, &.{save}, got.items);
     try shortcutsOnly(&t, &acts, &got);

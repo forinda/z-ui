@@ -108,7 +108,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         const m = e.key.mods;
         if (m.alt or m.super) continue;
         const was = z;
-        if (m.ctrl) switch (e.key.key) {
+        if (m.ctrl) switch (e.key.sym) {
             .equal, .kp_add => z = std.math.clamp(z * step, min_zoom, max_zoom),
             .minus, .kp_subtract => z = std.math.clamp(z / step, min_zoom, max_zoom),
             .@"0" => {
@@ -118,7 +118,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             else => {},
         } else {
             const top = pageTop(view, z, gap, current(view, s.y + rect.h / 2, z, gap));
-            switch (e.key.key) {
+            switch (e.key.sym) {
                 .page_down => s.y = pageTop(view, z, gap, current(view, s.y + rect.h / 2, z, gap) + 1) - gap,
                 .page_up => s.y = if (s.y > top - gap + 1) top - gap else pageTop(view, z, gap, current(view, s.y + rect.h / 2, z, gap) -| 1) - gap,
                 .home => s.y = 0,
@@ -133,7 +133,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             const mid = s.y + rect.h / 2;
             s.y = mid * z / was - rect.h / 2;
             s.x = (s.x + rect.w / 2) * z / was - rect.w / 2;
-            if (m.ctrl and e.key.key != .@"0") view.zoom = z;
+            if (m.ctrl and e.key.sym != .@"0") view.zoom = z;
         }
     };
     bounds = boundsOf(view, rect, z, gap, bar, widest);

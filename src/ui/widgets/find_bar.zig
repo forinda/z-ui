@@ -571,12 +571,12 @@ fn actOn(k: Event.Key, place: Place, offers: Offers) ?Act {
     const m = k.mods;
     const plain = !m.ctrl and !m.alt and !m.super;
     const step: Act = .{ .part = if (m.shift) .previous else .next };
-    return switch (k.key) {
+    return switch (k.sym) {
         .escape => if (plain and !k.repeat) .{ .part = .close } else null,
         .f3 => if (plain) step else null,
         .g => if (m.ctrl and !m.alt and !m.super) step else null,
         .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) for (toggles) |tg| {
-            if (tg.key == k.key) break .{ .part = tg.part };
+            if (tg.key == k.sym) break .{ .part = tg.part };
         } else null else null,
         .enter => switch (place) {
             .field => if (plain) step else if (offers.select_all and m.alt and !m.ctrl and !m.super and !m.shift) .{ .part = .select_all } else if (offers.replacing and m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else null,
@@ -615,7 +615,7 @@ fn chevronAt(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) ?usiz
     const i = f.interaction(chev);
     if (i.clicked) return releaseAt(f);
     // As `common.keyPressed` has it: no repeats, no Ctrl, Alt or Super.
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and (e.key.key == .space or e.key.key == .enter) and common.sentTo(f, n, chev, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and (e.key.sym == .space or e.key.sym == .enter) and common.sentTo(f, n, chev, i)) {
         const m = e.key.mods;
         if (!(m.ctrl or m.alt or m.super)) return n;
     };
@@ -760,7 +760,7 @@ fn firstEdit(f: *const Ui.Frame, field: Id) usize {
         switch (e) {
             .text, .paste => return n,
             .pointer_button => |b| if (b.button == .middle and b.pressed) return n,
-            .key => |k| if (k.pressed) switch (k.key) {
+            .key => |k| if (k.pressed) switch (k.sym) {
                 .backspace, .delete => return n,
                 .x, .v, .z, .y => if (k.mods.ctrl) return n,
                 else => {},
@@ -1135,7 +1135,7 @@ test "#629: an app's own F3 and Alt+C, routed before the bar is built, skip the 
             for (f.events, 0..) |e, n| {
                 if (e != .key or !e.key.pressed) continue;
                 if (takes(f, src, opts, find, n)) continue;
-                if (e.key.key == .f3 or (e.key.key == .c and e.key.mods.alt)) ran += 1;
+                if (e.key.sym == .f3 or (e.key.sym == .c and e.key.mods.alt)) ran += 1;
             }
             return ran;
         }
@@ -1176,7 +1176,7 @@ test "#629: the field's id is known before the bar's first frame, and is the one
     // Every key the bar acts on is in the table, nothing else.
     const k = struct {
         fn of(key: Key, mods: @import("../platform/key.zig").Mods) Event.Key {
-            return .{ .key = key, .code = 0, .mods = mods, .pressed = true };
+            return .{ .sym = key, .code = 0, .mods = mods, .pressed = true };
         }
     }.of;
     try testing.expect((actOn(k(.enter, .{}), .field, offersOf(&s.find, s.opts)) != null) and (actOn(k(.enter, .{ .shift = true }), .field, offersOf(&s.find, s.opts)) != null));
@@ -1516,7 +1516,7 @@ test "review of #650: without Options.select_all, Alt+Enter is the app's and the
     try s.frame();
     try s.expectChanges(&.{});
     try testing.expect(std.mem.indexOf(u8, s.node(.text_input, "Find").?.description, "Alt+Enter") == null);
-    const alt_enter: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .alt = true }, .pressed = true };
+    const alt_enter: Event.Key = .{ .sym = .enter, .code = 0, .mods = .{ .alt = true }, .pressed = true };
     try testing.expect(!(actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
     s.opts.select_all = true;
     try testing.expect((actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
@@ -1526,7 +1526,7 @@ test "review of #650: Ctrl+Alt+Enter in the find field is the bar's only while t
     var s: Scene = undefined;
     try scene(&s);
     defer s.deinit();
-    const all: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true };
+    const all: Event.Key = .{ .sym = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true };
     try testing.expect(!(actOn(all, .field, offersOf(&s.find, s.opts)) != null));
     s.find.replacing = true;
     try testing.expect((actOn(all, .field, offersOf(&s.find, s.opts)) != null));
@@ -1700,7 +1700,7 @@ test "#631: with motion on, the shortcut and a letter in one frame and another i
     t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
     t_ui.typeText(&s.t.ui, "c");
     s.f = try s.t.frame(480, 200, 1);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         s.find.show(false);
         s.f.focusAfter(fieldOf(&s.f, bar_src, s.opts), k);
     };
@@ -1734,7 +1734,7 @@ test "#631: showAt opens the bar at the shortcut's event before its first frame;
     t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
     t_ui.typeText(&s.t.ui, "c");
     try text(&s);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
     };
     s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
@@ -1769,7 +1769,7 @@ test "#650: showAt with a Tab after the shortcut in the same frame: the typing b
     t_ui.typeText(&s.t.ui, "c");
     t_ui.key(&s.t.ui, .tab);
     try two(&s);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
     };
     s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);

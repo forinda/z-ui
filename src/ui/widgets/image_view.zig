@@ -126,7 +126,7 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .equal, .kp_add => z = std.math.clamp(z * step, fit, most),
             .minus, .kp_subtract => z = std.math.clamp(z / step, fit, most),
             .@"0" => {
