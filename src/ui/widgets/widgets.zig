@@ -345,6 +345,8 @@ pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
 pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
 pub const PreferencesGroup = preferences_mod.Group;
 pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+/// An expander row a preferences group began (`PreferencesGroup.beginExpanderRow`).
+pub const PreferencesExpanderRow = preferences_mod.ExpanderRow;
 /// An app's settings by page in a dialog, with a sidebar and a search
 /// over every row (`preferences_dialog.zig`, #698).
 pub const beginPreferencesDialog = preferences_dialog_mod.beginPreferencesDialog;

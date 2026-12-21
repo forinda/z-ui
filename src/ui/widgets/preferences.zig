@@ -9,10 +9,9 @@
 //!     _ = try g.comboRow(@src(), "Font size", &.{ "Small", "Medium", "Large" }, &app.size, .{});
 //!     _ = try g.entryRow(@src(), "Name", gpa, &app.name, .{});
 //!     _ = try g.spinRow(@src(), "Tab width", &app.tab_width, .{ .min = 1, .max = 16 }, .{});
-//!     if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{})) {
-//!         _ = try g.switchRow(@src(), "Show hidden files", &app.hidden, .{});
-//!     }
-//!     try g.endExpanderRow();
+//!     const advanced = try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{});
+//!     if (advanced.open) _ = try g.switchRow(@src(), "Show hidden files", &app.hidden, .{});
+//!     try advanced.end();
 //!     if (try g.actionRow(@src(), "Fonts", .{ .end_icon = zui.icons.lucide.chevron_right })) openFonts();
 //!     if (try g.buttonRow(@src(), "Reset", .{})) reset();
 //!     const height = try g.end(); // what follows goes this far below
@@ -143,6 +142,18 @@ pub const Spin = struct {
 
 /// A preferences group being built (`beginPreferencesGroup`): its rows,
 /// one call each, then `end`.
+/// An expander row `Group.beginExpanderRow` started.
+pub const ExpanderRow = struct {
+    g: *Group,
+    /// Whether its sub-rows show: build them only then.
+    open: bool,
+
+    /// Ends the row, open or not.
+    pub fn end(r: ExpanderRow) error{OutOfMemory}!void {
+        return r.g.endExpanderRow();
+    }
+};
+
 pub const Group = struct {
     f: *Ui.Frame,
     id: Id,
@@ -162,7 +173,7 @@ pub const Group = struct {
     box: usize,
     /// The last row's hover fill, rounded at the bottom by `end`.
     last_fill: ?usize = null,
-    /// Between `beginExpanderRow` and `endExpanderRow`.
+    /// Between `beginExpanderRow` and its `end`.
     in_expander: bool = false,
     /// The last row's suffix button was pressed this frame.
     suffix_pressed: bool = false,
@@ -349,10 +360,10 @@ pub const Group = struct {
     }
 
     /// A row that shows or hides `rows` sub-rows under it while
-    /// `open.*` (flipped by a click, Space or Enter). Returns whether to
-    /// build them: the row calls until `endExpanderRow` are its
-    /// sub-rows. Call `endExpanderRow` either way.
-    pub fn beginExpanderRow(g: *Group, comptime src: std.builtin.SourceLocation, title: []const u8, open: *bool, rows: usize, opts: RowOptions) !bool {
+    /// `open.*` (flipped by a click, Space or Enter). Its `open` says
+    /// whether to build them: the row calls until its `end` are its
+    /// sub-rows. Call `end` either way.
+    pub fn beginExpanderRow(g: *Group, comptime src: std.builtin.SourceLocation, title: []const u8, open: *bool, rows: usize, opts: RowOptions) !ExpanderRow {
         std.debug.assert(!g.in_expander); // one level of sub-rows
         g.in_expander = true;
         const f = g.f;
@@ -367,18 +378,17 @@ pub const Group = struct {
         // How far open: the sub-rows' reveal and the chevron's turn.
         const t = try common.glide(f, .of(id, @src(), 1), if (open.*) 1 else 0);
         try common.chevron(f, p.end.x + p.end.w / 2, p.end.y + p.end.h / 2, t, f.theme.colors.text_muted);
-        if (!open.*) return false;
+        if (!open.*) return .{ .g = g, .open = false };
         const full = @round(row_height * f.scale) * @as(f32, @floatFromInt(rows));
         const content: Rect = .{ .x = g.rect.x, .y = g.y, .w = g.rect.w, .h = full };
         try f.beginNode(.{ .id = region, .role = .group, .label = title, .bounds = content, .labelled_by = id });
         const r, const shown = try expander.beginReveal(f, id, content, t);
         g.sub = .{ .reveal = r, .content = content, .shown = shown };
-        return true;
+        return .{ .g = g, .open = true };
     }
 
-    /// Ends what `beginExpanderRow` started, open or not.
-    pub fn endExpanderRow(g: *Group) error{OutOfMemory}!void {
-        std.debug.assert(g.in_expander); // an endExpanderRow without its begin
+    fn endExpanderRow(g: *Group) error{OutOfMemory}!void {
+        std.debug.assert(g.in_expander); // an end without its begin
         g.in_expander = false;
         const sub = g.sub orelse return;
         g.sub = null;
@@ -657,9 +667,9 @@ const Scene = struct {
         s.entry = try g.entryRow(@src(), "Name", testing.allocator, &s.text, .{});
         s.spun = try g.spinRow(@src(), "Tab width", &s.num, .{ .min = 1, .max = 16 }, .{});
         s.sub_switched = false;
-        if (try g.beginExpanderRow(@src(), "Advanced", &s.open, 1, .{ .subtitle = "Rarely changed" }))
-            s.sub_switched = try g.switchRow(@src(), "Hidden files", &s.hidden, .{});
-        try g.endExpanderRow();
+        const advanced = try g.beginExpanderRow(@src(), "Advanced", &s.open, 1, .{ .subtitle = "Rarely changed" });
+        if (advanced.open) s.sub_switched = try g.switchRow(@src(), "Hidden files", &s.hidden, .{});
+        try advanced.end();
         s.pressed = try g.buttonRow(@src(), "Reset", .{});
         s.height = try g.end();
     }
@@ -1076,8 +1086,7 @@ test "review of #658: rows keep their error set: a builder returning only OutOfM
         fn rows(g: *Group, on: *bool, open: *bool) error{OutOfMemory}!void {
             _ = try g.actionRow(@src(), "Fonts", .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
             _ = try g.switchRow(@src(), "Dark mode", on, .{ .suffix = .{ .icon = lucide.rotate_ccw, .label = "Reset" } });
-            _ = try g.beginExpanderRow(@src(), "Advanced", open, 0, .{});
-            try g.endExpanderRow();
+            try (try g.beginExpanderRow(@src(), "Advanced", open, 0, .{})).end();
         }
     };
     var t: t_ui.TestUi = undefined;
@@ -1102,8 +1111,7 @@ test "review of #658 on main: an expander or button row given a suffix keeps no 
         var f = try t.frame(400, 300, 1);
         var g = try beginPreferencesGroup(&f, @src(), .{ .x = 0, .y = 0, .w = 380, .h = 0 }, "", "", .{});
         var open = false;
-        _ = try g.beginExpanderRow(@src(), "A long title for an expander row here", &open, 0, .{ .suffix = with });
-        try g.endExpanderRow();
+        try (try g.beginExpanderRow(@src(), "A long title for an expander row here", &open, 0, .{ .suffix = with })).end();
         _ = try g.end();
         for (f.semantics.nodes.items) |n| if (n.role == .label and std.mem.startsWith(u8, n.label, "A long")) {
             widths[k] = n.bounds.w;
@@ -1205,9 +1213,9 @@ test "golden: a preferences group with a row of each kind, dark, light and high 
             _ = try g.comboRow(@src(), "Theme", &.{ "Light", "Dark", "Follow the desktop" }, &choice, .{});
             _ = try g.entryRow(@src(), "Name", testing.allocator, &text, .{});
             _ = try g.spinRow(@src(), "Tab width", &num, .{ .min = 1, .max = 16 }, .{});
-            if (try g.beginExpanderRow(@src(), "Advanced", &open, 1, .{}))
-                _ = try g.switchRow(@src(), "Hidden files", &hidden, .{ .disabled = true });
-            try g.endExpanderRow();
+            const advanced = try g.beginExpanderRow(@src(), "Advanced", &open, 1, .{});
+            if (advanced.open) _ = try g.switchRow(@src(), "Hidden files", &hidden, .{ .disabled = true });
+            try advanced.end();
             _ = try g.actionRow(@src(), "Version", .{ .activatable = false, .value = "1.2.0" });
             _ = try g.buttonRow(@src(), "Reset", .{ .suggested = true });
             _ = try g.end();

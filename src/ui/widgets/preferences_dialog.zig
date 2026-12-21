@@ -211,7 +211,7 @@ pub const PreferencesDialog = struct {
 
 /// While `open.*`, the preferences dialog over `pages` (at least one);
 /// `gpa` is the search text's allocator. Null while closed; else build
-/// the pages `next` gives, then call `endPreferencesDialog`. Opened, the
+/// the pages `next` gives, then call its `end`. Opened, the
 /// search is cleared.
 pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, gpa: std.mem.Allocator, prefs: *Preferences, pages: []const Page, opts: Options) !?PreferencesDialog {
     std.debug.assert(pages.len > 0); // a dialog of no pages
@@ -369,7 +369,7 @@ fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
     // Escape not taken by what's in it (a popup, a field clearing its
     // own text, a page going back with the focus in it): back from a
     // sub-page, then the search cleared, wherever the focus is; else
-    // `endDialog` closes it.
+    // `DialogView.end` closes it.
     if (!f.escape_taken and dialog.onTop(f)) for (f.events) |e| {
         if (e != .key or !e.key.pressed or e.key.sym != .escape or e.key.repeat) continue;
         if (prefs.nav.len > 1) {

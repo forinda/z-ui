@@ -50,7 +50,7 @@ pub const Options = struct {
     content_height: f32 = 0,
 };
 
-/// An expander being built (`beginExpander`); give it to `endExpander`.
+/// An expander being built (`beginExpander`); end it with `end`.
 pub const Expander = struct {
     /// Ends the expander: its content's clip, and the part not shown yet
     /// kept from input.
@@ -71,7 +71,7 @@ pub const Expander = struct {
     /// The header's id.
     id: Id,
     /// The part of the content not yet shown while it reveals: clipped,
-    /// and kept from input (`endExpander`).
+    /// and kept from input (`Expander.end`).
     hidden: ?Rect = null,
     /// Where the content's input regions start among those registered.
     regions_from: usize = 0,
@@ -80,7 +80,7 @@ pub const Expander = struct {
 /// An expander whose header is `rect` (pixels), showing `title`, its
 /// content below it while `open.*` (flipped by a click, Space or Enter).
 /// Build the content in `content` when it isn't null, then call
-/// `endExpander`.
+/// `Expander.end`.
 pub fn beginExpander(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, title: []const u8, open: *bool, opts: Options) error{OutOfMemory}!Expander {
     return build(f, f.id(src, opts.key), rect, title, open, opts.content_height, true);
 }
@@ -92,7 +92,7 @@ fn endExpander(f: *Ui.Frame, e: Expander) error{OutOfMemory}!void {
     f.endNode();
 }
 
-/// Content being revealed (`beginReveal`); give it to `endReveal`.
+/// Content being revealed (`beginReveal`); end it with `end`.
 pub const Reveal = struct {
     /// Ends the reveal: the part not shown yet takes no input, nor Tab.
     pub fn end(v: Reveal) error{OutOfMemory}!void {
@@ -111,7 +111,7 @@ pub const Reveal = struct {
 
 /// Starts revealing `content` (pixels, at its full height) down to its
 /// fraction `t` (0..1, the caller's `glide`): clips to the part shown.
-/// What's built until `endReveal` is the content. `id` is the owner's
+/// What's built until `Reveal.end` is the content. `id` is the owner's
 /// (an expander's header, an expander row). Returns the height shown.
 pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemory}!struct { Reveal, f32 } {
     const shown = @round(content.h * t);

@@ -73,7 +73,7 @@ pub const Built = struct {
     leaving: bool = false,
 };
 
-/// A stack being built: `next` gives its pages, `endViewStack` ends it.
+/// A stack being built: `next` gives its pages, `end` ends it.
 pub const ViewStack = struct {
     /// Ends the stack, after its pages.
     pub fn end(v: *ViewStack) error{OutOfMemory}!void {

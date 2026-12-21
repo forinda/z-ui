@@ -32,7 +32,7 @@ const State = struct {
     focus_before: Id = .none,
     /// Give the first control in it the focus, once it's built.
     focus_first: bool = false,
-    /// The app's flag, for `endDialog` (this frame's).
+    /// The app's flag, for `DialogView.end` (this frame's).
     open: *bool = undefined,
     id: Id = .none,
     /// Its first node in the semantic tree, this frame.
@@ -110,7 +110,7 @@ pub fn onTop(f: *Ui.Frame) bool {
 /// Ends the dialog `beginDialog` started. Escape closes it here, after
 /// its content: a popup or a dialog in it takes the Escape first.
 fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
-    const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an endDialog without beginDialog
+    const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an end without beginDialog
     f.popId();
     // Escape is the dialog's on top (its backdrop the topmost trap), when
     // no popup over it took it.

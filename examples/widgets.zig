@@ -372,10 +372,9 @@ fn preferences(app: *App, f: *zui.Ui.Frame) !void {
             // The expander row's sub-row is built only while open; the
             // Network row opens a sub-page (a back button, Escape back).
             var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Files", "", .{});
-            if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
-                if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
-            }
-            try g.endExpanderRow();
+            const advanced = try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" });
+            if (advanced.open and try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
+            try advanced.end();
             if (try g.actionRow(@src(), "Network", .{ .icon = zui.icons.lucide.network, .end_icon = zui.icons.lucide.chevron_right })) try app.prefs.push(f, "network", "Network");
             _ = try g.end();
         } else if (std.mem.eql(u8, p.name, "network")) {

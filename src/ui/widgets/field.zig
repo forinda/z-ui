@@ -19,7 +19,7 @@
 //! through a context pointer; and the field finds the control in what
 //! was built in between (its first node, its first focusable region),
 //! so it needs no seam on the widgets. Everything is drawn by
-//! `endField`, once it knows the control's state (disabled, invalid).
+//! `Field.end`, once it knows the control's state (disabled, invalid).
 //!
 //! What it adds, as HTML's `<label for>` with `aria-describedby`:
 //! - the label above the control, or beside it in a rect of the
@@ -109,10 +109,10 @@ pub const Options = struct {
     /// Tells apart fields built by the same call (in a loop).
     key: u64 = 0,
     /// Help under the control ("We never share it."); empty for none.
-    /// Borrowed until `endField`.
+    /// Borrowed until `Field.end`.
     hint: []const u8 = "",
     /// What's wrong with the value, from the app's validation; null for
-    /// nothing. Replaces the hint while shown. Borrowed until `endField`.
+    /// nothing. Replaces the hint while shown. Borrowed until `Field.end`.
     @"error": ?[]const u8 = null,
     /// When the error shows.
     show: Show = .always,
@@ -128,7 +128,7 @@ pub const Options = struct {
     label_rect: ?Rect = null,
 };
 
-/// A field being built (`beginField`); give it to `endField`.
+/// A field being built (`beginField`); end it with `end`.
 pub const Field = struct {
     /// Ends the field: ties the control built since to the label and
     /// message, and draws them.
@@ -167,8 +167,8 @@ const Kept = struct {
 };
 
 /// A field in `rect` (pixels) labelled `label`: build its control in
-/// `Field.control`, then call `endField`. `label` is borrowed until
-/// `endField`.
+/// `Field.control`, then call `Field.end`. `label` is borrowed until
+/// `Field.end`.
 pub fn beginField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, label: []const u8, opts: Options) error{OutOfMemory}!Field {
     const id = f.id(src, opts.key);
     const kept = try keptOf(f, id);
@@ -209,7 +209,7 @@ fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     const id = fld.id;
     const kept = try keptOf(f, id);
     var nodes = f.semantics.nodes.items;
-    std.debug.assert(fld.label_node < nodes.len); // endField without its beginField
+    std.debug.assert(fld.label_node < nodes.len); // end without its beginField
     const parent = nodes[fld.label_node].parent;
     // The control: the first node built after the label at its level.
     const ctl_index = for (nodes[fld.label_node + 1 ..], fld.label_node + 1..) |n, k| {

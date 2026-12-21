@@ -83,7 +83,7 @@ pub const Navigation = struct {
     /// under.
     refocus: Id = .none,
     /// Counts pushes and pops: a change while the view is built asks
-    /// for a frame to show it (`endNavigationView`).
+    /// for a frame to show it (`NavigationView.end`).
     changes: u32 = 0,
 
     /// A stack holding the page `page` titled `heading`. Panics on a

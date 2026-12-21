@@ -116,7 +116,7 @@ const State = struct {
     nested_len: u8 = 0,
     nested_next: [max_nested]Rect = undefined,
     nested_next_len: u8 = 0,
-    /// Drawn in a group while it fades in: `endPopup` ends it.
+    /// Drawn in a group while it fades in: `PopupView.end` ends it.
     fading: bool = false,
 
     // ponytail: popups nested deeper than this inside one count as
@@ -219,7 +219,7 @@ pub const PopupView = struct {
 };
 
 fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
-    const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an endPopup without beginPopup
+    const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an end without beginPopup
     f.endNode();
     try (common.Fade{ .f = f, .began = st.fading }).end();
     try f.popLayer();

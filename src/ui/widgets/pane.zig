@@ -910,7 +910,7 @@ test "a narrow status bar keeps its items inside it, the end's first" {
     try testing.expect(left_end <= end_x);
 }
 
-test "#416: a panel's style is its tone, and the widgets inside it draw with it until endPanel" {
+test "#416: a panel's style is its tone, and the widgets inside it draw with it until its end" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
