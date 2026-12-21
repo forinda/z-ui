@@ -199,9 +199,9 @@ pub const List = struct {
         const selected = k >= l.low and k <= l.high;
         const c = f.theme.colors;
         if (selected) {
-            try f.add(.{ .rect = .{ .rect = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
+            try f.add(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            try f.add(.{ .rect = .{ .rect = rect, .color = c.control } });
+            try f.add(.{ .rect = .{ .bounds = rect, .color = c.control } });
         };
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
@@ -229,7 +229,7 @@ pub const List = struct {
         if (l.gap) |g| {
             const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
             const thick = @max(2, @round(2 * f.scale));
-            try f.add(.{ .rect = .{ .rect = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
         }
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
@@ -712,7 +712,7 @@ test "rows don't light up under the pointer when something covers the list" {
         _ = try l.end();
         // A cover over the list, as a popup is.
         _ = try f.interact(f.id(@src(), 0), view, .{ .click = true, .block = true });
-        for (f.list.commands.items) |c| if (c == .rect and c.rect.rect.y == 2 * test_row_h and std.meta.eql(c.rect.color, control)) return error.TestRowLit;
+        for (f.list.commands.items) |c| if (c == .rect and c.rect.bounds.y == 2 * test_row_h and std.meta.eql(c.rect.color, control)) return error.TestRowLit;
         try f.end();
     }
 }
@@ -804,8 +804,8 @@ test "reorder: a row dragged between two others says where it moves; a gap line 
     x.result = try build(&f, 10, &x.sel, .{ .reorder = true }, &x.built);
     try testing.expect(f.dragged() != null);
     var line_y: ?f32 = null;
-    for (f.list.commands.items) |c| if (c == .rect and c.rect.rect.h <= 2 and c.rect.rect.w == view.w) {
-        line_y = c.rect.rect.y;
+    for (f.list.commands.items) |c| if (c == .rect and c.rect.bounds.h <= 2 and c.rect.bounds.w == view.w) {
+        line_y = c.rect.bounds.y;
     };
     try f.end();
     try testing.expect(line_y != null and @abs(line_y.? - 80) <= 2);

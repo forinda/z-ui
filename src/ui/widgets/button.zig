@@ -110,14 +110,14 @@ pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core
                 .normal => try common.hoverFill(f, id, i),
                 .primary => c.accent,
             };
-            try f.add(.{ .rect = .{ .rect = rect, .color = bg, .radius = radii } });
+            try f.add(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
         },
         .outline, .flat => {
             const t = if (disabled) 0 else try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
-            if (t > 0) try f.add(.{ .rect = .{ .rect = rect, .color = c.control.fade(t), .radius = radii } });
+            if (t > 0) try f.add(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
             if (variant == .outline) {
                 const edge = if (disabled or kind == .normal) c.border else c.accent;
-                try f.add(.{ .border = .{ .rect = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
+                try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
             }
         },
     }
@@ -187,7 +187,7 @@ test "a button draws its background and its label centered, and says what it is"
     var f = try t.frame(200, 100, 1);
     _ = try ok(&f, .{});
     const bg = t_ui.first(&f, .rect).?;
-    try testing.expectEqual(at, bg.rect);
+    try testing.expectEqual(at, bg.bounds);
     try testing.expectEqual(f.theme.colors.control, bg.color);
     const g = t_ui.first(&f, .glyph).?;
     const w = measure.width(&t.faces, "OK", 14);
@@ -365,7 +365,7 @@ test "an icon button draws its glyph and is described by its label" {
     defer t.deinit();
     var f = try t.frame(200, 100, 1);
     _ = try iconButton(&f, @src(), .{ .x = 0, .y = 0, .w = 30, .h = 30 }, '+', "Add", .{});
-    try testing.expectEqual(t.sans.glyphIndex('+'), t_ui.first(&f, .glyph).?.glyph);
+    try testing.expectEqual(t.sans.glyphIndex('+'), t_ui.first(&f, .glyph).?.id);
     try testing.expectEqualStrings("Add", f.semantics.nodes.items[0].label);
     try testing.expectEqual(.button, f.semantics.nodes.items[0].role);
 }
@@ -403,7 +403,7 @@ test "#699: an outline button: no fill, a 1 px edge and its label in its kind's 
         _ = try ok(&f, .{ .kind = kind, .variant = .outline });
         try testing.expectEqual(null, t_ui.first(&f, .rect));
         const b = t_ui.first(&f, .border).?;
-        try testing.expectEqual(at, b.rect);
+        try testing.expectEqual(at, b.bounds);
         try testing.expectEqual(edge, b.color);
         try testing.expectEqual(2, b.width); // 1 px at scale 2
         try testing.expectEqual(fg, t_ui.first(&f, .glyph).?.color);

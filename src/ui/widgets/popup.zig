@@ -193,10 +193,10 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     st.fading = try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)));
     // A soft shadow and a quiet edge a step off the surface, as GTK's
     // and Chromium's popovers; high contrast keeps the strong border.
-    try f.add(.{ .shadow = .{ .rect = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.add(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
-    try f.add(.{ .border = .{ .rect = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
@@ -286,11 +286,11 @@ const Scene = struct {
         }
         s.inner = try beginPopup(f, @src(), &s.open, anchor, 80, 50, .{ .label = "Menu" });
         if (s.inner) |_| {
-            try f.add(.{ .rect = .{ .rect = r(0, 0, 1, 1), .color = .hex(0x123456) } });
+            try f.add(.{ .rect = .{ .bounds = r(0, 0, 1, 1), .color = .hex(0x123456) } });
             try endPopup(f);
         }
         s.under_clicked = (try f.interact(f.id(@src(), 0), under, .{ .click = true })).clicked;
-        try f.add(.{ .rect = .{ .rect = under, .color = .hex(0x654321) } });
+        try f.add(.{ .rect = .{ .bounds = under, .color = .hex(0x654321) } });
         try f.end();
     }
 
@@ -315,8 +315,8 @@ test "#413: a popup fades in over GNOME's 200 ms, taking clicks all the while; t
     try testing.expectEqual(0, groupOpacity(&s.f).?);
     const g = t_ui.first(&s.f, .push_group).?;
     const shadow = t_ui.first(&s.f, .shadow).?;
-    try testing.expect(g.rect.x <= shadow.rect.x - shadow.blur and g.rect.y <= shadow.rect.y - shadow.blur);
-    try testing.expect(g.rect.x + g.rect.w >= shadow.rect.x + shadow.rect.w + shadow.blur);
+    try testing.expect(g.bounds.x <= shadow.bounds.x - shadow.blur and g.bounds.y <= shadow.bounds.y - shadow.blur);
+    try testing.expect(g.bounds.x + g.bounds.w >= shadow.bounds.x + shadow.bounds.w + shadow.blur);
     try testing.expect(s.f.redraw);
     s.t.ui.clock_ms = 100;
     try s.frame();
@@ -391,7 +391,7 @@ test "#392: with popups of the window's own: one is asked for next to its anchor
     try s.frame();
     const pad = @round(s.f.theme.spacing.sm);
     try testing.expectEqual(r(150 + pad, 80 + pad, 80 - 2 * pad, 50 - 2 * pad), s.inner.?);
-    try testing.expectEqual(box, t_ui.firstIn(s.f.native_layers.items[0].list.commands.items, .rect).?.rect);
+    try testing.expectEqual(box, t_ui.firstIn(s.f.native_layers.items[0].list.commands.items, .rect).?.bounds);
     // A press in it there is its own.
     try s.click(160, 95);
     try testing.expect(s.open);

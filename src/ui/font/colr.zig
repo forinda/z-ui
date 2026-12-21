@@ -189,7 +189,7 @@ const Ctx = struct {
                     const p: path.Path = .{ .segments = outer.segs, .paint = .{ .solid = .{ .r = 0, .g = 0, .b = 0 } }, .transform = outer.t };
                     try c.charge(outer.segs.len);
                     const box = path.bounds(p) orelse return;
-                    try c.list.add(c.a, .{ .push_group = .{ .rect = grown(box), .clip = p } });
+                    try c.list.add(c.a, .{ .push_group = .{ .bounds = grown(box), .clip = p } });
                     try c.paint(child, t, inner, depth + 1);
                     try c.list.add(c.a, .pop_group);
                 } else try c.paint(child, t, inner, depth + 1);

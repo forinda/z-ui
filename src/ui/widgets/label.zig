@@ -321,7 +321,7 @@ test "review of #710: a semibold face lacking a character leaves it to the regul
     try testing.expectEqual(2, glyphs.items.len);
     try testing.expectEqual(semi_id, glyphs.items[0].font);
     try testing.expectEqual(regular, glyphs.items[1].font); // not the semibold's missing glyph
-    try testing.expect(glyphs.items[1].glyph != 0);
+    try testing.expect(glyphs.items[1].id != 0);
     try testing.expect(glyphs.items[1].synthetic.bold); // made semibold-ish: bold made up
     try testing.expect(!glyphs.items[0].synthetic.bold);
     // A fallback family with a bold face but no semibold draws in its bold.
@@ -430,7 +430,7 @@ test "text too wide for one line ends in an ellipsis, within the rect" {
     for (f.list.commands.items) |c| if (c == .glyph) {
         last = c.glyph;
     };
-    try testing.expectEqual(t.sans.glyphIndex(0x2026), last.?.glyph);
+    try testing.expectEqual(t.sans.glyphIndex(0x2026), last.?.id);
     try testing.expect(last.?.x + measure.width(&t.faces, "\u{2026}", 14) <= 60.5);
     // What it says is still the whole text.
     try testing.expectEqualStrings("A rather long label", f.semantics.nodes.items[0].label);
@@ -500,7 +500,7 @@ test "a wrapped line never ends in an ellipsis, even where kerning made it measu
     while (w <= 52) : (w += 1) {
         var f = try t.frame(300, 400, 1);
         try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 400 }, "AVAVAVAVAVAVAVAVAVAVLTLTLTLTLTLTLT", .{ .wrap = true, .size = 28 });
-        for (f.list.commands.items) |c| if (c == .glyph) try testing.expect(c.glyph.glyph != dots);
+        for (f.list.commands.items) |c| if (c == .glyph) try testing.expect(c.glyph.id != dots);
     }
 }
 
@@ -515,7 +515,7 @@ test "text cut short with an ellipsis stays inside its rect, kerning and all" {
         while (w < 200) : (w += 0.5) {
             var f = try t.frame(300, 100, 1);
             try label(&f, .{ .x = 0, .y = 0, .w = w, .h = 40 }, s, .{ .size = 28 });
-            for (f.list.commands.items) |c| if (c == .glyph and c.glyph.glyph == dots) {
+            for (f.list.commands.items) |c| if (c == .glyph and c.glyph.id == dots) {
                 try testing.expect(c.glyph.x + dots_w <= w + 0.01);
             };
         }
@@ -534,8 +534,8 @@ test "wrapped lines keep their paragraph's direction; start is the right edge in
     var dot: f32 = 0;
     var a: f32 = 0;
     for (f.list.commands.items) |c| if (c == .glyph) {
-        if (c.glyph.glyph == t.sans.glyphIndex('.')) dot = c.glyph.x;
-        if (c.glyph.glyph == t.sans.glyphIndex('a')) a = c.glyph.x;
+        if (c.glyph.id == t.sans.glyphIndex('.')) dot = c.glyph.x;
+        if (c.glyph.id == t.sans.glyphIndex('a')) a = c.glyph.x;
     };
     try testing.expect(dot < a); // "abc." in a right-to-left paragraph: ".abc"
     // Its line ends at the right edge.

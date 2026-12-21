@@ -6214,7 +6214,7 @@ test "#230: Ui.run opens a second toplevel, draws it on its own surface, and clo
         toplevel: u32 = 0,
         heard: bool = false,
         fn build(app: *@This(), fr: *Ui.Frame) !void {
-            try fr.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try fr.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
             if (fr.window_id == .main) return;
             const o = app.ui.platformWindow(Window, fr.window_id).?;
             try testing.expectEqual(30, fr.width); // its own size
@@ -6608,7 +6608,7 @@ test "#392: Ui.run: a menu on a popup surface of its own, drawn there with its s
         shown: bool = false,
         closed: bool = false,
         fn build(app: *@This(), fr: *Ui.Frame) !void {
-            try fr.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try fr.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
             try testing.expect(fr.popup_native);
             if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |_| try widgets.endPopup(fr);
             // Placed: this frame shows it; then the user clicks another app.

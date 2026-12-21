@@ -309,7 +309,7 @@ fn colorGlyph(c: *GlyphCache, f: *const Font, glyph: u16, size_px: f32, subpixel
     var image: Bitmap = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w };
     // Scaled as any image is drawn: in linear light, averaged when
     // shrunk past 2× (Noto's 109 px strike drawn at 14 px).
-    const cmd: DrawList.Command = .{ .image = .{ .rect = .{ .x = rect.x - left, .y = rect.y - top, .w = rect.w, .h = rect.h }, .width = png.width, .height = png.height, .pixels = png.pixels } };
+    const cmd: DrawList.Command = .{ .image = .{ .bounds = .{ .x = rect.x - left, .y = rect.y - top, .w = rect.w, .h = rect.h }, .pixel_width = png.width, .pixel_height = png.height, .pixels = png.pixels } };
     software.render(gpa, &.{cmd}, &image, &c.rasterizer.?, c) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidFont,

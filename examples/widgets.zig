@@ -122,7 +122,7 @@ pub const App = struct {
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The window: a menu bar, the panes, a status bar. The panes may
         // shrink past what they hold (`min = 0`), so the status bar stays

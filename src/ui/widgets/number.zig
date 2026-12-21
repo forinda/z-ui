@@ -131,7 +131,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         // Not by colour alone: a 2 px edge and the alert icon, as a
         // field's error shows.
         const c = f.theme.colors;
-        try f.add(.{ .border = .{ .rect = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
         const sz = alert_size * f.scale;
         const ic: Rect = .{ .x = rect.x + rect.w - sz - @round(f.theme.spacing.sm * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
         try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });

@@ -297,11 +297,11 @@ fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void 
     const s = f.scale;
     // Tinted over the surface, not over what's behind (a selected
     // row's fill): the text reads the same on any row.
-    try f.add(.{ .rect = .{ .rect = rect, .color = f.theme.colors.surface, .radius = .all(rect.h / 2) } });
-    try f.add(.{ .rect = .{ .rect = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface, .radius = .all(rect.h / 2) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
     const d = @round(8 * s);
     const pad = @round(10 * s);
-    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + pad, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d }, .color = color, .radius = .all(d / 2) } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + pad, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d }, .color = color, .radius = .all(d / 2) } });
     const x = rect.x + pad + d + @round(6 * s);
     try zui.widgets.label(f, .{ .x = x, .y = rect.y, .w = @max(0, rect.x + rect.w - x - pad), .h = rect.h }, text, .{ .role = .caption, .color = f.theme.colors.text });
 }
@@ -310,7 +310,7 @@ fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void 
 /// a side.
 fn logo(f: *zui.Ui.Frame, rect: Rect) !void {
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.accent, .radius = .all(@round(rect.w * 0.24)) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.accent, .radius = .all(@round(rect.w * 0.24)) } });
     const inset = @round(rect.w * 0.22);
     try zui.widgets.icon(f, .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset }, zui.icons.lucide.list_checks, .{ .color = c.on_accent, .size = rect.w - 2 * inset });
 }
@@ -319,9 +319,9 @@ fn logo(f: *zui.Ui.Frame, rect: Rect) !void {
 fn card(f: *zui.Ui.Frame, rect: Rect) !void {
     const c = f.theme.colors;
     const r = f.theme.radii.lg * f.scale;
-    try f.add(.{ .shadow = .{ .rect = .{ .x = rect.x, .y = rect.y + @round(4 * f.scale), .w = rect.w, .h = rect.h }, .color = zui.Color.hexa(0x00000030), .blur = @round(16 * f.scale), .radius = .all(r) } });
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(r) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border.fade(0.6), .width = @max(1, @round(f.scale)), .radius = .all(r) } });
+    try f.add(.{ .shadow = .{ .bounds = .{ .x = rect.x, .y = rect.y + @round(4 * f.scale), .w = rect.w, .h = rect.h }, .color = zui.Color.hexa(0x00000030), .blur = @round(16 * f.scale), .radius = .all(r) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(r) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = c.border.fade(0.6), .width = @max(1, @round(f.scale)), .radius = .all(r) } });
 }
 
 /// The app's state; `build` draws a frame from it.
@@ -538,7 +538,7 @@ pub const App = struct {
         try f.pushStyle(.{ .padding = 12 });
         defer f.popTheme();
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
         if (!app.has_profile) return app.welcome(f);
 
         // The issue's shortcuts wait while Preferences, a modal dialog,
@@ -605,7 +605,7 @@ pub const App = struct {
         // The filter as tabs over the issues: a line under the bar, the
         // chosen tab's underline sliding along it.
         const fb = l.rect(bar);
-        try f.add(.{ .rect = .{ .rect = .{ .x = fb.x, .y = fb.y + fb.h - @max(1, @round(s)), .w = fb.w, .h = @max(1, @round(s)) }, .color = f.theme.colors.border.fade(0.5) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = fb.x, .y = fb.y + fb.h - @max(1, @round(s)), .w = fb.w, .h = @max(1, @round(s)) }, .color = f.theme.colors.border.fade(0.5) } });
         _ = try w.tabs(f, @src(), l.rect(filter), &filter_names, &app.filter, .{ .label = "Show" });
         try w.label(f, l.rect(sort_label), "Sort by", .{ .role = .caption });
         _ = try w.dropdown(f, @src(), l.rect(sort), &sort_names, &app.sort, .{ .label = "Sort by" });
@@ -645,8 +645,8 @@ pub const App = struct {
         const c = f.theme.colors;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
-        try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
-        try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + rect.w - @max(1, @round(s)), .y = rect.y, .w = @max(1, @round(s)), .h = rect.h }, .color = c.border.fade(0.5) } });
+        try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + rect.w - @max(1, @round(s)), .y = rect.y, .w = @max(1, @round(s)), .h = rect.h }, .color = c.border.fade(0.5) } });
 
         const name = app.config.getString("profile.name") orelse "";
         const email = app.config.getString("profile.email") orelse "";
@@ -687,7 +687,7 @@ pub const App = struct {
 
         // Who's using it: initials on an accent disc.
         const a = l.rect(avatar);
-        try f.add(.{ .rect = .{ .rect = a, .color = c.accent, .radius = .all(a.w / 2) } });
+        try f.add(.{ .rect = .{ .bounds = a, .color = c.accent, .radius = .all(a.w / 2) } });
         // Each word's first character, whole (É, not half of it).
         var initials: [8]u8 = undefined;
         var n: usize = 0;
@@ -849,7 +849,7 @@ pub const App = struct {
             // Quiet text, but full strength on the selected row's fill.
             const muted = if (row.selected) c.text else c.text_muted;
             // A hairline between cards.
-            try f.add(.{ .rect = .{ .rect = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
             const top = @round(r.y + (r.h - 2 * line) / 2);
             // Right: status and priority, then due and updated.
             const right_w = @round(250 * s);
@@ -1031,7 +1031,7 @@ pub const App = struct {
         }
         // A line between the issue and its planning.
         const pl = at(&l, planning, dy);
-        try f.add(.{ .rect = .{ .rect = .{ .x = pl.x, .y = pl.y - @round(gap / 2), .w = rect.w - 2 * pad, .h = @max(1, @round(s)) }, .color = c.border.fade(0.5) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = pl.x, .y = pl.y - @round(gap / 2), .w = rect.w - 2 * pad, .h = @max(1, @round(s)) }, .color = c.border.fade(0.5) } });
         try w.label(f, pl, "Planning", .{ .role = .caption, .weight = .semibold });
         {
             const fld = try form.field(f, "status", .{}, at(&l, status, dy), "Status", .{});

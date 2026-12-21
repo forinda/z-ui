@@ -4149,7 +4149,7 @@ test "steady-state frames allocate nothing" {
     var after_warmup: usize = 0;
     for (0..50) |i| {
         var f = try ui.begin(800, 600, 1);
-        for (0..1000) |_| try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
+        for (0..1000) |_| try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
         _ = try f.arena.alloc(u8, 3000); // widget scratch
         for (0..100) |k| { // interactive widgets with state
             const w = f.id(@src(), k);
@@ -4176,8 +4176,8 @@ test "render draws a built frame into a bitmap" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(4, 2, 1);
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
-    try f.add(.{ .rect = .{ .rect = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff) } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff) } });
     var px: [8]u32 = @splat(0x12345678);
     var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 2, .stride = 4 };
     try ui.render(&f, &b);
@@ -4193,10 +4193,10 @@ test "renders split across threads only when asked, in tests; on threads, the sa
     defer ui.deinit();
     try testing.expectEqual(1, ui.render_threads.count); // tests draw on one thread
     var f = try ui.begin(320, 200, 1);
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .color = Color.hex(0x1e1e2e) } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .color = Color.hex(0x1e1e2e) } });
     for (0..40) |i| {
         const k: f32 = @floatFromInt(i);
-        try f.add(.{ .rect = .{ .rect = .{ .x = k * 7.3, .y = k * 4.1, .w = 60.5, .h = 33.25 }, .color = Color.hexa(0x3584e4a0), .radius = .all(9) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = k * 7.3, .y = k * 4.1, .w = 60.5, .h = 33.25 }, .color = Color.hexa(0x3584e4a0), .radius = .all(9) } });
     }
     const one = try testing.allocator.alloc(u32, 320 * 200);
     defer testing.allocator.free(one);
@@ -4224,12 +4224,12 @@ test "run keeps a shrunk image averaged while frames draw it, and drops it after
         photo: [64 * 64]u32 = @splat(0xff3584e4),
         fn build(app: *@This(), f: *Frame) !void {
             app.frames += 1;
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // Seen, averaged into the cache, found there (moved a pixel a
             // frame, so each is drawn); then gone.
             if (app.frames <= 3) {
                 const at: f32 = @floatFromInt(app.frames);
-                try f.add(.{ .image = .{ .rect = .{ .x = at, .y = 2, .w = 8, .h = 8 }, .width = 64, .height = 64, .pixels = &app.photo } });
+                try f.add(.{ .image = .{ .bounds = .{ .x = at, .y = 2, .w = 8, .h = 8 }, .pixel_width = 64, .pixel_height = 64, .pixels = &app.photo } });
             }
             if (app.frames < 5) f.redraw = true;
         }
@@ -4420,7 +4420,7 @@ test "every frame run builds is ended: its layers are in its list" {
 }
 
 fn colorRect(f: *Frame, c: u8) !void {
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = c, .g = 0, .b = 0 } } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = c, .g = 0, .b = 0 } } });
 }
 
 test "layers draw over the base, whenever they're built: by z, then in the order pushed" {
@@ -4543,7 +4543,7 @@ test "a frame that took input is built again before it is shown: what the input 
         white: bool = false,
         fn build(app: *@This(), f: *Frame) !void {
             // Drawn from the state before the press below changes it.
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
             for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
                 app.white = true;
             };
@@ -4653,10 +4653,10 @@ test "run drives a headless window: injected clicks change what's drawn, then it
                 else => {},
             };
             f.cursor = .pointer;
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // One white column per click so far.
             const n: f32 = @floatFromInt(app.clicks);
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5011,7 +5011,7 @@ test "a frame that changed nothing isn't counted as shown" {
         fn build(app: *@This(), f: *Frame) !void {
             app.frames += 1;
             f.redraw = app.frames == 1; // a second frame, the same
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
         }
     };
     var app: App = .{};
@@ -5034,11 +5034,11 @@ test "two far-apart changes are drawn and shown as two small areas" {
             for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
                 app.clicks += 1;
             };
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // A caret at the top left and a clock at the bottom right,
             // both moved by a click.
-            try f.add(.{ .rect = .{ .rect = .{ .x = 10 + app.clicks, .y = 10, .w = 1, .h = 16 }, .color = Color.hex(0xffffff) } });
-            try f.add(.{ .rect = .{ .rect = .{ .x = 350, .y = 280, .w = 30 + app.clicks, .h = 10 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 10 + app.clicks, .y = 10, .w = 1, .h = 16 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 350, .y = 280, .w = 30 + app.clicks, .h = 10 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5062,7 +5062,7 @@ test "a headless resize to the same pixel size repaints everything" {
     defer ui.deinit();
     const App = struct {
         fn build(_: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5085,8 +5085,8 @@ test "a change of glyph settings redraws text whose commands are the same" {
         id: u16,
         glyph: u16,
         fn build(app: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
-            try f.add(.{ .glyph = .{ .font = app.id, .glyph = app.glyph, .size = 11.6, .x = 10, .y = 20, .color = Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 20, .color = Color.hex(0x000000) } });
         }
     };
     var app: App = .{ .id = ui.faces[0].id, .glyph = ui.faces[0].font.glyphIndex('x') };
@@ -5110,9 +5110,9 @@ test "a hinted glyph taken away leaves nothing behind" {
         glyph: u16,
         shown: bool,
         fn build(app: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
             // Box drawing, stretched a row above its unhinted box.
-            if (app.shown) try f.add(.{ .glyph = .{ .font = app.id, .glyph = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
+            if (app.shown) try f.add(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
         }
     };
     var pixels: [2][]u32 = undefined;
@@ -5283,7 +5283,7 @@ test "an animation on a headless window draws one frame per frame_ms of time giv
             app.frames += 1;
             f.redraw = true; // animating: a new frame every refresh
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5311,7 +5311,7 @@ test "a wake builds a frame, once however many came" {
             // A background job finishing during the first frame.
             if (app.frames == 1) for (0..3) |_| app.ui.wake();
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -5347,7 +5347,7 @@ test "a repeating timer is heard in frames at its beats on the headless clock, a
             }
             // Stopped from a frame, by the frame's own handle.
             if (app.n == 3) f.sources.?.removeTimer(app.beat);
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .beat = try ui.sources.addTimer(100, true), .once = try ui.sources.addTimer(250, false) };
@@ -5377,7 +5377,7 @@ test "a timer started before run counts from run's first clock, not from zero" {
             for (f.timers) |t| if (t == app.once) {
                 app.at = f.time_ms;
             };
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .once = try ui.sources.addTimer(1000, false) };
@@ -5475,7 +5475,7 @@ test "a post from a frame is heard in the next frame" {
             if (f.posts.len > 0) app.heard_in = app.frames;
             if (app.frames == 1) try app.ui.post(.{ .kind = 1 });
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -7364,7 +7364,7 @@ test "review of #487: a frame that hears a notification's action shows what it c
         white: bool = false,
         fn build(app: *@This(), f: *Frame) !void {
             // Drawn before the action below changes it.
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
             if (f.notification_actions.len > 0) app.white = true;
             app.frames += 1;
             if (app.frames != 1) return;
@@ -7441,7 +7441,7 @@ const CloseAsker = struct {
         }
         // The "save changes?" dialog, once asked: a white window.
         const shade = if (app.asked > 0) Color.hex(0xffffff) else Color.hex(0x000000);
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
     }
 };
 
@@ -7562,7 +7562,7 @@ test "animate under run: frames come while it moves, then the window idles" {
             app.last = v;
             if (app.frames == 1) f.redraw_in = 10;
             // Something visible, so each frame is shown and paced.
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -7679,10 +7679,10 @@ const TwoWindows = struct {
         const i = try f.interact(button, .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .click = true });
         if (i.clicked) app.clicks[k] += 1;
         const shade = if (k == 0) Color.hex(0x000000) else Color.hex(0xffffff);
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
         if (k == 0) {
             const n: f32 = @floatFromInt(app.clicks[1]);
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
         }
     }
 };
@@ -7948,7 +7948,7 @@ test "a fling steps only when a frame can take the step: none pile up in the que
             app.most = @max(app.most, n);
             // Something that changes: each frame is presented, and the
             // next waits for its callback.
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = @floatFromInt(f.serial % 50 + 1), .h = 1 }, .color = .hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = @floatFromInt(f.serial % 50 + 1), .h = 1 }, .color = .hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8378,7 +8378,7 @@ test "#572: Frame.today follows the headless window's wall clock in the local zo
             app.zone_id = f.zone().id();
             // A frame every 20 minutes.
             f.redraw_in = 20 * 60 * 1000;
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8562,7 +8562,7 @@ test "#594: Frame.redrawAt: a frame when the wall clock reaches the time, by the
             // Only the next midnight: no frame clock asked.
             f.redrawAt(f.nextLocalMidnight());
             if (app.n == 1) if (app.set_to) |at| app.w.setWall(at);
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     // 23:59 UTC: a frame at midnight, a minute of frame clock on.
@@ -8617,7 +8617,7 @@ test "#594: the wall clock set while a frame waits on it: the next frame is buil
             // Set back an hour (the user fixing the time) once the timer
             // is armed: set before, a timerfd hears nothing.
             if (app.n == 2) app.w.setWall(testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 11, 0));
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .w = &w };
@@ -8651,7 +8651,7 @@ test "review of #589: a zone loaded by the app while frames wait on the wall clo
                 try env.put("TZ", "EST5");
                 try app.ui.loadLocalZone(&env);
             }
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -8678,7 +8678,7 @@ test "review of #589: with no wall-clock timer, a frame asked at a time of day c
                 app.n += 1;
             }
             if (app.n == 1) f.redrawAt(.{ .ns = f.now().ns + 200 * std.time.ns_per_ms });
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8750,7 +8750,7 @@ const ZoneApp = struct {
             try app.zones.moveToNewYork();
             if (app.bus) |b| try timedatedSays(b, app.sender);
         }
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 
     /// `sender` says timedate1's Timezone changed.
@@ -9157,7 +9157,7 @@ const ZoomApp = struct {
         }
         const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40 * f.scale, .h = 20 * f.scale };
         if ((try f.interact(f.id(@src(), 0), r, .{ .click = true })).clicked) app.clicks += 1;
-        try f.add(.{ .rect = .{ .rect = r, .color = Color.hex(0xffffff) } });
+        try f.add(.{ .rect = .{ .bounds = r, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9216,7 +9216,7 @@ const ZoomTwo = struct {
             if (app.main_frames < 3) f.redraw_in = 10;
             if (app.main_frames == 3) ui.zoom = 2;
         };
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9285,7 +9285,7 @@ const ZoomKeys = struct {
     fn build(app: *ZoomKeys, f: *Frame) !void {
         for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .equal) f.setZoom(f.zoom + 0.5);
         if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9315,7 +9315,7 @@ const ZoomBar = struct {
     top: f32 = -1,
     fn build(app: *ZoomBar, f: *Frame) !void {
         app.top = f.content.y;
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 

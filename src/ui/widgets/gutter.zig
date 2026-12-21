@@ -227,7 +227,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const size = f.theme.text.body * f.scale;
     var clicks: std.ArrayList(Click) = .empty;
 
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
     try f.add(.{ .push_clip = rect });
     // A row band per line: its number, and the margin around it.
     for (lines.lines) |ln| {
@@ -284,9 +284,9 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
                     // A wedge on the line's top edge, pointing into the
                     // text: lines were taken out above it.
                     const half = @round(2 * cols.bar_w);
-                    try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = ln.y - half / 2, .w = 2 * cols.bar_w, .h = half }, .color = color, .radius = .all(half / 2) } });
+                    try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y - half / 2, .w = 2 * cols.bar_w, .h = half }, .color = color, .radius = .all(half / 2) } });
                     hot.h = lines.row_h;
-                } else try f.add(.{ .rect = .{ .rect = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
+                } else try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
             },
             .fold => |folded| {
                 hot = .{ .x = rect.x + cols.fold_x, .y = ln.y, .w = cols.fold_w, .h = lines.row_h };
@@ -505,7 +505,7 @@ test "an empty text: one line, numbered 1" {
     try p.frame();
     const gl = try gutterGlyphs(&p.f);
     try testing.expectEqual(1, gl.len);
-    try testing.expectEqual(p.t.sans.glyphIndex('1'), gl[0].glyph);
+    try testing.expectEqual(p.t.sans.glyphIndex('1'), gl[0].id);
 }
 
 test "a click on a number or the margin says which line; the pointer is a hand over it" {
@@ -593,8 +593,8 @@ test "markers: an icon on the first row, a bar over every row, a deleted wedge a
             icon_path = true;
         },
         .rect => |re| {
-            if (std.meta.eql(re.color, green)) bar = re.rect;
-            if (std.meta.eql(re.color, blue)) wedge = re.rect;
+            if (std.meta.eql(re.color, green)) bar = re.bounds;
+            if (std.meta.eql(re.color, blue)) wedge = re.bounds;
         },
         else => {},
     };

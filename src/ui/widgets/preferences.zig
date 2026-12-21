@@ -398,12 +398,12 @@ pub const Group = struct {
         const radius = f.theme.radii.lg * f.scale;
         if (g.rows > 0) {
             const box: Rect = .{ .x = g.rect.x, .y = g.top, .w = g.rect.w, .h = g.y - g.top };
-            f.list.commands.items[g.box] = .{ .rect = .{ .rect = box, .color = c.surface, .radius = .all(radius) } };
+            f.list.commands.items[g.box] = .{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } };
             if (g.last_fill) |k| {
                 f.list.commands.items[k].rect.radius.bottom_left = radius;
                 f.list.commands.items[k].rect.radius.bottom_right = radius;
             }
-            try f.add(.{ .border = .{ .rect = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
+            try f.add(.{ .border = .{ .bounds = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
         }
         f.semantics.nodes.items[g.node].bounds.h = g.y - g.rect.y;
         f.popId();
@@ -433,10 +433,10 @@ pub const Group = struct {
             if (hover > 0) {
                 const r = f.theme.radii.lg * s;
                 g.last_fill = f.list.commands.items.len;
-                try f.add(.{ .rect = .{ .rect = rect, .color = c.control_hover.fade(hover), .radius = if (first) .{ .top_left = r, .top_right = r } else .{} } });
+                try f.add(.{ .rect = .{ .bounds = rect, .color = c.control_hover.fade(hover), .radius = if (first) .{ .top_left = r, .top_right = r } else .{} } });
             }
         }
-        if (!first) try f.add(.{ .rect = .{ .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = edge(f) }, .color = c.border } });
+        if (!first) try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = edge(f) }, .color = c.border } });
         if (i.focused) {
             const w = @round(2 * s);
             try common.focusRing(f, .{ .x = rect.x + 2 * w, .y = rect.y + 2 * w, .w = @max(0, rect.w - 4 * w), .h = @max(0, rect.h - 4 * w) }, f.theme.radii.md * s);
@@ -597,7 +597,7 @@ pub fn beginPreferencesGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocat
     const top = rect.y + title_h + desc_h + gap;
     // The box goes under the rows; its size is known at `end`.
     const box = f.list.commands.items.len;
-    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
     try f.pushId(id);
     return .{ .f = f, .id = id, .rect = rect, .top = top, .y = top, .node = node, .box = box };
 }
@@ -700,7 +700,7 @@ test "#429: a group stacks its rows, 50 px each, in a box under its title and de
     try testing.expectEqual(null, s.node("Hidden files", .@"switch"));
     // The box: a rounded rect of the surface color and its border.
     var boxed = false;
-    for (s.f.list.commands.items) |c| if (c == .border and c.border.rect.y == s.top and c.border.rect.h == 7 * row_height) {
+    for (s.f.list.commands.items) |c| if (c == .border and c.border.bounds.y == s.top and c.border.bounds.h == 7 * row_height) {
         boxed = c.border.radius.top_left > 0;
     };
     try testing.expect(boxed);
@@ -749,7 +749,7 @@ test "#429: an action row is a button: a click or Enter activates it, and it fil
     s.t.ui.clock_ms += 500;
     try s.frame();
     var filled = false;
-    for (s.f.list.commands.items) |c| if (c == .rect and c.rect.rect.y == s.top and c.rect.rect.h == row_height) {
+    for (s.f.list.commands.items) |c| if (c == .rect and c.rect.bounds.y == s.top and c.rect.bounds.h == row_height) {
         filled = std.meta.eql(c.rect.color, s.f.theme.colors.control_hover);
     };
     try testing.expect(filled);
@@ -1022,8 +1022,8 @@ test "#638: every row kind with an end takes a suffix: a button node named by it
     try testing.expectEqual(.@"switch", sw.role);
     try testing.expectEqualStrings("Dark mode", sw.label);
     // At the end, before the control: the switch's right of it.
-    for (s.f.list.commands.items) |c| if (c == .rect and c.rect.rect.y > s.rowY(1) - row_height / 2 and c.rect.rect.y < s.rowY(1) and c.rect.radius.top_left > 4) {
-        try testing.expect(c.rect.rect.x > nodes[1].bounds.x + nodes[1].bounds.w);
+    for (s.f.list.commands.items) |c| if (c == .rect and c.rect.bounds.y > s.rowY(1) - row_height / 2 and c.rect.bounds.y < s.rowY(1) and c.rect.radius.top_left > 4) {
+        try testing.expect(c.rect.bounds.x > nodes[1].bounds.x + nodes[1].bounds.w);
     };
     try testing.expect(nodes[1].bounds.x + nodes[1].bounds.w <= 10 + 380);
     // A click on it presses it; the row doesn't act.
@@ -1144,7 +1144,7 @@ test "review of #664: a switch row too narrow for its switch draws none, rather 
         const size = check.switchSize(&f);
         var tracks: usize = 0;
         for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.control)) {
-            try testing.expect(c.rect.rect.w >= size[0]);
+            try testing.expect(c.rect.bounds.w >= size[0]);
             tracks += 1;
         };
         try testing.expectEqual(@as(usize, if (w == 380) 1 else 0), tracks);

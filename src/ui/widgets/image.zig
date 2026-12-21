@@ -73,7 +73,7 @@ pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMem
             break :fit Rect{ .x = rect.x + (rect.w - iw * s) / 2, .y = rect.y + (rect.h - ih * s) / 2, .w = iw * s, .h = ih * s };
         },
     };
-    const cmd: DrawList.Command = .{ .image = .{ .rect = to, .width = px.width, .height = px.height, .pixels = px.pixels, .filter = opts.filter } };
+    const cmd: DrawList.Command = .{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = opts.filter } };
     if (opts.fit == .cover) {
         try f.add(.{ .push_clip = rect });
         try f.add(cmd);
@@ -91,15 +91,15 @@ test "contain fits the whole image, centered; fill stretches it; cover fills and
     const rect: Rect = .{ .x = 0, .y = 0, .w = 40, .h = 40 };
     var f = try ui.begin(100, 100, 1);
     try image(&f, rect, img, .{});
-    try testing.expectEqual(Rect{ .x = 0, .y = 10, .w = 40, .h = 20 }, f.list.commands.items[0].image.rect);
+    try testing.expectEqual(Rect{ .x = 0, .y = 10, .w = 40, .h = 20 }, f.list.commands.items[0].image.bounds);
     f = try ui.begin(100, 100, 1);
     try image(&f, rect, img, .{ .fit = .fill });
-    try testing.expectEqual(rect, f.list.commands.items[0].image.rect);
+    try testing.expectEqual(rect, f.list.commands.items[0].image.bounds);
     f = try ui.begin(100, 100, 1);
     try image(&f, rect, img, .{ .fit = .cover });
     const c = f.list.commands.items;
     try testing.expectEqual(rect, c[0].push_clip);
-    try testing.expectEqual(Rect{ .x = -20, .y = 0, .w = 80, .h = 40 }, c[1].image.rect);
+    try testing.expectEqual(Rect{ .x = -20, .y = 0, .w = 80, .h = 40 }, c[1].image.bounds);
     try testing.expect(c[2] == .pop_clip);
 }
 

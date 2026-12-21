@@ -246,7 +246,7 @@ fn mainPage(f: *Ui.Frame, st: *State, at: Rect, about: About, opts: AboutOptions
         const tw = if (f.faces.len > 0) @ceil(measure.width(f.faces, about.version, f.theme.text.body * s)) else 0;
         const w = @min(tw + 2 * pad, at.w);
         const pill: Rect = .{ .x = @round(at.x + (at.w - w) / 2), .y = y, .w = w, .h = body_h + 2 * @round(f.theme.spacing.xs * s) };
-        try f.add(.{ .border = .{ .rect = pill, .color = c.accent, .width = @max(1, @round(s)), .radius = .all(pill.h / 2) } });
+        try f.add(.{ .border = .{ .bounds = pill, .color = c.accent, .width = @max(1, @round(s)), .radius = .all(pill.h / 2) } });
         try label.label(f, pill, about.version, .{ .color = c.accent, .@"align" = .center });
         y += pill.h;
     }

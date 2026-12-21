@@ -308,7 +308,7 @@ fn prefetchPass(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache,
         if (cmd != .glyph) continue;
         const c = cmd.glyph;
         if (!glyphNear(c, clip)) continue;
-        const q = try glyphs.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue;
+        const q = try glyphs.getPainted(c.font, c.id, c.size, c.x, c.synthetic, c.color) orelse continue;
         if (glyphs.oversize) |*o| if (q.mask == o) return false;
         p.* = .of(q);
     }
@@ -326,9 +326,9 @@ fn prefetchPass(cmds: []const DrawList.Command, clip: Clip, glyphs: *GlyphCache,
 /// Whether an image is averaged, shrunk past 2× (`prepareImages`).
 fn shrinks(c: @FieldType(DrawList.Command, "image")) bool {
     if (c.transform) |t| if (!axisAligned(t)) return false;
-    if (c.width == 0 or c.height == 0 or c.filter != .linear or !(c.rect.w > 0 and c.rect.h > 0)) return false;
-    const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
-    const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
+    if (c.pixel_width == 0 or c.pixel_height == 0 or c.filter != .linear or !(c.bounds.w > 0 and c.bounds.h > 0)) return false;
+    const sx = @as(f32, @floatFromInt(c.pixel_width)) / c.bounds.w;
+    const sy = @as(f32, @floatFromInt(c.pixel_height)) / c.bounds.h;
     return std.math.isFinite(sx) and std.math.isFinite(sy) and (sx > 2 or sy > 2);
 }
 
@@ -340,28 +340,28 @@ fn prepareImages(cmds: []const DrawList.Command, clip: Clip, images: *ImageCache
         if (cmd != .image) continue;
         const c = cmd.image;
         if (!shrinks(c)) continue;
-        const sx = @as(f32, @floatFromInt(c.width)) / c.rect.w;
-        const sy = @as(f32, @floatFromInt(c.height)) / c.rect.h;
+        const sx = @as(f32, @floatFromInt(c.pixel_width)) / c.bounds.w;
+        const sy = @as(f32, @floatFromInt(c.pixel_height)) / c.bounds.h;
         const key = ImageCache.keyOf(c) orelse continue;
         // The pixels it draws, as `drawScaled` finds them: none in the clip, nothing to do.
-        if (toPixel(@ceil(c.rect.x + c.rect.w - 0.5)) <= clip.x0 or toPixel(@ceil(c.rect.x - 0.5)) >= clip.x1 or
-            toPixel(@ceil(c.rect.y + c.rect.h - 0.5)) <= clip.y0 or toPixel(@ceil(c.rect.y - 0.5)) >= clip.y1) continue;
+        if (toPixel(@ceil(c.bounds.x + c.bounds.w - 0.5)) <= clip.x0 or toPixel(@ceil(c.bounds.x - 0.5)) >= clip.x1 or
+            toPixel(@ceil(c.bounds.y + c.bounds.h - 0.5)) <= clip.y0 or toPixel(@ceil(c.bounds.y - 0.5)) >= clip.y1) continue;
         // Kept from the whole pixel the rect starts in, as far as its
         // fraction and size reach, a pixel spare each side (the edges
         // found from x itself may round the other way).
-        const ox = toPixel(@floor(c.rect.x));
-        const oy = toPixel(@floor(c.rect.y));
-        const fx = c.rect.x - @floor(c.rect.x);
-        const fy = c.rect.y - @floor(c.rect.y);
+        const ox = toPixel(@floor(c.bounds.x));
+        const oy = toPixel(@floor(c.bounds.y));
+        const fx = c.bounds.x - @floor(c.bounds.x);
+        const fy = c.bounds.y - @floor(c.bounds.y);
         const x0 = toPixel(@ceil(fx - 0.5)) - 1;
         const y0 = toPixel(@ceil(fy - 0.5)) - 1;
-        const x1 = toPixel(@ceil(fx + c.rect.w - 0.5)) + 1;
-        const y1 = toPixel(@ceil(fy + c.rect.h - 0.5)) + 1;
+        const x1 = toPixel(@ceil(fx + c.bounds.w - 0.5)) + 1;
+        const y1 = toPixel(@ceil(fy + c.bounds.h - 0.5)) + 1;
         const cols: usize = @intCast(x1 - x0);
         const nrows: usize = @intCast(y1 - y0);
         // Bigger than the whole cache: not worth a hash.
         if (@as(f64, @floatFromInt(cols)) * @as(f64, @floatFromInt(nrows)) * @sizeOf(u32) > @as(f64, @floatFromInt(images.budget))) continue;
-        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0 .. c.width * c.height]));
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(c.pixels[0 .. c.pixel_width * c.pixel_height]));
         switch (try images.lookup(key, hash, ox, oy, x0, y0, cols, nrows)) {
             .none => {},
             .hit => |h| s.* = h,
@@ -371,11 +371,11 @@ fn prepareImages(cmds: []const DrawList.Command, clip: Clip, images: *ImageCache
                 // the same number), so the pixels are the same, bit for bit.
                 for (0..nrows) |j| {
                     const ry: f32 = @floatFromInt(y0 + @as(i32, @intCast(j)));
-                    const down: Taps = .init((ry - fy) * sy, sy, c.height);
+                    const down: Taps = .init((ry - fy) * sy, sy, c.pixel_height);
                     for (0..cols) |i| {
                         const rx: f32 = @floatFromInt(x0 + @as(i32, @intCast(i)));
-                        const across: Taps = .init((rx - fx) * sx, sx, c.width);
-                        px[j * cols + i] = averaged(c.pixels, c.width, across, down);
+                        const across: Taps = .init((rx - fx) * sx, sx, c.pixel_width);
+                        px[j * cols + i] = averaged(c.pixels, c.pixel_width, across, down);
                     }
                 }
                 s.* = .{ .x0 = ox + x0, .y0 = oy + y0, .cols = cols, .rows = nrows, .pixels = px };
@@ -592,7 +592,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             const outer_band = band;
             const filtered = g.filter.len > 0;
             // A filter reaches across its whole region: the layer is all
-            // of `rect` on the target, whatever the clip, in every row.
+            // of `bounds` on the target, whatever the clip, in every row.
             if (filtered) {
                 clip = .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height };
                 band = .{ .y0 = std.math.minInt(i32), .y1 = std.math.maxInt(i32) };
@@ -602,10 +602,10 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             // one); its edges soft as push_clip's if a group without a
             // path ever lands between pixels.
             clip = .{
-                .x0 = @max(clip.x0, toPixel(g.rect.x)),
-                .y0 = @max(clip.y0, toPixel(g.rect.y)),
-                .x1 = @min(clip.x1, toPixel(g.rect.x + g.rect.w)),
-                .y1 = @min(clip.y1, toPixel(g.rect.y + g.rect.h)),
+                .x0 = @max(clip.x0, toPixel(g.bounds.x)),
+                .y0 = @max(clip.y0, toPixel(g.bounds.y)),
+                .x1 = @min(clip.x1, toPixel(g.bounds.x + g.bounds.w)),
+                .y1 = @min(clip.y1, toPixel(g.bounds.y + g.bounds.h)),
             };
             clip.x1 = @max(clip.x0, clip.x1);
             clip.y1 = @max(clip.y0, clip.y1);
@@ -652,37 +652,37 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             try composite(gpa, r, &scratch, surface, g);
         },
         .rect => |c| {
-            if (c.radius.isZero() and isWhole(c.rect)) {
-                fillAligned(&view, drawn, c.rect, c.color);
-            } else if (try cornersOnly(gpa, r, &view, clip, drawn, c.rect, c.radius, null, c.color)) {
+            if (c.radius.isZero() and isWhole(c.bounds)) {
+                fillAligned(&view, drawn, c.bounds, c.color);
+            } else if (try cornersOnly(gpa, r, &view, clip, drawn, c.bounds, c.radius, null, c.color)) {
                 // Filled inside, rasterized at the corners.
-            } else if (fitRadii(c.rect, c.radius).isZero()) {
-                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
-                shape.fillSquare(c.rect, null, c.color);
+            } else if (fitRadii(c.bounds, c.radius).isZero()) {
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.bounds };
+                shape.fillSquare(c.bounds, null, c.color);
             } else {
-                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
+                var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.bounds };
                 try shape.begin();
-                roundedRect(&shape, c.rect, c.radius, false);
+                roundedRect(&shape, c.bounds, c.radius, false);
                 shape.fill(c.color);
             }
         },
         .border => |c| {
-            if (try cornersOnly(gpa, r, &view, clip, drawn, c.rect, c.radius, c.width, c.color)) continue;
-            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.rect };
-            const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
-            if (fitRadii(c.rect, c.radius).isZero()) {
-                shape.fillSquare(c.rect, if (in.w > 0 and in.h > 0) in else null, c.color);
+            if (try cornersOnly(gpa, r, &view, clip, drawn, c.bounds, c.radius, c.width, c.color)) continue;
+            var shape: Shape = .{ .gpa = gpa, .r = r, .view = &view, .clip = clip, .drawn = drawn, .bounds = c.bounds };
+            const in: DrawList.Rect = .{ .x = c.bounds.x + c.width, .y = c.bounds.y + c.width, .w = c.bounds.w - 2 * c.width, .h = c.bounds.h - 2 * c.width };
+            if (fitRadii(c.bounds, c.radius).isZero()) {
+                shape.fillSquare(c.bounds, if (in.w > 0 and in.h > 0) in else null, c.color);
                 continue;
             }
             try shape.begin();
-            roundedRect(&shape, c.rect, c.radius, false);
+            roundedRect(&shape, c.bounds, c.radius, false);
             // The inner outline runs the other way, cutting a hole.
-            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.bounds, c.radius, c.width), true);
             shape.fill(c.color);
         },
         .shadow => |c| {
             const s = c.spread;
-            const box: DrawList.Rect = .{ .x = c.rect.x - s, .y = c.rect.y - s, .w = c.rect.w + 2 * s, .h = c.rect.h + 2 * s };
+            const box: DrawList.Rect = .{ .x = c.bounds.x - s, .y = c.bounds.y - s, .w = c.bounds.w + 2 * s, .h = c.bounds.h + 2 * s };
             if (!(box.w > 0 and box.h > 0)) continue;
             // CSS grows rounded corners with the spread, square ones stay.
             const grown: DrawList.Radii = .{
@@ -728,34 +728,34 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             shape.fill(c.color);
         },
         .image => |c| {
-            if (c.width == 0 or c.height == 0) continue;
-            std.debug.assert(c.pixels.len >= c.width * c.height);
+            if (c.pixel_width == 0 or c.pixel_height == 0) continue;
+            std.debug.assert(c.pixels.len >= c.pixel_width * c.pixel_height);
             if (c.transform) |t| if (!axisAligned(t)) {
-                drawTransformed(&view, drawn, t, c.width, c.height, c.pixels, c.filter);
+                drawTransformed(&view, drawn, t, c.pixel_width, c.pixel_height, c.pixels, c.filter);
                 continue;
             };
-            const w: f32 = @floatFromInt(c.width);
-            const h: f32 = @floatFromInt(c.height);
-            if (isWhole(c.rect) and c.rect.w == w and c.rect.h == h) {
+            const w: f32 = @floatFromInt(c.pixel_width);
+            const h: f32 = @floatFromInt(c.pixel_height);
+            if (isWhole(c.bounds) and c.bounds.w == w and c.bounds.h == h) {
                 // Unscaled at whole pixels: a copy.
-                const left = toPixel(c.rect.x);
-                const top = toPixel(c.rect.y);
+                const left = toPixel(c.bounds.x);
+                const top = toPixel(c.bounds.y);
                 // Only its pixels in the rows and columns drawn (a band's).
-                const cols = indexesIn(drawn.x0 - left, drawn.x1 - left, c.width);
-                const rows_in = indexesIn(drawn.y0 - top, drawn.y1 - top, c.height);
+                const cols = indexesIn(drawn.x0 - left, drawn.x1 - left, c.pixel_width);
+                const rows_in = indexesIn(drawn.y0 - top, drawn.y1 - top, c.pixel_height);
                 for (rows_in[0]..rows_in[1]) |iy| for (cols[0]..cols[1]) |ix| {
                     if (builtin.is_test) _ = test_native_pixels.fetchAdd(1, .monotonic);
                     const x = left + @as(i32, @intCast(ix)) - drawn.x0;
                     const y = top + @as(i32, @intCast(iy)) - drawn.y0;
-                    view.blendPremultiplied(x, y, c.pixels[iy * c.width + ix]);
+                    view.blendPremultiplied(x, y, c.pixels[iy * c.pixel_width + ix]);
                 };
-            } else drawScaled(&view, drawn, c.rect, c.width, c.height, c.pixels, c.filter, if (pick(only, k) < shrunk.len) shrunk[pick(only, k)] else null);
+            } else drawScaled(&view, drawn, c.bounds, c.pixel_width, c.pixel_height, c.pixels, c.filter, if (pick(only, k) < shrunk.len) shrunk[pick(only, k)] else null);
         },
         .path => |c| try drawPath(gpa, r, &scratch, &view, clip, drawn, c),
         .glyph => |c| {
             if (!glyphNear(c, clip)) continue;
             const p: Mask = switch (glyphs) {
-                .cache => |cache| Mask.of(try cache.getPainted(c.font, c.glyph, c.size, c.x, c.synthetic, c.color) orelse continue),
+                .cache => |cache| Mask.of(try cache.getPainted(c.font, c.id, c.size, c.x, c.synthetic, c.color) orelse continue),
                 // Looked up before for every glyph near `area`, which
                 // holds every clip.
                 .found => |f| f.placed[pick(only, k)] orelse continue,
@@ -911,7 +911,7 @@ fn drawScaled(view: *Bitmap, clip: Clip, rect: DrawList.Rect, width: usize, heig
 }
 
 /// Whether an image's transform only scales and moves it, its corner
-/// staying top left: then it draws into its bounds (`rect`), as without.
+/// staying top left: then it draws into its `bounds`, as without.
 fn axisAligned(t: path.Transform) bool {
     return t.b == 0 and t.c == 0 and t.a > 0 and t.d > 0;
 }
@@ -1773,7 +1773,7 @@ fn rows(px: [W * W]u32) [W * (W + 1)]u8 {
 }
 
 test "pixel-aligned rect" {
-    const px = try draw(&.{.{ .rect = .{ .rect = .{ .x = 2, .y = 1, .w = 3, .h = 2 }, .color = white } }});
+    const px = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 2, .y = 1, .w = 3, .h = 2 }, .color = white } }});
     try testing.expectEqualStrings(
         "........\n" ++
             "..###...\n" ++
@@ -1788,14 +1788,14 @@ test "pixel-aligned rect" {
 }
 
 test "fractional rect edges are anti-aliased" {
-    const px = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1.5, .y = 0, .w = 1, .h = 1 }, .color = white } }});
+    const px = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 1.5, .y = 0, .w = 1, .h = 1 }, .color = white } }});
     // Half coverage of white over black in linear light (see Bitmap tests).
     try testing.expectEqual(0xffbcbcbc, at(px, 1, 0));
     try testing.expectEqual(0xffbcbcbc, at(px, 2, 0));
 }
 
 test "rounded rect has soft, symmetric corners" {
-    const px = try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white, .radius = .all(4) } }});
+    const px = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white, .radius = .all(4) } }});
     try testing.expect(at(px, 0, 0) & 0xff < 0x40); // corner mostly outside
     try testing.expectEqual(0xffffffff, at(px, 4, 4));
     try testing.expect(at(px, 0, 4) & 0xff > 0xf0); // radius 4 makes a circle: ~97% covered here
@@ -1842,17 +1842,17 @@ fn sameAsWhole(cmd: DrawList.Command, w: usize, h: usize, clip: ?DrawList.Rect) 
     view = bb.view(cl.x0, cl.y0, cl.x1, cl.y1);
     switch (cmd) {
         .rect => |c| {
-            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.rect };
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.bounds };
             try shape.begin();
-            roundedRect(&shape, c.rect, c.radius, false);
+            roundedRect(&shape, c.bounds, c.radius, false);
             shape.fill(c.color);
         },
         .border => |c| {
-            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.rect };
+            var shape: Shape = .{ .gpa = gpa, .r = &r, .view = &view, .clip = cl, .drawn = cl, .bounds = c.bounds };
             try shape.begin();
-            roundedRect(&shape, c.rect, c.radius, false);
-            const in: DrawList.Rect = .{ .x = c.rect.x + c.width, .y = c.rect.y + c.width, .w = c.rect.w - 2 * c.width, .h = c.rect.h - 2 * c.width };
-            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.rect, c.radius, c.width), true);
+            roundedRect(&shape, c.bounds, c.radius, false);
+            const in: DrawList.Rect = .{ .x = c.bounds.x + c.width, .y = c.bounds.y + c.width, .w = c.bounds.w - 2 * c.width, .h = c.bounds.h - 2 * c.width };
+            if (in.w > 0 and in.h > 0) roundedRect(&shape, in, innerRadii(c.bounds, c.radius, c.width), true);
             shape.fill(c.color);
         },
         else => unreachable,
@@ -1871,25 +1871,25 @@ test "big rounded rects and borders: the inside filled, only the corners rasteri
         for ([_]DrawList.Radii{ .all(12), .{ .top_left = 30, .top_right = 0, .bottom_right = 7.5, .bottom_left = 2 }, .all(0.5) }) |radius| {
             const rc: DrawList.Rect = .{ .x = 10, .y = 6, .w = 300, .h = 200 };
             for ([_]?DrawList.Rect{ null, .{ .x = 0, .y = 50, .w = 120, .h = 300 } }) |clip| {
-                const most = try sameAsWhole(.{ .rect = .{ .rect = rc, .color = color, .radius = radius } }, 330, 220, clip);
+                const most = try sameAsWhole(.{ .rect = .{ .bounds = rc, .color = color, .radius = radius } }, 330, 220, clip);
                 try testing.expect(most <= 32 * 32);
-                const most_b = try sameAsWhole(.{ .border = .{ .rect = rc, .color = color, .radius = radius, .width = 2 } }, 330, 220, clip);
+                const most_b = try sameAsWhole(.{ .border = .{ .bounds = rc, .color = color, .radius = radius, .width = 2 } }, 330, 220, clip);
                 try testing.expect(most_b <= 32 * 32);
             }
         }
     }
     // A pill: its corners meet, so it's rasterized whole, as before.
-    _ = try sameAsWhole(.{ .rect = .{ .rect = .{ .x = 10, .y = 10, .w = 200, .h = 40 }, .color = red, .radius = .all(20) } }, 220, 60, null);
+    _ = try sameAsWhole(.{ .rect = .{ .bounds = .{ .x = 10, .y = 10, .w = 200, .h = 40 }, .color = red, .radius = .all(20) } }, 220, 60, null);
     // Opposite corners whose squares overlap, translucent: each pixel
     // blended once.
     const diagonal: DrawList.Radii = .{ .top_left = 60, .bottom_right = 60 };
     const sea: Color = .hexa(0x40a0e080);
-    _ = try sameAsWhole(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal } }, 110, 110, null);
-    _ = try sameAsWhole(.{ .border = .{ .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal, .width = 30 } }, 110, 110, null);
+    _ = try sameAsWhole(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal } }, 110, 110, null);
+    _ = try sameAsWhole(.{ .border = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = sea, .radius = diagonal, .width = 30 } }, 110, 110, null);
 }
 
 test "border leaves the inside alone" {
-    const px = try draw(&.{.{ .border = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .width = 1 } }});
+    const px = try draw(&.{.{ .border = .{ .bounds = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .width = 1 } }});
     try testing.expectEqualStrings(
         "........\n" ++
             ".######.\n" ++
@@ -1922,10 +1922,10 @@ test "clips nest and pop" {
     const px = try draw(&.{
         .{ .push_clip = .{ .x = 1, .y = 1, .w = 5, .h = 5 } },
         .{ .push_clip = .{ .x = 3, .y = 0, .w = 8, .h = 3 } }, // intersects to x 3..6, y 1..3
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
         .pop_clip,
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 7, .w = 1, .h = 1 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 7, .w = 1, .h = 1 }, .color = white } },
     });
     try testing.expectEqualStrings(
         "........\n" ++
@@ -1943,10 +1943,10 @@ test "clips nest and pop" {
 test "a clip at fractional edges covers its edge pixels in part, as the clipped shape would draw" {
     const clipped = try draw(&.{
         .{ .push_clip = .{ .x = 1.5, .y = 2.25, .w = 5, .h = 3.5 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
     });
-    const shape = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1.5, .y = 2.25, .w = 5, .h = 3.5 }, .color = white } }});
+    const shape = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 1.5, .y = 2.25, .w = 5, .h = 3.5 }, .color = white } }});
     try testing.expectEqualStrings(&rows(shape), &rows(clipped));
     try testing.expectEqual(at(shape, 1, 3), at(clipped, 1, 3)); // half
     try testing.expectEqual(at(shape, 3, 2), at(clipped, 3, 2)); // three quarters
@@ -1956,14 +1956,14 @@ test "a clip at fractional edges covers its edge pixels in part, as the clipped 
 test "nested fractional clips cover a shared edge pixel once, as the tighter clip" {
     const one = try draw(&.{
         .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 4.75, .h = 8 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
     });
     // The same left edge twice; the right edges in the same pixel.
     const two = try draw(&.{
         .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 5, .h = 8 } },
         .{ .push_clip = .{ .x = 1.5, .y = 0, .w = 4.75, .h = 8 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
         .pop_clip,
     });
@@ -1978,12 +1978,12 @@ test "nested fractional clips cover a shared edge pixel once, as the tighter cli
 test "edges a hair off whole pixels clip as whole ones" {
     const whole = try draw(&.{
         .{ .push_clip = .{ .x = 1, .y = 1, .w = 5, .h = 5 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
         .pop_clip,
     });
     const hair = try draw(&.{
         .{ .push_clip = .{ .x = 1.0001, .y = 0.9999, .w = 5, .h = 5.0001 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffff80) } },
         .pop_clip,
     });
     try testing.expectEqualSlices(u32, &whole, &hair);
@@ -1992,7 +1992,7 @@ test "edges a hair off whole pixels clip as whole ones" {
 test "a fractional clip: an area drawn alone matches the whole render there, its edges in it or not" {
     const cmds = [_]DrawList.Command{
         .{ .push_clip = .{ .x = 1.5, .y = 1.5, .w = 5, .h = 5 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffffc0) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = Color.hexa(0xffffffc0) } },
         .pop_clip,
     };
     const full = try draw(&cmds);
@@ -2018,7 +2018,7 @@ test "fractional clips nested deep: the same clip again is covered once, tighter
         same[i] = .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 7, .h = 7 } };
         same[21 + i] = .pop_clip;
     }
-    same[20] = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
+    same[20] = .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
     const px = try draw(&same);
     try testing.expectEqual(0xffffffff, at(px, 4, 4));
     try testing.expect(at(px, 7, 4) != black and at(px, 7, 4) != 0xffffffff);
@@ -2029,7 +2029,7 @@ test "fractional clips nested deep: the same clip again is covered once, tighter
         tighter[i] = .{ .push_clip = .{ .x = 0.5 + k, .y = 0.5, .w = 63 - k, .h = 63 } };
         tighter[21 + i] = .pop_clip;
     }
-    tighter[20] = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .color = white } };
+    tighter[20] = .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .color = white } };
     const deep = try draw64(&tighter);
     try testing.expectEqual(0xff, level(deep, 40, 32));
     try testing.expectEqual(0, level(deep, 10, 32));
@@ -2047,7 +2047,7 @@ test "out of memory under a fractional clip is an error, nothing leaked" {
             try render(gpa, &.{
                 .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 7, .h = 7 } },
                 .{ .push_clip = .{ .x = 1.5, .y = 1.5, .w = 5, .h = 5 } },
-                .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+                .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
                 .pop_clip,
                 .pop_clip,
             }, &b, &r, &cache);
@@ -2065,7 +2065,7 @@ test "image draws premultiplied pixels and skips transparent ones" {
     const img = [_]u32{ 0xffffffff, 0x00000000, 0xffffffff, 0xffffffff };
     const px = try draw(&.{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 8, .h = 2 } },
-        .{ .image = .{ .rect = .{ .x = 6, .y = 1, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &img } },
+        .{ .image = .{ .bounds = .{ .x = 6, .y = 1, .w = 2, .h = 2 }, .pixel_width = 2, .pixel_height = 2, .pixels = &img } },
         .pop_clip,
     });
     try testing.expectEqualStrings(
@@ -2089,7 +2089,7 @@ test "an unscaled image goes over only its pixels in the rows and columns drawn"
     defer r.deinit(testing.allocator);
     var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
     defer glyphs.deinit();
-    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .width = 64, .height = 64, .pixels = &src } }};
+    const cmds = [_]DrawList.Command{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .pixel_width = 64, .pixel_height = 64, .pixels = &src } }};
     test_native_pixels.store(0, .monotonic);
     try renderArea(testing.allocator, &cmds, &b, .{ .x0 = 8, .y0 = 16, .x1 = 24, .y1 = 24 }, &r, &glyphs);
     try testing.expectEqual(16 * 8, test_native_pixels.load(.monotonic));
@@ -2112,7 +2112,7 @@ test "a frame of images none shrunk allocates nothing for the image cache" {
     var threads: Threads = .{};
     defer threads.deinit(testing.allocator);
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
-    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 1, .h = 1 }, .width = 1, .height = 1, .pixels = &src } }};
+    const cmds = [_]DrawList.Command{.{ .image = .{ .bounds = .{ .x = 1, .y = 1, .w = 1, .h = 1 }, .pixel_width = 1, .pixel_height = 1, .pixels = &src } }};
     try renderThreaded(failing.allocator(), &cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, &r, &glyphs, &images, &threads);
     try testing.expectEqual(0xff336699, px[5]);
 }
@@ -2121,9 +2121,9 @@ test "a glyph with a NaN position or an enormous size draws nothing; the rest of
     testing.log_level = .err; // its warnings are expected (#606)
     const nan = std.math.nan(f32);
     const px = try draw(&.{
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = nan, .y = 5, .color = white } },
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 1e7, .x = 0, .y = 5, .color = white } },
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = nan, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 1e7, .x = 0, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 3, .y = 5, .color = white } },
     });
     try testing.expectEqual(0xffffffff, at(px, 3, 4));
 }
@@ -2131,7 +2131,7 @@ test "a glyph with a NaN position or an enormous size draws nothing; the rest of
 test "glyph lands on the pen and baseline" {
     // Test font glyph 1: a 100-unit square, units per em 1000; at 10 px
     // it fills the one pixel above the baseline, right of the pen.
-    const px = try draw(&.{.{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 5, .color = white } }});
+    const px = try draw(&.{.{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 3, .y = 5, .color = white } }});
     try testing.expectEqual(0xffffffff, at(px, 3, 4));
     var lit: usize = 0;
     for (px) |p| lit += @intFromBool(p != black);
@@ -2150,9 +2150,9 @@ test "glyphs far outside the clip aren't looked up; those near its edge draw cli
     var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
     const cmds = [_]DrawList.Command{
         .{ .push_clip = .{ .x = 2, .y = 2, .w = 4, .h = 4 } },
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 5, .color = white } },
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 3, .y = 500, .color = white } },
-        .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = -400, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 3, .y = 5, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 3, .y = 500, .color = white } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = -400, .y = 5, .color = white } },
         .pop_clip,
     };
     try render(testing.allocator, &cmds, &b, &r, &cache);
@@ -2184,7 +2184,7 @@ test "a glyph whose stored box is wrong still draws where its outline reaches th
         var b: Bitmap = .{ .pixels = &pixels[k], .width = W, .height = W, .stride = W };
         const cmds = [_]DrawList.Command{
             .{ .push_clip = .{ .x = 2, .y = 2, .w = 4, .h = 4 } },
-            .{ .glyph = .{ .font = 0, .glyph = 1, .size = 100, .x = -2, .y = 5, .color = white } }, // ink 10 px wide
+            .{ .glyph = .{ .font = 0, .id = 1, .size = 100, .x = -2, .y = 5, .color = white } }, // ink 10 px wide
             .pop_clip,
         };
         try render(testing.allocator, &cmds, &b, &r, &cache);
@@ -2216,29 +2216,29 @@ test "golden: one of every command" {
     var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
     const checker = [_]u32{ 0xffffffff, 0x80000080, 0x80000080, 0xffffffff };
     try drawInto(&b, &.{
-        .{ .rect = .{ .rect = .{ .x = 2, .y = 2, .w = 12, .h = 8 }, .color = Color.hex(0x89b4fa) } },
-        .{ .rect = .{ .rect = .{ .x = 16.5, .y = 2.25, .w = 13, .h = 9.5 }, .color = Color.hex(0xa6e3a1), .radius = .all(4) } },
-        .{ .rect = .{ .rect = .{ .x = 10, .y = 6, .w = 12, .h = 8 }, .color = Color.hexa(0xf38ba880) } },
-        .{ .border = .{ .rect = .{ .x = 32, .y = 2, .w = 14, .h = 12 }, .color = Color.hex(0xf9e2af), .width = 1.5, .radius = .all(3) } },
+        .{ .rect = .{ .bounds = .{ .x = 2, .y = 2, .w = 12, .h = 8 }, .color = Color.hex(0x89b4fa) } },
+        .{ .rect = .{ .bounds = .{ .x = 16.5, .y = 2.25, .w = 13, .h = 9.5 }, .color = Color.hex(0xa6e3a1), .radius = .all(4) } },
+        .{ .rect = .{ .bounds = .{ .x = 10, .y = 6, .w = 12, .h = 8 }, .color = Color.hexa(0xf38ba880) } },
+        .{ .border = .{ .bounds = .{ .x = 32, .y = 2, .w = 14, .h = 12 }, .color = Color.hex(0xf9e2af), .width = 1.5, .radius = .all(3) } },
         .{ .line = .{ .from = .{ .x = 2, .y = 30 }, .to = .{ .x = 22, .y = 16 }, .width = 1.25, .color = Color.hex(0xcdd6f4) } },
         .{ .push_clip = .{ .x = 26, .y = 18, .w = 8, .h = 8 } },
-        .{ .rect = .{ .rect = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = .all(8) } },
+        .{ .rect = .{ .bounds = .{ .x = 22, .y = 14, .w = 16, .h = 16 }, .color = Color.hex(0xfab387), .radius = .all(8) } },
         .pop_clip,
-        .{ .image = .{ .rect = .{ .x = 36, .y = 18, .w = 2, .h = 2 }, .width = 2, .height = 2, .pixels = &checker } },
-        .{ .glyph = .{ .font = 0, .glyph = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
-        .{ .glyph = .{ .font = 0, .glyph = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
+        .{ .image = .{ .bounds = .{ .x = 36, .y = 18, .w = 2, .h = 2 }, .pixel_width = 2, .pixel_height = 2, .pixels = &checker } },
+        .{ .glyph = .{ .font = 0, .id = 2, .size = 20, .x = 38.3, .y = 30, .color = Color.hex(0xffffff) } },
+        .{ .glyph = .{ .font = 0, .id = 6, .size = 40, .x = 41.6, .y = 30, .color = Color.hex(0xcba6f7) } },
     });
     try golden.expectMatches(b, "software_every_command");
 }
 
 test "corners round on their own" {
     const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
-    const px = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 4, .top_right = 4 } } }});
+    const px = try draw(&.{.{ .rect = .{ .bounds = sq, .color = white, .radius = .{ .top_left = 4, .top_right = 4 } } }});
     try testing.expect(at(px, 0, 0) & 0xff < 0x40); // rounded away
     try testing.expect(at(px, 7, 0) & 0xff < 0x40);
     try testing.expectEqual(0xffffffff, at(px, 0, 7)); // square
     try testing.expectEqual(0xffffffff, at(px, 7, 7));
-    const ring = try draw(&.{.{ .border = .{ .rect = sq, .color = white, .width = 1, .radius = .{ .bottom_right = 4 } } }});
+    const ring = try draw(&.{.{ .border = .{ .bounds = sq, .color = white, .width = 1, .radius = .{ .bottom_right = 4 } } }});
     try testing.expectEqual(0xffffffff, at(ring, 0, 0));
     try testing.expect(at(ring, 7, 7) & 0xff < 0x40);
     try testing.expectEqual(black, at(ring, 3, 3)); // the hole
@@ -2247,10 +2247,10 @@ test "corners round on their own" {
 test "radii too big for their sides shrink together, keeping their ratio" {
     const sq: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
     // 12 + 4 along an 8 px side: both halve (CSS backgrounds 5.5).
-    const big = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 12, .top_right = 4 } } }});
-    const fit = try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .{ .top_left = 6, .top_right = 2 } } }});
+    const big = try draw(&.{.{ .rect = .{ .bounds = sq, .color = white, .radius = .{ .top_left = 12, .top_right = 4 } } }});
+    const fit = try draw(&.{.{ .rect = .{ .bounds = sq, .color = white, .radius = .{ .top_left = 6, .top_right = 2 } } }});
     try testing.expectEqualSlices(u32, &fit, &big);
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(4) } }})), &(try draw(&.{.{ .rect = .{ .rect = sq, .color = white, .radius = .all(40) } }})));
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = sq, .color = white, .radius = .all(4) } }})), &(try draw(&.{.{ .rect = .{ .bounds = sq, .color = white, .radius = .all(40) } }})));
 }
 
 /// Draws `cmds` on a 64 × 64 black bitmap; returns its pixels.
@@ -2269,7 +2269,7 @@ fn level(px: [64 * 64]u32, x: usize, y: usize) u8 {
 const shadow_box: DrawList.Rect = .{ .x = 16, .y = 16, .w = 32, .h = 32 };
 
 test "a shadow is solid inside, fades across its edge, and is gone past three sigma" {
-    const px = try draw64(&.{.{ .shadow = .{ .rect = shadow_box, .color = white, .blur = 8 } }}); // sigma 4
+    const px = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 8 } }}); // sigma 4
     try testing.expect(level(px, 32, 32) >= 0xfc);
     // Half covered at the edge: 0.5 in linear light, ~0xbc in sRGB.
     try testing.expect(level(px, 16, 32) > 0x90 and level(px, 16, 32) < 0xe0);
@@ -2281,14 +2281,14 @@ test "a shadow is solid inside, fades across its edge, and is gone past three si
 }
 
 test "rounded shadows fade at the corners" {
-    const px = try draw64(&.{.{ .shadow = .{ .rect = shadow_box, .color = white, .blur = 2, .radius = .all(12) } }});
+    const px = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 2, .radius = .all(12) } }});
     try testing.expect(level(px, 32, 17) > 0xe0); // along the edge
     try testing.expect(level(px, 17, 17) < 0x40); // rounded away
 }
 
 test "a shadow without blur is its rect, grown by the spread" {
-    const shadow = try draw(&.{.{ .shadow = .{ .rect = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = white, .blur = 0, .spread = 1, .radius = .all(1) } }});
-    const rect = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .radius = .all(2) } }});
+    const shadow = try draw(&.{.{ .shadow = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = white, .blur = 0, .spread = 1, .radius = .all(1) } }});
+    const rect = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 1, .y = 1, .w = 6, .h = 6 }, .color = white, .radius = .all(2) } }});
     try testing.expectEqualSlices(u32, &rect, &shadow);
 }
 
@@ -2299,12 +2299,12 @@ test "golden: shadows and per-corner radii" {
     var b: Bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w };
     try drawInto(&b, &.{
         // A card: its shadow 2 px down, then the card.
-        .{ .shadow = .{ .rect = .{ .x = 6, .y = 8, .w = 24, .h = 20 }, .color = Color.hexa(0x00000060), .blur = 8, .radius = .all(4) } },
-        .{ .rect = .{ .rect = .{ .x = 6, .y = 6, .w = 24, .h = 20 }, .color = Color.hex(0xffffff), .radius = .all(4) } },
+        .{ .shadow = .{ .bounds = .{ .x = 6, .y = 8, .w = 24, .h = 20 }, .color = Color.hexa(0x00000060), .blur = 8, .radius = .all(4) } },
+        .{ .rect = .{ .bounds = .{ .x = 6, .y = 6, .w = 24, .h = 20 }, .color = Color.hex(0xffffff), .radius = .all(4) } },
         // A tab: only its top corners round, sitting on a bar.
-        .{ .rect = .{ .rect = .{ .x = 34, .y = 30, .w = 28, .h = 8 }, .color = Color.hex(0x7287fd) } },
-        .{ .rect = .{ .rect = .{ .x = 38, .y = 18, .w = 18, .h = 12 }, .color = Color.hex(0x7287fd), .radius = .{ .top_left = 5, .top_right = 5 } } },
-        .{ .border = .{ .rect = .{ .x = 36, .y = 2, .w = 24, .h = 12 }, .color = Color.hex(0x4c4f69), .width = 1.5, .radius = .{ .top_left = 6, .bottom_right = 6 } } },
+        .{ .rect = .{ .bounds = .{ .x = 34, .y = 30, .w = 28, .h = 8 }, .color = Color.hex(0x7287fd) } },
+        .{ .rect = .{ .bounds = .{ .x = 38, .y = 18, .w = 18, .h = 12 }, .color = Color.hex(0x7287fd), .radius = .{ .top_left = 5, .top_right = 5 } } },
+        .{ .border = .{ .bounds = .{ .x = 36, .y = 2, .w = 24, .h = 12 }, .color = Color.hex(0x4c4f69), .width = 1.5, .radius = .{ .top_left = 6, .bottom_right = 6 } } },
     });
     try golden.expectMatches(b, "software_shadows_corners");
 }
@@ -2317,7 +2317,7 @@ fn green(px: [W * W]u32, x: usize, y: usize) u8 {
 }
 
 test "images scale: nearest repeats pixels, linear blends between them" {
-    const big = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .width = 2, .height = 1, .pixels = &gray_ramp, .filter = .nearest } }});
+    const big = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .pixel_width = 2, .pixel_height = 1, .pixels = &gray_ramp, .filter = .nearest } }});
     try testing.expectEqualStrings(
         "..##....\n" ++
             "..##....\n" ++
@@ -2331,7 +2331,7 @@ test "images scale: nearest repeats pixels, linear blends between them" {
     );
     // Sample points 0, 0.25, 0.75 and 1 of the way from black to white
     // (edges clamp), mixed in linear light.
-    const smooth = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 1 }, .width = 2, .height = 1, .pixels = &gray_ramp } }});
+    const smooth = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 1 }, .pixel_width = 2, .pixel_height = 1, .pixels = &gray_ramp } }});
     try testing.expectEqual(0x00, green(smooth, 0, 0));
     try testing.expectEqual(lightFraction(0.25), green(smooth, 1, 0));
     try testing.expectEqual(lightFraction(0.75), green(smooth, 2, 0));
@@ -2341,15 +2341,15 @@ test "images scale: nearest repeats pixels, linear blends between them" {
 test "images shrink, and draw only the pixels whose centers they cover" {
     const four = [_]u32{ 0xffffffff, 0xff000000, 0xff000000, 0xffffffff };
     // 4 × 1 into 2 × 1: each pixel half white, half black, in light.
-    const half = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 4, .height = 1, .pixels = &four } }});
+    const half = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .pixel_width = 4, .pixel_height = 1, .pixels = &four } }});
     try testing.expectEqual(lightFraction(0.5), green(half, 0, 0));
     try testing.expectEqual(lightFraction(0.5), green(half, 1, 0));
     // A rect from 1.6 to 4.4 covers the centers of pixels 2 and 3 only.
     const white_px = [_]u32{0xffffffff};
-    const frac = try draw(&.{.{ .image = .{ .rect = .{ .x = 1.6, .y = 0, .w = 2.8, .h = 1 }, .width = 1, .height = 1, .pixels = &white_px } }});
+    const frac = try draw(&.{.{ .image = .{ .bounds = .{ .x = 1.6, .y = 0, .w = 2.8, .h = 1 }, .pixel_width = 1, .pixel_height = 1, .pixels = &white_px } }});
     try testing.expectEqualStrings("..##....", rows(frac)[0..8]);
     // Empty images draw nothing.
-    const none = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .width = 0, .height = 0, .pixels = &.{} } }});
+    const none = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .pixel_width = 0, .pixel_height = 0, .pixels = &.{} } }});
     try testing.expectEqual(black, at(none, 0, 0));
 }
 
@@ -2364,20 +2364,20 @@ test "a 4× shrink averages every source pixel, in linear light; transparent one
     // Each half has one white pixel of four, where sampling points would
     // land on the black ones.
     const row = [_]u32{ w_, b_, b_, b_, b_, b_, b_, w_ };
-    const quarter = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 8, .height = 1, .pixels = &row } }});
+    const quarter = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .pixel_width = 8, .pixel_height = 1, .pixels = &row } }});
     try testing.expectEqual(lightFraction(0.25), green(quarter, 0, 0));
     try testing.expectEqual(lightFraction(0.25), green(quarter, 1, 0));
     // Both ways: 8 × 8 into 2 × 2, one white pixel of sixteen.
     var block: [64]u32 = @splat(b_);
     block[0] = w_;
     block[63] = w_;
-    const square = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .width = 8, .height = 8, .pixels = &block } }});
+    const square = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .pixel_width = 8, .pixel_height = 8, .pixels = &block } }});
     try testing.expectEqual(lightFraction(1.0 / 16.0), green(square, 0, 0));
     try testing.expectEqual(lightFraction(1.0 / 16.0), green(square, 1, 1));
     try testing.expectEqual(black, at(square, 1, 0));
     // Half white, half transparent: white at half alpha over black.
     const holes = [_]u32{ w_, 0, w_, 0, 0, w_, 0, w_ };
-    const thin = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .width = 8, .height = 1, .pixels = &holes } }});
+    const thin = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .pixel_width = 8, .pixel_height = 1, .pixels = &holes } }});
     try testing.expectEqual(lightFraction(0.5), green(thin, 0, 0));
 }
 
@@ -2389,8 +2389,8 @@ test "shrunk one way and stretched the other: averaged across, smooth along" {
     @memset(wide[0..16], 0xff000000);
     @memset(wide[16..], 0xffffffff);
     const small = [_]u32{ 0xff000000, 0xff000000, 0xffffffff, 0xffffffff };
-    const a = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .width = 16, .height = 2, .pixels = &wide } }});
-    const b = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .width = 2, .height = 2, .pixels = &small } }});
+    const a = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .pixel_width = 16, .pixel_height = 2, .pixels = &wide } }});
+    const b = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 8 }, .pixel_width = 2, .pixel_height = 2, .pixels = &small } }});
     try testing.expectEqualSlices(u32, &b, &a);
     try testing.expect(green(a, 0, 2) > 0 and green(a, 0, 2) < 0xff); // smooth, not a step
 }
@@ -2400,7 +2400,7 @@ test "a huge shrink keeps its color: sums don't lose precision" {
     const big = try testing.allocator.alloc(u32, n * n);
     defer testing.allocator.free(big);
     @memset(big, 0xff808080);
-    const px = try draw(&.{.{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .width = n, .height = n, .pixels = big } }});
+    const px = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .pixel_width = n, .pixel_height = n, .pixels = big } }});
     try testing.expectEqual(0xff808080, at(px, 0, 0));
 }
 
@@ -2414,7 +2414,7 @@ test "rendering an area leaves the pixels outside it alone" {
     const all: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
     try renderArea(testing.allocator, &.{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 6, .h = 8 } },
-        .{ .rect = .{ .rect = all, .color = white } },
+        .{ .rect = .{ .bounds = all, .color = white } },
         .pop_clip,
     }, &b, .{ .x0 = 2, .y0 = 1, .x1 = 8, .y1 = 3 }, &r, &cache);
     try testing.expectEqualStrings(
@@ -2454,7 +2454,7 @@ test "erf is within 5e-4 everywhere" {
 
 test "a shadow follows corners bigger than half its box, each on its own" {
     // A quarter disc: the top-left corner is the whole 40 px box.
-    const px = try draw64(&.{.{ .shadow = .{ .rect = .{ .x = 12, .y = 12, .w = 40, .h = 40 }, .color = white, .blur = 1, .radius = .{ .top_left = 40 } } }});
+    const px = try draw64(&.{.{ .shadow = .{ .bounds = .{ .x = 12, .y = 12, .w = 40, .h = 40 }, .color = white, .blur = 1, .radius = .{ .top_left = 40 } } }});
     try testing.expect(level(px, 32, 12) < 0x20); // top edge, middle: outside the disc
     try testing.expect(level(px, 13, 32) < 0x20); // left edge, middle: outside too
     try testing.expect(level(px, 50, 13) > 0xe0); // the square corners stay
@@ -2477,12 +2477,12 @@ test "no command changes a pixel outside its damage bounds" {
     defer cmds.deinit(testing.allocator);
     const wht = Color.hex(0xffffff);
     try cmds.appendSlice(testing.allocator, &.{
-        .{ .rect = .{ .rect = .{ .x = 10.3, .y = 20.7, .w = 30.2, .h = 9.1 }, .color = wht, .radius = .all(3) } },
-        .{ .border = .{ .rect = .{ .x = 10.5, .y = 20.5, .w = 30, .h = 30 }, .color = wht, .width = 2.5, .radius = .{ .top_left = 9 } } },
+        .{ .rect = .{ .bounds = .{ .x = 10.3, .y = 20.7, .w = 30.2, .h = 9.1 }, .color = wht, .radius = .all(3) } },
+        .{ .border = .{ .bounds = .{ .x = 10.5, .y = 20.5, .w = 30, .h = 30 }, .color = wht, .width = 2.5, .radius = .{ .top_left = 9 } } },
         .{ .line = .{ .from = .{ .x = 12.2, .y = 90.6 }, .to = .{ .x = 70.4, .y = 31.1 }, .width = 3.3, .color = wht } },
-        .{ .shadow = .{ .rect = .{ .x = 40, .y = 40, .w = 30, .h = 20 }, .color = wht, .blur = 9, .spread = -3, .radius = .all(6) } },
-        .{ .shadow = .{ .rect = .{ .x = 40.5, .y = 40.5, .w = 30, .h = 20 }, .color = wht, .blur = 0, .spread = 2.5 } },
-        .{ .image = .{ .rect = .{ .x = 30.4, .y = 50.6, .w = 17.3, .h = 9.2 }, .width = 2, .height = 2, .pixels = &img } },
+        .{ .shadow = .{ .bounds = .{ .x = 40, .y = 40, .w = 30, .h = 20 }, .color = wht, .blur = 9, .spread = -3, .radius = .all(6) } },
+        .{ .shadow = .{ .bounds = .{ .x = 40.5, .y = 40.5, .w = 30, .h = 20 }, .color = wht, .blur = 0, .spread = 2.5 } },
+        .{ .image = .{ .bounds = .{ .x = 30.4, .y = 50.6, .w = 17.3, .h = 9.2 }, .pixel_width = 2, .pixel_height = 2, .pixels = &img } },
     });
     // Glyphs that reach far from their pen: combining marks to the left
     // (U+0336 in JetBrains Mono, U+0488 in Inter), tall and deep ones.
@@ -2494,7 +2494,7 @@ test "no command changes a pixel outside its damage bounds" {
         const id = cache.fonts.items[g.font].glyphIndex(g.cp);
         try testing.expect(id != 0);
         for ([_]DrawList.FontStyle{ .{}, .{ .bold = true }, .{ .italic = true }, .{ .bold = true, .italic = true } }) |synthetic| {
-            try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .glyph = id, .size = size, .x = 60.37, .y = 70.2, .color = wht, .synthetic = synthetic } });
+            try cmds.append(testing.allocator, .{ .glyph = .{ .font = g.font, .id = id, .size = size, .x = 60.37, .y = 70.2, .color = wht, .synthetic = synthetic } });
         }
     };
 
@@ -2538,16 +2538,16 @@ test "no command changes a pixel outside its damage bounds" {
 test "a huge rounded rect far off the canvas, its radii past i32, draws nothing and never panics" {
     const huge: DrawList.Rect = .{ .x = -1e10, .y = -1e10, .w = 1e10, .h = 1e10 };
     const px = try draw(&.{
-        .{ .rect = .{ .rect = huge, .color = white, .radius = .all(3e9) } },
-        .{ .border = .{ .rect = huge, .color = white, .radius = .all(3e9), .width = 2 } },
+        .{ .rect = .{ .bounds = huge, .color = white, .radius = .all(3e9) } },
+        .{ .border = .{ .bounds = huge, .color = white, .radius = .all(3e9), .width = 2 } },
     });
     for (px) |p| try testing.expect(p != 0xffffffff);
 }
 
 test "a rounded rect reaching from far off the canvas: its straight band stops at the corner" {
     const tint = Color.hexa(0xffffff80);
-    const far = try draw64(&.{.{ .rect = .{ .rect = .{ .x = -33554432, .y = 0, .w = 33554432 + 64, .h = 64 }, .color = tint, .radius = .all(1) } }});
-    const near = try draw64(&.{.{ .rect = .{ .rect = .{ .x = -64, .y = 0, .w = 128, .h = 64 }, .color = tint, .radius = .all(1) } }});
+    const far = try draw64(&.{.{ .rect = .{ .bounds = .{ .x = -33554432, .y = 0, .w = 33554432 + 64, .h = 64 }, .color = tint, .radius = .all(1) } }});
+    const near = try draw64(&.{.{ .rect = .{ .bounds = .{ .x = -64, .y = 0, .w = 128, .h = 64 }, .color = tint, .radius = .all(1) } }});
     try testing.expectEqual(near[63], far[63]);
     try testing.expectEqual(near[62], far[62]);
 }
@@ -2555,7 +2555,7 @@ test "a rounded rect reaching from far off the canvas: its straight band stops a
 test "a filled path square draws as the same rect would" {
     const sq = [_]path.Segment{ .{ .move = .{ .x = 1, .y = 1 } }, .{ .line = .{ .x = 6.5, .y = 1 } }, .{ .line = .{ .x = 6.5, .y = 5 } }, .{ .line = .{ .x = 1, .y = 5 } }, .close };
     const a = try draw(&.{.{ .path = .{ .segments = &sq, .paint = .{ .solid = white } } }});
-    const b = try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 5.5, .h = 4 }, .color = white } }});
+    const b = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 1, .y = 1, .w = 5.5, .h = 4 }, .color = white } }});
     try testing.expectEqualSlices(u32, &b, &a);
 }
 
@@ -2641,12 +2641,12 @@ test "random paths render without a panic (fuzz)" {
 
 test "a group at half opacity: shapes overlapping inside it don't add up" {
     const px = try draw(&.{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .opacity = 128 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } },
-        .{ .rect = .{ .rect = .{ .x = 2, .y = 0, .w = 4, .h = 8 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .opacity = 128 } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 2, .y = 0, .w = 4, .h = 8 }, .color = white } },
         .pop_group,
     });
-    const alone = try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 6, .h = 8 }, .color = Color.hexa(0xffffff80) } }});
+    const alone = try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 6, .h = 8 }, .color = Color.hexa(0xffffff80) } }});
     try testing.expectEqualSlices(u32, &alone, &px);
 }
 
@@ -2656,8 +2656,8 @@ test "a group clipped by a path shows what's inside through the path's coverage"
     try b.ellipse(.{ .x = 4, .y = 4 }, 3, 2.5);
     const circle: path.Path = .{ .segments = b.segments.items, .paint = .{ .solid = white } };
     const px = try draw(&.{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .clip = circle } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .clip = circle } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_group,
     });
     const direct = try draw(&.{.{ .path = circle }});
@@ -2667,41 +2667,41 @@ test "a group clipped by a path shows what's inside through the path's coverage"
 
 test "a group clips like push_clip, and clips inside it work" {
     const px = try draw(&.{
-        .{ .push_group = .{ .rect = .{ .x = 1, .y = 1, .w = 6, .h = 6 } } },
+        .{ .push_group = .{ .bounds = .{ .x = 1, .y = 1, .w = 6, .h = 6 } } },
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 4, .h = 4 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
         .pop_group,
     });
     const want = try draw(&.{
         .{ .push_clip = .{ .x = 1, .y = 1, .w = 3, .h = 3 } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } },
         .pop_clip,
     });
     try testing.expectEqualSlices(u32, &want, &px);
 }
 
 test "a mask: what it draws white shows the group, black hides it, gray halves it, a color by its luminance" {
-    const full: DrawList.Command = .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
-    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .mask = .luminance } };
-    const half = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }, .end_mask, full, .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }})), &half);
-    const gray = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0x808080) } }, .end_mask, full, .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff80) } }})), &gray);
+    const full: DrawList.Command = .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = white } };
+    const g: DrawList.Command = .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .mask = .luminance } };
+    const half = try draw(&.{ g, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 8 }, .color = white } }})), &half);
+    const gray = try draw(&.{ g, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0x808080) } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff80) } }})), &gray);
     // Red's luminance: 0.2125 × 255 = 54.
-    const red = try draw(&.{ g, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .end_mask, full, .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff36) } }})), &red);
+    const red = try draw(&.{ g, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .end_mask, full, .pop_group });
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hexa(0xffffff36) } }})), &red);
     // Nothing drawn in the mask: nothing shows.
     const none = try draw(&.{ g, .end_mask, full, .pop_group });
     try testing.expectEqualSlices(u32, &(try draw(&.{})), &none);
 }
 
 fn whiteRect(x: f32, y: f32, w: f32, h: f32) DrawList.Command {
-    return .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
+    return .{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
 }
 
 fn filterGroup(steps: []const DrawList.FilterStep) DrawList.Command {
-    return .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .filter = steps } };
+    return .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .filter = steps } };
 }
 
 test "filters: offset, flood composited into the source, merge, a drop shadow" {
@@ -2709,10 +2709,10 @@ test "filters: offset, flood composited into the source, merge, a drop shadow" {
     try testing.expectEqualSlices(u32, &(try draw(&.{whiteRect(2, 1, 2, 2)})), &moved);
     const red: Color = .hex(0xff0000);
     const tinted = try draw(&.{ filterGroup(&.{ .{ .op = .{ .flood = red } }, .{ .in2 = .source, .op = .{ .composite = .in } } }), whiteRect(1, 1, 3, 2), .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 1, .y = 1, .w = 3, .h = 2 }, .color = red } }})), &tinted);
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = .{ .x = 1, .y = 1, .w = 3, .h = 2 }, .color = red } }})), &tinted);
     // Outside the source: the flood alone.
     const outside = try draw(&.{ filterGroup(&.{ .{ .op = .{ .flood = red } }, .{ .in2 = .source, .op = .{ .composite = .out } } }), whiteRect(0, 0, 8, 4), .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .rect = .{ .x = 0, .y = 4, .w = 8, .h = 4 }, .color = red } }})), &outside);
+    try testing.expectEqualSlices(u32, &(try draw(&.{.{ .rect = .{ .bounds = .{ .x = 0, .y = 4, .w = 8, .h = 4 }, .color = red } }})), &outside);
     var merge: DrawList.FilterStep = .{ .op = .{ .merge = .{} } };
     merge.op.merge.inputs[0] = .{ .result = 0 };
     merge.op.merge.inputs[1] = .source;
@@ -2720,9 +2720,9 @@ test "filters: offset, flood composited into the source, merge, a drop shadow" {
     const twice = try draw(&.{ filterGroup(&.{ .{ .in = .source, .op = .{ .offset = .{ .x = 4, .y = 0 } } }, merge }), whiteRect(0, 0, 2, 2), .pop_group });
     try testing.expectEqualSlices(u32, &(try draw(&.{ whiteRect(0, 0, 2, 2), whiteRect(4, 0, 2, 2) })), &twice);
     const shadow = try draw(&.{ filterGroup(&.{.{ .op = .{ .drop_shadow = .{ .dx = 2, .dy = 0, .x = 0, .y = 0, .color = red } } }}), whiteRect(0, 0, 3, 2), .pop_group });
-    try testing.expectEqualSlices(u32, &(try draw(&.{ .{ .rect = .{ .rect = .{ .x = 2, .y = 0, .w = 3, .h = 2 }, .color = red } }, whiteRect(0, 0, 3, 2) })), &shadow);
+    try testing.expectEqualSlices(u32, &(try draw(&.{ .{ .rect = .{ .bounds = .{ .x = 2, .y = 0, .w = 3, .h = 2 }, .color = red } }, whiteRect(0, 0, 3, 2) })), &shadow);
     // The source's alpha, black.
-    const alpha = try draw(&.{ filterGroup(&.{ .{ .in = .source_alpha, .op = .{ .offset = .{ .x = 0, .y = 0 } } }, .{ .op = .{ .composite = .over }, .in2 = .{ .result = 0 } } }), .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .pop_group });
+    const alpha = try draw(&.{ filterGroup(&.{ .{ .in = .source_alpha, .op = .{ .offset = .{ .x = 0, .y = 0 } } }, .{ .op = .{ .composite = .over }, .in2 = .{ .result = 0 } } }), .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } }, .pop_group });
     try testing.expectEqualSlices(u32, &(try draw(&.{})), &alpha);
 }
 
@@ -2731,8 +2731,8 @@ test "a blur: spread evenly both ways, nothing gained or lost, out to the filter
     var b: Bitmap = .{ .pixels = &big, .width = 32, .height = 32, .stride = 32 };
     const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2.5, .y = 2.5 } } }};
     try drawInto(&b, &.{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
-        .{ .rect = .{ .rect = .{ .x = 14, .y = 14, .w = 4, .h = 4 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 14, .y = 14, .w = 4, .h = 4 }, .color = white } },
         .pop_group,
     });
     const px = struct {
@@ -2759,8 +2759,8 @@ test "a filtered group is filtered whole even when only part of it is drawn" {
     const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 3, .y = 1 } } }};
     const cmds = [_]DrawList.Command{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 32, .h = 32 } },
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
-        .{ .rect = .{ .rect = .{ .x = 4, .y = 4, .w = 8, .h = 24 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .filter = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 4, .y = 4, .w = 8, .h = 24 }, .color = white } },
         .pop_group,
         .pop_clip,
     };
@@ -2785,12 +2785,12 @@ test "a blend mode mixes a group with what's beneath; an alpha mask reads only a
     defer r.deinit(al);
     var cache = GlyphCache.init(al, 1 << 16);
     defer cache.deinit();
-    const back = [_]DrawList.Command{.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } }};
+    const back = [_]DrawList.Command{.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } }};
     // Multiply: white beneath gray keeps gray; a gray layer over gray
     // multiplies in sRGB values: 0x80 × 0x80 / 255 = 0x40.
     const cmds = back ++ [_]DrawList.Command{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .blend = .multiply } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .blend = .multiply } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0x808080) } },
         .pop_group,
     };
     @memset(&px, 0xff000000);
@@ -2804,10 +2804,10 @@ test "a blend mode mixes a group with what's beneath; an alpha mask reads only a
     // An alpha mask: a black mask at half alpha shows half the group
     // (a luminance one would show nothing).
     const masked = [_]DrawList.Command{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .mask = .alpha } },
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hexa(0x00000080) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .mask = .alpha } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hexa(0x00000080) } },
         .end_mask,
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0xffffff) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .color = .hex(0xffffff) } },
         .pop_group,
     };
     @memset(&px, 0xff000000);
@@ -2832,13 +2832,13 @@ test "masks and filters drawn on threads are the same as on one" {
     // band's commands would miss what spills into it.
     const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 4, .y = 16 } } }};
     const cmds = [_]DrawList.Command{
-        .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .mask = .luminance } },
-        .{ .rect = .{ .rect = .{ .x = 20, .y = 30, .w = 200, .h = 100 }, .color = .hex(0xa0a0a0) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .mask = .luminance } },
+        .{ .rect = .{ .bounds = .{ .x = 20, .y = 30, .w = 200, .h = 100 }, .color = .hex(0xa0a0a0) } },
         .end_mask,
-        .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .color = .hex(0x3366cc) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 300, .h = 300 }, .color = .hex(0x3366cc) } },
         .pop_group,
-        .{ .push_group = .{ .rect = .{ .x = 10, .y = 100, .w = 280, .h = 190 }, .filter = &blur } },
-        .{ .rect = .{ .rect = .{ .x = 50, .y = 180, .w = 100, .h = 3 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 10, .y = 100, .w = 280, .h = 190 }, .filter = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 50, .y = 180, .w = 100, .h = 3 }, .color = white } },
         .pop_group,
     };
     try expectThreadedSame(&cmds, 300, 300, .{ .x0 = 0, .y0 = 0, .x1 = 300, .y1 = 300 }, &glyphs, &threads);
@@ -2846,7 +2846,7 @@ test "masks and filters drawn on threads are the same as on one" {
 }
 
 test "groups and clips must nest" {
-    const g: DrawList.Command = .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 } } };
+    const g: DrawList.Command = .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 } } };
     try testing.expectError(error.UnbalancedClip, draw(&.{.pop_group}));
     try testing.expectError(error.UnbalancedClip, draw(&.{g}));
     try testing.expectError(error.UnbalancedClip, draw(&.{ .{ .push_clip = .{ .x = 0, .y = 0, .w = 1, .h = 1 } }, .pop_group }));
@@ -2885,12 +2885,12 @@ fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]Dra
                     try b.ellipse(.{ .x = coord(rnd, w), .y = coord(rnd, h) }, rnd.float(f32) * w, rnd.float(f32) * h);
                     clip = .{ .segments = b.segments.items, .paint = .{ .solid = white } };
                 }
-                try cmds.append(arena, .{ .push_group = .{ .rect = rc, .opacity = rnd.int(u8), .clip = clip } });
+                try cmds.append(arena, .{ .push_group = .{ .bounds = rc, .opacity = rnd.int(u8), .clip = clip } });
                 try open.append(arena, true);
             },
             2 => if (open.pop()) |group| try cmds.append(arena, if (group) .pop_group else .pop_clip),
-            3 => try cmds.append(arena, .{ .border = .{ .rect = rc, .color = tint(rnd), .width = if (rnd.boolean()) 1 else rnd.float(f32) * 5, .radius = radius } }),
-            4 => try cmds.append(arena, .{ .shadow = .{ .rect = rc, .color = tint(rnd), .blur = if (rnd.boolean()) 0 else rnd.float(f32) * 12, .spread = rnd.float(f32) * 4 - 2, .radius = radius } }),
+            3 => try cmds.append(arena, .{ .border = .{ .bounds = rc, .color = tint(rnd), .width = if (rnd.boolean()) 1 else rnd.float(f32) * 5, .radius = radius } }),
+            4 => try cmds.append(arena, .{ .shadow = .{ .bounds = rc, .color = tint(rnd), .blur = if (rnd.boolean()) 0 else rnd.float(f32) * 12, .spread = rnd.float(f32) * 4 - 2, .radius = radius } }),
             5 => try cmds.append(arena, .{ .line = .{ .from = .{ .x = coord(rnd, w), .y = coord(rnd, h) }, .to = .{ .x = coord(rnd, w), .y = coord(rnd, h) }, .width = rnd.float(f32) * 4, .color = tint(rnd) } }),
             6 => {
                 const iw = 1 + rnd.uintLessThan(usize, 12);
@@ -2901,7 +2901,7 @@ fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]Dra
                     p.* = @as(u32, a) << 24 | @as(u32, a / 2) << 16 | @as(u32, a / 3) << 8 | a;
                 }
                 const big: DrawList.Rect = if (rnd.boolean()) .{ .x = @round(rc.x), .y = @round(rc.y), .w = @floatFromInt(iw), .h = @floatFromInt(ih) } else rc;
-                try cmds.append(arena, .{ .image = .{ .rect = big, .width = iw, .height = ih, .pixels = px, .filter = rnd.enumValue(DrawList.Filter) } });
+                try cmds.append(arena, .{ .image = .{ .bounds = big, .pixel_width = iw, .pixel_height = ih, .pixels = px, .filter = rnd.enumValue(DrawList.Filter) } });
             },
             7 => {
                 var b: path.Builder = .init(arena);
@@ -2912,8 +2912,8 @@ fn randomScene(arena: std.mem.Allocator, rnd: std.Random, w: f32, h: f32) ![]Dra
                 const stroke: ?path.Stroke = if (rnd.boolean()) null else .{ .width = rnd.float(f32) * 6 };
                 try cmds.append(arena, .{ .path = .{ .segments = b.segments.items, .paint = paint, .stroke = stroke, .rule = rnd.enumValue(path.FillRule) } });
             },
-            8 => try cmds.append(arena, .{ .glyph = .{ .font = 0, .glyph = 1 + rnd.uintLessThan(u16, 6), .size = 4 + rnd.float(f32) * 40, .x = coord(rnd, w), .y = coord(rnd, h), .color = tint(rnd) } }),
-            else => try cmds.append(arena, .{ .rect = .{ .rect = rc, .color = tint(rnd), .radius = radius } }),
+            8 => try cmds.append(arena, .{ .glyph = .{ .font = 0, .id = 1 + rnd.uintLessThan(u16, 6), .size = 4 + rnd.float(f32) * 40, .x = coord(rnd, w), .y = coord(rnd, h), .color = tint(rnd) } }),
+            else => try cmds.append(arena, .{ .rect = .{ .bounds = rc, .color = tint(rnd), .radius = radius } }),
         }
     }
     while (open.pop()) |group| try cmds.append(arena, if (group) .pop_group else .pop_clip);
@@ -3015,7 +3015,7 @@ test "a shrunk image drawn from the image cache is the same as averaged, moved b
     };
     for (rects) |rc| for ([_]f32{ 0, 7, 11, -3 }) |move| {
         const moved: DrawList.Rect = .{ .x = rc.x + move, .y = rc.y + move, .w = rc.w, .h = rc.h };
-        const cmds = [_]DrawList.Command{.{ .image = .{ .rect = moved, .width = 64, .height = 48, .pixels = px } }};
+        const cmds = [_]DrawList.Command{.{ .image = .{ .bounds = moved, .pixel_width = 64, .pixel_height = 48, .pixels = px } }};
         // The whole target, and an area cutting the image.
         try expectCachedSame(&cmds, 48, 48, .{ .x0 = 0, .y0 = 0, .x1 = 48, .y1 = 48 }, &glyphs, &images, &threads);
         try expectCachedSame(&cmds, 48, 48, .{ .x0 = 9, .y0 = 8, .x1 = 30, .y1 = 20 }, &glyphs, &images, &threads);
@@ -3040,9 +3040,9 @@ test "a shrunk image drawn from the image cache on four threads is the same as o
     defer testing.allocator.free(px);
     const cmds = [_]DrawList.Command{
         .{ .push_clip = .{ .x = 10.5, .y = 4.25, .w = 200, .h = 170 } },
-        .{ .image = .{ .rect = .{ .x = 4.4, .y = 2.6, .w = 150.3, .h = 112.5 }, .width = 600, .height = 450, .pixels = px } },
+        .{ .image = .{ .bounds = .{ .x = 4.4, .y = 2.6, .w = 150.3, .h = 112.5 }, .pixel_width = 600, .pixel_height = 450, .pixels = px } },
         .pop_clip,
-        .{ .image = .{ .rect = .{ .x = 160, .y = 100, .w = 75, .h = 56 }, .width = 600, .height = 450, .pixels = px } },
+        .{ .image = .{ .bounds = .{ .x = 160, .y = 100, .w = 75, .h = 56 }, .pixel_width = 600, .pixel_height = 450, .pixels = px } },
     };
     for (0..3) |_| {
         try expectCachedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &glyphs, &images, &threads);
@@ -3063,7 +3063,7 @@ test "an image rebuilt in the same memory is averaged again, not drawn from the 
     defer threads.deinit(testing.allocator);
     const px = try noise(testing.allocator, rnd, 40, 40);
     defer testing.allocator.free(px);
-    const cmds = [_]DrawList.Command{.{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 10, .h = 10 }, .width = 40, .height = 40, .pixels = px } }};
+    const cmds = [_]DrawList.Command{.{ .image = .{ .bounds = .{ .x = 1, .y = 1, .w = 10, .h = 10 }, .pixel_width = 40, .pixel_height = 40, .pixels = px } }};
     for (0..3) |_| try expectCachedSame(&cmds, 16, 16, .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 }, &glyphs, &images, &threads);
     try testing.expectEqual(1, images.hits);
     px[123] ^= 0x00ffffff;
@@ -3083,9 +3083,9 @@ test "an image cache too small for an image: averaged as before, the budget held
     const px = try noise(testing.allocator, rnd, 80, 80);
     defer testing.allocator.free(px);
     const cmds = [_]DrawList.Command{
-        .{ .image = .{ .rect = .{ .x = 1, .y = 1, .w = 20, .h = 20 }, .width = 80, .height = 80, .pixels = px } },
-        .{ .image = .{ .rect = .{ .x = 0, .y = 30, .w = 1e30, .h = 2 }, .width = 80, .height = 80, .pixels = px } },
-        .{ .image = .{ .rect = .{ .x = 22, .y = 1, .w = 5, .h = 5 }, .width = 80, .height = 80, .pixels = px } },
+        .{ .image = .{ .bounds = .{ .x = 1, .y = 1, .w = 20, .h = 20 }, .pixel_width = 80, .pixel_height = 80, .pixels = px } },
+        .{ .image = .{ .bounds = .{ .x = 0, .y = 30, .w = 1e30, .h = 2 }, .pixel_width = 80, .pixel_height = 80, .pixels = px } },
+        .{ .image = .{ .bounds = .{ .x = 22, .y = 1, .w = 5, .h = 5 }, .pixel_width = 80, .pixel_height = 80, .pixels = px } },
     };
     for (0..3) |_| try expectCachedSame(&cmds, 32, 32, .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, &glyphs, &images, &threads);
     try testing.expect(images.bytes <= 256);
@@ -3116,7 +3116,7 @@ test "on four threads, a frame is drawn as on one, pixel for pixel" {
 test "a small area, or one thread asked for, is drawn on the caller's alone" {
     var cache = GlyphCache.init(testing.allocator, 1 << 20);
     defer cache.deinit();
-    const cmds = [_]DrawList.Command{.{ .rect = .{ .rect = .{ .x = 3.5, .y = 2, .w = 200, .h = 100 }, .color = Color.hexa(0x3584e480), .radius = .all(6) } }};
+    const cmds = [_]DrawList.Command{.{ .rect = .{ .bounds = .{ .x = 3.5, .y = 2, .w = 200, .h = 100 }, .color = Color.hexa(0x3584e480), .radius = .all(6) } }};
     var threads: Threads = .{ .count = 4, .io = testing.io };
     defer threads.deinit(testing.allocator);
     try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, &cache, &threads);
@@ -3136,8 +3136,8 @@ test "without threads to be had (a single-threaded Io), the bands are drawn in t
     var cache = GlyphCache.init(testing.allocator, 1 << 20);
     defer cache.deinit();
     const cmds = [_]DrawList.Command{
-        .{ .rect = .{ .rect = .{ .x = 3.5, .y = 2, .w = 200, .h = 150 }, .color = Color.hexa(0x3584e480), .radius = .all(30) } },
-        .{ .shadow = .{ .rect = .{ .x = 40, .y = 40, .w = 100, .h = 100 }, .color = Color.hexa(0x00000080), .blur = 12 } },
+        .{ .rect = .{ .bounds = .{ .x = 3.5, .y = 2, .w = 200, .h = 150 }, .color = Color.hexa(0x3584e480), .radius = .all(30) } },
+        .{ .shadow = .{ .bounds = .{ .x = 40, .y = 40, .w = 100, .h = 100 }, .color = Color.hexa(0x00000080), .blur = 12 } },
     };
     var threads: Threads = .{ .count = 4, .io = single.io() };
     defer threads.deinit(testing.allocator);
@@ -3154,7 +3154,7 @@ test "a glyph cache that fills up mid-frame: drawn on the caller's thread alone,
     defer cache.deinit();
     _ = try cache.addFont(try Font.parse(try t.build(false)));
     var cmds: [24]DrawList.Command = undefined;
-    for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{ .font = 0, .glyph = @intCast(1 + i % 6), .size = 20 + @as(f32, @floatFromInt(i)), .x = @floatFromInt(i * 10), .y = @floatFromInt(30 + i * 6), .color = white } };
+    for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{ .font = 0, .id = @intCast(1 + i % 6), .size = 20 + @as(f32, @floatFromInt(i)), .x = @floatFromInt(i * 10), .y = @floatFromInt(30 + i * 6), .color = white } };
     var threads: Threads = .{ .count = 4, .io = testing.io };
     defer threads.deinit(testing.allocator);
     try expectThreadedSame(&cmds, 256, 192, .{ .x0 = 0, .y0 = 0, .x1 = 256, .y1 = 192 }, &cache, &threads);
@@ -3185,7 +3185,7 @@ fn bandsAllocations(first: [3]usize) !usize {
     try circle.ellipse(.{ .x = 64, .y = 30 }, 50, 20);
     const cmds = [_]DrawList.Command{
         .{ .path = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } }, // band 0 only
-        .{ .rect = .{ .rect = .{ .x = 2.5, .y = 66.5, .w = 120, .h = 60 }, .color = white, .radius = .all(30) } }, // band 1 only
+        .{ .rect = .{ .bounds = .{ .x = 2.5, .y = 66.5, .w = 120, .h = 60 }, .color = white, .radius = .all(30) } }, // band 1 only
     };
     var rs: [2]Rasterizer = .{ try Rasterizer.init(gpa, 1, 1), try Rasterizer.init(gpa, 1, 1) };
     defer for (&rs) |*r| r.deinit(gpa);
@@ -3245,12 +3245,12 @@ test "out of memory drawing on threads is an error, nothing leaked" {
             try circle.ellipse(.{ .x = 64, .y = 64 }, 50, 60);
             const cmds = [_]DrawList.Command{
                 .{ .push_clip = .{ .x = 0.5, .y = 0.5, .w = 120, .h = 120 } },
-                .{ .push_group = .{ .rect = .{ .x = 0, .y = 0, .w = 128, .h = 128 }, .opacity = 200, .clip = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } } },
-                .{ .rect = .{ .rect = .{ .x = 2.5, .y = 2.5, .w = 100, .h = 120 }, .color = white, .radius = .all(9) } },
-                .{ .glyph = .{ .font = 0, .glyph = 2, .size = 40, .x = 10, .y = 70, .color = white } },
+                .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 128, .h = 128 }, .opacity = 200, .clip = .{ .segments = circle.segments.items, .paint = .{ .solid = white } } } },
+                .{ .rect = .{ .bounds = .{ .x = 2.5, .y = 2.5, .w = 100, .h = 120 }, .color = white, .radius = .all(9) } },
+                .{ .glyph = .{ .font = 0, .id = 2, .size = 40, .x = 10, .y = 70, .color = white } },
                 .pop_group,
                 .pop_clip,
-                .{ .image = .{ .rect = .{ .x = 3.5, .y = 90, .w = 8, .h = 8 }, .width = 32, .height = 32, .pixels = &photo } },
+                .{ .image = .{ .bounds = .{ .x = 3.5, .y = 90, .w = 8, .h = 8 }, .pixel_width = 32, .pixel_height = 32, .pixels = &photo } },
             };
             // Seen, averaged into the cache, found there.
             for (0..3) |_| try renderThreaded(gpa, &cmds, &b, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, &r, &cache, &images, &threads);
@@ -3303,8 +3303,8 @@ test "color glyphs draw in their own colors, never through the text contrast tab
     const cmds = [_]DrawList.Command{
         // COLR at 20 px: the square 2 × 2 px in red over the triangle (6
         // × 8) in the text's color. CBDT at 8: 8 × 8 of see-through green.
-        .{ .glyph = .{ .font = id, .glyph = 5, .size = 20, .x = 4, .y = 20, .color = ink } },
-        .{ .glyph = .{ .font = id, .glyph = 3, .size = 8, .x = 20, .y = 20, .color = ink } },
+        .{ .glyph = .{ .font = id, .id = 5, .size = 20, .x = 4, .y = 20, .color = ink } },
+        .{ .glyph = .{ .font = id, .id = 3, .size = 8, .x = 20, .y = 20, .color = ink } },
     };
     var shown: [2][40 * 24]u32 = undefined;
     for ([_]TextContrast{ .default, .off }, &shown) |contrast, *px| {
@@ -3337,7 +3337,7 @@ test "color glyphs on four threads are drawn as on one" {
     var cmds: [200]DrawList.Command = undefined;
     for (&cmds, 0..) |*c, i| c.* = .{ .glyph = .{
         .font = id,
-        .glyph = if (i % 3 == 0) 3 else if (i % 3 == 1) 5 else 1,
+        .id = if (i % 3 == 0) 3 else if (i % 3 == 1) 5 else 1,
         .size = 10 + @as(f32, @floatFromInt(i % 7)) * 3,
         .x = @as(f32, @floatFromInt(i % 20)) * 12.25,
         .y = 20 + @as(f32, @floatFromInt(i / 20)) * 17,
@@ -3395,9 +3395,9 @@ test "golden: color glyphs beside text, on light and dark" {
         var list: DrawList = .{};
         defer list.deinit(gpa);
         _ = try @import("../text/measure.zig").draw(&list, gpa, &.{.{ .font = &sans, .id = text_id }}, "Hi", 4, y, 18, scheme[1]);
-        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 5, .size = 50, .x = 30, .y = y, .color = scheme[1] } });
-        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 18, .x = 52.3, .y = y, .color = scheme[1] } });
-        try list.add(gpa, .{ .glyph = .{ .font = color_id, .glyph = 3, .size = 9, .x = 75, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .id = 5, .size = 50, .x = 30, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .id = 3, .size = 18, .x = 52.3, .y = y, .color = scheme[1] } });
+        try list.add(gpa, .{ .glyph = .{ .font = color_id, .id = 3, .size = 9, .x = 75, .y = y, .color = scheme[1] } });
         try render(gpa, list.commands.items, &b, &r, &cache);
     }
     try golden.expectMatches(b, "color_glyphs");
@@ -3421,7 +3421,7 @@ test "golden: COLRv1 paint graphs: layers, a gradient, glyphs clipping glyphs, a
     defer list.deinit(gpa);
     for ([_]u16{ 7, 9, 11, 13, 8 }, 0..) |g, i| {
         const x: f32 = @floatFromInt(8 + 42 * i);
-        try list.add(gpa, .{ .glyph = .{ .font = id, .glyph = g, .size = 120, .x = x, .y = 56, .color = Color.hex(0x1e1e2e) } });
+        try list.add(gpa, .{ .glyph = .{ .font = id, .id = g, .size = 120, .x = x, .y = 56, .color = Color.hex(0x1e1e2e) } });
     }
     try render(gpa, list.commands.items, &b, &r, &cache);
     try golden.expectMatches(b, "colrv1_glyphs");
@@ -3433,7 +3433,7 @@ test "golden: COLRv1 paint graphs: layers, a gradient, glyphs clipping glyphs, a
 /// drawn over its cell's letter.
 fn cellGrid(arena: std.mem.Allocator, cache: *const GlyphCache, cols: usize, n_rows: usize) ![]DrawList.Command {
     var cmds: std.ArrayList(DrawList.Command) = .empty;
-    try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = @floatFromInt(cols * 8), .h = @floatFromInt(n_rows * 17) }, .color = .hex(0x181818) } });
+    try cmds.append(arena, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = @floatFromInt(cols * 8), .h = @floatFromInt(n_rows * 17) }, .color = .hex(0x181818) } });
     const fonts = cache.fonts.items;
     const text = "fn main() { return 0x2A; }  Ωé█│";
     for (0..n_rows) |r| {
@@ -3448,15 +3448,15 @@ fn cellGrid(arena: std.mem.Allocator, cache: *const GlyphCache, cols: usize, n_r
             const y: f32 = @floatFromInt(r * 17);
             const k = r * cols + c;
             const wide = cp == 0x2588 and c + 1 < cols;
-            if (k % 5 == 0) try cmds.append(arena, .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = if (wide) 16 else 8, .h = 17 }, .color = .hex(@intCast(0x203040 + k * 0x050301 % 0x404040)) } });
+            if (k % 5 == 0) try cmds.append(arena, .{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = if (wide) 16 else 8, .h = 17 }, .color = .hex(@intCast(0x203040 + k * 0x050301 % 0x404040)) } });
             const bold: u16 = @intFromBool(k % 7 == 0);
             const fg: Color = switch (k % 3) {
                 0 => .hex(0xcd3131),
                 1 => .{ .r = @intCast(k * 51 % 256), .g = 0x99, .b = 0xcc },
                 else => .{ .r = @intCast(k % 256), .g = @intCast(k * 7 % 256), .b = @intCast(255 - k % 256) },
             };
-            try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(cp), .size = 14, .x = x, .y = y + 13, .color = fg } });
-            if (cp == 'e' or cp == 'a') try cmds.append(arena, .{ .glyph = .{ .font = bold, .glyph = fonts[bold].glyphIndex(0x301), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            try cmds.append(arena, .{ .glyph = .{ .font = bold, .id = fonts[bold].glyphIndex(cp), .size = 14, .x = x, .y = y + 13, .color = fg } });
+            if (cp == 'e' or cp == 'a') try cmds.append(arena, .{ .glyph = .{ .font = bold, .id = fonts[bold].glyphIndex(0x301), .size = 14, .x = x, .y = y + 13, .color = fg } });
             if (wide) c += 1;
         }
     }
@@ -3542,7 +3542,7 @@ test "#382: an image turned 30° covers its quad: inside its pixels, outside not
     var px: [64 * 64]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
     const t = turned(30);
-    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 2, .height = 2, .pixels = &red, .transform = t } }});
+    try drawInto(&b, &.{.{ .image = .{ .bounds = boundsOf(t), .pixel_width = 2, .pixel_height = 2, .pixels = &red, .transform = t } }});
     const inv = t.inverse().?;
     var edge: usize = 0;
     for (0..64) |y| for (0..64) |x| {
@@ -3565,7 +3565,7 @@ test "#382: a sheared image keeps its pixels where they map; one axis-aligned dr
     var px: [64 * 64]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
     const shear: path.Transform = .{ .a = 40, .b = 0, .c = 20, .d = 40, .e = 2, .f = 12 };
-    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = shear } }});
+    try drawInto(&b, &.{.{ .image = .{ .bounds = boundsOf(shear), .pixel_width = 2, .pixel_height = 1, .pixels = &two, .filter = .nearest, .transform = shear } }});
     for ([_][3]f32{ .{ 0.2, 0.5, 0 }, .{ 0.8, 0.5, 1 }, .{ 0.2, 0.9, 0 }, .{ 0.8, 0.1, 1 } }) |c| {
         const q = shear.apply(.{ .x = c[0], .y = c[1] });
         try testing.expectEqual(two[@intFromFloat(c[2])], px[@as(usize, @intFromFloat(q.y)) * 64 + @as(usize, @intFromFloat(q.x))]);
@@ -3574,17 +3574,17 @@ test "#382: a sheared image keeps its pixels where they map; one axis-aligned dr
     try testing.expectEqual(black, px[50 * 64 + 4]);
     // Scaled and moved, no turn: the same pixels as its rect.
     const straight: path.Transform = .{ .a = 5, .d = 3, .e = 0.5, .f = 1.25 };
-    const via = try draw(&.{.{ .image = .{ .rect = boundsOf(straight), .width = 2, .height = 2, .pixels = &checker8, .transform = straight } }});
-    const rect = try draw(&.{.{ .image = .{ .rect = .{ .x = 0.5, .y = 1.25, .w = 5, .h = 3 }, .width = 2, .height = 2, .pixels = &checker8 } }});
+    const via = try draw(&.{.{ .image = .{ .bounds = boundsOf(straight), .pixel_width = 2, .pixel_height = 2, .pixels = &checker8, .transform = straight } }});
+    const rect = try draw(&.{.{ .image = .{ .bounds = .{ .x = 0.5, .y = 1.25, .w = 5, .h = 3 }, .pixel_width = 2, .pixel_height = 2, .pixels = &checker8 } }});
     try testing.expectEqualSlices(u32, &rect, &via);
     // Mirrored along an axis: drawn through it, not into its bounds.
     const mirror: path.Transform = .{ .a = -4, .d = 2, .e = 6 };
-    const flipped = try draw(&.{.{ .image = .{ .rect = boundsOf(mirror), .width = 2, .height = 1, .pixels = &two, .filter = .nearest, .transform = mirror } }});
+    const flipped = try draw(&.{.{ .image = .{ .bounds = boundsOf(mirror), .pixel_width = 2, .pixel_height = 1, .pixels = &two, .filter = .nearest, .transform = mirror } }});
     try testing.expectEqual(0xff0000ff, flipped[3]); // blue at the left
     try testing.expectEqual(0xffff0000, flipped[5]);
     // Flattened or not finite: nothing.
     const flat: path.Transform = .{ .a = 4, .b = 4, .c = 2, .d = 2 };
-    const none = try draw(&.{.{ .image = .{ .rect = boundsOf(flat), .width = 2, .height = 2, .pixels = &checker8, .transform = flat } }});
+    const none = try draw(&.{.{ .image = .{ .bounds = boundsOf(flat), .pixel_width = 2, .pixel_height = 2, .pixels = &checker8, .transform = flat } }});
     try testing.expectEqualSlices(u32, &(try draw(&.{})), &none);
 }
 
@@ -3597,7 +3597,7 @@ test "#382: an image turned and shrunk past 2× averages what each pixel covers"
     var px: [64 * 64]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
     const t = path.Transform.scaling(16, 16).then(.translation(-8, -8)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(32, 32));
-    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(t), .width = 64, .height = 64, .pixels = &stripes, .transform = t } }});
+    try drawInto(&b, &.{.{ .image = .{ .bounds = boundsOf(t), .pixel_width = 64, .pixel_height = 64, .pixels = &stripes, .transform = t } }});
     const g: u8 = @truncate(px[32 * 64 + 32] >> 8);
     // Half white in linear light: sRGB 188 or so, never a stripe's.
     try testing.expect(g > 170 and g < 205);
@@ -3608,7 +3608,7 @@ test "review of #762: a sliver of an image between a pixel's corners and centre 
     // x - y between -0.6 and -0.4, missing every corner and centre.
     const two = [_]u32{ 0xffffffff, 0xffffffff };
     const sliver: path.Transform = .{ .a = 8, .b = 8, .c = 0.2, .d = 0, .e = 1, .f = 1.6 };
-    const out = try draw(&.{.{ .image = .{ .rect = boundsOf(sliver), .width = 2, .height = 1, .pixels = &two, .transform = sliver } }});
+    const out = try draw(&.{.{ .image = .{ .bounds = boundsOf(sliver), .pixel_width = 2, .pixel_height = 1, .pixels = &two, .transform = sliver } }});
     var lit: usize = 0;
     for (out) |p| lit += @intFromBool(p != black);
     try testing.expect(lit > 0);
@@ -3619,7 +3619,7 @@ test "review of #762: a sliver of an image between a pixel's corners and centre 
     const m: path.Transform = .{ .a = -32, .d = 32, .e = 32.25 };
     var px: [64 * 64]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
-    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(m), .width = 1024, .height = 32, .pixels = wide, .transform = m } }});
+    try drawInto(&b, &.{.{ .image = .{ .bounds = boundsOf(m), .pixel_width = 1024, .pixel_height = 32, .pixels = wide, .transform = m } }});
     try testing.expect(px[16 * 64 + 32] != black);
     try testing.expectEqual(0xffffffff, px[16 * 64 + 20]);
 }
@@ -3633,7 +3633,7 @@ test "#382: an image sheared till each pixel's footprint spans it reads a bounde
     const shear: path.Transform = .{ .a = 64, .b = 64, .c = 63.9, .d = 64.1 };
     var px: [64 * 64]u32 = @splat(black);
     var b: Bitmap = .{ .pixels = &px, .width = 64, .height = 64, .stride = 64 };
-    try drawInto(&b, &.{.{ .image = .{ .rect = boundsOf(shear), .width = 1024, .height = 1024, .pixels = big, .transform = shear } }});
+    try drawInto(&b, &.{.{ .image = .{ .bounds = boundsOf(shear), .pixel_width = 1024, .pixel_height = 1024, .pixels = big, .transform = shear } }});
     var lit: usize = 0;
     for (px) |p| lit += @intFromBool(p != black);
     try testing.expect(lit > 0);
@@ -3649,8 +3649,8 @@ test "golden: images turned and sheared" {
     const t30 = path.Transform.scaling(28, 28).then(.translation(-14, -14)).then(.rotation(30.0 * std.math.pi / 180.0)).then(.translation(24, 24));
     const shear: path.Transform = .{ .a = 28, .b = 0, .c = 14, .d = 28, .e = 54, .f = 10 };
     try drawInto(&b, &.{
-        .{ .image = .{ .rect = boundsOf(t30), .width = 16, .height = 16, .pixels = &img, .transform = t30 } },
-        .{ .image = .{ .rect = boundsOf(shear), .width = 16, .height = 16, .pixels = &img, .transform = shear } },
+        .{ .image = .{ .bounds = boundsOf(t30), .pixel_width = 16, .pixel_height = 16, .pixels = &img, .transform = t30 } },
+        .{ .image = .{ .bounds = boundsOf(shear), .pixel_width = 16, .pixel_height = 16, .pixels = &img, .transform = shear } },
     });
     try golden.expectMatches(b, "software_images_transformed");
 }

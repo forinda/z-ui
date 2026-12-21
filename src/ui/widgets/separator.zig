@@ -34,7 +34,7 @@ pub fn separator(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!voi
         .horizontal => .{ .x = rect.x, .y = @round(rect.y + (rect.h - t) / 2), .w = rect.w, .h = t },
         .vertical => .{ .x = @round(rect.x + (rect.w - t) / 2), .y = rect.y, .w = t, .h = rect.h },
     };
-    try f.add(.{ .rect = .{ .rect = line, .color = opts.color orelse f.theme.colors.border } });
+    try f.add(.{ .rect = .{ .bounds = line, .color = opts.color orelse f.theme.colors.border } });
 }
 
 /// An empty node under `parent` that grows into the room left.
@@ -50,12 +50,12 @@ test "a separator is a line through the middle of its rect, whole pixels thick" 
     var f = try ui.begin(100, 100, 1.5);
     try separator(&f, .{ .x = 0, .y = 10, .w = 50, .h = 9 }, .{});
     const r = f.list.commands.items[0].rect;
-    try testing.expectEqual(Rect{ .x = 0, .y = 14, .w = 50, .h = 2 }, r.rect); // 1.5 px rounds to 2
+    try testing.expectEqual(Rect{ .x = 0, .y = 14, .w = 50, .h = 2 }, r.bounds); // 1.5 px rounds to 2
     try testing.expectEqual(f.theme.colors.border, r.color);
     try testing.expectEqual(.separator, f.semantics.nodes.items[0].role);
     f = try ui.begin(100, 100, 1);
     try separator(&f, .{ .x = 10, .y = 0, .w = 8, .h = 30 }, .{ .axis = .vertical });
-    try testing.expectEqual(Rect{ .x = 14, .y = 0, .w = 1, .h = 30 }, f.list.commands.items[0].rect.rect);
+    try testing.expectEqual(Rect{ .x = 14, .y = 0, .w = 1, .h = 30 }, f.list.commands.items[0].rect.bounds);
 }
 
 test "a spacer takes the room its siblings leave" {

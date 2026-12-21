@@ -258,7 +258,7 @@ pub fn draw(list: *DrawList, gpa: std.mem.Allocator, faces: []const Face, text: 
     while (it.next()) |cp| {
         const f, const g = pick(faces, cp);
         if (prev) |p| pen += kern(p[0], p[1], f, g, size);
-        try list.add(gpa, .{ .glyph = .{ .font = f.id, .glyph = g, .size = size, .x = pen, .y = y, .color = color } });
+        try list.add(gpa, .{ .glyph = .{ .font = f.id, .id = g, .size = size, .x = pen, .y = y, .color = color } });
         pen += advance(f.font, g, size);
         prev = .{ f, g };
     }
@@ -354,7 +354,7 @@ test "draw places one glyph command per code point and returns the pen" {
     try testing.expectEqual(3, cmds.len);
     for (cmds, [_]f32{ 2, 8, 13 }, [_]u16{ 1, 0, 2 }) |c, x, g| {
         try testing.expectEqual(x, c.glyph.x);
-        try testing.expectEqual(g, c.glyph.glyph);
+        try testing.expectEqual(g, c.glyph.id);
         try testing.expectEqual(30, c.glyph.y);
         try testing.expectEqual(7, c.glyph.font);
     }
@@ -416,7 +416,7 @@ test "each code point takes the first font in the list that has it" {
     const cmds = list.commands.items;
     for (cmds, [_]u16{ 4, 9, 4 }, [_]u16{ 1, 3, 0 }) |c, font, glyph| {
         try testing.expectEqual(font, c.glyph.font);
-        try testing.expectEqual(glyph, c.glyph.glyph);
+        try testing.expectEqual(glyph, c.glyph.id);
     }
 }
 

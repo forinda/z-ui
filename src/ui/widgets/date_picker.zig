@@ -617,7 +617,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         tn.label = title_text;
         tn.state.expanded = st.years;
         const radius = f.theme.radii.md * f.scale;
-        if (!opts.disabled) try f.add(.{ .rect = .{ .rect = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
+        if (!opts.disabled) try f.add(.{ .rect = .{ .bounds = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
         if (title_i.focused) try common.focusRing(f, tr, radius);
         const cs = chevron_size * f.scale;
         const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text.body * f.scale) else 0;
@@ -745,18 +745,18 @@ fn cell(f: *Ui.Frame, id: Id, r: Rect, name: []const u8, txt: []const u8, k: Cel
     // the cell's edge, stands apart from the selected cell's fill.
     const in_r = common.grow(r, -4 * w);
     if (k.selected) {
-        try f.add(.{ .rect = .{ .rect = in_r, .color = c.accent, .radius = .all(radius) } });
+        try f.add(.{ .rect = .{ .bounds = in_r, .color = c.accent, .radius = .all(radius) } });
     } else if (i.hovered) {
-        try f.add(.{ .rect = .{ .rect = in_r, .color = c.control_hover, .radius = .all(radius) } });
+        try f.add(.{ .rect = .{ .bounds = in_r, .color = c.control_hover, .radius = .all(radius) } });
     }
     if (k.today) {
         if (k.selected) {
             // On the accent: a ring in its text color, inside the fill.
-            try f.add(.{ .border = .{ .rect = common.grow(in_r, -2 * w), .color = c.on_accent, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+            try f.add(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.on_accent, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
         } else {
             // The color picker's two tones.
-            try f.add(.{ .border = .{ .rect = in_r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
-            try f.add(.{ .border = .{ .rect = common.grow(in_r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+            try f.add(.{ .border = .{ .bounds = in_r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
+            try f.add(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
         }
     }
     if (i.focused) try common.focusRing(f, common.grow(r, -2 * w), radius);
@@ -969,7 +969,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon.
         const c = f.theme.colors;
-        try f.add(.{ .border = .{ .rect = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
         const sz = alert_size * f.scale;
         const ic: Rect = .{ .x = brect.x - sz - @round(4 * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
         try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
@@ -1000,7 +1000,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = try words(f.arena, o);
     const c = f.theme.colors;
     try label.draw(f, orect, offer, .{ .size = small, .color = c.accent });
-    try f.add(.{ .rect = .{ .rect = .{ .x = orect.x, .y = orect.y + orect.h - @max(1, @round(f.scale)), .w = orect.w, .h = @max(1, @round(f.scale)) }, .color = c.accent } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = orect.x, .y = orect.y + orect.h - @max(1, @round(f.scale)), .w = orect.w, .h = @max(1, @round(f.scale)) }, .color = c.accent } });
     if (oi.focused) try common.focusRing(f, orect, f.theme.radii.sm * f.scale);
     if (common.activated(f, oid, oi)) {
         // Taken: the value, and the focus back on the text showing it.
@@ -1232,8 +1232,8 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     // Framed as the number fields beside it.
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = if (disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = if (disabled) c.text_muted else c.text });
     return pm.* != was;
@@ -1641,8 +1641,8 @@ test "#431: a press outside on another control keeps the focus there" {
 /// Whether a border in `color` lies within `r`.
 fn borderIn(f: *const Ui.Frame, r: Rect, color: @import("../render/color.zig").Color) bool {
     for (f.list.commands.items) |cmd| if (cmd == .border and std.meta.eql(cmd.border.color, color) and
-        cmd.border.rect.x >= r.x - 0.5 and cmd.border.rect.x + cmd.border.rect.w <= r.x + r.w + 0.5 and
-        cmd.border.rect.y >= r.y - 0.5 and cmd.border.rect.y + cmd.border.rect.h <= r.y + r.h + 0.5)
+        cmd.border.bounds.x >= r.x - 0.5 and cmd.border.bounds.x + cmd.border.bounds.w <= r.x + r.w + 0.5 and
+        cmd.border.bounds.y >= r.y - 0.5 and cmd.border.bounds.y + cmd.border.bounds.h <= r.y + r.h + 0.5)
     {
         return true;
     };
@@ -1651,9 +1651,9 @@ fn borderIn(f: *const Ui.Frame, r: Rect, color: @import("../render/color.zig").C
 
 fn rectIn(f: *const Ui.Frame, r: Rect, color: @import("../render/color.zig").Color) bool {
     for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, color) and
-        cmd.rect.rect.x >= r.x - 0.5 and cmd.rect.rect.x + cmd.rect.rect.w <= r.x + r.w + 0.5)
+        cmd.rect.bounds.x >= r.x - 0.5 and cmd.rect.bounds.x + cmd.rect.bounds.w <= r.x + r.w + 0.5)
     {
-        if (cmd.rect.rect.y >= r.y - 0.5 and cmd.rect.rect.y + cmd.rect.rect.h <= r.y + r.h + 0.5) return true;
+        if (cmd.rect.bounds.y >= r.y - 0.5 and cmd.rect.bounds.y + cmd.rect.bounds.h <= r.y + r.h + 0.5) return true;
     };
     return false;
 }

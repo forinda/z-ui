@@ -104,7 +104,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
         .{ .x = start + a, .y = rect.y, .w = line, .h = rect.h }
     else
         .{ .x = rect.x, .y = start + a, .w = rect.w, .h = line };
-    try f.add(.{ .rect = .{ .rect = bar, .color = if (hot) c.accent else c.dividerColor() } });
+    try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot) c.accent else c.dividerColor() } });
     const b = total - a;
     return if (row) .{
         .{ .x = rect.x, .y = rect.y, .w = a, .h = rect.h },
@@ -269,7 +269,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .bounds = handle,
         });
         const bar: Rect = if (row) .{ .x = at, .y = rect.y, .w = line, .h = rect.h } else .{ .x = rect.x, .y = at, .w = rect.w, .h = line };
-        try f.add(.{ .rect = .{ .rect = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
+        try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
         at += line;
     }
     return out;
@@ -415,8 +415,8 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
@@ -438,8 +438,8 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
     };
     try f.describe(.{ .role = .status, .label = all.items, .bounds = rect });
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface } });
-    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
     if (f.faces.len == 0) return;
     const size = f.theme.text.small * f.scale;
     const pad = @round(f.theme.spacing.md * f.scale);
@@ -489,7 +489,7 @@ test "a split shares its rect at the fraction, a whole-pixel divider between" {
     try testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 50, .h = 100 }, p[0]);
     try testing.expectEqual(Rect{ .x = 51, .y = 0, .w = 149, .h = 100 }, p[1]); // 1 px divider
     const line = t_ui.first(&f, .rect).?;
-    try testing.expectEqual(Rect{ .x = 50, .y = 0, .w = 1, .h = 100 }, line.rect);
+    try testing.expectEqual(Rect{ .x = 50, .y = 0, .w = 1, .h = 100 }, line.bounds);
     try testing.expectEqual(f.theme.colors.dividerColor(), line.color);
     const n = f.semantics.nodes.items[0];
     try testing.expectEqual(.separator, n.role);

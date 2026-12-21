@@ -68,14 +68,14 @@ pub fn progress(f: *Ui.Frame, rect: Rect, fraction: ?f32, opts: ProgressOptions)
             if (shown) f.redraw = true;
         }
         const block = rect.w / 5;
-        try f.add(.{ .rect = .{ .rect = rect, .color = c.control, .radius = radius } });
-        try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + (rect.w - block) * at_t, .y = rect.y, .w = block, .h = rect.h }, .color = c.accent, .radius = radius } });
+        try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + (rect.w - block) * at_t, .y = rect.y, .w = block, .h = rect.h }, .color = c.accent, .radius = radius } });
         return;
     };
     const v = clamp(t);
     try describeValue(f, rect, v, opts);
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.control, .radius = radius } });
-    try f.add(.{ .rect = .{ .rect = .{ .x = rect.x, .y = rect.y, .w = rect.w * v, .h = rect.h }, .color = c.accent, .radius = radius } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w * v, .h = rect.h }, .color = c.accent, .radius = radius } });
 }
 
 /// A ring filled clockwise from the top to `fraction` (0 to 1; outside
@@ -226,7 +226,7 @@ const at: Rect = .{ .x = 10, .y = 10, .w = 100, .h = 20 };
 fn accentRect(f: *const Ui.Frame) ?Rect {
     var out: ?Rect = null;
     for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, f.theme.colors.accent)) {
-        out = cmd.rect.rect;
+        out = cmd.rect.bounds;
     };
     return out;
 }

@@ -26,7 +26,7 @@ pub const App = struct {
         const w = zui.widgets;
         f.title = "hello";
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         var buf: [64]u8 = undefined;
         const text = switch (app.clicks) {

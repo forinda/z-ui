@@ -240,7 +240,7 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
         try sidebar(&d, .{ .x = in.x, .y = in.y, .w = side, .h = in.h });
         const gap = @round(f.theme.spacing.lg * s);
         const edge = @max(1, @round(s));
-        try f.add(.{ .rect = .{ .rect = .{ .x = in.x + side + @round(gap / 2), .y = in.y, .w = edge, .h = in.h }, .color = f.theme.colors.border } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = in.x + side + @round(gap / 2), .y = in.y, .w = edge, .h = in.h }, .color = f.theme.colors.border } });
         body = .{ .x = in.x + side + gap, .y = in.y, .w = @max(0, in.w - side - gap), .h = in.h };
     }
     d.view = try navigation.beginNavigationView(f, @src(), body, &prefs.nav, .{});

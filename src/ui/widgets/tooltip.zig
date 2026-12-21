@@ -238,7 +238,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .rect = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
+    try f.add(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
         try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
     } else {
@@ -402,7 +402,7 @@ test "#392: with popups of the window's own, a tooltip shown asks for one below 
         try testing.expectEqual(target, ask.anchor);
         try testing.expectEqual(.below, ask.side);
         try testing.expectEqual(0, f.list.commands.items.len); // on its own surface
-        const box = t_ui.firstIn(f.native_layers.items[0].list.commands.items, .rect).?.rect;
+        const box = t_ui.firstIn(f.native_layers.items[0].list.commands.items, .rect).?.bounds;
         if (now == 1500) {
             try testing.expect(box.y >= target.y + target.h);
             places = &.{.{ .key = ask.key, .box = .{ .x = 300, .y = 290, .w = ask.width, .h = ask.height } }};

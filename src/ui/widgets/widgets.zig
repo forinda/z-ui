@@ -599,7 +599,7 @@ fn styled(f: *@import("../core/Ui.zig").Frame) !void {
     _ = try button(f, @src(), r(side.x, side.y + 30, side.w, 28), "Delete", .{ .kind = .primary, .style = .{ .colors = .{ .accent = red }, .radius = 14 } });
     endPanel(f);
     try f.pushTheme(if (dark) Theme.light else Theme.dark);
-    try f.add(.{ .rect = .{ .rect = r(140, 0, 160, 150), .color = f.theme.colors.background } });
+    try f.add(.{ .rect = .{ .bounds = r(140, 0, 160, 150), .color = f.theme.colors.background } });
     _ = try button(f, @src(), r(150, 10, 100, 28), "Other", .{});
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
