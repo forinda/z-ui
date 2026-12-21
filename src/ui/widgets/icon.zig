@@ -106,7 +106,7 @@ test "an icon is its glyph centered in the rect, at the rect's height unless tol
     const rect: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 20 };
     try icon(&f, rect, '+', .{ .label = "Add" });
     const g = t_ui.first(&f, .glyph).?;
-    try testing.expectEqual(t.sans.glyphIndex('+'), g.glyph);
+    try testing.expectEqual(t.sans.glyphIndex('+'), g.id);
     try testing.expectEqual(20, g.size);
     const w = measure.width(&t.faces, "+", 20);
     try testing.expectApproxEqAbs(rect.x + (rect.w - w) / 2, g.x, 0.01);

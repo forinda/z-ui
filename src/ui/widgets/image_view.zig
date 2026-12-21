@@ -156,19 +156,19 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const to: Rect = .{ .x = mid_x - st.cx * z, .y = mid_y - st.cy * z, .w = iw * z, .h = ih * z };
     const grid = z >= opts.grid_from;
     try f.add(.{ .push_clip = rect });
-    try f.add(.{ .image = .{ .rect = to, .width = px.width, .height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
+    try f.add(.{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
     if (grid) {
         // A line between each two pixels in view.
         const line = f.theme.colors.border.fade(0.6);
         const across = linesIn(rect.x - to.x, rect.w, z, px.width);
         for (across[0]..across[1]) |k| {
             const x: f32 = @floatCast(@as(f64, to.x) + @as(f64, @floatFromInt(k)) * z);
-            try f.add(.{ .rect = .{ .rect = .{ .x = @round(x), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(x), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
         }
         const down = linesIn(rect.y - to.y, rect.h, z, px.height);
         for (down[0]..down[1]) |k| {
             const y: f32 = @floatCast(@as(f64, to.y) + @as(f64, @floatFromInt(k)) * z);
-            try f.add(.{ .rect = .{ .rect = .{ .x = @max(rect.x, to.x), .y = @round(y), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = @max(rect.x, to.x), .y = @round(y), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
         }
     }
     try f.add(.pop_clip);
@@ -229,7 +229,7 @@ test "#240: an image view fits its image, centred; a small one isn't enlarged; i
     defer t.deinit();
     var f = try t.frame(300, 200, 1);
     var r = try shown(&f, photo);
-    try testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 200, .h = 100 }, imageRect(&f).rect);
+    try testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 200, .h = 100 }, imageRect(&f).bounds);
     try testing.expectEqual(0.5, r.zoom);
     try testing.expect(r.fitted);
     var node: ?@import("../core/semantics.zig").Node = null;
@@ -241,7 +241,7 @@ test "#240: an image view fits its image, centred; a small one isn't enlarged; i
     try f.end();
     f = try t.frame(300, 200, 1);
     r = try shown(&f, tiny);
-    try testing.expectEqual(Rect{ .x = 98, .y = 49, .w = 4, .h = 2 }, imageRect(&f).rect);
+    try testing.expectEqual(Rect{ .x = 98, .y = 49, .w = 4, .h = 2 }, imageRect(&f).bounds);
     try testing.expectEqual(1, r.zoom);
 }
 
@@ -258,7 +258,7 @@ test "#240: the wheel zooms about the pointer: the image point under it stays th
     const r = try shown(&f, photo);
     try f.end();
     try testing.expect(r.zoom > 0.5 and !r.fitted);
-    const img = imageRect(&f).rect;
+    const img = imageRect(&f).bounds;
     try testing.expectApproxEqAbs(50, img.x + 100 * r.zoom, 0.01);
     try testing.expectApproxEqAbs(25, img.y + 50 * r.zoom, 0.01);
     // Out past the fit: fitted again.
@@ -285,7 +285,7 @@ test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, f
     try f.end();
     try testing.expectEqual(1, r.zoom);
     // 100 % about the centre: image point (200, 100) at (100, 50).
-    try testing.expectEqual(Rect{ .x = -100, .y = -50, .w = 400, .h = 200 }, imageRect(&f).rect);
+    try testing.expectEqual(Rect{ .x = -100, .y = -50, .w = 400, .h = 200 }, imageRect(&f).bounds);
     // Dragged 30 right, 10 down: the image follows.
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 50 } });
     t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 100, .y = 50 } });
@@ -296,13 +296,13 @@ test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, f
     f = try t.frame(300, 200, 1);
     _ = try shown(&f, photo);
     try f.end();
-    try testing.expectEqual(Rect{ .x = -70, .y = -40, .w = 400, .h = 200 }, imageRect(&f).rect);
+    try testing.expectEqual(Rect{ .x = -70, .y = -40, .w = 400, .h = 200 }, imageRect(&f).bounds);
     // Far right: its left edge stops at the view's.
     t.ui.addEvent(.{ .pointer_motion = .{ .x = 900, .y = 60 } });
     f = try t.frame(300, 200, 1);
     _ = try shown(&f, photo);
     try f.end();
-    try testing.expectEqual(0, imageRect(&f).rect.x);
+    try testing.expectEqual(0, imageRect(&f).bounds.x);
     t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 900, .y = 60 } });
     f = try t.frame(300, 200, 1);
     _ = try shown(&f, photo);
@@ -312,7 +312,7 @@ test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, f
     f = try t.frame(300, 200, 1);
     _ = try shown(&f, photo);
     try f.end();
-    try testing.expect(imageRect(&f).rect.x < 0);
+    try testing.expect(imageRect(&f).bounds.x < 0);
     t_ui.key(&t.ui, .equal); // in
     f = try t.frame(300, 200, 1);
     r = try shown(&f, photo);
@@ -349,7 +349,7 @@ test "#240: past the grid zoom, pixels are squares (nearest) with a line between
     // 4 × 2 pixels at 32: 128 × 64, three lines down and one across
     // inside it.
     var lines: usize = 0;
-    for (f.list.commands.items) |c| if (c == .rect and (c.rect.rect.w == 1 or c.rect.rect.h == 1)) {
+    for (f.list.commands.items) |c| if (c == .rect and (c.rect.bounds.w == 1 or c.rect.bounds.h == 1)) {
         lines += 1;
     };
     try testing.expectEqual(4, lines);

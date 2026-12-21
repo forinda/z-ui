@@ -110,36 +110,36 @@ pub const max_filter_steps = 16;
 
 /// One thing to draw.
 pub const Command = union(enum) {
-    /// Filled rectangle, its corners rounded by `radius`.
-    rect: struct { rect: Rect, color: Color, radius: Radii = .{} },
-    /// Outline `width` pixels wide drawn inside `rect`; its inner corners
-    /// are rounded by `radius` less `width`.
-    border: struct { rect: Rect, color: Color, width: f32, radius: Radii = .{} },
-    /// A soft shadow: `rect` (put it where the shadow falls, e.g. a few
+    /// Filled rectangle `bounds`, its corners rounded by `radius`.
+    rect: struct { bounds: Rect, color: Color, radius: Radii = .{} },
+    /// Outline `width` pixels wide drawn inside `bounds`; its inner
+    /// corners are rounded by `radius` less `width`.
+    border: struct { bounds: Rect, color: Color, width: f32, radius: Radii = .{} },
+    /// A soft shadow: `bounds` (put it where the shadow falls, e.g. a few
     /// pixels below its box) grown by `spread` on every side, its corners
     /// rounded by `radius` (grown by `spread` too), blurred by `blur`
     /// pixels: CSS box-shadow's blur radius, a Gaussian with sigma
     /// `blur / 2`. Draw it before its box.
-    shadow: struct { rect: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
+    shadow: struct { bounds: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
     /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
-    /// Premultiplied ARGB pixels (Bitmap layout), `width` × `height`,
-    /// scaled to fill `rect`: it draws the pixels whose centers `rect`
-    /// covers. Borrowed: must stay alive until the list is rendered.
+    /// Premultiplied ARGB pixels (Bitmap layout), `pixel_width` ×
+    /// `pixel_height` (the buffer's size, not the area drawn), scaled to
+    /// fill `bounds`: it draws the pixels whose centers `bounds` covers. Borrowed: must stay alive until the list is rendered.
     /// With a `transform` (#382) drawn through it instead: the image as
     /// the unit square (its top left corner at 0,0, y down) to pixels,
-    /// turned or sheared; `rect` is then its bounds, what damage and
-    /// threads go by.
-    image: struct { rect: Rect, width: usize, height: usize, pixels: []const u32, filter: Filter = .linear, transform: ?path.Transform = null },
+    /// turned or sheared; `bounds` then holds all it covers, what damage
+    /// and threads go by.
+    image: struct { bounds: Rect, pixel_width: usize, pixel_height: usize, pixels: []const u32, filter: Filter = .linear, transform: ?path.Transform = null },
     /// A vector path: lines and curves filled or stroked with a color or
     /// gradient, through a transform (`path.zig`; build one with
     /// `path.Builder`). Borrowed: its segments, stops and dashes must
     /// stay alive until the list is rendered.
     path: path.Path,
-    /// One glyph, pen at x on the baseline y. Font ids come from the
-    /// renderer's GlyphCache. `synthetic`: drawn bolder or slanted than
+    /// One glyph, `id` (its index in the font), pen at x on the baseline
+    /// y. Font ids come from the renderer's GlyphCache. `synthetic`: drawn bolder or slanted than
     /// the font draws it (its family has no such face).
-    glyph: struct { font: u16, glyph: u16, size: f32, x: f32, y: f32, color: Color, synthetic: FontStyle = .{} },
+    glyph: struct { font: u16, id: u16, size: f32, x: f32, y: f32, color: Color, synthetic: FontStyle = .{} },
     /// Restricts later commands to this rectangle (intersected with the
     /// current clip) until the matching pop_clip. Edges between pixels
     /// (fractional scales, content scrolled by part of a pixel) cover
@@ -150,19 +150,19 @@ pub const Command = union(enum) {
     /// Draws the commands up to the matching pop_group on a layer of its
     /// own, then puts that on what's beneath through `clip` (a path's
     /// coverage, if set) at `opacity`: SVG's clip-path and group opacity.
-    /// It also clips to `rect` (the area the group may draw in), as
+    /// It also clips to `bounds` (the area the group may draw in), as
     /// push_clip does. Borrowed: the clip path's slices must stay alive
     /// until the list is rendered.
     ///
     /// With a `mask`, the commands up to `end_mask` draw it, the rest
     /// the group. With a `blend` mode, the group's colors mix with
     /// what's beneath as it says. With a `filter` (at most `max_filter_steps`), the layer
-    /// goes through it first; it reaches across the whole `rect` (the
+    /// goes through it first; it reaches across the whole `bounds` (the
     /// filter region), whatever the clip around it. In SVG's order: the
     /// filter, then the clip path, the mask and the opacity. The steps'
     /// lengths (blurs, offsets) are times `filter_scale` in pixels: a
     /// document's units, drawn at any size.
-    push_group: struct { rect: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: Mask = .none, filter: []const FilterStep = &.{}, filter_scale: f32 = 1, blend: Blend = .normal },
+    push_group: struct { bounds: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: Mask = .none, filter: []const FilterStep = &.{}, filter_scale: f32 = 1, blend: Blend = .normal },
     /// Ends a group's mask: what follows is what it masks.
     end_mask,
     pop_group,
@@ -205,11 +205,11 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
     };
     var out = c;
     switch (out) {
-        .rect => |*v| v.rect = S.rect(v.rect, dx, dy),
-        .border => |*v| v.rect = S.rect(v.rect, dx, dy),
-        .shadow => |*v| v.rect = S.rect(v.rect, dx, dy),
+        .rect => |*v| v.bounds = S.rect(v.bounds, dx, dy),
+        .border => |*v| v.bounds = S.rect(v.bounds, dx, dy),
+        .shadow => |*v| v.bounds = S.rect(v.bounds, dx, dy),
         .image => |*v| {
-            v.rect = S.rect(v.rect, dx, dy);
+            v.bounds = S.rect(v.bounds, dx, dy);
             if (v.transform) |*t| {
                 t.e += dx;
                 t.f += dy;
@@ -229,7 +229,7 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
         },
         .push_clip => |*v| v.* = S.rect(v.*, dx, dy),
         .push_group => |*v| {
-            v.rect = S.rect(v.rect, dx, dy);
+            v.bounds = S.rect(v.bounds, dx, dy);
             if (v.clip) |cp| v.clip = S.shape(cp, dx, dy);
         },
         .pop_clip, .pop_group, .end_mask => {},
@@ -246,14 +246,14 @@ test "translated moves every kind of command, and their paths and clips, and not
     const moved: Rect = .{ .x = 7, .y = 25, .w = 5, .h = 6 };
     const pixels = [_]u32{0};
     const cases = [_][2]Command{
-        .{ .{ .rect = .{ .rect = r, .color = .hex(0x112233) } }, .{ .rect = .{ .rect = moved, .color = .hex(0x112233) } } },
-        .{ .{ .border = .{ .rect = r, .color = .hex(0x112233), .width = 2 } }, .{ .border = .{ .rect = moved, .color = .hex(0x112233), .width = 2 } } },
-        .{ .{ .shadow = .{ .rect = r, .color = .hex(0x112233), .blur = 4 } }, .{ .shadow = .{ .rect = moved, .color = .hex(0x112233), .blur = 4 } } },
+        .{ .{ .rect = .{ .bounds = r, .color = .hex(0x112233) } }, .{ .rect = .{ .bounds = moved, .color = .hex(0x112233) } } },
+        .{ .{ .border = .{ .bounds = r, .color = .hex(0x112233), .width = 2 } }, .{ .border = .{ .bounds = moved, .color = .hex(0x112233), .width = 2 } } },
+        .{ .{ .shadow = .{ .bounds = r, .color = .hex(0x112233), .blur = 4 } }, .{ .shadow = .{ .bounds = moved, .color = .hex(0x112233), .blur = 4 } } },
         .{ .{ .line = .{ .from = .{ .x = 1, .y = 2 }, .to = .{ .x = 3, .y = 4 }, .width = 1, .color = .hex(0) } }, .{ .line = .{ .from = .{ .x = -2, .y = 7 }, .to = .{ .x = 0, .y = 9 }, .width = 1, .color = .hex(0) } } },
-        .{ .{ .image = .{ .rect = r, .width = 1, .height = 1, .pixels = &pixels } }, .{ .image = .{ .rect = moved, .width = 1, .height = 1, .pixels = &pixels } } },
-        .{ .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 10, .y = 20, .color = .hex(0) } }, .{ .glyph = .{ .font = 1, .glyph = 2, .size = 12, .x = 7, .y = 25, .color = .hex(0) } } },
+        .{ .{ .image = .{ .bounds = r, .pixel_width = 1, .pixel_height = 1, .pixels = &pixels } }, .{ .image = .{ .bounds = moved, .pixel_width = 1, .pixel_height = 1, .pixels = &pixels } } },
+        .{ .{ .glyph = .{ .font = 1, .id = 2, .size = 12, .x = 10, .y = 20, .color = .hex(0) } }, .{ .glyph = .{ .font = 1, .id = 2, .size = 12, .x = 7, .y = 25, .color = .hex(0) } } },
         .{ .{ .push_clip = r }, .{ .push_clip = moved } },
-        .{ .{ .image = .{ .rect = r, .width = 1, .height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 10, .f = 20 } } }, .{ .image = .{ .rect = moved, .width = 1, .height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 7, .f = 25 } } } },
+        .{ .{ .image = .{ .bounds = r, .pixel_width = 1, .pixel_height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 10, .f = 20 } } }, .{ .image = .{ .bounds = moved, .pixel_width = 1, .pixel_height = 1, .pixels = &pixels, .transform = .{ .a = 5, .b = 1, .d = 6, .e = 7, .f = 25 } } } },
         .{ .pop_clip, .pop_clip },
         .{ .pop_group, .pop_group },
     };
@@ -261,8 +261,8 @@ test "translated moves every kind of command, and their paths and clips, and not
     const tp = translated(.{ .path = p }, -3, 5).path;
     try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, tp.transform);
     try testing.expectEqual(&seg, @as(*const [1]path.Segment, @ptrCast(tp.segments.ptr)));
-    const g = translated(.{ .push_group = .{ .rect = r, .clip = p, .opacity = 9 } }, -3, 5).push_group;
-    try testing.expectEqual(moved, g.rect);
+    const g = translated(.{ .push_group = .{ .bounds = r, .clip = p, .opacity = 9 } }, -3, 5).push_group;
+    try testing.expectEqual(moved, g.bounds);
     try testing.expectEqual(9, g.opacity);
     try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, g.clip.?.transform);
 }
@@ -271,10 +271,10 @@ test "a glyph moved by whole pixels lands on the row it would have: half-pixel b
     // The renderer puts a glyph's baseline on @round(y): half away from
     // zero, so 19.5 - 20 (row -1) isn't 19.5's row 20 moved up 20.
     for ([_]f32{ 19.5, 20.5, 19.4, 20.6, -0.5 }) |y| {
-        const g = translated(.{ .glyph = .{ .font = 0, .glyph = 1, .size = 12, .x = 3.25, .y = y, .color = .hex(0) } }, -20, -20).glyph;
+        const g = translated(.{ .glyph = .{ .font = 0, .id = 1, .size = 12, .x = 3.25, .y = y, .color = .hex(0) } }, -20, -20).glyph;
         try testing.expectEqual(@round(y) - 20, @round(g.y));
         try testing.expectEqual(-16.75, g.x);
     }
     // Moved by a fraction: no snapping.
-    try testing.expectEqual(0, translated(.{ .glyph = .{ .font = 0, .glyph = 1, .size = 12, .x = 0, .y = 19.5, .color = .hex(0) } }, 0, -19.5).glyph.y);
+    try testing.expectEqual(0, translated(.{ .glyph = .{ .font = 0, .id = 1, .size = 12, .x = 0, .y = 19.5, .color = .hex(0) } }, 0, -19.5).glyph.y);
 }

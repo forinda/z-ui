@@ -1470,8 +1470,8 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const row = rowHeight(f);
     const radius = f.theme.radii.md * s;
     const title = try std.fmt.allocPrint(f.arena, "{d} problem{s} to fix", .{ items.len, if (items.len == 1) "" else "s" });
-    try f.add(.{ .rect = .{ .rect = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = .alert, .label = title, .bounds = rect });
     defer f.endNode();
     const x = rect.x + pad + row + gap;

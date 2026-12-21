@@ -330,7 +330,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
-        if (hovered and !chosen) try f.add(.{ .rect = .{ .rect = r, .color = c.control } });
+        if (hovered and !chosen) try f.add(.{ .rect = .{ .bounds = r, .color = c.control } });
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
             try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
@@ -343,9 +343,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (mod and !(opts.closable and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
-            try f.add(.{ .rect = .{ .rect = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
         } else if (opts.closable and (chosen or hovered)) {
-            if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .rect = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
             try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
         }
         if (chosen) {
@@ -354,7 +354,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             // resizes or scrolls takes it along at once.
             const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
-            try f.add(.{ .rect = .{ .rect = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
                 try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
@@ -363,7 +363,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     }
     if (gap) |g| {
         const w = @max(2, @round(2 * s));
-        try f.add(.{ .rect = .{ .rect = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
     }
     try f.add(.pop_clip);
     f.endNode();
@@ -487,7 +487,7 @@ test "the chosen tab is underlined in the accent, in the text color; the others 
     _ = try files(&f, &sel);
     var underline: ?Rect = null;
     for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.accent)) {
-        underline = c.rect.rect;
+        underline = c.rect.bounds;
     };
     try testing.expectEqual(tabX(&t, 1), underline.?.x);
     try testing.expectEqual(tabX(&t, 2) - tabX(&t, 1), underline.?.w);
@@ -505,7 +505,7 @@ test "the chosen tab is underlined in the accent, in the text color; the others 
 fn underlineOf(f: *const Ui.Frame) ?Rect {
     var u: ?Rect = null;
     for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.accent)) {
-        u = c.rect.rect;
+        u = c.rect.bounds;
     };
     return u;
 }
@@ -663,8 +663,8 @@ const Strip = struct {
         x.glyph_x = null;
         for (f.list.commands.items) |c| switch (c) {
             .rect => |r| {
-                if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.rect);
-                if (r.rect.w == r.rect.h and r.rect.w < 12 and r.radius.top_left == r.rect.w / 2) x.dots += 1;
+                if (std.meta.eql(r.color, f.theme.colors.accent)) try x.accents.append(testing.allocator, r.bounds);
+                if (r.bounds.w == r.bounds.h and r.bounds.w < 12 and r.radius.top_left == r.bounds.w / 2) x.dots += 1;
             },
             .glyph => |g| x.glyph_x = @min(x.glyph_x orelse g.x, g.x),
             .path => |p| {

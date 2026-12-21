@@ -737,7 +737,7 @@ pub const LayoutView = struct {
     fn strip(v: *LayoutView, s: u8, r: Rect) !Rect {
         const f = v.f;
         const node = &v.l.nodes[s];
-        try f.add(.{ .rect = .{ .rect = r, .color = f.theme.colors.surface } });
+        try f.add(.{ .rect = .{ .bounds = r, .color = f.theme.colors.surface } });
         const h = @min(@import("common.zig").controlHeight(f), r.h);
         const n = node.n_tabs;
         const labels = try f.arena.alloc([]const u8, n);
@@ -974,8 +974,8 @@ pub fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     };
     const c = f.theme.colors;
     try f.pushLayer(.popup);
-    try f.add(.{ .rect = .{ .rect = shown, .color = c.accent.fade(0.25) } });
-    try f.add(.{ .border = .{ .rect = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
+    try f.add(.{ .rect = .{ .bounds = shown, .color = c.accent.fade(0.25) } });
+    try f.add(.{ .border = .{ .bounds = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
     try f.popLayer();
 }
 
@@ -1237,7 +1237,7 @@ const Scene = struct {
     /// The preview drawn this frame: the accent, faded, over a rect.
     fn preview(s: *Scene) ?Rect {
         const want = s.f.theme.colors.accent.fade(0.25);
-        for (s.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, want)) return c.rect.rect;
+        for (s.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, want)) return c.rect.bounds;
         return null;
     }
 };

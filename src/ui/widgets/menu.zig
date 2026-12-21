@@ -255,7 +255,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             } else res.chosen = k;
         }
         const lit = st.highlight == k and !it.disabled;
-        if (lit) try f.add(.{ .rect = .{ .rect = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
+        if (lit) try f.add(.{ .rect = .{ .bounds = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
         const fg: Color = if (it.disabled) c.text_muted else if (lit) c.on_accent else c.text;
         if (it.checked orelse false) try checkMark(f, .{ .x = row.x, .y = row.y, .w = check_w, .h = row_h }, fg);
         const text: Rect = .{ .x = row.x + check_w, .y = row.y, .w = @max(0, row.w - check_w - gap), .h = row_h };
@@ -544,7 +544,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .rect = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -707,7 +707,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
-        if (lit) try f.add(.{ .rect = .{ .rect = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
+        if (lit) try f.add(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
         if (keyed) try common.focusRing(f, t.*, radius);
         try label.draw(f, t.*, mk.text, .{ .@"align" = .center });
         if (underline) if (mk.key != null) {

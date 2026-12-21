@@ -82,7 +82,7 @@ pub fn badge(f: *Ui.Frame, rect: Rect, what: Badge, opts: Options) error{OutOfMe
         const w = @max(h, @ceil(tw + 2 * f.theme.spacing.sm * f.scale));
         break :blk .{ .x = rect.x + rect.w - w, .y = @round(rect.y + (rect.h - h) / 2), .w = w, .h = h };
     };
-    try f.add(.{ .rect = .{ .rect = pill, .color = if (opts.on_accent) c.on_accent else c.accent, .radius = .all(pill.h / 2) } });
+    try f.add(.{ .rect = .{ .bounds = pill, .color = if (opts.on_accent) c.on_accent else c.accent, .radius = .all(pill.h / 2) } });
     if (text.len > 0) try label.draw(f, pill, text, .{ .size = f.theme.text.small, .@"align" = .center, .color = if (opts.on_accent) c.accent else c.on_accent });
     // What is read: the text, then what it means.
     const spoken = if (text.len == 0) opts.label else if (opts.label.len == 0) text else try std.fmt.allocPrint(f.arena, "{s} {s}", .{ text, opts.label });
@@ -114,12 +114,12 @@ test "#426: a count badge is an accent pill at the rect's right end, its number 
     try testing.expectApproxEqAbs(at.y + at.h / 2, pill.y + pill.h / 2, 0.5);
     try testing.expect(pill.w >= pill.h and pill.h > 0); // at least round
     const bg = t_ui.first(&f, .rect).?;
-    try testing.expectEqual(pill, bg.rect);
+    try testing.expectEqual(pill, bg.bounds);
     try testing.expectEqual(f.theme.colors.accent, bg.color);
     try testing.expectEqual(pill.h / 2, bg.radius.top_left);
     const g = t_ui.first(&f, .glyph).?;
     try testing.expectEqual(f.theme.colors.on_accent, g.color);
-    try testing.expectEqual(t.sans.glyphIndex('3'), g.glyph);
+    try testing.expectEqual(t.sans.glyphIndex('3'), g.id);
     try testing.expect(g.x > pill.x and g.x < pill.x + pill.w);
 }
 

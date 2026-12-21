@@ -179,7 +179,7 @@ pub const Document = struct {
                 const x1 = @min(rect.x + rect.w, @max(a.x, b.x) + pad);
                 const y1 = @min(rect.y + rect.h, @max(a.y, b.y) + pad);
                 try sink.add(.{ .push_group = .{
-                    .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) },
+                    .bounds = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) },
                     .clip = clip,
                     .opacity = g.opacity,
                     .mask = if (g.mask) .luminance else .none,
@@ -2571,8 +2571,8 @@ test "a group's layer covers only what it draws" {
         if (c == .push_group) break c.push_group;
     } else return error.TestUnexpectedResult;
     // The rects span 10–35 × 20–25, times 2, a pixel or two of margin.
-    try testing.expect(g.rect.x >= 15 and g.rect.x <= 20 and g.rect.x + g.rect.w >= 70 and g.rect.x + g.rect.w <= 75);
-    try testing.expect(g.rect.y >= 35 and g.rect.y <= 40 and g.rect.y + g.rect.h >= 50 and g.rect.y + g.rect.h <= 55);
+    try testing.expect(g.bounds.x >= 15 and g.bounds.x <= 20 and g.bounds.x + g.bounds.w >= 70 and g.bounds.x + g.bounds.w <= 75);
+    try testing.expect(g.bounds.y >= 35 and g.bounds.y <= 40 and g.bounds.y + g.bounds.h >= 50 and g.bounds.y + g.bounds.h <= 55);
 }
 
 test "currentColor starts as the color the caller gives, until the document sets its own" {

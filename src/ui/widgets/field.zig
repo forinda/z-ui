@@ -254,7 +254,7 @@ pub fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     try label_mod.draw(f, fld.label_rect, text, .{ .color = if (disabled) c.text_muted else c.text });
     if (err != null and !own_invalid) {
         const w = @max(1, @round(s));
-        try f.add(.{ .border = .{ .rect = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
+        try f.add(.{ .border = .{ .bounds = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
     }
     if (message_id == .none) return;
     const m = fld.message_rect;
@@ -488,7 +488,7 @@ test "#428: an error replaces the hint in its place, is an alert, makes the cont
     var outlined = false;
     var icon_red = false;
     for (s.f.list.commands.items) |c| switch (c) {
-        .border => |b| outlined = outlined or (std.meta.eql(b.color, s.f.theme.colors.invalid) and std.meta.eql(b.rect, field.bounds)),
+        .border => |b| outlined = outlined or (std.meta.eql(b.color, s.f.theme.colors.invalid) and std.meta.eql(b.bounds, field.bounds)),
         .path => |p| icon_red = icon_red or std.meta.eql(p.paint.solid, s.f.theme.colors.invalid),
         else => {},
     };

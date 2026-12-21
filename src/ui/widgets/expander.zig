@@ -150,7 +150,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
     if (hover > 0) {
         var fill = c.control_hover;
         fill.a = @intFromFloat(@round(@as(f32, @floatFromInt(fill.a)) * hover));
-        try f.add(.{ .rect = .{ .rect = rect, .color = fill, .radius = .all(radius) } });
+        try f.add(.{ .rect = .{ .bounds = rect, .color = fill, .radius = .all(radius) } });
     }
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.sm * f.scale);
@@ -202,7 +202,7 @@ pub const Accordion = struct {
         const k = a.index;
         a.index += 1;
         const f = a.f;
-        if (k > 0) try f.add(.{ .rect = .{ .rect = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = @max(1, @round(f.scale)) }, .color = f.theme.colors.border } });
+        if (k > 0) try f.add(.{ .rect = .{ .bounds = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = @max(1, @round(f.scale)) }, .color = f.theme.colors.border } });
         var closed = false;
         const open = if (k < a.open.len) &a.open[k] else &closed;
         const header: Rect = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = common.controlHeight(f) };

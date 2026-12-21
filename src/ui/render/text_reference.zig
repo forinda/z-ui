@@ -65,7 +65,7 @@ pub fn ratio(t: *t_ui.TestUi, px: u32, s: Scheme) !f64 {
     const w: f32 = @floatFromInt(ref.width);
     const h: f32 = @floatFromInt(ref.height);
     var f = try t.frame(w, h, 1);
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = w, .h = h }, .color = s.bg } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = w, .h = h }, .color = s.bg } });
     try widgets.label(&f, .{ .x = 4, .y = 0, .w = w - 4, .h = h }, text, .{ .size = @floatFromInt(px), .color = s.fg });
     const b = try t.render(&f);
     defer testing.allocator.free(b.pixels);

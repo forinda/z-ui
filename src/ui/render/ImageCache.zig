@@ -135,12 +135,12 @@ pub fn count(c: *const ImageCache) usize {
 /// The key of an image command, or null when it can't be cached (its
 /// rect too far out, or not finite).
 pub fn keyOf(cmd: @FieldType(DrawList.Command, "image")) ?Key {
-    const r = cmd.rect;
+    const r = cmd.bounds;
     if (!(@abs(r.x) < max_offset and @abs(r.y) < max_offset)) return null;
     return .{
         .pixels = @intFromPtr(cmd.pixels.ptr),
-        .width = cmd.width,
-        .height = cmd.height,
+        .width = cmd.pixel_width,
+        .height = cmd.pixel_height,
         .w = @bitCast(r.w),
         .h = @bitCast(r.h),
         .fx = @bitCast(r.x - @floor(r.x)),
@@ -368,8 +368,8 @@ test "sweep drops entries for images a frame doesn't draw" {
     defer c.deinit();
     var a = [_]u32{ 1, 2, 3, 4 };
     var b = [_]u32{ 5, 6, 7, 8 };
-    const ia: DrawList.Command = .{ .image = .{ .rect = .{ .x = 0.5, .y = 0, .w = 1, .h = 1 }, .width = 2, .height = 2, .pixels = &a } };
-    const ib: DrawList.Command = .{ .image = .{ .rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .width = 2, .height = 2, .pixels = &b } };
+    const ia: DrawList.Command = .{ .image = .{ .bounds = .{ .x = 0.5, .y = 0, .w = 1, .h = 1 }, .pixel_width = 2, .pixel_height = 2, .pixels = &a } };
+    const ib: DrawList.Command = .{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .pixel_width = 2, .pixel_height = 2, .pixels = &b } };
     for ([_]DrawList.Command{ ia, ib }) |cmd| {
         _ = (try c.lookup(keyOf(cmd.image).?, 1, 0, 0, 0, 0, 1, 1));
         _ = (try c.lookup(keyOf(cmd.image).?, 1, 0, 0, 0, 0, 1, 1));
@@ -377,7 +377,7 @@ test "sweep drops entries for images a frame doesn't draw" {
     try testing.expectEqual(2, c.count());
     // Moved by whole pixels: the same entry.
     var moved = ia;
-    moved.image.rect.x += 3;
+    moved.image.bounds.x += 3;
     c.sweep(&.{moved});
     try testing.expectEqual(1, c.count());
     try testing.expectEqual(4, c.bytes);
@@ -388,8 +388,8 @@ test "sweep drops entries for images a frame doesn't draw" {
 
 test "a rect too far out, or not finite, has no key" {
     const px = [_]u32{0};
-    try testing.expectEqual(null, keyOf(.{ .rect = .{ .x = 1e30, .y = 0, .w = 1, .h = 1 }, .width = 1, .height = 1, .pixels = &px }));
-    try testing.expectEqual(null, keyOf(.{ .rect = .{ .x = std.math.nan(f32), .y = 0, .w = 1, .h = 1 }, .width = 1, .height = 1, .pixels = &px }));
+    try testing.expectEqual(null, keyOf(.{ .bounds = .{ .x = 1e30, .y = 0, .w = 1, .h = 1 }, .pixel_width = 1, .pixel_height = 1, .pixels = &px }));
+    try testing.expectEqual(null, keyOf(.{ .bounds = .{ .x = std.math.nan(f32), .y = 0, .w = 1, .h = 1 }, .pixel_width = 1, .pixel_height = 1, .pixels = &px }));
 }
 
 test "sweep removes more entries than one round holds" {

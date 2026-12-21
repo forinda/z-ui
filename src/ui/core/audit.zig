@@ -318,7 +318,7 @@ fn count(fs: Findings, rule: Rule) usize {
 }
 
 fn background(f: *Ui.Frame) !void {
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 }
 
 test "#684: name: an interactive node with no name is found; with a label, or labelled by another, it isn't" {
@@ -377,7 +377,7 @@ test "#684: contrast: text too close to what's behind it is found; readable text
     defer t.deinit();
     var fs = try auditOf(&t, 300, 100, struct {
         fn do(f: *Ui.Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
             try widgets.label(f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
             try widgets.label(f, .{ .x = 10, .y = 40, .w = 120, .h = 20 }, "Dark", .{ .color = .hex(0x222222) });
             try widgets.label(f, .{ .x = 150, .y = 10, .w = 120, .h = 20 }, "Large", .{ .color = .hex(0x888888), .size = 26 }); // 3.5:1, large
@@ -403,7 +403,7 @@ test "review of #705: contrast: text on a popup's own surface (a native menu) is
     try t.init();
     defer t.deinit();
     var f = try t.frame(300, 100, 1);
-    try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
     // The popup's layer: faint text, kept out of the list as `end`
     // keeps a native popup's.
     const k = f.list.commands.items.len;
@@ -426,7 +426,7 @@ test "#684: contrast: text clipped out of view isn't checked" {
     defer t.deinit();
     var fs = try auditOf(&t, 300, 100, struct {
         fn do(f: *Ui.Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
             try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 300, .h = 50 } });
             try widgets.label(f, .{ .x = 10, .y = 60, .w = 120, .h = 20 }, "Gone", .{ .color = .hex(0xffffff) });
             try f.add(.pop_clip);
@@ -506,7 +506,7 @@ test "#684: fromUi audits the last frame ui.run built, the window's pixels for c
     defer t.deinit();
     const App = struct {
         fn build(_: *@This(), f: *Ui.Frame) !void {
-            try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
             try widgets.label(f, .{ .x = 10, .y = 40, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xdddddd) });
             _ = try widgets.button(f, @src(), .{ .x = 10, .y = 70, .w = 16, .h = 16 }, "x", .{});
         }

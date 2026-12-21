@@ -118,7 +118,7 @@ pub const ViewStack = struct {
             switch (s.opts.transition) {
                 .crossfade => if (s.from != null) {
                     const in: u8 = @intFromFloat(@round(255 * std.math.clamp(s.t, 0, 1)));
-                    try f.add(.{ .push_group = .{ .rect = s.rect, .opacity = if (leaving) 255 - in else in } });
+                    try f.add(.{ .push_group = .{ .bounds = s.rect, .opacity = if (leaving) 255 - in else in } });
                     faded = true;
                 },
                 .slide_left => if (s.from != null) {

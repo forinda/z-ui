@@ -847,7 +847,7 @@ fn placeVisually(gpa: std.mem.Allocator, glyphs: []Glyph) error{OutOfMemory}!boo
 pub fn draw(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: f32, y: f32, color: Color) error{OutOfMemory}!void {
     try list.commands.ensureUnusedCapacity(gpa, run.glyphs.len);
     for (run.glyphs) |g| {
-        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = x + g.x + g.dx, .y = y + g.dy, .color = color, .synthetic = g.synthetic } });
+        list.commands.appendAssumeCapacity(.{ .glyph = .{ .font = g.font, .id = g.glyph, .size = run.size, .x = x + g.x + g.dx, .y = y + g.dy, .color = color, .synthetic = g.synthetic } });
     }
 }
 
@@ -885,7 +885,7 @@ pub fn drawColored(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x: 
             base_drawn = drawn;
             if (!drawn) continue;
         }
-        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .glyph = g.glyph, .size = run.size, .x = at + g.dx, .y = y + g.dy, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
+        try list.commands.append(gpa, .{ .glyph = .{ .font = g.font, .id = g.glyph, .size = run.size, .x = at + g.dx, .y = y + g.dy, .color = colorAt(ranges, g.byte, color), .synthetic = g.synthetic } });
     }
 }
 
@@ -1128,7 +1128,7 @@ test "drawSpan draws only the glyphs that reach into the span" {
         list.commands.clearRetainingCapacity();
         try drawSpan(&list, testing.allocator, &run, 100, 20, Color.hex(0xffffff), span[0], span[1]);
         try testing.expectEqual(want.len, list.commands.items.len);
-        for (list.commands.items, want) |c, glyph| try testing.expectEqual(glyph, c.glyph.glyph);
+        for (list.commands.items, want) |c, glyph| try testing.expectEqual(glyph, c.glyph.id);
     }
 }
 

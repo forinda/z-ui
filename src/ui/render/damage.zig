@@ -266,7 +266,7 @@ fn sameCommand(a: Command, a_sum: u64, b: Command) bool {
     if (a == .image and b == .image) {
         const x = a.image;
         const y = b.image;
-        return std.meta.eql(x.rect, y.rect) and x.width == y.width and x.height == y.height and
+        return std.meta.eql(x.bounds, y.bounds) and x.pixel_width == y.pixel_width and x.pixel_height == y.pixel_height and
             x.filter == y.filter and a_sum == sum(b);
     }
     return std.meta.eql(a, b);
@@ -279,7 +279,7 @@ fn sum(cmd: Command) u64 {
     if (cmd == .push_group) {
         const g = cmd.push_group;
         var h = std.hash.Wyhash.init(0x6a);
-        h.update(std.mem.asBytes(&[4]f32{ g.rect.x, g.rect.y, g.rect.w, g.rect.h }));
+        h.update(std.mem.asBytes(&[4]f32{ g.bounds.x, g.bounds.y, g.bounds.w, g.bounds.h }));
         h.update(&.{ g.opacity, @intFromBool(g.clip != null), @backingInt(g.mask), @backingInt(g.blend) });
         if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
         for (g.filter) |st| hashStep(&h, st);
@@ -288,7 +288,7 @@ fn sum(cmd: Command) u64 {
     }
     if (cmd != .image) return 0;
     const c = cmd.image;
-    const n = @min(c.pixels.len, c.width * c.height);
+    const n = @min(c.pixels.len, c.pixel_width * c.pixel_height);
     var h = std.hash.Wyhash.init(0);
     h.update(std.mem.sliceAsBytes(c.pixels[0..n]));
     // The Tracker keeps hashes only: the transform goes in it.
@@ -349,9 +349,9 @@ const Clips = struct {
             },
             // The renderer rounds a group's rect to whole pixels.
             .push_group => |g| {
-                const x0 = @round(g.rect.x);
-                const y0 = @round(g.rect.y);
-                try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.rect.x + g.rect.w) - x0, .h = @round(g.rect.y + g.rect.h) - y0 } });
+                const x0 = @round(g.bounds.x);
+                const y0 = @round(g.bounds.y);
+                try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.bounds.x + g.bounds.w) - x0, .h = @round(g.bounds.y + g.bounds.h) - y0 } });
                 if (g.filter.len > 0 and c.spread == null) c.spread = c.clip;
             },
             .pop_clip, .pop_group => {
@@ -377,11 +377,11 @@ const Clips = struct {
 /// `fonts` are the renderer's, by glyph command font id.
 pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
     return switch (cmd) {
-        .rect => |c| .around(c.rect),
-        .border => |c| .around(c.rect),
+        .rect => |c| .around(c.bounds),
+        .border => |c| .around(c.bounds),
         .shadow => |c| blk: {
             const reach = c.spread + 1.5 * @max(0, c.blur); // spread, then 3 sigma
-            break :blk .around(.{ .x = c.rect.x - reach, .y = c.rect.y - reach, .w = c.rect.w + 2 * reach, .h = c.rect.h + 2 * reach });
+            break :blk .around(.{ .x = c.bounds.x - reach, .y = c.bounds.y - reach, .w = c.bounds.w + 2 * reach, .h = c.bounds.h + 2 * reach });
         },
         .line => |c| blk: {
             const half = c.width / 2;
@@ -392,11 +392,11 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
                 .h = @abs(c.to.y - c.from.y) + c.width,
             });
         },
-        .image => |c| .around(c.rect),
+        .image => |c| .around(c.bounds),
         .path => |c| if (path.bounds(c)) |r| .around(r) else null,
-        .glyph => |c| glyphBounds(c.font, c.glyph, c.size, c.x, c.y, c.synthetic, fonts),
+        .glyph => |c| glyphBounds(c.font, c.id, c.size, c.x, c.y, c.synthetic, fonts),
         // A group changed (its opacity, its clip) changes all it draws.
-        .push_group => |g| .around(g.rect),
+        .push_group => |g| .around(g.bounds),
         .push_clip, .pop_clip, .pop_group, .end_mask => null,
     };
 }
@@ -506,7 +506,7 @@ fn one(r: ?Region) !Area {
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) Command {
-    return .{ .rect = .{ .rect = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
+    return .{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
 }
 
 test "the same list damages nothing" {
@@ -575,14 +575,14 @@ test "a clip moved by a fraction damages its edge pixels, though it covers the s
 test "bounds reach as far as each command draws" {
     try testing.expectEqual(Area{ .x0 = 1, .y0 = 2, .x1 = 5, .y1 = 7 }, bounds(rect(1.5, 2, 3, 4.5), &.{}).?);
     // A shadow: grown by the spread, then 3 sigma (blur / 2) of blur.
-    const shadow: Command = .{ .shadow = .{ .rect = .{ .x = 20, .y = 20, .w = 10, .h = 10 }, .color = white, .blur = 4, .spread = 1 } };
+    const shadow: Command = .{ .shadow = .{ .bounds = .{ .x = 20, .y = 20, .w = 10, .h = 10 }, .color = white, .blur = 4, .spread = 1 } };
     try testing.expectEqual(Area{ .x0 = 13, .y0 = 13, .x1 = 37, .y1 = 37 }, bounds(shadow, &.{}).?);
     // A line: its ends, padded by half its width.
     const line: Command = .{ .line = .{ .from = .{ .x = 10, .y = 10 }, .to = .{ .x = 20, .y = 10 }, .width = 2, .color = white } };
     try testing.expectEqual(Area{ .x0 = 9, .y0 = 9, .x1 = 21, .y1 = 11 }, bounds(line, &.{}).?);
     // A glyph: generously around the pen (accents above, descenders
     // below, wide glyphs to the right).
-    const glyph: Command = .{ .glyph = .{ .font = 0, .glyph = 1, .size = 10, .x = 50, .y = 40, .color = white } };
+    const glyph: Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 50, .y = 40, .color = white } };
     const g = bounds(glyph, &.{}).?;
     try testing.expect(g.x0 <= 50 - 5 and g.x1 >= 50 + 15 and g.y0 <= 40 - 15 and g.y1 >= 40 + 5);
     try testing.expectEqual(null, bounds(.pop_clip, &.{}));
@@ -612,7 +612,7 @@ test "an image redrawn in the same memory with new pixels is damaged" {
     var t: Tracker = .{};
     defer t.deinit(testing.allocator);
     var pixels = [_]u32{ 0xff000000, 0xff000000 };
-    const list = [_]Command{.{ .image = .{ .rect = .{ .x = 10, .y = 10, .w = 2, .h = 1 }, .width = 2, .height = 1, .pixels = &pixels } }};
+    const list = [_]Command{.{ .image = .{ .bounds = .{ .x = 10, .y = 10, .w = 2, .h = 1 }, .pixel_width = 2, .pixel_height = 1, .pixels = &pixels } }};
     _ = try t.next(testing.allocator, &list, 0, 100, 80, .{});
     pixels[1] = 0xffffffff; // same slice, new contents
     try testing.expectEqual(Area{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 }, try one(try t.next(testing.allocator, &list, 1, 100, 80, .{}))); // buffer 1 was never drawn
@@ -623,7 +623,7 @@ test "an image redrawn in the same memory with new pixels is damaged" {
 
 test "#382: an image turned another way in the same bounds is damaged" {
     const pixels = [_]u32{ 0xff000000, 0xffffffff };
-    const a = [_]Command{.{ .image = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .width = 2, .height = 1, .pixels = &pixels, .transform = .{ .a = 20, .d = -20, .e = 10, .f = 30 } } }};
+    const a = [_]Command{.{ .image = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .pixel_width = 2, .pixel_height = 1, .pixels = &pixels, .transform = .{ .a = 20, .d = -20, .e = 10, .f = 30 } } }};
     var b = a;
     b[0].image.transform.?.d = 20;
     b[0].image.transform.?.f = 10;
@@ -747,14 +747,14 @@ test "a tracked path is remembered by its hash and area once its segments are go
 }
 
 test "a group damages its rect; a tracked one is remembered by its hash once its clip path is gone" {
-    const g: Command = .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .opacity = 100 } };
+    const g: Command = .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .opacity = 100 } };
     try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, bounds(g, &.{}).?);
     var t: Tracker = .{};
     defer t.deinit(testing.allocator);
     const segs = try testing.allocator.alloc(path.Segment, 2);
     segs[0] = .{ .move = .{ .x = 10, .y = 10 } };
     segs[1] = .{ .line = .{ .x = 20, .y = 20 } };
-    const drawn = [_]Command{ .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .clip = .{ .segments = segs, .paint = .{ .solid = white } } } }, .pop_group };
+    const drawn = [_]Command{ .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .clip = .{ .segments = segs, .paint = .{ .solid = white } } } }, .pop_group };
     _ = try t.next(testing.allocator, &drawn, 0, 100, 80, .{});
     try testing.expectEqual(null, try t.next(testing.allocator, &drawn, 0, 100, 80, .{}));
     @memset(std.mem.sliceAsBytes(segs), 0xaa);
@@ -768,8 +768,8 @@ test "a change inside a filtered group damages all of it on screen; a mask or fi
     const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 3, .y = 3 } } }};
     const before = [_]Command{
         .{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 80 } },
-        .{ .push_group = .{ .rect = .{ .x = 10, .y = 10, .w = 60, .h = 40 }, .filter = &blur } },
-        .{ .rect = .{ .rect = .{ .x = 20, .y = 20, .w = 4, .h = 4 }, .color = white } },
+        .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 60, .h = 40 }, .filter = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 20, .y = 20, .w = 4, .h = 4 }, .color = white } },
         .pop_group,
         .pop_clip,
     };
@@ -805,7 +805,7 @@ test "a hinted glyph's bounds cover every row it inks" {
     const size: f32 = 11.6;
     const baseline: f32 = 40;
     const p = (try cache.get(id, g, size, 0)).?;
-    const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = 0, .y = baseline, .color = white } }, cache.fonts.items).?;
+    const area = bounds(.{ .glyph = .{ .font = id, .id = g, .size = size, .x = 0, .y = baseline, .color = white } }, cache.fonts.items).?;
     const top: i32 = @as(i32, @intFromFloat(baseline)) - p.mask.top;
     for (0..p.mask.height) |row| {
         const inked = for (p.mask.coverage[row * p.mask.width ..][0..p.mask.width]) |v| {
@@ -831,7 +831,7 @@ test "a glyph's bounds reach as far as the glyph cache's quantized size inks" {
     const size: f32 = 32.5001 / 64.0; // drawn at 33/64
     for ([_]FontStyle{ .{}, .{ .italic = true }, .{ .bold = true } }) |style| {
         const p = (try cache.getStyled(id, g, size, 10, style)).?;
-        const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = 10, .y = 400, .color = white, .synthetic = style } }, cache.fonts.items).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .id = g, .size = size, .x = 10, .y = 400, .color = white, .synthetic = style } }, cache.fonts.items).?;
         const top: i32 = 400 - p.mask.top;
         for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
             if (p.mask.coverage[row * p.mask.width + col] == 0) continue;
@@ -851,7 +851,7 @@ test "a color glyph's bounds hold every pixel it draws: its layers, or its image
     const id = try cache.addFont(try Font.parse(data));
     for ([_]u16{ 5, 3 }) |g| for ([_]f32{ 7, 8, 13.3, 20, 41 }) |size| for ([_]f32{ 10, 10.4, 10.8 }) |x| {
         const p = (try cache.getPainted(id, g, size, x, .{}, white)).?;
-        const area = bounds(.{ .glyph = .{ .font = id, .glyph = g, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .id = g, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
         const top: i32 = 60 - p.mask.top;
         for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
             if (p.mask.color.?[row * p.mask.width + col] == 0) continue;
@@ -893,7 +893,7 @@ test "a bitmap glyph's bounds are those of the strike that draws it, in pixels" 
         cache.fonts.items[id].units_per_em = upem;
         for ([_]f32{ 16, 15.6 }) |size| for ([_]f32{ 10, 10.4, 10.8 }) |x| {
             const p = (try cache.getPainted(id, 3, size, x, .{}, white)).?;
-            const area = bounds(.{ .glyph = .{ .font = id, .glyph = 3, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
+            const area = bounds(.{ .glyph = .{ .font = id, .id = 3, .size = size, .x = x, .y = 60, .color = white } }, cache.fonts.items).?;
             const top: i32 = 60 - p.mask.top;
             for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
                 if (p.mask.color.?[row * p.mask.width + col] == 0) continue;
@@ -941,7 +941,7 @@ test "a clip under another clip is a change when the outer one moves, though the
 test "a group's rect clips at whole pixels, as the renderer rounds it" {
     // The group rounds to x 1..8; the clip inside it moves within pixel 1.
     const before = [_]Command{
-        .{ .push_group = .{ .rect = .{ .x = 1.4, .y = 0, .w = 6.6, .h = 10 }, .opacity = 255 } },
+        .{ .push_group = .{ .bounds = .{ .x = 1.4, .y = 0, .w = 6.6, .h = 10 }, .opacity = 255 } },
         .{ .push_clip = .{ .x = 1.1, .y = 0, .w = 6.9, .h = 10 } },
         rect(0, 0, 10, 10),
         .pop_clip,
@@ -981,7 +981,7 @@ test "a glyph with a COLRv1 paint and a CBDT image: its bounds are the paint's, 
     const id = try cache.addFont(try Font.parse(try t.build(true)));
     for ([_]f32{ 8, 20, 41 }) |size| {
         const p = (try cache.getPainted(id, 3, size, 10, .{}, white)).?;
-        const area = bounds(.{ .glyph = .{ .font = id, .glyph = 3, .size = size, .x = 10, .y = 60, .color = white } }, cache.fonts.items).?;
+        const area = bounds(.{ .glyph = .{ .font = id, .id = 3, .size = size, .x = 10, .y = 60, .color = white } }, cache.fonts.items).?;
         const top: i32 = 60 - p.mask.top;
         for (0..p.mask.height) |row| for (0..p.mask.width) |col| {
             if (p.mask.color.?[row * p.mask.width + col] == 0) continue;

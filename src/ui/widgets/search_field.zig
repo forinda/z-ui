@@ -91,8 +91,8 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const clear: Rect = .{ .x = rect.x + rect.w - clear_w, .y = rect.y, .w = clear_w, .h = rect.h };
 
     // The box (the field draws none: its rect starts after the icon).
-    try f.add(.{ .rect = .{ .rect = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+    try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
     try icon_mod.icon(f, .{ .x = rect.x + pad, .y = rect.y, .w = icon_w, .h = rect.h }, lucide.search, .{ .size = f.theme.text.body, .color = c.text_muted });
 
     // The clear button, while there's text: before the field, so a click

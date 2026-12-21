@@ -158,7 +158,7 @@ pub const Table = struct {
         const h = t.header;
         if (h.h <= 0) return;
         try f.add(.{ .push_clip = h });
-        try f.add(.{ .rect = .{ .rect = h, .color = c.surface } });
+        try f.add(.{ .rect = .{ .bounds = h, .color = c.surface } });
         const pad = @round(f.theme.spacing.md * f.scale);
         const line = @max(1, @round(f.scale));
         for (t.columns, t.places, 0..) |col, p, k| {
@@ -169,9 +169,9 @@ pub const Table = struct {
             try label.draw(f, text, col.label, .{ .color = if (sorted) c.text else c.text_muted });
             if (sorted) try sortArrow(f, x + p.w - pad - arrow_w / 2, h.y + h.h / 2, t.sort.?.descending);
             const hot = edgeHot(f, t.id, k);
-            try f.add(.{ .rect = .{ .rect = .{ .x = x + p.w - line, .y = h.y + if (hot) 0 else @round(h.h / 4), .w = line, .h = if (hot) h.h else h.h - 2 * @round(h.h / 4) }, .color = if (hot) c.accent else c.border } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = x + p.w - line, .y = h.y + if (hot) 0 else @round(h.h / 4), .w = line, .h = if (hot) h.h else h.h - 2 * @round(h.h / 4) }, .color = if (hot) c.accent else c.border } });
         }
-        try f.add(.{ .rect = .{ .rect = .{ .x = h.x, .y = h.y + h.h - line, .w = h.w, .h = line }, .color = c.border } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = h.x, .y = h.y + h.h - line, .w = h.w, .h = line }, .color = c.border } });
         try f.add(.pop_clip);
     }
 };

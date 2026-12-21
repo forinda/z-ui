@@ -78,7 +78,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.md * s);
         const h = w.controlHeight(f);
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .rect = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The step shown, and whether it's the last one shown.
         const step = form.currentStep();

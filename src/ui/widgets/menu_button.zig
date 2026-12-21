@@ -112,7 +112,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The arrow: a menu button; a line parts it from the main part.
     const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant }, opts.disabled);
     const line = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .rect = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
+    try f.add(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
     try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
     // The menu under the whole button; the focus comes back on the part
     // that opened it.
@@ -234,7 +234,7 @@ test "#699: menu and split buttons take the variant: an outline draws no fill, a
         const c = s.f.theme.colors;
         var edges: usize = 0;
         for (s.f.list.commands.items) |cmd| switch (cmd) {
-            .rect => |r| try testing.expect(r.rect.w <= 2), // only a split button's dividing line
+            .rect => |r| try testing.expect(r.bounds.w <= 2), // only a split button's dividing line
             .border => |b| {
                 try testing.expectEqual(c.border, b.color);
                 edges += 1;

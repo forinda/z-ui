@@ -409,8 +409,8 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try f.add(.{ .rect = .{ .rect = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .rect = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+        try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
         if (i.focused) try common.focusRing(f, rect, radius);
     }
     if (f.faces.len == 0) return;
@@ -442,7 +442,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     if (pre.len == 0 and caret_in != anchor_in) {
         for (try hit.selection(f.arena, r, shown, anchor_in, caret_in)) |sp| {
             const color = if (i.focused) c.selection else c.selection_unfocused;
-            try f.add(.{ .rect = .{ .rect = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
+            try f.add(.{ .rect = .{ .bounds = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
         }
     }
     if (shown.len == 0) {
@@ -457,7 +457,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
         try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
-    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.add(.{ .rect = .{ .rect = caret, .color = c.caret } });
+    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.add(.{ .rect = .{ .bounds = caret, .color = c.caret } });
     try f.add(.pop_clip);
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
@@ -1338,8 +1338,8 @@ test "a password field draws a bullet per character and tells the tree only bull
     var glyph: ?u16 = null;
     var n: usize = 0;
     for (fd.f.list.commands.items) |c| if (c == .glyph) {
-        if (glyph) |g| try testing.expectEqual(g, c.glyph.glyph);
-        glyph = c.glyph.glyph;
+        if (glyph) |g| try testing.expectEqual(g, c.glyph.id);
+        glyph = c.glyph.id;
         n += 1;
     };
     try testing.expectEqual(3, n);
@@ -1583,11 +1583,11 @@ test "#427: room kept at the end holds no text or caret; a field without a frame
         try testing.expect(clip.x + clip.w <= rect.x + rect.w - 30);
         var caret_x: f32 = 0;
         for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.caret)) {
-            caret_x = c.rect.rect.x + c.rect.rect.w;
+            caret_x = c.rect.bounds.x + c.rect.bounds.w;
         };
         try testing.expect(caret_x > 0 and caret_x <= rect.x + rect.w - 30);
         // No box, border or focus ring.
         try testing.expect(t_ui.first(&f, .border) == null);
-        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.rect, rect));
+        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.bounds, rect));
     }
 }

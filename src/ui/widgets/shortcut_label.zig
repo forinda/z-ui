@@ -89,8 +89,8 @@ fn cap(f: *Ui.Frame, key: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
         const c = f.theme.colors;
         const r: Rect = .{ .x = a.x + x, .y = a.y, .w = w, .h = m.cap_h };
         const radius = f.theme.radii.md * f.scale;
-        try f.add(.{ .rect = .{ .rect = r, .color = c.control, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .rect = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+        try f.add(.{ .rect = .{ .bounds = r, .color = c.control, .radius = .all(radius) } });
+        try f.add(.{ .border = .{ .bounds = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
         try label.draw(f, r, key, .{ .size = f.theme.text.small, .@"align" = .center, .color = if (a.muted) c.text_muted else c.text });
     }
     return w;
@@ -160,10 +160,10 @@ test "#681: a cap per key, a plus between keys, or between shortcuts" {
     var widths: [4]f32 = undefined;
     var k: usize = 0;
     for (f.list.commands.items) |c| if (c == .border) {
-        try testing.expect(c.border.rect.x > last and c.border.rect.x >= area.x);
-        try testing.expect(c.border.rect.y >= area.y and c.border.rect.y + c.border.rect.h <= area.y + area.h);
-        last = c.border.rect.x + c.border.rect.w;
-        widths[k] = c.border.rect.w;
+        try testing.expect(c.border.bounds.x > last and c.border.bounds.x >= area.x);
+        try testing.expect(c.border.bounds.y >= area.y and c.border.bounds.y + c.border.bounds.h <= area.y + area.h);
+        last = c.border.bounds.x + c.border.bounds.w;
+        widths[k] = c.border.bounds.w;
         k += 1;
     };
     try testing.expect(widths[1] > widths[2]); // Shift, S
@@ -184,7 +184,7 @@ test "#681: content is the drawn width, a cap high; more keys are wider" {
     // The last cap ends where content says.
     var end: f32 = 0;
     for (f.list.commands.items) |c| if (c == .border) {
-        end = @max(end, c.border.rect.x + c.border.rect.w);
+        end = @max(end, c.border.bounds.x + c.border.bounds.w);
     };
     try testing.expectApproxEqAbs(area.x + two.min_width, end, 1);
     // Twice the scale, twice as wide (within rounding).

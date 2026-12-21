@@ -325,7 +325,7 @@ pub const Page = struct {
         const b = p.shown.box;
         const paper = boxOn(v, .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] });
         try sink.add(.{ .push_clip = paper });
-        try sink.add(.{ .rect = .{ .rect = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+        try sink.add(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
         for (p.items) |it| switch (it) {
             .shape => |s| {
                 var q = s;
@@ -343,7 +343,7 @@ pub const Page = struct {
                 const y0 = @max(paper.y, r.y - 1);
                 const x1 = @min(paper.x + paper.w, r.x + r.w + 1);
                 const y1 = @min(paper.y + paper.h, r.y + r.h + 1);
-                try sink.add(.{ .push_group = .{ .rect = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity, .mask = g.mask, .blend = g.blend } });
+                try sink.add(.{ .push_group = .{ .bounds = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity, .mask = g.mask, .blend = g.blend } });
             },
             .end_mask => try sink.add(.end_mask),
             .end_group => try sink.add(.pop_group),
@@ -365,7 +365,7 @@ pub const Page = struct {
                 // as shown: into its bounds. Else through its transform,
                 // row 0 (the image's top) at v = 1.
                 const through: ?Transform = if (quarter(t)) null else (Transform{ .d = -1, .f = 1 }).then(t);
-                try sink.add(.{ .image = .{ .rect = r, .width = img.width, .height = img.height, .pixels = img.pixels, .transform = through } });
+                try sink.add(.{ .image = .{ .bounds = r, .pixel_width = img.width, .pixel_height = img.height, .pixels = img.pixels, .transform = through } });
             },
         };
         try sink.add(.pop_clip);

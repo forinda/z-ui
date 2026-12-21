@@ -121,13 +121,13 @@ pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         if (p.error_count > 0) {
             try icon.icon(f, circle, lucide.circle_alert, .{ .color = c.invalid });
         } else if (p.done or p.current) {
-            try f.add(.{ .rect = .{ .rect = circle, .color = c.accent, .radius = .all(d / 2) } });
+            try f.add(.{ .rect = .{ .bounds = circle, .color = c.accent, .radius = .all(d / 2) } });
             if (p.done)
                 try icon.icon(f, circle, lucide.check, .{ .size = 16, .weight = 1.25, .color = c.on_accent })
             else
                 try label.draw(f, circle, number, .{ .@"align" = .center, .color = c.on_accent });
         } else {
-            try f.add(.{ .border = .{ .rect = circle, .color = c.border, .width = line_w, .radius = .all(d / 2) } });
+            try f.add(.{ .border = .{ .bounds = circle, .color = c.border, .width = line_w, .radius = .all(d / 2) } });
             try label.draw(f, circle, number, .{ .@"align" = .center });
         }
         try label.draw(f, title, p.title, .{ .color = if (p.error_count > 0) c.invalid else c.text });

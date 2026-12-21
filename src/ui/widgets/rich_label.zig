@@ -491,7 +491,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
             for (try hit.selection(f.arena, ln.run, shown, a, b)) |sp| {
                 const r: Rect = .{ .x = rect.x + ln.x + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = l.line_h };
                 try selected.append(f.arena, r);
-                try f.add(.{ .rect = .{ .rect = r, .color = sel_color } });
+                try f.add(.{ .rect = .{ .bounds = r, .color = sel_color } });
             }
         }
         const colored = try ranges(f.arena, clean, ln.start, ln.end, c.text, c.accent, lo, hi);
@@ -927,7 +927,7 @@ test "a selectable label is a Tab stop before its links, outlined when Tab bring
     try r.frame();
     try testing.expect(r.node(.label, 0).?.state.focused);
     var ring = false;
-    for (r.f.list.commands.items) |c| if (c == .border and std.meta.eql(c.border.rect.x, r.rect.x - 2)) {
+    for (r.f.list.commands.items) |c| if (c == .border and std.meta.eql(c.border.bounds.x, r.rect.x - 2)) {
         ring = true;
     };
     try testing.expect(ring);
@@ -938,7 +938,7 @@ test "a selectable label is a Tab stop before its links, outlined when Tab bring
     r.click(r.xIn("See the user", 1), r.lineY(0), 1000, .{});
     try r.frame();
     try testing.expect(r.node(.label, 0).?.state.focused);
-    for (r.f.list.commands.items) |c| try testing.expect(!(c == .border and c.border.rect.x == r.rect.x - 2));
+    for (r.f.list.commands.items) |c| try testing.expect(!(c == .border and c.border.bounds.x == r.rect.x - 2));
 }
 
 test "Ctrl+C on a focused link with nothing selected copies where it goes" {
