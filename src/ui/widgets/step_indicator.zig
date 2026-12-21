@@ -66,7 +66,7 @@ pub const Options = struct {
 /// earlier step (the form's current step changed).
 pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, form: anytype, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const list = try form.steps(f);
     try f.beginNode(.{ .id = id, .role = .list, .label = opts.label, .bounds = rect });

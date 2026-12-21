@@ -536,7 +536,7 @@ pub const App = struct {
         // Roomier than zui's dense default, as web apps are: every
         // spacing token half again.
         try f.pushStyle(.{ .padding = 12 });
-        defer f.popTheme();
+        defer f.pop();
         // zui draws only what's built: the window's background first.
         try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
         if (!app.has_profile) return app.welcome(f);

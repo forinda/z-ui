@@ -164,7 +164,7 @@ const State = struct {
 /// is built: out of memory leaves it as it was.
 pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const n = labels.len;
     const id = f.id(src, opts.key);
     const st = f.state(State, id) catch |e| switch (e) {

@@ -227,7 +227,7 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     try f.pushId(id);
     defer f.popId();
     const st = try f.state(State, id);

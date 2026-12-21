@@ -69,7 +69,7 @@ pub const ToggleOptions = struct {
 /// inside the list); true when it changed.
 pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, current: *usize, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
@@ -126,7 +126,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 /// read `on` for which (a key and a click in one frame can turn two).
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
     try track(f, rect);
@@ -146,7 +146,7 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     return toggle(f, f.id(src, opts.key), rect, text, on, opts.disabled, true);
 }
 

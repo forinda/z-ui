@@ -44,7 +44,7 @@ pub const Options = struct {
 /// and returns true when clicked or Space is pressed.
 pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, checked: *bool, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     const changed = !opts.disabled and common.toggled(f, id, i);
@@ -81,7 +81,7 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 /// setting that applies at once.
 pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     const changed = !opts.disabled and common.toggled(f, id, i);
@@ -100,7 +100,7 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 /// isn't already.
 pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, current: anytype, value: @TypeOf(current.*), opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
     // In a group an arrow's move decides, known before any radio is

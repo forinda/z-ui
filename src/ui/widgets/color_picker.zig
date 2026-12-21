@@ -209,7 +209,7 @@ fn height(f: *const Ui.Frame, opts: Options) f32 {
 /// An inline color picker over `rect` (pixels) editing `value`.
 pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Color, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     return .{ .changed = try body(f, id, rect, value, opts, false, &st.pick), .id = id };
@@ -220,7 +220,7 @@ pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// or a press outside closes it and gives the focus back.
 pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Color, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(ButtonState, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true });

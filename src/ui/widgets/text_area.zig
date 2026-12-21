@@ -896,7 +896,7 @@ fn barWidth(f: *const Ui.Frame) f32 {
 /// A text area over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .paste = !opts.read_only });

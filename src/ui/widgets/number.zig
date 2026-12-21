@@ -66,7 +66,7 @@ const State = struct {
 /// shows while the field isn't being edited, unclamped.
 pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *f64, opts: Options) !bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const before = value.*;

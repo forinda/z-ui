@@ -245,7 +245,7 @@ const chevron_size = 14;
 /// the header over seven rows, all growing with the text size.
 pub fn calendarContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const w, const h = calendarSize(f);
     return common.fixedContent(f, w, h);
 }
@@ -262,7 +262,7 @@ fn calendarSize(f: *const Ui.Frame) [2]f32 {
 pub fn calendar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
     const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const r = try body(f, id, rect, value, opts, false, false);
     return .{ .changed = r.changed, .id = id };
@@ -809,7 +809,7 @@ fn setText(st: *FieldState, v: ?PlainDate) void {
 pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
     const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(FieldState, id);
     const name = nameOf(opts);
@@ -1093,7 +1093,7 @@ const button_label = "Choose Date";
 /// reading offered, a refusal.
 pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const s = f.scale;
     const ch = common.controlHeight(f);
     const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text_sizes.body * s) else 0;
@@ -1144,7 +1144,7 @@ fn partWidth(f: *const Ui.Frame, text: []const u8) f32 {
 /// and minutes, the colon, and AM/PM with `hour12`.
 pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const gap = @round(f.theme.spacing.xs * f.scale);
     var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
     if (hour12Of(f, opts)) w += gap + partWidth(f, "PM");
@@ -1158,7 +1158,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
 pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *PlainTime, opts: TimeOptions) !bool {
     const hour12 = hour12Of(f, opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const gap = @round(f.theme.spacing.xs * f.scale);
     var l: layout.Layout = .init(f.arena);

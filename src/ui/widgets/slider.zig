@@ -36,7 +36,7 @@ pub const Options = struct {
 /// `text` names it for the semantic tree.
 pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, value: *f32, min: f32, max: f32, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     // NaN or infinite bounds (or a range too wide for f32): empty, at 0.
     const finite = std.math.isFinite(min) and std.math.isFinite(max) and std.math.isFinite(max - min);

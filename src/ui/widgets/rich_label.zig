@@ -184,7 +184,7 @@ fn inside(r: Rect, x: f32, y: f32) bool {
 /// call. Draws nothing but the nodes in a frame without fonts.
 pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, spans: []const Span, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     st.caret = edit.boundary(text, st.caret);

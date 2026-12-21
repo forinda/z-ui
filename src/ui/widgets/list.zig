@@ -221,7 +221,7 @@ pub const List = struct {
     /// even when building the rows failed: it ends `Options.style`.
     pub fn end(l: *List) Store.Error!Result {
         const f = l.f;
-        defer f.popTheme(); // beginList's style
+        defer f.pop(); // beginList's style
         if (l.in_row) {
             f.endNode();
             l.in_row = false;
@@ -250,7 +250,7 @@ pub const List = struct {
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
     // The style holds for the rows built until `end`, which pops it.
     try f.pushStyle(opts.style);
-    errdefer f.popTheme();
+    errdefer f.pop();
     const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     // The rows' part: below the header, if any.
     const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));

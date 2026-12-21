@@ -605,7 +605,7 @@ fn styled(f: *@import("../core/Ui.zig").Frame) !void {
     defer text.deinit(std.testing.allocator);
     try text.appendSlice(std.testing.allocator, "Large");
     _ = try textInput(f, @src(), r(150, 50, 140, 36), std.testing.allocator, &text, .{ .style = .{ .text_size = 20, .padding = 12 } });
-    f.popTheme();
+    f.pop();
 }
 
 fn controls(f: *@import("../core/Ui.zig").Frame) !void {

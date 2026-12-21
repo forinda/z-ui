@@ -545,7 +545,7 @@ test "#416: a popup opened inside a scoped theme draws with it, in its own layer
     var f = try t.frame(200, 100, 1);
     try f.pushTheme(.light);
     if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
-    f.popTheme();
+    f.pop();
     try f.end();
     // In the popup layer, put over the base by `end`: light's surface.
     var surface = false;
@@ -565,7 +565,7 @@ test "#697: a popover's edge is a quiet 1 px line, a step off its surface, over 
         var f = try t.frame(200, 100, 1);
         try f.pushTheme(theme);
         if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
-        f.popTheme();
+        f.pop();
         try f.end();
         const edge = t_ui.first(&f, .border).?;
         try testing.expectEqual(1, edge.width);

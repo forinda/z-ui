@@ -403,7 +403,7 @@ pub fn panel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Re
 /// children in the semantic tree.
 pub fn endPanel(f: *Ui.Frame) void {
     f.endNode();
-    f.popTheme(); // beginPanel's style
+    f.pop(); // beginPanel's style
 }
 
 /// Like `panel`, and the widgets built until `endPanel` are its children
@@ -411,7 +411,7 @@ pub fn endPanel(f: *Ui.Frame) void {
 /// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
     try f.pushStyle(opts.style);
-    errdefer f.popTheme();
+    errdefer f.pop();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;

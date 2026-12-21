@@ -917,7 +917,7 @@ pub const Frame = struct {
     /// (`Theme.withAccent`), while `Ui.follow_system`; null for none.
     accent: ?Color = null,
     /// The themes `pushTheme` and `pushStyle` replaced, innermost last,
-    /// each with its source: `popTheme` puts the last back.
+    /// each with its source: `pop` puts the last back.
     themes: std.ArrayList([3]?*const Theme) = .empty,
     /// Contrast findings warned of already, kept across frames (`Ui`'s);
     /// null in frames built by hand, which don't warn.
@@ -1782,7 +1782,7 @@ pub const Frame = struct {
     /// rendering a frame built by hand that has layers.
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
-        std.debug.assert(f.themes.items.len == 0); // a pushTheme without popTheme
+        std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -1805,7 +1805,7 @@ pub const Frame = struct {
         f.layers.clearRetainingCapacity();
     }
 
-    /// Draws with `t` until `popTheme`: a region in another theme (a
+    /// Draws with `t` until `pop`: a region in another theme (a
     /// sidebar in a light theme within a dark app). Pushes nest; what's
     /// built inside, popups and dialogs too (whatever layer they are
     /// in), draws with the innermost, as CSS and GTK cascade a style to
@@ -1820,7 +1820,7 @@ pub const Frame = struct {
     }
 
     /// Draws with the theme in effect overridden by `s` until
-    /// `popTheme` (`Theme.styled`): a widget's `Options.style`, or a
+    /// `pop` (`Theme.styled`): a widget's `Options.style`, or a
     /// region of a few. The style is laid over the theme before high
     /// contrast, which is then made again: in high contrast a style's
     /// sizes and its accent's and error color's hues stay, the neutrals
@@ -1834,7 +1834,7 @@ pub const Frame = struct {
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
-    /// theme until `popTheme`.
+    /// theme until `pop`.
     // ponytail: made again on every push, every frame (a high-contrast
     // one walks its colors; a few microseconds). Cache by source in
     // `Ui` if styled widgets by the thousand show in profiles.
@@ -1853,8 +1853,8 @@ pub const Frame = struct {
     }
 
     /// Ends the innermost `pushTheme` or `pushStyle`.
-    pub fn popTheme(f: *Frame) void {
-        const was = f.themes.pop() orelse unreachable; // a popTheme without pushTheme
+    pub fn pop(f: *Frame) void {
+        const was = f.themes.pop() orelse unreachable; // a pop without pushTheme
         f.theme = was[0].?;
         f.theme_source = was[1];
         f.theme_made = was[2];
@@ -6292,7 +6292,7 @@ fn schemeSignal(bus: anytype, scheme: u32) !void {
     try bus.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", .{ .signature = "ssv", .bytes = buf.items });
 }
 
-test "#416: pushTheme draws with a theme until popTheme; pushes nest" {
+test "#416: pushTheme draws with a theme until pop; pushes nest" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(10, 10, 1);
@@ -6303,9 +6303,9 @@ test "#416: pushTheme draws with a theme until popTheme; pushes nest" {
     mine.colors.surface = .hex(0x000000);
     try f.pushTheme(mine);
     try testing.expectEqual(mine, f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(Theme.light, f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(app, f.theme);
     try f.end();
 }
@@ -6317,12 +6317,12 @@ test "#416: a style is laid over the theme in effect, a scoped one too; an empty
     const app = f.theme;
     try f.pushStyle(.{});
     try testing.expectEqual(app, f.theme); // not even a copy
-    f.popTheme();
+    f.pop();
     try f.pushTheme(.light);
     try f.pushStyle(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 });
     try testing.expectEqual(Theme.light.styled(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 }), f.theme.*);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
 }
 
@@ -6334,11 +6334,11 @@ test "#416: a style over a theme the app set as f.theme is laid over that theme,
     f.theme = &Theme.dark; // as the widgets example's switch does
     try f.pushStyle(.{ .padding = 4 });
     try testing.expectEqual(Theme.dark.styled(.{ .padding = 4 }), f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(&Theme.dark, f.theme);
     try f.pushStyle(.{ .radius = 2 }); // and again after a pop
     try testing.expectEqual(Theme.dark.styled(.{ .radius = 2 }), f.theme.*);
-    f.popTheme();
+    f.pop();
     try f.end();
 }
 
@@ -6356,8 +6356,8 @@ test "#416: in high contrast a scoped theme is drawn as its highContrast, a styl
     const a = f.theme.colors.accent;
     try testing.expect(a.r > a.g and a.r > a.b);
     try testing.expectEqual(.aaa, f.theme.level);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
 }
 
@@ -6371,15 +6371,15 @@ test "#416: a scoped theme takes the desktop's accent while following it; a styl
     try testing.expectEqual(Theme.light.withAccent(orange), f.theme.*);
     try f.pushStyle(.{ .colors = .{ .accent = .hex(0x0b3d91) } });
     try testing.expectEqual(Color.hex(0x0b3d91), f.theme.colors.accent);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
     // The app keeps its own: so does a scoped theme.
     ui.follow_system = false;
     f = try ui.begin(10, 10, 1);
     try f.pushTheme(.light);
     try testing.expectEqual(Theme.light, f.theme.*);
-    f.popTheme();
+    f.pop();
     try f.end();
 }
 
@@ -6395,7 +6395,7 @@ test "#416: a style under its contrast minimum is warned of once, not every fram
         var f = try ui.begin(10, 10, 1);
         // Text on a control this light: 1.6:1 or so.
         try f.pushStyle(.{ .colors = .{ .control = .hex(0x9a9a9a) } });
-        f.popTheme();
+        f.pop();
         try f.end();
     }
     // Text and the accent on control: two pairs, once each (muted text,
@@ -6404,7 +6404,7 @@ test "#416: a style under its contrast minimum is warned of once, not every fram
     // Another failing color is another warning.
     var f = try ui.begin(10, 10, 1);
     try f.pushStyle(.{ .colors = .{ .control = .hex(0xa0a0a0) } });
-    f.popTheme();
+    f.pop();
     try f.end();
     try testing.expectEqual(4, ui.contrast_warned.len);
 }
@@ -6423,8 +6423,8 @@ fn pushBoth(gpa: std.mem.Allocator) !void {
         try testing.expectEqual(Theme.light.highContrast(), f.theme.*);
         return e;
     };
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try testing.expectEqual(before, f.theme);
 }
 
