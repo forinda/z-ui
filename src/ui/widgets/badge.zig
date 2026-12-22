@@ -72,7 +72,7 @@ pub fn badge(f: *Ui.Frame, rect: Rect, what: Badge, opts: Options) error{OutOfMe
         .dot => "",
     };
     const c = f.theme.colors;
-    const size = f.theme.text.small * f.scale;
+    const size = f.theme.text_sizes.caption * f.scale;
     const pill: Rect = if (what == .dot) blk: {
         const d = @round(f.theme.spacing.md * f.scale);
         break :blk .{ .x = rect.x + rect.w - d, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d };
@@ -82,8 +82,8 @@ pub fn badge(f: *Ui.Frame, rect: Rect, what: Badge, opts: Options) error{OutOfMe
         const w = @max(h, @ceil(tw + 2 * f.theme.spacing.sm * f.scale));
         break :blk .{ .x = rect.x + rect.w - w, .y = @round(rect.y + (rect.h - h) / 2), .w = w, .h = h };
     };
-    try f.add(.{ .rect = .{ .bounds = pill, .color = if (opts.on_accent) c.on_accent else c.accent, .radius = .all(pill.h / 2) } });
-    if (text.len > 0) try label.draw(f, pill, text, .{ .size = f.theme.text.small, .@"align" = .center, .color = if (opts.on_accent) c.accent else c.on_accent });
+    try f.draw(.{ .rect = .{ .bounds = pill, .color = if (opts.on_accent) c.on_accent else c.accent, .radius = .all(pill.h / 2) } });
+    if (text.len > 0) try label.draw(f, pill, text, .{ .size = f.theme.text_sizes.caption, .@"align" = .center, .color = if (opts.on_accent) c.accent else c.on_accent });
     // What is read: the text, then what it means.
     const spoken = if (text.len == 0) opts.label else if (opts.label.len == 0) text else try std.fmt.allocPrint(f.arena, "{s} {s}", .{ text, opts.label });
     if (!opts.attach) {

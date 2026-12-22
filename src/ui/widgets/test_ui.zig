@@ -131,12 +131,12 @@ pub fn click(ui: *Ui, x: f32, y: f32) void {
 
 /// Queues a key press for the next frame.
 pub fn key(ui: *Ui, k: Key) void {
-    ui.addEvent(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = k, .code = 0, .pressed = true } });
 }
 
 /// Queues a key press with modifiers for the next frame.
 pub fn keyWith(ui: *Ui, k: Key, mods: @import("../platform/key.zig").Mods) void {
-    ui.addEvent(.{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } });
 }
 
 /// Queues typed text for the next frame.

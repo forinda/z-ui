@@ -36,7 +36,7 @@ pub const Options = struct {
 /// `text` names it for the semantic tree.
 pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, value: *f32, min: f32, max: f32, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     // NaN or infinite bounds (or a range too wide for f32): empty, at 0.
     const finite = std.math.isFinite(min) and std.math.isFinite(max) and std.math.isFinite(max - min);
@@ -44,7 +44,7 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const hi = if (finite) @max(min, max) else 0;
     const step: ?f32 = if (opts.step) |s| (if (s > 0 and std.math.isFinite(s)) s else null) else null;
     const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
-    const r = @round(f.theme.text.body * f.scale / 2);
+    const r = @round(f.theme.text_sizes.body * f.scale / 2);
     const x0 = rect.x + r;
     const travel = @max(0, rect.w - 2 * r);
     const old = value.*;
@@ -72,7 +72,7 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
             const m = e.key.mods;
             if (m.ctrl or m.alt or m.super) continue;
-            v = switch (e.key.key) {
+            v = switch (e.key.sym) {
                 .right, .up => v + by,
                 .left, .down => v - by,
                 .page_up => v + 10 * by,
@@ -102,11 +102,11 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const track: Rect = .{ .x = rect.x, .y = @round(rect.y + (rect.h - th) / 2), .w = rect.w, .h = th };
     const t = if (hi > lo) (v - lo) / (hi - lo) else 0;
     const cx = x0 + t * travel;
-    try f.add(.{ .rect = .{ .bounds = track, .color = c.control, .radius = .all(th / 2) } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = track.x, .y = track.y, .w = cx - track.x, .h = th }, .color = if (opts.disabled) c.border else c.accent, .radius = .all(th / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = track, .color = c.control, .radius = .all(th / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = track.x, .y = track.y, .w = cx - track.x, .h = th }, .color = if (opts.disabled) c.border else c.accent, .radius = .all(th / 2) } });
     const thumb: Rect = .{ .x = cx - r, .y = @round(rect.y + rect.h / 2 - r), .w = 2 * r, .h = 2 * r };
     const thumb_color = if (opts.disabled) c.text_muted else if (i.active or i.hovered) c.text else c.accent;
-    try f.add(.{ .rect = .{ .bounds = thumb, .color = thumb_color, .radius = .all(r) } });
+    try f.draw(.{ .rect = .{ .bounds = thumb, .color = thumb_color, .radius = .all(r) } });
     if (i.focused) try common.focusRing(f, thumb, r);
     return changed;
 }

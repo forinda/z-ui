@@ -5,8 +5,8 @@
 //!
 //!     const sides = try zui.widgets.split(f, @src(), rect, .row, &app.sidebar, .{ .min_a = 120 });
 //!     const files = try zui.widgets.beginPanel(f, sides[0], .{ .title = "Files" });
-//!     // ... the widgets in it: its children in the semantic tree
-//!     zui.widgets.endPanel(f);
+//!     // ... the widgets in `files.rect`: its children in the semantic tree
+//!     files.end();
 //!     try zui.widgets.statusBar(f, bar, &.{ "main", "UTF-8" }, &.{"Ln 12, Col 4"});
 //!
 //! A split's divider is a focusable window splitter (WAI-ARIA): dragged
@@ -84,7 +84,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        want = switch (e.key.key) {
+        want = switch (e.key.sym) {
             .right, .down => within(want, lo, hi) + step,
             .left, .up => within(want, lo, hi) - step,
             .home => lo,
@@ -104,7 +104,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
         .{ .x = start + a, .y = rect.y, .w = line, .h = rect.h }
     else
         .{ .x = rect.x, .y = start + a, .w = rect.w, .h = line };
-    try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot) c.accent else c.dividerColor() } });
+    try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot) c.accent else c.dividerColor() } });
     const b = total - a;
     return if (row) .{
         .{ .x = rect.x, .y = rect.y, .w = a, .h = rect.h },
@@ -212,7 +212,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, did, i)) {
             const m = e.key.mods;
             if (m.ctrl or m.alt or m.super) continue;
-            switch (e.key.key) {
+            switch (e.key.sym) {
                 .right, .down => want = within(want orelse lay.px[k], lo, hi) + step,
                 .left, .up => want = within(want orelse lay.px[k], lo, hi) - step,
                 .home => want = lo,
@@ -269,7 +269,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .bounds = handle,
         });
         const bar: Rect = if (row) .{ .x = at, .y = rect.y, .w = line, .h = rect.h } else .{ .x = rect.x, .y = at, .w = rect.w, .h = line };
-        try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
+        try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
         at += line;
     }
     return out;
@@ -394,37 +394,44 @@ pub const PanelOptions = struct {
 /// header. Returns the rect for its content, inside its padding. Its
 /// node holds nothing: `beginPanel` for one that holds its widgets.
 pub fn panel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
-    const inner = try beginPanel(f, rect, opts);
-    endPanel(f);
-    return inner;
+    const p = try beginPanel(f, rect, opts);
+    p.end();
+    return p.rect;
 }
 
-/// Ends the panel `beginPanel` started: the widgets built since are its
-/// children in the semantic tree.
-pub fn endPanel(f: *Ui.Frame) void {
-    f.endNode();
-    f.popTheme(); // beginPanel's style
-}
+/// A panel `beginPanel` started.
+pub const PanelView = struct {
+    f: *Ui.Frame,
+    /// The room inside it, below its title (pixels).
+    rect: Rect,
 
-/// Like `panel`, and the widgets built until `endPanel` are its children
+    /// Ends the panel: the widgets built since are its children in the
+    /// semantic tree.
+    pub fn end(p: PanelView) void {
+        p.f.endNode();
+        p.f.pop(); // beginPanel's style
+    }
+};
+
+/// Like `panel`, and the widgets built until its `end` are its children
 /// in the semantic tree (a screen reader reads them as its) and draw
 /// with its `style` (a sidebar in another tone).
-pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!Rect {
+pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
     try f.pushStyle(opts.style);
-    errdefer f.popTheme();
+    errdefer f.pop();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
-        const h = @round(f.theme.text.body * f.scale * 1.5);
+        const h = @round(f.theme.text_sizes.body * f.scale * 1.5);
         try label.draw(f, .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = h }, opts.title, .{});
         top += h + @round(f.theme.spacing.sm * f.scale);
     }
-    return .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) };
+    return .{ .f = f, .rect = .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) } };
 }
 
 /// A status bar across `rect`: the `left` items from its start, the
@@ -438,14 +445,14 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
     };
     try f.describe(.{ .role = .status, .label = all.items, .bounds = rect });
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
     if (f.faces.len == 0) return;
-    const size = f.theme.text.small * f.scale;
+    const size = f.theme.text_sizes.caption * f.scale;
     const pad = @round(f.theme.spacing.md * f.scale);
     const gap = @round(f.theme.spacing.lg * f.scale);
-    const opts: label.Options = .{ .size = f.theme.text.small, .color = c.text_muted };
-    try f.add(.{ .push_clip = rect });
+    const opts: label.Options = .{ .size = f.theme.text_sizes.caption, .color = c.text_muted };
+    try f.draw(.{ .push_clip = rect });
     // The end's items first (the cursor's place matters more than the
     // branch); the start's get the room left, the last one cut short.
     var x = rect.x + rect.w - pad;
@@ -466,7 +473,7 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
         try label.draw(f, .{ .x = x, .y = rect.y, .w = w, .h = rect.h }, item, opts);
         x += w + gap;
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
 }
 
 const testing = std.testing;
@@ -821,9 +828,10 @@ test "#465: a panel begun holds what is built until it ends; a tab panel is labe
     defer t.deinit();
     var f = try t.frame(200, 100, 1);
     const id = f.id(@src(), 0);
-    const inner = try beginPanel(&f, area, .{ .title = "Controls", .id = id, .role = .tab_panel });
+    const pnl = try beginPanel(&f, area, .{ .title = "Controls", .id = id, .role = .tab_panel });
+    const inner = pnl.rect;
     try label.label(&f, inner, "inside", .{});
-    endPanel(&f);
+    pnl.end();
     try label.label(&f, inner, "after", .{});
     const n = f.semantics.nodes.items;
     try testing.expectEqual(3, n.len);
@@ -902,18 +910,19 @@ test "a narrow status bar keeps its items inside it, the end's first" {
     try testing.expect(left_end <= end_x);
 }
 
-test "#416: a panel's style is its tone, and the widgets inside it draw with it until endPanel" {
+test "#416: a panel's style is its tone, and the widgets inside it draw with it until its end" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
     var f = try t.frame(300, 200, 1);
     const app = f.theme;
     const tone: Color = .hex(0x11111b);
-    const inner = try beginPanel(&f, .{ .x = 0, .y = 0, .w = 150, .h = 200 }, .{ .title = "Files", .style = .{ .colors = .{ .surface = tone }, .padding = 4, .radius = 0 } });
+    const pnl = try beginPanel(&f, .{ .x = 0, .y = 0, .w = 150, .h = 200 }, .{ .title = "Files", .style = .{ .colors = .{ .surface = tone }, .padding = 4, .radius = 0 } });
+    const inner = pnl.rect;
     try testing.expectEqual(tone, t_ui.first(&f, .rect).?.color);
     try testing.expectEqual(4, inner.x); // the style's padding
     try testing.expectEqual(tone, f.theme.colors.surface); // inside: the panel's
-    endPanel(&f);
+    pnl.end();
     try testing.expectEqual(app, f.theme);
     try f.end();
 }

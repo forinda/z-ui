@@ -11,7 +11,7 @@
 //!         if (eql(u8, id, "terminal")) try terminal(f, p.rect);
 //!         if (eql(u8, id, "problems")) try problems(f, p.rect);
 //!     }
-//!     try zui.widgets.endDock(f, &v);
+//!     try v.end();
 //!
 //! Each area is a strip of its panels' tabs (closable, reorderable,
 //! scrolling past its width) and a menu (the panels, Move to another
@@ -146,6 +146,11 @@ const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false };
 
 /// A dock being built: its center, then each area shown (`next`).
 pub const DockView = struct {
+    /// Ends the dock, after its areas.
+    pub fn end(v: *DockView) !void {
+        return endDock(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     d: *Dock,
@@ -356,7 +361,7 @@ fn sizeOf(size: f32, length: f32, scale: f32, opts: Options) f32 {
 }
 
 /// Ends the dock `beginDock` started, after its areas.
-pub fn endDock(f: *Ui.Frame, v: *DockView) !void {
+fn endDock(f: *Ui.Frame, v: *DockView) !void {
     while (try v.next()) |_| {}
     const st = v.st;
     if (st.hand == 0) {
@@ -384,7 +389,7 @@ fn keys(v: *DockView, focused: Id) !void {
         if (ev != .key or !ev.key.pressed) continue;
         const m = ev.key.mods;
         const to = if (f.targets.len == f.events.len) f.targets[n] else focused;
-        switch (ev.key.key) {
+        switch (ev.key.sym) {
             .page_up, .page_down => if (m.ctrl and !m.shift and !m.alt and !m.super) {
                 const k = partAt(v.st, f, to) orelse continue;
                 if (k == 0) continue;
@@ -393,7 +398,7 @@ fn keys(v: *DockView, focused: Id) !void {
                 const count = v.d.panels.len;
                 var i = a.active;
                 for (0..count) |_| {
-                    i = if (ev.key.key == .page_down) (i + 1) % count else (i + count - 1) % count;
+                    i = if (ev.key.sym == .page_down) (i + 1) % count else (i + count - 1) % count;
                     if (openIn(v.d, e, i)) break;
                 }
                 a.active = i;
@@ -489,7 +494,7 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
             .right => .right,
             .bottom => .down,
         };
-        const k = ev.key.key;
+        const k = ev.key.sym;
         if (k == grow or k == shrink) {
             const now = want orelse px;
             want = now + if (k == grow) step else -step;
@@ -534,7 +539,7 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
             .bottom => room.y + room.h - shown_px - line,
         };
         const bar: Rect = if (horizontal) .{ .x = room.x, .y = at_now, .w = room.w, .h = line } else .{ .x = at_now, .y = room.y, .w = line, .h = room.h };
-        try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot) f.theme.colors.accent else f.theme.colors.border } });
+        try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot) f.theme.colors.accent else f.theme.colors.border } });
     }
 }
 
@@ -544,7 +549,7 @@ fn strip(v: *DockView, e: Edge, rect: Rect) !Rect {
     const f = v.f;
     const d = v.d;
     const a = d.areas.getPtr(e);
-    try f.add(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface } });
     const h = @min(common.controlHeight(f), rect.h);
     // The open panels of this area, in order.
     var ix: std.ArrayList(usize) = .empty;
@@ -685,7 +690,7 @@ const Scene = struct {
             const id = s.d.panels[p.panel].id;
             _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
-        try endDock(&s.f, &v);
+        try v.end();
         try s.f.end();
     }
 
@@ -1099,7 +1104,7 @@ test "golden: dock areas (bottom and left, a badge, the divider), dark, light an
         while (try v.next()) |p| {
             _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, s.d.panels[p.panel].id, .{ .key = p.panel });
         }
-        try endDock(&s.f, &v);
+        try v.end();
         const bm = try s.t.render(&s.f);
         defer testing.allocator.free(bm.pixels);
         try golden.expectMatches(bm, gname);

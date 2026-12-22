@@ -69,7 +69,7 @@ const Escape = struct {
 
     fn onKey(ctx: *anyopaque, _: usize, k: Event.Key) text_input.KeyHook.Error!void {
         const e: *Escape = @ptrCast(@alignCast(ctx));
-        if (!k.pressed or k.key != .escape or e.f.escape_taken or e.text.items.len == 0) return;
+        if (!k.pressed or k.sym != .escape or e.f.escape_taken or e.text.items.len == 0) return;
         e.text.clearRetainingCapacity();
         e.cleared = true;
         e.f.escape_taken = true;
@@ -84,16 +84,16 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const c = f.theme.colors;
     const radius = f.theme.radii.md * s;
     const edge = @max(1, @round(s));
-    const icon_w = @round(f.theme.text.body * s);
+    const icon_w = @round(f.theme.text_sizes.body * s);
     const pad = @round(f.theme.spacing.md * s);
     const lead = pad + icon_w; // the icon's room, before the text's own pad
     const clear_w = @min(rect.h, @round(rect.w / 3));
     const clear: Rect = .{ .x = rect.x + rect.w - clear_w, .y = rect.y, .w = clear_w, .h = rect.h };
 
     // The box (the field draws none: its rect starts after the icon).
-    try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-    try icon_mod.icon(f, .{ .x = rect.x + pad, .y = rect.y, .w = icon_w, .h = rect.h }, lucide.search, .{ .size = f.theme.text.body, .color = c.text_muted });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+    try icon_mod.icon(f, .{ .x = rect.x + pad, .y = rect.y, .w = icon_w, .h = rect.h }, lucide.search, .{ .size = f.theme.text_sizes.body, .color = c.text_muted });
 
     // The clear button, while there's text: before the field, so a click
     // on it is taken this frame (a click only; not a Tab stop).
@@ -102,7 +102,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     if (text.items.len > 0 and !opts.disabled) {
         const ci = try f.interact(clear_id, clear, .{ .click = true });
         try f.describe(.{ .id = clear_id, .role = .button, .label = "Clear", .bounds = clear });
-        try icon_mod.icon(f, clear, lucide.x, .{ .size = f.theme.text.body, .color = if (ci.hovered) c.text else c.text_muted });
+        try icon_mod.icon(f, clear, lucide.x, .{ .size = f.theme.text_sizes.body, .color = if (ci.hovered) c.text else c.text_muted });
         if (ci.clicked) {
             text.clearRetainingCapacity();
             cleared = true;
@@ -138,7 +138,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             st.due = null;
         } else {
             const left: u32 = @intCast(due - f.time_ms);
-            f.redraw_in = @min(f.redraw_in orelse left, left);
+            f.redrawIn(left);
         }
     }
     return res;
@@ -170,7 +170,7 @@ const Scene = struct {
         s.f = try s.t.frame(300, 60, 1);
         s.r = try searchField(&s.f, @src(), at, testing.allocator, &s.text, .{});
         s.escape_left = false;
-        for (s.f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+        for (s.f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) {
             s.escape_left = !s.f.escape_taken;
         };
         try s.f.end();

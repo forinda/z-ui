@@ -307,9 +307,9 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // Sliding, or going: nothing in it takes a click or Tab.
     const sliding = !find.revealed or shown < full;
     const regions_from = if (f.input) |in| in.next.items.len else 0;
-    if (sliding) try f.add(.{ .push_clip = visible });
-    try f.add(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = bar, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    if (sliding) try f.draw(.{ .push_clip = visible });
+    try f.draw(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = bar, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = .group, .label = "Find", .bounds = visible });
 
     // The find row, from the left: chevron, field (toggles at its end);
@@ -430,7 +430,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or (opts.count.total == 0 and !opts.count.searching));
     if (invalid) {
         markInvalid(f, ids.field);
-        try f.add(.{ .border = .{ .bounds = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
     }
     if (fit.chevron) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
     if (fit.toggles) for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
@@ -443,7 +443,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (replacing and fit.replace_all) try tooltip.tooltip(f, @src(), all_rect, "Replace All (Ctrl+Alt+Enter)", .{});
     f.endNode();
     if (sliding) {
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
         // Nothing in it is a Tab stop, and a region over it takes the
         // clicks (input isn't clipped with drawing).
         if (f.input) |in| for (in.next.items[@min(regions_from, in.next.items.len)..]) |*reg| {
@@ -571,12 +571,12 @@ fn actOn(k: Event.Key, place: Place, offers: Offers) ?Act {
     const m = k.mods;
     const plain = !m.ctrl and !m.alt and !m.super;
     const step: Act = .{ .part = if (m.shift) .previous else .next };
-    return switch (k.key) {
+    return switch (k.sym) {
         .escape => if (plain and !k.repeat) .{ .part = .close } else null,
         .f3 => if (plain) step else null,
         .g => if (m.ctrl and !m.alt and !m.super) step else null,
         .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) for (toggles) |tg| {
-            if (tg.key == k.key) break .{ .part = tg.part };
+            if (tg.key == k.sym) break .{ .part = tg.part };
         } else null else null,
         .enter => switch (place) {
             .field => if (plain) step else if (offers.select_all and m.alt and !m.ctrl and !m.super and !m.shift) .{ .part = .select_all } else if (offers.replacing and m.ctrl and m.alt and !m.super) .{ .part = .replace_all } else null,
@@ -615,7 +615,7 @@ fn chevronAt(f: *const Ui.Frame, id: Id, find: *const Find, opts: Options) ?usiz
     const i = f.interaction(chev);
     if (i.clicked) return releaseAt(f);
     // As `common.keyPressed` has it: no repeats, no Ctrl, Alt or Super.
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and (e.key.key == .space or e.key.key == .enter) and common.sentTo(f, n, chev, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and (e.key.sym == .space or e.key.sym == .enter) and common.sentTo(f, n, chev, i)) {
         const m = e.key.mods;
         if (!(m.ctrl or m.alt or m.super)) return n;
     };
@@ -760,7 +760,7 @@ fn firstEdit(f: *const Ui.Frame, field: Id) usize {
         switch (e) {
             .text, .paste => return n,
             .pointer_button => |b| if (b.button == .middle and b.pressed) return n,
-            .key => |k| if (k.pressed) switch (k.key) {
+            .key => |k| if (k.pressed) switch (k.sym) {
                 .backspace, .delete => return n,
                 .x, .v, .z, .y => if (k.mods.ctrl) return n,
                 else => {},
@@ -793,7 +793,7 @@ fn iconFace(f: *Ui.Frame, id: Id, r: Rect, i: Interaction, what: ?icons.Icon, di
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const hot = try common.transition(f, .of(id, @src(), 0), !disabled and (i.hovered or i.active));
-    if (hot > 0) try f.add(.{ .rect = .{ .bounds = r, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
+    if (hot > 0) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, r, radius);
     if (what) |w| try icon.icon(f, r, w, .{ .size = icon_size, .weight = icon_weight, .color = if (disabled) c.text_muted else c.text });
 }
@@ -926,7 +926,7 @@ fn geometry(f: *const Ui.Frame, opts: Options, count_text: []const u8) Geometry 
     const pad = @round(f.theme.spacing.sm * s);
     const gap = @round(f.theme.spacing.xs * s);
     const ctl = common.controlHeight(f);
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const inner = @round(f.theme.spacing.lg * s);
     const widthOf = struct {
         fn of(fr: *const Ui.Frame, text: []const u8, z: f32) f32 {
@@ -1135,7 +1135,7 @@ test "#629: an app's own F3 and Alt+C, routed before the bar is built, skip the 
             for (f.events, 0..) |e, n| {
                 if (e != .key or !e.key.pressed) continue;
                 if (takes(f, src, opts, find, n)) continue;
-                if (e.key.key == .f3 or (e.key.key == .c and e.key.mods.alt)) ran += 1;
+                if (e.key.sym == .f3 or (e.key.sym == .c and e.key.mods.alt)) ran += 1;
             }
             return ran;
         }
@@ -1176,7 +1176,7 @@ test "#629: the field's id is known before the bar's first frame, and is the one
     // Every key the bar acts on is in the table, nothing else.
     const k = struct {
         fn of(key: Key, mods: @import("../platform/key.zig").Mods) Event.Key {
-            return .{ .key = key, .code = 0, .mods = mods, .pressed = true };
+            return .{ .sym = key, .code = 0, .mods = mods, .pressed = true };
         }
     }.of;
     try testing.expect((actOn(k(.enter, .{}), .field, offersOf(&s.find, s.opts)) != null) and (actOn(k(.enter, .{ .shift = true }), .field, offersOf(&s.find, s.opts)) != null));
@@ -1516,7 +1516,7 @@ test "review of #650: without Options.select_all, Alt+Enter is the app's and the
     try s.frame();
     try s.expectChanges(&.{});
     try testing.expect(std.mem.indexOf(u8, s.node(.text_input, "Find").?.description, "Alt+Enter") == null);
-    const alt_enter: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .alt = true }, .pressed = true };
+    const alt_enter: Event.Key = .{ .sym = .enter, .code = 0, .mods = .{ .alt = true }, .pressed = true };
     try testing.expect(!(actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
     s.opts.select_all = true;
     try testing.expect((actOn(alt_enter, .field, offersOf(&s.find, s.opts)) != null));
@@ -1526,7 +1526,7 @@ test "review of #650: Ctrl+Alt+Enter in the find field is the bar's only while t
     var s: Scene = undefined;
     try scene(&s);
     defer s.deinit();
-    const all: Event.Key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true };
+    const all: Event.Key = .{ .sym = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true };
     try testing.expect(!(actOn(all, .field, offersOf(&s.find, s.opts)) != null));
     s.find.replacing = true;
     try testing.expect((actOn(all, .field, offersOf(&s.find, s.opts)) != null));
@@ -1700,7 +1700,7 @@ test "#631: with motion on, the shortcut and a letter in one frame and another i
     t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
     t_ui.typeText(&s.t.ui, "c");
     s.f = try s.t.frame(480, 200, 1);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         s.find.show(false);
         s.f.focusAfter(fieldOf(&s.f, bar_src, s.opts), k);
     };
@@ -1734,7 +1734,7 @@ test "#631: showAt opens the bar at the shortcut's event before its first frame;
     t_ui.keyWith(&s.t.ui, .f, .{ .ctrl = true });
     t_ui.typeText(&s.t.ui, "c");
     try text(&s);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
     };
     s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
@@ -1769,7 +1769,7 @@ test "#650: showAt with a Tab after the shortcut in the same frame: the typing b
     t_ui.typeText(&s.t.ui, "c");
     t_ui.key(&s.t.ui, .tab);
     try two(&s);
-    for (s.f.events, 0..) |e, k| if (e == .key and e.key.key == .f and e.key.mods.ctrl) {
+    for (s.f.events, 0..) |e, k| if (e == .key and e.key.sym == .f and e.key.mods.ctrl) {
         try showAt(&s.f, bar_src, s.opts, &s.find, false, k);
     };
     s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
@@ -1860,7 +1860,7 @@ test "the whole word toggle's a and b don't run together at 16 px" {
     var fd: Find = .{ .revealed = true };
     defer fd.deinit(testing.allocator);
     var f = try t.frame(440, 60, 1);
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 60 }, .color = f.theme.colors.background } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 60 }, .color = f.theme.colors.background } });
     _ = try findBar(&f, @src(), .{ .x = 8, .y = 8, .w = 424, .h = 0 }, testing.allocator, &fd, .{});
     var r: ?@TypeOf(f.semantics.nodes.items[0].bounds) = null;
     for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Match Whole Word")) {
@@ -1916,7 +1916,7 @@ test "golden: find bars: find only, find and replace, no results; dark, light an
         try finds[2].query.appendSlice(testing.allocator, "zz+");
         const counts = [_]Count{ .{ .current = 0, .total = 2 }, .{ .current = 4, .total = 12 }, .{} };
         var f = try t.frame(440, 190, 1);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 190 }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 190 }, .color = f.theme.colors.background } });
         var y: f32 = 8;
         for (&finds, counts, 0..) |*fd, c, n| {
             const r = try findBar(&f, @src(), .{ .x = 8, .y = y, .w = 424, .h = 0 }, testing.allocator, fd, .{ .key = n, .count = c });

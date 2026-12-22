@@ -30,7 +30,7 @@ pub const secrets = @import("platform/portal/secrets.zig");
 pub const Event = @import("platform/event.zig").Event;
 /// Mouse cursor shapes (`Frame.cursor`).
 pub const Cursor = @import("platform/cursor.zig").Cursor;
-/// A named key (`Event.key.key`).
+/// A named key (`Event.key.sym`).
 pub const Key = @import("platform/key.zig").Key;
 /// Modifiers held with a key (`Event.key.mods`).
 pub const Mods = @import("platform/key.zig").Mods;

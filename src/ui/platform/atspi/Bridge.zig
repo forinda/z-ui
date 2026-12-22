@@ -3088,17 +3088,17 @@ test "review of #480: a node clipped out of view is visible but not showing" {
     defer ui.deinit();
     var f = try ui.begin(400, 320, 1);
     // A scrolled view 100 px square, and a cell clipped within it.
-    try f.add(.{ .push_clip = rect(0, 0, 100, 100) });
+    try f.draw(.{ .push_clip = rect(0, 0, 100, 100) });
     try f.describe(.{ .role = .label, .label = "in", .bounds = rect(50, 50, 10, 10) }); // x_0
     try f.describe(.{ .role = .label, .label = "scrolled off", .bounds = rect(150, 0, 10, 10) }); // x_1
-    try f.add(.{ .push_clip = rect(90, 0, 50, 100) });
+    try f.draw(.{ .push_clip = rect(90, 0, 50, 100) });
     try f.describe(.{ .role = .label, .label = "in the cell, off the view", .bounds = rect(110, 0, 10, 10) }); // x_2
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     // A layer starts unclipped.
     try f.pushLayer(.popup);
     try f.describe(.{ .role = .label, .label = "popup", .bounds = rect(200, 200, 10, 10) }); // x_3
     try f.popLayer();
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try f.describe(.{ .role = .label, .label = "after", .bounds = rect(300, 0, 10, 10) }); // x_4
     try f.end();
     const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320 };
@@ -3116,11 +3116,11 @@ test "review of #480: disjoint clips leave nothing showing" {
     defer ui.deinit();
     var f = try ui.begin(400, 320, 1);
     // Two clips side by side: what's inside both is empty.
-    try f.add(.{ .push_clip = rect(0, 0, 10, 10) });
-    try f.add(.{ .push_clip = rect(20, 0, 10, 10) });
+    try f.draw(.{ .push_clip = rect(0, 0, 10, 10) });
+    try f.draw(.{ .push_clip = rect(20, 0, 10, 10) });
     try f.describe(.{ .role = .label, .label = "between", .bounds = rect(5, 0, 20, 10) }); // x_0
-    try f.add(.pop_clip);
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
+    try f.draw(.pop_clip);
     try f.end();
     const view: View = .{ .nodes = f.semantics.nodes.items, .width = 400, .height = 320 };
     try testing.expect(!try showing(&h, view, path_prefix ++ "x_0"));
@@ -3136,9 +3136,9 @@ test "review of #480: a node clipped out of view isn't the one at a point" {
     const all = rect(0, 0, 100, 100);
     // A popup's item clipped away from the point, built before the base.
     try f.pushLayer(.popup);
-    try f.add(.{ .push_clip = rect(200, 200, 10, 10) });
+    try f.draw(.{ .push_clip = rect(200, 200, 10, 10) });
     try f.describe(.{ .role = .menuitem, .label = "clipped popup item", .bounds = all }); // x_0
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try f.popLayer();
     try f.describe(.{ .role = .button, .label = "base", .bounds = all }); // x_1
     try f.end();
@@ -4044,12 +4044,12 @@ test "typing and arrows send TextChanged and TextCaretMoved, by characters" {
                     app.w.inject(.{ .text = .init("Zoë") });
                 },
                 3 => {
-                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
-                    app.w.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = false } });
+                    app.w.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = false } });
                 },
                 5 => {
-                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = true } });
-                    app.w.inject(.{ .key = .{ .key = .backspace, .code = 0, .pressed = false } });
+                    app.w.inject(.{ .key = .{ .sym = .backspace, .code = 0, .pressed = true } });
+                    app.w.inject(.{ .key = .{ .sym = .backspace, .code = 0, .pressed = false } });
                 },
                 else => {},
             }
@@ -4426,8 +4426,8 @@ test "#427: a combobox's active option takes the focus event; hiding the list gi
         text: std.ArrayList(u8) = .empty,
         frames: u32 = 0,
         fn press(app: *@This(), k: @import("../key.zig").Key) void {
-            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = true } });
-            app.w.inject(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+            app.w.inject(.{ .key = .{ .sym = k, .code = 0, .pressed = true } });
+            app.w.inject(.{ .key = .{ .sym = k, .code = 0, .pressed = false } });
         }
         fn build(app: *@This(), f: *@import("../../core/Ui.zig").Frame) !void {
             const opts = [_][]const u8{ "Kenya", "Uganda" };
@@ -4654,7 +4654,7 @@ test "#561: Ui.run sends another window's changes from its paths" {
             if (f.window_id != .main) {
                 app.frames += 1;
                 label = if (app.frames < 3) "Saved" else "Unsaved";
-                if (app.frames < 4) f.redraw_in = 10;
+                if (app.frames < 4) f.redrawIn(10);
             }
             try f.describe(.{ .id = @fromBackingInt(0x5), .role = .label, .label = label, .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
         }

@@ -12,7 +12,7 @@
 //!         if (eql(u8, p.name, "general")) try general(f, p.rect);
 //!         if (eql(u8, p.name, "fonts")) try fonts(f, p.rect);
 //!     }
-//!     try zui.widgets.endViewStack(f, &vs);
+//!     try vs.end();
 //!
 //! The app keeps which page is shown (a name) and builds only the pages
 //! `next` gives: the shown one, and while the stack changes page the one
@@ -73,8 +73,13 @@ pub const Built = struct {
     leaving: bool = false,
 };
 
-/// A stack being built: `next` gives its pages, `endViewStack` ends it.
+/// A stack being built: `next` gives its pages, `end` ends it.
 pub const ViewStack = struct {
+    /// Ends the stack, after its pages.
+    pub fn end(v: *ViewStack) error{OutOfMemory}!void {
+        return endViewStack(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     rect: Rect,
@@ -118,7 +123,7 @@ pub const ViewStack = struct {
             switch (s.opts.transition) {
                 .crossfade => if (s.from != null) {
                     const in: u8 = @intFromFloat(@round(255 * std.math.clamp(s.t, 0, 1)));
-                    try f.add(.{ .push_group = .{ .bounds = s.rect, .opacity = if (leaving) 255 - in else in } });
+                    try f.draw(.{ .push_group = .{ .bounds = s.rect, .opacity = if (leaving) 255 - in else in } });
                     faded = true;
                 },
                 .slide_left => if (s.from != null) {
@@ -151,7 +156,7 @@ pub const ViewStack = struct {
         s.open = null;
         const f = s.f;
         if (o.inert) |was| f.endInert(was);
-        if (o.faded) try f.add(.pop_group);
+        if (o.faded) try f.draw(.pop_group);
         if (o.leaving) {
             // Drawn, and nothing more: no nodes, no Tab, and a block
             // over it (the new page, built next, goes over the block).
@@ -230,14 +235,14 @@ pub fn beginViewStack(f: *Ui.Frame, id: Id, rect: Rect, pages: []const Page, sho
     }
     s.from = find(pages, st.from);
     if (s.from == null) s.t = 1;
-    if (s.from != null and s.opts.transition != .crossfade) try f.add(.{ .push_clip = rect });
+    if (s.from != null and s.opts.transition != .crossfade) try f.draw(.{ .push_clip = rect });
     return s;
 }
 
 /// Ends the stack `beginViewStack` started, after its pages.
-pub fn endViewStack(f: *Ui.Frame, s: *ViewStack) error{OutOfMemory}!void {
+fn endViewStack(f: *Ui.Frame, s: *ViewStack) error{OutOfMemory}!void {
     try s.close();
-    if (s.from != null and s.opts.transition != .crossfade) try f.add(.pop_clip);
+    if (s.from != null and s.opts.transition != .crossfade) try f.draw(.pop_clip);
 }
 
 /// How a switcher shows the pages.
@@ -314,7 +319,7 @@ const Scene = struct {
             const r: Rect = .{ .x = p.rect.x + 20, .y = p.rect.y + 20, .w = 80, .h = 24 };
             if (try button.button(&s.f, @src(), r, p.name, .{ .key = std.hash.Wyhash.hash(0, p.name) })) s.pressed = p.name;
         }
-        try endViewStack(&s.f, &vs);
+        try vs.end();
     }
 
     /// Clicks the middle of the `which`th node of `role`.
@@ -562,7 +567,7 @@ test "golden: a view stack with its switcher, dark and light" {
         _ = try viewSwitcher(&f, @src(), .{ .x = 8, .y = 8, .w = 224, .h = 28 }, &test_pages, &shown, .{ .stack = stack, .kind = if (k == 0) .tabs else .segmented });
         var vs = try beginViewStack(&f, stack, .{ .x = 8, .y = 44, .w = 224, .h = 68 }, &test_pages, shown, .{});
         while (try vs.next()) |p| try label.label(&f, .{ .x = p.rect.x, .y = p.rect.y, .w = p.rect.w, .h = 24 }, "Inter, 14 px", .{});
-        try endViewStack(&f, &vs);
+        try vs.end();
         const b = try t.render(&f);
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);

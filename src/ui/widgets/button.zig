@@ -70,7 +70,7 @@ pub const Options = struct {
 /// A button with `text` centered in `rect` (pixels). True when pressed.
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
     return pressed;
@@ -81,9 +81,9 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 /// semantic tree, as a tooltip would).
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
-    try icon.icon(f, rect, what, .{ .size = f.theme.text.title, .color = fg, .directional = opts.directional });
+    try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
     return pressed;
 }
 
@@ -110,14 +110,14 @@ pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core
                 .normal => try common.hoverFill(f, id, i),
                 .primary => c.accent,
             };
-            try f.add(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
         },
         .outline, .flat => {
             const t = if (disabled) 0 else try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
-            if (t > 0) try f.add(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
+            if (t > 0) try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
             if (variant == .outline) {
                 const edge = if (disabled or kind == .normal) c.border else c.accent;
-                try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
+                try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
             }
         },
     }
@@ -128,7 +128,7 @@ pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core
 /// A button's size for layout: its label with the theme's large spacing
 /// on each side, a control high (`common.controlHeight`).
 pub fn content(f: *Ui.Frame, text: []const u8) error{OutOfMemory}!layout.Content {
-    const w = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    const w = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * f.scale) else 0;
     return common.fixedContent(f, @ceil(w + 2 * f.theme.spacing.lg * f.scale), common.controlHeight(f));
 }
 

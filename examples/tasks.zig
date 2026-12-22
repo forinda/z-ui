@@ -297,11 +297,11 @@ fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void 
     const s = f.scale;
     // Tinted over the surface, not over what's behind (a selected
     // row's fill): the text reads the same on any row.
-    try f.add(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface, .radius = .all(rect.h / 2) } });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface, .radius = .all(rect.h / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = color.fade(0.16), .radius = .all(rect.h / 2) } });
     const d = @round(8 * s);
     const pad = @round(10 * s);
-    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + pad, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d }, .color = color, .radius = .all(d / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x + pad, .y = @round(rect.y + (rect.h - d) / 2), .w = d, .h = d }, .color = color, .radius = .all(d / 2) } });
     const x = rect.x + pad + d + @round(6 * s);
     try zui.widgets.label(f, .{ .x = x, .y = rect.y, .w = @max(0, rect.x + rect.w - x - pad), .h = rect.h }, text, .{ .role = .caption, .color = f.theme.colors.text });
 }
@@ -310,7 +310,7 @@ fn pill(f: *zui.Ui.Frame, rect: Rect, color: zui.Color, text: []const u8) !void 
 /// a side.
 fn logo(f: *zui.Ui.Frame, rect: Rect) !void {
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.accent, .radius = .all(@round(rect.w * 0.24)) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.accent, .radius = .all(@round(rect.w * 0.24)) } });
     const inset = @round(rect.w * 0.22);
     try zui.widgets.icon(f, .{ .x = rect.x + inset, .y = rect.y + inset, .w = rect.w - 2 * inset, .h = rect.h - 2 * inset }, zui.icons.lucide.list_checks, .{ .color = c.on_accent, .size = rect.w - 2 * inset });
 }
@@ -319,9 +319,9 @@ fn logo(f: *zui.Ui.Frame, rect: Rect) !void {
 fn card(f: *zui.Ui.Frame, rect: Rect) !void {
     const c = f.theme.colors;
     const r = f.theme.radii.lg * f.scale;
-    try f.add(.{ .shadow = .{ .bounds = .{ .x = rect.x, .y = rect.y + @round(4 * f.scale), .w = rect.w, .h = rect.h }, .color = zui.Color.hexa(0x00000030), .blur = @round(16 * f.scale), .radius = .all(r) } });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(r) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border.fade(0.6), .width = @max(1, @round(f.scale)), .radius = .all(r) } });
+    try f.draw(.{ .shadow = .{ .bounds = .{ .x = rect.x, .y = rect.y + @round(4 * f.scale), .w = rect.w, .h = rect.h }, .color = zui.Color.hexa(0x00000030), .blur = @round(16 * f.scale), .radius = .all(r) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(r) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border.fade(0.6), .width = @max(1, @round(f.scale)), .radius = .all(r) } });
 }
 
 /// The app's state; `build` draws a frame from it.
@@ -536,9 +536,9 @@ pub const App = struct {
         // Roomier than zui's dense default, as web apps are: every
         // spacing token half again.
         try f.pushStyle(.{ .padding = 12 });
-        defer f.popTheme();
+        defer f.pop();
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
         if (!app.has_profile) return app.welcome(f);
 
         // The issue's shortcuts wait while Preferences, a modal dialog,
@@ -566,7 +566,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.sm * s);
         const h = controlH(f);
 
-        const area = try app.problemBar(f, f.content);
+        const area = try app.problemBar(f, f.client);
 
         var open: usize = 0;
         for (app.store.issues.items) |it| open += @intFromBool(it.status != .done);
@@ -605,7 +605,7 @@ pub const App = struct {
         // The filter as tabs over the issues: a line under the bar, the
         // chosen tab's underline sliding along it.
         const fb = l.rect(bar);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = fb.x, .y = fb.y + fb.h - @max(1, @round(s)), .w = fb.w, .h = @max(1, @round(s)) }, .color = f.theme.colors.border.fade(0.5) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = fb.x, .y = fb.y + fb.h - @max(1, @round(s)), .w = fb.w, .h = @max(1, @round(s)) }, .color = f.theme.colors.border.fade(0.5) } });
         _ = try w.tabs(f, @src(), l.rect(filter), &filter_names, &app.filter, .{ .label = "Show" });
         try w.label(f, l.rect(sort_label), "Sort by", .{ .role = .caption });
         _ = try w.dropdown(f, @src(), l.rect(sort), &sort_names, &app.sort, .{ .label = "Sort by" });
@@ -615,9 +615,9 @@ pub const App = struct {
             // Laid out at its full width from its left edge, cut to what
             // has slid in.
             const r = l.rect(d);
-            try f.add(.{ .push_clip = .{ .x = r.x, .y = r.y - pad, .w = r.w + pad, .h = r.h + 2 * pad } });
+            try f.draw(.{ .push_clip = .{ .x = r.x, .y = r.y - pad, .w = r.w + pad, .h = r.h + 2 * pad } });
             try app.issueForm(f, .{ .x = r.x, .y = r.y, .w = @round(drawer_w * s), .h = r.h }, save_now);
-            try f.add(.pop_clip);
+            try f.draw(.pop_clip);
         }
         if (new_now and save_now and app.editing == .none) try app.startNew(f);
 
@@ -645,8 +645,8 @@ pub const App = struct {
         const c = f.theme.colors;
         const s = f.scale;
         const pad = @round(f.theme.spacing.lg * s);
-        try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
-        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + rect.w - @max(1, @round(s)), .y = rect.y, .w = @max(1, @round(s)), .h = rect.h }, .color = c.border.fade(0.5) } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x + rect.w - @max(1, @round(s)), .y = rect.y, .w = @max(1, @round(s)), .h = rect.h }, .color = c.border.fade(0.5) } });
 
         const name = app.config.getString("profile.name") orelse "";
         const email = app.config.getString("profile.email") orelse "";
@@ -687,7 +687,7 @@ pub const App = struct {
 
         // Who's using it: initials on an accent disc.
         const a = l.rect(avatar);
-        try f.add(.{ .rect = .{ .bounds = a, .color = c.accent, .radius = .all(a.w / 2) } });
+        try f.draw(.{ .rect = .{ .bounds = a, .color = c.accent, .radius = .all(a.w / 2) } });
         // Each word's first character, whole (É, not half of it).
         var initials: [8]u8 = undefined;
         var n: usize = 0;
@@ -714,7 +714,7 @@ pub const App = struct {
         const pad = @round(f.theme.spacing.xl * s);
         const width = @round(420 * s);
         const intro = "Set up your profile to start. Your key numbers your issues: ZUI-1, ZUI-2 and on.";
-        const area = try app.problemBar(f, f.content);
+        const area = try app.problemBar(f, f.client);
         var l: L.Layout = .init(f.arena);
         const page = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .main_align = .center, .cross_align = .center, .padding = .all(pad), .gap = @round(f.theme.spacing.lg * s) });
         const mark = try l.node(page, .{ .width = .fixed(@round(72 * s)), .height = .fixed(@round(72 * s)) });
@@ -841,7 +841,7 @@ pub const App = struct {
         var index = shown orelse 0;
         const today = f.today();
         const pad = @round(f.theme.spacing.lg * s);
-        const line = @round(f.theme.text.body * s * 1.5);
+        const line = @round(f.theme.text_sizes.body * s * 1.5);
         var list = try w.beginList(f, @src(), rect, rows.len, &index, .{ .label = "Issues", .row_h = 76, .none_selected = shown == null });
         while (try list.next()) |row| {
             const it = app.store.issues.items[rows[row.index]];
@@ -849,7 +849,7 @@ pub const App = struct {
             // Quiet text, but full strength on the selected row's fill.
             const muted = if (row.selected) c.text else c.text_muted;
             // A hairline between cards.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = r.x + pad, .y = r.y + r.h - @max(1, @round(s)), .w = @max(0, r.w - 2 * pad), .h = @max(1, @round(s)) }, .color = c.border.fade(0.4) } });
             const top = @round(r.y + (r.h - 2 * line) / 2);
             // Right: status and priority, then due and updated.
             const right_w = @round(250 * s);
@@ -876,7 +876,7 @@ pub const App = struct {
                 // Turning late at midnight: a frame then.
                 if (it.status != .done and !late) f.redrawAt(f.nextLocalMidnight());
             } else |_| {}
-            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text.small, .color = muted });
+            try w.timeLabel(f, @src(), .{ .x = pr.x, .y = second.y, .w = pr.w, .h = line }, time.Instant.fromEpochSeconds(it.updated) catch .{ .ns = 0 }, .{ .key = it.number, .size = f.theme.text_sizes.caption, .color = muted });
 
             // Left: key and title, the description's first line.
             const lx = r.x + pad;
@@ -966,7 +966,7 @@ pub const App = struct {
         // The fields, laid out from the top of a view under the header.
         const ctl = try w.fixedContent(f, 0, h);
         // Five lines, scrolling past them.
-        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text.body * s * 1.5 * 5) + h / 2), .{});
+        const desc_content = try D.fieldContent(f, "Description", try w.fixedContent(f, 0, @round(f.theme.text_sizes.body * s * 1.5 * 5) + h / 2), .{});
         var l: L.Layout = .init(f.arena);
         const col = try l.node(.none, .{ .dir = .column, .width = .grow, .padding = .{ .left = pad, .right = pad, .bottom = pad }, .gap = gap });
         const details = try l.node(col, .{ .content = try w.labelContent(f, "Details", .{ .role = .caption, .weight = .semibold }) });
@@ -1031,7 +1031,7 @@ pub const App = struct {
         }
         // A line between the issue and its planning.
         const pl = at(&l, planning, dy);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = pl.x, .y = pl.y - @round(gap / 2), .w = rect.w - 2 * pad, .h = @max(1, @round(s)) }, .color = c.border.fade(0.5) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = pl.x, .y = pl.y - @round(gap / 2), .w = rect.w - 2 * pad, .h = @max(1, @round(s)) }, .color = c.border.fade(0.5) } });
         try w.label(f, pl, "Planning", .{ .role = .caption, .weight = .semibold });
         {
             const fld = try form.field(f, "status", .{}, at(&l, status, dy), "Status", .{});
@@ -1195,7 +1195,7 @@ pub const App = struct {
                 _ = try app.profileFields(f, .{ .x = body.x, .y = body.y, .w = body.w, .h = profileHeight(f) }, "Save Profile", false);
             }
         }
-        try w.endPreferencesDialog(f, &d);
+        try d.end();
     }
 };
 

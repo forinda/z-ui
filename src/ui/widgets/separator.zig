@@ -34,7 +34,7 @@ pub fn separator(f: *Ui.Frame, rect: Rect, opts: Options) error{OutOfMemory}!voi
         .horizontal => .{ .x = rect.x, .y = @round(rect.y + (rect.h - t) / 2), .w = rect.w, .h = t },
         .vertical => .{ .x = @round(rect.x + (rect.w - t) / 2), .y = rect.y, .w = t, .h = rect.h },
     };
-    try f.add(.{ .rect = .{ .bounds = line, .color = opts.color orelse f.theme.colors.border } });
+    try f.draw(.{ .rect = .{ .bounds = line, .color = opts.color orelse f.theme.colors.border } });
 }
 
 /// An empty node under `parent` that grows into the room left.

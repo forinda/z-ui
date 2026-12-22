@@ -107,7 +107,7 @@ const App = struct {
 
     fn build(app: *App, f: *zui.Ui.Frame) !void {
         const w = zui.widgets;
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         var buf: [64]u8 = undefined;
         const text = if (app.clicks == 0) "Hello from zui." else try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks});
@@ -118,7 +118,7 @@ const App = struct {
         const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
         const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{}) });
         const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
-        l.solve(f.content);
+        l.solve(f.client);
 
         try w.label(f, l.rect(label), text, .{});
         if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;

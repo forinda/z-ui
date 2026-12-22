@@ -114,7 +114,7 @@ pub const App = struct {
         app.asked += 1;
         app.asking = app.asked;
         app.answer_at = f.time_ms + 600;
-        f.redraw_in = @min(f.redraw_in orelse 600, 600);
+        f.redrawIn(600);
         app.question_len = @min(name.len, app.question.len);
         @memcpy(app.question[0..app.question_len], name[0..app.question_len]);
         return app.asking;
@@ -124,7 +124,7 @@ pub const App = struct {
     fn hearServer(app: *App, f: *zui.Ui.Frame) !void {
         if (app.asking == 0) return;
         if (f.time_ms < app.answer_at) {
-            f.redraw_in = @intCast(app.answer_at - f.time_ms);
+            f.redrawIn(@intCast(app.answer_at - f.time_ms));
             return;
         }
         const name = app.question[0..app.question_len];
@@ -162,7 +162,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The labels go beside the fields, in the grid's first column
         // (`label_rect`, set once it's laid out).
@@ -215,14 +215,14 @@ pub const App = struct {
             lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
         }
         const after: u16 = @intCast(1 + rows.len + 2 + links);
-        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .justify = .start } });
+        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .main_align = .start } });
         const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
         // Across both columns, the buttons at its end.
         const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = after + 2, .column_span = 2 } });
         const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         try w.formErrors(f, @src(), l.rect(summary), form, .{});
         inline for (rows, 0..) |r, k| {
@@ -466,16 +466,16 @@ test "form: Country is a combobox filtering as it's typed; Down and Enter pick, 
     defer w2.close();
     click(&w2, try find(&ui, .combobox, "Country"));
     w2.inject(.{ .text = .init("ken") });
-    w2.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .down, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqualStrings("Kenya", app.form.values.country.items);
     var w3: zui.headless.Window = try .open(gpa, 640, 520, 1);
     defer w3.close();
     click(&w3, try find(&ui, .combobox, "Country"));
-    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .end, .code = 0, .pressed = true } });
     w3.inject(.{ .text = .init("x") });
-    w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .tab, .code = 0, .pressed = true } });
     w3.advance(1000);
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("", app.form.values.country.items);
@@ -499,7 +499,7 @@ test "form: Username is checked with the server once left: a taken one says so, 
     click(&w2, try find(&ui, .text_input, "Username"));
     w2.inject(.{ .text = .init("ada") });
     try ui.run(testing.io, &w2, &app, App.build);
-    w2.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .tab, .code = 0, .pressed = true } });
     w2.advance(1000);
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(app.spinner_frames > 0);
@@ -511,10 +511,10 @@ test "form: Username is checked with the server once left: a taken one says so, 
     var w3: zui.headless.Window = try .open(gpa, 640, 560, 1);
     defer w3.close();
     click(&w3, try find(&ui, .text_input, "Username"));
-    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .end, .code = 0, .pressed = true } });
     w3.inject(.{ .text = .init("2") });
     try ui.run(testing.io, &w3, &app, App.build);
-    w3.inject(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .tab, .code = 0, .pressed = true } });
     w3.advance(1000); // past the server's 600 ms
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(find(&ui, .alert, "That username is taken.") == error.NotFound);

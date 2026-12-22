@@ -622,7 +622,7 @@ const Layout = struct {
 /// its styles, not its colors), so an edit reshapes only the paragraph
 /// it's in, and a recolor nothing.
 fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds: []const Fold) error{OutOfMemory}!Layout {
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const count = std.mem.count(u8, text, "\n") + 1;
     const hidden = try resolveFolds(f.arena, folds, count);
     var spans: std.ArrayList(FoldSpan) = .empty;
@@ -896,7 +896,7 @@ fn barWidth(f: *const Ui.Frame) f32 {
 /// A text area over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .paste = !opts.read_only });
@@ -1119,8 +1119,8 @@ const Editor = struct {
         const m = k.mods;
         const st = ed.st;
         // Several carets: Ctrl+Alt+Up/Down add one, Escape leaves one.
-        if (m.ctrl and m.alt and !m.shift and !m.super and (k.key == .up or k.key == .down)) return ed.addRow(k.key == .down);
-        if (k.key == .escape and st.more_n > 0 and !ed.f.escape_taken and !m.ctrl and !m.alt and !m.shift and !m.super) {
+        if (m.ctrl and m.alt and !m.shift and !m.super and (k.sym == .up or k.sym == .down)) return ed.addRow(k.sym == .down);
+        if (k.sym == .escape and st.more_n > 0 and !ed.f.escape_taken and !m.ctrl and !m.alt and !m.shift and !m.super) {
             st.more_n = 0;
             ed.f.escape_taken = true;
             return;
@@ -1129,7 +1129,7 @@ const Editor = struct {
         const t = ed.text.items;
         const has_sel = ed.anySelected();
         const editable = !ed.opts.read_only;
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right, .up, .down, .page_up, .page_down, .home, .end => {
                 if (st.more_n == 0) return ed.moveKey(k);
                 // Each caret moves on its own; those that meet merge.
@@ -1149,8 +1149,8 @@ const Editor = struct {
         // Kept by Up, Down, Page Up and Page Down only.
         st.goal_x = null;
         for (st.more[0..st.more_n]) |*c| c.goal_x = null;
-        switch (k.key) {
-            .backspace, .delete => if (editable) try ed.erase(k.key == .backspace, m.ctrl),
+        switch (k.sym) {
+            .backspace, .delete => if (editable) try ed.erase(k.sym == .backspace, m.ctrl),
             .enter => if (m.ctrl) {
                 ed.result.submitted = true;
             } else if (editable and try ed.insert("\n")) {
@@ -1166,7 +1166,7 @@ const Editor = struct {
             // Asked of the caller, who owns the folds.
             .bracket_left, .bracket_right => if (m.ctrl and m.shift) {
                 const l = try ed.lines();
-                try ed.toggles.append(ed.f.arena, .{ .line = l.lines[l.lineOf(.{ .at = st.caret, .up = st.upstream })].para, .fold = k.key == .bracket_left });
+                try ed.toggles.append(ed.f.arena, .{ .line = l.lines[l.lineOf(.{ .at = st.caret, .up = st.upstream })].para, .fold = k.sym == .bracket_left });
             },
             .c => if (m.ctrl and has_sel) {
                 _ = try ed.f.copy(try ed.selectedAll());
@@ -1192,9 +1192,9 @@ const Editor = struct {
         const st = ed.st;
         const goal = st.goal_x;
         st.goal_x = null; // kept by Up, Down, Page Up and Page Down only
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right => {
-                const left = k.key == .left;
+                const left = k.sym == .left;
                 if (st.caret != st.anchor and !m.shift) {
                     try ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
@@ -1209,7 +1209,7 @@ const Editor = struct {
                 st.goal_x = goal;
                 const l = try ed.lines();
                 const page: isize = @max(1, @as(isize, @intFromFloat(@floor(ed.view_h / l.line_h))));
-                const by: isize = switch (k.key) {
+                const by: isize = switch (k.sym) {
                     .up => -1,
                     .down => 1,
                     .page_up => -page,
@@ -1218,10 +1218,10 @@ const Editor = struct {
                 try ed.vertical(by, m.shift);
             },
             .home, .end => {
-                const to: Place = if (m.ctrl) .{ .at = if (k.key == .home) 0 else t.len } else blk: {
+                const to: Place = if (m.ctrl) .{ .at = if (k.sym == .home) 0 else t.len } else blk: {
                     const l = try ed.lines();
                     const line = l.lineOf(.{ .at = st.caret, .up = st.upstream });
-                    break :blk if (k.key == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
+                    break :blk if (k.sym == .home) .{ .at = l.lines[line].start } else l.lastOf(t, line);
                 };
                 try ed.moveTo(to, m.shift);
             },
@@ -1583,8 +1583,8 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .bounds = rect, .color = if (ed.opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = if (ed.opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     if (f.faces.len == 0) return;
 
@@ -1627,14 +1627,14 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const oy = inner.y - @as(f32, @floatCast(st.scroll.y));
 
     const clip: Rect = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) };
-    try f.add(.{ .push_clip = clip });
+    try f.draw(.{ .push_clip = clip });
     // No selection, and only the main caret, shows while an input method
     // composes.
     const ms: []const Mark = if (pre.len == 0) try ed.marks() else &.{};
     var sels: std.ArrayList([2]usize) = .empty;
     for (ms) |mk| if (mk.cur.caret != mk.cur.anchor) try sels.append(f.arena, .{ @min(mk.cur.caret, mk.cur.anchor), @max(mk.cur.caret, mk.cur.anchor) });
     const sel_color = if (i.focused) c.selection else c.selection_unfocused;
-    const nl_w = @round(f.theme.text.body * f.scale / 3);
+    const nl_w = @round(f.theme.text_sizes.body * f.scale / 3);
     const base = if (ed.opts.disabled) c.text_muted else c.text;
     const under = underlineAt(f);
     for (l.lines) |ln| {
@@ -1645,17 +1645,17 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         // Span backgrounds (search hits) under the selection, as editors
         // draw them.
         for (here_flats) |fl| if (fl.background) |bg| for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
-            try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
         };
         for (sels.items) |sel| if (sel[0] <= ln.end and sel[1] > ln.start) {
             const a = @max(sel[0], ln.start) - ln.start;
             const b = @min(sel[1], ln.end) - ln.start;
             if (a < b) for (try hit.selection(f.arena, ln.run, line_text, a, b)) |sp| {
-                try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
             };
             // The newline selected too: a sliver past the line's end.
             if (!ln.soft and sel[1] > ln.end and ln.end < shown.len) {
-                try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
             }
         };
         const colored = try colorsIn(f.arena, here_flats, ln.start, ln.end, base, sels.items);
@@ -1670,7 +1670,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             var pill = l.pillOf(f, ln);
             pill.x += ox;
             pill.y += oy;
-            try f.add(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
             try icon.icon(f, pill, lucide.ellipsis, .{ .size = pill.h / f.scale, .color = c.text_muted });
             if (i.hovered) if (f.pointer) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
                 f.cursor = .pointer;
@@ -1686,16 +1686,16 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         const a = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min(st.caret -| ln.start, ln.end - ln.start));
         const b = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min((st.caret + pre.len) -| ln.start, ln.end - ln.start));
         const y = oy + cy32 + l.baseline + @round(2 * f.scale) + edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
+        try f.draw(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     if (i.focused and st.blink.shown(f, ed.anySelected())) {
-        try f.add(.{ .rect = .{ .bounds = caret, .color = c.caret } });
+        try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
         };
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     ed.result.visible = try visibleOf(f.arena, l, oy, clip, .{ .at = st.caret, .n = pre.len }, cp.k);
     ed.result.visible.scroll_y = st.scroll.y;
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
@@ -1744,7 +1744,7 @@ fn piecesOf(arena: std.mem.Allocator, ln: Line, line_text: []const u8, fl: Flat)
 
 /// The primary face's underline at the body size, in whole pixels.
 fn underlineAt(f: *const Ui.Frame) measure.Underline {
-    return underlineMetrics(f, f.theme.text.body);
+    return underlineMetrics(f, f.theme.text_sizes.body);
 }
 
 /// The underline for the frame's faces at text size `size` (logical
@@ -1768,7 +1768,7 @@ pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, basel
         .none => {},
         .straight => {
             const y = baseline + u.top + t / 2;
-            try f.add(.{ .line = .{ .from = .{ .x = x0, .y = y }, .to = .{ .x = x1, .y = y }, .width = t, .color = color } });
+            try f.draw(.{ .line = .{ .from = .{ .x = x0, .y = y }, .to = .{ .x = x1, .y = y }, .width = t, .color = color } });
         },
         .wavy => {
             const mid = @min(baseline + u.top + t / 2, bottom - 1.5 * t);
@@ -1782,7 +1782,7 @@ pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, basel
                 try b.quadTo(.{ .x = (x + to) / 2, .y = if (up) mid - 2 * t else mid + 2 * t }, .{ .x = to, .y = mid });
                 x = to;
             }
-            try f.add(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = t } } });
+            try f.draw(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = t } } });
         },
     }
 }
@@ -2707,7 +2707,7 @@ test "#734: a cluster or ligature only partly concealed is a bullet whole: no gl
     const ffi = std.mem.indexOf(u8, t, "ffi").?;
     a.opts.spans = &.{ .{ .start = 2, .end = 4, .conceal = true }, .{ .start = fi + 1, .end = fi + 2, .conceal = true }, .{ .start = ffi + 2, .end = ffi + 3, .conceal = true } };
     try a.frame();
-    const bullet = (try a.f.textRun(a.f.faces, "\u{2022}", a.f.theme.text.body * a.f.scale, .ltr)).glyphs[0].glyph;
+    const bullet = (try a.f.textRun(a.f.faces, "\u{2022}", a.f.theme.text_sizes.body * a.f.scale, .ltr)).glyphs[0].glyph;
     const run = (try a.lines()).lines[0].run;
     // The b goes with its mark; the f's only inside a ligature.
     const hidden = [_]usize{ 1, 2, 3, fi + 1, ffi + 2 };

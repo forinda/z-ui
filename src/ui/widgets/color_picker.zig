@@ -209,7 +209,7 @@ fn height(f: *const Ui.Frame, opts: Options) f32 {
 /// An inline color picker over `rect` (pixels) editing `value`.
 pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Color, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     return .{ .changed = try body(f, id, rect, value, opts, false, &st.pick), .id = id };
@@ -220,7 +220,7 @@ pub fn colorPicker(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// or a press outside closes it and gives the focus back.
 pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Color, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(ButtonState, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true });
@@ -237,8 +237,8 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = name, .bounds = rect, .disabled = opts.disabled, .has_popup = true });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.control else try common.hoverFill(f, id, i), .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.control else try common.hoverFill(f, id, i), .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.xs * f.scale) + @max(1, @round(f.scale));
     try swatchFace(f, .{ .x = rect.x + pad, .y = rect.y + pad, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.h - 2 * pad) }, value.*, @max(0, radius - pad));
     if (i.focused) try common.focusRing(f, rect, radius);
@@ -266,11 +266,12 @@ pub fn colorButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     const inner_h = height(f, opts);
 
     const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
-    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |inner| {
+    if (try popup.beginPopup(f, @src(), &st.open, rect, w + pad2, inner_h + pad2, .{ .role = .dialog, .label = name })) |pop| {
+        const inner = pop.rect;
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
         if (try body(f, pid, inner, value, opts, true, &st.pick)) changed = true;
-        try popup.endPopup(f);
+        try pop.end();
     }
     f.popId();
     if (was_open and !st.open) {
@@ -348,7 +349,7 @@ fn nameOf(opts: Options) []const u8 {
 
 /// Whether Escape was pressed this frame.
 fn escaped(f: *const Ui.Frame) bool {
-    for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) return true;
+    for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) return true;
     return false;
 }
 
@@ -410,7 +411,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
     // the field takes it, inside the picker still.
     if (p.eye == null and f.input.?.focused == eyeId(pid)) f.focus(fieldId(pid));
     // Disabled: drawn dimmed, as a group at half opacity.
-    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
+    const dim: ?common.Fade = if (opts.disabled) try common.beginFade(f, rect, 0.5) else null;
     const before = value.*;
     var hsv = st.hsv;
     var a: u8 = if (opts.alpha) value.a else 255;
@@ -567,7 +568,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         const opaque_c = Color.fromHsv(hsv, 255);
         const stops = try f.arena.dupe(path.Stop, &.{ .{ .offset = 0, .color = opaque_c.fade(0) }, .{ .offset = 1, .color = opaque_c } });
         try fillRect(f, ar, .{ .linear = .{ .from = .{ .x = ar.x, .y = 0 }, .to = .{ .x = ar.x + ar.w, .y = 0 }, .gradient = .{ .stops = stops } } });
-        try f.add(.{ .border = .{ .bounds = ar, .color = c.border, .width = @max(1, @round(f.scale)) } });
+        try f.draw(.{ .border = .{ .bounds = ar, .color = c.border, .width = @max(1, @round(f.scale)) } });
         try stripThumb(f, ar, pc / 100, out, li);
         try setNode(f, alpha_node, try std.fmt.allocPrint(f.arena, "{d:.0}%", .{pc}), .{ .min = 0, .max = 100, .value = pc, .step = 1 });
     }
@@ -582,7 +583,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
         // Not by colour alone: a 2 px edge and the alert icon, as a
         // field's error shows.
         const w2 = @round(2 * f.scale);
-        try f.add(.{ .border = .{ .bounds = p.field, .color = c.invalid, .width = w2, .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.draw(.{ .border = .{ .bounds = p.field, .color = c.invalid, .width = w2, .radius = .all(f.theme.radii.md * f.scale) } });
         const sz = alert_size * f.scale;
         const ic: Rect = .{ .x = p.field.x + p.field.w - sz - @round(f.theme.spacing.sm * f.scale), .y = @round(p.field.y + (p.field.h - sz) / 2), .w = sz, .h = sz };
         try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
@@ -602,15 +603,15 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *Color, opts: Options, in_popu
                 // The thumbs' two tones: seen on any swatch.
                 const w = @max(1, @round(f.scale));
                 const rr = f.theme.radii.sm * f.scale;
-                try f.add(.{ .border = .{ .bounds = r2, .color = c.text, .width = 2 * w, .radius = .all(rr) } });
-                try f.add(.{ .border = .{ .bounds = common.grow(r2, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, rr - 2 * w)) } });
+                try f.draw(.{ .border = .{ .bounds = r2, .color = c.text, .width = 2 * w, .radius = .all(rr) } });
+                try f.draw(.{ .border = .{ .bounds = common.grow(r2, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, rr - 2 * w)) } });
             }
             if (!opts.disabled and f.interaction(id).focused) try common.focusRing(f, r2, f.theme.radii.sm * f.scale);
         }
         f.endFocusGroup();
     }
     f.endNode();
-    try common.endFade(f, dim);
+    if (dim) |d| try d.end();
     return !std.meta.eql(before, value.*);
 }
 
@@ -659,7 +660,7 @@ fn lastPointer(f: *const Ui.Frame) usize {
 /// Space), the last one.
 fn lastEventFor(f: *const Ui.Frame, id: Id, i: Interaction) usize {
     var at: usize = lastPointer(f);
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.key == .space and common.sentTo(f, n, id, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.sym == .space and common.sentTo(f, n, id, i)) {
         at = n;
     };
     return at;
@@ -668,7 +669,7 @@ fn lastEventFor(f: *const Ui.Frame, id: Id, i: Interaction) usize {
 /// The index of the last Enter sent to the field `tid`.
 fn enterAt(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
     var at: usize = 0;
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.key == .enter and common.sentTo(f, n, tid, i)) {
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and e.key.sym == .enter and common.sentTo(f, n, tid, i)) {
         at = n;
     };
     return at;
@@ -698,7 +699,7 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: 
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .right => s = onStep(s + 0.01),
             .left => s = onStep(s - 0.01),
             .up => v = onStep(v + 0.01),
@@ -709,7 +710,7 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: 
             .end => s = 1,
             else => continue,
         }
-        part = switch (e.key.key) {
+        part = switch (e.key.sym) {
             .up, .down, .page_up, .page_down => true,
             else => false,
         };
@@ -749,7 +750,7 @@ fn stripEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, now: f32, lo: 
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        const by: f32 = switch (e.key.key) {
+        const by: f32 = switch (e.key.sym) {
             .right, .up => 1,
             .left, .down => -1,
             .page_up => 10,
@@ -786,7 +787,7 @@ fn fillRect(f: *Ui.Frame, r: Rect, paint: path.Paint) error{OutOfMemory}!void {
         .{ .line = .{ .x = r.x, .y = r.y + r.h } },
         .close,
     });
-    try f.add(.{ .path = .{ .segments = seg, .paint = paint } });
+    try f.draw(.{ .path = .{ .segments = seg, .paint = paint } });
 }
 
 /// Samples of the area each way: an image this size, worked out per
@@ -807,8 +808,8 @@ fn drawArea(f: *Ui.Frame, r: Rect, hsv: Hsv) error{OutOfMemory}!void {
         }, 255);
         px[y * n + x] = 0xff000000 | @as(u32, c.r) << 16 | @as(u32, c.g) << 8 | c.b;
     };
-    try f.add(.{ .image = .{ .bounds = r, .pixel_width = n, .pixel_height = n, .pixels = px } });
-    try f.add(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)) } });
+    try f.draw(.{ .image = .{ .bounds = r, .pixel_width = n, .pixel_height = n, .pixels = px } });
+    try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)) } });
 }
 
 const hue_stops = blk: {
@@ -820,7 +821,7 @@ const hue_stops = blk: {
 
 fn drawHue(f: *Ui.Frame, r: Rect) error{OutOfMemory}!void {
     try fillRect(f, r, .{ .linear = .{ .from = .{ .x = r.x, .y = 0 }, .to = .{ .x = r.x + r.w, .y = 0 }, .gradient = .{ .stops = &hue_stops } } });
-    try f.add(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)) } });
+    try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)) } });
 }
 
 /// A thumb: `fill` inside a ring in the text color with one in the
@@ -830,11 +831,11 @@ fn thumb(f: *Ui.Frame, r: Rect, fill: Color, radius: f32, i: Interaction) error{
     const c = f.theme.colors;
     const w = @max(1, @round(f.scale));
     const focused = i.focused;
-    try f.add(.{ .rect = .{ .bounds = r, .color = fill, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = r, .color = fill, .radius = .all(radius) } });
     // Under the pointer or held, the outer ring in the accent (a
     // slider's thumb changes the same way).
-    try f.add(.{ .border = .{ .bounds = r, .color = if (i.hovered or i.active) c.accent else c.text, .width = 2 * w, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = common.grow(r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+    try f.draw(.{ .border = .{ .bounds = r, .color = if (i.hovered or i.active) c.accent else c.text, .width = 2 * w, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = common.grow(r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
     if (focused) try common.focusRing(f, r, radius);
 }
 
@@ -860,17 +861,17 @@ const checker_px = blk: {
 
 fn checker(f: *Ui.Frame, r: Rect) error{OutOfMemory}!void {
     const cell = @round(6 * f.scale);
-    try f.add(.{ .push_clip = r });
-    try f.add(.{ .image = .{ .bounds = .{ .x = r.x, .y = r.y, .w = cell * checker_cols, .h = cell * checker_rows }, .pixel_width = checker_cols, .pixel_height = checker_rows, .pixels = &checker_px, .filter = .nearest } });
-    try f.add(.pop_clip);
+    try f.draw(.{ .push_clip = r });
+    try f.draw(.{ .image = .{ .bounds = .{ .x = r.x, .y = r.y, .w = cell * checker_cols, .h = cell * checker_rows }, .pixel_width = checker_cols, .pixel_height = checker_rows, .pixels = &checker_px, .filter = .nearest } });
+    try f.draw(.pop_clip);
 }
 
 /// A color shown over the checkerboard (it may be see-through), with a
 /// border.
 fn swatchFace(f: *Ui.Frame, r: Rect, c: Color, radius: f32) error{OutOfMemory}!void {
     if (c.a < 255) try checker(f, r);
-    try f.add(.{ .rect = .{ .bounds = r, .color = c, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = r, .color = c, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
 }
 
 /// The color `text` writes: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`

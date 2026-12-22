@@ -68,14 +68,14 @@ pub fn progress(f: *Ui.Frame, rect: Rect, fraction: ?f32, opts: ProgressOptions)
             if (shown) f.redraw = true;
         }
         const block = rect.w / 5;
-        try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
-        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + (rect.w - block) * at_t, .y = rect.y, .w = block, .h = rect.h }, .color = c.accent, .radius = radius } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x + (rect.w - block) * at_t, .y = rect.y, .w = block, .h = rect.h }, .color = c.accent, .radius = radius } });
         return;
     };
     const v = clamp(t);
     try describeValue(f, rect, v, opts);
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w * v, .h = rect.h }, .color = c.accent, .radius = radius } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = radius } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w * v, .h = rect.h }, .color = c.accent, .radius = radius } });
 }
 
 /// A ring filled clockwise from the top to `fraction` (0 to 1; outside
@@ -99,7 +99,7 @@ pub fn progressRing(f: *Ui.Frame, rect: Rect, fraction: f32, opts: ProgressOptio
 /// `rect` (at most 64 logical pixels, as libadwaita's). An arc that
 /// grows, shrinks and turns over a faint track, in the text color: the
 /// motion of libadwaita's `AdwSpinner`. While on screen it asks for a
-/// frame on a 33 ms grid (`Frame.redraw_in`), about 30 a second, the
+/// frame on a 33 ms grid (`Frame.redrawIn`), about 30 a second, the
 /// same for every spinner. Under reduced motion it's a still hourglass,
 /// as GTK 4's `GtkSpinner`. Its node is a busy `progressbar` with no
 /// range, as GTK's, its value `opts.value_text`, and `opts.busy` is
@@ -115,7 +115,7 @@ pub fn spinner(f: *Ui.Frame, rect: Rect, opts: ProgressOptions) error{OutOfMemor
     if (f.reduceMotion()) {
         // GTK's sand-watch.svg (CC0, Jakub Steiner), drawn in a 16 px box.
         const s = 2 * r / 16;
-        return f.add(.{ .path = .{
+        return f.draw(.{ .path = .{
             .segments = &hourglass,
             .paint = .{ .solid = ink },
             .stroke = .{ .width = 2, .join = .round, .cap = .round },
@@ -124,7 +124,7 @@ pub fn spinner(f: *Ui.Frame, rect: Rect, opts: ProgressOptions) error{OutOfMemor
     }
     if (shown) {
         const left: u32 = @intCast(step_ms - @mod(f.time_ms, step_ms));
-        f.redraw_in = @min(f.redraw_in orelse left, left);
+        f.redrawIn(left);
     }
     const width = r / 4; // AdwSpinner: 2 px for 16 px
     const ring = r - width / 2;
@@ -200,7 +200,7 @@ fn center(rect: Rect) DrawList.Point {
 fn circle(f: *Ui.Frame, mid: DrawList.Point, r: f32, width: f32, color: @import("../render/color.zig").Color) error{OutOfMemory}!void {
     var b: path.Builder = .init(f.arena);
     try b.ellipse(mid, r, r);
-    try f.add(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = width } } });
+    try f.draw(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = width } } });
 }
 
 /// An arc clockwise on screen from angle `from` to `to` (radians, 0 at
@@ -209,7 +209,7 @@ fn arc(f: *Ui.Frame, mid: DrawList.Point, r: f32, from: f32, to: f32, width: f32
     var b: path.Builder = .init(f.arena);
     try b.moveTo(.{ .x = mid.x + r * @cos(from), .y = mid.y + r * @sin(from) });
     try b.arcTo(r, r, 0, to - from > std.math.pi, true, .{ .x = mid.x + r * @cos(to), .y = mid.y + r * @sin(to) });
-    try f.add(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = width, .cap = .round } } });
+    try f.draw(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = width, .cap = .round } } });
 }
 
 fn clamp(v: f32) f32 {
@@ -357,10 +357,10 @@ test "spinners and bars off the screen or clipped away ask for no frames; nor on
     var f = try t.frame(200, 100, 1);
     try spinner(&f, .{ .x = 300, .y = 10, .w = 32, .h = 32 }, .{});
     try progress(&f, .{ .x = 10, .y = -50, .w = 100, .h = 8 }, null, .{});
-    try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 50 } });
+    try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 50 } });
     try spinner(&f, .{ .x = 60, .y = 10, .w = 32, .h = 32 }, .{});
     try progress(&f, .{ .x = 60, .y = 10, .w = 100, .h = 8 }, null, .{});
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try spinner(&f, .{ .x = 10, .y = 10, .w = 0, .h = 32 }, .{});
     try testing.expect(!f.redraw and f.redraw_in == null);
     // Shown, then not built.
@@ -485,9 +485,9 @@ test "#499: a spinner in the clip and in the window, but not where they meet, as
     try t.init();
     defer t.deinit();
     var f = try t.frame(200, 100, 1);
-    try f.add(.{ .push_clip = .{ .x = -40, .y = 0, .w = 30, .h = 50 } });
+    try f.draw(.{ .push_clip = .{ .x = -40, .y = 0, .w = 30, .h = 50 } });
     try spinner(&f, .{ .x = -40, .y = 10, .w = 60, .h = 32 }, .{});
     try progress(&f, .{ .x = -40, .y = 10, .w = 60, .h = 8 }, null, .{});
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try testing.expect(!f.redraw and f.redraw_in == null);
 }

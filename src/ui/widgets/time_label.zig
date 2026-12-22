@@ -302,9 +302,9 @@ test "#586: a label scrolled or clipped out of view asks no frame" {
     defer t.deinit();
     t.ui.wall = noon;
     var f = try t.frame(400, 300, 1);
-    try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 400, .h = 5 } });
+    try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 400, .h = 5 } });
     try timeLabel(&f, @src(), box, .{ .ns = noon.ns - 5 * min_ns }, .{});
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try timeLabel(&f, @src(), .{ .x = 10, .y = 400, .w = 100, .h = 20 }, .{ .ns = noon.ns - 5 * min_ns }, .{});
     try f.end();
     try testing.expectEqual(null, f.redraw_at);

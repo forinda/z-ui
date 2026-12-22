@@ -51,7 +51,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The window: a padded column over the status bar. In it, a
         // title, the field and the Add button on a row, then a row per
@@ -70,9 +70,9 @@ pub const App = struct {
         const list = try l.node(body, .{ .dir = .column, .width = .grow, .height = shrinks, .gap = gap });
         const rows = try f.arena.alloc(L.Node, app.items.items.len);
         for (rows) |*row| row.* = try l.node(list, .{ .width = .grow, .height = .fixed(h) });
-        const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
+        const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         try w.label(f, l.rect(heading), "Tasks", .{ .role = .title });
 
@@ -155,7 +155,7 @@ test "todo: type, add with Enter and the button, check one off" {
     defer w2.close();
     click(&w2, field);
     w2.inject(.{ .text = .init("Buy milk") });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(1, app.items.items.len);
     try testing.expectEqualStrings("Buy milk", app.items.items[0].text);
@@ -209,7 +209,7 @@ test "todo: the title, then the field taking the row less Add, the items going d
         const status = find(&ui, .status, "").?.bounds;
         try testing.expectEqual(zui.DrawList.Rect{ .x = pad, .y = top, .w = width - 2 * pad - gap - add.w, .h = field.h }, field);
         try testing.expectEqual(zui.DrawList.Rect{ .x = width - pad - add.w, .y = top, .w = 80 * size.scale, .h = field.h }, add);
-        try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = height - status.h, .w = width, .h = @round(zui.Theme.dark.text.small * size.scale * 2) }, status);
+        try testing.expectEqual(zui.DrawList.Rect{ .x = 0, .y = height - status.h, .w = width, .h = @round(zui.Theme.dark.text_sizes.caption * size.scale * 2) }, status);
         // The items: one under the other, the first a padding below the
         // field, the last above the status bar (the rest cut).
         var y = field.y + field.h + pad;

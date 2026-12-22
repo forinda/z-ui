@@ -370,7 +370,7 @@ test "Escape cancels a drag, and is taken (no dialog closes with it)" {
     _ = try frame(&ui, &text, &got);
     ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 10 } });
     _ = try frame(&ui, &text, &got);
-    ui.addEvent(.{ .key = .{ .key = .escape, .code = 1, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .escape, .code = 1, .pressed = true } });
     const cancelled = try frame(&ui, &text, &got);
     try testing.expect(!cancelled.dragging);
     try testing.expect(cancelled.escape_taken);
@@ -558,7 +558,7 @@ test "a release over the target then Escape, in one batch: it drops; Escape firs
     var got: std.ArrayList(u8) = .empty;
     defer got.deinit(testing.allocator);
     const text = [_][]const u8{"text/plain"};
-    const escape: Event = .{ .key = .{ .key = .escape, .code = 1, .pressed = true } };
+    const escape: Event = .{ .key = .{ .sym = .escape, .code = 1, .pressed = true } };
     for ([_]bool{ true, false }) |release_first| {
         got.clearRetainingCapacity();
         _ = try frame(&ui, &text, &got);

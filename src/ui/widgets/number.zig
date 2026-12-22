@@ -66,7 +66,7 @@ const State = struct {
 /// shows while the field isn't being edited, unclamped.
 pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *f64, opts: Options) !bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const before = value.*;
@@ -131,7 +131,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         // Not by colour alone: a 2 px edge and the alert icon, as a
         // field's error shows.
         const c = f.theme.colors;
-        try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.draw(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
         const sz = alert_size * f.scale;
         const ic: Rect = .{ .x = rect.x + rect.w - sz - @round(f.theme.spacing.sm * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
         try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
@@ -144,7 +144,7 @@ pub fn numberField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 fn firstEdit(f: *const Ui.Frame, tid: Id, i: Interaction) usize {
     for (f.events, 0..) |e, n| switch (e) {
         .text, .preedit, .paste => if (common.sentTo(f, n, tid, i)) return n,
-        .key => |k| if (k.pressed and k.key != .up and k.key != .down and k.key != .tab and common.sentTo(f, n, tid, i)) return n,
+        .key => |k| if (k.pressed and k.sym != .up and k.sym != .down and k.sym != .tab and common.sentTo(f, n, tid, i)) return n,
         else => {},
     };
     return f.events.len;
@@ -161,9 +161,9 @@ fn stepAll(f: *const Ui.Frame, st: *State, tid: Id, i: Interaction, value: *f64,
         var dir: f64 = 0;
         switch (e) {
             .key => |k| if (k.pressed and !k.mods.ctrl and !k.mods.alt and !k.mods.super and common.sentTo(f, n, tid, i)) {
-                if (k.key == .tab) away = true;
-                if (k.key == .up) dir = 1;
-                if (k.key == .down) dir = -1;
+                if (k.sym == .tab) away = true;
+                if (k.sym == .up) dir = 1;
+                if (k.sym == .down) dir = -1;
             },
             .pointer_button => |b| if (b.pressed and b.button == .left and n < f.targets.len and f.targets[n] != tid) {
                 away = true;
