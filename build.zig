@@ -125,6 +125,8 @@ pub fn build(b: *std.Build) void {
         .{ "zon_missing_msg", "enum compile_errors.App.Msg has no member named 'nope'" },
         .{ "zon_bad_bind", "enum builder.screen.Bound(compile_errors.App,bool) has no member named 'count'" },
         .{ "zon_unfilled_slot", "builder: slot list has no function in show's slots" },
+        .{ "pdf_view_bind_type", "a PDF view binds a ?widgets.pdf_view.PdfView field; on is bool" },
+        .{ "zon_unknown_asset", "has no member named 'nope'" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();

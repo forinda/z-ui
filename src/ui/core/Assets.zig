@@ -67,6 +67,8 @@ group: Io.Group = .init,
 kept: usize = 0,
 /// The last frame that asked (`get`).
 serial: u64 = 0,
+/// The id the last media landed was given (`Media.id`).
+last_id: u64 = 0,
 
 const Source = union(enum) {
     /// The app's: outlives the asset.
@@ -215,8 +217,8 @@ fn dropJob(a: *Assets, j: *Job) void {
 
 /// Asset `name` for the frame numbered `serial` at `now_ms`: started
 /// loading if it isn't, checked for changes if a file.
-/// What it gives stays as it is until the frame ends: a reload landing
-/// meanwhile waits for the next frame (`poll`).
+/// What it gives stays as it is until the frame ends: a load or reload
+/// landing meanwhile waits for the next frame (`poll`).
 pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
     a.serial = serial;
     _ = a.take(serial);
@@ -353,7 +355,9 @@ fn take(a: *Assets, frame: ?u64) bool {
         var k: usize = 0;
         while (k < a.jobs.items.len and n < landed.len) {
             const j = a.jobs.items[k];
-            const held = if (frame) |fr| if (j.entry) |e| e.media != null and e.used == fr else false else false;
+            // Asked already in this frame: it keeps that answer (layout
+            // and drawing see the same), landing in the next.
+            const held = if (frame) |fr| if (j.entry) |e| e.used == fr else false else false;
             if (j.done and !held) {
                 landed[n] = a.jobs.swapRemove(k);
                 n += 1;
@@ -384,7 +388,9 @@ fn land(a: *Assets, j: *Job) void {
         return a.dropJob(j);
     }
     a.dropMedia(e);
+    a.last_id += 1;
     e.media = m;
+    e.media.?.id = a.last_id;
     e.failed = null;
     e.cost = cost;
     e.stamp = j.stamp;
