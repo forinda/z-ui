@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT
+
+//! `zui.Assets` (#880, kept by `Ui`, `Frame.asset`): media by name,
+//! decoded once (`media.load`) and shared by every frame and window
+//! while they're drawn. Sources are bytes the app has (`addBytes`) or a
+//! file (`addFile`); both are decoded off the frame thread on `run`'s
+//! `Io`, as `Net`'s requests run, and land in a later frame. No frame
+//! waits on disk: a file is opened non-blocking and only a regular file
+//! is read (`files.read`), its size checked against the budget.
+//!
+//! Kept within `budget` bytes, decoded sizes counted: past it, the least
+//! recently drawn not drawn this frame are dropped, and loaded again
+//! when asked; one bigger than all of it is refused. A file asset is
+//! checked for changes (its size and mtime) when asked, at most every
+//! `recheck_ms`; changed, it loads again, the old media shown until the
+//! new is ready.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const load = @import("../media/load.zig");
+const files = @import("../platform/wayland/files.zig");
+const Waker = @import("wake.zig");
+const log = std.log.scoped(.core);
+
+const Assets = @This();
+
+pub const Media = load.Media;
+
+/// Why an asset isn't there.
+pub const Error = load.Error || error{
+    /// No asset by that name (`addBytes`, `addFile`).
+    UnknownAsset,
+    /// The file is missing, or not a regular file (a directory, a FIFO,
+    /// a device), or couldn't be read.
+    Unreadable,
+};
+
+/// What `Frame.asset` gives.
+pub const Asset = union(enum) {
+    /// Being decoded; a frame is built when it lands.
+    loading,
+    /// Ready; valid until the frame ends.
+    ready: *const Media,
+    failed: Error,
+};
+
+gpa: std.mem.Allocator,
+/// What jobs run on: `run`'s, unless the app set one. Null: decoded on
+/// the frame's thread, as it's asked (outside `run`).
+io: ?Io = null,
+/// Woken when a job lands (`Ui.waker`).
+waker: ?*Waker = null,
+/// Decoded bytes kept at most.
+budget: usize = 64 << 20,
+/// A file asset's size and mtime looked at no more often than this.
+recheck_ms: u64 = 1000,
+/// What every load is given (`media.load`).
+opts: load.Options = .{},
+entries: std.StringArrayHashMapUnmanaged(*Entry) = .empty,
+/// Jobs in flight and landed, guarded by `mutex`.
+jobs: std.ArrayList(*Job) = .empty,
+mutex: Io.Mutex = .init,
+group: Io.Group = .init,
+/// Decoded bytes kept now.
+kept: usize = 0,
+
+const Source = union(enum) {
+    /// The app's: outlives the asset.
+    bytes: []const u8,
+    /// Owned.
+    path: [:0]const u8,
+};
+
+const Stamp = struct { size: u64, mtime: i96 };
+
+const Entry = struct {
+    name: []const u8,
+    source: Source,
+    media: ?Media = null,
+    failed: ?Error = null,
+    cost: usize = 0,
+    /// The frame (`Frame.serial`) that last asked.
+    used: u64 = 0,
+    job: ?*Job = null,
+    /// The file as last loaded, and when it was last looked at.
+    stamp: ?Stamp = null,
+    checked_ms: ?u64 = null,
+};
+
+const Job = struct {
+    /// Null once the asset it was for went (`remove`, a newer job).
+    entry: ?*Entry,
+    source: Source,
+    result: Error!Media = error.UnknownAsset,
+    stamp: ?Stamp = null,
+    done: bool = false,
+};
+
+pub fn init(gpa: std.mem.Allocator) Assets {
+    return .{ .gpa = gpa };
+}
+
+/// Waits for jobs in flight, then frees every asset.
+pub fn deinit(a: *Assets) void {
+    a.release();
+    for (a.jobs.items) |j| a.dropJob(j);
+    a.jobs.deinit(a.gpa);
+    for (a.entries.values()) |e| a.freeEntry(e);
+    a.entries.deinit(a.gpa);
+    a.* = undefined;
+}
+
+/// Waits for the jobs on `io` and lets it go: `run` does as it returns,
+/// if it gave `io`. Their answers land on the next `io`, or now when
+/// done.
+pub fn release(a: *Assets) void {
+    const io = a.io orelse return;
+    a.group.await(io) catch {};
+    a.io = null;
+}
+
+/// Adds `bytes` (borrowed: they outlive the asset) as asset `name`,
+/// replacing one by that name.
+pub fn addBytes(a: *Assets, name: []const u8, bytes: []const u8) error{OutOfMemory}!void {
+    try a.add(name, .{ .bytes = bytes });
+}
+
+/// Adds the file at `path` (copied) as asset `name`, replacing one by
+/// that name.
+pub fn addFile(a: *Assets, name: []const u8, path: []const u8) error{OutOfMemory}!void {
+    const p = try a.gpa.dupeSentinel(u8, path, 0);
+    errdefer a.gpa.free(p);
+    try a.add(name, .{ .path = p });
+}
+
+fn add(a: *Assets, name: []const u8, source: Source) error{OutOfMemory}!void {
+    try a.entries.ensureUnusedCapacity(a.gpa, 1);
+    const e = try a.gpa.create(Entry);
+    errdefer a.gpa.destroy(e);
+    const owned = try a.gpa.dupe(u8, name);
+    e.* = .{ .name = owned, .source = source };
+    a.remove(name);
+    a.entries.putAssumeCapacity(owned, e);
+}
+
+/// Forgets asset `name` and frees it (a job in flight for it is dropped
+/// when it lands).
+pub fn remove(a: *Assets, name: []const u8) void {
+    const kv = a.entries.fetchSwapRemove(name) orelse return;
+    a.freeEntry(kv.value);
+}
+
+fn freeEntry(a: *Assets, e: *Entry) void {
+    if (e.job) |j| a.orphan(j);
+    a.dropMedia(e);
+    if (e.source == .path) a.gpa.free(e.source.path);
+    a.gpa.free(e.name);
+    a.gpa.destroy(e);
+}
+
+fn dropMedia(a: *Assets, e: *Entry) void {
+    if (e.media) |*m| m.deinit(a.gpa);
+    e.media = null;
+    a.kept -= e.cost;
+    e.cost = 0;
+}
+
+/// A job's asset is gone: its answer, when it lands, is freed.
+fn orphan(a: *Assets, j: *Job) void {
+    if (a.io) |io| a.mutex.lockUncancelable(io);
+    defer if (a.io) |io| a.mutex.unlock(io);
+    j.entry = null;
+}
+
+fn dropJob(a: *Assets, j: *Job) void {
+    if (j.result) |*m| {
+        var mm = m.*;
+        mm.deinit(a.gpa);
+    } else |_| {}
+    if (j.source == .path) a.gpa.free(j.source.path);
+    a.gpa.destroy(j);
+}
+
+/// Asset `name` for the frame numbered `serial` at `now_ms`: started
+/// loading if it isn't, checked for changes if a file.
+pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
+    _ = a.poll();
+    const e = a.entries.get(name) orelse return .{ .failed = error.UnknownAsset };
+    e.used = serial;
+    if (e.job == null and e.source == .path and (e.media != null or e.failed != null)) a.recheck(e, now_ms);
+    if (e.media == null and e.failed == null and e.job == null) {
+        e.checked_ms = now_ms; // read now: looked at again from here
+        a.start(e) catch |err| {
+            e.failed = err;
+        };
+    }
+    if (e.job != null and a.io == null) _ = a.poll(); // decoded here: landed already
+    if (e.media) |*m| return .{ .ready = m };
+    if (e.job != null) return .loading;
+    return .{ .failed = e.failed orelse error.UnknownAsset };
+}
+
+/// A file asset looked at again: changed on disk, it loads again.
+fn recheck(a: *Assets, e: *Entry, now_ms: u64) void {
+    if (e.checked_ms) |t| if (now_ms -| t < a.recheck_ms) return;
+    e.checked_ms = now_ms;
+    const now = stampOf(e.source.path);
+    if (std.meta.eql(now, e.stamp)) return;
+    a.start(e) catch {};
+}
+
+/// The file's size and mtime; null when it can't be looked at.
+fn stampOf(path: [:0]const u8) ?Stamp {
+    if (builtin.os.tag != .linux) return null;
+    const linux = std.os.linux;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .SIZE = true, .MTIME = true }, &st)) != .SUCCESS) return null;
+    return .{ .size = st.size, .mtime = @as(i96, st.mtime.sec) * std.time.ns_per_s + st.mtime.nsec };
+}
+
+fn start(a: *Assets, e: *Entry) error{OutOfMemory}!void {
+    const j = try a.gpa.create(Job);
+    errdefer a.gpa.destroy(j);
+    const source: Source = switch (e.source) {
+        .bytes => |b| .{ .bytes = b },
+        .path => |p| .{ .path = try a.gpa.dupeSentinel(u8, p, 0) },
+    };
+    errdefer if (source == .path) a.gpa.free(source.path);
+    j.* = .{ .entry = e, .source = source };
+    const io = a.io orelse {
+        try a.jobs.append(a.gpa, j);
+        e.job = j;
+        a.work(j);
+        return;
+    };
+    a.mutex.lockUncancelable(io);
+    defer a.mutex.unlock(io);
+    try a.jobs.append(a.gpa, j);
+    a.group.concurrent(io, task, .{ a, j }) catch {
+        _ = a.jobs.pop();
+        log.info("asset {s}: no thread to load it on", .{e.name});
+        return error.OutOfMemory;
+    };
+    e.job = j;
+}
+
+fn task(a: *Assets, j: *Job) void {
+    a.work(j);
+    if (a.waker) |w| w.wake();
+}
+
+/// Reads and decodes a job's source; never on the frame thread with an
+/// `io`.
+fn work(a: *Assets, j: *Job) void {
+    const result: Error!Media = switch (j.source) {
+        .bytes => |b| load.load(a.gpa, b, a.opts),
+        .path => |p| blk: {
+            j.stamp = stampOf(p);
+            const max: usize = @intCast(@min(a.opts.max_bytes, std.math.maxInt(usize) - 1));
+            const bytes = (files.read(a.gpa, p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
+            defer a.gpa.free(bytes);
+            if (bytes.len > max) break :blk error.TooLarge;
+            // A PDF keeps its own copy: the bytes go when this ends.
+            var o = a.opts;
+            o.borrow = false;
+            break :blk load.load(a.gpa, bytes, o);
+        },
+    };
+    if (a.io) |io| a.mutex.lockUncancelable(io);
+    defer if (a.io) |io| a.mutex.unlock(io);
+    j.result = result;
+    j.done = true;
+}
+
+/// Takes the jobs that landed into their assets, keeping within the
+/// budget; whether any did (a frame is built for them).
+pub fn poll(a: *Assets) bool {
+    var landed: [16]*Job = undefined;
+    var n: usize = 0;
+    {
+        if (a.io) |io| a.mutex.lockUncancelable(io);
+        defer if (a.io) |io| a.mutex.unlock(io);
+        var k: usize = 0;
+        while (k < a.jobs.items.len and n < landed.len) {
+            if (a.jobs.items[k].done) {
+                landed[n] = a.jobs.swapRemove(k);
+                n += 1;
+            } else k += 1;
+        }
+    }
+    for (landed[0..n]) |j| a.land(j);
+    return n > 0;
+}
+
+fn land(a: *Assets, j: *Job) void {
+    const e = j.entry orelse return a.dropJob(j);
+    e.job = null;
+    const m = j.result catch |err| {
+        // A reload that failed keeps what it had; the file as it was
+        // then isn't tried again until it changes.
+        if (e.media == null) e.failed = err;
+        e.stamp = j.stamp;
+        log.info("asset {s}: {t}", .{ e.name, err });
+        return a.dropJob(j);
+    };
+    j.result = error.UnknownAsset; // taken
+    const cost = costOf(&m, j.source);
+    if (cost > a.budget) {
+        var mm = m;
+        mm.deinit(a.gpa);
+        if (e.media == null) e.failed = error.TooLarge;
+        return a.dropJob(j);
+    }
+    a.dropMedia(e);
+    e.media = m;
+    e.failed = null;
+    e.cost = cost;
+    e.stamp = j.stamp;
+    a.kept += cost;
+    a.dropJob(j);
+    a.evict(e.used);
+}
+
+/// What `m` holds in memory, near enough: pixels exactly, an SVG or PDF
+/// by its source's size.
+// ponytail: vector and document costs are their bytes, not their arenas.
+fn costOf(m: *const Media, source: Source) usize {
+    return switch (m.value) {
+        .image => |i| i.pixels.len * 4,
+        .animation => |an| blk: {
+            var c: usize = 0;
+            for (an.frames) |f| c += f.pixels.len * 4;
+            break :blk c;
+        },
+        .vector, .document => switch (source) {
+            .bytes => |b| b.len,
+            .path => 4096,
+        },
+    };
+}
+
+/// Drops the least recently drawn until the budget holds, never one
+/// drawn in frame `serial`.
+fn evict(a: *Assets, serial: u64) void {
+    while (a.kept > a.budget) {
+        var oldest: ?*Entry = null;
+        for (a.entries.values()) |e| if (e.media != null and e.used < serial) {
+            if (oldest == null or e.used < oldest.?.used) oldest = e;
+        };
+        const e = oldest orelse return;
+        a.dropMedia(e);
+    }
+}
+
+/// Waits until no job is running (a headless window's stepped clock:
+/// what started lands in its next turn).
+pub fn settle(a: *Assets) void {
+    const io = a.io orelse return;
+    while (true) {
+        {
+            a.mutex.lockUncancelable(io);
+            defer a.mutex.unlock(io);
+            for (a.jobs.items) |j| {
+                if (!j.done) break;
+            } else return;
+        }
+        io.sleep(.fromMilliseconds(1), .awake) catch return;
+    }
+}
+
+/// Whether jobs are in flight.
+pub fn busy(a: *Assets) bool {
+    const io = a.io orelse return false;
+    a.mutex.lockUncancelable(io);
+    defer a.mutex.unlock(io);
+    return a.jobs.items.len > 0;
+}
+
+const testing = std.testing;
+const png_bytes = @embedFile("../media/testdata/bmp/bgr24.png");
+const other_png = @embedFile("../media/testdata/ico/bmp16.png"); // 16 × 16, beside 13 × 7
+
+/// A scratch directory and paths in it, as the tests run (from the
+/// project's root).
+const Scratch = struct {
+    tmp: testing.TmpDir,
+    buf: [256]u8 = undefined,
+
+    fn init() Scratch {
+        return .{ .tmp = testing.tmpDir(.{}) };
+    }
+
+    fn path(s: *Scratch, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(&s.buf, ".zig-cache/tmp/{s}/{s}", .{ s.tmp.sub_path, name }) catch unreachable;
+    }
+
+    fn write(s: *Scratch, name: []const u8, data: []const u8) !void {
+        try s.tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = data });
+    }
+};
+
+/// Records what each frame of each window saw of asset "pic".
+const Watcher = struct {
+    seen: [16]std.meta.Tag(Asset) = undefined,
+    windows: [16]u32 = undefined,
+    sizes: [16]f32 = undefined,
+    n: usize = 0,
+
+    fn build(w: *Watcher, f: *Ui.Frame) !void {
+        const a = f.asset("pic");
+        if (w.n < w.seen.len) {
+            w.seen[w.n] = a;
+            w.windows[w.n] = @backingInt(f.window_id);
+            w.sizes[w.n] = if (a == .ready) a.ready.size().w else 0;
+            w.n += 1;
+        }
+    }
+};
+
+const Ui = @import("Ui.zig");
+const Headless = @import("../platform/headless/Window.zig");
+
+test "#880: a file asset loads off the frame thread: the first frame sees it loading, a later one built when it lands sees it ready" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try ui.assets.addFile("pic", sc.path("pic.png"));
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    var app: Watcher = .{};
+    try ui.run(testing.io, &w, &app, Watcher.build);
+    try testing.expect(app.n >= 2);
+    try testing.expectEqual(.loading, app.seen[0]);
+    try testing.expectEqual(.ready, app.seen[app.n - 1]);
+    const want = try @import("../media/png.zig").decode(testing.allocator, png_bytes, .{});
+    defer want.deinit(testing.allocator);
+    try testing.expectEqual(@as(f32, @floatFromInt(want.width)), app.sizes[app.n - 1]);
+}
+
+test "#880: a missing file, a directory, a FIFO and one over the budget fail without blocking; an unknown name too" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    try sc.tmp.dir.createDir(testing.io, "dir", .default_dir);
+    const fifo = try testing.allocator.dupeSentinel(u8, sc.path("fifo"), 0);
+    defer testing.allocator.free(fifo);
+    try testing.expectEqual(.SUCCESS, std.os.linux.errno(std.os.linux.mknodat(std.os.linux.AT.FDCWD, fifo, std.os.linux.S.IFIFO | 0o600, 0)));
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.io = testing.io;
+    try a.addFile("missing", sc.path("nothing.png"));
+    try a.addFile("dir", sc.path("dir"));
+    try a.addFile("fifo", fifo);
+    try a.addFile("huge", sc.path("pic.png"));
+    for ([_][]const u8{ "missing", "dir", "fifo" }) |n| try testing.expectEqual(.loading, a.get(n, 1, 0));
+    a.opts.max_bytes = 16;
+    try testing.expectEqual(.loading, a.get("huge", 1, 0));
+    a.settle();
+    for ([_][]const u8{ "missing", "dir", "fifo" }) |n| try testing.expectEqual(Asset{ .failed = error.Unreadable }, a.get(n, 2, 0));
+    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("huge", 2, 0));
+    try testing.expectEqual(Asset{ .failed = error.UnknownAsset }, a.get("nope", 2, 0));
+}
+
+test "#880: two windows share one asset, loaded once" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try ui.assets.addBytes("pic", png_bytes);
+    var w: Headless = try .open(testing.allocator, 100, 100, 1);
+    defer w.close();
+    var app: Watcher = .{};
+    _ = try ui.openWindow(.{ .title = "Second", .width = 100, .height = 100 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, Watcher.build);
+    var ready = [2]bool{ false, false };
+    for (app.seen[0..app.n], app.windows[0..app.n]) |s, id| if (s == .ready) {
+        ready[@min(id, 1)] = true;
+    };
+    try testing.expect(ready[0] and ready[1]);
+    try testing.expectEqual(1, ui.assets.entries.count());
+}
+
+test "#880: past the budget the least recently drawn goes, never one drawn this frame; asked again, it loads again; one bigger than it all is refused" {
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit(); // no io: decoded as asked
+    for ([_][]const u8{ "a", "b", "c" }) |n| try a.addBytes(n, png_bytes);
+    try testing.expect(a.get("a", 1, 0) == .ready);
+    const one = a.kept;
+    a.budget = 2 * one;
+    try testing.expect(a.get("b", 2, 0) == .ready);
+    try testing.expect(a.get("c", 3, 0) == .ready); // "a" goes
+    try testing.expectEqual(null, a.entries.get("a").?.media);
+    try testing.expect(a.entries.get("b").?.media != null);
+    try testing.expectEqual(2 * one, a.kept);
+    try testing.expect(a.get("a", 4, 0) == .ready); // back; "b" goes
+    try testing.expectEqual(null, a.entries.get("b").?.media);
+    // Two asked in one frame, only one fits: neither goes while drawn.
+    a.budget = one;
+    try testing.expect(a.get("b", 5, 0) == .ready);
+    try testing.expect(a.get("c", 5, 0) == .ready);
+    try testing.expect(a.entries.get("b").?.media != null and a.entries.get("c").?.media != null);
+    a.budget = one - 1;
+    try a.addBytes("big", png_bytes);
+    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("big", 6, 0));
+}
+
+test "#880: a file changed on disk loads again once rechecked; one now broken keeps the old media" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.recheck_ms = 100;
+    try a.addFile("pic", sc.path("pic.png"));
+    const first = a.get("pic", 1, 0).ready.size();
+    try sc.write("pic.png", other_png);
+    try testing.expectEqual(first, a.get("pic", 2, 50).ready.size()); // not looked at yet
+    const second = a.get("pic", 3, 200).ready.size();
+    try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, first);
+    try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, second);
+    try sc.write("pic.png", "not a picture at all, and longer");
+    try testing.expectEqual(second, a.get("pic", 4, 400).ready.size()); // the old kept
+    a.remove("pic");
+    try testing.expectEqual(Asset{ .failed = error.UnknownAsset }, a.get("pic", 5, 500));
+}
