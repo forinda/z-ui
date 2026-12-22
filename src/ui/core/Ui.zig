@@ -147,6 +147,7 @@ pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
 pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
+pub const Assets = @import("Assets.zig");
 const Net = @import("../net/Net.zig");
 /// A request answered (`Frame.fetched`): its id and the response, or
 /// why none came.
@@ -284,6 +285,9 @@ waker: Waker,
 /// on `run`'s `Io` (set when null); answers in `Frame.fetched`. Their
 /// timeouts count on the frame clock. `deinit` ends those in flight.
 net: Net,
+/// Media by name, loaded once and shared across frames and windows
+/// (#880, `Frame.asset`).
+assets: Assets,
 /// Sign-ins from frames (`Frame.signIn`): their listeners run on `run`'s
 /// `Io`, their device polls through `net`; results in
 /// `Frame.signed_in`.
@@ -1083,6 +1087,8 @@ pub const Frame = struct {
     /// Where fuzzy rankings are kept; null in frames built by hand, where
     /// `rank` ranks into the arena.
     ranks: ?*fuzzy.Ranks = null,
+    /// `Ui.assets` (#880).
+    assets: ?*Assets = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
@@ -2041,6 +2047,13 @@ pub const Frame = struct {
     /// changes, so a palette of thousands of items doesn't rank again
     /// while it sits open (its labels are still hashed). Valid until the
     /// next frame.
+    /// Asset `name` (`Ui.assets`, #880): `loading` (a frame is built
+    /// when it lands), `ready` (valid until the frame ends) or `failed`.
+    pub fn asset(f: *Frame, name: []const u8) Assets.Asset {
+        const a = f.assets orelse return .{ .failed = error.UnknownAsset };
+        return a.get(name, f.serial, @intCast(@max(0, f.time_ms)));
+    }
+
     pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
         if (f.ranks) |r| return r.get(@backingInt(f.window_id), @backingInt(owner), query, count, ctx);
         return fuzzy.rank(f.arena, query, count, ctx);
@@ -2267,7 +2280,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -2750,6 +2763,7 @@ pub fn deinit(ui: *Ui) void {
     if (ui.timedate) |*t| t.deinit();
     ui.sign_in.deinit();
     ui.net.deinit();
+    ui.assets.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -2863,9 +2877,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const run_sign_in = ui.sign_in.io == null;
     if (run_sign_in) ui.sign_in.io = io;
     ui.sign_in.waker = &ui.waker;
+    const run_assets = ui.assets.io == null;
+    if (run_assets) ui.assets.io = io;
+    ui.assets.waker = &ui.waker;
     defer {
         if (run_sign_in) ui.sign_in.release(&ui.net); // its requests through `net`: first
         if (run_net) ui.net.release();
+        if (run_assets) ui.assets.release();
     }
 
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
@@ -2923,6 +2941,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Sign-ins: deadlines, device polls (their answers just taken).
         _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
+        // Assets that landed: any window may draw them (#880). A stepped
+        // clock waits for what started, so it lands in this turn.
+        if (!@hasField(W, "wake_fd")) ui.assets.settle();
+        if (ui.assets.poll()) {
+            main.touch();
+            ui.markOthers(null);
+        }
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
             main.touch();
@@ -3116,7 +3141,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // or no eventfd could be made) looks again soon while requests
             // run, or an answer came after this turn looked.
             const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
-            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -4099,6 +4124,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
         .ranks = &ui.ranks,
+        .assets = &ui.assets,
         .targets = targets,
         .faces = ui.faces,
         .window_id = ui.building,

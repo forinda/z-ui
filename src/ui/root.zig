@@ -321,6 +321,9 @@ pub const clipboard = @import("platform/formats.zig");
 /// A small typed settings store in a text file the user can edit:
 /// read with budgets, saved atomically (`Settings.load`, `save`).
 pub const Settings = @import("core/Settings.zig");
+/// Media by name, loaded once off the frame thread and shared (#880,
+/// `Ui.assets`, `Frame.asset`).
+pub const Assets = @import("core/Assets.zig");
 
 /// A window's size and maximized state saved in a `Settings` store and
 /// given back at the next launch (`WindowState.load`, `apply`, `of`,
