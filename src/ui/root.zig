@@ -419,6 +419,8 @@ test {
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
     _ = @import("media/pdf/filters.zig");
+    _ = @import("media/pdf/ccitt.zig");
+    _ = @import("media/pdf/jbig2.zig");
     _ = @import("media/pdf/File.zig");
     _ = @import("media/pdf/crypt.zig");
     _ = @import("media/pdf/type1.zig");
