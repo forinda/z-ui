@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! A form built on zui's form engine (`zui.Form`), laid out on a grid
-//! (`zui.layout`, `Style.grid`): a column of labels as wide as the
-//! longest one (`fit`), a column of fields taking the rest (`fr(1)`),
-//! the error summary and the buttons spanning both.
+//! A form built on zui's form engine (`zui.Form`), its screen a
+//! `zui.builder` grid: a column of labels as wide as the longest one
+//! (`fit`, each a `formLabel`), a column of fields taking the rest
+//! (`fr(1)`, each a `formField` drawn `.beside` its label), the error
+//! summary (`formErrors`) and the buttons spanning both.
 //!
 //! The values are one struct, `Signup`, the form's; rules per path
 //! (`F.rule`): Email required and an email, Password at least 8
@@ -150,139 +151,79 @@ pub const App = struct {
         l.url.deinit(app.form.gpa);
     }
 
-    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-        f.title = "form";
-        const w = zui.widgets;
-        const L = zui.layout;
-        const form = &app.form;
-        form.ctx = app; // the app moves before its first frame: set here
-        try app.hearServer(f);
-        const s = f.scale;
-        const pad = @round(f.theme.spacing.lg * s);
-        const gap = @round(f.theme.spacing.sm * s);
-        const h = w.controlHeight(f);
-        // zui draws only what's built: the window's background first.
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+    const Ui = zui.builder.Ui(App);
+    pub const Msg = union(enum) { add_link, remove: u64, clear, send };
 
-        // The labels go beside the fields, in the grid's first column
-        // (`label_rect`, set once it's laid out).
-        const beside: zui.form.FieldOptions = .{ .label_rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 } };
-        const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "" };
+    pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
+        switch (msg) {
+            .add_link => try app.addLink(),
+            .remove => |id| for (app.form.values.links.items, 0..) |l, k| {
+                if (l.id == id) break app.removeLink(k);
+            },
+            .clear => try app.form.reset(null),
+            // Checks everything (fields not built too) and focuses the
+            // first to fix; true when the values can go. Pressed while
+            // the username is being checked, it sends nothing.
+            .send => if (try app.form.submit(f)) {
+                app.sent += 1;
+                app.form.finish(); // sent at once here; a real send finishes later
+            },
+        }
+    }
+
+    /// A grid: labels in the first column as wide as the longest
+    /// (`fit`), fields in the rest (`fr(1)`); the summary and the
+    /// buttons across both.
+    fn screen(app: *const App, ui: *Ui) void {
+        const grid = ui.grid().set(.width, .grow).set(.padding, .all(.lg)).set(.gap, .md).set(.row_gap, .sm)
+            .set(.columns, &.{ .fit, .fr(1) });
+        const Row = struct { path: []const u8, label: []const u8, hint: []const u8 = "", password: bool = false, placeholder: []const u8 = "" };
         const rows = [_]Row{
             .{ .path = "name", .label = "Name" },
-            .{ .path = "email", .label = "Email", .hint = "We never share it." },
-            .{ .path = "password", .label = "Password", .hint = "At least 8 characters." },
-            .{ .path = "confirm", .label = "Confirm password" },
+            .{ .path = "email", .label = "Email", .hint = "We never share it.", .placeholder = "you@example.org" },
+            .{ .path = "password", .label = "Password", .hint = "At least 8 characters.", .password = true },
+            .{ .path = "confirm", .label = "Confirm password", .password = true },
         };
-        const links = form.values.links.items.len;
-
-        // Rows: the summary, a row a field, a row a link, the add
-        // button, the checkbox, the buttons.
-        var l: L.Layout = .init(f.arena);
-        const grid_rows = try f.arena.alloc(L.Track, 1 + rows.len + 2 + links + 3);
-        @memset(grid_rows, .fit);
-        const grid = try l.node(.none, .{
-            .width = .grow,
-            .padding = .all(pad),
-            .gap = @round(f.theme.spacing.md * s),
-            .grid = .{ .columns = &.{ .fit, .fr(1) }, .rows = grid_rows, .row_gap = gap },
+        var g = grid.mount(.{ui.formErrors(.form).set(.column_span, 2)});
+        inline for (rows) |r| g = g.mount(.{
+            ui.formLabel(.form, r.path, r.label),
+            ui.formField(.form, r.path, .{}, r.label).set(.beside, true).set(.hint, r.hint).set(.max_len, 100)
+                .set(.placeholder, r.placeholder).set(.control, if (r.password) .password else .auto),
         });
-        const summary = try l.node(grid, .{ .width = .grow, .content = try w.formErrorsContent(f, form), .cell = .{ .column_span = 2 } });
-        const ctl = try w.fixedContent(f, 0, h);
-        var label_nodes: [rows.len]L.Node = undefined;
-        var field_nodes: [rows.len]L.Node = undefined;
-        for (rows, &label_nodes, &field_nodes, 1..) |r, *ln, *fd, row| {
-            var o = beside;
-            o.hint = r.hint;
-            ln.* = try l.node(grid, .{ .content = try w.fieldLabelContent(f, r.label, .{ .label_rect = o.label_rect, .required = form.requires(r.path) }), .cell = .{ .row = @intCast(row) } });
-            fd.* = try l.node(grid, .{ .content = try F.fieldContent(f, r.label, ctl, o), .cell = .{ .column = 1, .row = @intCast(row) } });
-        }
-        // Username: checked with the server.
-        const user_row: u16 = 1 + rows.len;
-        const user_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Username", .{ .label_rect = beside.label_rect }), .cell = .{ .row = user_row } });
-        const user = try l.node(grid, .{ .content = try F.fieldContent(f, "Username", ctl, beside), .cell = .{ .column = 1, .row = user_row } });
-        // Country: a combobox.
-        const country_row: u16 = 2 + rows.len;
-        const country_label = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Country", .{ .label_rect = beside.label_rect }), .cell = .{ .row = country_row } });
-        const country = try l.node(grid, .{ .content = try F.fieldContent(f, "Country", ctl, beside), .cell = .{ .column = 1, .row = country_row } });
-        // A link: its field and a Remove button, side by side.
-        const link_rows = try f.arena.alloc([3]L.Node, links);
-        for (link_rows, 0..) |*lr, k| {
-            const row: u16 = @intCast(1 + rows.len + 2 + k);
-            lr[0] = try l.node(grid, .{ .content = try w.fieldLabelContent(f, "Link", .{ .label_rect = beside.label_rect, .required = form.requires("links[].url") }), .cell = .{ .row = row } });
-            const pair = try l.node(grid, .{ .width = .grow, .gap = gap, .cell = .{ .column = 1, .row = row } });
-            lr[1] = try l.node(pair, .{ .width = .grow, .content = try F.fieldContent(f, "Link", ctl, beside) });
-            lr[2] = try l.node(pair, .{ .content = try w.buttonContent(f, "Remove") });
-        }
-        const after: u16 = @intCast(1 + rows.len + 2 + links);
-        const add = try l.node(grid, .{ .content = try w.buttonContent(f, "Add a link"), .cell = .{ .column = 1, .row = after, .main_align = .start } });
-        const check = try l.node(grid, .{ .height = .fixed(h), .cell = .{ .column = 1, .row = after + 1 } });
-        // Across both columns, the buttons at its end.
-        const buttons = try l.node(grid, .{ .gap = gap, .main_align = .end, .cell = .{ .row = after + 2, .column_span = 2 } });
-        const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
-        const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
-        // In the window less its title bar, when zui draws one.
-        l.solve(f.client);
-
-        try w.formErrors(f, @src(), l.rect(summary), form, .{});
-        inline for (rows, 0..) |r, k| {
-            var o = beside;
-            o.hint = r.hint;
-            o.label_rect = l.rect(label_nodes[k]);
-            const fld = try form.field(f, r.path, .{}, l.rect(field_nodes[k]), r.label, o);
-            _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{
-                .key = k,
-                .max_len = 100,
-                .password = k >= 2,
-                .placeholder = if (k == 1) "you@example.org" else "",
-            });
-            try form.endField(f, fld);
-        }
-        {
-            const fld = try form.field(f, "username", .{}, l.rect(user), "Username", .{ .label_rect = l.rect(user_label) });
-            const c = fld.control;
-            // While the server is asked: a spinner in room kept at the
-            // field's end.
-            _ = try w.textInput(f, @src(), c, form.gpa, fld.value, .{ .max_len = 32, .trailing = if (fld.pending) c.h else 0 });
-            try form.endField(f, fld);
-            if (fld.pending) {
-                const in = @round(c.h / 4);
-                const at: zui.DrawList.Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
-                try w.spinner(f, at, .{ .label = "Checking the username" });
-                // A status, so a screen reader says it as it appears
-                // (Send busy alone isn't spoken).
-                try f.describe(.{ .role = .status, .label = "Checking the username…", .bounds = at });
-                app.spinner_frames += 1;
-            }
-        }
-        {
-            const fld = try form.field(f, "country", .{}, l.rect(country), "Country", .{ .label_rect = l.rect(country_label) });
-            _ = try w.combobox(f, @src(), fld.control, form.gpa, fld.value, &countries, .{ .label = "Country", .placeholder = "Type to search" });
-            try form.endField(f, fld);
-        }
-        var remove: ?usize = null;
-        for (link_rows, form.values.links.items, 0..) |lr, link, k| {
+        g = g.mount(.{
+            // Checked with the server: a spinner while it waits.
+            ui.formLabel(.form, "username", "Username"),
+            ui.formField(.form, "username", .{}, "Username").set(.beside, true).set(.max_len, 32).set(.checking, "Checking the username"),
+            ui.formLabel(.form, "country", "Country"),
+            ui.formField(.form, "country", .{}, "Country").set(.beside, true).set(.options, &countries).set(.placeholder, "Type to search"),
+        });
+        for (app.form.values.links.items, 0..) |link, k| g = g.mount(.{
+            ui.formLabel(.form, "links[].url", "Link").set(.key, link.id),
             // Keyed by the row's id: its state stays with it.
-            const fld = try form.field(f, "links[].url", .{k}, l.rect(lr[1]), "Link", .{ .key = link.id, .label_rect = l.rect(lr[0]) });
-            _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .key = link.id, .max_len = 200, .placeholder = "https://" });
-            try form.endField(f, fld);
-            if (try w.button(f, @src(), l.rect(lr[2]), "Remove", .{ .key = link.id })) remove = k;
-        }
-        // Removed once the rows are built: the loop above walks them.
-        if (remove) |k| app.removeLink(k);
-        if (try w.button(f, @src(), l.rect(add), "Add a link", .{})) try app.addLink();
-        _ = try w.checkbox(f, @src(), l.rect(check), "Send me news", &form.values.subscribe, .{});
-        if (try w.button(f, @src(), l.rect(cancel), "Clear", .{})) try form.reset(null);
-        // Busy while the username is being checked: pressed then, it
-        // sends nothing; press again once it's answered.
-        if (try w.button(f, @src(), l.rect(send), "Send", .{ .kind = .primary, .busy = form.checking() })) {
-            // Checks everything (fields not built too) and focuses the
-            // first to fix; true when the values can go.
-            if (try form.submit(f)) {
-                app.sent += 1;
-                form.finish(); // sent at once here; a real send finishes later
-            }
-        }
+            ui.row().set(.key, link.id).set(.gap, .sm).mount(.{
+                ui.formField(.form, "links[].url", .{k}, "Link").set(.key, link.id).set(.beside, true).set(.width, .grow)
+                    .set(.max_len, 200).set(.placeholder, "https://"),
+                ui.button("Remove").on(.click, .{ .remove = link.id }),
+            }),
+        });
+        _ = g.mount(.{
+            ui.button("Add a link").set(.column, 1).set(.cell_main_align, .start).on(.click, .add_link),
+            ui.formField(.form, "subscribe", .{}, "Send me news").set(.column, 1),
+            ui.row().set(.column_span, 2).set(.gap, .sm).set(.main_align, .end).mount(.{
+                ui.button("Clear").set(.width, .fixed(90)).on(.click, .clear),
+                // Busy while the username is being checked.
+                ui.button("Send").set(.kind, .primary).set(.width, .fixed(90)).set(.busy, app.form.checking()).on(.click, .send),
+            }),
+        });
+        _ = ui.root().mount(.{grid});
+    }
+
+    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+        f.title = "form";
+        app.form.ctx = app; // the app moves before its first frame: set here
+        try app.hearServer(f);
+        try zui.builder.render(f, app, screen);
+        if (app.form.pending("username")) app.spinner_frames += 1;
     }
 };
 

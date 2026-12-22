@@ -59,6 +59,9 @@ pub const App = struct {
     /// How many accounts were created.
     sent: u32 = 0,
 
+    const Ui = zui.builder.Ui(App);
+    pub const Msg = enum { back, next, create };
+
     /// An empty form allocating with `gpa`; free with `deinit`.
     pub fn init(gpa: std.mem.Allocator) !App {
         return .{ .form = try .init(gpa, .{}, .{ .rules = &rules, .steps = &steps }) };
@@ -69,98 +72,79 @@ pub const App = struct {
         app.form.deinit();
     }
 
-    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-        f.title = "signup";
-        const w = zui.widgets;
-        const L = zui.layout;
-        const form = &app.form;
-        const s = f.scale;
-        const gap = @round(f.theme.spacing.md * s);
-        const h = w.controlHeight(f);
-        // zui draws only what's built: the window's background first.
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
-
-        // The step shown, and whether it's the last one shown.
-        const step = form.currentStep();
-        const progress = try form.steps(f);
-        const last = progress.len == 0 or progress[progress.len - 1].current;
-        const first = progress.len == 0 or progress[0].current;
-        const fields: []const Row = switch (step) {
-            0 => &.{
-                .{ .label = "Email", .hint = "We never share it." },
-                .{ .label = "Password", .hint = "At least 8 characters." },
+    pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) !void {
+        switch (msg) {
+            .back => _ = app.form.back(f),
+            .next => _ = try app.form.next(f),
+            // Checks every visible step; if one is wrong, goes there and
+            // focuses its first field to fix.
+            .create => if (try app.form.submit(f)) {
+                app.sent += 1;
+                app.form.finish(); // sent at once here; a real send finishes later
             },
-            1 => &.{.{ .label = "Plan", .hint = "Paid adds the billing step." }},
-            else => &.{.{ .label = "Card number" }},
-        };
-        // The last step lists what will be sent.
-        const summary: []const []const u8 = if (!last) &.{} else &.{
-            try std.fmt.allocPrint(f.arena, "Email: {s}", .{form.values.email.items}),
-            try std.fmt.allocPrint(f.arena, "Plan: {s}", .{if (form.values.plan == .paid) "Paid" else "Free"}),
-        };
-
-        // A column: the indicator, the step's fields, the summary, then
-        // the buttons at the bottom right.
-        var l: L.Layout = .init(f.arena);
-        const col = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .padding = .all(@round(f.theme.spacing.xl * s)), .gap = gap });
-        const indicator = try l.node(col, .{ .width = .grow, .height = .fixed(@round(32 * s)) });
-        const ctl = try w.fixedContent(f, 0, h);
-        const field_nodes = try f.arena.alloc(L.Node, fields.len);
-        for (fields, field_nodes) |r, *n| n.* = try l.node(col, .{ .width = .grow, .content = try F.fieldContent(f, r.label, ctl, .{ .hint = r.hint }) });
-        const line_nodes = try f.arena.alloc(L.Node, summary.len);
-        for (summary, line_nodes) |line, *n| n.* = try l.node(col, .{ .width = .grow, .content = try w.labelContent(f, line, .{}) });
-        _ = try l.node(col, .{ .height = .grow });
-        const buttons = try l.node(col, .{ .width = .grow, .gap = gap, .main_align = .end });
-        const bw: L.Size = .fixed(@round(130 * s));
-        const back = if (first) null else try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
-        const go_on = try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
-        l.solve(f.client);
-
-        _ = try w.stepIndicator(f, @src(), l.rect(indicator), form, .{ .label = "Sign-up steps" });
-        // The step's fields only: the others aren't built.
-        switch (step) {
-            0 => inline for (.{ "email", "password" }, 0..) |path, k| {
-                const fld = try form.field(f, path, .{}, l.rect(field_nodes[k]), fields[k].label, .{ .hint = fields[k].hint });
-                _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .key = k, .max_len = 254, .password = k == 1 });
-                try form.endField(f, fld);
-            },
-            1 => {
-                const fld = try form.field(f, "plan", .{}, l.rect(field_nodes[0]), fields[0].label, .{ .hint = fields[0].hint });
-                var choice: usize = @backingInt(fld.value.*);
-                if (try w.segmented(f, @src(), fld.control, &.{ "Free", "Paid" }, &choice, .{ .label = "Plan" }))
-                    fld.value.* = @fromBackingInt(@intCast(choice));
-                try form.endField(f, fld);
-            },
-            else => {
-                const fld = try form.field(f, "card", .{}, l.rect(field_nodes[0]), fields[0].label, .{});
-                _ = try w.textInput(f, @src(), fld.control, form.gpa, fld.value, .{ .max_len = 19, .placeholder = "4242 4242 4242 4242" });
-                try form.endField(f, fld);
-            },
-        }
-        for (summary, line_nodes) |line, n| try w.label(f, l.rect(n), line, .{ .color = f.theme.colors.text_muted });
-
-        if (back) |n| if (try w.button(f, @src(), l.rect(n), "Back", .{})) {
-            _ = form.back(f);
-        };
-        if (last) {
-            if (try w.button(f, @src(), l.rect(go_on), "Create account", .{ .kind = .primary })) {
-                // Checks every visible step; if one is wrong, goes there
-                // and focuses its first field to fix.
-                if (try form.submit(f)) {
-                    app.sent += 1;
-                    form.finish(); // sent at once here; a real send finishes later
-                }
-            }
-        } else {
-            if (try w.button(f, @src(), l.rect(go_on), "Next", .{ .kind = .primary })) _ = try form.next(f);
-            // Enter in a field means Next (after the step's widgets).
-            _ = try form.nextOnEnter(f);
         }
     }
-};
 
-/// A field of a step: its label and hint.
-const Row = struct { label: []const u8, hint: []const u8 = "" };
+    /// Whether the step shown is the last one shown.
+    fn onLast(app: *App) bool {
+        const step = app.form.currentStep();
+        var last: usize = 0;
+        for (steps, 0..) |st, k| if (st.visible == null or st.visible.?(&app.form.values)) {
+            last = k;
+        };
+        return step >= last;
+    }
+
+    fn screen(shown: *const App, ui: *Ui) void {
+        // `currentStep` moves off a step hidden since: the form's to change.
+        const app = @constCast(shown);
+        const step = app.form.currentStep();
+        const last = app.onLast();
+        // The step's fields only: the others aren't built.
+        const fields = switch (step) {
+            0 => ui.column().set(.width, .grow).set(.gap, .md).mount(.{
+                ui.formField(.form, "email", .{}, "Email").set(.hint, "We never share it.").set(.max_len, 254),
+                ui.formField(.form, "password", .{}, "Password").set(.hint, "At least 8 characters.").set(.control, .password).set(.max_len, 254),
+            }),
+            1 => ui.column().set(.width, .grow).mount(.{
+                ui.formField(.form, "plan", .{}, "Plan").set(.hint, "Paid adds the billing step.").set(.control, .segmented).set(.options, &.{ "Free", "Paid" }),
+            }),
+            else => ui.column().set(.width, .grow).mount(.{
+                ui.formField(.form, "card", .{}, "Card number").set(.max_len, 19).set(.placeholder, "4242 4242 4242 4242"),
+            }),
+        };
+        // The last step lists what will be sent.
+        const summary = if (!last) ui.column() else ui.column().set(.width, .grow).set(.gap, .md).mount(.{
+            ui.label(ui.fmt("Email: {s}", .{app.form.values.email.items})).set(.color, ui.f.theme.colors.text_muted).set(.width, .grow),
+            ui.label(ui.fmt("Plan: {s}", .{if (app.form.values.plan == .paid) "Paid" else "Free"})).set(.color, ui.f.theme.colors.text_muted).set(.width, .grow),
+        });
+        const bw: zui.layout.Size = .fixed(130);
+        var buttons = ui.row().set(.width, .grow).set(.gap, .md).set(.main_align, .end);
+        if (step != 0) buttons = buttons.mount(.{ui.button("Back").set(.width, bw).on(.click, .back)});
+        buttons = buttons.mount(.{if (last)
+            ui.button("Create account").set(.kind, .primary).set(.width, bw).on(.click, .create)
+        else
+            ui.button("Next").set(.kind, .primary).set(.width, bw).on(.click, .next)});
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .md).mount(.{
+            ui.custom(@constCast(&app.form), indicator).set(.width, .grow).set(.height, .fixed(32)),
+            fields,
+            summary,
+            ui.column().set(.height, .grow),
+            buttons,
+        });
+    }
+
+    fn indicator(form: *F, f: *zui.Ui.Frame, r: zui.DrawList.Rect) !void {
+        _ = try zui.widgets.stepIndicator(f, @src(), r, form, .{ .label = "Sign-up steps" });
+    }
+
+    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+        f.title = "signup";
+        try zui.builder.render(f, app, screen);
+        // Enter in a field means Next (after the step's widgets).
+        if (!app.onLast()) _ = try app.form.nextOnEnter(f);
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
