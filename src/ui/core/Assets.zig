@@ -98,6 +98,9 @@ loads: u64 = 0,
 /// File dialogs whose file becomes an asset (`Frame.openMedia`, #883),
 /// until answered (`chose`).
 opens: std.ArrayList(Open) = .empty,
+/// Assets replaced or removed in the frame that drew them: freed by
+/// `poll`, once that frame is over (its draw list holds their pixels).
+retired: std.ArrayList(*Entry) = .empty,
 
 /// A file dialog's id, and the asset its file is added as (owned).
 const Open = struct { id: u32, name: []u8 };
@@ -160,6 +163,8 @@ pub fn deinit(a: *Assets) void {
     a.jobs.deinit(a.gpa);
     for (a.entries.values()) |e| a.freeEntry(e);
     a.entries.deinit(a.gpa);
+    a.freeRetired();
+    a.retired.deinit(a.gpa);
     for (a.opens.items) |o| a.gpa.free(o.name);
     a.opens.deinit(a.gpa);
     a.* = undefined;
@@ -183,6 +188,12 @@ pub fn addBytes(a: *Assets, name: []const u8, bytes: []const u8) error{OutOfMemo
 /// Adds a copy of `bytes` as asset `name`, replacing one by that name:
 /// a drop's or a paste's (#883), gone with the frame.
 pub fn addCopy(a: *Assets, name: []const u8, bytes: []const u8) error{OutOfMemory}!void {
+    if (bytes.len > a.opts.max_bytes) {
+        // Refused before it's copied.
+        try a.add(name, .{ .bytes = "" });
+        a.entries.get(name).?.failed = .{ .err = error.TooLarge };
+        return;
+    }
     const copy = try a.gpa.dupe(u8, bytes);
     errdefer a.gpa.free(copy);
     try a.add(name, .{ .owned = copy });
@@ -220,6 +231,7 @@ pub fn addEmbedded(a: *Assets, comptime set: type) error{OutOfMemory}!void {
 
 fn add(a: *Assets, name: []const u8, source: Source) error{OutOfMemory}!void {
     try a.entries.ensureUnusedCapacity(a.gpa, 1);
+    try a.retired.ensureUnusedCapacity(a.gpa, 1);
     const e = try a.gpa.create(Entry);
     errdefer a.gpa.destroy(e);
     const owned = try a.gpa.dupe(u8, name);
@@ -232,15 +244,39 @@ fn add(a: *Assets, name: []const u8, source: Source) error{OutOfMemory}!void {
 /// when it lands).
 pub fn remove(a: *Assets, name: []const u8) void {
     const kv = a.entries.fetchSwapRemove(name) orelse return;
-    a.freeEntry(kv.value);
+    const e = kv.value;
+    // Drawn this frame: its pixels are in the frame's draw list, so it
+    // goes once the frame is over (`poll`).
+    if (e.media != null and e.used == a.serial and a.serial != 0) {
+        a.detach(e);
+        a.retired.append(a.gpa, e) catch {
+            // ponytail: no room to retire it (only `remove` from an app,
+            // `add` reserves it): leaked rather than freed under the frame.
+            log.warn("asset {s}: removed while drawn, and no memory to keep it to the frame's end", .{e.name});
+        };
+        return;
+    }
+    a.freeEntry(e);
+}
+
+/// Frees what `remove` retired: the frame that drew them is over.
+fn freeRetired(a: *Assets) void {
+    for (a.retired.items) |e| a.freeEntry(e);
+    a.retired.clearRetainingCapacity();
+}
+
+/// Its job, if any, let go: what it reads may go, its answer is freed
+/// when it lands.
+fn detach(a: *Assets, e: *Entry) void {
+    const j = e.job orelse return;
+    // Borrowed bytes may go once the asset does: let their load end.
+    if (e.source != .path) a.waitFor(j);
+    a.orphan(j);
+    e.job = null;
 }
 
 fn freeEntry(a: *Assets, e: *Entry) void {
-    if (e.job) |j| {
-        // Borrowed bytes may go once the asset does: let their load end.
-        if (e.source != .path) a.waitFor(j);
-        a.orphan(j);
-    }
+    a.detach(e);
     a.dropMedia(e);
     switch (e.source) {
         .bytes => {},
@@ -426,6 +462,7 @@ fn fileIo(a: *Assets) Io {
 /// Takes the jobs that landed into their assets, keeping within the
 /// budget; whether any did (a frame is built for them).
 pub fn poll(a: *Assets) bool {
+    a.freeRetired();
     const changed = a.take(null);
     // What the last frame didn't draw goes, if over (its own may not).
     if (a.kept > a.budget) a.evict(a.serial, null);
@@ -609,6 +646,30 @@ test "#880: a file asset loads off the frame thread: the first frame sees it loa
     const want = try @import("../media/png.zig").decode(testing.allocator, png_bytes, .{});
     defer want.deinit(testing.allocator);
     try testing.expectEqual(@as(f32, @floatFromInt(want.width)), app.sizes[app.n - 1]);
+}
+
+test "review of #883: an asset drawn this frame, replaced or removed in it, keeps its media until the frame is over" {
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    try a.addBytes("x", other_png);
+    const m = a.get("x", 5, 0).ready;
+    const px = m.value.image.pixels;
+    const kept = try testing.allocator.dupe(u32, px);
+    defer testing.allocator.free(kept);
+    try a.addCopy("x", png_bytes); // a paste over it, later in the frame
+    try testing.expectEqualSlices(u32, kept, px);
+    a.remove("x");
+    try testing.expectEqualSlices(u32, kept, px);
+    _ = a.poll(); // the next turn: freed
+    try testing.expectEqual(0, a.retired.items.len);
+}
+
+test "review of #883: a copy past max_bytes isn't made: it fails TooLarge" {
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.opts.max_bytes = 10;
+    try a.addCopy("x", png_bytes);
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.TooLarge } }, a.get("x", 1, 0));
 }
 
 test "#880: a missing file, a directory, a FIFO and one over the budget fail without blocking; an unknown name too" {
