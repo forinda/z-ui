@@ -382,6 +382,11 @@ stats_hook: ?stats_.Hook = null,
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
 faces: []const Face = &.{},
+/// #888: zui's bundled sans, set up by `run` when the app set no
+/// `faces`; owned, freed by `deinit`.
+default_sans: ?*@import("../font/sans.zig").Sans = null,
+/// The missing fonts warned of (bundled sans off, no `faces`).
+warned_no_faces: bool = false,
 /// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
 clock_ms: i64 = 0,
 /// The wall clock frames are built at (`Frame.now`): a headless
@@ -2265,6 +2270,33 @@ pub fn init(gpa: std.mem.Allocator) Ui {
     return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
 }
 
+/// What an app's root file may set as `pub const zui_options`, read
+/// at compile time as `std_options` is (#888).
+pub const Options = struct {
+    /// zui's bundled sans (Inter, about 1.2 MB) as the widget font of a
+    /// `Ui` whose app set no `faces`. Off, the fonts aren't in the
+    /// binary, and a frame drawing text with no faces logs it once.
+    bundled_sans: bool = true,
+};
+
+/// The app's `zui_options`, else the defaults.
+pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @import("root").zui_options else .{};
+
+/// #888: zui's bundled sans as `faces` when the app set none, set up
+/// once and owned by the `Ui`; nothing when it set its own.
+fn defaultFaces(ui: *Ui) !void {
+    if (ui.faces.len > 0 or ui.default_sans != null) return;
+    if (comptime !app_options.bundled_sans) {
+        if (!ui.warned_no_faces) log.warn("no fonts: text draws nothing; set ui.faces (zui.fonts.Sans, or fonts from zui.font.discovery)", .{});
+        ui.warned_no_faces = true;
+        return;
+    }
+    const s = try ui.gpa.create(@import("../font/sans.zig").Sans);
+    errdefer ui.gpa.destroy(s);
+    try s.init(ui);
+    ui.default_sans = s;
+}
+
 /// Builds a frame `width` × `height` at `scale` for `window` with
 /// `build(ctx, *Frame)`, and ends it (`Frame.end`: layers on top); keeps
 /// its semantic tree. Every frame `run` builds goes through here, shown,
@@ -2713,6 +2745,7 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
     ui.sign_in.deinit();
@@ -2807,6 +2840,7 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// which closes them.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
+    try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasDecl(W, "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
@@ -9605,4 +9639,41 @@ test "#747: the app's text source goes to screen readers with every window's vie
     try testing.expectEqual(@as(*anyopaque, &ctx), v.source.?.ctx);
     try testing.expectEqual(1, v.others.len);
     try testing.expectEqual(@as(*anyopaque, &ctx), v.others[0].source.?.ctx);
+}
+
+test "#888: an app that sets no fonts draws its text in zui's bundled sans" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 200, 100, 1);
+    defer w.close();
+    const App = struct {
+        glyphs: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            try @import("../widgets/widgets.zig").label(f, .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "Hello", .{});
+            app.glyphs = 0;
+            for (f.list.commands.items) |c| if (c == .glyph) {
+                app.glyphs += 1;
+            };
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(5, app.glyphs);
+}
+
+test "#888: fonts the app set are used, and the bundled sans never parsed" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var mono = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").mono);
+    var faces = [_]Face{.{ .font = &mono, .id = try ui.glyphs.addFont(mono) }};
+    ui.faces = &faces;
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 200, 100, 1);
+    defer w.close();
+    const App = struct {
+        fn build(_: *@This(), _: *Frame) !void {}
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(ui.default_sans == null);
+    try testing.expectEqual(&faces[0], &ui.faces[0]);
 }

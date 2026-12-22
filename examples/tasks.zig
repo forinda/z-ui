@@ -1233,9 +1233,6 @@ pub fn main(init: std.process.Init) !void {
     var app = try App.init(gpa, io, dirs.config, dirs.data);
     defer app.deinit();
 
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
-
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "Tasks", null);
     defer window.close();
     try window.setAppId(app_id);

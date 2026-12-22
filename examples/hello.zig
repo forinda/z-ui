@@ -69,10 +69,6 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    // Widgets draw text with `ui.faces`: here zui's bundled sans (Inter),
-    // with its SemiBold and Bold for headings and titles.
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
 
     // The system's window (Wayland on Linux), on the display the
     // environment names.
@@ -90,8 +86,6 @@ test "hello: clicking the button counts" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{};
 
     // A first run, with no input, to see where the button is.
@@ -117,8 +111,6 @@ test "hello: the text over the button, padded from the window's edges, on the th
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{};
     for ([_]f32{ 1, 2 }) |scale| {
         var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);
@@ -156,8 +148,6 @@ test "hello: its window and tree as they were drawn, at 1x and 2x (the builder's
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{ .clicks = 3 };
     for ([_]f32{ 1, 2 }, [_][]const u8{ "hello", "hello_2x" }) |scale, name| {
         var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);
@@ -175,8 +165,6 @@ test "hello: hello.zon, its screen as a file, draws its window and tree as the c
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{ .clicks = 3 };
     const build = struct {
         fn build(a: *App, f: *zui.Ui.Frame) !void {

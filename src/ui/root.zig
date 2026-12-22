@@ -19,6 +19,9 @@
 
 /// The UI: a frame loop over a window (`run`), a frame per build (`Frame`), widget state, fonts, the semantic tree.
 pub const Ui = @import("core/Ui.zig");
+/// What an app's root file may set as `pub const zui_options`: zui's
+/// bundled sans on or off (#888).
+pub const Options = Ui.Options;
 /// HTTP requests from frames (`Frame.fetch`, `Frame.fetched`): `Request`,
 /// `Response`, `Error`, `Timeouts`, `Limits`.
 pub const net = @import("net/Net.zig");
@@ -170,35 +173,9 @@ pub const fonts = struct {
     pub const sans_semibold = bundled.sans_semibold;
     /// Inter Bold, OFL 1.1 (`text.Styles.bold`).
     pub const sans_bold = bundled.sans_bold;
-    /// Inter in its three weights, ready to be a `Ui`'s widget font:
-    /// Regular, with SemiBold and Bold as its `text.Styles`, so headings
-    /// and titles (`Theme.TextRole`) and bold text draw in real weights.
-    /// Lives as long as the `Ui` draws with it, at a fixed address
-    /// (`ui.faces` points into it).
-    ///
-    ///     var sans: zui.fonts.Sans = undefined;
-    ///     try sans.init(&ui);
-    pub const Sans = struct {
-        regular: Font,
-        semibold: Font,
-        bold: Font,
-        styles: text.Styles,
-        faces: [1]text.Face,
-
-        /// Parses the three faces, registers them in `ui.glyphs` and
-        /// sets `ui.faces` to them.
-        pub fn init(s: *Sans, ui: *Ui) !void {
-            s.regular = try Font.parse(sans);
-            s.semibold = try Font.parse(sans_semibold);
-            s.bold = try Font.parse(sans_bold);
-            s.styles = .{
-                .semibold = .{ .font = &s.semibold, .id = try ui.glyphs.addFont(s.semibold) },
-                .bold = .{ .font = &s.bold, .id = try ui.glyphs.addFont(s.bold) },
-            };
-            s.faces = .{.{ .font = &s.regular, .id = try ui.glyphs.addFont(s.regular), .styles = &s.styles }};
-            ui.faces = &s.faces;
-        }
-    };
+    /// Inter in its three weights as a `Ui`'s widget font (`font/sans.zig`).
+    /// `Ui.run` sets one up itself when the app sets no `ui.faces` (#888).
+    pub const Sans = @import("font/sans.zig").Sans;
     /// System fonts: scan, catalog, a font setting to a fallback list.
     pub const discovery = @import("font/discovery.zig");
     /// Family and style names from a font's `name` table.

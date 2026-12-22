@@ -103,8 +103,6 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "todo", null);
     defer window.close();
@@ -137,8 +135,6 @@ test "todo: type, add with Enter and the button, check one off" {
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
 
@@ -184,8 +180,6 @@ test "todo: the title, then the field taking the row less Add, the items going d
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
     for (0..12) |_| {
@@ -234,8 +228,6 @@ test "todo: its window and tree as they were drawn, dark and light, more items t
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
     try app.draft.appendSlice(gpa, "Call the bank");
