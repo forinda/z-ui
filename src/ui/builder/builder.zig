@@ -2166,8 +2166,11 @@ pub fn Ui(comptime App: type) type {
                             .ready => |m| switch (m.value) {
                                 .document => |*doc| {
                                     const view: *?w.PdfView = @ptrCast(@alignCast(a.bound.?));
-                                    // A document's caches are the frame thread's: shared
-                                    // media, read (and cached into) here only.
+                                    // Shared media: its pages read here or on `run`'s Io,
+                                    // in turn (the document's lock, #741).
+                                    // ponytail: a reload makes the view again, so its pages
+                                    // show blank (a spinner each) until read anew; keeping the
+                                    // old ones drawn until then needs two documents at once.
                                     const d: *@TypeOf(doc.*) = @constCast(doc);
                                     // A reload lands in the same place: told by its id,
                                     // kept with the view (so views sharing a binding agree).
@@ -2610,11 +2613,11 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
     const label_: []const u8 = p.label;
     switch (st) {
         .loading => try f.describe(.{ .role = .image, .label = label_, .bounds = r, .busy = true }),
-        .failed => |err| {
+        .failed => |fl| {
             const fallback: ?Icon = if (@hasField(P, "fallback")) p.fallback else null;
             if (fallback) |ic| try w.icon(f, r, ic, .{});
             try f.describe(.{ .role = .image, .label = label_, .bounds = r });
-            f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = @errorName(err);
+            f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = try std.fmt.allocPrint(f.arena, "{f}", .{fl});
         },
         .ready => |m| {
             const fit: w.Fit = if (@hasField(P, "fit")) p.fit else .contain;
@@ -4110,7 +4113,7 @@ test "builder #882: a picture of each kind at its media's size; loading busy, fa
     try testing.expect(nodeOf(&f, .image, "Clip") != null);
     try testing.expect(nodeOf(&f, .image, "Report") != null);
     const gone = nodeOf(&f, .image, "Gone") orelse return error.TestExpectedNode;
-    try testing.expectEqualStrings("Unreadable", gone.description);
+    try testing.expectEqualStrings("The file can't be read.", gone.description);
     var images: usize = 0;
     for (f.semantics.nodes.items) |n| if (n.role == Role.image and n.label.len == 0) {
         images += 1;
@@ -4354,4 +4357,38 @@ test "builder #882 review: an app's own PDF replaced at the same address makes t
     try render(&f, &app, OwnPdf.screen);
     try f.end();
     try testing.expectEqual(16, app.doc.?.max_kept);
+}
+
+test "builder #741: an asset PDF reloaded while its pages are read off the frame's thread: freed once the read is done, the view made again" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "r.pdf", .data = Pictures.fixtures.pdf });
+    var buf: [256]u8 = undefined;
+    try Pictures.add(&t.ui.assets);
+    try t.ui.assets.addFile("report", try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/r.pdf", .{tmp.sub_path}));
+    t.ui.assets.recheck_ms = 0;
+    t.ui.assets.io = testing.io;
+    var app: Pictures = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    var first: u64 = 0;
+    for (0..12) |k| {
+        if (k == 4) try tmp.dir.writeFile(testing.io, .{ .sub_path = "r.pdf", .data = Pictures.fixtures.pdf ++ "\n" });
+        var f = try t.frame(480, 320, 1);
+        f.io = testing.io;
+        f.waker = &t.ui.waker;
+        try render(&f, &app, Pictures.screen);
+        try f.end();
+        if (k == 3) first = app.doc.?.source;
+        // The reload lands whatever the reader is doing: the old
+        // document's free waits for it.
+        t.ui.assets.settle();
+        _ = t.ui.assets.poll();
+        if (k % 2 == 0) t.ui.waker.settle(testing.io);
+    }
+    try testing.expect(first != 0 and app.doc.?.source != first);
+    try testing.expect(app.doc.?.pages_read > 0);
 }

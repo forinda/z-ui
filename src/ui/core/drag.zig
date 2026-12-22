@@ -148,6 +148,8 @@ pub const Drags = struct {
         outside: bool = false,
         text: bool = false,
         uris: bool = false,
+        png: bool = false,
+        jpeg: bool = false,
         received: ?[]const u8 = null,
         actions: Event.DragActions = .{},
         icon: ?Bitmap = null,
@@ -164,6 +166,8 @@ pub const Drags = struct {
     /// The kinds a drag from another app comes as.
     pub const uri_kind = "text/uri-list";
     pub const text_kind = "text/plain";
+    pub const png_kind = "image/png";
+    pub const jpeg_kind = "image/jpeg";
 
     /// No drag yet.
     pub fn init(gpa: std.mem.Allocator) Drags {
@@ -194,20 +198,22 @@ pub const Drags = struct {
         return .{ .pixels = pixels, .width = b.width, .height = b.height, .stride = w };
     }
 
-    /// Starts a drag from another app offering `kind` (its data comes
-    /// at the drop).
-    pub fn startOutside(d: *Drags, text: bool, uri_list: bool) error{OutOfMemory}!void {
+    /// Starts a drag from another app offering what `e` says (its data
+    /// comes at the drop).
+    pub fn startOutside(d: *Drags, e: Event.DragEnter) error{OutOfMemory}!void {
         try d.start(.none, .{ .kind = "", .data = "" });
         const a = &d.active.?;
         a.outside = true;
-        a.text = text;
-        a.uris = uri_list;
+        a.text = e.text;
+        a.uris = e.uris;
+        a.png = e.png;
+        a.jpeg = e.jpeg;
     }
 
     /// The kind of `kinds` (a target's) the drag in progress comes as,
-    /// if any: the app's own drag's kind, or the first of `text/uri-list`
-    /// and `text/plain` another app's offers (it holds both until a
-    /// target picks).
+    /// if any: the app's own drag's kind, or the first of `text/uri-list`,
+    /// `text/plain`, `image/png` and `image/jpeg` another app's offers
+    /// (it holds them all until a target picks).
     pub fn kindFor(d: *const Drags, kinds: []const []const u8) ?[]const u8 {
         const a = d.active orelse return null;
         for (kinds) |k| {
@@ -219,6 +225,10 @@ pub const Drags = struct {
                 return uri_kind;
             } else if (a.text and std.mem.eql(u8, k, text_kind)) {
                 return text_kind;
+            } else if (a.png and std.mem.eql(u8, k, png_kind)) {
+                return png_kind;
+            } else if (a.jpeg and std.mem.eql(u8, k, jpeg_kind)) {
+                return jpeg_kind;
             }
         }
         return null;
@@ -232,7 +242,9 @@ pub const Drags = struct {
         const copy = try d.gpa.dupe(u8, data);
         d.gpa.free(a.data);
         a.data = copy;
-        a.received = if (std.mem.eql(u8, kind, uri_kind)) uri_kind else if (std.mem.eql(u8, kind, text_kind)) text_kind else "";
+        a.received = for ([_][]const u8{ uri_kind, text_kind, png_kind, jpeg_kind }) |k| {
+            if (std.mem.eql(u8, kind, k)) break k;
+        } else "";
     }
 
     /// Ends the drag in progress, if any.

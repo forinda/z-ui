@@ -127,6 +127,9 @@ pub const Bitmap = @import("render/Bitmap.zig");
 /// PNG files written from a `Bitmap` (`png.encode`: 8-bit RGBA, stored
 /// DEFLATE) and read back (`png.decode`); `media.png` is the full decoder.
 pub const png = @import("render/png.zig");
+/// Draw lists written as PDF pages (`pdf_writer.write`): vector paths,
+/// groups, gradients, images, and text in embedded font subsets.
+pub const pdf_writer = @import("render/pdf_writer.zig");
 /// For apps' tests: `testing.golden.expectMatchesFile(bitmap, path)`
 /// compares a headless window's frame with a reviewed PNG in the app's
 /// tree (written when missing; `ZUI_UPDATE_GOLDENS=1` updates it; on a
@@ -485,6 +488,7 @@ test {
     _ = @import("render/path.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
+    _ = @import("render/pdf_writer.zig");
     _ = @import("render/golden.zig");
     _ = @import("builder/grid.zig");
     _ = @import("builder/builder.zig");
