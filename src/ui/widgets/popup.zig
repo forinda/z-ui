@@ -519,7 +519,7 @@ const Nested = struct {
                 const sub_in = sub.rect;
                 n.item = r(sub_in.x, sub_in.y, sub_in.w, 20);
                 n.item_clicked = (try f.interact(f.id(@src(), 0), n.item, .{ .click = true })).clicked;
-                try pop.end();
+                try sub.end();
             }
             try pop.end();
         }

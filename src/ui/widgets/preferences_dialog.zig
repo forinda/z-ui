@@ -4,7 +4,8 @@
 //! every row (libadwaita's `AdwPreferencesDialog`).
 //!
 //!     // app.prefs: zui.widgets.Preferences = .{}
-//!     if (try zui.widgets.beginPreferencesDialog(f, @src(), &app.prefs_open, gpa, &app.prefs, &pages, .{})) |*d| {
+//!     if (try zui.widgets.beginPreferencesDialog(f, @src(), &app.prefs_open, gpa, &app.prefs, &pages, .{})) |built| {
+//!         var d = built;
 //!         while (try d.next()) |p| {
 //!             if (eql(u8, p.name, "general")) try general(f, p.rect, &app.prefs); // a row: try app.prefs.push(f, "advanced", "Advanced")
 //!             if (eql(u8, p.name, "advanced")) try advanced(f, p.rect);
