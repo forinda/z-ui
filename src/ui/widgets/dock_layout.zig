@@ -6,7 +6,7 @@
 //!
 //!     var v = try zui.widgets.beginDockLayout(f, @src(), rect, &app.layout, &app.panels, .{});
 //!     while (try v.next()) |b| try panel(f, app.panels[b.panel].id, b.rect);
-//!     try zui.widgets.endDockLayout(f, &v);
+//!     try v.end();
 //!
 //! The tree is the app's plain value (`DockLayout`): fixed arrays, no
 //! allocation, copied and compared as it is; `write` and `parse` turn it
@@ -682,6 +682,11 @@ const zero: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 
 /// A dock layout being built: each stack in turn (`next`).
 pub const LayoutView = struct {
+    /// Ends the layout: drag previews and drops.
+    pub fn end(v: *LayoutView) !void {
+        return endDockLayout(v.f, v);
+    }
+
     f: *Ui.Frame,
     id: Id,
     l: *DockLayout,
@@ -737,7 +742,7 @@ pub const LayoutView = struct {
     fn strip(v: *LayoutView, s: u8, r: Rect) !Rect {
         const f = v.f;
         const node = &v.l.nodes[s];
-        try f.add(.{ .rect = .{ .bounds = r, .color = f.theme.colors.surface } });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = f.theme.colors.surface } });
         const h = @min(@import("common.zig").controlHeight(f), r.h);
         const n = node.n_tabs;
         const labels = try f.arena.alloc([]const u8, n);
@@ -923,7 +928,7 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
 /// Ends the layout `beginDockLayout` started, after its stacks: a tab
 /// dragged over it shows where it would land, and docks there when
 /// dropped.
-pub fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
+fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     while (try v.next()) |_| {}
     const l = v.l;
     const st = v.st;
@@ -974,8 +979,8 @@ pub fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     };
     const c = f.theme.colors;
     try f.pushLayer(.popup);
-    try f.add(.{ .rect = .{ .bounds = shown, .color = c.accent.fade(0.25) } });
-    try f.add(.{ .border = .{ .bounds = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
+    try f.draw(.{ .rect = .{ .bounds = shown, .color = c.accent.fade(0.25) } });
+    try f.draw(.{ .border = .{ .bounds = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
     try f.popLayer();
 }
 
@@ -1184,7 +1189,7 @@ const Scene = struct {
             const id = s.panels[b.panel].id;
             _ = try button.button(&s.f, @src(), .{ .x = b.rect.x + 10, .y = b.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
-        try endDockLayout(&s.f, &v);
+        try v.end();
         try s.f.end();
     }
 
@@ -1377,7 +1382,7 @@ test "#231: a divider dragged writes the split's sizes back; panels the app no l
     s.f = try s.t.frame(800, 600, 1);
     var v = try beginDockLayout(&s.f, @src(), .{ .x = 0, .y = 0, .w = 800, .h = 600 }, &s.l, &fewer, .{});
     while (try v.next()) |_| {}
-    try endDockLayout(&s.f, &v);
+    try v.end();
     try s.f.end();
     try testing.expectEqual(null, s.l.stackOf(2));
     try testing.expect(s.l.stackOf(1) != null);
@@ -1449,7 +1454,7 @@ test "golden: a dock layout with a tab dragged over a stack's edge, dark and lig
         while (try v.next()) |b| {
             _ = try button.button(&s.f, @src(), .{ .x = b.rect.x + 10, .y = b.rect.y + 10, .w = 80, .h = 24 }, s.panels[b.panel].id, .{ .key = b.panel });
         }
-        try endDockLayout(&s.f, &v);
+        try v.end();
         const bm = try s.t.render(&s.f);
         defer testing.allocator.free(bm.pixels);
         try golden.expectMatches(bm, gname);
@@ -1656,7 +1661,7 @@ const TwoLayouts = struct {
         const l = if (mine) &app.main else &app.other.?.layout;
         var v = try beginDockLayout(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, l, &app.panels, .{ .min = 20 });
         while (try v.next()) |_| {}
-        try endDockLayout(f, &v);
+        try v.end();
         const p = l.detached orelse return;
         l.detached = null;
         if (mine) {

@@ -6,7 +6,7 @@
 //! keeps them in a `Toasts` and draws them once a frame, last. A toast
 //! is a `status` node: a screen reader announces it without moving
 //! the focus. The wait for the next one to go asks the frame loop for a
-//! frame then (`Frame.redraw_in`).
+//! frame then (`Frame.redrawIn`).
 //!
 //! WAI-ARIA status role: https://www.w3.org/TR/wai-aria-1.2/#status
 
@@ -120,10 +120,10 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             continue;
         }
         const left: u32 = @intCast(@min(until - f.time_ms, std.math.maxInt(u32)));
-        f.redraw_in = @min(f.redraw_in orelse left, left);
+        f.redrawIn(left);
         k += 1;
     }
-    if (list.len > 0 and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape) {
+    if (list.len > 0 and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) {
         list.remove(list.len - 1);
         f.escape_taken = true;
         break;
@@ -133,11 +133,11 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
     const s = f.scale;
     const pad = @round(f.theme.spacing.lg * s);
     const gap = @round(f.theme.spacing.sm * s);
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const ctl_h = common.controlHeight(f);
     const h = ctl_h + 2 * gap;
     const margin = @round(f.theme.spacing.xl * s);
-    const area = f.content;
+    const area = f.client;
     const most_w = @min(@round(360 * s), @max(0, area.w - 2 * margin));
     const c = f.theme.colors;
     const radius = f.theme.radii.lg * s;
@@ -166,9 +166,9 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             error.StateTypeMismatch => unreachable, // a key of its own
         };
         const fading = try common.beginFade(f, common.grow(box, 1.5 * blur + 1), shown);
-        try f.add(.{ .shadow = .{ .bounds = box, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
-        try f.add(.{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = box, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+        try f.draw(.{ .shadow = .{ .bounds = box, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = box, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         try f.describe(.{ .role = .status, .label = e.text(), .bounds = box });
         const text_box: Rect = .{ .x = box.x + pad, .y = box.y, .w = @max(0, box.w - 2 * pad - (if (act_w > 0) act_w + gap else 0)), .h = box.h };
         try label.draw(f, text_box, e.text(), .{});
@@ -176,7 +176,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             const b: Rect = .{ .x = box.x + box.w - gap - act_w, .y = box.y + gap, .w = act_w, .h = ctl_h };
             if (try button.button(f, @src(), b, e.action(), .{ .key = e.id })) acted = e.id;
         }
-        try common.endFade(f, fading);
+        try fading.end();
     }
     try f.popLayer();
     f.popId();

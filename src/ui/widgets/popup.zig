@@ -4,9 +4,10 @@
 //! (a layer, `Frame.pushLayer`), for menus, dropdowns and pickers.
 //!
 //!     if (try zui.widgets.button(f, @src(), at, "Sort", .{})) open = !open;
-//!     if (try zui.widgets.beginPopup(f, @src(), &open, at, 160, 90, .{})) |inner| {
+//!     if (try zui.widgets.beginPopup(f, @src(), &open, at, 160, 90, .{})) |pop| {
+//!         const inner = pop.rect;
 //!         // widgets in `inner`
-//!         try zui.widgets.endPopup(f);
+//!         try pop.end();
 //!     }
 //!
 //! It closes (sets `open` to false) on Escape, or on a press outside it
@@ -115,7 +116,7 @@ const State = struct {
     nested_len: u8 = 0,
     nested_next: [max_nested]Rect = undefined,
     nested_next_len: u8 = 0,
-    /// Drawn in a group while it fades in: `endPopup` ends it.
+    /// Drawn in a group while it fades in: `PopupView.end` ends it.
     fading: bool = false,
 
     // ponytail: popups nested deeper than this inside one count as
@@ -126,9 +127,10 @@ const State = struct {
 /// While `open`, starts a popup `w` × `h` (pixels) next to `anchor`
 /// (`place`, in the window; or where the system put it, on a surface
 /// of its own) and returns the rect inside its padding for
-/// its content; end it with `endPopup`. Null, drawing nothing, when it
-/// is closed or closes this frame (Escape, a press outside).
-pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, anchor: Rect, w: f32, h: f32, opts: Options) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)!?Rect {
+/// its content in a `PopupView`; end it with its `end`. Null, drawing
+/// nothing, when it is closed or closes this frame (Escape, a press
+/// outside).
+pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, anchor: Rect, w: f32, h: f32, opts: Options) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)!?PopupView {
     if (!open.*) return null;
     const id = f.id(src, opts.key);
     const key = @backingInt(id);
@@ -145,7 +147,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     for (f.events) |e| switch (e) {
         // The innermost popup takes Escape: a menu with a submenu open
         // stays.
-        .key => |k| if (k.pressed and k.key == .escape and st.nested_len == 0 and !f.escape_taken) {
+        .key => |k| if (k.pressed and k.sym == .escape and st.nested_len == 0 and !f.escape_taken) {
             open.* = false;
             f.escape_taken = true;
         },
@@ -190,25 +192,36 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const radius = f.theme.radii.md * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as
     // soon as it's there, seen or not.
-    st.fading = try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)));
+    st.fading = (try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)))).began;
     // A soft shadow and a quiet edge a step off the surface, as GTK's
     // and Chromium's popovers; high contrast keeps the strong border.
-    try f.add(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
-    try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
     const pad = @round(f.theme.spacing.sm * f.scale);
-    return .{ .x = rect.x + pad, .y = rect.y + pad, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.h - 2 * pad) };
+    return .{ .f = f, .rect = .{ .x = rect.x + pad, .y = rect.y + pad, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.h - 2 * pad) } };
 }
 
-/// Ends the popup `beginPopup` started.
-pub fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
-    const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an endPopup without beginPopup
+/// A popup `beginPopup` started.
+pub const PopupView = struct {
+    f: *Ui.Frame,
+    /// The room for its content, inside its padding (pixels).
+    rect: Rect,
+
+    /// Ends the popup.
+    pub fn end(p: PopupView) error{OutOfMemory}!void {
+        return endPopup(p.f);
+    }
+};
+
+fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
+    const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an end without beginPopup
     f.endNode();
-    try common.endFade(f, st.fading);
+    try (common.Fade{ .f = f, .began = st.fading }).end();
     try f.popLayer();
 }
 
@@ -284,13 +297,14 @@ const Scene = struct {
             f.popup_native = true;
             f.popup_places = places;
         }
-        s.inner = try beginPopup(f, @src(), &s.open, anchor, 80, 50, .{ .label = "Menu" });
-        if (s.inner) |_| {
-            try f.add(.{ .rect = .{ .bounds = r(0, 0, 1, 1), .color = .hex(0x123456) } });
-            try endPopup(f);
+        const pop = try beginPopup(f, @src(), &s.open, anchor, 80, 50, .{ .label = "Menu" });
+        s.inner = if (pop) |p| p.rect else null;
+        if (pop) |p| {
+            try f.draw(.{ .rect = .{ .bounds = r(0, 0, 1, 1), .color = .hex(0x123456) } });
+            try p.end();
         }
         s.under_clicked = (try f.interact(f.id(@src(), 0), under, .{ .click = true })).clicked;
-        try f.add(.{ .rect = .{ .bounds = under, .color = .hex(0x654321) } });
+        try f.draw(.{ .rect = .{ .bounds = under, .color = .hex(0x654321) } });
         try f.end();
     }
 
@@ -347,7 +361,7 @@ test "#413: out of memory building or drawing a popup as it fades in comes back 
             for (0..3) |k| {
                 ui.clock_ms = @intCast(k * 60); // each frame mid-fade: through a group
                 var f = try ui.begin(200, 100, 1);
-                if (try beginPopup(&f, @src(), &open, r(10, 10, 40, 20), 80, 50, .{})) |_| try endPopup(&f);
+                if (try beginPopup(&f, @src(), &open, r(10, 10, 40, 20), 80, 50, .{})) |pop| try pop.end();
                 try f.end();
                 try ui.render(&f, &b);
             }
@@ -412,11 +426,13 @@ test "#440: right to left, a popup lines up with its anchor's right edge and ope
     const anchor = r(100, 10, 40, 20);
     var open = true;
     var f = try t.frame(300, 200, 1);
-    const below = (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})).?;
-    try endPopup(&f);
+    const below_pop = (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})).?;
+    try below_pop.end();
+    const below = below_pop.rect;
     var sub_open = true;
-    const beside = (try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right })).?;
-    try endPopup(&f);
+    const beside_pop = (try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right })).?;
+    try beside_pop.end();
+    const beside = beside_pop.rect;
     try f.end();
     // Its box (less the padding inside) ends where the anchor does.
     try testing.expect(below.y > anchor.y + anchor.h);
@@ -427,10 +443,8 @@ test "#440: right to left, a popup lines up with its anchor's right edge and ope
     // On surfaces of their own: the same asks, end aligned and mirrored.
     f = try t.frame(300, 200, 1);
     f.popup_native = true;
-    _ = try beginPopup(&f, @src(), &open, anchor, 80, 50, .{});
-    try endPopup(&f);
-    _ = try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right });
-    try endPopup(&f);
+    if (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})) |pop| try pop.end();
+    if (try beginPopup(&f, @src(), &sub_open, anchor, 50, 30, .{ .side = .right })) |pop| try pop.end();
     try testing.expect(f.popup_asks.items[0].end);
     try testing.expectEqual(Side.below, f.popup_asks.items[0].side);
     try testing.expectEqual(Side.left, f.popup_asks.items[1].side);
@@ -498,14 +512,16 @@ const Nested = struct {
     fn frame(n: *Nested) !void {
         var f = try n.t.frame(300, 200, 1);
         n.item_clicked = false;
-        if (try beginPopup(&f, @src(), &n.open, r(10, 10, 40, 20), 80, 60, .{})) |in| {
+        if (try beginPopup(&f, @src(), &n.open, r(10, 10, 40, 20), 80, 60, .{})) |pop| {
+            const in = pop.rect;
             const row = r(in.x, in.y, in.w, 20);
-            if (try beginPopup(&f, @src(), &n.sub, row, 80, 60, .{ .side = .right })) |sub_in| {
+            if (try beginPopup(&f, @src(), &n.sub, row, 80, 60, .{ .side = .right })) |sub| {
+                const sub_in = sub.rect;
                 n.item = r(sub_in.x, sub_in.y, sub_in.w, 20);
                 n.item_clicked = (try f.interact(f.id(@src(), 0), n.item, .{ .click = true })).clicked;
-                try endPopup(&f);
+                try sub.end();
             }
-            try endPopup(&f);
+            try pop.end();
         }
         try f.end();
     }
@@ -544,8 +560,8 @@ test "#416: a popup opened inside a scoped theme draws with it, in its own layer
     var open = true;
     var f = try t.frame(200, 100, 1);
     try f.pushTheme(.light);
-    if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
-    f.popTheme();
+    if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |pop| try pop.end();
+    f.pop();
     try f.end();
     // In the popup layer, put over the base by `end`: light's surface.
     var surface = false;
@@ -564,8 +580,8 @@ test "#697: a popover's edge is a quiet 1 px line, a step off its surface, over 
         var open = true;
         var f = try t.frame(200, 100, 1);
         try f.pushTheme(theme);
-        if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |_| try endPopup(&f);
-        f.popTheme();
+        if (try beginPopup(&f, @src(), &open, r(10, 10, 30, 10), 80, 40, .{})) |pop| try pop.end();
+        f.pop();
         try f.end();
         const edge = t_ui.first(&f, .border).?;
         try testing.expectEqual(1, edge.width);

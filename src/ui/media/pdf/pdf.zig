@@ -318,22 +318,22 @@ pub const Page = struct {
     }
 
     /// Adds the commands that draw the page into `rect` to `sink`
-    /// (anything with `add(DrawList.Command) !void`): white paper, then
+    /// (anything with `draw(DrawList.Command) !void`): white paper, then
     /// what the page draws. The commands borrow the page's memory.
     pub fn draw(p: *const Page, rect: DrawList.Rect, sink: anytype) !void {
         const v = p.transformFor(rect);
         const b = p.shown.box;
         const paper = boxOn(v, .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] });
-        try sink.add(.{ .push_clip = paper });
-        try sink.add(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+        try sink.draw(.{ .push_clip = paper });
+        try sink.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
         for (p.items) |it| switch (it) {
             .shape => |s| {
                 var q = s;
                 q.transform = s.transform.then(v);
-                try sink.add(.{ .path = q });
+                try sink.draw(.{ .path = q });
             },
-            .clip => |c| try sink.add(.{ .push_clip = boxOn(v, c) }),
-            .end_clip => try sink.add(.pop_clip),
+            .clip => |c| try sink.draw(.{ .push_clip = boxOn(v, c) }),
+            .end_clip => try sink.draw(.pop_clip),
             .group => |g| {
                 var clip = g.clip;
                 if (clip) |*c| c.transform = c.transform.then(v);
@@ -343,10 +343,10 @@ pub const Page = struct {
                 const y0 = @max(paper.y, r.y - 1);
                 const x1 = @min(paper.x + paper.w, r.x + r.w + 1);
                 const y1 = @min(paper.y + paper.h, r.y + r.h + 1);
-                try sink.add(.{ .push_group = .{ .bounds = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity, .mask = g.mask, .blend = g.blend } });
+                try sink.draw(.{ .push_group = .{ .bounds = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) }, .clip = clip, .opacity = g.opacity, .mask = g.mask, .blend = g.blend } });
             },
-            .end_mask => try sink.add(.end_mask),
-            .end_group => try sink.add(.pop_group),
+            .end_mask => try sink.draw(.end_mask),
+            .end_group => try sink.draw(.pop_group),
             .image => |img| {
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
@@ -365,10 +365,10 @@ pub const Page = struct {
                 // as shown: into its bounds. Else through its transform,
                 // row 0 (the image's top) at v = 1.
                 const through: ?Transform = if (quarter(t)) null else (Transform{ .d = -1, .f = 1 }).then(t);
-                try sink.add(.{ .image = .{ .bounds = r, .pixel_width = img.width, .pixel_height = img.height, .pixels = img.pixels, .transform = through } });
+                try sink.draw(.{ .image = .{ .bounds = r, .pixel_width = img.width, .pixel_height = img.height, .pixels = img.pixels, .transform = through } });
             },
         };
-        try sink.add(.pop_clip);
+        try sink.draw(.pop_clip);
     }
 
     /// The page's text, in reading order as the page is shown (turned
@@ -600,7 +600,7 @@ test "#451: encrypted with AES-128 and AES-256, the empty user password opens th
 
 const ListSink = struct {
     list: *DrawList,
-    pub fn add(s: ListSink, c: DrawList.Command) !void {
+    pub fn draw(s: ListSink, c: DrawList.Command) !void {
         try s.list.add(testing.allocator, c);
     }
 };

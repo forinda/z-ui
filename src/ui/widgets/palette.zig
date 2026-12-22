@@ -107,10 +107,11 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     const w = @min(opts.width * s, @max(0, f.width - 4 * gap));
     const h = 2 * pad + field_h + gap + @as(f32, @floatFromInt(shown_rows)) * row_h;
     const anchor: Rect = .{ .x = @round((f.width - w) / 2), .y = @round(f.height / 8), .w = w, .h = 0 };
-    const in = try popup.beginPopup(f, @src(), open, anchor, w, h, .{ .label = opts.label }) orelse {
+    const pop = try popup.beginPopup(f, @src(), open, anchor, w, h, .{ .label = opts.label }) orelse {
         st.close(f);
         return null;
     };
+    const in = pop.rect;
 
     // Up, Down and the pages typed in the field move the selection.
     var move: isize = 0;
@@ -119,7 +120,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and n < f.targets.len and f.targets[n] == field_id) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down => move += 1,
             .up => move -= 1,
             .page_down => move += page,
@@ -156,10 +157,10 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         const r: Rect = .{ .x = in_row.x + pad_x, .y = in_row.y, .w = @max(0, in_row.w - 2 * pad_x), .h = in_row.h };
         const lit = try common.matched(f, query.items, item.label);
         if (item.detail.len > 0) {
-            const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text.small * s)));
+            const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text_sizes.caption * s)));
             try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
             // Described too: a screen reader reads the row's shortcut.
-            try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text.small, .color = c.text_muted, .@"align" = .end });
+            try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text_sizes.caption, .color = c.text_muted, .@"align" = .end });
         } else try label.label(f, r, item.label, .{ .highlight = lit });
     }
     if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });
@@ -171,7 +172,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         if (res.activated) |k| chosen = matches[k];
     }
     if (opts.highlighted) |out| out.* = if (matches.len > 0) matches[st.selected] else null;
-    try popup.endPopup(f);
+    try pop.end();
 
     if (chosen) |k| {
         open.* = false;
@@ -467,7 +468,7 @@ test "Enter pressed, then held to repeat, in one frame: the press chooses" {
     defer x.deinit();
     try x.frame();
     t_ui.key(&x.t.ui, .enter);
-    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    x.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .repeat = true } });
     try x.frame();
     try testing.expectEqual(0, x.chosen.?);
 }

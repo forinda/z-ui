@@ -11,7 +11,7 @@
 //!         .submitted = app.submitted,
 //!     });
 //!     _ = try zui.widgets.textInput(f, @src(), fld.control, gpa, &app.email, .{});
-//!     try zui.widgets.endField(f, fld);
+//!     try fld.end();
 //!
 //! Begin and end, as `beginPanel` and `beginExpander`, not a callback:
 //! the control is any widget call with its own arguments and results
@@ -19,7 +19,7 @@
 //! through a context pointer; and the field finds the control in what
 //! was built in between (its first node, its first focusable region),
 //! so it needs no seam on the widgets. Everything is drawn by
-//! `endField`, once it knows the control's state (disabled, invalid).
+//! `Field.end`, once it knows the control's state (disabled, invalid).
 //!
 //! What it adds, as HTML's `<label for>` with `aria-describedby`:
 //! - the label above the control, or beside it in a rect of the
@@ -109,10 +109,10 @@ pub const Options = struct {
     /// Tells apart fields built by the same call (in a loop).
     key: u64 = 0,
     /// Help under the control ("We never share it."); empty for none.
-    /// Borrowed until `endField`.
+    /// Borrowed until `Field.end`.
     hint: []const u8 = "",
     /// What's wrong with the value, from the app's validation; null for
-    /// nothing. Replaces the hint while shown. Borrowed until `endField`.
+    /// nothing. Replaces the hint while shown. Borrowed until `Field.end`.
     @"error": ?[]const u8 = null,
     /// When the error shows.
     show: Show = .always,
@@ -128,8 +128,16 @@ pub const Options = struct {
     label_rect: ?Rect = null,
 };
 
-/// A field being built (`beginField`); give it to `endField`.
+/// A field being built (`beginField`); end it with `end`.
 pub const Field = struct {
+    /// Ends the field: ties the control built since to the label and
+    /// message, and draws them.
+    pub fn end(v: Field) error{OutOfMemory}!void {
+        return endField(v.f, v);
+    }
+
+    /// The frame it was begun in, for `end`.
+    f: *Ui.Frame,
     /// Where to build the control (pixels).
     control: Rect,
     /// The field's id.
@@ -159,8 +167,8 @@ const Kept = struct {
 };
 
 /// A field in `rect` (pixels) labelled `label`: build its control in
-/// `Field.control`, then call `endField`. `label` is borrowed until
-/// `endField`.
+/// `Field.control`, then call `Field.end`. `label` is borrowed until
+/// `Field.end`.
 pub fn beginField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, label: []const u8, opts: Options) error{OutOfMemory}!Field {
     const id = f.id(src, opts.key);
     const kept = try keptOf(f, id);
@@ -181,6 +189,7 @@ pub fn beginField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = g.label_h };
     try f.describe(.{ .id = labelId(id), .role = .label, .label = label, .bounds = label_rect });
     return .{
+        .f = f,
         .control = control,
         .id = id,
         .state = kept.state,
@@ -196,11 +205,11 @@ pub fn beginField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
 
 /// Ends what `beginField` started: ties the control built since to the
 /// label and message, and draws them.
-pub fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
+fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     const id = fld.id;
     const kept = try keptOf(f, id);
     var nodes = f.semantics.nodes.items;
-    std.debug.assert(fld.label_node < nodes.len); // endField without its beginField
+    std.debug.assert(fld.label_node < nodes.len); // end without its beginField
     const parent = nodes[fld.label_node].parent;
     // The control: the first node built after the label at its level.
     const ctl_index = for (nodes[fld.label_node + 1 ..], fld.label_node + 1..) |n, k| {
@@ -254,11 +263,11 @@ pub fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     try label_mod.draw(f, fld.label_rect, text, .{ .color = if (disabled) c.text_muted else c.text });
     if (err != null and !own_invalid) {
         const w = @max(1, @round(s));
-        try f.add(.{ .border = .{ .bounds = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
+        try f.draw(.{ .border = .{ .bounds = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
     }
     if (message_id == .none) return;
     const m = fld.message_rect;
-    const small = f.theme.text.small;
+    const small = f.theme.text_sizes.caption;
     if (err) |e| {
         const ic: Rect = .{ .x = m.x, .y = m.y, .w = m.h, .h = m.h };
         try f.describe(.{ .id = message_id, .role = .alert, .label = e, .bounds = m });
@@ -314,8 +323,8 @@ const Geometry = struct {
 fn geometry(f: *const Ui.Frame, label: []const u8, opts: Options) Geometry {
     const s = f.scale;
     const gap = @round(f.theme.spacing.sm * s);
-    const label_h = lineHeight(f, label, f.theme.text.body * s);
-    const message_h = @max(lineHeight(f, opts.hint, f.theme.text.small * s), @round(icon_size * s));
+    const label_h = lineHeight(f, label, f.theme.text_sizes.body * s);
+    const message_h = @max(lineHeight(f, opts.hint, f.theme.text_sizes.caption * s), @round(icon_size * s));
     const has_message = opts.hint.len > 0 or opts.@"error" != null;
     return .{
         .label_h = label_h,
@@ -333,7 +342,7 @@ fn lineHeight(f: *const Ui.Frame, text: []const u8, size: f32) f32 {
 
 fn labelWidth(f: *const Ui.Frame, label: []const u8, opts: Options) f32 {
     if (f.faces.len == 0) return 0;
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const star: f32 = if (opts.required) measure.width(f.faces, " *", size) else 0;
     return @ceil(measure.width(f.faces, label, size) + star);
 }
@@ -402,10 +411,10 @@ const Scene = struct {
         const f = &s.f;
         s.name_field = try beginField(f, @src(), .{ .x = 10, .y = 10, .w = 300, .h = 60 }, "Name", .{});
         _ = try text_input.textInput(f, @src(), s.name_field.control, testing.allocator, &s.name, .{});
-        try endField(f, s.name_field);
+        try s.name_field.end();
         s.email_field = try beginField(f, @src(), .{ .x = 10, .y = 100, .w = 300, .h = 80 }, "Email", s.email_opts);
         if (s.email_built) _ = try text_input.textInput(f, @src(), s.email_field.control, testing.allocator, &s.email, .{ .placeholder = "you@example.org", .disabled = s.email_disabled });
-        try endField(f, s.email_field);
+        try s.email_field.end();
         try f.end();
     }
 
@@ -455,14 +464,14 @@ test "#428: the label names the control and labels it; the hint describes it; re
     const plain = try beginField(&g, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 60 }, "Email", .{});
     _ = try text_input.textInput(&g, @src(), plain.control, testing.allocator, &s.email, .{});
     const before = t_ui.glyphs(&g);
-    try endField(&g, plain);
+    try plain.end();
     const unmarked = t_ui.glyphs(&g) - before;
     try g.end();
     var h = try s.t.frame(400, 300, 1);
     const marked = try beginField(&h, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 60 }, "Email", .{ .required = true });
     _ = try text_input.textInput(&h, @src(), marked.control, testing.allocator, &s.email, .{});
     const before2 = t_ui.glyphs(&h);
-    try endField(&h, marked);
+    try marked.end();
     try testing.expect(t_ui.glyphs(&h) - before2 > unmarked);
     try h.end();
 }
@@ -593,7 +602,7 @@ test "#428: when_touched: no error while typing a first time; it shows once the 
     var g = try s.t.frame(400, 300, 1);
     const sent = try beginField(&g, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 80 }, "Code", .{ .show = .when_touched, .@"error" = "Required.", .submitted = true });
     _ = try text_input.textInput(&g, @src(), sent.control, testing.allocator, &s.name, .{});
-    try endField(&g, sent);
+    try sent.end();
     var found = false;
     for (g.semantics.nodes.items) |n| found = found or (n.role == .alert and std.mem.eql(u8, n.label, "Required."));
     try testing.expect(found);
@@ -610,7 +619,7 @@ test "#428: a number field's own invalid text stays invalid in a field without a
             var f = try t.frame(300, 200, 1);
             const fld = try beginField(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 80 }, "Count", .{ .@"error" = err, .hint = "1 to 10" });
             _ = try number.numberField(&f, @src(), fld.control, &value, .{ .max = 10 });
-            try endField(&f, fld);
+            try fld.end();
             if (k == 2) {
                 var spin: ?semantics.Node = null;
                 for (f.semantics.nodes.items) |n| if (n.role == .spinbutton) {
@@ -652,7 +661,7 @@ test "#521: a multi-select with chips in a field: the label, error and required 
     var f = try t.frame(400, 300, 1);
     const fld = try beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 300, .h = 90 }, "Tags", .{ .required = true, .@"error" = "Pick one more", .show = .always });
     _ = try combobox.multiSelect(&f, @src(), fld.control, testing.allocator, &picked, &query, &.{ "Kenya", "Ghana" }, .{});
-    try endField(&f, fld);
+    try fld.end();
     try f.end();
     var field: ?semantics.Node = null;
     var remove: ?semantics.Node = null;
@@ -691,11 +700,11 @@ test "#428: content is the control's height with the label's and the message's l
     const fld = try beginField(&f, @src(), .{ .x = 100, .y = 20, .w = 200, .h = above.height(above.ctx, 200) }, "Email", .{ .hint = "Help" });
     try testing.expectEqual(h, fld.control.h);
     _ = try text_input.textInput(&f, @src(), fld.control, testing.allocator, &s, .{});
-    try endField(&f, fld);
+    try fld.end();
     const side = try beginField(&f, @src(), .{ .x = 100, .y = 80, .w = 200, .h = h }, "Name", .{ .label_rect = .{ .x = 10, .y = 0, .w = 80, .h = 0 } });
     try testing.expectEqual(Rect{ .x = 100, .y = 80, .w = 200, .h = h }, side.control);
     _ = try text_input.textInput(&f, @src(), side.control, testing.allocator, &s, .{});
-    try endField(&f, side);
+    try side.end();
     var lb: ?Rect = null;
     for (f.semantics.nodes.items) |n| if (n.role == .label and std.mem.eql(u8, n.label, "Name")) {
         lb = n.bounds;
@@ -742,7 +751,7 @@ test "#428: out of memory building fields comes back as an error, leaking nothin
                 var f = try ui.begin(300, 200, 1);
                 const fld = try beginField(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 80 }, "Email", .{ .required = true, .@"error" = "Bad.", .hint = "h" });
                 _ = try text_input.textInput(&f, @src(), fld.control, gpa, &text, .{});
-                try endField(&f, fld);
+                try fld.end();
                 try f.end();
             }
         }
@@ -764,14 +773,14 @@ test "golden: fields with a hint, an error and a label beside, dark, light and h
         var f = try t.frame(320, 200, 1);
         const a = try beginField(&f, @src(), .{ .x = 10, .y = 8, .w = 300, .h = 70 }, "Name", .{ .hint = "As on your passport." });
         _ = try text_input.textInput(&f, @src(), a.control, testing.allocator, &name, .{});
-        try endField(&f, a);
+        try a.end();
         const b = try beginField(&f, @src(), .{ .x = 10, .y = 84, .w = 300, .h = 70 }, "Email", .{ .required = true, .@"error" = "Enter an email." });
         _ = try text_input.textInput(&f, @src(), b.control, testing.allocator, &email, .{ .placeholder = "you@example.org" });
-        try endField(&f, b);
+        try b.end();
         const h = common.controlHeight(&f);
         const c = try beginField(&f, @src(), .{ .x = 90, .y = 162, .w = 220, .h = h }, "City", .{ .label_rect = .{ .x = 10, .y = 0, .w = 76, .h = 0 } });
         _ = try text_input.textInput(&f, @src(), c.control, testing.allocator, &name, .{ .key = 1 });
-        try endField(&f, c);
+        try c.end();
         const bm = try t.render(&f);
         defer testing.allocator.free(bm.pixels);
         try golden.expectMatches(bm, gname);

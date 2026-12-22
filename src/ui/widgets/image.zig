@@ -11,7 +11,7 @@
 //!
 //! `animation` plays an animated image (a GIF's `media.Animation`): the
 //! frame its clock says, and a frame asked for when the next one is due
-//! (`Frame.redraw_in`), so an idle window wakes only for it.
+//! (`Frame.redrawIn`), so an idle window wakes only for it.
 //!
 //! Spec: https://www.w3.org/TR/css-images-3/#the-object-fit
 
@@ -52,7 +52,7 @@ pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (st.start == null or f.time_ms < st.last) st.start = f.time_ms;
     st.last = f.time_ms;
     const shown = anim.at(@intCast(f.time_ms - st.start.?));
-    if (shown.next_ms) |left| f.redraw_in = @min(f.redraw_in orelse left, left);
+    if (shown.next_ms) |left| f.redrawIn(left);
     if (anim.frames.len == 0) return image(f, rect, .{ .pixels = &.{}, .width = 0, .height = 0 }, opts);
     try image(f, rect, .{ .pixels = anim.frames[shown.index].pixels, .width = anim.width, .height = anim.height }, opts);
 }
@@ -75,10 +75,10 @@ pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMem
     };
     const cmd: DrawList.Command = .{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = opts.filter } };
     if (opts.fit == .cover) {
-        try f.add(.{ .push_clip = rect });
-        try f.add(cmd);
-        try f.add(.pop_clip);
-    } else try f.add(cmd);
+        try f.draw(.{ .push_clip = rect });
+        try f.draw(cmd);
+        try f.draw(.pop_clip);
+    } else try f.draw(cmd);
 }
 
 const testing = std.testing;

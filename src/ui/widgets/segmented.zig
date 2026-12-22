@@ -69,7 +69,7 @@ pub const ToggleOptions = struct {
 /// inside the list); true when it changed.
 pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, current: *usize, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
@@ -102,7 +102,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         const t = p - @floor(p);
         const r: Rect = .{ .x = a.x + (b.x - a.x) * t, .y = a.y, .w = a.w + (b.w - a.w) * t, .h = a.h };
         const c = f.theme.colors;
-        try f.add(.{ .rect = .{ .bounds = r, .color = if (opts.disabled) c.border else c.accent, .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = if (opts.disabled) c.border else c.accent, .radius = .all(f.theme.radii.md * f.scale) } });
     }
     for (labels, 0..) |text, k| {
         const id = memberId(gid, k);
@@ -126,7 +126,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 /// read `on` for which (a key and a click in one frame can turn two).
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
     try track(f, rect);
@@ -146,7 +146,7 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     return toggle(f, f.id(src, opts.key), rect, text, on, opts.disabled, true);
 }
 
@@ -174,7 +174,7 @@ fn route(f: *Ui.Frame, id: Id, slot: Rect, disabled: bool) error{OutOfMemory}!In
 
 /// The group's track: a control-colored bar behind the segments.
 fn track(f: *Ui.Frame, rect: Rect) error{OutOfMemory}!void {
-    try f.add(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.control, .radius = .all(f.theme.radii.md * f.scale) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.control, .radius = .all(f.theme.radii.md * f.scale) } });
 }
 
 /// Segment `k` of `n` across `rect`, on whole pixels.
@@ -213,8 +213,8 @@ fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32,
     // Beneath the accent: the hover color fading in, on the track or
     // over the control's own background.
     const under: ?Color = if (alone) c.control.mix(c.control_hover, hot) else if (hot > 0) c.control_hover.fade(hot) else null;
-    if (fill < 1) if (under) |color| try f.add(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
-    if (fill > 0) try f.add(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
+    if (fill < 1) if (under) |color| try f.draw(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
+    if (fill > 0) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, slot, radius);
     const fg = if (disabled) c.text_muted else c.text.mix(c.on_accent, ink);
     try label.draw(f, r, text, .{ .@"align" = .center, .color = fg });

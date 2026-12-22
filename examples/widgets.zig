@@ -122,7 +122,7 @@ pub const App = struct {
         const pad = @round(f.theme.spacing.lg * s);
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The window: a menu bar, the panes, a status bar. The panes may
         // shrink past what they hold (`min = 0`), so the status bar stays
@@ -131,9 +131,9 @@ pub const App = struct {
         const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
         const bar = try l.node(window, .{ .width = .grow, .height = .fixed(h) });
         const middle = try l.node(window, .{ .width = .grow, .height = shrinks });
-        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text.small * s * 2)) });
+        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         // A menu bar along the top: each title opens its menu.
         // Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0): the window's content
@@ -204,7 +204,8 @@ pub const App = struct {
         // in it (Catppuccin's crust on dark; on light a paler surface).
         const dark = f.theme.scheme == .dark;
         const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
-        const side = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
+        const sidebar = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
+        const side = sidebar.rect;
         // In it, one control a row; the three buttons share theirs.
         var cl: L.Layout = .init(f.arena);
         const controls = try cl.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
@@ -285,7 +286,7 @@ pub const App = struct {
         try w.label(f, cl.rect(ink_label), "Ink", .{});
         _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a), .name = "Green" }, .{ .color = .hex(0x3584e4), .name = "Blue" }, .{ .color = .hex(0xf6d32d), .name = "Yellow" } } });
         try w.tooltip(f, @src(), cl.rect(ink), "The ink's color: Escape in the picker puts it back", .{});
-        w.endPanel(f);
+        sidebar.end();
 
         // The main area: tabs over a panel, a margin around both.
         var ml: L.Layout = .init(f.arena);
@@ -296,7 +297,8 @@ pub const App = struct {
         // The tab shown controls the panel below: a tab panel, by its id.
         const shown_id = f.id(@src(), 0);
         _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings", "Code" }, &app.tab, .{ .label = "Views", .panel = shown_id });
-        const body = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
+        const shown_panel = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
+        const body = shown_panel.rect;
         const status = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
@@ -305,7 +307,7 @@ pub const App = struct {
             6 => try code(app, f, body),
             else => try preview(app, f, body, shown_id),
         };
-        w.endPanel(f);
+        shown_panel.end();
         try w.statusBar(f, l.rect(status_bar), &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
     }
 };
@@ -370,10 +372,9 @@ fn preferences(app: *App, f: *zui.Ui.Frame) !void {
             // The expander row's sub-row is built only while open; the
             // Network row opens a sub-page (a back button, Escape back).
             var g = try w.beginPreferencesGroup(f, @src(), .{ .x = body.x, .y = y, .w = body.w, .h = 0 }, "Files", "", .{});
-            if (try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" })) {
-                if (try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
-            }
-            try g.endExpanderRow();
+            const advanced = try g.beginExpanderRow(@src(), "Advanced", &app.advanced, 1, .{ .subtitle = "Rarely changed" });
+            if (advanced.open and try g.switchRow(@src(), "Show hidden files", &app.hidden, .{})) app.restart = true;
+            try advanced.end();
             if (try g.actionRow(@src(), "Network", .{ .icon = zui.icons.lucide.network, .end_icon = zui.icons.lucide.chevron_right })) try app.prefs.push(f, "network", "Network");
             _ = try g.end();
         } else if (std.mem.eql(u8, p.name, "network")) {
@@ -382,7 +383,7 @@ fn preferences(app: *App, f: *zui.Ui.Frame) !void {
             _ = try g.end();
         }
     }
-    try w.endPreferencesDialog(f, &d);
+    try d.end();
 }
 
 /// The Settings tab: rows opening the Preferences dialog and About, a
@@ -414,10 +415,10 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // message line, in words.
     var df = try w.beginField(f, @src(), dl.rect(due), "Due", .{ .hint = w.date_field_hint });
     _ = try w.dateField(f, @src(), df.control, &app.due, .{ .label = "Due", .today = today, .min = today, .max = .{ .year = 2027, .month = 12, .day = 31 }, .field = &df });
-    try w.endField(f, df);
+    try df.end();
     const tf = try w.beginField(f, @src(), dl.rect(at), "Time", .{});
     _ = try w.timeField(f, @src(), tf.control, &app.at, .{ .label = "Time" });
-    try w.endField(f, tf);
+    try tf.end();
     // When the window opened, as a time label: "now", then "1 minute
     // ago" and on, its text changing only when it must; focused (Tab)
     // or hovered it shows the date and time in full.
@@ -520,10 +521,10 @@ fn code(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     // from the frame: the toolbar's `action.dispatch` already ran.
     for (f.events) |e| if (e == .key and e.key.pressed) {
         const m = e.key.mods;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .f => if (m.ctrl and !m.shift and !m.alt) fb.show(false),
             .h => if (m.ctrl and !m.shift and !m.alt) fb.show(true),
-            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.key == .f3) != m.ctrl) {
+            .f3, .g => if (fb.revealed and !bar.focused and hits.len > 0 and (e.key.sym == .f3) != m.ctrl) {
                 app.match = if (m.shift) (app.match + hits.len - 1) % hits.len else (app.match + 1) % hits.len;
                 go = true;
             },
@@ -686,9 +687,9 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     const h = w.controlHeight(f);
     const gap = @round(f.theme.spacing.sm * s);
     const text_size: f32 = switch (app.size) {
-        .small => f.theme.text.small,
-        .medium => f.theme.text.body,
-        .large => f.theme.text.title,
+        .small => f.theme.text_sizes.caption,
+        .medium => f.theme.text_sizes.body,
+        .large => f.theme.text_sizes.title,
     };
     const text = if (app.tab == 0)
         try std.fmt.allocPrint(f.arena, "Pressed {d} times. Inserted: {s}. This text wraps at the panel's edge when \"Wrap text\" is checked, and ends in an ellipsis when not.", .{ app.clicks, app.picked })
@@ -731,7 +732,8 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
     // The popup: built last of the main area, drawn above everything.
     // Its size is the outside: the items plus the popup's padding.
     const popup_pad = @round(f.theme.spacing.sm * s);
-    if (try w.beginPopup(f, @src(), &app.menu_open, l.rect(menu), @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |in| {
+    if (try w.beginPopup(f, @src(), &app.menu_open, l.rect(menu), @round(160 * s), 3 * h + 2 * gap + 2 * popup_pad, .{ .label = "Insert" })) |pop| {
+        const in = pop.rect;
         // Inside, its items one under the other.
         var il: L.Layout = .init(f.arena);
         const items = try il.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
@@ -742,7 +744,7 @@ fn preview(app: *App, f: *zui.Ui.Frame, body: Rect, panel: zui.Id) ![]const u8 {
             app.picked = item;
             app.menu_open = false;
         };
-        try w.endPopup(f);
+        try pop.end();
     }
 
     return std.fmt.allocPrint(f.arena, "{d} presses", .{app.clicks});
@@ -1092,13 +1094,13 @@ test "widgets: the Notes tab is a text area; typing and Ctrl+Z" {
     defer w2.close();
     click(&w2, area);
     w2.inject(.{ .text = .init("first") });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     w2.inject(.{ .text = .init("second") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqualStrings("first\nsecond", app.notes.items);
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .z, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("first\n", app.notes.items);
 }
@@ -1159,11 +1161,11 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     try ui.run(testing.io, &w1, &app, App.build);
     // Ctrl+F: the bar, its field focused; typing searches the code.
     const steps = [_]struct { []const zui.Event, []const u8 }{
-        .{ &.{.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
+        .{ &.{.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }}, "" },
         .{ &.{.{ .text = .init("area") }}, "1 of 2" },
-        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
-        .{ &.{.{ .key = .{ .key = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
-        .{ &.{.{ .key = .{ .key = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
+        .{ &.{.{ .key = .{ .sym = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "Regex isn't supported in this example" },
+        .{ &.{.{ .key = .{ .sym = .r, .code = 0, .mods = .{ .alt = true }, .pressed = true } }}, "1 of 2" },
+        .{ &.{.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } }}, "2 of 2" },
     };
     for (steps) |step| {
         var wk: zui.headless.Window = try .open(gpa, 720, 480, 1);
@@ -1182,13 +1184,13 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     // Ctrl+H: the replace row; "size" for every "area".
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
     click(&w3, (find(&ui, .text_input, "Replace") orelse return error.NoReplace).bounds);
     w3.inject(.{ .text = .init("size") });
-    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .mods = .{ .ctrl = true, .alt = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(std.mem.indexOf(u8, app.code.items, "area") == null);
     try testing.expect(std.mem.indexOf(u8, app.code.items, "size(3, 4)") != null);
@@ -1196,7 +1198,7 @@ test "widgets: the Code tab's Ctrl+F opens a find bar: matches counted and selec
     // Escape: closed, the focus back in the code.
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
-    w4.inject(.{ .key = .{ .key = .escape, .code = 0, .pressed = true } });
+    w4.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expect(find(&ui, .group, "Find") == null);
     try testing.expect(find(&ui, .text_input, "Code").?.state.focused);
@@ -1213,7 +1215,7 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     defer app.deinit();
     const frames = [_][]const zui.Event{
         &.{},
-        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
         &.{.{ .text = .init("area") }},
     };
     for (frames) |events| {
@@ -1230,7 +1232,7 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     // Enter in Replace, then more typed there: "size" goes in, not "sized".
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     w2.inject(.{ .text = .init("d") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expect(std.mem.startsWith(u8, app.code.items, "fn size(w: f32"));
@@ -1238,9 +1240,9 @@ test "widgets: a Replace pressed before the find or replace field changes in the
     // four bytes go, not five.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     click(&w3, find(&ui, .text_input, "Find").?.bounds);
-    w3.inject(.{ .key = .{ .key = .end, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .end, .code = 0, .pressed = true } });
     w3.inject(.{ .text = .init("x") });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqualStrings("areax", app.find_bar.query.items);
@@ -1258,7 +1260,7 @@ test "widgets: two Replaces, then the query changed, in one frame: both replace 
     defer app.deinit();
     const frames = [_][]const zui.Event{
         &.{},
-        &.{.{ .key = .{ .key = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
+        &.{.{ .key = .{ .sym = .h, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } }},
         &.{.{ .text = .init("area") }},
     };
     for (frames) |events| {
@@ -1275,10 +1277,10 @@ test "widgets: two Replaces, then the query changed, in one frame: both replace 
     const returns = std.mem.count(u8, app.code.items, "return");
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     click(&w2, find(&ui, .text_input, "Find").?.bounds);
-    w2.inject(.{ .key = .{ .key = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .a, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     w2.inject(.{ .text = .init("return") });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqualStrings("return", app.find_bar.query.items);
@@ -1319,7 +1321,7 @@ test "widgets: the Code tab folds blocks: the second function starts folded; its
     // Find a match inside it: it opens, the match selected.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
@@ -1410,7 +1412,7 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     try ui.run(testing.io, &w, &app, App.build);
     var w1: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w1.close();
-    w1.inject(.{ .key = .{ .key = .comma, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w1.inject(.{ .key = .{ .sym = .comma, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     try ui.run(testing.io, &w1, &app, App.build);
     try testing.expect(app.prefs_open);
     try testing.expect(find(&ui, .list, "Pages") != null);
@@ -1455,7 +1457,7 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     try testing.expect(find(&ui, .list_item, "Appearance \u{203a} Text size") != null);
     var w8: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w8.close();
-    w8.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w8.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w8, &app, App.build);
     try testing.expect(find(&ui, .combobox, "Text size").?.state.focused);
 }
@@ -1480,7 +1482,7 @@ test "widgets: a search finds rows that are hidden: one in a closed expander ope
         try ui.run(testing.io, &w2, &app, App.build);
         var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
         defer w3.close();
-        w3.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+        w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
         w3.advance(500);
         try ui.run(testing.io, &w3, &app, App.build);
         try testing.expect(find(&ui, .@"switch", row).?.state.focused);
@@ -1561,7 +1563,7 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
     click(&w2, label);
-    w2.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    w2.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(2, app.file);
     try testing.expect(app.open[2]);
@@ -1569,27 +1571,27 @@ test "widgets: the Files tab is a tree; clicks and keys open and close folders" 
     // Left on it closes it again.
     var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w3.close();
-    w3.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expect(!app.open[2]);
     // Left again, on a closed folder: up to its parent, "ui".
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
-    w4.inject(.{ .key = .{ .key = .left, .code = 0, .pressed = true } });
+    w4.inject(.{ .key = .{ .sym = .left, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w4, &app, App.build);
     try testing.expectEqual(1, app.file);
     // Right on an open folder: into its first child.
     var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w5.close();
-    w5.inject(.{ .key = .{ .key = .right, .code = 0, .pressed = true } });
+    w5.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w5, &app, App.build);
     try testing.expectEqual(2, app.file);
     // Enter opens "widgets" and Down, in the same frame, selects the row
     // after it then: "editor", which stays selected as rows move under it.
     var w6: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w6.close();
-    w6.inject(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
-    w6.inject(.{ .key = .{ .key = .down, .code = 0, .pressed = true } });
+    w6.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
+    w6.inject(.{ .key = .{ .sym = .down, .code = 0, .pressed = true } });
     try ui.run(testing.io, &w6, &app, App.build);
     try testing.expect(app.open[2]);
     try testing.expectEqualStrings("editor", files[app.file].name);
@@ -1843,7 +1845,7 @@ test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content
     for (cases) |c| {
         var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
         defer w.close();
-        w.inject(.{ .key = .{ .key = c.key, .code = 0, .mods = c.mods, .pressed = true } });
+        w.inject(.{ .key = .{ .sym = c.key, .code = 0, .mods = c.mods, .pressed = true } });
         try ui.run(testing.io, &w, &app, App.build);
         try testing.expectApproxEqAbs(c.zoom, ui.zoom, 0.001);
     }

@@ -112,7 +112,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The arrow: a menu button; a line parts it from the main part.
     const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant }, opts.disabled);
     const line = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
     try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
     // The menu under the whole button; the focus comes back on the part
     // that opened it.
@@ -149,10 +149,10 @@ fn fill(f: *Ui.Frame, id: Id, i: Interaction, rect: Rect, radii: Radii, look: Lo
 /// The icon and text, together centered in `rect`.
 fn face(f: *Ui.Frame, rect: Rect, text: []const u8, ic: ?Icon, fg: @import("../render/color.zig").Color) !void {
     const s = f.scale;
-    const size = f.theme.text.title;
+    const size = f.theme.text_sizes.title;
     const icon_w: f32 = if (ic != null) @round(size * s) else 0;
     const gap: f32 = if (ic != null and text.len > 0) @round(f.theme.spacing.sm * s) else 0;
-    const text_w: f32 = if (text.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text.body * s)) else 0;
+    const text_w: f32 = if (text.len > 0 and f.faces.len > 0) @ceil(measure.width(f.faces, text, f.theme.text_sizes.body * s)) else 0;
     const x = @round(rect.x + @max(0, rect.w - icon_w - gap - text_w) / 2);
     if (ic) |what| try icon_mod.icon(f, .{ .x = x, .y = rect.y, .w = icon_w, .h = rect.h }, what, .{ .size = size, .color = fg });
     if (text.len > 0) try label.draw(f, .{ .x = x + icon_w + gap, .y = rect.y, .w = @max(0, rect.x + rect.w - (x + icon_w + gap)), .h = rect.h }, text, .{ .color = fg });
@@ -161,7 +161,7 @@ fn face(f: *Ui.Frame, rect: Rect, text: []const u8, ic: ?Icon, fg: @import("../r
 /// Alt+Down sent to `id`: open its menu (WAI-ARIA's combobox key, GTK's
 /// split button).
 fn altDown(f: *const Ui.Frame, id: Id, i: Interaction) bool {
-    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and e.key.key == .down and e.key.mods.alt and !e.key.mods.ctrl and common.sentTo(f, n, id, i)) return true;
+    for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and !e.key.repeat and e.key.sym == .down and e.key.mods.alt and !e.key.mods.ctrl and common.sentTo(f, n, id, i)) return true;
     return false;
 }
 

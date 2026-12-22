@@ -151,7 +151,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, f.interaction(id))) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down, .up, .home, .end => |k| {
                 st.highlight = switch (k) {
                     .down => step(items, st.highlight, 1),
@@ -190,11 +190,12 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     const w = @max(o.min_w, width(f, items) + 2 * pad);
     const value = if (st.highlight) |k| try std.fmt.allocPrint(f.arena, "{d}", .{k}) else "";
     try f.pushId(id);
-    const in = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value }) orelse {
+    const pop = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value }) orelse {
         f.popId();
         try close(f, id, st, o);
         return .{};
     };
+    const in = pop.rect;
     // Taller than the room it got: its items scroll in `in`.
     const scroll_id = Id.of(id, @src(), 0);
     const sc = try f.state(Scroll, scroll_id);
@@ -233,7 +234,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     for (items, 0..) |it, k| {
         if (it.separator) {
             const ly = @round(y + sep_h / 2) + 0.5;
-            try f.add(.{ .line = .{ .from = .{ .x = in.x, .y = ly }, .to = .{ .x = in.x + in.w, .y = ly }, .width = @max(1, @round(s)), .color = c.border } });
+            try f.draw(.{ .line = .{ .from = .{ .x = in.x, .y = ly }, .to = .{ .x = in.x + in.w, .y = ly }, .width = @max(1, @round(s)), .color = c.border } });
             try f.describe(.{ .role = .separator, .bounds = .{ .x = in.x, .y = y, .w = in.w, .h = sep_h } });
             y += sep_h;
             continue;
@@ -255,7 +256,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             } else res.chosen = k;
         }
         const lit = st.highlight == k and !it.disabled;
-        if (lit) try f.add(.{ .rect = .{ .bounds = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
+        if (lit) try f.draw(.{ .rect = .{ .bounds = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
         const fg: Color = if (it.disabled) c.text_muted else if (lit) c.on_accent else c.text;
         if (it.checked orelse false) try checkMark(f, .{ .x = row.x, .y = row.y, .w = check_w, .h = row_h }, fg);
         const text: Rect = .{ .x = row.x + check_w, .y = row.y, .w = @max(0, row.w - check_w - gap), .h = row_h };
@@ -263,8 +264,8 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             try chevron(f, .{ .x = text.x + text.w - gap, .y = row.y, .w = gap, .h = row_h }, fg);
             try label.draw(f, .{ .x = text.x, .y = text.y, .w = @max(0, text.w - 2 * gap), .h = text.h }, it.label, .{ .color = fg });
         } else if (it.shortcut.len > 0) {
-            const sw = @ceil(measure.width(f.faces, it.shortcut, f.theme.text.small * s));
-            try label.draw(f, text, it.shortcut, .{ .size = f.theme.text.small, .color = if (lit) c.on_accent else c.text_muted, .@"align" = .end });
+            const sw = @ceil(measure.width(f.faces, it.shortcut, f.theme.text_sizes.caption * s));
+            try label.draw(f, text, it.shortcut, .{ .size = f.theme.text_sizes.caption, .color = if (lit) c.on_accent else c.text_muted, .@"align" = .end });
             try label.draw(f, .{ .x = text.x, .y = text.y, .w = @max(0, text.w - sw - gap), .h = text.h }, it.label, .{ .color = fg });
         } else try label.draw(f, text, it.label, .{ .color = fg });
         // Its submenu, inside this popup: a press in it keeps this open.
@@ -286,7 +287,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         try sc.end(f);
         try sc.bars(f, scroll_id, bounds, f.theme.scrollbar());
     }
-    try popup.endPopup(f);
+    try pop.end();
     f.popId();
     if (enter) if (enter_at) |k| if (k < items.len and !items[k].disabled and !items[k].separator) {
         res.chosen = k;
@@ -417,8 +418,8 @@ fn width(f: *const Ui.Frame, items: []const Item) f32 {
     for (items) |it| {
         if (it.separator) continue;
         checks = checks or it.checked != null;
-        var w = measure.width(f.faces, it.label, f.theme.text.body * s);
-        if (it.items.len > 0) w += 2 * gap else if (it.shortcut.len > 0) w += 2 * gap + measure.width(f.faces, it.shortcut, f.theme.text.small * s);
+        var w = measure.width(f.faces, it.label, f.theme.text_sizes.body * s);
+        if (it.items.len > 0) w += 2 * gap else if (it.shortcut.len > 0) w += 2 * gap + measure.width(f.faces, it.shortcut, f.theme.text_sizes.caption * s);
         widest = @max(widest, w);
     }
     return @ceil(widest + (if (checks) row_h else gap) + gap);
@@ -430,8 +431,8 @@ fn checkMark(f: *Ui.Frame, box: Rect, color: Color) !void {
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
     const lw = @max(1, @round(1.5 * f.scale));
-    try f.add(.{ .line = .{ .from = .{ .x = cx - 1.5 * u, .y = cy }, .to = .{ .x = cx - 0.5 * u, .y = cy + u }, .width = lw, .color = color } });
-    try f.add(.{ .line = .{ .from = .{ .x = cx - 0.5 * u, .y = cy + u }, .to = .{ .x = cx + 1.5 * u, .y = cy - u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - 1.5 * u, .y = cy }, .to = .{ .x = cx - 0.5 * u, .y = cy + u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - 0.5 * u, .y = cy + u }, .to = .{ .x = cx + 1.5 * u, .y = cy - u }, .width = lw, .color = color } });
 }
 
 /// A chevron pointing right, centered in `box`: the item opens a submenu.
@@ -440,8 +441,8 @@ fn chevron(f: *Ui.Frame, box: Rect, color: Color) !void {
     const cx = @round(box.x + box.w / 2 - u / 4);
     const cy = @round(box.y + box.h / 2);
     const lw = @max(1, @round(1.5 * f.scale));
-    try f.add(.{ .line = .{ .from = .{ .x = cx - u / 2, .y = cy - u }, .to = .{ .x = cx + u / 2, .y = cy }, .width = lw, .color = color } });
-    try f.add(.{ .line = .{ .from = .{ .x = cx + u / 2, .y = cy }, .to = .{ .x = cx - u / 2, .y = cy + u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - u / 2, .y = cy - u }, .to = .{ .x = cx + u / 2, .y = cy }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx + u / 2, .y = cy }, .to = .{ .x = cx - u / 2, .y = cy + u }, .width = lw, .color = color } });
 }
 
 const ContextState = struct {
@@ -486,7 +487,7 @@ pub fn contextMenu(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, area:
 fn isMenuKey(k: @import("../platform/event.zig").Event.Key) bool {
     const m = k.mods;
     if (m.ctrl or m.alt or m.super) return false;
-    return (k.key == .menu and !m.shift) or (k.key == .f10 and m.shift);
+    return (k.sym == .menu and !m.shift) or (k.sym == .f10 and m.shift);
 }
 
 /// Widget `id`'s area last frame, if it had one.
@@ -544,7 +545,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -553,8 +554,8 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const ax = rect.x + rect.w - pad - arrow;
     const ay = @round(rect.y + rect.h / 2 - arrow / 2);
     const lw = @max(1, @round(1.5 * s));
-    try f.add(.{ .line = .{ .from = .{ .x = ax - arrow, .y = ay }, .to = .{ .x = ax, .y = ay + arrow }, .width = lw, .color = c.text } });
-    try f.add(.{ .line = .{ .from = .{ .x = ax, .y = ay + arrow }, .to = .{ .x = ax + arrow, .y = ay }, .width = lw, .color = c.text } });
+    try f.draw(.{ .line = .{ .from = .{ .x = ax - arrow, .y = ay }, .to = .{ .x = ax, .y = ay + arrow }, .width = lw, .color = c.text } });
+    try f.draw(.{ .line = .{ .from = .{ .x = ax, .y = ay + arrow }, .to = .{ .x = ax + arrow, .y = ay }, .width = lw, .color = c.text } });
 
     const chosen = try optionsMenu(f, id, rect, &st.open, options, selected.*, opts.label) orelse return false;
     const changed = chosen != selected.*;
@@ -601,7 +602,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     };
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
-    const text_px = f.theme.text.body * s;
+    const text_px = f.theme.text_sizes.body * s;
     const c = f.theme.colors;
     try f.pushId(id);
     const tids = try f.arena.alloc(Id, menus_.len);
@@ -620,7 +621,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const reachable = menus_.len > 0 and f.input.?.inTrap(tids[0]);
     if (opts.keys and reachable) for (f.events, 0..) |e, n| switch (e) {
         .key => |k| {
-            if (k.key == .alt_left or k.key == .alt_right) {
+            if (k.sym == .alt_left or k.sym == .alt_right) {
                 if (k.pressed and !k.repeat) {
                     st.alt_down = true;
                     st.alt_alone = true;
@@ -635,13 +636,13 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             st.alt_alone = false;
             const m = k.mods;
             if (m.ctrl or m.super) continue;
-            if (k.key == .f10 and !m.alt and !m.shift) {
+            if (k.sym == .f10 and !m.alt and !m.shift) {
                 if (!k.repeat) toggle(f, st, tids, n);
                 continue;
             }
             const on_title = if (st.keyed) |at| st.open == null and n < f.targets.len and f.targets[n] == tids[at] else false;
             // Alt+letter anywhere, or the letter alone on a title.
-            if ((m.alt or on_title) and !m.shift) if (letter(k.key)) |ch| {
+            if ((m.alt or on_title) and !m.shift) if (letter(k.sym)) |ch| {
                 for (marks, 0..) |mk, at| if (mk.key == ch) {
                     openByKeys(f, st, menus_, mids, at, n, 1);
                     break;
@@ -650,10 +651,10 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             };
             if (!on_title or m.alt) continue;
             const at = st.keyed.?;
-            switch (k.key) {
+            switch (k.sym) {
                 .left, .right => {
                     const len: isize = @intCast(menus_.len);
-                    const next: usize = @intCast(@mod(@as(isize, @intCast(at)) + @as(isize, if (k.key == .left) -1 else 1), len));
+                    const next: usize = @intCast(@mod(@as(isize, @intCast(at)) + @as(isize, if (k.sym == .left) -1 else 1), len));
                     st.keyed = next;
                     f.focusAfter(tids[next], n);
                 },
@@ -707,7 +708,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
-        if (lit) try f.add(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
+        if (lit) try f.draw(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
         if (keyed) try common.focusRing(f, t.*, radius);
         try label.draw(f, t.*, mk.text, .{ .@"align" = .center });
         if (underline) if (mk.key != null) {
@@ -716,7 +717,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             const ux = @round(t.x + (t.w - tw) / 2 + measure.width(f.faces, mk.text[0..mk.at], text_px));
             const uw = @max(1, @round(measure.width(f.faces, mk.text[mk.at..@min(end, mk.text.len)], text_px)));
             const uy = @round(t.y + t.h / 2 + text_px * 0.55) + 0.5;
-            try f.add(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
+            try f.draw(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
         };
     }
     f.endNode();
@@ -953,7 +954,7 @@ test "a dialog over a context menu's area keeps its right clicks; a button benea
         fn build(app: *@This(), f: *Ui.Frame) !?usize {
             _ = try button(f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 30 }, "Beneath", .{});
             const r = try contextMenu(f, @src(), whole, &edit, .{ .label = "Edit" });
-            if (try dialog.beginDialog(f, @src(), &app.open, 200, 120, .{ .title = "Rename" })) |_| try dialog.endDialog(f);
+            if (try dialog.beginDialog(f, @src(), &app.open, 200, 120, .{ .title = "Rename" })) |dlg| try dlg.end();
             try f.end();
             return if (r) |p| p.item else null;
         }
@@ -1589,7 +1590,7 @@ fn keyFocused(f: *const Ui.Frame, name: []const u8) bool {
 }
 
 fn release(t: *t_ui.TestUi, k: Key) void {
-    t.ui.addEvent(.{ .key = .{ .key = k, .code = 0, .pressed = false } });
+    t.ui.addEvent(.{ .key = .{ .sym = k, .code = 0, .pressed = false } });
 }
 
 /// A frame with a text field focused and the bar.
@@ -1832,9 +1833,10 @@ test "with a modal dialog up, the menu bar's keys and the Menu key open nothing 
             _ = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, &mnemonic_menus, .{});
             _ = try contextMenu(f, @src(), whole, &edit, .{ .label = "Ctx" });
             const dialog = @import("dialog.zig");
-            if (try dialog.beginDialog(f, @src(), &open, 200, 120, .{ .title = "Rename" })) |r| {
+            if (try dialog.beginDialog(f, @src(), &open, 200, 120, .{ .title = "Rename" })) |dlg| {
+                const r = dlg.rect;
                 _ = try @import("button.zig").button(f, @src(), .{ .x = r.x, .y = r.y, .w = 60, .h = 30 }, "OK", .{});
-                try dialog.endDialog(f);
+                try dlg.end();
             }
             try f.end();
         }
@@ -2257,7 +2259,7 @@ test "#763: popupMenu through widgets: opened by the app, Enter picks its first 
     open = true; // a key of the app's, say
     try Run.frame(&t, &open, &owner, &picked);
     try testing.expect(open);
-    t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true } });
+    t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
     release(&t, .enter);
     try Run.frame(&t, &open, &owner, &picked);
     try testing.expectEqual(@as(usize, 0), picked.?.item);

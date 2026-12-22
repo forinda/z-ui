@@ -78,7 +78,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.md * s);
         const h = w.controlHeight(f);
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The step shown, and whether it's the last one shown.
         const step = form.currentStep();
@@ -114,7 +114,7 @@ pub const App = struct {
         const bw: L.Size = .fixed(@round(130 * s));
         const back = if (first) null else try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
         const go_on = try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
-        l.solve(f.content);
+        l.solve(f.client);
 
         _ = try w.stepIndicator(f, @src(), l.rect(indicator), form, .{ .label = "Sign-up steps" });
         // The step's fields only: the others aren't built.

@@ -251,12 +251,14 @@ pub const Cell = struct {
     column_span: u32 = 1,
     /// Rows covered, as `column_span`.
     row_span: u32 = 1,
-    /// Across its columns (CSS's `justify-self`): `stretch` fills the
-    /// area when the child is sized `fit`; `fixed` children keep their
-    /// size and sit at the start.
-    justify: Align = .stretch,
-    /// Across its rows (CSS's `align-self`), as `justify`.
-    alignment: Align = .stretch,
+    /// Along the row, across its columns (CSS's `justify-self`):
+    /// `stretch` fills the area when the child is sized `fit`; `fixed`
+    /// children keep their size and sit at the start. Named as a flex
+    /// node's `Style.main_align`, a row's main axis.
+    main_align: Align = .stretch,
+    /// Across the row, down its rows (CSS's `align-self`), as
+    /// `main_align`.
+    cross_align: Align = .stretch,
 };
 
 /// How a node sizes itself and places its children.
@@ -858,7 +860,7 @@ fn spanOf(cell: Cell, a: usize, n: usize) struct { first: usize, count: usize } 
 }
 
 fn alignOf(cell: Cell, a: usize) Align {
-    return if (a == 0) cell.justify else cell.alignment;
+    return if (a == 0) cell.main_align else cell.cross_align;
 }
 
 /// A grid's gap along axis `a` (between columns, or rows), made sane.
@@ -1759,16 +1761,16 @@ test "each cell is aligned in its area on its own; stretch fills it within the c
     const root = try l.node(.none, .{ .grid = .{ .columns = &.{.fixed(100)}, .rows = &.{.fixed(40)} } });
     const small: Style = .{ .width = .fixed(20), .height = .fixed(10) };
     var s = small;
-    s.cell = .{ .justify = .start, .alignment = .end };
+    s.cell = .{ .main_align = .start, .cross_align = .end };
     const a = try l.node(root, s);
-    s.cell = .{ .justify = .center, .alignment = .center };
+    s.cell = .{ .main_align = .center, .cross_align = .center };
     const b = try l.node(root, s);
-    s.cell = .{ .justify = .end, .alignment = .start };
+    s.cell = .{ .main_align = .end, .cross_align = .start };
     const c = try l.node(root, s);
     const filled = try l.node(root, .{});
     const capped = try l.node(root, .{ .height = .{ .max = 8 } });
-    const grown = try l.node(root, .{ .width = .grow, .height = .grow, .cell = .{ .justify = .end, .alignment = .center } });
-    const half = try l.node(root, .{ .width = .percent(50), .height = .fixed(10), .cell = .{ .justify = .end } });
+    const grown = try l.node(root, .{ .width = .grow, .height = .grow, .cell = .{ .main_align = .end, .cross_align = .center } });
+    const half = try l.node(root, .{ .width = .percent(50), .height = .fixed(10), .cell = .{ .main_align = .end } });
     // Too big for its cell: shrinks to it when its min allows, else overflows.
     const loose = try l.node(root, .{ .width = .{ .min = 0 }, .height = .fixed(5) });
     _ = try l.node(loose, .{ .width = .fixed(150) });

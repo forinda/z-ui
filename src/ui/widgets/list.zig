@@ -199,9 +199,9 @@ pub const List = struct {
         const selected = k >= l.low and k <= l.high;
         const c = f.theme.colors;
         if (selected) {
-            try f.add(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            try f.add(.{ .rect = .{ .bounds = rect, .color = c.control } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control } });
         };
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
@@ -221,7 +221,7 @@ pub const List = struct {
     /// even when building the rows failed: it ends `Options.style`.
     pub fn end(l: *List) Store.Error!Result {
         const f = l.f;
-        defer f.popTheme(); // beginList's style
+        defer f.pop(); // beginList's style
         if (l.in_row) {
             f.endNode();
             l.in_row = false;
@@ -229,14 +229,14 @@ pub const List = struct {
         if (l.gap) |g| {
             const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
             const thick = @max(2, @round(2 * f.scale));
-            try f.add(.{ .rect = .{ .bounds = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
         }
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
             const in = @round(2 * f.scale);
             try common.focusRing(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale);
         }
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
         f.endNode();
         try l.scroll.bars(f, l.scroll_id, l.bounds, f.theme.scrollbar());
         (try f.state(Scroll, l.scroll_id)).* = l.scroll;
@@ -250,7 +250,7 @@ pub const List = struct {
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
     // The style holds for the rows built until `end`, which pops it.
     try f.pushStyle(opts.style);
-    errdefer f.popTheme();
+    errdefer f.pop();
     const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     // The rows' part: below the header, if any.
     const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));
@@ -298,7 +298,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
         const s = selected.*;
-        switch (e.key.key) {
+        switch (e.key.sym) {
             .down => selected.* = @min(s + 1, count - 1),
             .up => selected.* = s -| 1,
             .page_down => selected.* = s + @min(page, count - 1 - s),
@@ -320,7 +320,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         moved = true;
         // A move without Shift starts the range over; Enter and the
         // tree's keys leave it.
-        const moves = switch (e.key.key) {
+        const moves = switch (e.key.sym) {
             .enter, .right, .left => false,
             else => true,
         };
@@ -387,7 +387,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
     const last = first + @min(in_view, count - first);
     try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else if (opts.tree) .tree else .list, .label = opts.label, .bounds = whole });
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .push_clip = rect });
     return .{
         .f = f,
         .id = id,
@@ -685,7 +685,7 @@ test "held Enter activates once; Right and Left do nothing in a plain list" {
     try x.frame(100, .{});
     t_ui.key(&x.t.ui, .tab);
     try x.frame(100, .{});
-    x.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .repeat = true } });
+    x.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .repeat = true } });
     try x.frame(100, .{});
     try testing.expectEqual(null, x.result.activated);
     // Scrolled away from the selection: Right and Left leave the view be.

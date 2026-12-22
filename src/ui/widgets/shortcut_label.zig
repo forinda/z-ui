@@ -48,7 +48,7 @@ const Metrics = struct { size: f32, cap_h: f32, pad: f32, gap: f32 };
 
 fn metrics(f: *const Ui.Frame) Metrics {
     const s = f.scale;
-    const size = f.theme.text.small * s;
+    const size = f.theme.text_sizes.caption * s;
     const line = if (f.faces.len > 0) measure.lineMetrics(f.faces[0].font, size).height else size * 1.25;
     return .{ .size = size, .cap_h = @ceil(line + 2 * f.theme.spacing.xs * s), .pad = @round(f.theme.spacing.sm * s), .gap = @round(f.theme.spacing.xs * s) };
 }
@@ -89,9 +89,9 @@ fn cap(f: *Ui.Frame, key: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
         const c = f.theme.colors;
         const r: Rect = .{ .x = a.x + x, .y = a.y, .w = w, .h = m.cap_h };
         const radius = f.theme.radii.md * f.scale;
-        try f.add(.{ .rect = .{ .bounds = r, .color = c.control, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
-        try label.draw(f, r, key, .{ .size = f.theme.text.small, .@"align" = .center, .color = if (a.muted) c.text_muted else c.text });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = c.control, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+        try label.draw(f, r, key, .{ .size = f.theme.text_sizes.caption, .@"align" = .center, .color = if (a.muted) c.text_muted else c.text });
     }
     return w;
 }
@@ -99,7 +99,7 @@ fn cap(f: *Ui.Frame, key: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
 /// A "+" or " or " between caps; its width with a gap each side.
 fn word(f: *Ui.Frame, text: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
     const w = textWidth(f, text, m.size) + 2 * m.gap;
-    if (at) |a| try label.draw(f, .{ .x = a.x + x, .y = a.y, .w = w, .h = m.cap_h }, text, .{ .size = f.theme.text.small, .@"align" = .center, .color = f.theme.colors.text_muted });
+    if (at) |a| try label.draw(f, .{ .x = a.x + x, .y = a.y, .w = w, .h = m.cap_h }, text, .{ .size = f.theme.text_sizes.caption, .@"align" = .center, .color = f.theme.colors.text_muted });
     return w;
 }
 

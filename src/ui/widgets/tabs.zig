@@ -164,7 +164,7 @@ const State = struct {
 /// is built: out of memory leaves it as it was.
 pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const n = labels.len;
     const id = f.id(src, opts.key);
     const st = f.state(State, id) catch |e| switch (e) {
@@ -177,7 +177,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var sel = old;
     const c = f.theme.colors;
     const s = f.scale;
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     const pad = f.theme.spacing.lg * s;
     const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it
@@ -233,23 +233,23 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .key => |k| if (n > 0 and k.pressed and common.sentTo(f, ev, id, i)) {
                 const m = k.mods;
                 if (m.alt or m.super) continue;
-                if (m.ctrl and !m.shift and k.key == .w and !k.repeat) {
+                if (m.ctrl and !m.shift and k.sym == .w and !k.repeat) {
                     if (!opts.closable or kind == .move) continue;
                     kind = .close;
                     n_closed = addOnce(closed, n_closed, sel);
-                } else if (m.ctrl and m.shift and (k.key == .page_up or k.key == .page_down)) {
+                } else if (m.ctrl and m.shift and (k.sym == .page_up or k.sym == .page_down)) {
                     if (!opts.reorder or kind == .close) continue;
                     // Keys move the chosen tab; another tab moving in the
                     // same frame isn't one move.
                     if (moved) |mv| if (mv.to != sel) continue;
-                    const to = if (k.key == .page_down) @min(sel + 1, n - 1) else sel -| 1;
+                    const to = if (k.sym == .page_down) @min(sel + 1, n - 1) else sel -| 1;
                     if (to == sel) continue;
                     kind = .move;
                     const from = if (moved) |mv| mv.from else sel; // not in the result location: it reads `moved`
                     moved = .{ .from = from, .to = to };
                     sel = to;
                 } else if (!m.ctrl and !m.shift) {
-                    sel = switch (k.key) {
+                    sel = switch (k.sym) {
                         .right => (sel + 1) % n,
                         .left => (sel + n - 1) % n,
                         .home => 0,
@@ -313,7 +313,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     try f.beginNode(.{ .id = id, .role = .tab_list, .label = opts.label, .bounds = rect });
     const rects = try f.arena.alloc(Rect, n);
     for (rects, 0..) |*r, k| r.* = .{ .x = rect.x + xs[k] - off, .y = rect.y, .w = xs[k + 1] - xs[k], .h = rect.h };
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .push_clip = rect });
     for (labels, rects, 0..) |text, r, k| {
         const chosen = k == sel;
         const tid = tabId(f, k);
@@ -330,7 +330,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
-        if (hovered and !chosen) try f.add(.{ .rect = .{ .bounds = r, .color = c.control } });
+        if (hovered and !chosen) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control } });
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
             try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
@@ -343,9 +343,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (mod and !(opts.closable and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
         } else if (opts.closable and (chosen or hovered)) {
-            if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
             try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
         }
         if (chosen) {
@@ -354,7 +354,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             // resizes or scrolls takes it along at once.
             const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
-            try f.add(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
                 try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
@@ -363,9 +363,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     }
     if (gap) |g| {
         const w = @max(2, @round(2 * s));
-        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     f.endNode();
     // The whole frame built: the choice and the scroll take.
     st.offset = target;
@@ -1125,10 +1125,10 @@ test "#432: out of memory in any frame of closes and moves comes back as an erro
             ui.reduced_motion = true;
             var sel: usize = 1;
             const steps = [_]@import("../platform/event.zig").Event{
-                .{ .key = .{ .key = .tab, .code = 0, .pressed = true } },
-                .{ .key = .{ .key = .page_down, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } },
-                .{ .key = .{ .key = .w, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } },
-                .{ .key = .{ .key = .right, .code = 0, .pressed = true } },
+                .{ .key = .{ .sym = .tab, .code = 0, .pressed = true } },
+                .{ .key = .{ .sym = .page_down, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } },
+                .{ .key = .{ .sym = .w, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } },
+                .{ .key = .{ .sym = .right, .code = 0, .pressed = true } },
             };
             for (steps) |e| {
                 ui.addEvent(e);

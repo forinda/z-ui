@@ -150,7 +150,7 @@ pub const Document = struct {
     }
 
     /// Adds the commands that draw the document into `rect` (pixels) to
-    /// `sink`, anything with `add(DrawList.Command) !void` (a
+    /// `sink`, anything with `draw(DrawList.Command) !void` (a
     /// `DrawList` through a small adapter, or a frame). The commands
     /// borrow the document's memory: keep it until they're rendered.
     /// They open at most `max_groups` (8) groups and `max_groups + 1`
@@ -158,12 +158,12 @@ pub const Document = struct {
     /// included): call it with no more than 8 groups open.
     pub fn draw(d: *const Document, rect: DrawList.Rect, sink: anytype) !void {
         const v = d.transformFor(rect);
-        try sink.add(.{ .push_clip = rect });
+        try sink.draw(.{ .push_clip = rect });
         for (d.items) |it| switch (it) {
             .shape => |s| {
                 var p = s;
                 p.transform = s.transform.then(v);
-                try sink.add(.{ .path = p });
+                try sink.draw(.{ .path = p });
             },
             .group => |g| {
                 var clip = g.clip;
@@ -178,7 +178,7 @@ pub const Document = struct {
                 const y0 = @max(rect.y, @min(a.y, b.y) - pad);
                 const x1 = @min(rect.x + rect.w, @max(a.x, b.x) + pad);
                 const y1 = @min(rect.y + rect.h, @max(a.y, b.y) + pad);
-                try sink.add(.{ .push_group = .{
+                try sink.draw(.{ .push_group = .{
                     .bounds = .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) },
                     .clip = clip,
                     .opacity = g.opacity,
@@ -187,10 +187,10 @@ pub const Document = struct {
                     .filter_scale = @sqrt(@abs(v.a * v.d - v.b * v.c)),
                 } });
             },
-            .end_mask => try sink.add(.end_mask),
-            .end => try sink.add(.pop_group),
+            .end_mask => try sink.draw(.end_mask),
+            .end => try sink.draw(.pop_group),
         };
-        try sink.add(.pop_clip);
+        try sink.draw(.pop_clip);
     }
 };
 
@@ -2255,7 +2255,7 @@ fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
 /// Adds draw commands to a DrawList (for tests).
 const ListSink = struct {
     list: *DrawList,
-    pub fn add(s: ListSink, c: DrawList.Command) !void {
+    pub fn draw(s: ListSink, c: DrawList.Command) !void {
         try s.list.add(testing.allocator, c);
     }
 };

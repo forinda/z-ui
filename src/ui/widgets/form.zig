@@ -521,7 +521,7 @@ pub fn Form(comptime T: type) type {
                 log.info("form: the check of {s} couldn't start: {t}", .{ r.pattern, e });
                 st.* = .{ .seen = st.seen, .changed_ms = st.changed_ms, .result = .failed, .result_hash = h };
                 // A frame to show it (the field may be drawn already).
-                f.redraw_in = @min(f.redraw_in orelse 1, 1);
+                f.redrawIn(1);
                 return;
             };
             st.armed = false;
@@ -529,7 +529,7 @@ pub fn Form(comptime T: type) type {
             st.flight_hash = h;
             st.result = .none;
             // A frame to show it waiting (`Bound.pending`, busy).
-            f.redraw_in = @min(f.redraw_in orelse 1, 1);
+            f.redrawIn(1);
         }
 
         /// Starts rule `k`'s check unless it's refused by its rules,
@@ -616,7 +616,7 @@ pub fn Form(comptime T: type) type {
                 // The frame's input may be on its way to the step's
                 // fields, built after this: move on the next frame.
                 form.advance_due = true;
-                f.redraw_in = 0;
+                f.redrawIn(0);
                 return true;
             }
             form.waiting_step = null;
@@ -956,7 +956,7 @@ pub fn Form(comptime T: type) type {
                 control = r.id;
                 break;
             };
-            try field_mod.endField(f, fld.field);
+            try fld.field.end();
             try form.asyncField(f, fld.path, control, fld.field.state);
             // Nothing built: no field (its path still counts).
             const invalid = own_invalid orelse return;
@@ -999,7 +999,7 @@ pub fn Form(comptime T: type) type {
                     } else {
                         st.armed = true;
                         const left: u32 = @intCast(@min(due - f.time_ms, check_delay_ms));
-                        f.redraw_in = @min(f.redraw_in orelse left, left);
+                        f.redrawIn(left);
                     }
                 }
                 if (form.asyncPending(k)) f.setBusy(control);
@@ -1150,7 +1150,7 @@ pub fn Form(comptime T: type) type {
             } else false;
             if (!later) return false;
             for (f.events, 0..) |e, n| {
-                if (e != .key or !e.key.pressed or e.key.repeat or e.key.key != .enter) continue;
+                if (e != .key or !e.key.pressed or e.key.repeat or e.key.sym != .enter) continue;
                 const m = e.key.mods;
                 if (m.ctrl or m.alt or m.super or m.shift) continue;
                 const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |i| i.focused else Id.none;
@@ -1223,7 +1223,7 @@ pub fn Form(comptime T: type) type {
                 if (form.waiting_step) |w| if (form.current == w) {
                     form.waiting_step = null;
                     form.advance(w);
-                    f.redraw_in = 0; // a frame built from the new step
+                    f.redrawIn(0); // a frame built from the new step
                 };
             }
             form.settle();
@@ -1470,8 +1470,8 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const row = rowHeight(f);
     const radius = f.theme.radii.md * s;
     const title = try std.fmt.allocPrint(f.arena, "{d} problem{s} to fix", .{ items.len, if (items.len == 1) "" else "s" });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = .alert, .label = title, .bounds = rect });
     defer f.endNode();
     const x = rect.x + pad + row + gap;
@@ -1480,7 +1480,7 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     try icon.icon(f, .{ .x = rect.x + pad, .y = y, .w = row, .h = row }, lucide.circle_alert, .{ .size = 16, .weight = 1.5, .color = c.invalid });
     try label_mod.draw(f, .{ .x = x, .y = y, .w = w, .h = row }, title, .{ .color = c.invalid });
     y += row;
-    const size = f.theme.text.body * s;
+    const size = f.theme.text_sizes.body * s;
     for (items, 0..) |it, k| {
         if (y + row > rect.y + rect.h) break;
         const r: Rect = .{ .x = x, .y = y, .w = w, .h = row };
@@ -1497,7 +1497,7 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         // Underlined: a link isn't told by its color alone.
         const tw = if (f.faces.len > 0) @min(w, measure.width(f.faces, it.text, size)) else 0;
         const ly = @round(r.y + r.h / 2 + size * 0.55);
-        try f.add(.{ .line = .{ .from = .{ .x = x, .y = ly }, .to = .{ .x = x + tw, .y = ly }, .width = @max(1, @round(s)), .color = c.accent } });
+        try f.draw(.{ .line = .{ .from = .{ .x = x, .y = ly }, .to = .{ .x = x + tw, .y = ly }, .width = @max(1, @round(s)), .color = c.accent } });
         if (i.focused) try common.focusRing(f, r, f.theme.radii.sm * s);
         if (common.activated(f, link, i)) f.focus(it.control);
     }
@@ -1511,7 +1511,7 @@ pub fn formErrorsContent(f: *Ui.Frame, form: anytype) error{OutOfMemory}!layout.
 }
 
 fn rowHeight(f: *const Ui.Frame) f32 {
-    return @round(f.theme.text.body * 1.75 * f.scale);
+    return @round(f.theme.text_sizes.body * 1.75 * f.scale);
 }
 
 /// What the summary lists (see `formErrors`), in the frame's arena.
@@ -3125,7 +3125,7 @@ test "#531: Enter means Next on a step that isn't the last; not from a text area
     // Ctrl+Enter isn't Enter.
     s.click(findNode(&s.f, .text_input, "Email").?.bounds);
     try s.frame();
-    s.t.ui.addEvent(.{ .key = .{ .key = .enter, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.t.ui.addEvent(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
     s.enter = true;
     try s.frame();
     try testing.expect(!s.entered);

@@ -8,7 +8,7 @@
 //! move onto it, and persistent). The widget's semantic node is described by the text, so a
 //! screen reader reads it with the widget, and, while it shows, by the
 //! tooltip's node (`described_by`). The wait asks the frame loop
-//! for a frame when it's over (`Frame.redraw_in`), so an idle window
+//! for a frame when it's over (`Frame.redrawIn`), so an idle window
 //! stays idle. Where the window has popups of its own
 //! (`Frame.popup_native`) it goes on one, with no grab, placed by the
 //! system below the widget and free to pass the window's edge. Text
@@ -146,7 +146,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         }
     }
     if (st.dismissed == null and (over or keyed)) for (f.events, 0..) |e, i| {
-        if (e != .key or !e.key.pressed or e.key.key != .escape or e.key.repeat) continue;
+        if (e != .key or !e.key.pressed or e.key.sym != .escape or e.key.repeat) continue;
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super or m.shift) continue;
         // The key went to the widget (focused), or to none in the test
@@ -196,7 +196,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const waited = f.time_ms - since;
     if (waited < opts.delay_ms) {
         const left: u32 = @intCast(opts.delay_ms - waited);
-        f.redraw_in = @min(f.redraw_in orelse left, left);
+        f.redrawIn(left);
         return;
     }
     // No text yet: the app is told, once, to look it up.
@@ -209,13 +209,13 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     }
 
     const s = f.scale;
-    const size = f.theme.text.small * s;
+    const size = f.theme.text_sizes.caption * s;
     const pad_x = @round(f.theme.spacing.md * s);
     const pad_y = @round(f.theme.spacing.xs * s);
     // Wrapped at `max_width` (newlines always), the box as wide as its
     // widest line and as tall as its lines.
     const wraps = opts.max_width != null;
-    const lc = try label.content(f, text, .{ .size = f.theme.text.small, .wrap = wraps });
+    const lc = try label.content(f, text, .{ .size = f.theme.text_sizes.caption, .wrap = wraps });
     // Never wider than the window: placed, it would be cut to it.
     const room = @max(0, f.width - 2 * pad_x);
     const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
@@ -238,13 +238,13 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
+    try f.draw(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
-        try label.draw(f, box, text, .{ .size = f.theme.text.small, .color = c.background, .@"align" = .center });
+        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center });
     } else {
-        try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text.small, .color = c.background, .wrap = wraps });
+        try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .wrap = wraps });
     }
-    try common.endFade(f, fading);
+    try fading.end();
     try f.describe(.{ .id = tip_id, .role = .tooltip, .label = text, .bounds = box });
     f.relate(widget, .described_by, tip_id);
     // Shown by the pointer, its box hides what's beneath from the
@@ -507,7 +507,7 @@ const Keyed = struct {
         _ = try button(&f, @src(), .{ .x = 200, .y = 50, .w = 80, .h = 30 }, "Open", .{});
         if (cover) {
             var open = true;
-            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
         }
         try f.end();
         return f;
@@ -649,12 +649,12 @@ const Picture = struct {
     fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
-        if (clipped) try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
+        if (clipped) try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
         try tooltip(&f, @src(), target, "A picture", .{});
-        if (clipped) try f.add(.pop_clip);
+        if (clipped) try f.draw(.pop_clip);
         if (cover) {
             var open = true;
-            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+            if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
         }
         try f.end();
         return f;
@@ -685,7 +685,7 @@ test "#586: a picture's tooltip doesn't show through a popup over it, nor where 
 fn pictureAfterPopup(t: *t_ui.TestUi, scale: f32, extra: usize, at: Rect, pointer: @import("../platform/event.zig").Event.Point) !Ui.Frame {
     var f = try t.frame(400, 300, 1);
     var open = true;
-    if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
+    if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
     try f.end();
     t.ui.addEvent(.{ .pointer_motion = pointer });
     f = try t.frame(400, 300, scale);
@@ -763,10 +763,10 @@ const InDialog = struct {
         const dialog = @import("dialog.zig");
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
-        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |_| {
+        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |dlg| {
             _ = try button(&f, @src(), target, "Save", .{});
             try tooltip(&f, @src(), target, "Save the file", .{});
-            try dialog.endDialog(&f);
+            try dlg.end();
         }
         try f.end();
         return f;
@@ -802,7 +802,7 @@ const WithPopup = struct {
         var f = try t.frame(400, 300, 1);
         _ = try button(&f, @src(), target, "Save", .{});
         try tooltip(&f, @src(), target, "Save the file", .{});
-        if (try popup.beginPopup(&f, @src(), &open, .{ .x = 250, .y = 150, .w = 10, .h = 10 }, 100, 60, .{})) |_| try popup.endPopup(&f);
+        if (try popup.beginPopup(&f, @src(), &open, .{ .x = 250, .y = 150, .w = 10, .h = 10 }, 100, 60, .{})) |pop| try pop.end();
         try f.end();
         return f;
     }
@@ -876,14 +876,14 @@ const LabelInDialog = struct {
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
         var open = true;
-        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |_| {
+        if (try dialog.beginDialog(&f, @src(), &open, 300, 200, .{ .title = "Dialog" })) |dlg| {
             _ = try f.interact(f.id(@src(), 0), target, .{ .click = true });
             const id = f.id(@src(), 0);
             try f.describe(.{ .id = id, .role = .label, .label = "5 min ago", .bounds = target });
             try tooltip(&f, @src(), target, "At 14:05", .{ .widget = id, .delay_ms = 0 });
             var up = cover;
-            if (try popup.beginPopup(&f, @src(), &up, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |_| try popup.endPopup(&f);
-            try dialog.endDialog(&f);
+            if (try popup.beginPopup(&f, @src(), &up, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
+            try dlg.end();
         }
         try f.end();
         return f;
@@ -932,7 +932,7 @@ const Later = struct {
     fn field(f: *Ui.Frame) !void {
         const id = f.id(@src(), 0);
         _ = try f.interact(id, field_rect, .{ .click = true, .focus = true });
-        for (f.events, 0..) |e, i| if (e == .key and e.key.pressed and e.key.key == .escape and i < f.targets.len and f.targets[i] == id and !f.escape_taken) {
+        for (f.events, 0..) |e, i| if (e == .key and e.key.pressed and e.key.sym == .escape and i < f.targets.len and f.targets[i] == id and !f.escape_taken) {
             f.escape_taken = true;
             got += 1;
         };
@@ -1254,9 +1254,9 @@ test "review of #607: a picture's tooltip stays hoverable when only part of the 
             tt.ui.clock_ms = now;
             var f = try tt.frame(400, 300, 1);
             // Only the picture's left quarter shows; its centre is clipped away.
-            try f.add(.{ .push_clip = .{ .x = 50, .y = 50, .w = 20, .h = 30 } });
+            try f.draw(.{ .push_clip = .{ .x = 50, .y = 50, .w = 20, .h = 30 } });
             try tooltip(&f, @src(), target, "A picture", .{});
-            try f.add(.pop_clip);
+            try f.draw(.pop_clip);
             try f.end();
             return f;
         }
@@ -1374,7 +1374,7 @@ test "#626: a long tooltip wraps at its maximum width and grows down; its node k
     const box = shown(&f).?;
     const pad = 2 * @round(f.theme.spacing.md);
     try testing.expect(box.w <= 240 + pad);
-    const line = @ceil(measure.lineMetricsFor(f.faces, long_tip, f.theme.text.small).height);
+    const line = @ceil(measure.lineMetricsFor(f.faces, long_tip, f.theme.text_sizes.caption).height);
     try testing.expect(box.h >= 3 * line);
     for (f.semantics.nodes.items) |n| if (n.role == .tooltip) try testing.expectEqualStrings(long_tip, n.label);
     // Short text keeps its own width, one line.
@@ -1390,7 +1390,7 @@ test "#626: newlines start new lines; with no maximum width a tooltip stays on o
     try t.init();
     defer t.deinit();
     const f = try restOn(&t, target, "Save\nCtrl+S", .{});
-    const line = @ceil(measure.lineMetricsFor(f.faces, "Save", f.theme.text.small).height);
+    const line = @ceil(measure.lineMetricsFor(f.faces, "Save", f.theme.text_sizes.caption).height);
     try testing.expect(shown(&f).?.h >= 2 * line);
     var t2: t_ui.TestUi = undefined;
     try t2.init();
@@ -1559,6 +1559,6 @@ test "review of #719: in a window narrower than its maximum width a tooltip wrap
     try testing.expect(box.w <= 160);
     const pad_x = @round(f.theme.spacing.md);
     const pad_y = @round(f.theme.spacing.xs);
-    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text.small, .wrap = true });
+    const lc = try label.content(&f, long_tip, .{ .size = f.theme.text_sizes.caption, .wrap = true });
     try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
 }

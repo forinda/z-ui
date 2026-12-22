@@ -184,7 +184,7 @@ fn inside(r: Rect, x: f32, y: f32) bool {
 /// call. Draws nothing but the nodes in a frame without fonts.
 pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, spans: []const Span, opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     st.caret = edit.boundary(text, st.caret);
@@ -192,7 +192,7 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const clean = try cleaned(f.arena, text, spans);
     var links: std.ArrayList(Clean) = .empty;
     for (clean) |c| if (c.span.link != null) try links.append(f.arena, c);
-    const size = (opts.size orelse f.theme.text.body) * f.scale;
+    const size = (opts.size orelse f.theme.text_sizes.body) * f.scale;
     const laid: ?Laid = if (f.faces.len == 0) null else try lay(f, rect, text, clean, size);
 
     // Regions: the text (when selectable), then each link's parts over
@@ -352,7 +352,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
     if (m.alt or m.super) return;
     const lo = @min(st.caret, st.anchor);
     const hi = @max(st.caret, st.anchor);
-    switch (k.key) {
+    switch (k.sym) {
         .enter => if (!m.ctrl and !k.repeat) if (to.link) |l| try activated.append(f.arena, l),
         .c => if (m.ctrl) {
             if (lo < hi) {
@@ -366,7 +366,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
             st.caret = text.len;
         },
         .left, .right => if (selectable) {
-            const left = k.key == .left;
+            const left = k.sym == .left;
             if (lo < hi and !m.shift) {
                 st.caret = if (left) lo else hi;
             } else {
@@ -378,7 +378,7 @@ fn keyed(f: *Ui.Frame, st: *State, k: Event.Key, text: []const u8, to: KeyTarget
             if (!m.shift) st.anchor = st.caret;
         },
         .home, .end => if (selectable) {
-            st.caret = if (k.key == .home) 0 else text.len;
+            st.caret = if (k.sym == .home) 0 else text.len;
             if (!m.shift) st.anchor = st.caret;
         },
         else => {},
@@ -476,7 +476,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
     const c = f.theme.colors;
     const total = l.line_h * @as(f32, @floatFromInt(l.lines.len));
     const clip = total > rect.h;
-    if (clip) try f.add(.{ .push_clip = rect });
+    if (clip) try f.draw(.{ .push_clip = rect });
     const lo = @min(st.caret, st.anchor);
     const hi = @max(st.caret, st.anchor);
     const sel_color = if (focused) c.selection else c.selection_unfocused;
@@ -491,7 +491,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
             for (try hit.selection(f.arena, ln.run, shown, a, b)) |sp| {
                 const r: Rect = .{ .x = rect.x + ln.x + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = l.line_h };
                 try selected.append(f.arena, r);
-                try f.add(.{ .rect = .{ .bounds = r, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = r, .color = sel_color } });
             }
         }
         const colored = try ranges(f.arena, clean, ln.start, ln.end, c.text, c.accent, lo, hi);
@@ -504,13 +504,13 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
             if (s.index == p.link) break s.span;
         } else continue;
         const y = p.rect.y + l.baseline + @round(2 * f.scale) - edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = p.rect.x, .y = y }, .to = .{ .x = p.rect.x + p.rect.w, .y = y }, .width = edge, .color = span.color orelse c.accent } });
+        try f.draw(.{ .line = .{ .from = .{ .x = p.rect.x, .y = y }, .to = .{ .x = p.rect.x + p.rect.w, .y = y }, .width = edge, .color = span.color orelse c.accent } });
         // Selected, it is the text's color, as the glyphs over it.
         for (selected.items) |q| if (intersect(p.rect, q)) |o| {
-            try f.add(.{ .line = .{ .from = .{ .x = o.x, .y = y }, .to = .{ .x = o.x + o.w, .y = y }, .width = edge, .color = c.text } });
+            try f.draw(.{ .line = .{ .from = .{ .x = o.x, .y = y }, .to = .{ .x = o.x + o.w, .y = y }, .width = edge, .color = c.text } });
         };
     }
-    if (clip) try f.add(.pop_clip);
+    if (clip) try f.draw(.pop_clip);
     // The focused link outlined, every part of it; the label itself when
     // the keyboard brought focus to it (a click shows its selection).
     for (clean) |s| if (s.span.link != null and f.interaction(linkId(id, s.index)).focused) {
@@ -528,7 +528,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
 pub fn content(f: *Ui.Frame, text: []const u8, spans: []const Span, opts: Options) error{OutOfMemory}!layout.Content {
     var c = try label.content(f, text, .{ .size = opts.size, .wrap = true });
     const m = try f.arena.create(Measured);
-    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text.body) * f.scale };
+    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text_sizes.body) * f.scale };
     c.ctx = m;
     c.height = Measured.height;
     return c;

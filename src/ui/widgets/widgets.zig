@@ -188,7 +188,7 @@ pub const FindChange = find_bar_mod.Change;
 pub const TextHistory = edit_mod.TextHistory;
 
 pub const beginPopup = popup_mod.beginPopup;
-pub const endPopup = popup_mod.endPopup;
+pub const PopupView = popup_mod.PopupView;
 pub const PopupOptions = popup_mod.Options;
 pub const place = popup_mod.place;
 pub const Side = popup_mod.Side;
@@ -200,6 +200,7 @@ pub const Pane = pane_mod.Pane;
 pub const SplitNOptions = pane_mod.SplitNOptions;
 pub const panel = pane_mod.panel;
 pub const beginPanel = pane_mod.beginPanel;
+pub const PanelView = pane_mod.PanelView;
 
 // Dock areas (#749): panels as tabs in areas along the window's left,
 // right and bottom edges, around a center the app builds.
@@ -217,8 +218,6 @@ pub const DockOptions = dock_mod.Options;
 pub const DockView = dock_mod.DockView;
 /// Starts a `Dock` in a rect (`dock.beginDock`).
 pub const beginDock = dock_mod.beginDock;
-/// Ends it after its areas (`dock.endDock`).
-pub const endDock = dock_mod.endDock;
 // Dock layouts (#231, #232): a tree of splits and tab stacks, tabs
 // dragged to dock, panels detached into windows.
 /// The tree of splits and stacks the app keeps (`dock_layout.zig`).
@@ -232,8 +231,6 @@ pub const DockCommand = dock_layout_mod.Command;
 pub const DockLayoutOptions = dock_layout_mod.Options;
 /// Starts a `DockLayout` in a rect (`dock_layout.beginDockLayout`).
 pub const beginDockLayout = dock_layout_mod.beginDockLayout;
-/// Ends it: drag previews and drops (`dock_layout.endDockLayout`).
-pub const endDockLayout = dock_layout_mod.endDockLayout;
 /// A detached window's layout and size, as the app saves it.
 pub const DockDetached = dock_layout_mod.Detached;
 /// Writes the main layout, the detached windows' and the homes as
@@ -242,7 +239,6 @@ pub const writeDockWindows = dock_layout_mod.writeWindows;
 /// Reads that text back into layouts for the app to open windows for;
 /// it opens nothing (`dock_layout.parseWindows`).
 pub const parseDockWindows = dock_layout_mod.parseWindows;
-pub const endPanel = pane_mod.endPanel;
 pub const PanelOptions = pane_mod.PanelOptions;
 pub const statusBar = pane_mod.statusBar;
 
@@ -288,11 +284,9 @@ pub const ToolbarItem = toolbar_mod.Item;
 pub const ToolbarOptions = toolbar_mod.Options;
 
 pub const beginExpander = expander_mod.beginExpander;
-pub const endExpander = expander_mod.endExpander;
 pub const Expander = expander_mod.Expander;
 pub const ExpanderOptions = expander_mod.Options;
 pub const beginField = field_mod.beginField;
-pub const endField = field_mod.endField;
 pub const fieldContent = field_mod.content;
 pub const fieldLabelContent = field_mod.labelContent;
 pub const Field = field_mod.Field;
@@ -315,7 +309,6 @@ pub const AccordionOptions = expander_mod.AccordionOptions;
 /// Pages that take turns in one place, with a transition, and a switcher
 /// for them (`view_stack.zig`, #677).
 pub const beginViewStack = view_stack_mod.beginViewStack;
-pub const endViewStack = view_stack_mod.endViewStack;
 pub const ViewStack = view_stack_mod.ViewStack;
 pub const ViewStackOptions = view_stack_mod.Options;
 pub const ViewStackPage = view_stack_mod.Page;
@@ -328,7 +321,6 @@ pub const Navigation = navigation_mod.Navigation;
 pub const NavigationView = navigation_mod.NavigationView;
 pub const NavigationOptions = navigation_mod.Options;
 pub const beginNavigationView = navigation_mod.beginNavigationView;
-pub const endNavigationView = navigation_mod.endNavigationView;
 /// A button opening a menu, and a split button (`menu_button.zig`, #679).
 pub const menuButton = menu_button_mod.menuButton;
 pub const splitButton = menu_button_mod.splitButton;
@@ -353,11 +345,11 @@ pub const beginPreferencesGroup = preferences_mod.beginPreferencesGroup;
 pub const preferencesGroupContent = preferences_mod.preferencesGroupContent;
 pub const PreferencesGroup = preferences_mod.Group;
 pub const PreferencesGroupOptions = preferences_mod.GroupOptions;
+/// An expander row a preferences group began (`PreferencesGroup.beginExpanderRow`).
+pub const PreferencesExpanderRow = preferences_mod.ExpanderRow;
 /// An app's settings by page in a dialog, with a sidebar and a search
 /// over every row (`preferences_dialog.zig`, #698).
 pub const beginPreferencesDialog = preferences_dialog_mod.beginPreferencesDialog;
-/// Ends the dialog `beginPreferencesDialog` began.
-pub const endPreferencesDialog = preferences_dialog_mod.endPreferencesDialog;
 /// A preferences dialog being built: `next` gives the page to build.
 pub const PreferencesDialog = preferences_dialog_mod.PreferencesDialog;
 /// The dialog's state, kept by the app: the page shown, its sub-pages,
@@ -593,19 +585,20 @@ fn styled(f: *@import("../core/Ui.zig").Frame) !void {
     const tone: Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
     // Mocha red; Latte red darkened to 4.5:1 on control.
     const red: Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
-    const side = try beginPanel(f, r(0, 0, 130, 150), .{ .title = "Sidebar", .style = .{ .colors = .{ .surface = tone }, .radius = 0 } });
+    const pnl = try beginPanel(f, r(0, 0, 130, 150), .{ .title = "Sidebar", .style = .{ .colors = .{ .surface = tone }, .radius = 0 } });
+    const side = pnl.rect;
     var on = true;
     _ = try checkbox(f, @src(), r(side.x, side.y, side.w, 22), "Synced", &on, .{});
     _ = try button(f, @src(), r(side.x, side.y + 30, side.w, 28), "Delete", .{ .kind = .primary, .style = .{ .colors = .{ .accent = red }, .radius = 14 } });
-    endPanel(f);
+    pnl.end();
     try f.pushTheme(if (dark) Theme.light else Theme.dark);
-    try f.add(.{ .rect = .{ .bounds = r(140, 0, 160, 150), .color = f.theme.colors.background } });
+    try f.draw(.{ .rect = .{ .bounds = r(140, 0, 160, 150), .color = f.theme.colors.background } });
     _ = try button(f, @src(), r(150, 10, 100, 28), "Other", .{});
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
     try text.appendSlice(std.testing.allocator, "Large");
     _ = try textInput(f, @src(), r(150, 50, 140, 36), std.testing.allocator, &text, .{ .style = .{ .text_size = 20, .padding = 12 } });
-    f.popTheme();
+    f.pop();
 }
 
 fn controls(f: *@import("../core/Ui.zig").Frame) !void {
@@ -683,12 +676,13 @@ test "golden: a popup over what's built after it, dark and light" {
             const at: @import("../render/DrawList.zig").Rect = .{ .x = 10, .y = 10, .w = 70, .h = 28 };
             var open = true;
             _ = try button(&f, @src(), at, "Sort", .{});
-            if (try beginPopup(&f, @src(), &open, at, 120, 64, .{ .label = "Sort by" })) |in| {
+            if (try beginPopup(&f, @src(), &open, at, 120, 64, .{ .label = "Sort by" })) |pop| {
+                const in = pop.rect;
                 const Order = enum { name, date };
                 var order: Order = .date;
                 _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y, .w = in.w, .h = 28 }, "Name", &order, .name, .{});
                 _ = try radio(&f, @src(), .{ .x = in.x, .y = in.y + 28, .w = in.w, .h = 28 }, "Date", &order, .date, .{});
-                try endPopup(&f);
+                try pop.end();
             }
             try label(&f, .{ .x = 10, .y = 44, .w = 220, .h = 90 }, "Text built after the popup, drawn beneath it.", .{ .wrap = true });
             if (n == 0) try f.end();
@@ -844,7 +838,7 @@ pub const MenuPick = menu_mod.Pick;
 pub const MenuOptions = menu_mod.Options;
 
 pub const beginDialog = dialog_mod.beginDialog;
-pub const endDialog = dialog_mod.endDialog;
+pub const DialogView = dialog_mod.DialogView;
 pub const DialogOptions = dialog_mod.Options;
 
 pub const tooltip = tooltip_mod.tooltip;
@@ -878,7 +872,7 @@ test "#413: under run, transitions ask for frames while they move and none after
             fn build(app: *@This(), f: *@import("../core/Ui.zig").Frame) !void {
                 app.frames += 1;
                 _ = try button(f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "OK", .{});
-                if (try beginPopup(f, @src(), &app.open, .{ .x = 100, .y = 10, .w = 40, .h = 20 }, 80, 40, .{})) |_| try endPopup(f);
+                if (try beginPopup(f, @src(), &app.open, .{ .x = 100, .y = 10, .w = 40, .h = 20 }, 80, 40, .{})) |pop| try pop.end();
             }
         };
         var app: App = .{};

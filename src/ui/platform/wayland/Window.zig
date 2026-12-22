@@ -266,7 +266,7 @@ xdg_surface: u32 = 0,
 toplevel: u32 = 0,
 
 /// Window size in logical pixels (surface coordinates), from the last
-/// configure; `Frame` has the buffer size in physical pixels. A configure of 0 means
+/// configure; `Buffer` has the buffer size in physical pixels. A configure of 0 means
 /// "you choose": the restore size (`setSize`, else the default), within `limits`.
 width: i32 = 0,
 height: i32 = 0,
@@ -323,7 +323,7 @@ committed_width: i32 = 0,
 committed_height: i32 = 0,
 
 pool: Pool = .{},
-buffers: [2]Buffer = .{ .{}, .{} },
+buffers: [2]ShmBuffer = .{ .{}, .{} },
 /// Set once the compositor sent xdg_surface.configure and we acked it.
 configured: bool = false,
 // ponytail: the first seat only; multi-seat setups are rare on desktops.
@@ -534,7 +534,7 @@ pub const Pool = struct {
 };
 
 /// One of the two shared memory buffers frames are drawn into.
-pub const Buffer = struct {
+pub const ShmBuffer = struct {
     id: u32 = 0,
     /// Byte offset of this buffer in the pool.
     offset: usize = 0,
@@ -544,7 +544,7 @@ pub const Buffer = struct {
 
 /// A buffer to draw the next frame into. Pixels are ARGB8888: one u32
 /// per pixel, 0xAARRGGBB, premultiplied alpha, rows `stride` pixels apart.
-pub const Frame = struct {
+pub const Buffer = struct {
     pixels: []u32,
     /// Size in pixels: the logical window size times `scale`.
     width: i32,
@@ -982,7 +982,7 @@ pub fn close(w: *Window) void {
 /// Returns a free buffer at the current window size to draw into.
 /// Blocks (dispatching events) while the compositor holds both buffers.
 /// Contents are whatever was drawn into that buffer last time.
-pub fn frame(w: *Window) Error!Frame {
+pub fn frame(w: *Window) Error!Buffer {
     const pw = w.pixelSize(w.width);
     const ph = w.pixelSize(w.height);
     if (w.pool.width != pw or w.pool.height != ph) try w.createPool(pw, ph);
@@ -2202,7 +2202,7 @@ pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 /// areas changed since the frame shown before; null for all of it), ask
 /// for a frame callback, commit. The buffer stays busy until the compositor
 /// releases it; `canDraw` is false until the frame callback fires.
-pub fn present(w: *Window, f: Frame, damage: ?[]const Area) Error!void {
+pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
     const b = &w.buffers[f.buffer];
     const c = w.link();
     // A popup is shown with its window's frames, paced by that one's.
@@ -2846,7 +2846,7 @@ pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]Wind
 /// corner at `x`, `y` in the window's pixels (the box's place less the
 /// margin), and whether it must be drawn whole and shown (`fresh`: new
 /// buffers, a configure not committed yet).
-pub const PopupFrame = struct { frame: Frame, x: i32, y: i32, fresh: bool };
+pub const PopupFrame = struct { frame: Buffer, x: i32, y: i32, fresh: bool };
 
 /// A buffer to draw popup `key` into, at its window's scale; null until
 /// the compositor placed it, and once it closed it.
@@ -2866,7 +2866,7 @@ pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
 
 /// Shows popup `key`'s frame (`popupFrame`), `damage` as `present`'s.
 /// Popups opening from it can be made after this (`syncPopups`).
-pub fn presentPopup(w: *Window, key: u64, f: Frame, damage: ?[]const Area) Error!void {
+pub fn presentPopup(w: *Window, key: u64, f: Buffer, damage: ?[]const Area) Error!void {
     const p = w.popupOf(key) orelse return;
     try p.present(f, damage);
     p.role.?.mapped = true;
@@ -4462,11 +4462,11 @@ test "keys arrive named, with their text and modifiers" {
     try f.server.request(k, 2, .{ @as(u32, 6), w.surface }); // leave
     try expectEvents(&w, &.{
         .keyboard_enter,
-        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .key = .{ .sym = .a, .code = 30, .pressed = true } },
         .{ .text = .init("a") },
-        .{ .key = .{ .key = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = true } },
+        .{ .key = .{ .sym = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = true } },
         .{ .text = .init("!") },
-        .{ .key = .{ .key = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = false } },
+        .{ .key = .{ .sym = .@"1", .code = 2, .mods = .{ .shift = true }, .pressed = false } },
         .keyboard_leave,
     });
     w.close();
@@ -4578,7 +4578,7 @@ test "a keymap for a dropped keyboard doesn't steal the next one's fd" {
     try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
     try f.server.request(w.keyboard, 3, .{ @as(u32, 2), @as(u32, 100), @as(u32, 30), @as(u32, 1) });
     try expectEvents(&w, &.{
-        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .key = .{ .sym = .a, .code = 30, .pressed = true } },
         .{ .text = .init("a") },
     });
     w.close();
@@ -4601,7 +4601,7 @@ test "a release already waiting cancels a repeat that came due meanwhile" {
     try f.server.request(k, 3, .{ @as(u32, 3), @as(u32, 101), @as(u32, 30), @as(u32, 0) }); // a up
     std.Io.sleep(testing.io, .fromMilliseconds(60), .awake) catch {};
     _ = try w.wait(0);
-    try testing.expectEqual(Event{ .key = .{ .key = .a, .code = 30, .pressed = false } }, w.nextEvent().?);
+    try testing.expectEqual(Event{ .key = .{ .sym = .a, .code = 30, .pressed = false } }, w.nextEvent().?);
     try testing.expectEqual(null, w.nextEvent());
     w.close();
     f.join();
@@ -6121,7 +6121,7 @@ test "#230: a second toplevel on one connection: its own configure and close; in
     try f.server.request(k, 5, .{ @as(i32, 0), @as(i32, 600) }); // repeat_info: no repeat
     try sendKeyboardEnter(&f, k, o.surface);
     try f.server.request(k, 3, .{ @as(u32, 5), @as(u32, 100), @as(u32, 30), @as(u32, 1) }); // key a down
-    try expectEvents(o, &.{ .keyboard_enter, .{ .key = .{ .key = .a, .code = 30, .pressed = true } }, .{ .text = .init("a") } });
+    try expectEvents(o, &.{ .keyboard_enter, .{ .key = .{ .sym = .a, .code = 30, .pressed = true } }, .{ .text = .init("a") } });
     try testing.expectEqual(null, w.nextEvent());
 
     // Closing the second toplevel: a close for it alone.
@@ -6214,7 +6214,7 @@ test "#230: Ui.run opens a second toplevel, draws it on its own surface, and clo
         toplevel: u32 = 0,
         heard: bool = false,
         fn build(app: *@This(), fr: *Ui.Frame) !void {
-            try fr.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
             if (fr.window_id == .main) return;
             const o = app.ui.platformWindow(Window, fr.window_id).?;
             try testing.expectEqual(30, fr.width); // its own size
@@ -6469,7 +6469,7 @@ test "#392: input on a popup goes to its window, at the popup's place there; cro
     try expectEvents(&w, &.{
         .{ .pointer_motion = .{ .x = 9, .y = 15 } },
         .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 9, .y = 15, .time = 9 } },
-        .{ .key = .{ .key = .a, .code = 30, .pressed = true } },
+        .{ .key = .{ .sym = .a, .code = 30, .pressed = true } },
         .{ .text = .init("a") },
     });
     // Out of the app: a leave, as ever.
@@ -6608,9 +6608,9 @@ test "#392: Ui.run: a menu on a popup surface of its own, drawn there with its s
         shown: bool = false,
         closed: bool = false,
         fn build(app: *@This(), fr: *Ui.Frame) !void {
-            try fr.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
             try testing.expect(fr.popup_native);
-            if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |_| try widgets.endPopup(fr);
+            if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |pop| try pop.end();
             // Placed: this frame shows it; then the user clicks another app.
             for (fr.popup_places) |p| if (p.box != null and !app.shown) {
                 app.shown = true;

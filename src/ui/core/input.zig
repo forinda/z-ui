@@ -224,7 +224,7 @@ pub const Input = struct {
                 // the app's.
                 .key => |k| {
                     target.* = in.focused;
-                    if (k.key == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
+                    if (k.sym == .tab and k.pressed and !k.mods.ctrl and !k.mods.alt and !in.keepsTab()) {
                         in.cycleFocus(k.mods.shift);
                         in.focus_by_key = true;
                     }
@@ -435,7 +435,7 @@ fn release(x: f32, y: f32) Event {
 }
 
 fn tab(mods: Mods) Event {
-    return .{ .key = .{ .key = .tab, .code = 15, .mods = mods, .pressed = true } };
+    return .{ .key = .{ .sym = .tab, .code = 15, .mods = mods, .pressed = true } };
 }
 
 const shift_tab = tab(.{ .shift = true });
@@ -505,7 +505,7 @@ test "clicking focuses a focusable widget, elsewhere unfocuses; Tab cycles" {
     try testing.expect(in.interaction(testId(12)).focused);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(90, 90), release(90, 90) }, null);
     try testing.expectEqual(Id.none, in.focused);
-    _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, .{ .key = .{ .key = .tab, .code = 15, .pressed = false } } }, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, .{ .key = .{ .sym = .tab, .code = 15, .pressed = false } } }, null);
     try testing.expectEqual(testId(11), in.focused); // from nothing: the first
     _ = try step(&in, arena.allocator(), &regions, &.{ plain_tab, plain_tab }, null);
     try testing.expectEqual(testId(13), in.focused);
@@ -526,7 +526,7 @@ test "keys, text and preedits go to the widget focused when each came: a Tab mov
     const regions = [_]Region{ focusable(11, 0), focusable(12, 20) };
     _ = try step(&in, arena.allocator(), &regions, &.{}, null);
     _ = try step(&in, arena.allocator(), &regions, &.{ press(5, 5), release(5, 5) }, null);
-    const space: Event = .{ .key = .{ .key = .space, .code = 57, .pressed = true } };
+    const space: Event = .{ .key = .{ .sym = .space, .code = 57, .pressed = true } };
     const targets = try step(&in, arena.allocator(), &regions, &.{ space, .{ .text = .init(" ") }, plain_tab, .{ .text = .init("x") }, .{ .preedit = .init("k", 1) }, .paste }, null);
     const a = testId(11);
     const b = testId(12);

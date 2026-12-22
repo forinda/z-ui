@@ -10,7 +10,7 @@
 //!         if (eql(u8, p.name, "list")) try list(f, p.rect, &app.nav); // a row: try app.nav.push(f, "details", "Details")
 //!         if (eql(u8, p.name, "details")) try details(f, p.rect);
 //!     }
-//!     try zui.widgets.endNavigationView(f, &nv);
+//!     try nv.end();
 //!
 //! The app keeps the stack (`Navigation`, plain data) and builds the
 //! pages `next` gives, by name: the top one, and while the view changes
@@ -83,7 +83,7 @@ pub const Navigation = struct {
     /// under.
     refocus: Id = .none,
     /// Counts pushes and pops: a change while the view is built asks
-    /// for a frame to show it (`endNavigationView`).
+    /// for a frame to show it (`NavigationView.end`).
     changes: u32 = 0,
 
     /// A stack holding the page `page` titled `heading`. Panics on a
@@ -132,6 +132,11 @@ pub const Options = struct {
 
 /// A navigation view being built: `next` gives its pages.
 pub const NavigationView = struct {
+    /// Ends the view, after its pages: back by the keys and the mouse.
+    pub fn end(v: *NavigationView) error{OutOfMemory}!void {
+        return endNavigationView(v.stack.f, v);
+    }
+
     stack: view_stack.ViewStack,
     nav: *Navigation,
     rect: Rect,
@@ -184,7 +189,7 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
     // The mouse's back button over the view.
     for (f.events) |e| switch (e) {
         .pointer_button => |b| if (b.button == .back and b.pressed and b.x >= rect.x and b.y >= rect.y and b.x < rect.x + rect.w and b.y < rect.y + rect.h) nav.pop(),
-        .key => |k| if (focused_in and k.pressed and k.key == .left and k.mods.alt and !k.mods.ctrl and !k.mods.shift) nav.pop(),
+        .key => |k| if (focused_in and k.pressed and k.sym == .left and k.mods.alt and !k.mods.ctrl and !k.mods.shift) nav.pop(),
         else => {},
     };
     if (nav.top()) |t| try label.label(f, .{ .x = head.x + bar_h, .y = head.y, .w = @max(0, head.w - 2 * bar_h), .h = head.h }, t.title(), .{ .@"align" = .center });
@@ -210,14 +215,14 @@ pub fn beginNavigationView(f: *Ui.Frame, comptime src: std.builtin.SourceLocatio
 
 /// Ends the view `beginNavigationView` started. Escape pops, when the
 /// focus was in the view and nothing in it took it.
-pub fn endNavigationView(f: *Ui.Frame, v: *NavigationView) error{OutOfMemory}!void {
-    try view_stack.endViewStack(f, &v.stack);
+fn endNavigationView(f: *Ui.Frame, v: *NavigationView) error{OutOfMemory}!void {
+    try v.stack.end();
     const nav = v.nav;
     // Pushed or popped by a page as it was built: the page shown is the
     // old one, so another frame shows the new.
     if (nav.changes != v.changes) f.redraw = true;
     if (v.focused_in and !f.escape_taken and nav.len > 1) for (f.events) |e| {
-        if (e == .key and e.key.pressed and e.key.key == .escape and !e.key.repeat) {
+        if (e == .key and e.key.pressed and e.key.sym == .escape and !e.key.repeat) {
             nav.pop();
             f.escape_taken = true;
             f.redraw = true;
@@ -276,7 +281,7 @@ const Scene = struct {
             }
         }
         if (s.taken) s.f.escape_taken = true;
-        try endNavigationView(&s.f, &nv);
+        try nv.end();
     }
 
     fn node(s: *Scene, role: Role, text: []const u8) ?Node {
@@ -362,7 +367,7 @@ test "review of #705: a push while the view is built asks for a frame, under red
     var nv = try beginNavigationView(&s.f, @src(), view, &s.nav, .{});
     while (try nv.next()) |_| {}
     try testing.expectError(error.TooDeep, s.nav.push(&s.f, "x", "X"));
-    try endNavigationView(&s.f, &nv);
+    try nv.end();
     try testing.expect(!s.f.redraw);
 }
 
@@ -503,7 +508,7 @@ test "golden: a navigation view on a pushed page, dark and light" {
         var f = try t.frame(240, 120, 1);
         var nv = try beginNavigationView(&f, @src(), .{ .x = 0, .y = 0, .w = 240, .h = 120 }, &nav, .{ .animate = false });
         while (try nv.next()) |p| try label.label(&f, .{ .x = p.rect.x + 12, .y = p.rect.y + 8, .w = p.rect.w - 24, .h = 24 }, "report.pdf, 2 MB", .{});
-        try endNavigationView(&f, &nv);
+        try nv.end();
         const b = try t.render(&f);
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
@@ -539,10 +544,11 @@ test "golden: left to right and right to left: a header, a laid-out row, a chevr
             const c = l.rect(chev);
             try common.chevron(&f, c.x + c.w / 2, c.y + c.h / 2, 0, f.theme.colors.text);
         }
-        try endNavigationView(&f, &nv);
-        if (try popup.beginPopup(&f, @src(), &open, anchor, 90, 30, .{})) |in| {
+        try nv.end();
+        if (try popup.beginPopup(&f, @src(), &open, anchor, 90, 30, .{})) |pop| {
+            const in = pop.rect;
             try label.label(&f, in, "Item", .{});
-            try popup.endPopup(&f);
+            try pop.end();
         }
         const b = try t.render(&f);
         defer testing.allocator.free(b.pixels);

@@ -229,7 +229,7 @@ fn metrics(f: *const Ui.Frame) struct { ch: f32, gap: f32, xs: f32, cell_w: f32,
     const cell_h = @max(@round(32 * s), ch);
     var title_w: f32 = 0;
     if (f.faces.len > 0) {
-        const size = f.theme.text.body * s;
+        const size = f.theme.text_sizes.body * s;
         for (month_names) |m| title_w = @max(title_w, measure.width(f.faces, m, size));
         title_w += measure.width(f.faces, " 8888", size);
     }
@@ -245,7 +245,7 @@ const chevron_size = 14;
 /// the header over seven rows, all growing with the text size.
 pub fn calendarContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const w, const h = calendarSize(f);
     return common.fixedContent(f, w, h);
 }
@@ -262,7 +262,7 @@ fn calendarSize(f: *const Ui.Frame) [2]f32 {
 pub fn calendar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
     const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const r = try body(f, id, rect, value, opts, false, false);
     return .{ .changed = r.changed, .id = id };
@@ -440,7 +440,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
     if (had_focus or (grab and !opts.disabled)) f.focus(current(st, gid));
 
     const m = metrics(f);
-    const dim = opts.disabled and try common.beginFade(f, rect, 0.5);
+    const dim: ?common.Fade = if (opts.disabled) try common.beginFade(f, rect, 0.5) else null;
     const c = f.theme.colors;
 
     // Laid out: a header row (two buttons, the month, two buttons) over
@@ -544,7 +544,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         if (mods.ctrl or mods.alt or mods.super) continue;
         if (st.years) {
             // Escape goes back to the days, unchanged.
-            if (e.key.key == .escape) {
+            if (e.key.sym == .escape) {
                 if (f.escape_taken) continue;
                 f.escape_taken = true;
                 st.years = false;
@@ -555,7 +555,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
             if (to_title) continue;
             const y: i32 = st.year;
             const col_at = @mod(y, year_cols);
-            const next: i32 = switch (e.key.key) {
+            const next: i32 = switch (e.key.sym) {
                 .right => y + 1,
                 .left => y - 1,
                 .down => y + year_cols,
@@ -578,7 +578,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         } else {
             const d = st.focus;
             const wd: i32 = @mod(@as(i32, @backingInt(d.weekday())) - @backingInt(opts.first_weekday), 7);
-            const next: PlainDate = switch (e.key.key) {
+            const next: PlainDate = switch (e.key.sym) {
                 .right => fromDays(d.epochDays() + 1),
                 .left => fromDays(d.epochDays() - 1),
                 .down => fromDays(d.epochDays() + 7),
@@ -617,10 +617,10 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         tn.label = title_text;
         tn.state.expanded = st.years;
         const radius = f.theme.radii.md * f.scale;
-        if (!opts.disabled) try f.add(.{ .rect = .{ .bounds = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
+        if (!opts.disabled) try f.draw(.{ .rect = .{ .bounds = tr, .color = try common.hoverFill(f, tid, title_i), .radius = .all(radius) } });
         if (title_i.focused) try common.focusRing(f, tr, radius);
         const cs = chevron_size * f.scale;
-        const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text.body * f.scale) else 0;
+        const tw = if (f.faces.len > 0) measure.width(f.faces, title_text, f.theme.text_sizes.body * f.scale) else 0;
         const gap = @round(f.theme.spacing.xs * f.scale);
         const x0 = @round(tr.x + (tr.w - tw - gap - cs) / 2);
         try label.draw(f, .{ .x = x0, .y = tr.y, .w = tw + 1, .h = tr.h }, title_text, .{});
@@ -670,7 +670,7 @@ fn body(f: *Ui.Frame, pid: Id, rect: Rect, value: *?PlainDate, app_opts: Options
         f.endNode();
     }
     f.endNode();
-    try common.endFade(f, dim);
+    if (dim) |d| try d.end();
     out.changed = !eql(before, value.*);
     return out;
 }
@@ -745,18 +745,18 @@ fn cell(f: *Ui.Frame, id: Id, r: Rect, name: []const u8, txt: []const u8, k: Cel
     // the cell's edge, stands apart from the selected cell's fill.
     const in_r = common.grow(r, -4 * w);
     if (k.selected) {
-        try f.add(.{ .rect = .{ .bounds = in_r, .color = c.accent, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = in_r, .color = c.accent, .radius = .all(radius) } });
     } else if (i.hovered) {
-        try f.add(.{ .rect = .{ .bounds = in_r, .color = c.control_hover, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = in_r, .color = c.control_hover, .radius = .all(radius) } });
     }
     if (k.today) {
         if (k.selected) {
             // On the accent: a ring in its text color, inside the fill.
-            try f.add(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.on_accent, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+            try f.draw(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.on_accent, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
         } else {
             // The color picker's two tones.
-            try f.add(.{ .border = .{ .bounds = in_r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
-            try f.add(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
+            try f.draw(.{ .border = .{ .bounds = in_r, .color = c.text, .width = 2 * w, .radius = .all(radius) } });
+            try f.draw(.{ .border = .{ .bounds = common.grow(in_r, -2 * w), .color = c.surface, .width = w, .radius = .all(@max(0, radius - 2 * w)) } });
         }
     }
     if (i.focused) try common.focusRing(f, common.grow(r, -2 * w), radius);
@@ -809,7 +809,7 @@ fn setText(st: *FieldState, v: ?PlainDate) void {
 pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *?PlainDate, app_opts: Options) !Result {
     const opts = regulated(app_opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(FieldState, id);
     const name = nameOf(opts);
@@ -888,7 +888,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var back = false;
     if (st.open and !grab) {
         const cs = try f.state(State, pid);
-        if (cs.years) for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .escape and !f.escape_taken) {
+        if (cs.years) for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape and !f.escape_taken) {
             f.escape_taken = true;
             cs.years = false;
             back = true;
@@ -896,12 +896,13 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     }
     const cw, const chh = calendarSize(f);
     const pad2 = 2 * @round(f.theme.spacing.sm * f.scale);
-    if (try popup.beginPopup(f, @src(), &st.open, rect, cw + pad2, chh + pad2, .{ .role = .dialog, .label = name })) |inner| {
+    if (try popup.beginPopup(f, @src(), &st.open, rect, cw + pad2, chh + pad2, .{ .role = .dialog, .label = name })) |pop| {
+        const inner = pop.rect;
         // A dialog: Tab and Shift+Tab stay inside and wrap.
         _ = try f.interact(.of(pid, @src(), 0), common.grow(inner, pad2 / 2), .{ .block = true, .trap = true });
         const b = try body(f, pid, inner, value, opts, true, grab);
         if (back) f.focus(current(try f.state(State, pid), gridId(pid)));
-        try popup.endPopup(f);
+        try pop.end();
         if (b.picked) {
             st.open = false;
             st.refocus = true;
@@ -969,7 +970,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (invalid) {
         // Not by colour alone: a 2 px edge and the alert icon.
         const c = f.theme.colors;
-        try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
+        try f.draw(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @round(2 * f.scale), .radius = .all(f.theme.radii.md * f.scale) } });
         const sz = alert_size * f.scale;
         const ic: Rect = .{ .x = brect.x - sz - @round(4 * f.scale), .y = @round(rect.y + (rect.h - sz) / 2), .w = sz, .h = sz };
         try icon.icon(f, ic, lucide.circle_alert, .{ .size = alert_size, .weight = 1.5, .color = c.invalid });
@@ -990,7 +991,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     fld.opts.hint = try std.fmt.allocPrint(f.arena, "{f}", .{shortWords(st.said.?)});
     const offer = try std.fmt.allocPrint(f.arena, "Did you mean {f}?", .{shortWords(o)});
     const m = fld.message_rect;
-    const small = f.theme.text.small;
+    const small = f.theme.text_sizes.caption;
     const tw = if (f.faces.len > 0) measure.width(f.faces, fld.opts.hint, small * f.scale) else 0;
     const ow = if (f.faces.len > 0) measure.width(f.faces, offer, small * f.scale) else 0;
     const x = @min(m.x + m.w, m.x + tw + @round(f.theme.spacing.sm * f.scale));
@@ -1000,7 +1001,7 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = try words(f.arena, o);
     const c = f.theme.colors;
     try label.draw(f, orect, offer, .{ .size = small, .color = c.accent });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = orect.x, .y = orect.y + orect.h - @max(1, @round(f.scale)), .w = orect.w, .h = @max(1, @round(f.scale)) }, .color = c.accent } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = orect.x, .y = orect.y + orect.h - @max(1, @round(f.scale)), .w = orect.w, .h = @max(1, @round(f.scale)) }, .color = c.accent } });
     if (oi.focused) try common.focusRing(f, orect, f.theme.radii.sm * f.scale);
     if (common.activated(f, oid, oi)) {
         // Taken: the value, and the focus back on the text showing it.
@@ -1080,7 +1081,7 @@ fn shortWords(d: PlainDate) Spelled {
 }
 
 fn altDown(ctx: *anyopaque, _: usize, k: @import("../platform/event.zig").Event.Key) text_input.KeyHook.Error!void {
-    if (k.key == .down and k.mods.alt and !k.mods.ctrl and !k.mods.shift) @as(*bool, @ptrCast(ctx)).* = true;
+    if (k.sym == .down and k.mods.alt and !k.mods.ctrl and !k.mods.shift) @as(*bool, @ptrCast(ctx)).* = true;
 }
 
 /// The date field's button's name.
@@ -1093,12 +1094,12 @@ const button_label = "Choose Date";
 /// reading offered, a refusal.
 pub fn dateFieldContent(f: *Ui.Frame, opts: Options) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const s = f.scale;
     const ch = common.controlHeight(f);
-    const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text.body * s) else 0;
+    const tw = if (f.faces.len > 0) measure.width(f.faces, "8888-88-88", f.theme.text_sizes.body * s) else 0;
     const boxed = @ceil(tw + 2 * f.theme.spacing.md * s + (alert_size + 4) * s + ch);
-    const small = f.theme.text.small * s;
+    const small = f.theme.text_sizes.caption * s;
     // The widest of what the message line says: a reading, the other
     // reading offered after one shown short, a refusal after the icon.
     var said: f32 = 0;
@@ -1136,7 +1137,7 @@ pub const TimeOptions = struct {
 /// The width of a part showing `text` (pixels): its text and a text
 /// field's padding.
 fn partWidth(f: *const Ui.Frame, text: []const u8) f32 {
-    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text.body * f.scale) else 0;
+    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * f.scale) else 0;
     return @ceil(tw + 2 * f.theme.spacing.md * f.scale);
 }
 
@@ -1144,7 +1145,7 @@ fn partWidth(f: *const Ui.Frame, text: []const u8) f32 {
 /// and minutes, the colon, and AM/PM with `hour12`.
 pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layout.Content {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const gap = @round(f.theme.spacing.xs * f.scale);
     var w = 2 * partWidth(f, "88") + @round(6 * f.scale) + 2 * gap;
     if (hour12Of(f, opts)) w += gap + partWidth(f, "PM");
@@ -1158,7 +1159,7 @@ pub fn timeFieldContent(f: *Ui.Frame, opts: TimeOptions) error{OutOfMemory}!layo
 pub fn timeField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *PlainTime, opts: TimeOptions) !bool {
     const hour12 = hour12Of(f, opts);
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const gap = @round(f.theme.spacing.xs * f.scale);
     var l: layout.Layout = .init(f.arena);
@@ -1219,7 +1220,7 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
             if (e != .key or !e.key.pressed or !common.sentTo(f, n, id, i)) continue;
             const mods = e.key.mods;
             if (mods.ctrl or mods.alt or mods.super) continue;
-            switch (e.key.key) {
+            switch (e.key.sym) {
                 .up, .down, .space => pm.* = !pm.*,
                 .a => pm.* = false,
                 .p => pm.* = true,
@@ -1232,8 +1233,8 @@ fn amPm(f: *Ui.Frame, rect: Rect, pm: *bool, disabled: bool) !bool {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     // Framed as the number fields beside it.
-    try f.add(.{ .rect = .{ .bounds = rect, .color = if (disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = if (disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = if (disabled) c.text_muted else c.text });
     return pm.* != was;
@@ -1877,7 +1878,7 @@ fn inFieldFrame(t: *t_ui.TestUi, v: *?PlainDate, opts: Options) !struct { Ui.Fra
     var o = opts;
     o.field = &fld;
     const r = try dateField(&f, @src(), fld.control, v, o);
-    try field_mod.endField(&f, fld);
+    try fld.end();
     return .{ f, r };
 }
 
@@ -2140,7 +2141,7 @@ test "review of #588: a field with no hint has no message line: the reading is o
     var f = try t.frame(400, 420, 1);
     var fld = try field_mod.beginField(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 60 }, "Due", .{});
     _ = try dateField(&f, @src(), fld.control, &v, .{ .label = "Due", .field = &fld });
-    try field_mod.endField(&f, fld);
+    try fld.end();
     try f.end();
     try testing.expect(nodeOf(&f, .label, "Wednesday 9 December 2026") == null);
     try testing.expectEqualStrings("Wednesday 9 December 2026", nodeOf(&f, .text_input, "Due").?.description);
@@ -2494,7 +2495,7 @@ test "#431 fix 13: date and time fields' content fits their text, the digits unc
     defer t.deinit();
     var f = try t.frame(400, 400, 1);
     defer f.end() catch {};
-    const size = f.theme.text.body;
+    const size = f.theme.text_sizes.body;
     const pad = 2 * f.theme.spacing.sm;
     const dc = try dateFieldContent(&f, .{});
     try testing.expect(dc.max_width >= measure.width(f.faces, "2026-12-09", size) + pad + common.controlHeight(&f));

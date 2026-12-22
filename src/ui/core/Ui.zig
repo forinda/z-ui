@@ -467,7 +467,7 @@ pub fn zoomNow(ui: *const Ui) f32 {
 /// `Frame.window.decorations`.
 pub const TitleBar = enum {
     /// The system's when it offers them (KDE, Sway), zui's otherwise:
-    /// a title bar above `Frame.content`, and resize borders.
+    /// a title bar above `Frame.client`, and resize borders.
     auto,
     /// The app's: it builds its own title bar (widgets/window.zig:
     /// `titleBar`, or `dragArea` with `windowControlsStart` and
@@ -544,7 +544,7 @@ fn editKey(op: EditOp) Event {
         .undo => .{ .z, ctrl },
         .redo => .{ .z, .{ .ctrl = true, .shift = true } },
     };
-    return .{ .key = .{ .key = k, .code = 0, .mods = mods, .pressed = true } };
+    return .{ .key = .{ .sym = k, .code = 0, .mods = mods, .pressed = true } };
 }
 
 pub const WindowOptions = struct {
@@ -773,7 +773,7 @@ const Loop = struct {
     built_hidden: bool = false,
     focused: bool = true,
     window_frame: WindowFrame = .{},
-    /// When a frame asked to be built next (`Frame.redraw_in`).
+    /// When a frame asked to be built next (`Frame.redrawIn`).
     deadline: ?i64 = null,
     /// When on the wall clock a frame asked to be built (`Frame.redrawAt`),
     /// in ns since 1970.
@@ -881,8 +881,7 @@ pub const Frame = struct {
     /// compositor's frame callback says one can be shown (vsync), not at
     /// once.
     redraw: bool = false,
-    /// Set by the app to get a frame this many milliseconds from now
-    /// (a tooltip's delay, a caret's blink); the soonest asked wins.
+    /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
     redraw_at: ?time.Instant = null,
@@ -917,7 +916,7 @@ pub const Frame = struct {
     /// (`Theme.withAccent`), while `Ui.follow_system`; null for none.
     accent: ?Color = null,
     /// The themes `pushTheme` and `pushStyle` replaced, innermost last,
-    /// each with its source: `popTheme` puts the last back.
+    /// each with its source: `pop` puts the last back.
     themes: std.ArrayList([3]?*const Theme) = .empty,
     /// Contrast findings warned of already, kept across frames (`Ui`'s);
     /// null in frames built by hand, which don't warn.
@@ -951,9 +950,9 @@ pub const Frame = struct {
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
-    /// Where the app's content goes, in pixels: the whole window, less
+    /// The client area, where the app draws, in pixels: the whole window, less
     /// zui's title bar when zui draws one (`Ui.title_bar`).
-    content: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    client: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// The window's frame as the system reports it: who draws the title
     /// bar and borders, maximized or tiled, which controls it supports.
     window: WindowFrame = .{},
@@ -1203,7 +1202,7 @@ pub const Frame = struct {
     }
 
     /// Appends a draw command to the frame's list (the current layer's).
-    pub fn add(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
+    pub fn draw(f: *Frame, c: DrawList.Command) error{OutOfMemory}!void {
         try f.list.add(f.arena, c);
         switch (c) {
             .push_clip => |r| try f.clips.append(f.arena, if (f.clip()) |outer| cut(outer, r) else r),
@@ -1782,7 +1781,7 @@ pub const Frame = struct {
     /// rendering a frame built by hand that has layers.
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
-        std.debug.assert(f.themes.items.len == 0); // a pushTheme without popTheme
+        std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -1805,7 +1804,7 @@ pub const Frame = struct {
         f.layers.clearRetainingCapacity();
     }
 
-    /// Draws with `t` until `popTheme`: a region in another theme (a
+    /// Draws with `t` until `pop`: a region in another theme (a
     /// sidebar in a light theme within a dark app). Pushes nest; what's
     /// built inside, popups and dialogs too (whatever layer they are
     /// in), draws with the innermost, as CSS and GTK cascade a style to
@@ -1820,7 +1819,7 @@ pub const Frame = struct {
     }
 
     /// Draws with the theme in effect overridden by `s` until
-    /// `popTheme` (`Theme.styled`): a widget's `Options.style`, or a
+    /// `pop` (`Theme.styled`): a widget's `Options.style`, or a
     /// region of a few. The style is laid over the theme before high
     /// contrast, which is then made again: in high contrast a style's
     /// sizes and its accent's and error color's hues stay, the neutrals
@@ -1834,7 +1833,7 @@ pub const Frame = struct {
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
-    /// theme until `popTheme`.
+    /// theme until `pop`.
     // ponytail: made again on every push, every frame (a high-contrast
     // one walks its colors; a few microseconds). Cache by source in
     // `Ui` if styled widgets by the thousand show in profiles.
@@ -1853,8 +1852,8 @@ pub const Frame = struct {
     }
 
     /// Ends the innermost `pushTheme` or `pushStyle`.
-    pub fn popTheme(f: *Frame) void {
-        const was = f.themes.pop() orelse unreachable; // a popTheme without pushTheme
+    pub fn pop(f: *Frame) void {
+        const was = f.themes.pop() orelse unreachable; // a pop without pushTheme
         f.theme = was[0].?;
         f.theme_source = was[1];
         f.theme_made = was[2];
@@ -1937,7 +1936,7 @@ pub const Frame = struct {
                 // where that put it, and stays there.
                 if (t.* != was) return;
                 // A Tab that moved it (a text area keeps its Tabs).
-                if (e == .key and e.key.key == .tab and e.key.pressed and f.input.?.focused != was) return;
+                if (e == .key and e.key.sym == .tab and e.key.pressed and f.input.?.focused != was) return;
                 t.* = widget;
             },
             else => {},
@@ -2088,8 +2087,16 @@ pub const Frame = struct {
         return f.local_zone;
     }
 
+    /// Asks a frame `delay` milliseconds from now on the frame clock (a
+    /// tooltip's delay, a caret's blink); the soonest asked wins, 0 a
+    /// frame at once. For a time on the wall clock (midnight), which a
+    /// suspend mustn't put off, use `redrawAt`.
+    pub fn redrawIn(f: *Frame, delay: u32) void {
+        f.redraw_in = @min(f.redraw_in orelse delay, delay);
+    }
+
     /// Asks a frame at `at` on the wall clock (midnight, when a
-    /// relative time next changes): unlike `redraw_in`, it comes at
+    /// relative time next changes): unlike `redrawIn`, it comes at
     /// that time however long the machine slept, and at once when the
     /// clock is set while it waits (`zone_changed`), with no wakeups in
     /// between. The soonest asked wins; a time not after now is a frame
@@ -2284,7 +2291,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.scale = scale;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.scale = zoomed;
-    f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
+    f.client = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     // A drop from another app: its data, read by the window, is the
     // drag's payload.
     // (A frame has one drop at most: `takes`.)
@@ -2982,7 +2989,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             const now = clockMs(io, window);
             var timeout: ?i32 = null;
-            // The soonest frame a window asked for (`Frame.redraw_in`);
+            // The soonest frame a window asked for (`Frame.redrawIn`);
             // at once for one that can draw and wasn't drawn (another's
             // input changed it, or it just opened).
             // A closed main window's are nobody's (#563).
@@ -3498,7 +3505,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         });
         loop.dirty = f.redraw or ui.pending.len > 0; // events held back: another frame
         if (f.redraw_in) |later| loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
-        // A zoom the frame set: another frame, at once (as `redraw_in` 0:
+        // A zoom the frame set: another frame, at once (as `redrawIn(0)`:
         // a frame that showed nothing new has no frame callback coming).
         if (ui.zoomNow() != f.zoom) loop.deadline = ui.clock_ms;
         if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
@@ -3934,7 +3941,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var escape_taken = false;
     if (ui.drags.active) |a| for (events) |e| {
         if (releases(e, a.byDrop()) != null) break;
-        if (e == .key and e.key.pressed and e.key.key == .escape) {
+        if (e == .key and e.key.pressed and e.key.sym == .escape) {
             if (a.exported) ui.drags.cancel_out = true;
             ui.drags.stop();
             escape_taken = true;
@@ -3962,7 +3969,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .height = height,
         .scale = scale * ui.zoomNow(),
         .zoom = ui.zoomNow(),
-        .content = .{ .x = 0, .y = 0, .w = width, .h = height },
+        .client = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .wall = ui.wall,
         .zone_changed = ui.zone_news,
@@ -4149,7 +4156,7 @@ test "steady-state frames allocate nothing" {
     var after_warmup: usize = 0;
     for (0..50) |i| {
         var f = try ui.begin(800, 600, 1);
-        for (0..1000) |_| try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
+        for (0..1000) |_| try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = 0, .g = 0, .b = 0 } } });
         _ = try f.arena.alloc(u8, 3000); // widget scratch
         for (0..100) |k| { // interactive widgets with state
             const w = f.id(@src(), k);
@@ -4165,7 +4172,7 @@ test "a frame carries its size and starts empty" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(800, 600, 1.5);
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     f = try ui.begin(800, 600, 1.5);
     try testing.expectEqual(0, f.list.commands.items.len);
     try testing.expectEqual(1.5, f.scale);
@@ -4176,8 +4183,8 @@ test "render draws a built frame into a bitmap" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(4, 2, 1);
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 2 }, .color = Color.hex(0x000000) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 1, .y = 0, .w = 2, .h = 1 }, .color = Color.hex(0xffffff) } });
     var px: [8]u32 = @splat(0x12345678);
     var b: Bitmap = .{ .pixels = &px, .width = 4, .height = 2, .stride = 4 };
     try ui.render(&f, &b);
@@ -4193,10 +4200,10 @@ test "renders split across threads only when asked, in tests; on threads, the sa
     defer ui.deinit();
     try testing.expectEqual(1, ui.render_threads.count); // tests draw on one thread
     var f = try ui.begin(320, 200, 1);
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .color = Color.hex(0x1e1e2e) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .color = Color.hex(0x1e1e2e) } });
     for (0..40) |i| {
         const k: f32 = @floatFromInt(i);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = k * 7.3, .y = k * 4.1, .w = 60.5, .h = 33.25 }, .color = Color.hexa(0x3584e4a0), .radius = .all(9) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = k * 7.3, .y = k * 4.1, .w = 60.5, .h = 33.25 }, .color = Color.hexa(0x3584e4a0), .radius = .all(9) } });
     }
     const one = try testing.allocator.alloc(u32, 320 * 200);
     defer testing.allocator.free(one);
@@ -4224,12 +4231,12 @@ test "run keeps a shrunk image averaged while frames draw it, and drops it after
         photo: [64 * 64]u32 = @splat(0xff3584e4),
         fn build(app: *@This(), f: *Frame) !void {
             app.frames += 1;
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // Seen, averaged into the cache, found there (moved a pixel a
             // frame, so each is drawn); then gone.
             if (app.frames <= 3) {
                 const at: f32 = @floatFromInt(app.frames);
-                try f.add(.{ .image = .{ .bounds = .{ .x = at, .y = 2, .w = 8, .h = 8 }, .pixel_width = 64, .pixel_height = 64, .pixels = &app.photo } });
+                try f.draw(.{ .image = .{ .bounds = .{ .x = at, .y = 2, .w = 8, .h = 8 }, .pixel_width = 64, .pixel_height = 64, .pixels = &app.photo } });
             }
             if (app.frames < 5) f.redraw = true;
         }
@@ -4296,7 +4303,7 @@ test "focusAfter: keys after a shortcut go where it moved the focus; those befor
     f.focus(widgetId(&f, 0));
     try f.end();
     ui.addEvent(.{ .text = .init("a") });
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .pressed = true } });
     ui.addEvent(.{ .pointer_enter = .{ .x = 15, .y = 15 } });
     ui.addEvent(.{ .text = .init("b") });
     f = try ui.begin(100, 100, 1);
@@ -4318,9 +4325,9 @@ test "#650: focusAfter retargets from the shortcut's own target, and keeps a lat
     _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .text = .init("c") });
-    ui.addEvent(.{ .key = .{ .key = .tab, .code = 0, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .tab, .code = 0, .pressed = true } });
     ui.addEvent(.{ .text = .init("x") });
     f = try ui.begin(100, 100, 1);
     const a = widgetId(&f, 0);
@@ -4347,7 +4354,7 @@ test "review of #650: focusAfter leaves the focus where a later click put it" {
     _ = try f.interact(widgetId(&f, 1), rb, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .pointer_motion = .{ .x = 50, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 50, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 20 } });
@@ -4368,7 +4375,7 @@ test "review of #658: a click on the focused widget after the shortcut keeps the
     _ = try f.interact(widgetId(&f, 0), ra, .{ .click = true, .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .pointer_motion = .{ .x = 20, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 20, .y = 20 } });
     ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 20, .y = 20 } });
@@ -4390,7 +4397,7 @@ test "review of #658: focus a handler gave before focusAfter doesn't stop it: th
     _ = try f.interact(widgetId(&f, 0), ra, .{ .focus = true });
     f.focus(widgetId(&f, 0));
     try f.end();
-    ui.addEvent(.{ .key = .{ .key = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    ui.addEvent(.{ .key = .{ .sym = .f, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
     ui.addEvent(.{ .text = .init("c") });
     f = try ui.begin(100, 100, 1);
     const field = widgetId(&f, 2);
@@ -4420,7 +4427,7 @@ test "every frame run builds is ended: its layers are in its list" {
 }
 
 fn colorRect(f: *Frame, c: u8) !void {
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = c, .g = 0, .b = 0 } } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = .{ .r = c, .g = 0, .b = 0 } } });
 }
 
 test "layers draw over the base, whenever they're built: by z, then in the order pushed" {
@@ -4428,7 +4435,7 @@ test "layers draw over the base, whenever they're built: by z, then in the order
     defer ui.deinit();
     var f = try ui.begin(100, 100, 1);
     try colorRect(&f, 1);
-    try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 5, .h = 5 } });
+    try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 5, .h = 5 } });
     try f.pushLayer(.tooltip);
     try colorRect(&f, 5);
     try f.popLayer();
@@ -4438,7 +4445,7 @@ test "layers draw over the base, whenever they're built: by z, then in the order
     try colorRect(&f, 4);
     try f.popLayer();
     try f.popLayer();
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     try colorRect(&f, 2);
     try f.end();
     var order: [8]u8 = undefined;
@@ -4543,7 +4550,7 @@ test "a frame that took input is built again before it is shown: what the input 
         white: bool = false,
         fn build(app: *@This(), f: *Frame) !void {
             // Drawn from the state before the press below changes it.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
             for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
                 app.white = true;
             };
@@ -4653,10 +4660,10 @@ test "run drives a headless window: injected clicks change what's drawn, then it
                 else => {},
             };
             f.cursor = .pointer;
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // One white column per click so far.
             const n: f32 = @floatFromInt(app.clicks);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -4971,7 +4978,7 @@ test "Escape cancels a drag out, and the platform is told; no end is heard" {
     var app: DragOutApp = .{};
     try app.dragOut(&ui, &w);
     try testing.expect(w.outgoing != null);
-    try app.frame(&ui, &w, &.{.{ .key = .{ .key = .escape, .code = 1, .pressed = true } }});
+    try app.frame(&ui, &w, &.{.{ .key = .{ .sym = .escape, .code = 1, .pressed = true } }});
     try testing.expect(!app.dragging);
     try testing.expectEqual(null, w.outgoing);
     try testing.expectEqual(1, w.drags_cancelled);
@@ -5011,7 +5018,7 @@ test "a frame that changed nothing isn't counted as shown" {
         fn build(app: *@This(), f: *Frame) !void {
             app.frames += 1;
             f.redraw = app.frames == 1; // a second frame, the same
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
         }
     };
     var app: App = .{};
@@ -5034,11 +5041,11 @@ test "two far-apart changes are drawn and shown as two small areas" {
             for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
                 app.clicks += 1;
             };
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0x000000) } });
             // A caret at the top left and a clock at the bottom right,
             // both moved by a click.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 10 + app.clicks, .y = 10, .w = 1, .h = 16 }, .color = Color.hex(0xffffff) } });
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 350, .y = 280, .w = 30 + app.clicks, .h = 10 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 10 + app.clicks, .y = 10, .w = 1, .h = 16 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 350, .y = 280, .w = 30 + app.clicks, .h = 10 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5062,7 +5069,7 @@ test "a headless resize to the same pixel size repaints everything" {
     defer ui.deinit();
     const App = struct {
         fn build(_: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 4 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5085,8 +5092,8 @@ test "a change of glyph settings redraws text whose commands are the same" {
         id: u16,
         glyph: u16,
         fn build(app: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
-            try f.add(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 20, .color = Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 20, .color = Color.hex(0x000000) } });
         }
     };
     var app: App = .{ .id = ui.faces[0].id, .glyph = ui.faces[0].font.glyphIndex('x') };
@@ -5110,9 +5117,9 @@ test "a hinted glyph taken away leaves nothing behind" {
         glyph: u16,
         shown: bool,
         fn build(app: *@This(), f: *Frame) !void {
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = Color.hex(0xffffff) } });
             // Box drawing, stretched a row above its unhinted box.
-            if (app.shown) try f.add(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
+            if (app.shown) try f.draw(.{ .glyph = .{ .font = app.id, .id = app.glyph, .size = 11.6, .x = 10, .y = 40, .color = Color.hex(0x000000) } });
         }
     };
     var pixels: [2][]u32 = undefined;
@@ -5283,7 +5290,7 @@ test "an animation on a headless window draws one frame per frame_ms of time giv
             app.frames += 1;
             f.redraw = true; // animating: a new frame every refresh
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -5311,7 +5318,7 @@ test "a wake builds a frame, once however many came" {
             // A background job finishing during the first frame.
             if (app.frames == 1) for (0..3) |_| app.ui.wake();
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -5347,7 +5354,7 @@ test "a repeating timer is heard in frames at its beats on the headless clock, a
             }
             // Stopped from a frame, by the frame's own handle.
             if (app.n == 3) f.sources.?.removeTimer(app.beat);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .beat = try ui.sources.addTimer(100, true), .once = try ui.sources.addTimer(250, false) };
@@ -5377,7 +5384,7 @@ test "a timer started before run counts from run's first clock, not from zero" {
             for (f.timers) |t| if (t == app.once) {
                 app.at = f.time_ms;
             };
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .once = try ui.sources.addTimer(1000, false) };
@@ -5475,7 +5482,7 @@ test "a post from a frame is heard in the next frame" {
             if (f.posts.len > 0) app.heard_in = app.frames;
             if (app.frames == 1) try app.ui.post(.{ .kind = 1 });
             const x: f32 = @floatFromInt(app.frames % 4);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -5858,7 +5865,7 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
                     var reason: [16]u8 = undefined; // the app's own buffer, gone after
                     try f.keepAwake(.{ .idle = true }, try std.fmt.bufPrint(&reason, "Playing {d}", .{1}));
                     try f.keepAwake(.{ .sleep = true }, "Downloading"); // joined; the first reason
-                    f.redraw_in = 100;
+                    f.redrawIn(100);
                 },
                 2 => { // not asked: released once the portal answers
                     var call = try test_bus.waitMessage(app.bus);
@@ -5919,7 +5926,7 @@ test "review of #548: another window's frame not asking leaves the main window's
             app.frames[k] += 1;
             // The main window exports; the other (settings) never asks.
             if (k == 0) try f.keepAwake(.{ .idle = true }, "Exporting");
-            f.redraw_in = 100;
+            f.redrawIn(100);
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -6013,9 +6020,9 @@ test "the tray: registered after the first frame asking, a click and a menu choi
                 try w.uint32(0);
                 _ = try app.bus.call(.{ .path = "/MenuBar", .interface = "com.canonical.dbusmenu", .member = "Event" }, .{ .signature = "isvu", .bytes = body.items });
                 // A shortcut in the same frame as the tray's: both heard.
-                app.win.pressKey(.{ .code = 24, .key = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
+                app.win.pressKey(.{ .code = 24, .sym = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
             }
-            if (app.fired < 2) f.redraw_in = 50;
+            if (app.fired < 2) f.redrawIn(50);
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -6292,7 +6299,7 @@ fn schemeSignal(bus: anytype, scheme: u32) !void {
     try bus.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "SettingChanged", .{ .signature = "ssv", .bytes = buf.items });
 }
 
-test "#416: pushTheme draws with a theme until popTheme; pushes nest" {
+test "#416: pushTheme draws with a theme until pop; pushes nest" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(10, 10, 1);
@@ -6303,9 +6310,9 @@ test "#416: pushTheme draws with a theme until popTheme; pushes nest" {
     mine.colors.surface = .hex(0x000000);
     try f.pushTheme(mine);
     try testing.expectEqual(mine, f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(Theme.light, f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(app, f.theme);
     try f.end();
 }
@@ -6317,12 +6324,12 @@ test "#416: a style is laid over the theme in effect, a scoped one too; an empty
     const app = f.theme;
     try f.pushStyle(.{});
     try testing.expectEqual(app, f.theme); // not even a copy
-    f.popTheme();
+    f.pop();
     try f.pushTheme(.light);
     try f.pushStyle(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 });
     try testing.expectEqual(Theme.light.styled(.{ .colors = .{ .control = .hex(0xdce0e8) }, .padding = 4 }), f.theme.*);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
 }
 
@@ -6334,11 +6341,11 @@ test "#416: a style over a theme the app set as f.theme is laid over that theme,
     f.theme = &Theme.dark; // as the widgets example's switch does
     try f.pushStyle(.{ .padding = 4 });
     try testing.expectEqual(Theme.dark.styled(.{ .padding = 4 }), f.theme.*);
-    f.popTheme();
+    f.pop();
     try testing.expectEqual(&Theme.dark, f.theme);
     try f.pushStyle(.{ .radius = 2 }); // and again after a pop
     try testing.expectEqual(Theme.dark.styled(.{ .radius = 2 }), f.theme.*);
-    f.popTheme();
+    f.pop();
     try f.end();
 }
 
@@ -6356,8 +6363,8 @@ test "#416: in high contrast a scoped theme is drawn as its highContrast, a styl
     const a = f.theme.colors.accent;
     try testing.expect(a.r > a.g and a.r > a.b);
     try testing.expectEqual(.aaa, f.theme.level);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
 }
 
@@ -6371,15 +6378,15 @@ test "#416: a scoped theme takes the desktop's accent while following it; a styl
     try testing.expectEqual(Theme.light.withAccent(orange), f.theme.*);
     try f.pushStyle(.{ .colors = .{ .accent = .hex(0x0b3d91) } });
     try testing.expectEqual(Color.hex(0x0b3d91), f.theme.colors.accent);
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try f.end();
     // The app keeps its own: so does a scoped theme.
     ui.follow_system = false;
     f = try ui.begin(10, 10, 1);
     try f.pushTheme(.light);
     try testing.expectEqual(Theme.light, f.theme.*);
-    f.popTheme();
+    f.pop();
     try f.end();
 }
 
@@ -6395,7 +6402,7 @@ test "#416: a style under its contrast minimum is warned of once, not every fram
         var f = try ui.begin(10, 10, 1);
         // Text on a control this light: 1.6:1 or so.
         try f.pushStyle(.{ .colors = .{ .control = .hex(0x9a9a9a) } });
-        f.popTheme();
+        f.pop();
         try f.end();
     }
     // Text and the accent on control: two pairs, once each (muted text,
@@ -6404,7 +6411,7 @@ test "#416: a style under its contrast minimum is warned of once, not every fram
     // Another failing color is another warning.
     var f = try ui.begin(10, 10, 1);
     try f.pushStyle(.{ .colors = .{ .control = .hex(0xa0a0a0) } });
-    f.popTheme();
+    f.pop();
     try f.end();
     try testing.expectEqual(4, ui.contrast_warned.len);
 }
@@ -6423,8 +6430,8 @@ fn pushBoth(gpa: std.mem.Allocator) !void {
         try testing.expectEqual(Theme.light.highContrast(), f.theme.*);
         return e;
     };
-    f.popTheme();
-    f.popTheme();
+    f.pop();
+    f.pop();
     try testing.expectEqual(before, f.theme);
 }
 
@@ -6845,7 +6852,7 @@ const FrameSpy = struct {
     frames: usize = 0,
     closed: bool = false,
     fn build(app: *@This(), f: *Frame) !void {
-        app.content = f.content;
+        app.content = f.client;
         app.window = f.window;
         app.frames += 1;
         for (f.events) |e| if (e == .close) {
@@ -7016,7 +7023,7 @@ test "a frame can ask for another later: built then, not before, with the time" 
         fn build(app: *@This(), f: *Frame) !void {
             if (app.n < app.times.len) app.times[app.n] = f.time_ms;
             app.n += 1;
-            if (app.n == 1) f.redraw_in = 500;
+            if (app.n == 1) f.redrawIn(500);
         }
     };
     var app: App = .{};
@@ -7034,7 +7041,7 @@ test "#534: a left press after a release waits for the next frame, so each frame
         .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } },
         .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 1, .y = 1 } },
     };
-    const key: Event = .{ .key = .{ .key = .a, .code = 0, .pressed = true } };
+    const key: Event = .{ .key = .{ .sym = .a, .code = 0, .pressed = true } };
     for (click ++ [_]Event{key} ++ click ++ [_]Event{key}) |e| ui.addEvent(e);
     var f = try ui.begin(10, 10, 1);
     try testing.expectEqual(3, f.events.len); // the first click and the key after it
@@ -7339,7 +7346,7 @@ test "review of #487: a token that comes with input reaches the window" {
             app.frames += 1;
             if (app.frames != 1) return;
             try app.t.open("tok");
-            app.win.inject(.{ .key = .{ .key = .f, .code = 0, .pressed = true } });
+            app.win.inject(.{ .key = .{ .sym = .f, .code = 0, .pressed = true } });
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -7364,7 +7371,7 @@ test "review of #487: a frame that hears a notification's action shows what it c
         white: bool = false,
         fn build(app: *@This(), f: *Frame) !void {
             // Drawn before the action below changes it.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = if (app.white) Color.hex(0xffffff) else Color.hex(0x000000) } });
             if (f.notification_actions.len > 0) app.white = true;
             app.frames += 1;
             if (app.frames != 1) return;
@@ -7441,7 +7448,7 @@ const CloseAsker = struct {
         }
         // The "save changes?" dialog, once asked: a white window.
         const shade = if (app.asked > 0) Color.hex(0xffffff) else Color.hex(0x000000);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
     }
 };
 
@@ -7560,9 +7567,9 @@ test "animate under run: frames come while it moves, then the window idles" {
             const v = try f.animate(f.id(@src(), 0), if (app.frames > 1) 100 else 0, .eased(200, .ease_in_out));
             if (v != app.last) app.last_ms = f.time_ms;
             app.last = v;
-            if (app.frames == 1) f.redraw_in = 10;
+            if (app.frames == 1) f.redrawIn(10);
             // Something visible, so each frame is shown and paced.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -7679,10 +7686,10 @@ const TwoWindows = struct {
         const i = try f.interact(button, .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .click = true });
         if (i.clicked) app.clicks[k] += 1;
         const shade = if (k == 0) Color.hex(0x000000) else Color.hex(0xffffff);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = shade } });
         if (k == 0) {
             const n: f32 = @floatFromInt(app.clicks[1]);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = n, .h = f.height }, .color = Color.hex(0xffffff) } });
         }
     }
 };
@@ -7948,7 +7955,7 @@ test "a fling steps only when a frame can take the step: none pile up in the que
             app.most = @max(app.most, n);
             // Something that changes: each frame is presented, and the
             // next waits for its callback.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = @floatFromInt(f.serial % 50 + 1), .h = 1 }, .color = .hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = @floatFromInt(f.serial % 50 + 1), .h = 1 }, .color = .hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8057,7 +8064,7 @@ test "review of #719: a frame the main window asked for before it closed doesn't
     const App = struct {
         fn build(_: *@This(), f: *Frame) !void {
             if (f.window_id != .main) return;
-            f.redraw_in = 500; // a frame asked for, still to come
+            f.redrawIn(500); // a frame asked for, still to come
             if (f.timers.len > 0) f.closeWindow(); // closed before it
         }
     };
@@ -8322,7 +8329,7 @@ test "#230: input to both windows in one turn: each frame hears its own window's
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     clickAt(&w, 1, 1);
-    w.inject(.{ .key = .{ .key = .a, .code = 30, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .a, .code = 30, .pressed = true } });
     clickAt(ui.platformWindow(Headless, other).?, 1, 1);
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
@@ -8377,8 +8384,8 @@ test "#572: Frame.today follows the headless window's wall clock in the local zo
             }
             app.zone_id = f.zone().id();
             // A frame every 20 minutes.
-            f.redraw_in = 20 * 60 * 1000;
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            f.redrawIn(20 * 60 * 1000);
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8562,7 +8569,7 @@ test "#594: Frame.redrawAt: a frame when the wall clock reaches the time, by the
             // Only the next midnight: no frame clock asked.
             f.redrawAt(f.nextLocalMidnight());
             if (app.n == 1) if (app.set_to) |at| app.w.setWall(at);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     // 23:59 UTC: a frame at midnight, a minute of frame clock on.
@@ -8613,11 +8620,11 @@ test "#594: the wall clock set while a frame waits on it: the next frame is buil
                 app.n += 1;
             }
             f.redrawAt(f.nextLocalMidnight());
-            if (app.n == 1) f.redraw_in = 100;
+            if (app.n == 1) f.redrawIn(100);
             // Set back an hour (the user fixing the time) once the timer
             // is armed: set before, a timerfd hears nothing.
             if (app.n == 2) app.w.setWall(testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 11, 0));
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .w = &w };
@@ -8644,14 +8651,14 @@ test "review of #589: a zone loaded by the app while frames wait on the wall clo
                 app.n += 1;
             }
             f.redrawAt(f.nextLocalMidnight());
-            if (app.n == 1) f.redraw_in = 100;
+            if (app.n == 1) f.redrawIn(100);
             if (app.n == 2) {
                 var env: std.process.Environ.Map = .init(testing.allocator);
                 defer env.deinit();
                 try env.put("TZ", "EST5");
                 try app.ui.loadLocalZone(&env);
             }
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{ .ui = &ui };
@@ -8678,7 +8685,7 @@ test "review of #589: with no wall-clock timer, a frame asked at a time of day c
                 app.n += 1;
             }
             if (app.n == 1) f.redrawAt(.{ .ns = f.now().ns + 200 * std.time.ns_per_ms });
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
     var app: App = .{};
@@ -8750,7 +8757,7 @@ const ZoneApp = struct {
             try app.zones.moveToNewYork();
             if (app.bus) |b| try timedatedSays(b, app.sender);
         }
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 
     /// `sender` says timedate1's Timezone changed.
@@ -9152,12 +9159,12 @@ const ZoomApp = struct {
             app.n += 1;
         }
         if (app.set_to) |z| {
-            if (app.n < 3) f.redraw_in = 10;
+            if (app.n < 3) f.redrawIn(10);
             if (app.n == 3) app.ui.zoom = z;
         }
         const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40 * f.scale, .h = 20 * f.scale };
         if ((try f.interact(f.id(@src(), 0), r, .{ .click = true })).clicked) app.clicks += 1;
-        try f.add(.{ .rect = .{ .bounds = r, .color = Color.hex(0xffffff) } });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9213,10 +9220,10 @@ const ZoomTwo = struct {
         if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
         if (f.window_id == .main) if (app.ui) |ui| {
             app.main_frames += 1;
-            if (app.main_frames < 3) f.redraw_in = 10;
+            if (app.main_frames < 3) f.redrawIn(10);
             if (app.main_frames == 3) ui.zoom = 2;
         };
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9266,7 +9273,7 @@ test "#639 golden: a label, a button and a checkbox at zoom 1.5, drawn sharp at 
         var f = try t.frame(240 * zoom, 110 * zoom, 1);
         try testing.expectEqual(zoom, f.scale);
         const s = f.scale;
-        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text.body * s, null)).width;
+        widths[k] = (try f.textRun(f.faces, "Open", f.theme.text_sizes.body * s, null)).width;
         try widgets.label(&f, .{ .x = 8 * s, .y = 8 * s, .w = 224 * s, .h = 24 * s }, "Zoomed, not stretched", .{});
         _ = try widgets.button(&f, @src(), .{ .x = 8 * s, .y = 40 * s, .w = 100 * s, .h = 32 * s }, "Open", .{});
         var on = true;
@@ -9283,9 +9290,9 @@ const ZoomKeys = struct {
     main_scale: f32 = 0,
     other_scale: f32 = 0,
     fn build(app: *ZoomKeys, f: *Frame) !void {
-        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .equal) f.setZoom(f.zoom + 0.5);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .equal) f.setZoom(f.zoom + 0.5);
         if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9301,7 +9308,7 @@ test "#639: Frame.setZoom zooms the window its frame is for: the main one's ever
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
         const target = if (in_main) &w else ui.platformWindow(Headless, other).?;
-        target.inject(.{ .key = .{ .key = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        target.inject(.{ .key = .{ .sym = .equal, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, ZoomKeys.build);
         try testing.expectEqual(@as(f32, if (in_main) 1.5 else 1), app.main_scale);
@@ -9314,8 +9321,8 @@ test "#639: Frame.setZoom zooms the window its frame is for: the main one's ever
 const ZoomBar = struct {
     top: f32 = -1,
     fn build(app: *ZoomBar, f: *Frame) !void {
-        app.top = f.content.y;
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
+        app.top = f.client.y;
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };
 
@@ -9350,7 +9357,7 @@ const EditApp = struct {
     cuts: u32 = 0,
     fn build(app: *EditApp, f: *Frame) !void {
         for (std.enums.values(EditOp), 0..) |op, k| app.caps[k] = f.canEdit(op);
-        for (f.events) |e| if (e == .key and e.key.pressed and e.key.key == .f5) f.edit(app.op.?);
+        for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .f5) f.edit(app.op.?);
         const action = @import("action.zig");
         const acts = [_]action.Action{.{ .name = "cut", .label = "Cut", .shortcut = .ctrl(.x) }};
         defer for (action.dispatch(f, &acts) catch &.{}) |_| {
@@ -9384,7 +9391,7 @@ test "#665: an Edit menu acts on the focused text field: select all, cut, paste,
     try testing.expect(!app.can(.cut) and !app.can(.copy)); // no selection
     for ([_]struct { EditOp, []const u8 }{ .{ .select_all, "hello" }, .{ .cut, "" }, .{ .paste, "hello" }, .{ .paste, "hellohello" }, .{ .undo, "hello" }, .{ .redo, "hellohello" } }) |c| {
         app.op = c[0];
-        w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+        w.inject(.{ .key = .{ .sym = .f5, .code = 0, .pressed = true } });
         w.advance(1000);
         try ui.run(std.testing.io, &w, &app, EditApp.build);
         try testing.expectEqualStrings(c[1], app.text.items);
@@ -9474,7 +9481,7 @@ test "#665: nothing is sent where the keys don't go to a field: a password's cut
     // its own Ctrl+X doesn't fire again.
     app.op = .cut;
     try ui.run(std.testing.io, &w, &app, EditApp.build);
-    w.inject(.{ .key = .{ .key = .f5, .code = 0, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .f5, .code = 0, .pressed = true } });
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, EditApp.build);
     try testing.expectEqual(0, app.cuts);
@@ -9519,7 +9526,7 @@ test "review of #762: a large text's edits made in a frame built again after inp
     var app: App = .{};
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, App.build);
-    w.inject(.{ .key = .{ .key = .a, .code = 30, .pressed = true } });
+    w.inject(.{ .key = .{ .sym = .a, .code = 30, .pressed = true } });
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, App.build);
     try testing.expect(app.carried);

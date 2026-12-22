@@ -34,7 +34,7 @@
 //! The caret blinks at the desktop's pace (`System.caret_blink`,
 //! `caret_blink_ms`), shown at once on input, and holds still after
 //! `blink_timeout_ms` idle, when blinking is off, the window isn't
-//! focused or text is selected: frames come by `Frame.redraw_in`, none
+//! focused or text is selected: frames come by `Frame.redrawIn`, none
 //! once it holds still.
 //!
 //! `Options.password` hides the text as GTK's password entry does: a
@@ -257,7 +257,7 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     try f.pushStyle(opts.style);
-    defer f.popTheme();
+    defer f.pop();
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });
@@ -266,7 +266,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.anchor = boundary(text.items, st.anchor);
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .max_len = opts.max_len, .password = opts.password, .history = if (opts.password) null else opts.history };
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const x0 = textX(f, rect);
     // Input this frame: the caret shows, its blink starts over.
     var input = false;
@@ -409,13 +409,13 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
         if (i.focused) try common.focusRing(f, rect, radius);
     }
     if (f.faces.len == 0) return;
 
-    const size = f.theme.text.body * f.scale;
+    const size = f.theme.text_sizes.body * f.scale;
     const x0 = textX(f, rect);
     const kept = @min(rect.w, @max(0, @round(opts.trailing * f.scale)));
     const inner_w = @max(0, rect.w - kept - 2 * (x0 - rect.x));
@@ -438,11 +438,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const glyphs_h = @ceil(m.ascent + m.descent);
     const top = @round(rect.y + (rect.h - glyphs_h) / 2);
     const baseline = top + @round(m.ascent);
-    try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - kept - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
+    try f.draw(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - kept - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
     if (pre.len == 0 and caret_in != anchor_in) {
         for (try hit.selection(f.arena, r, shown, anchor_in, caret_in)) |sp| {
             const color = if (i.focused) c.selection else c.selection_unfocused;
-            try f.add(.{ .rect = .{ .bounds = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
         }
     }
     if (shown.len == 0) {
@@ -454,11 +454,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
         const a = ox + hit.caretX(r, shown, caret_in);
         const b = ox + hit.caretX(r, shown, caret_in + pre.len);
         const y = baseline + @round(2 * f.scale) + edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
+        try f.draw(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
-    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.add(.{ .rect = .{ .bounds = caret, .color = c.caret } });
-    try f.add(.pop_clip);
+    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
+    try f.draw(.pop_clip);
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
 
@@ -510,9 +510,9 @@ const Editor = struct {
         const t = ed.text.items;
         const st = ed.st;
         const has_sel = st.caret != st.anchor;
-        switch (k.key) {
+        switch (k.sym) {
             .left, .right => {
-                const left = k.key == .left;
+                const left = k.sym == .left;
                 if (has_sel and !m.shift) {
                     ed.move(if (left) @min(st.caret, st.anchor) else @max(st.caret, st.anchor), false);
                 } else {
@@ -525,7 +525,7 @@ const Editor = struct {
             .backspace, .delete => {
                 const before: edit.TextHistory.Caret = .{ .caret = st.caret, .anchor = st.anchor };
                 if (!has_sel) {
-                    const back = k.key == .backspace;
+                    const back = k.sym == .backspace;
                     st.anchor = if (m.ctrl) ed.word(st.caret, back) else if (back) prevCluster(t, st.caret) else nextCluster(t, st.caret);
                 }
                 if (try ed.replaceFrom("", before)) ed.result.changed = true;
