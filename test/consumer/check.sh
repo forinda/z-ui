@@ -25,6 +25,15 @@ zig fetch --save=z_ui "$work/z-ui.tar.gz"
 git -C "$root" show "$rev:test/consumer/build.zig" >build.zig
 mkdir -p src
 git -C "$root" show "$rev:examples/hello.zig" >src/main.zig
+# What hello's tests read beside it, as far as the commit has it: its
+# screen file (next to the source) and its goldens and trees (from
+# where the tests run).
+for f in $(git -C "$root" ls-tree -r --name-only "$rev" examples | grep -E '^examples/(hello\.zon|testdata/(golden/)?hello[^/]*\.(png|txt))$'); do
+    case "$f" in
+    examples/hello.zon) git -C "$root" show "$rev:$f" >src/hello.zon ;;
+    *) mkdir -p "$(dirname "$f")" && git -C "$root" show "$rev:$f" >"$f" ;;
+    esac
+done
 zig build
 # zui's notices (the named path "licenses"), installed as the guide says.
 # Each as far as the commit has it: an older one is checked as it was.
