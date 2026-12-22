@@ -347,33 +347,39 @@ test "#879: unknown, empty, lying, too large and cut short bytes are errors, nev
     }
 }
 
+/// `checkAllAllocationFailures` over an allocator that refuses every
+/// resize: it counts allocations, not resizes, and the test allocator
+/// grows a block in place only while its bucket has room (more so in a
+/// release build), so with resizes allowed how many allocations a load
+/// makes would hang on what ran before it (NondeterministicMemoryUsage).
+fn checkOom(bytes: []const u8) !void {
+    var no_resize: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(no_resize.allocator(), loadAndFree, .{bytes});
+}
+
 fn loadAndFree(gpa: std.mem.Allocator, bytes: []const u8) !void {
     var m = try load(gpa, bytes, .{});
     m.deinit(gpa);
 }
 
-// One test a format: `checkAllAllocationFailures` counts allocations,
-// not resizes, and the test allocator grows a block in place only while
-// its bucket has room, so arena-backed decoders (SVG, PDF) make more or
-// fewer allocations depending on what came before them in the same test
-// (NondeterministicMemoryUsage). Each test starts the allocator afresh.
+// One test a format, each through `checkOom`.
 test "#879: out of memory at every allocation leaks nothing: PNG" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.png_file)});
+    try checkOom(fixtures.png_file);
 }
 test "#879: out of memory at every allocation leaks nothing: GIF" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.gif_file)});
+    try checkOom(fixtures.gif_file);
 }
 test "#879: out of memory at every allocation leaks nothing: WebP" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.webp_still)});
+    try checkOom(fixtures.webp_still);
 }
 test "#879: out of memory at every allocation leaks nothing: ICO" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.ico_file)});
+    try checkOom(fixtures.ico_file);
 }
 test "#879: out of memory at every allocation leaks nothing: SVG" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.svg_file)});
+    try checkOom(fixtures.svg_file);
 }
 test "#879: out of memory at every allocation leaks nothing: PDF" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.pdf_file)});
+    try checkOom(fixtures.pdf_file);
 }
 
 test "#879 review: an SVG naming %PDF- early is an SVG; a prefixed svg root too" {
@@ -393,11 +399,11 @@ test "#879 review: a PDF's decoded budget is its own, not max_bytes" {
 }
 
 test "#879: out of memory at every allocation leaks nothing: JPEG" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.jpeg_file)});
+    try checkOom(fixtures.jpeg_file);
 }
 test "#879: out of memory at every allocation leaks nothing: BMP" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.bmp_file)});
+    try checkOom(fixtures.bmp_file);
 }
 test "#879: out of memory at every allocation leaks nothing: an animated WebP" {
-    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.webp_anim)});
+    try checkOom(fixtures.webp_anim);
 }
