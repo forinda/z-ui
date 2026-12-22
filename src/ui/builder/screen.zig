@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: MIT
+
+//! Screens as files (#850): the builder's nodes (`builder.zig`) written
+//! in ZON (https://ziglang.org/documentation/master/#ZON), Zig's own
+//! data syntax, for a design tool to read and write and an app to show:
+//!
+//! ```zig
+//! // home.zon
+//! .{ .column = .{ .padding = .xl, .gap = .lg, .children = .{
+//!     .{ .label = .{ .text = "Projects", .role = .title } },
+//!     .{ .checkbox = .{ .text = "Save automatically", .bind = .autosave } },
+//!     .{ .button = .{ .text = "Settings", .on_click = .open_settings } },
+//!     .{ .slot = .projects },
+//! } } }
+//! ```
+//!
+//! `Screen(App)` is the file's type: a node is one kind (`row`,
+//! `column`, `grid`, `label`, `button`, `checkbox`, `switch`,
+//! `segmented`, `text_field`, `dialog`, `tabs`) holding the props
+//! `.set` takes, by the same names, or a `slot` the app fills with a
+//! chain (lists, conditions: what a file can't say). Its text (`text`,
+//! `title`, `labels`), its binding (`bind`: a field of `App` of the
+//! type the kind binds, so a wrong one is an unknown name), its
+//! messages (`on_click`, `on_change`, `on_submit`, `on_close`: values
+//! of `App.Msg`) and its `children`. Values a chain writes with a
+//! function are spelled out: sizes `.grow`, `.{ .fixed = 80 }`, tracks
+//! `.{ .fr = 1 }`, padding `.xl` or `.{ .sides = .{ .left = .sm } }`,
+//! spacing `.md` or `.{ .pixels = 6 }`.
+//!
+//! `@import("home.zon")` checks it all at compile time; `load` reads
+//! the same format at run time (untrusted: bounded, every error a
+//! `std.zon.parse.Diagnostics` naming where), `write` writes it back.
+//! `show` draws either through `builder.render`.
+
+const std = @import("std");
+const builder = @import("builder.zig");
+const layout = @import("../core/layout.zig");
+const Frame = @import("../core/Ui.zig").Frame;
+
+const Kind = builder.Kind;
+const Props = builder.Props;
+
+// ponytail: icon buttons, customs and styles aren't in files (a slot
+// builds them, a theme styles); the app picks up a changed file by `load`ing the bytes it's
+// given, nothing watches files.
+
+/// A size in a file: `.fit`, `.grow`, `.{ .fixed = 80 }`, `.{ .percent
+/// = 50 }`, or any `layout.Size` as `.{ .size = .{ ... } }`.
+pub const Size = union(enum) {
+    fit,
+    grow,
+    fixed: f32,
+    percent: f32,
+    size: layout.Size,
+
+    fn of(s: Size) layout.Size {
+        return switch (s) {
+            .fit => .fit,
+            .grow => .grow,
+            .fixed => |v| .fixed(v),
+            .percent => |v| .{ .kind = .percent, .value = v },
+            .size => |v| v,
+        };
+    }
+};
+
+/// A grid track in a file: `.fit`, `.{ .fr = 1 }`, `.{ .fixed = 60 }`,
+/// or any `layout.Track` as `.{ .track = .{ ... } }`.
+pub const Track = union(enum) {
+    fit,
+    fr: f32,
+    fixed: f32,
+    track: layout.Track,
+
+    fn of(t: Track) layout.Track {
+        return switch (t) {
+            .fit => .fit,
+            .fr => |v| .fr(v),
+            .fixed => |v| .fixed(v),
+            .track => |v| v,
+        };
+    }
+};
+
+/// Padding in a file: one `Space` on every side (`.xl`, `.{ .pixels =
+/// 6 }`), or each side as `.{ .sides = .{ .left = .sm, ... } }`.
+pub const Padding = union(enum) {
+    xs,
+    sm,
+    md,
+    lg,
+    xl,
+    xxl,
+    pixels: f32,
+    sides: builder.Padding,
+
+    fn of(p: Padding) builder.Padding {
+        return switch (p) {
+            .sides => |v| v,
+            .pixels => |v| .all(.px(v)),
+            inline else => |_, tag| .all(@unionInit(builder.Space, @tagName(tag), {})),
+        };
+    }
+};
+
+/// The kinds a file holds.
+const file_kinds = [_]Kind{ .row, .column, .grid, .label, .button, .checkbox, .@"switch", .segmented, .text_field, .dialog, .tabs };
+
+/// A screen file's type for `App`: one node, the screen's root (it
+/// fills the window's client area, as `Ui.root` does).
+pub fn Screen(comptime App: type) type {
+    return union(enum) {
+        const This = @This();
+        row: Node(App, .row, This),
+        column: Node(App, .column, This),
+        grid: Node(App, .grid, This),
+        label: Node(App, .label, This),
+        button: Node(App, .button, This),
+        checkbox: Node(App, .checkbox, This),
+        @"switch": Node(App, .@"switch", This),
+        segmented: Node(App, .segmented, This),
+        text_field: Node(App, .text_field, This),
+        dialog: Node(App, .dialog, This),
+        tabs: Node(App, .tabs, This),
+        /// Filled by the app's function of that name (`App.Slot`).
+        slot: SlotOf(App),
+    };
+}
+
+fn SlotOf(comptime App: type) type {
+    return if (@hasDecl(App, "Slot")) App.Slot else enum {};
+}
+
+/// The fields of `App` of type `T`, as an enum: what a kind binding a
+/// `T` takes.
+pub fn Bound(comptime App: type, comptime T: type) type {
+    comptime {
+        const info = @typeInfo(App).@"struct";
+        var names: []const [:0]const u8 = &.{};
+        for (info.field_names, info.field_types) |n, F| {
+            if (F == T) names = names ++ .{n};
+        }
+        if (names.len == 0) return enum {};
+        const I = std.math.IntFittingRange(0, names.len - 1);
+        var values: [names.len]I = undefined;
+        for (&values, 0..) |*v, i| v.* = i;
+        return @Enum(I, .exhaustive, names, &values);
+    }
+}
+
+/// A node of kind `k` in a file: `k`'s props a file can hold, then its
+/// text, binding, messages and children.
+fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
+    comptime {
+        var names: []const [:0]const u8 = &.{};
+        var types: []const type = &.{};
+        var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
+        @setEvalBranchQuota(50_000);
+        const info = @typeInfo(Props(k)).@"struct";
+        for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
+            if (left_out(n)) continue;
+            const F = FileType(T) orelse continue;
+            names = names ++ .{n};
+            types = types ++ .{F};
+            const fa: std.lang.Type.Struct.FieldAttributes = if (F == T) a else .{ .default_value_ptr = fileDefault(F) };
+            attrs = attrs ++ .{fa};
+        }
+        switch (k) {
+            .label, .button, .checkbox, .@"switch" => {
+                names = names ++ .{"text"};
+                types = types ++ .{[]const u8};
+                attrs = attrs ++ .{none};
+            },
+            .dialog => {
+                names = names ++ .{ "title", "bind" };
+                types = types ++ .{ []const u8, Bound(App, bool) };
+                attrs = attrs ++ .{ withDefault([]const u8, ""), none };
+            },
+            .segmented, .tabs => {
+                names = names ++ .{ "labels", "bind" };
+                types = types ++ .{ []const []const u8, Bound(App, usize) };
+                attrs = attrs ++ .{ none, none };
+            },
+            .text_field => {
+                names = names ++ .{"bind"};
+                types = types ++ .{Bound(App, std.ArrayList(u8))};
+                attrs = attrs ++ .{none};
+            },
+            else => {},
+        }
+        if (k == .checkbox or k == .@"switch") {
+            names = names ++ .{"bind"};
+            types = types ++ .{?Bound(App, bool)};
+            attrs = attrs ++ .{withDefault(?Bound(App, bool), null)};
+        }
+        if (@hasDecl(App, "Msg")) for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
+            names = names ++ .{"on_" ++ e};
+            types = types ++ .{?App.Msg};
+            attrs = attrs ++ .{withDefault(?App.Msg, null)};
+        };
+        switch (k) {
+            .row, .column, .grid, .dialog, .tabs => {
+                names = names ++ .{"children"};
+                types = types ++ .{[]const N};
+                // Always written (`.{}` for none): a default would need
+                // the screen's type before it's made.
+                attrs = attrs ++ .{none};
+            },
+            else => {},
+        }
+        for (names, 0..) |n, i| for (names[0..i]) |m| if (std.mem.eql(u8, n, m)) @compileError("builder: a file's " ++ @tagName(k) ++ " has two fields named " ++ n);
+        return @Struct(.auto, null, names, types[0..types.len], attrs[0..attrs.len]);
+    }
+}
+
+const Attrs = std.lang.Type.Struct.FieldAttributes;
+const none: Attrs = .{};
+
+fn withDefault(comptime T: type, comptime v: T) Attrs {
+    return .{ .default_value_ptr = valuePtr(T, v) };
+}
+
+fn valuePtr(comptime T: type, comptime v: T) *const anyopaque {
+    return @ptrCast(&struct {
+        const x: T = v;
+    }.x);
+}
+
+/// Props a file doesn't hold: a style (a theme's work, and more types
+/// than std.zon's checks take), a label's highlight spans, a tab's icons.
+fn left_out(comptime name: []const u8) bool {
+    for ([_][]const u8{ "style", "highlight", "icons" }) |o| if (std.mem.eql(u8, name, o)) return true;
+    return false;
+}
+
+/// A prop's type in a file: its own if ZON can hold it, the file's
+/// spelling of a size, track or padding, else none (left out).
+fn FileType(comptime T: type) ?type {
+    if (T == layout.Size) return Size;
+    if (T == []const layout.Track) return []const Track;
+    if (T == builder.Padding) return Padding;
+    return if (zonable(T)) T else null;
+}
+
+fn fileDefault(comptime F: type) *const anyopaque {
+    if (F == Size) return valuePtr(Size, .fit);
+    if (F == []const Track) return valuePtr([]const Track, &.{});
+    if (F == Padding) return valuePtr(Padding, .{ .pixels = 0 });
+    unreachable;
+}
+
+/// Whether ZON holds a `T`: plain data, no pointers but slices.
+fn zonable(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void => true,
+        .optional => |o| zonable(o.child),
+        .array => |a| zonable(a.child),
+        .pointer => |p| p.size == .slice and p.attrs.@"const" and zonable(p.child),
+        .@"struct" => |s| for (s.field_types) |F| {
+            if (!zonable(F)) break false;
+        } else true,
+        .@"union" => |u| u.tag_type != null and for (u.field_types) |F| {
+            if (!zonable(F)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+/// Draws `screen` (a file's, imported or `load`ed) for `app` as
+/// `builder.render` draws a chain: `slots` holds a function
+/// `fn (*const App, *builder.Ui(App)) builder.Ui(App).Node` for each
+/// of `App.Slot`'s names.
+pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anytype) !void {
+    const App = @TypeOf(app.*);
+    if (@hasDecl(App, "Slot")) inline for (@typeInfo(App.Slot).@"enum".field_names) |n| {
+        if (!@hasField(@TypeOf(slots), n)) @compileError("builder: slot " ++ n ++ " has no function in show's slots");
+    };
+    const Ctx = struct { screen: *const Screen(App), slots: @TypeOf(slots) };
+    return builder.renderWith(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
+        fn call(c: Ctx, a: *const App, ui: *builder.Ui(App)) void {
+            // The root fills the client area, as `Ui.root`'s does.
+            const top = make(App, ui, a, c.slots, c.screen.*).set(.width, .grow).set(.height, .grow);
+            if (!top.any.dead) ui.top = top.any;
+        }
+    }.call);
+}
+
+/// The builder's node for a file's node `n`, its children under it.
+fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytype, n: Screen(App)) builder.Ui(App).Node {
+    const Field = std.meta.FieldEnum(App);
+    switch (n) {
+        .slot => |s| switch (s) {
+            inline else => |tag| return @field(slots, @tagName(tag))(app, ui),
+        },
+        inline else => |fp, tag| {
+            const k = comptime @field(Kind, @tagName(tag));
+            var node = switch (k) {
+                .row => ui.row(),
+                .column => ui.column(),
+                .grid => ui.grid(),
+                .label => ui.label(fp.text),
+                .button => ui.button(fp.text),
+                .checkbox, .@"switch" => if (fp.bind) |b| switch (b) {
+                    inline else => |t| check(App, ui, k, fp.text, @field(Field, @tagName(t))),
+                } else check(App, ui, k, fp.text, null),
+                .segmented => switch (fp.bind) {
+                    inline else => |t| ui.segmented(fp.labels, @field(Field, @tagName(t))),
+                },
+                .tabs => switch (fp.bind) {
+                    inline else => |t| ui.tabs(fp.labels, @field(Field, @tagName(t))),
+                },
+                .text_field => switch (fp.bind) {
+                    inline else => |t| ui.textField(fp.label, @field(Field, @tagName(t))),
+                },
+                .dialog => switch (fp.bind) {
+                    inline else => |t| ui.dialog(fp.title, @field(Field, @tagName(t))),
+                },
+                else => comptime unreachable,
+            };
+            const info = @typeInfo(Props(k)).@"struct";
+            inline for (info.field_names) |name| {
+                if (comptime @hasField(@TypeOf(fp), name)) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
+            }
+            if (comptime @hasDecl(App, "Msg")) inline for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
+                if (@field(fp, "on_" ++ e)) |m| node = node.on(@field(builder.Event(k), e), m);
+            };
+            if (comptime @hasField(@TypeOf(fp), "children")) for (fp.children) |c| {
+                node = node.mount(.{make(App, ui, app, slots, c)});
+            };
+            return node.node();
+        },
+    }
+}
+
+fn check(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, text: []const u8, comptime b: ?std.meta.FieldEnum(App)) builder.Ui(App).Of(k) {
+    return if (k == .checkbox) ui.checkbox(text, b) else ui.switch_(text, b);
+}
+
+/// A file's value as the prop `set` takes.
+fn toProp(ui: anytype, v: anytype) switch (@TypeOf(v)) {
+    Size => layout.Size,
+    []const Track => []const layout.Track,
+    Padding => builder.Padding,
+    else => @TypeOf(v),
+} {
+    return switch (@TypeOf(v)) {
+        Size, Padding => v.of(),
+        []const Track => {
+            const out = ui.f.arena.alloc(layout.Track, v.len) catch {
+                ui.failed = ui.failed orelse error.OutOfMemory;
+                return &.{};
+            };
+            for (out, v) |*o, t| o.* = t.of();
+            return out;
+        },
+        else => v,
+    };
+}
+
+/// The most bytes `load` reads.
+pub const max_bytes = 1 << 20;
+/// The deepest a loaded screen's nodes nest.
+pub const max_depth = 32;
+/// The most nodes a loaded screen has.
+pub const max_nodes = 4096;
+
+/// A screen `load` read, in an arena of its own.
+pub fn Loaded(comptime App: type) type {
+    return struct {
+        arena: std.heap.ArenaAllocator,
+        screen: Screen(App),
+
+        pub fn deinit(l: *@This()) void {
+            l.arena.deinit();
+        }
+    };
+}
+
+pub const LoadError = error{ TooLarge, TooDeep, TooManyNodes, ParseZon, OutOfMemory };
+
+/// What was wrong with a file `load` refused as `ParseZon`, and where:
+/// `format` writes `path:line:column: error: ...` for each. `deinit`
+/// once read.
+pub const Problem = struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    diag: std.zon.parse.Diagnostics = undefined,
+
+    pub fn deinit(p: *Problem) void {
+        if (p.arena) |*a| a.deinit();
+        p.* = .{};
+    }
+
+    /// The errors, as `path:line:column: error: ...` lines.
+    pub fn fmt(p: *const Problem, path: []const u8) std.zon.parse.Diagnostics.Formatter {
+        return p.diag.fmt(path);
+    }
+};
+
+/// Reads a screen file's `bytes` (untrusted) for `App`: kinds, props,
+/// messages, bindings and slots checked as the compiler checks an
+/// imported one. A malformed file is `ParseZon`, with `problem` (when
+/// given) saying what and where; past `max_bytes` `TooLarge`, nested
+/// past `max_depth` `TooDeep`, past `max_nodes` `TooManyNodes`.
+pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, problem: ?*Problem) LoadError!Loaded(App) {
+    @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
+    if (bytes.len > max_bytes) return error.TooLarge;
+    // Zig's parser recurses into brackets and prefix operators: bounded
+    // before it runs. A node is three brackets deep.
+    if (!shallow(bytes, 3 * max_depth + 3)) return error.TooDeep;
+    var l: Loaded(App) = .{ .arena = .init(gpa), .screen = undefined };
+    var kept = false;
+    errdefer if (!kept) l.arena.deinit();
+    const a = l.arena.allocator();
+    var diag: std.zon.parse.Diagnostics = undefined;
+    l.screen = std.zon.parse.fromSlice(Screen(App), .{
+        .gpa = gpa,
+        .arena = a,
+        .source = try a.dupeSentinel(u8, bytes, 0),
+        .diagnostics = &diag,
+    }) catch |e| {
+        // The errors live in the arena: it goes to the problem.
+        if (e == error.ParseZon) if (problem) |p| {
+            p.* = .{ .arena = l.arena, .diag = diag };
+            kept = true;
+        };
+        return e;
+    };
+    var count: usize = 0;
+    try walk(App, l.screen, 1, &count);
+    return l;
+}
+
+/// Whether `src`'s brackets nest at most `limit` deep and no two prefix
+/// operators come together (ZON has one `-` at most), outside strings,
+/// characters and comments.
+fn shallow(src: []const u8, limit: usize) bool {
+    var depth: usize = 0;
+    var prefix = false;
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < src.len and src[i] != c and src[i] != '\n') : (i += 1) {
+                    if (src[i] == '\\') i += 1;
+                }
+            },
+            '/', '\\' => if (i + 1 < src.len and src[i + 1] == c) {
+                while (i < src.len and src[i] != '\n') i += 1;
+            },
+            '{', '(', '[' => {
+                depth += 1;
+                if (depth > limit) return false;
+            },
+            '}', ')', ']' => depth -|= 1,
+            else => {},
+        }
+        const op = c == '-' or c == '!' or c == '~' or c == '&' or c == '*';
+        if (op and prefix) return false;
+        if (op) prefix = true else if (c != ' ' and c != '\t' and c != '\n' and c != '\r') prefix = false;
+    }
+    return true;
+}
+
+/// Counts `n`'s nodes into `count` and checks its depth.
+fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadError!void {
+    if (depth > max_depth) return error.TooDeep;
+    count.* += 1;
+    if (count.* > max_nodes) return error.TooManyNodes;
+    switch (n) {
+        .slot => {},
+        inline else => |fp| if (@hasField(@TypeOf(fp), "children")) for (fp.children) |c| try walk(App, c, depth + 1, count),
+    }
+}
+
+/// Writes `screen` as a file, fields in a fixed order, those at their
+/// defaults left out: what `load` reads back.
+pub fn write(screen: anytype, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
+    // Recursive: as deep as it is (`load` bounds it).
+    try std.zon.stringify.serializeArbitraryDepth(screen, .{ .emit_default_optional_fields = false }, w);
+    try w.writeByte('\n');
+}
+
+const testing = std.testing;
+const t_ui = @import("../widgets/test_ui.zig");
+const semantics = @import("../core/semantics.zig");
+
+const All = struct {
+    gpa: std.mem.Allocator = testing.allocator,
+    agree: bool = false,
+    autosave: bool = true,
+    pick: usize = 0,
+    tab: usize = 0,
+    name: std.ArrayList(u8) = .empty,
+    open: bool = false,
+    clicks: u32 = 7,
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = union(enum) { go, toggled, named, picked, closed };
+    pub const Slot = enum { total };
+    pub fn update(app: *All, m: Msg) !void {
+        try app.log.append(app.gpa, m);
+    }
+    fn deinit(app: *All) void {
+        app.name.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+
+    const Ui = builder.Ui(All);
+    fn total(app: *const All, ui: *Ui) Ui.Node {
+        return ui.label(ui.fmt("{d} clicks", .{app.clicks})).node();
+    }
+    const slots = .{ .total = total };
+
+    /// The chain building `testdata/all.zon`'s nodes.
+    fn chain(app: *const All, ui: *Ui) void {
+        _ = ui.root().set(.padding, .all(.lg)).set(.gap, .md).mount(.{
+            ui.row().set(.gap, .sm).set(.cross_align, .center).mount(.{
+                ui.label("Projects").set(.role, .title).set(.width, .grow),
+                ui.button("Go").set(.kind, .primary).on(.click, .go),
+            }),
+            ui.checkbox("Agree", .agree).on(.change, .toggled),
+            ui.switch_("Save automatically", .autosave),
+            ui.segmented(&.{ "One", "Two" }, .pick).set(.label, "Pick").on(.change, .picked),
+            ui.textField("Name", .name).set(.placeholder, "Your name").set(.width, .fixed(240)).on(.submit, .named),
+            ui.grid().set(.columns, &.{ .fit, .fr(1) }).set(.gap, .sm).mount(.{ ui.label("Key"), ui.label("Value") }),
+            ui.tabs(&.{ "First", "Second" }, .tab).mount(.{ ui.label("First page"), ui.label("Second page") }),
+            total(app, ui),
+            ui.dialog("Settings", .open).on(.close, .closed).mount(.{ui.button("OK")}),
+        });
+    }
+};
+
+const all_file: Screen(All) = @import("testdata/all.zon");
+const all_bytes = @embedFile("testdata/all.zon");
+
+/// The frame's tree and draw list, as text and a count.
+fn drawn(t: *t_ui.TestUi, app: *All, from_file: ?Screen(All)) !struct { tree: []u8, commands: usize } {
+    var f = try t.frame(560, 480, 1);
+    if (from_file) |s| try show(&f, app, s, All.slots) else try builder.render(&f, app, All.chain);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try semantics.write(f.semantics.nodes.items, &out.writer);
+    return .{ .tree = try out.toOwnedSlice(), .commands = f.list.commands.items.len };
+}
+
+test "#850: a screen file draws what the chain building the same nodes draws, open dialog too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]bool{ false, true }) |open| {
+        var app: All = .{ .open = open };
+        defer app.deinit();
+        const want = try drawn(&t, &app, null);
+        defer testing.allocator.free(want.tree);
+        const got = try drawn(&t, &app, all_file);
+        defer testing.allocator.free(got.tree);
+        try testing.expectEqualStrings(want.tree, got.tree);
+        try testing.expectEqual(want.commands, got.commands);
+        try testing.expect(std.mem.indexOf(u8, got.tree, "7 clicks") != null); // the slot
+    }
+}
+
+test "#850: load reads at run time what the compiler imports, and write gives it back byte for byte" {
+    var l = try load(All, testing.allocator, all_bytes, null);
+    defer l.deinit();
+    try testing.expectEqualDeep(all_file, l.screen);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(l.screen, &out.writer);
+    var again = try load(All, testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqualDeep(all_file, again.screen);
+    var out2: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out2.deinit();
+    try write(again.screen, &out2.writer);
+    try testing.expectEqualStrings(out.written(), out2.written());
+}
+
+test "#850: load refuses a file too large, too deep, with too many nodes, or naming what App lacks, saying where" {
+    const big = try testing.allocator.alloc(u8, max_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, ' ');
+    try testing.expectError(error.TooLarge, load(All, testing.allocator, big, null));
+    // Nested past `max_depth`.
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(testing.allocator);
+    for (0..max_depth + 1) |_| try deep.appendSlice(testing.allocator, ".{ .column = .{ .children = .{ ");
+    try deep.appendSlice(testing.allocator, ".{ .label = .{ .text = \"x\" } }");
+    for (0..max_depth + 1) |_| try deep.appendSlice(testing.allocator, " } } }");
+    try testing.expectError(error.TooDeep, load(All, testing.allocator, deep.items, null));
+    // Brackets alone, never a node, nested far past what any file needs.
+    const runs = try testing.allocator.alloc(u8, 100_001);
+    defer testing.allocator.free(runs);
+    @memset(runs, '[');
+    try testing.expectError(error.TooDeep, load(All, testing.allocator, runs, null));
+    @memset(runs, '-');
+    runs[runs.len - 1] = '1';
+    try testing.expectError(error.TooDeep, load(All, testing.allocator, runs, null));
+    // Past `max_nodes`, flat.
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, ".{ .column = .{ .children = .{ ");
+    for (0..max_nodes) |_| try many.appendSlice(testing.allocator, ".{ .label = .{ .text = \"x\" } }, ");
+    try many.appendSlice(testing.allocator, "} } }");
+    try testing.expectError(error.TooManyNodes, load(All, testing.allocator, many.items, null));
+    // A binding of the wrong type: an unknown name, with its line.
+    var problem: Problem = .{};
+    defer problem.deinit();
+    try testing.expectError(error.ParseZon, load(All, testing.allocator, ".{ .column = .{ .children = .{\n .{ .segmented = .{ .labels = .{\"a\"}, .bind = .agree } } } } }", &problem));
+    var msg: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer msg.deinit();
+    try msg.writer.print("{f}", .{problem.fmt("x.zon")});
+    try testing.expect(std.mem.indexOf(u8, msg.written(), "x.zon:2:") != null);
+}
+
+test "#850: every prefix of a screen file, and the file with any byte changed, loads or is an error" {
+    for (0..all_bytes.len) |n| {
+        if (load(All, testing.allocator, all_bytes[0..n], null)) |l| {
+            var ok = l;
+            ok.deinit();
+        } else |_| {}
+    }
+    var copy = all_bytes.*;
+    for (0..copy.len) |i| {
+        const was = copy[i];
+        for ([_]u8{ 0xff, '{', '}', '"', '\\', 0 }) |b| {
+            copy[i] = b;
+            if (load(All, testing.allocator, &copy, null)) |l| {
+                var ok = l;
+                ok.deinit();
+            } else |_| {}
+        }
+        copy[i] = was;
+    }
+}
+
+test "#850: out of memory while loading is an error, nothing leaked" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var l = load(All, gpa, all_bytes, null) catch |e| return if (e == error.ParseZon) error.OutOfMemory else e;
+            l.deinit();
+        }
+    }.run, .{});
+}

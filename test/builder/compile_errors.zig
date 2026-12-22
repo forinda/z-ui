@@ -18,6 +18,11 @@ const App = struct {
     pub fn update(_: *App, _: Msg) void {}
 };
 
+const Slotted = struct {
+    on: bool = false,
+    pub const Slot = enum { list };
+};
+
 const NoGpa = struct {
     text: std.ArrayList(u8) = .empty,
 };
@@ -49,4 +54,13 @@ test {
     _ = &screen;
     _ = &noGpa;
     if (comptime is("msg_without_update")) _ = zb.Ui(NoUpdate);
+    if (comptime is("zon_unknown_kind")) _ = @as(zb.Screen(App), @import("zon/unknown_kind.zon"));
+    if (comptime is("zon_unknown_prop")) _ = @as(zb.Screen(App), @import("zon/unknown_prop.zon"));
+    if (comptime is("zon_missing_msg")) _ = @as(zb.Screen(App), @import("zon/missing_msg.zon"));
+    if (comptime is("zon_bad_bind")) _ = @as(zb.Screen(App), @import("zon/bad_bind.zon"));
+    if (comptime is("zon_unfilled_slot")) {
+        var f: zui.Ui.Frame = undefined;
+        var app: Slotted = .{};
+        zb.show(&f, &app, @import("zon/unfilled_slot.zon"), .{}) catch {};
+    }
 }
