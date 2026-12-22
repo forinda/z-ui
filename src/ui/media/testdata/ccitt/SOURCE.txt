@@ -1,0 +1,8 @@
+group4.bin, group3.bin: the image strip of TIFF files written by Pillow
+12.1 through libtiff (an encoder independent of zui's), compression
+"group4" (T.6) and "group3" (T.4, one-dimensional, an EOL before each
+line); rows.bits: the 3000 x 6 image they code, each row 375 bytes, most
+significant bit first, 1 for a pixel coded black. Runs of 1 to 2600
+pixels, so every make-up and extended make-up code appears.
+
+    python3 make_fixtures.py
