@@ -229,3 +229,29 @@ test "todo: the title, then the field taking the row less Add, the items going d
     try ui.run(testing.io, &w, &app, App.build);
     for (ui.semantics) |n| try testing.expect(n.bounds.w >= 0 and n.bounds.h >= 0);
 }
+
+test "todo: its window and tree as they were drawn, dark and light, more items than fit (the builder's bar, #848)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .gpa = gpa };
+    defer app.deinit();
+    try app.draft.appendSlice(gpa, "Call the bank");
+    for ([_][]const u8{ "Buy milk", "Write docs", "Water the plants", "Fix the bike", "Book the train", "Read a chapter", "Back up photos" }, 0..) |t, i| {
+        try app.items.append(gpa, .{ .text = try gpa.dupe(u8, t), .done = i == 1 });
+    }
+    for ([_]zui.Theme{ .dark, .light }, [_][]const u8{ "todo", "todo_light" }) |theme, name| {
+        ui.theme = theme;
+        var w: zui.headless.Window = try .open(gpa, 480, 320, 1);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        var path: [64]u8 = undefined;
+        try zui.testing.golden.expectMatchesFile(w.bitmap(), try std.fmt.bufPrint(&path, "examples/testdata/golden/{s}.png", .{name}));
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try zui.semantics.write(ui.semantics, &out.writer);
+        try zui.testing.golden.expectTextMatchesFile(out.written(), try std.fmt.bufPrint(&path, "examples/testdata/{s}.tree.txt", .{name}));
+    }
+}

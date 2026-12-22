@@ -1,0 +1,2 @@
+label "Clicked 3 times." @32,32 313x49
+button "Click me" @32,113 163x50

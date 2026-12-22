@@ -134,3 +134,30 @@ test "hello: the text over the button, padded from the window's edges, on the th
         try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, w.bitmap().pixels[0]);
     }
 }
+
+/// The last frame's semantic tree as text, for a golden.
+fn tree(ui: *const zui.Ui) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try zui.semantics.write(ui.semantics, &out.writer);
+    return out.toOwnedSlice();
+}
+
+test "hello: its window and tree as they were drawn, at 1x and 2x (the builder's bar, #848)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .clicks = 3 };
+    for ([_]f32{ 1, 2 }, [_][]const u8{ "hello", "hello_2x" }) |scale, name| {
+        var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        var path: [64]u8 = undefined;
+        try zui.testing.golden.expectMatchesFile(w.bitmap(), try std.fmt.bufPrint(&path, "examples/testdata/golden/{s}.png", .{name}));
+        const t = try tree(&ui);
+        defer gpa.free(t);
+        try zui.testing.golden.expectTextMatchesFile(t, try std.fmt.bufPrint(&path, "examples/testdata/{s}.tree.txt", .{name}));
+    }
+}
