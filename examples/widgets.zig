@@ -41,6 +41,8 @@ pub const App = struct {
     volume: f32 = 30,
     /// The color button: a color picked in a popup, with its opacity.
     ink: zui.Color = .hex(0x3584e4),
+    /// What the view shown says, for the status bar (this frame's).
+    status_text: []const u8 = "",
     due: ?zui.time.PlainDate = .{ .year = 2026, .month = 12, .day = 18 },
     at: zui.time.PlainTime = .{ .hour = 9, .minute = 30 },
     /// When the window first drew: the Settings tab's "Opened" time label.
@@ -108,198 +110,180 @@ pub const App = struct {
         if (app.order) |o| app.gpa.free(o);
     }
 
+    const Ui = zui.builder.Ui(App);
+    pub const Msg = union(enum) { action: []const u8, press, clear, help, website };
+
+    pub fn update(app: *App, f: *zui.Ui.Frame, msg: Msg) void {
+        switch (msg) {
+            .action => |name| {
+                const is = struct {
+                    fn is(a: []const u8, b: []const u8) bool {
+                        return std.mem.eql(u8, a, b);
+                    }
+                }.is;
+                if (is(name, "count")) app.clicks += 1;
+                if (is(name, "wrap")) app.wrap = !app.wrap;
+                if (is(name, "light")) app.light = !app.light;
+                if (is(name, "about")) app.about_open = true;
+                if (is(name, "reset")) app.clicks = 0;
+                if (is(name, "zoom_in")) f.setZoom(@round(f.zoom * 10 + 1) / 10);
+                if (is(name, "zoom_out")) f.setZoom(@round(f.zoom * 10 - 1) / 10);
+                if (is(name, "zoom_reset")) f.setZoom(1);
+                if (is(name, "preferences")) app.prefs_open = true;
+            },
+            .press => app.clicks += 1,
+            .clear => app.clicks = 0,
+            .help => app.about_open = true,
+            .website => _ = f.openUri(website) catch |e| std.log.info("can't open the link: {t}", .{e}),
+        }
+    }
+
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-        const w = zui.widgets;
-        const L = zui.layout;
         f.title = "widgets";
         // When the window first drew, for the Settings tab's "Opened".
         if (app.opened == null) app.opened = f.now();
         // The theme is the frame's, for every widget built in it. The
-        // switch below changes it after it was used: zui builds a frame
-        // that took input again before showing it, so it shows at once.
+        // switch changes it after it was used: zui builds a frame that
+        // took input again before showing it, so it shows at once.
         f.theme = if (app.light) &zui.Theme.light else &zui.Theme.dark;
-        const s = f.scale;
-        const pad = @round(f.theme.spacing.lg * s);
-        const gap = @round(f.theme.spacing.sm * s);
-        const h = w.controlHeight(f);
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        // Preferences: a modal dialog over the window, on widget
+        // functions (its sub-page, the builder's dialog doesn't build).
+        try preferences(app, f);
+        try zui.builder.render(f, app, screen);
+    }
 
-        // The window: a menu bar, the panes, a status bar. The panes may
-        // shrink past what they hold (`min = 0`), so the status bar stays
-        // in the window.
-        var l: L.Layout = .init(f.arena);
-        const window = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow });
-        const bar = try l.node(window, .{ .width = .grow, .height = .fixed(h) });
-        const middle = try l.node(window, .{ .width = .grow, .height = shrinks });
-        const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
-        // In the window less its title bar, when zui draws one.
-        l.solve(f.client);
-
-        // A menu bar along the top: each title opens its menu.
+    /// The window: a menu bar, the panes (the controls beside the
+    /// views), a status bar.
+    fn screen(app: *const App, ui: *Ui) void {
+        const f = ui.f;
         // Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0): the window's content
         // built at a bigger scale, sharp; the keypad's and Ctrl+Shift+=
-        // (a plus on most layouts) too.
-        const zoom = [_]zui.Action{
+        // (a plus on most layouts) too. Preferences: File › Preferences
+        // or Ctrl+,. Every action the toolbar, the menus and the
+        // shortcuts fire reaches `update` by name.
+        const acts = f.arena.dupe(zui.Action, &.{
+            .{ .name = "count", .label = "Count", .shortcut = .ctrl(.k) },
+            .{ .name = "wrap", .label = "Wrap", .checked = app.wrap },
+            .{ .name = "light", .label = "Light", .checked = app.light },
+            .{ .name = "about", .label = "About…" },
+            .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.equal), .enabled = f.zoom < zui.Ui.max_zoom },
             .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.minus), .enabled = f.zoom > zui.Ui.min_zoom },
             .{ .name = "zoom_reset", .label = "Reset Zoom", .shortcut = .ctrl(.@"0"), .enabled = f.zoom != 1 },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .ctrl(.kp_add) },
             .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.kp_subtract) },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
-        };
-        // Preferences: File › Preferences or Ctrl+,.
-        const prefs_action: zui.Action = .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) };
-        const view = [_]w.MenuItem{
-            .{ .label = "Light theme", .checked = app.light },
-            .{ .label = "Wrap text", .checked = app.wrap },
-            .{ .separator = true },
-            .{ .action = &zoom[0] },
-            .{ .action = &zoom[1] },
-            .{ .action = &zoom[2] },
-        };
-        const menus = [_]w.Menu{
-            .{ .label = "File", .items = &.{ .{ .action = &prefs_action }, .{ .label = "About…" } } },
-            .{ .label = "View", .items = &view },
-        };
-        if (try w.menuBar(f, @src(), l.rect(bar), &menus, .{ .label = "Menu" })) |choice| switch (choice.menu) {
-            0 => if (choice.item == 1) {
-                app.about_open = true;
-            }, // Preferences: its action fired, dispatched with the toolbar's
-            else => switch (choice.item) {
-                0 => app.light = !app.light,
-                1 => app.wrap = !app.wrap,
-                else => {}, // zoom: its actions fired, dispatched with the toolbar's
-            },
-        };
-        // The about dialog (a modal dialog: the rest of the window waits
-        // until it closes): its pages hold the credits and the licenses,
-        // zui's own notices included. The website is a link the app
-        // opens when it's followed.
-        const about = try w.aboutDialog(f, @src(), &app.about_open, .{
-            .name = "widgets",
-            .icon = zui.icons.lucide.layout_grid,
-            .version = "0.3.0",
-            .developer = "The zui authors",
-            .website = website,
-            .copyright = "© 2026 the zui authors",
-            .license = "MIT",
-            .license_text = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in it without restriction, provided the copyright notice and this permission notice are kept. The software is provided \"as is\", without warranty of any kind. The full text is in LICENSE.",
-            .developers = &.{"The zui authors"},
-            .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
-        }, .{});
-        if (about.website) _ = f.openUri(website) catch |e| std.log.info("can't open the link: {t}", .{e});
-        try preferences(app, f);
-
-        // Sidebar and main area, with a divider to drag.
-        const panes = try w.split(f, @src(), l.rect(middle), .row, &app.sidebar, .{ .min_a = 200, .min_b = 240, .label = "Sidebar" });
-
-        // The sidebar: a panel, a margin around it.
-        var pl: L.Layout = .init(f.arena);
-        const margin = try pl.node(.none, .{ .width = .grow, .height = .grow, .padding = .all(pad / 2) });
-        const side_panel = try pl.node(margin, .{ .width = .grow, .height = .grow });
-        pl.solve(panes[0]);
-        // A panel begun holds the widgets built until it ends: a screen
-        // reader finds them in it.
+            .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) },
+            // The menus' own words for the toolbar's actions: not heard
+            // apart (`acts[..12]` is), fired by the same names.
+            .{ .name = "light", .label = "Light theme", .checked = app.light },
+            .{ .name = "wrap", .label = "Wrap text", .checked = app.wrap },
+        }) catch return;
+        ui.actions(acts[0..12]);
+        const dark = f.theme.scheme == .dark;
         // In its own tone: a style on the panel holds for every widget
         // in it (Catppuccin's crust on dark; on light a paler surface).
-        const dark = f.theme.scheme == .dark;
         const tone: zui.Color = if (dark) .hex(0x11111b) else .hex(0xfafafc);
-        const sidebar = try w.beginPanel(f, pl.rect(side_panel), .{ .title = "Controls", .style = .{ .colors = .{ .surface = tone } } });
-        const side = sidebar.rect;
-        // In it, one control a row; the three buttons share theirs.
-        var cl: L.Layout = .init(f.arena);
-        const controls = try cl.node(.none, .{ .dir = .column, .width = .grow, .gap = gap });
-        const control: L.Style = .{ .width = .grow, .height = .fixed(h) };
-        const tools = try cl.node(controls, control);
-        const pair = try cl.node(controls, .{ .width = .grow, .gap = gap });
-        const press = try cl.node(pair, control);
-        const clear = try cl.node(pair, control);
-        const help = try cl.node(pair, control);
-        const wrap_box = try cl.node(controls, control);
-        const light_switch = try cl.node(controls, control);
-        var radios: [3]L.Node = undefined;
-        for (&radios) |*r| r.* = try cl.node(controls, control);
-        const segments = try cl.node(controls, control);
-        const toggles = try cl.node(controls, control);
-        const inbox = try cl.node(controls, control);
-        const volume = try cl.node(controls, control);
-        const meter = try cl.node(controls, .{ .width = .grow, .height = .fixed(@round(6 * s)) });
-        // A labelled row: "Ink" beside its color button.
-        const ink_row = try cl.node(controls, .{ .width = .grow, .height = .fixed(h), .gap = gap });
-        const ink_label = try cl.node(ink_row, .{ .content = try w.labelContent(f, "Ink", .{}), .height = .fixed(h) });
-        const ink = try cl.node(ink_row, .{ .width = .grow, .height = .fixed(h) });
-        cl.solve(side);
-
-        // A toolbar of actions: what doesn't fit goes into its "…" menu
-        // (drag the divider). Checkable actions are toggle buttons.
-        const acts = [_]zui.Action{
-            .{ .name = "count", .label = "Count", .shortcut = .ctrl(.k) },
-            .{ .name = "wrap", .label = "Wrap", .checked = app.wrap },
-            .{ .name = "light", .label = "Light", .checked = app.light },
-            .{ .name = "about", .label = "About…" },
-            .{ .name = "reset", .label = "Reset", .enabled = app.clicks > 0 },
-        } ++ zoom ++ .{prefs_action};
-        try w.toolbar(f, @src(), cl.rect(tools), &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } }, .{ .label = "Tools" });
-        for (try zui.action.dispatch(f, &acts)) |i| switch (i) {
-            0 => app.clicks += 1,
-            1 => app.wrap = !app.wrap,
-            2 => app.light = !app.light,
-            3 => app.about_open = true,
-            4 => app.clicks = 0,
-            5, 8, 10 => f.setZoom(@round(f.zoom * 10 + 1) / 10),
-            6, 9 => f.setZoom(@round(f.zoom * 10 - 1) / 10),
-            7 => f.setZoom(1),
-            else => app.prefs_open = true,
-        };
-        if (try w.button(f, @src(), cl.rect(press), "Press me", .{})) app.clicks += 1;
-        try w.tooltip(f, @src(), cl.rect(press), "Counts the presses", .{});
         // A destructive button: a primary one in red (a style), drawn as
         // an outline, disabled while there's nothing to clear.
         const red: zui.Color = if (dark) .hex(0xf38ba8) else .hex(0xa00c2c);
-        if (try w.button(f, @src(), cl.rect(clear), "Clear", .{
-            .kind = .primary,
-            .variant = .outline,
-            .disabled = app.clicks == 0,
-            .style = .{ .colors = .{ .accent = red } },
-        })) app.clicks = 0;
-        // A flat button: no fill until hovered.
-        if (try w.button(f, @src(), cl.rect(help), "Help", .{ .variant = .flat })) app.about_open = true;
-        _ = try w.checkbox(f, @src(), cl.rect(wrap_box), "Wrap text", &app.wrap, .{});
-        _ = try w.toggle(f, @src(), cl.rect(light_switch), "Light theme", &app.light, .{});
-        // One Tab stop; the arrows choose.
-        try f.beginFocusGroup(f.id(@src(), 0), .{ .role = .radio_group, .label = "Size" });
-        for ([_]Size{ .small, .medium, .large }, [_][]const u8{ "Small", "Medium", "Large" }, radios, 0..) |size, text, r, i|
-            _ = try w.radio(f, @src(), cl.rect(r), text, &app.size, size, .{ .key = i });
-        f.endFocusGroup();
-        // One of n on one bar: a radio group drawn as segments.
-        _ = try w.segmented(f, @src(), cl.rect(segments), &.{ "Left", "Center", "Right" }, &app.text_align, .{ .label = "Align" });
-        // n of n: a toolbar of toggle buttons, the arrows move, Space toggles.
-        _ = try w.toggleGroup(f, @src(), cl.rect(toggles), &.{ "Bold", "Italic", "Underline" }, &app.style, .{ .label = "Text style" });
-        // A badge built straight after its widget is read with it. It
-        // sits over the button's end, a padding in: placed by hand.
-        const r = cl.rect(inbox);
-        _ = try w.toggleButton(f, @src(), r, "Inbox", &app.inbox, .{});
-        if (app.clicks > 0) _ = try w.badge(f, .{ .x = r.x, .y = r.y, .w = r.w - pad, .h = r.h }, .{ .count = app.clicks }, .{ .label = "presses", .on_accent = app.inbox });
-        _ = try w.slider(f, @src(), cl.rect(volume), "Volume", &app.volume, 0, 100, .{ .step = 1 });
-        try w.progress(f, cl.rect(meter), app.volume / 100, .{ .label = "Volume" });
-        // A color button: its picker opens in a popup.
-        try w.label(f, cl.rect(ink_label), "Ink", .{});
-        _ = try w.colorButton(f, @src(), cl.rect(ink), &app.ink, .{ .label = "Ink", .alpha = true, .swatches = &.{ .{ .color = .hex(0xe01b24), .name = "Red" }, .{ .color = .hex(0x33d17a), .name = "Green" }, .{ .color = .hex(0x3584e4), .name = "Blue" }, .{ .color = .hex(0xf6d32d), .name = "Yellow" } } });
-        try w.tooltip(f, @src(), cl.rect(ink), "The ink's color: Escape in the picker puts it back", .{});
-        sidebar.end();
+        const h = zui.widgets.controlHeight(f) / f.scale;
+        const row_h: zui.layout.Size = .fixed(h);
+        _ = ui.root().mount(.{
+            ui.menuBar(&.{
+                .{ .label = "File", .items = &.{ .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
+                .{ .label = "View", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[13] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+            }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
+            // Sidebar and main area, with a divider to drag. The panes
+            // may shrink past what they hold, so the status bar stays in
+            // the window.
+            ui.split(.sidebar).set(.min_a, 200).set(.min_b, 240).set(.label, "Sidebar").set(.width, .grow).set(.height, shrinks).mount(.{
+                ui.column().set(.width, .grow).set(.height, .grow).set(.padding, .all(.px(f.theme.spacing.lg / 2))).mount(.{
+                    // A panel holds the widgets built in it: a screen
+                    // reader finds them there.
+                    ui.panel("Controls").set(.style, .{ .colors = .{ .surface = tone } }).set(.gap, .sm).set(.width, .grow).set(.height, .grow).mount(.{
+                        // A toolbar of actions: what doesn't fit goes into
+                        // its "…" menu (drag the divider). Checkable
+                        // actions are toggle buttons.
+                        ui.toolbar(&.{ .{ .action = &acts[0] }, .{ .action = &acts[1] }, .{ .action = &acts[2] }, .separator, .{ .action = &acts[3] }, .{ .action = &acts[4] } })
+                            .set(.label, "Tools").set(.width, .grow).set(.height, row_h),
+                        ui.row().set(.width, .grow).set(.gap, .sm).mount(.{
+                            ui.button("Press me").set(.width, .grow).set(.height, row_h).set(.tooltip, "Counts the presses").on(.click, .press),
+                            ui.button("Clear").set(.kind, .primary).set(.variant, .outline).set(.disabled, app.clicks == 0)
+                                .set(.style, .{ .colors = .{ .accent = red } }).set(.width, .grow).set(.height, row_h).on(.click, .clear),
+                            // A flat button: no fill until hovered.
+                            ui.button("Help").set(.variant, .flat).set(.width, .grow).set(.height, row_h).on(.click, .help),
+                        }),
+                        ui.checkbox("Wrap text", .wrap).set(.width, .grow).set(.height, row_h),
+                        ui.switch_("Light theme", .light).set(.width, .grow).set(.height, row_h),
+                        // One Tab stop; the arrows choose.
+                        ui.radioGroup(&.{ "Small", "Medium", "Large" }, .size).set(.label, "Size").set(.width, .grow),
+                        // One of n on one bar: a radio group drawn as segments.
+                        ui.segmented(&.{ "Left", "Center", "Right" }, .text_align).set(.label, "Align").set(.width, .grow).set(.height, row_h),
+                        // n of n: a toolbar of toggle buttons, the arrows
+                        // move, Space toggles.
+                        ui.toggleGroup(&.{ "Bold", "Italic", "Underline" }, .style).set(.label, "Text style").set(.width, .grow).set(.height, row_h),
+                        // A badge over its widget's end is read with it.
+                        ui.toggleButton("Inbox", .inbox).set(.width, .grow).set(.height, row_h)
+                            .set(.badge, if (app.clicks > 0) .{ .count = app.clicks } else null).set(.badge_label, "presses"),
+                        ui.slider("Volume", .volume).set(.min, 0).set(.max, 100).set(.step, 1).set(.width, .grow).set(.height, row_h),
+                        ui.progress(app.volume / 100).set(.label, "Volume").set(.width, .grow).set(.height, .fixed(6)),
+                        // A labelled row: "Ink" beside its color button,
+                        // whose picker opens in a popup.
+                        ui.row().set(.width, .grow).set(.gap, .sm).set(.cross_align, .center).mount(.{
+                            ui.label("Ink").set(.height, row_h),
+                            ui.colorButton("Ink", .ink).set(.alpha, true).set(.swatches, &.{
+                                .{ .color = .hex(0xe01b24), .name = "Red" },
+                                .{ .color = .hex(0x33d17a), .name = "Green" },
+                                .{ .color = .hex(0x3584e4), .name = "Blue" },
+                                .{ .color = .hex(0xf6d32d), .name = "Yellow" },
+                            }).set(.width, .grow).set(.height, row_h).set(.tooltip, "The ink's color: Escape in the picker puts it back"),
+                        }),
+                    }),
+                }),
+                // The views: tabs over a panel, each a function of its own
+                // (the text areas, find bar and gutter stay on widget
+                // functions).
+                ui.custom(@constCast(app), views).set(.width, .grow).set(.height, .grow),
+            }),
+            ui.custom(@constCast(app), status).set(.width, .grow).set(.height, .fixed(@round(f.theme.text_sizes.caption * 2))),
+            // The about dialog (a modal dialog: the rest of the window
+            // waits until it closes): its pages hold the credits and the
+            // licenses, zui's own notices included. The website is a link
+            // the app opens when it's followed.
+            ui.aboutDialog(.{
+                .name = "widgets",
+                .icon = zui.icons.lucide.layout_grid,
+                .version = "0.3.0",
+                .developer = "The zui authors",
+                .website = website,
+                .copyright = "© 2026 the zui authors",
+                .license = "MIT",
+                .license_text = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in it without restriction, provided the copyright notice and this permission notice are kept. The software is provided \"as is\", without warranty of any kind. The full text is in LICENSE.",
+                .developers = &.{"The zui authors"},
+                .release_notes = "Every widget zui has, in one window: now with preference rows and this dialog.",
+            }, .about_open).on(.website, .website),
+        });
+    }
 
-        // The main area: tabs over a panel, a margin around both.
+    /// The main area: tabs over a panel, a margin around both. The tab
+    /// shown controls the panel below: a tab panel, by its id.
+    fn views(app: *App, f: *zui.Ui.Frame, rect: zui.DrawList.Rect) !void {
+        const w = zui.widgets;
+        const L = zui.layout;
+        const s = f.scale;
+        const pad = @round(f.theme.spacing.lg * s);
+        const gap = @round(f.theme.spacing.sm * s);
         var ml: L.Layout = .init(f.arena);
         const main_area = try ml.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .padding = .all(pad / 2), .gap = gap });
-        const strip = try ml.node(main_area, .{ .width = .grow, .height = .fixed(h) });
+        const strip = try ml.node(main_area, .{ .width = .grow, .height = .fixed(w.controlHeight(f)) });
         const view_panel = try ml.node(main_area, .{ .width = .grow, .height = shrinks });
-        ml.solve(panes[1]);
-        // The tab shown controls the panel below: a tab panel, by its id.
+        ml.solve(rect);
         const shown_id = f.id(@src(), 0);
         _ = try w.tabs(f, @src(), ml.rect(strip), &.{ "Preview", "About", "Files", "Notes", "Table", "Settings", "Code" }, &app.tab, .{ .label = "Views", .panel = shown_id });
         const shown_panel = try w.beginPanel(f, ml.rect(view_panel), .{ .id = shown_id, .role = .tab_panel });
         const body = shown_panel.rect;
-        const status = switch (app.tab) {
+        app.status_text = switch (app.tab) {
             2 => try tree(app, f, body),
             4 => try table(app, f, body),
             3 => try notes(app, f, body),
@@ -308,7 +292,11 @@ pub const App = struct {
             else => try preview(app, f, body, shown_id),
         };
         shown_panel.end();
-        try w.statusBar(f, l.rect(status_bar), &.{ "zui widgets", status }, &.{if (app.light) "Light" else "Dark"});
+    }
+
+    /// The status bar: what the view shown says, and the theme.
+    fn status(app: *App, f: *zui.Ui.Frame, r: zui.DrawList.Rect) !void {
+        try zui.widgets.statusBar(f, r, &.{ "zui widgets", app.status_text }, &.{if (app.light) "Light" else "Dark"});
     }
 };
 

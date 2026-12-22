@@ -33,7 +33,7 @@
 //! messages; React's keys (https://react.dev/learn/rendering-lists) for
 //! ids.
 // ponytail: messages only, no callbacks; what the builder doesn't wrap
-// (lists, tables, menus) goes through `custom`. Slots by name come with
+// (the navigation view, popups, docks) goes through `custom`. Slots by name come with
 // ZON screens (#850). A container doesn't scroll or clip: `cut` leaves
 // out children past its end until a list kind comes, and a dialog
 // taller than the window isn't cut. A text field has no visible label
@@ -48,6 +48,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
 const Color = @import("../render/color.zig").Color;
+const Scroll = @import("../core/scroll.zig").Scroll;
 const PlainDate = @import("../time/calendar.zig").PlainDate;
 const PlainTime = @import("../time/calendar.zig").PlainTime;
 
@@ -155,6 +156,8 @@ pub const Kind = enum {
     // #863: fields and pickers.
     field,
     form_field,
+    form_label,
+    form_errors,
     combobox,
     multi_select,
     dropdown,
@@ -164,6 +167,36 @@ pub const Kind = enum {
     color_button,
     color_picker,
     text_area,
+    // #864: containers that lay out their children in a room of their own.
+    scroll,
+    panel,
+    split,
+    expander,
+    view_stack,
+    info_bar,
+    status_bar,
+    preferences_group,
+    action_row,
+    switch_row,
+    combo_row,
+    entry_row,
+    spin_row,
+    button_row,
+    // #865: collections.
+    list,
+    table,
+    tab_bar,
+    // #866: actions, menus and the app's standard dialogs.
+    toolbar,
+    menu_bar,
+    menu_button,
+    split_button,
+    context_menu,
+    palette,
+    toasts,
+    shortcuts_dialog,
+    about_dialog,
+    preferences_dialog,
 };
 
 /// What every node has: its size, its key among its siblings (in place
@@ -181,6 +214,8 @@ pub const Common = struct {
     row_span: u32 = 1,
     cell_main_align: layout.Align = .stretch,
     cell_cross_align: layout.Align = .stretch,
+    /// Shown by the node's widget on hover or focus (`widgets.tooltip`).
+    tooltip: []const u8 = "",
 };
 
 /// What every container has. `cut`: children not wholly inside it
@@ -212,7 +247,11 @@ pub const Grid = struct {
 pub const Checked = struct { checked: bool = false };
 
 /// A badge over a button's end (`widgets.badge`): a count, a word, a dot.
-pub const Badged = struct { badge: ?w.Badge = null };
+pub const Badged = struct {
+    badge: ?w.Badge = null,
+    /// What the badge counts, read with it ("3 presses").
+    badge_label: []const u8 = "",
+};
 
 /// A radio group's own: what it chooses, its radios side by side.
 pub const RadioGroup = struct {
@@ -243,6 +282,12 @@ pub const At = struct { at: @import("../time/zone.zig").Instant = .{ .ns = 0 } }
 /// A form field's own (`zui.Form`): the control made for its value's
 /// type, and what that control takes.
 pub const FormField = struct {
+    /// Its label beside it, not above: in the `formLabel` built before
+    /// it (a grid's first column).
+    beside: bool = false,
+    /// While its async check waits: the spinner's name, and a `status`
+    /// node saying it with an ellipsis ("Checking the username…").
+    checking: []const u8 = "",
     hint: []const u8 = "",
     /// Text: a password, many lines; a `bool`: a switch.
     control: FormControl = .auto,
@@ -254,10 +299,58 @@ pub const FormField = struct {
 
 /// The control a form field makes, where its value's type allows more
 /// than one.
-pub const FormControl = enum { auto, password, text_area, @"switch" };
+/// `segmented`: a `usize` or an enum as a segmented control (an
+/// enum's labels its `options`, in its order), not a dropdown.
+pub const FormControl = enum { auto, password, text_area, @"switch", segmented };
 
 /// A dropdown's, a combobox's options.
 pub const Options = struct { options: []const []const u8 = &.{} };
+
+/// A split's: which way, and the first pane's share.
+pub const SplitProps = struct { dir: layout.Dir = .row };
+
+/// An expander's content height when the node isn't sized: its
+/// content's fit height, measured each frame.
+pub const ExpanderProps = struct {};
+
+/// A view stack's: how its pages change, and the switcher over them.
+pub const ViewStackProps = struct {
+    transition: w.ViewStackTransition = .crossfade,
+    /// The pages' titles over them, or none: the app's own switcher.
+    switcher: ?w.SwitcherKind = .tabs,
+};
+
+/// A status bar's texts.
+pub const StatusBarProps = struct {
+    left: []const []const u8 = &.{},
+    right: []const []const u8 = &.{},
+};
+
+/// A preferences group's description.
+pub const GroupProps = struct { description: []const u8 = "" };
+
+/// A spin row's range.
+pub const SpinProps = struct { spin: w.SpinRange = .{} };
+
+/// A tab bar's own: what a strip without pages may do, its closes
+/// and moves sent as messages (`onIndex`, `onMove`).
+pub const TabBarFlags = struct {
+    pub const keep_all = true;
+    closable: bool = false,
+    reorder: bool = false,
+};
+
+/// A palette's own (its `Options` but `width`, a layout prop here).
+pub const PaletteProps = struct {
+    label: []const u8 = "Command palette",
+    placeholder: []const u8 = "",
+    /// Its width, logical pixels.
+    palette_width: f32 = 560,
+    rows: usize = 10,
+};
+
+/// A row moved: `from` its index now, `to` its index once moved.
+pub const Move = w.ListMove;
 
 /// An image's pixels.
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
@@ -302,12 +395,34 @@ pub fn Props(comptime k: Kind) type {
         .image => Merge(&.{ Common, w.ImageOptions, Picture }),
         .field => Merge(&.{ Common, w.FieldOptions }),
         .form_field => Merge(&.{ Common, FormField }),
+        .form_label, .form_errors => Common,
         .combobox, .multi_select => Merge(&.{ Common, w.ComboboxOptions }),
         .dropdown => Merge(&.{ Common, w.MenuOptions }),
         .date_field, .calendar => Merge(&.{ Common, w.DateOptions }),
         .time_field => Merge(&.{ Common, w.TimeOptions }),
         .color_button, .color_picker => Merge(&.{ Common, w.ColorPickerOptions }),
         .text_area => Merge(&.{ Common, w.TextAreaOptions }),
+        .scroll => Merge(&.{ Common, Container, Flex }),
+        .panel => Merge(&.{ Common, Container, Flex, w.PanelOptions }),
+        .split => Merge(&.{ Common, w.SplitOptions, SplitProps }),
+        .expander => Merge(&.{ Common, ExpanderProps }),
+        .view_stack => Merge(&.{ Common, ViewStackProps }),
+        .info_bar => Merge(&.{ Common, w.InfoBarOptions }),
+        .status_bar => Merge(&.{ Common, StatusBarProps }),
+        .preferences_group => Merge(&.{ Common, GroupProps }),
+        .action_row, .switch_row, .combo_row, .entry_row, .button_row => Merge(&.{ Common, w.PreferenceRowOptions }),
+        .spin_row => Merge(&.{ Common, w.PreferenceRowOptions, SpinProps }),
+        .list => Merge(&.{ Common, w.ListOptions }),
+        .table => Merge(&.{ Common, w.TableOptions }),
+        .tab_bar => Merge(&.{ Common, w.TabsOptions, TabBarFlags }),
+        .toolbar => Merge(&.{ Common, w.ToolbarOptions }),
+        .menu_bar => Merge(&.{ Common, w.MenuOptions }),
+        .context_menu => Merge(&.{ Common, Container, Flex, w.MenuOptions }),
+        .menu_button, .split_button => Merge(&.{ Common, w.MenuButtonOptions }),
+        .palette => Merge(&.{ Common, PaletteProps }),
+        .toasts, .about_dialog => Common,
+        .shortcuts_dialog => Merge(&.{ Common, w.ShortcutsDialogOptions }),
+        .preferences_dialog => Common,
     };
 }
 
@@ -317,12 +432,12 @@ fn Merge(comptime parts: []const type) type {
         var names: []const [:0]const u8 = &.{};
         var types: []const type = &.{};
         var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(2_000_000);
         for (parts, 0..) |P, i| {
             const info = @typeInfo(P).@"struct";
             next: for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
                 // Widgets' Options lose what the builder sets; `Common`'s `key` stays.
-                if (i > 0) for (dropped) |d| if (std.mem.eql(u8, n, d)) continue :next;
+                if (i > 0 and !@hasDecl(P, "keep_all")) for (dropped) |d| if (std.mem.eql(u8, n, d)) continue :next;
                 for (names) |seen| if (std.mem.eql(u8, n, seen)) @compileError("builder: two props named " ++ n);
                 names = names ++ .{n};
                 types = types ++ .{T};
@@ -339,7 +454,15 @@ pub fn Event(comptime k: Kind) type {
         .button, .icon_button => enum { click },
         .checkbox, .@"switch", .segmented, .tabs, .radio_group, .toggle_button, .toggle_group, .slider, .number_field => enum { change },
         .text_field, .search_field, .text_area => enum { change, submit },
-        .form_field, .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
+        .form_field => enum { change, submit },
+        .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
+        .split, .expander, .view_stack, .switch_row, .combo_row, .entry_row, .spin_row => enum { change },
+        .info_bar => enum { close },
+        .list, .tab_bar => enum { change },
+        .table => enum { change, sort },
+        .split_button => enum { click },
+        .about_dialog => enum { website },
+        .action_row, .button_row => enum { click },
         .rich_label => enum { link },
         .dialog => enum { close },
         else => enum {},
@@ -348,7 +471,8 @@ pub fn Event(comptime k: Kind) type {
 
 /// A builder for screens of `App`: `const Ui = zui.builder.Ui(App);`.
 /// `App.Msg` (any type, usually a tagged union) is what `on` sends, to
-/// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets.
+/// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets;
+/// `App.update(*App, *Frame, Msg)` also gets the frame.
 pub fn Ui(comptime App: type) type {
     const has_msg = @hasDecl(App, "Msg");
     if (has_msg and !@hasDecl(App, "update")) @compileError("builder: App.Msg needs App.update(app: *App, msg: App.Msg)");
@@ -360,8 +484,13 @@ pub fn Ui(comptime App: type) type {
 
         f: *Frame,
         app: *App,
+        /// Actions the frame's widgets may fire, heard after them (`actions`).
+        heard: std.ArrayList(@import("../core/action.zig").Action) = .empty,
         /// The field being built: a date field puts its reading in it.
         in_field: ?*w.Field = null,
+        /// The last `formLabel`'s rect: where the next form field with
+        /// `beside` draws its label.
+        beside_label: ?Rect = null,
         /// The first error a call hit.
         failed: ?anyerror = null,
         top: ?*Any = null,
@@ -392,6 +521,18 @@ pub fn Ui(comptime App: type) type {
             form: ?*const fn (ui: *Self, a: *Any, r: Rect) anyerror!void = null,
             form_content: ?*const fn (ui: *Self, a: *Any) anyerror!layout.Content = null,
             rows: [max_rows]usize = @splat(0),
+            /// A list's or table's row count, columns and how to build them.
+            count: usize = 0,
+            columns: []const w.Column = &.{},
+            row_fn: ?*const fn (*const App, *Self, usize) Node = null,
+            cell_fn: ?*const fn (*const App, *Self, usize, usize) Node = null,
+            /// Messages carrying a row's index, or a move.
+            at_msg: ?*const fn (usize) Msg = null,
+            move_msg: ?*const fn (Move) Msg = null,
+            /// A toolbar's, a menu's, a palette's, a dialog's own.
+            items: ?*const anyopaque = null,
+            /// An enum binding's: its choice written back from `index`.
+            write_back: ?*const fn (a: *const Any) void = null,
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -460,6 +601,34 @@ pub fn Ui(comptime App: type) type {
                     return n;
                 }
 
+                /// Sends `App.Msg`'s `tag` with the row's index when a row
+                /// is activated (a list's, a table's: Enter, a double
+                /// click) or a tab closed (a tab bar's).
+                pub fn onIndex(n: This, comptime tag: @EnumLiteral()) This {
+                    if (comptime k != .list and k != .table and k != .tab_bar) @compileError("builder: a " ++ @tagName(k) ++ " sends no index");
+                    if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
+                    if (!n.any.dead) n.any.at_msg = struct {
+                        fn m(i: usize) Msg {
+                            return @unionInit(Msg, @tagName(tag), i);
+                        }
+                    }.m;
+                    return n;
+                }
+
+                /// Sends `App.Msg`'s `tag` with a `Move` when a row or a
+                /// tab is dragged to a new place (`.reorder`); the app
+                /// moves it.
+                pub fn onMove(n: This, comptime tag: @EnumLiteral()) This {
+                    if (comptime k != .list and k != .tab_bar) @compileError("builder: a " ++ @tagName(k) ++ " sends no move");
+                    if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
+                    if (!n.any.dead) n.any.move_msg = struct {
+                        fn m(mv: Move) Msg {
+                            return @unionInit(Msg, @tagName(tag), mv);
+                        }
+                    }.m;
+                    return n;
+                }
+
                 /// Adds `children` (a tuple of nodes) under it, in order.
                 pub fn mount(n: This, children: anytype) This {
                     if (comptime !isContainer(k)) @compileError("builder: a " ++ @tagName(k) ++ " has no children");
@@ -478,9 +647,90 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
+        /// Containers whose children are laid out in a room the widget
+        /// gives (a pane, a scrolled column, a page) when it's built.
+        fn ownRoom(k: Kind) bool {
+            return switch (k) {
+                .scroll, .panel, .split, .expander, .view_stack, .preferences_group, .preferences_dialog => true,
+                else => false,
+            };
+        }
+
+        /// `kids` (all of `a`'s unless given) laid out in a column at
+        /// `r` as `a` lays out its children: at `r`'s height, or at their
+        /// fit height (`fit_h`), or as wide as they fit (`fit_w`).
+        fn room(ui: *Self, a: *Any, kids: []const *Any, r: Rect, fit_w: bool, fit_h: bool) anyerror!struct { layout.Layout, layout.Node } {
+            const f = ui.f;
+            var l: layout.Layout = .init(f.arena);
+            l.direction = f.direction;
+            var st: layout.Style = .{
+                .dir = .column,
+                .cross_align = .stretch,
+                .width = if (fit_w) .fit else .fixed(r.w),
+                .height = if (fit_h) .fit else .fixed(r.h),
+            };
+            switch (a.kind) {
+                inline else => |k| if (comptime @hasField(Props(k), "padding")) {
+                    const p = Of(k).propsOf(a);
+                    st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
+                    st.gap = p.gap.of(f);
+                    if (comptime @hasField(Props(k), "main_align")) {
+                        st.main_align = p.main_align;
+                        st.cross_align = p.cross_align;
+                    }
+                },
+            }
+            const top = try l.node(.none, st);
+            var count = std.EnumArray(Kind, usize).initFill(0);
+            for (a.kids.items) |kid| {
+                const n = count.get(kid.kind);
+                count.set(kid.kind, n + 1);
+                if (std.mem.indexOfScalar(*Any, kids, kid) == null) continue;
+                try ui.place(&l, kid, top, childPath(a.path, keyOf(kid), kid.kind, n), .{});
+            }
+            l.solve(r);
+            return .{ l, top };
+        }
+
+        /// `kids` built in a room at `r`; their height.
+        fn buildRoom(ui: *Self, a: *Any, kids: []const *Any, r: Rect, fit_h: bool) anyerror!f32 {
+            const l, const top = try ui.room(a, kids, r, false, fit_h);
+            for (kids) |kid| try ui.build(&l, kid);
+            return l.rect(top).h;
+        }
+
+        const Measure = struct { ui: *Self, a: *Any, extra: f32 };
+
+        /// `a`'s children's size in a column, `extra` added above them:
+        /// what an own-room container takes when not sized.
+        fn measured(ui: *Self, a: *Any, extra: f32) anyerror!layout.Content {
+            const m = try ui.f.arena.create(Measure);
+            m.* = .{ .ui = ui, .a = a, .extra = extra };
+            const shown = shownKids(a);
+            const l, const top = try ui.room(a, shown, .{ .x = 0, .y = 0, .w = 1e6, .h = 1e6 }, true, true);
+            return .{ .ctx = m, .max_width = l.rect(top).w, .min_width = 0, .height = struct {
+                fn height(ctx: *const anyopaque, width: f32) f32 {
+                    const mm: *const Measure = @ptrCast(@alignCast(ctx));
+                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = width, .h = 1e6 }, false, true) catch return mm.extra;
+                    return mm.extra + ll.rect(t).h;
+                }
+            }.height };
+        }
+
+        /// The children an own-room container shows: a view stack's
+        /// page, a closed expander's none.
+        fn shownKids(a: *Any) []const *Any {
+            const kids = a.kids.items;
+            return switch (a.kind) {
+                .view_stack => if (kids.len == 0) kids else kids[@min(a.index.?.*, kids.len - 1)..][0..1],
+                .expander => if (a.flag.?.*) kids else kids[0..0],
+                else => kids,
+            };
+        }
+
         fn isContainer(k: Kind) bool {
             return switch (k) {
-                .row, .column, .grid, .dialog, .tabs, .field => true,
+                .row, .column, .grid, .dialog, .tabs, .field, .scroll, .panel, .split, .expander, .view_stack, .preferences_group, .context_menu, .preferences_dialog => true,
                 else => false,
             };
         }
@@ -488,14 +738,48 @@ pub fn Ui(comptime App: type) type {
         /// `v`, a slice other than text copied into the frame's arena: a
         /// literal like `&.{ .fixed(60), .fr(1) }` is on the screen
         /// function's stack, gone before `render` reads it.
+        ///
+        /// Deep: slices inside the elements (a menu's items, a submenu's,
+        /// a shortcuts section's actions) are copied too, as a literal
+        /// holding runtime values is a temporary of the screen function.
+        // ponytail: pointers (`*const Action`) aren't followed: they name
+        // the app's data; text (`[]const u8`) is the app's or a literal's.
         fn kept(ui: *Self, v: anytype) @TypeOf(v) {
             const V = @TypeOf(v);
             const info = @typeInfo(V);
             if (info != .pointer or info.pointer.size != .slice or info.pointer.child == u8) return v;
-            return ui.f.arena.dupe(info.pointer.child, v) catch {
+            const out = ui.f.arena.dupe(info.pointer.child, v) catch {
                 ui.fail(error.OutOfMemory);
                 return &.{};
             };
+            for (out) |*e| ui.keptIn(e);
+            return out;
+        }
+
+        /// `kept` for the slices inside `e`.
+        fn keptIn(ui: *Self, e: anytype) void {
+            const E = @typeInfo(@TypeOf(e)).pointer.child;
+            switch (@typeInfo(E)) {
+                .@"struct" => |st| inline for (st.field_names) |n| ui.keptField(&@field(e.*, n)),
+                .@"union" => |u| if (u.tag_type != null) switch (e.*) {
+                    inline else => |*payload| ui.keptField(payload),
+                },
+                else => {},
+            }
+        }
+
+        fn keptField(ui: *Self, fp: anytype) void {
+            const F = @typeInfo(@TypeOf(fp)).pointer.child;
+            switch (@typeInfo(F)) {
+                .pointer => |pt| if (pt.size == .slice and pt.child != u8) {
+                    fp.* = ui.kept(fp.*);
+                },
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice and @typeInfo(o.child).pointer.child != u8) {
+                    if (fp.*) |x| fp.* = ui.kept(x);
+                },
+                .@"struct", .@"union" => ui.keptIn(fp),
+                else => {},
+            }
         }
 
         fn fail(ui: *Self, err: anyerror) void {
@@ -627,7 +911,24 @@ pub fn Ui(comptime App: type) type {
         pub fn radioGroup(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.radio_group) {
             const n = Of(.radio_group).make(ui);
             n.any.labels = ui.kept(labels);
-            n.any.index = ui.ptr(usize, "radio group", bind);
+            const T = @FieldType(App, @tagName(bind));
+            if (comptime @typeInfo(T) == .@"enum") {
+                // An enum: chosen by its fields' order, written back
+                // once the radios are built.
+                const e = ui.ptr(T, "radio group", bind);
+                const slot = ui.f.arena.create(usize) catch return ui.dead(.radio_group);
+                slot.* = enumIndex(T, e.*);
+                n.any.index = slot;
+                n.any.bound = @ptrCast(e);
+                n.any.write_back = struct {
+                    fn back(a: *const Any) void {
+                        const v: *T = @ptrCast(@alignCast(a.bound.?));
+                        inline for (@typeInfo(T).@"enum".field_names, 0..) |name, k| {
+                            if (k == a.index.?.*) v.* = @field(T, name);
+                        }
+                    }
+                }.back;
+            } else n.any.index = ui.ptr(usize, "radio group", bind);
             return n;
         }
 
@@ -781,6 +1082,48 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// A form field's label in a cell of its own (a grid's first
+        /// column, as wide as the longest): the next form field with
+        /// `.beside` draws it there.
+        pub fn formLabel(ui: *Self, comptime form: Field, comptime path: []const u8, text: []const u8) Of(.form_label) {
+            const n = Of(.form_label).make(ui);
+            n.any.text = text;
+            const G = struct {
+                fn content(u: *Self, a: *Any) anyerror!layout.Content {
+                    const fm = &@field(u.app, @tagName(form));
+                    return w.fieldLabelContent(u.f, a.text, .{ .label_rect = zero_rect, .required = fm.requires(path) });
+                }
+                fn build(u: *Self, _: *Any, r: Rect) anyerror!void {
+                    u.beside_label = r;
+                }
+            };
+            n.any.form = G.build;
+            n.any.form_content = G.content;
+            return n;
+        }
+
+        /// `form`'s error summary (`widgets.formErrors`): every problem,
+        /// each a link to its field.
+        pub fn formErrors(ui: *Self, comptime form: Field) Of(.form_errors) {
+            const n = Of(.form_errors).make(ui);
+            const G = struct {
+                fn content(u: *Self, _: *Any) anyerror!layout.Content {
+                    return w.formErrorsContent(u.f, &@field(u.app, @tagName(form)));
+                }
+                fn build(u: *Self, _: *Any, r: Rect) anyerror!void {
+                    try w.formErrors(u.f, @src(), r, &@field(u.app, @tagName(form)), .{});
+                }
+            };
+            n.any.form = G.build;
+            n.any.form_content = G.content;
+            return n;
+        }
+
+        fn enumIndex(comptime E: type, v: E) usize {
+            inline for (@typeInfo(E).@"enum".field_names, 0..) |n, k| if (v == @field(E, n)) return k;
+            return 0;
+        }
+
         fn FormGlue(comptime F: type, comptime form: Field, comptime path: []const u8, comptime count: usize) type {
             return struct {
                 fn indexes(a: *const Any) Rows(count) {
@@ -801,32 +1144,58 @@ pub fn Ui(comptime App: type) type {
                     const s = f.scale;
                     const ch = w.controlHeight(f);
                     const T = V();
+                    // Beside its label, in a grid's `fr` column: as wide as
+                    // the column gives, no minimum of its own.
+                    const fit_w: f32 = if (p.beside) 0 else @round(200 * s);
+                    // A check with nothing to say under it: no message line.
+                    if (comptime plain(T)) if (p.hint.len == 0 and !@field(ui.app, @tagName(form)).requires(path))
+                        return w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox);
                     const control: layout.Content = if (T == std.ArrayList(u8))
-                        (if (p.control == .text_area) try w.fixedContent(f, @round(200 * s), 4 * ch) else try w.fixedContent(f, @round(200 * s), ch))
+                        (if (p.control == .text_area) try w.fixedContent(f, fit_w, 4 * ch) else try w.fixedContent(f, fit_w, ch))
                     else if (T == bool)
                         try w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox)
                     else if (T == ?PlainDate)
                         try w.dateFieldContent(f, .{})
                     else if (T == PlainTime)
                         try w.timeFieldContent(f, .{})
+                    else if ((T == usize or @typeInfo(T) == .@"enum") and p.control == .segmented)
+                        try w.segmentedContent(f, p.options)
                     else if (T == usize)
                         try w.fixedContent(f, @round(200 * s), ch)
                     else
                         try w.fixedContent(f, @round(120 * s), ch);
                     // A check carries its label itself: the field shows none.
-                    return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint });
+                    return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint, .label_rect = if (p.beside) zero_rect else null });
+                }
+                /// A `bool` at a plain path (no rows, no nesting): with
+                /// nothing to say under it, a checkbox alone, no field.
+                fn plain(comptime T: type) bool {
+                    return T == bool and std.mem.indexOfAny(u8, path, ".[") == null;
                 }
                 fn build(ui: *Self, a: *Any, r: Rect) anyerror!void {
                     const f = ui.f;
                     const p = Of(.form_field).propsOf(a);
                     const fm = &@field(ui.app, @tagName(form));
                     const T = V();
+                    if (comptime plain(T)) if (p.hint.len == 0 and !fm.requires(path)) {
+                        const from = f.semantics.nodes.items.len;
+                        const v = &@field(fm.values, path);
+                        const changed = if (p.control == .@"switch")
+                            try w.toggle(f, @src(), r, a.text, v, .{ .key = a.path })
+                        else
+                            try w.checkbox(f, @src(), r, a.text, v, .{ .key = a.path });
+                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        return;
+                    };
                     const src = @src();
-                    const fld = try fm.field(f, path, indexes(a), r, if (T == bool) "" else a.text, .{ .key = p.key, .hint = p.hint });
+                    const beside: ?Rect = if (p.beside) ui.beside_label orelse zero_rect else null;
+                    if (p.beside) ui.beside_label = null;
+                    const fld = try fm.field(f, path, indexes(a), r, if (T == bool) "" else a.text, .{ .key = p.key, .hint = p.hint, .label_rect = beside });
                     const from = f.semantics.nodes.items.len;
                     const c = fld.control;
                     const key = a.path;
                     var changed = false;
+                    var submitted = false;
                     var act: Act = .any;
                     if (T == std.ArrayList(u8)) {
                         if (p.options.len > 0) {
@@ -835,8 +1204,10 @@ pub fn Ui(comptime App: type) type {
                             changed = (try w.textArea(f, src, c, fm.gpa, fld.value, .{ .key = key, .label = a.text, .placeholder = p.placeholder, .max_len = p.max_len })).changed;
                             act = .edit;
                         } else {
-                            changed = (try w.textInput(f, src, c, fm.gpa, fld.value, .{ .key = key, .placeholder = p.placeholder, .max_len = p.max_len, .password = p.control == .password, .trailing = if (fld.pending) c.h else 0 })).changed;
+                            const res = try w.textInput(f, src, c, fm.gpa, fld.value, .{ .key = key, .placeholder = p.placeholder, .max_len = p.max_len, .password = p.control == .password, .trailing = if (fld.pending) c.h else 0 });
+                            changed = res.changed;
                             act = .edit;
+                            if (res.submitted) submitted = true;
                         }
                     } else if (T == bool) {
                         changed = if (p.control == .@"switch")
@@ -846,9 +1217,20 @@ pub fn Ui(comptime App: type) type {
                         act = .activate;
                     } else if (T == f64) {
                         changed = try w.numberField(f, src, c, fld.value, .{ .key = key, .label = a.text });
-                    } else if (T == usize) {
+                    } else if (T == usize or @typeInfo(T) == .@"enum") {
                         if (p.options.len == 0) return error.DropdownWithoutOptions;
-                        changed = try w.dropdown(f, src, c, p.options, fld.value, .{ .key = key, .label = a.text });
+                        // An enum by its fields' order, not their values.
+                        var i: usize = if (T == usize) fld.value.* else enumIndex(T, fld.value.*);
+                        changed = if (p.control == .segmented)
+                            try w.segmented(f, src, c, p.options, &i, .{ .key = key, .label = a.text })
+                        else
+                            try w.dropdown(f, src, c, p.options, &i, .{ .key = key, .label = a.text });
+                        act = .choose;
+                        if (T == usize) {
+                            fld.value.* = i;
+                        } else inline for (@typeInfo(T).@"enum".field_names, 0..) |n, k| {
+                            if (k == i) fld.value.* = @field(T, n);
+                        }
                     } else if (T == ?PlainDate) {
                         var inner = fld.field;
                         changed = (try w.dateField(f, src, c, fld.value, .{ .key = key, .label = a.text, .field = &inner })).changed;
@@ -865,11 +1247,287 @@ pub fn Ui(comptime App: type) type {
                     try fm.endField(f, fld);
                     if (fld.pending) {
                         const in = @round(c.h / 4);
-                        try w.spinner(f, .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in }, .{ .label = "Checking" });
+                        const at: Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
+                        try w.spinner(f, at, .{ .label = if (p.checking.len > 0) p.checking else "Checking" });
+                        // Said as it appears (a busy button alone isn't).
+                        try f.describe(.{ .role = .status, .label = try std.fmt.allocPrint(f.arena, "{s}…", .{if (p.checking.len > 0) p.checking else "Checking"}), .bounds = at });
                     }
                     if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
+                    if (submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
                 }
             };
+        }
+
+        /// Children in a column that scrolls (the wheel, a bar) when
+        /// taller than the node: size the node (`.height`).
+        pub fn scroll(ui: *Self) Of(.scroll) {
+            return Of(.scroll).make(ui);
+        }
+
+        /// Children in a column on a raised surface, `title` above them
+        /// (empty for none).
+        pub fn panel(ui: *Self, title: []const u8) Of(.panel) {
+            const n = Of(.panel).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// Two children side by side (`.dir = .column`: one above the
+        /// other) and a divider between them, the first's share of the
+        /// room in the app's `f32` field `bind` (0 to 1).
+        pub fn split(ui: *Self, comptime bind: Field) Of(.split) {
+            const n = Of(.split).make(ui);
+            n.any.real = ui.ptr(f32, "split", bind);
+            return n;
+        }
+
+        /// A header button titled `title` over its child, shown while
+        /// the app's `bool` field `open` is true.
+        pub fn expander(ui: *Self, title: []const u8, comptime open: Field) Of(.expander) {
+            const n = Of(.expander).make(ui);
+            n.any.text = title;
+            n.any.flag = ui.ptr(bool, "expander", open);
+            return n;
+        }
+
+        /// Pages taking turns in one place, a child per title: the
+        /// shown one's index in the app's `usize` field `bind`, its
+        /// titles as tabs over it (`.switcher`).
+        pub fn viewStack(ui: *Self, titles: []const []const u8, comptime bind: Field) Of(.view_stack) {
+            const n = Of(.view_stack).make(ui);
+            n.any.labels = ui.kept(titles);
+            n.any.index = ui.ptr(usize, "view stack", bind);
+            return n;
+        }
+
+        /// A message over content (`.severity`, `.actions`, fired as
+        /// actions), shown while the app's `bool` field `revealed` is
+        /// true; its close button sets it false (`.on(.close, msg)`).
+        pub fn infoBar(ui: *Self, message: []const u8, comptime revealed: Field) Of(.info_bar) {
+            const n = Of(.info_bar).make(ui);
+            n.any.text = message;
+            n.any.flag = ui.ptr(bool, "info bar", revealed);
+            return n;
+        }
+
+        /// A window's status line: `.left` and `.right` texts.
+        pub fn statusBar(ui: *Self) Of(.status_bar) {
+            const n = Of(.status_bar).make(ui);
+            Of(.status_bar).propsOf(n.any).height = .{ .kind = .fixed, .value = 24 };
+            Of(.status_bar).propsOf(n.any).width = .grow;
+            return n;
+        }
+
+        /// A titled box of preference rows (its children: `actionRow`,
+        /// `switchRow`, `comboRow`, `entryRow`, `spinRow`, `buttonRow`).
+        pub fn preferencesGroup(ui: *Self, title: []const u8) Of(.preferences_group) {
+            const n = Of(.preferences_group).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// A row that's a button (`.subtitle`, `.value`, `.icon`); `.on(.click, msg)`.
+        pub fn actionRow(ui: *Self, title: []const u8) Of(.action_row) {
+            const n = Of(.action_row).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// A row that's a switch, the app's `bool` field `bind`.
+        pub fn switchRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.switch_row) {
+            const n = Of(.switch_row).make(ui);
+            n.any.text = title;
+            n.any.flag = ui.ptr(bool, "switch row", bind);
+            return n;
+        }
+
+        /// A row choosing one of `options`, the app's `usize` field `bind`.
+        pub fn comboRow(ui: *Self, title: []const u8, options: []const []const u8, comptime bind: Field) Of(.combo_row) {
+            const n = Of(.combo_row).make(ui);
+            n.any.text = title;
+            n.any.labels = ui.kept(options);
+            n.any.index = ui.ptr(usize, "combo row", bind);
+            return n;
+        }
+
+        /// A row with a text field, the app's `std.ArrayList(u8)` field `bind`.
+        pub fn entryRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.entry_row) {
+            if (!@hasField(App, "gpa")) @compileError("builder: an entry row needs App.gpa, the allocator its text grows with");
+            const n = Of(.entry_row).make(ui);
+            n.any.text = title;
+            n.any.list = ui.ptr(std.ArrayList(u8), "entry row", bind);
+            return n;
+        }
+
+        /// A row with a number field, the app's `f64` field `bind` (`.spin`: its range).
+        pub fn spinRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.spin_row) {
+            const n = Of(.spin_row).make(ui);
+            n.any.text = title;
+            n.any.number = ui.ptr(f64, "spin row", bind);
+            return n;
+        }
+
+        /// A row that's a centred button; `.on(.click, msg)`.
+        pub fn buttonRow(ui: *Self, title: []const u8) Of(.button_row) {
+            const n = Of(.button_row).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// `list` (borrowed until `render` returns: the app's) heard
+        /// this frame: their shortcuts, and every widget firing them
+        /// (toolbars, menus, the palette, buttons with an `action`),
+        /// each sent to `update` as `App.Msg{ .action = name }` after
+        /// the widgets' messages. Call it once per list, anywhere.
+        pub fn actions(ui: *Self, list_: []const @import("../core/action.zig").Action) void {
+            if (comptime !has_msg or @typeInfo(Msg) != .@"union" or !@hasField(Msg, "action") or @FieldType(Msg, "action") != []const u8)
+                @compileError("builder: actions are sent as App.Msg{ .action = name }: give App.Msg an `action: []const u8`");
+            ui.heard.appendSlice(ui.f.arena, list_) catch ui.fail(error.OutOfMemory);
+        }
+
+        fn itemsOf(ui: *Self, comptime T: type, v: []const T) *const anyopaque {
+            const copy = ui.f.arena.create([]const T) catch {
+                ui.fail(error.OutOfMemory);
+                return @ptrCast(&@as([]const T, &.{}));
+            };
+            copy.* = ui.kept(v);
+            return @ptrCast(copy);
+        }
+
+        fn itemsAt(comptime T: type, a: *const Any) []const T {
+            return @as(*const []const T, @ptrCast(@alignCast(a.items.?))).*;
+        }
+
+        /// A row of `items` (actions as buttons, separators, spacers),
+        /// those that don't fit in an overflow menu; each fires its action.
+        pub fn toolbar(ui: *Self, items: []const w.ToolbarItem) Of(.toolbar) {
+            const n = Of(.toolbar).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.ToolbarItem, items);
+            return n;
+        }
+
+        /// A window's menus; an item with an `action` fires it.
+        pub fn menuBar(ui: *Self, menus: []const w.Menu) Of(.menu_bar) {
+            const n = Of(.menu_bar).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.Menu, menus);
+            return n;
+        }
+
+        /// A button opening a menu of `items` under it.
+        pub fn menuButton(ui: *Self, text: []const u8, items: []const w.MenuItem) Of(.menu_button) {
+            const n = Of(.menu_button).make(ui);
+            n.any.text = text;
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// A button (`.on(.click, msg)`) and an arrow opening a menu of `items`.
+        pub fn splitButton(ui: *Self, text: []const u8, items: []const w.MenuItem) Of(.split_button) {
+            const n = Of(.split_button).make(ui);
+            n.any.text = text;
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// Its children in a column, a right click (or the Menu key)
+        /// on them opening a menu of `items`.
+        pub fn contextMenu(ui: *Self, items: []const w.MenuItem) Of(.context_menu) {
+            const n = Of(.context_menu).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// The command palette over `items`, shown while the app's
+        /// `bool` field `open` is true, its query the app's
+        /// `std.ArrayList(u8)` field `query`; a chosen item fires its action.
+        pub fn palette(ui: *Self, items: []const w.PaletteItem, comptime open: Field, comptime query: Field) Of(.palette) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a palette needs App.gpa, the allocator its query grows with");
+            const n = Of(.palette).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.PaletteItem, items);
+            n.any.flag = ui.ptr(bool, "palette", open);
+            n.any.list = ui.ptr(std.ArrayList(u8), "palette's query", query);
+            return n;
+        }
+
+        /// The app's `zui.widgets.Toasts` field `bind` over the window's corner.
+        pub fn toasts(ui: *Self, comptime bind: Field) Of(.toasts) {
+            const n = Of(.toasts).make(ui);
+            n.any.bound = ui.ptr(w.Toasts, "toasts", bind);
+            return n;
+        }
+
+        /// The keyboard shortcuts of `sections`' actions in a dialog,
+        /// shown while the app's `bool` field `open` is true, searched
+        /// with its `std.ArrayList(u8)` field `query`.
+        pub fn shortcutsDialog(ui: *Self, sections: []const w.ShortcutsSection, comptime open: Field, comptime query: Field) Of(.shortcuts_dialog) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a shortcuts dialog needs App.gpa, the allocator its query grows with");
+            const n = Of(.shortcuts_dialog).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.ShortcutsSection, sections);
+            n.any.flag = ui.ptr(bool, "shortcuts dialog", open);
+            n.any.list = ui.ptr(std.ArrayList(u8), "shortcuts dialog's query", query);
+            return n;
+        }
+
+        /// The app's About dialog, shown while its `bool` field `open`
+        /// is true; `.on(.website, msg)` when its website row is chosen.
+        pub fn aboutDialog(ui: *Self, about: w.About, comptime open: Field) Of(.about_dialog) {
+            const n = Of(.about_dialog).make(ui);
+            if (!n.any.dead) {
+                const copy = ui.f.arena.create(w.About) catch return ui.dead(.about_dialog);
+                copy.* = about;
+                n.any.items = @ptrCast(copy);
+            }
+            n.any.flag = ui.ptr(bool, "about dialog", open);
+            return n;
+        }
+
+        /// The app's preferences in a dialog of `pages`, a child per
+        /// page, shown while its `bool` field `open` is true, its
+        /// `zui.widgets.Preferences` field `prefs` (page, search).
+        pub fn preferencesDialog(ui: *Self, pages: []const w.PreferencesPage, comptime open: Field, comptime prefs: Field) Of(.preferences_dialog) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a preferences dialog needs App.gpa, the allocator its search grows with");
+            const n = Of(.preferences_dialog).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.PreferencesPage, pages);
+            n.any.flag = ui.ptr(bool, "preferences dialog", open);
+            n.any.bound = ui.ptr(w.Preferences, "preferences dialog", prefs);
+            return n;
+        }
+
+        /// `count` rows, only those in view built, each the node `row`
+        /// makes (`make_row`) for its index; the selected one's index in the app's
+        /// `usize` field `bind`. `.onIndex(.open)` on activation,
+        /// `.onMove(.moved)` with `.reorder`.
+        pub fn list(ui: *Self, count: usize, comptime bind: Field, comptime make_row: fn (*const App, *Self, usize) Node) Of(.list) {
+            const n = Of(.list).make(ui);
+            n.any.count = count;
+            n.any.index = ui.ptr(usize, "list", bind);
+            n.any.row_fn = make_row;
+            return n;
+        }
+
+        /// A table of `columns` over `count` rows, only those in view
+        /// built, each cell the node `cell` makes for its row and
+        /// column; the selection in the app's `zui.widgets.Selection`
+        /// field `selection`, the sort (the app sorts) in its
+        /// `?zui.widgets.Sort` field `sort`.
+        pub fn table(ui: *Self, columns: []const w.Column, count: usize, comptime selection: Field, comptime sort: Field, comptime make_cell: fn (*const App, *Self, usize, usize) Node) Of(.table) {
+            const n = Of(.table).make(ui);
+            n.any.columns = ui.kept(columns);
+            n.any.count = count;
+            n.any.bound = ui.ptr(w.Selection, "table", selection);
+            n.any.bound2 = ui.ptr(?w.Sort, "table's sort", sort);
+            n.any.cell_fn = make_cell;
+            return n;
+        }
+
+        /// A tab strip without pages (a document's tabs): the chosen
+        /// one's index in the app's `usize` field `bind`; `.closable`
+        /// sends `.onIndex(.close_tab)`, `.reorder` `.onMove(.moved)`.
+        pub fn tabBar(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.tab_bar) {
+            const n = Of(.tab_bar).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.index = ui.ptr(usize, "tab bar", bind);
+            return n;
         }
 
         /// A combobox: a text field editing the app's `std.ArrayList(u8)`
@@ -1003,7 +1661,7 @@ pub fn Ui(comptime App: type) type {
                     st.cell.cross_align = p.cell_cross_align;
                     const ch = w.controlHeight(f);
                     var placed: ?[]layout.Cell = null;
-                    if (comptime isContainer(k) and k != .tabs and k != .field) {
+                    if (comptime isContainer(k) and k != .tabs and k != .field and !ownRoom(k)) {
                         st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
                         st.gap = p.gap.of(f);
                     }
@@ -1023,7 +1681,47 @@ pub fn Ui(comptime App: type) type {
                             st.cross_align = .stretch;
                             st.padding = .{ .top = m.top, .bottom = m.bottom };
                         },
-                        .form_field => st.content = try a.form_content.?(ui, a),
+                        .form_field, .form_label, .form_errors => st.content = try a.form_content.?(ui, a),
+                        .scroll, .panel => st.content = try ui.measured(a, 0),
+                        .split => {
+                            if (a.kids.items.len != 2) return error.SplitWithoutTwoPanes;
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
+                        .expander => {
+                            if (a.kids.items.len != 1) return error.ExpanderWithoutOneChild;
+                            st.content = try ui.measured(a, ch);
+                        },
+                        .view_stack => {
+                            if (a.labels.len != a.kids.items.len) return error.PagesWithoutTitles;
+                            st.content = try ui.measured(a, if (p.switcher != null) ch else 0);
+                        },
+                        .info_bar => st.content = try w.infoBarContent(f, comptime infoSrc(), a.text, a.flag.?.*, optsOf(w.InfoBarOptions, p, a.path)),
+                        .status_bar => {},
+                        .preferences_group => st.content = try w.preferencesGroupContent(f, a.text, p.description, a.kids.items.len),
+                        .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
+                        .list, .table => {
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
+                        .tab_bar => {
+                            st.height = .fixed(ch);
+                            if (p.width.kind == .fit) st.width = .grow;
+                        },
+                        .toolbar, .menu_bar => {
+                            st.height = .fixed(ch);
+                            if (p.width.kind == .fit) st.width = .grow;
+                        },
+                        .menu_button, .split_button => {
+                            const b = try w.buttonContent(f, a.text);
+                            st.content = try w.fixedContent(f, b.max_width + ch, ch);
+                        },
+                        .context_menu => {
+                            st.dir = .column;
+                            st.main_align = p.main_align;
+                            st.cross_align = p.cross_align;
+                        },
+                        .palette, .toasts, .shortcuts_dialog, .about_dialog, .preferences_dialog => {},
                         .combobox => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .multi_select => st.content = try w.multiSelectContent(f, @as(*std.ArrayList(std.ArrayList(u8)), @ptrCast(@alignCast(a.bound.?))).items),
                         .dropdown => st.content = try w.fixedContent(f, @round(200 * s), ch),
@@ -1103,6 +1801,8 @@ pub fn Ui(comptime App: type) type {
                         .image => st.content = try w.fixedContent(f, @round(@as(f32, @floatFromInt(p.pixels.width)) * s), @round(@as(f32, @floatFromInt(p.pixels.height)) * s)),
                     }
                     a.node = try l.node(parent, st);
+                    // Laid out in their own room when built.
+                    if (comptime ownRoom(k)) return;
                     if (k == .tabs) {
                         a.strip = try l.node(a.node, .{ .width = .grow, .height = .fixed(ch) });
                         if (a.kids.items.len == 0) return;
@@ -1144,8 +1844,55 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
-        /// Builds `a`'s widget at its rect, then what's under it.
-        fn build(ui: *Self, l: *const layout.Layout, a: *Any) !void {
+        /// `kid` alone laid out to fill `r` and built: a list's row, a
+        /// table's cell.
+        fn buildOne(ui: *Self, kid: *Any, path: u64, r: Rect) anyerror!void {
+            var l: layout.Layout = .init(ui.f.arena);
+            l.direction = ui.f.direction;
+            const top = try l.node(.none, .{ .dir = .row, .cross_align = .center, .width = .fixed(r.w), .height = .fixed(r.h) });
+            try ui.place(&l, kid, top, path, .{});
+            l.solve(r);
+            try ui.build(&l, kid);
+        }
+
+        /// A preferences group's row.
+        fn buildRow(ui: *Self, g: anytype, a: *Any) !void {
+            const f = ui.f;
+            const from = f.semantics.nodes.items.len;
+            switch (a.kind) {
+                inline .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => |k| {
+                    const p = Of(k).propsOf(a);
+                    const o = optsOf(w.PreferenceRowOptions, p, a.path);
+                    const src = @src();
+                    const act: Act, const did = switch (k) {
+                        .action_row => .{ .activate, try g.actionRow(src, a.text, o) },
+                        .button_row => .{ .activate, try g.buttonRow(src, a.text, o) },
+                        .switch_row => .{ .activate, try g.switchRow(src, a.text, a.flag.?, o) },
+                        .combo_row => .{ .any, try g.comboRow(src, a.text, a.labels, a.index.?, o) },
+                        .entry_row => .{ .edit, if (comptime @hasField(App, "gpa")) (try g.entryRow(src, a.text, ui.app.gpa, a.list.?, o)).changed else false },
+                        .spin_row => .{ .any, try g.spinRow(src, a.text, a.number.?, p.spin, o) },
+                        else => unreachable,
+                    };
+                    if (did) try ui.send(a.msgs[0], eventAt(f, from, act));
+                },
+                else => return error.NotARow,
+            }
+        }
+
+        /// Builds `a`'s widget at its rect, then what's under it, then
+        /// its tooltip.
+        fn build(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
+            try ui.buildKind(l, a);
+            if (a.kind == .dialog and a.node == .none) return;
+            switch (a.kind) {
+                inline else => |k| {
+                    const p = Of(k).propsOf(a);
+                    if (p.tooltip.len > 0) try w.tooltip(ui.f, @src(), l.rect(a.node), p.tooltip, .{ .key = a.path });
+                },
+            }
+        }
+
+        fn buildKind(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
             const f = ui.f;
             if (a.kind == .dialog and a.node == .none) return; // built last
             const r = l.rect(a.node);
@@ -1181,7 +1928,7 @@ pub fn Ui(comptime App: type) type {
                             const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
                             // An icon alone: its name as a tooltip too.
                             if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
-                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{});
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label });
                             if (clicked) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .checkbox, .@"switch" => {
@@ -1208,9 +1955,9 @@ pub fn Ui(comptime App: type) type {
                         },
                         .tabs => {
                             const src = @src();
-                            const panel = f.id(src, a.path ^ 1);
+                            const panel_id = f.id(src, a.path ^ 1);
                             var o = optsOf(w.TabsOptions, p, a.path);
-                            if (a.kids.items.len > 0) o.panel = panel; // only a panel that's built
+                            if (a.kids.items.len > 0) o.panel = panel_id; // only a panel that's built
                             const from = f.semantics.nodes.items.len;
                             if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
                                 try ui.send(a.msgs[0], eventAt(f, from, .choose));
@@ -1220,7 +1967,7 @@ pub fn Ui(comptime App: type) type {
                                 if (kid.node != .none) break kid;
                             } else return;
                             const shown = @min(a.index.?.*, a.labels.len -| 1);
-                            try f.beginNode(.{ .id = panel, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
+                            try f.beginNode(.{ .id = panel_id, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
                             defer f.endNode();
                             try ui.build(l, page);
                         },
@@ -1233,7 +1980,7 @@ pub fn Ui(comptime App: type) type {
                         .radio_group => {
                             const gid = f.id(@src(), a.path);
                             const from = f.semantics.nodes.items.len;
-                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = if (p.horizontal) .horizontal else .vertical });
+                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = .both });
                             const ch = w.controlHeight(f);
                             const gap = @round(f.theme.spacing.md * f.scale);
                             var x = r.x;
@@ -1245,6 +1992,7 @@ pub fn Ui(comptime App: type) type {
                                 if (try w.radio(f, @src(), at, t, a.index.?, i, .{ .key = a.path +% i, .style = p.style, .disabled = p.disabled })) changed = true;
                             }
                             f.endFocusGroup();
+                            if (a.write_back) |back| back(a);
                             if (changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
                         },
                         .toggle_button => {
@@ -1254,7 +2002,7 @@ pub fn Ui(comptime App: type) type {
                             const from = f.semantics.nodes.items.len;
                             const changed = try w.toggleButton(f, src, r, a.text, &v, optsOf(w.ToggleOptions, p, a.path));
                             if (a.flag) |b| b.* = v;
-                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .on_accent = v });
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label, .on_accent = v });
                             if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .toggle_group => {
@@ -1310,7 +2058,168 @@ pub fn Ui(comptime App: type) type {
                             try ui.build(l, a.kids.items[0]);
                             try fld.end();
                         },
-                        .form_field => try a.form.?(ui, a, r),
+                        .form_field, .form_label, .form_errors => try a.form.?(ui, a, r),
+                        .scroll => {
+                            const bar = @round(8 * f.scale);
+                            const sid = f.id(@src(), a.path);
+                            const sc = try f.state(Scroll, sid);
+                            const content_h = try f.state(f32, .of(sid, @src(), 0));
+                            const bounds: Scroll.Bounds = .{ .hit = r, .view = r, .content_w = r.w, .content_h = content_h.*, .step = 3 * w.controlHeight(f), .bar = bar };
+                            try sc.update(f, sid, bounds);
+                            const regions = if (f.input) |inp| inp.next.items.len else 0;
+                            try sc.begin(f, r);
+                            content_h.* = try ui.buildRoom(a, a.kids.items, .{ .x = r.x, .y = r.y - @as(f32, @floatCast(sc.y)), .w = @max(0, r.w - bar), .h = 0 }, true);
+                            try sc.end(f);
+                            // What's scrolled out takes no pointer: input isn't clipped with drawing.
+                            if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*reg| {
+                                reg.rect = cutTo(reg.rect, r);
+                            };
+                            try sc.bars(f, sid, bounds, f.theme.scrollbar());
+                        },
+                        .panel => {
+                            var o = optsOf(w.PanelOptions, p, 0);
+                            o.title = a.text;
+                            const v = try w.beginPanel(f, r, o);
+                            _ = try ui.buildRoom(a, a.kids.items, v.rect, false);
+                            v.end();
+                        },
+                        .split => {
+                            const from = f.semantics.nodes.items.len;
+                            const was = a.real.?.*;
+                            const panes = try w.split(f, @src(), r, p.dir, a.real.?, optsOf(w.SplitOptions, p, a.path));
+                            for (a.kids.items, panes) |kid, pane| _ = try ui.buildRoom(a, &.{kid}, pane, false);
+                            if (a.real.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .expander => {
+                            const ch = w.controlHeight(f);
+                            const was = a.flag.?.*;
+                            const from = f.semantics.nodes.items.len;
+                            // Its content's height at its width, open or not: it slides open to it.
+                            const l2, const t2 = try ui.room(a, a.kids.items, .{ .x = 0, .y = 0, .w = r.w, .h = 1e6 }, false, true);
+                            const e = try w.beginExpander(f, @src(), r, a.text, a.flag.?, .{ .key = a.path, .content_height = l2.rect(t2).h });
+                            if (e.content) |c| _ = try ui.buildRoom(a, a.kids.items, .{ .x = c.x, .y = c.y, .w = c.w, .h = @max(c.h, r.h - ch) }, true);
+                            try e.end();
+                            if (a.flag.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .view_stack => {
+                            const src = @src();
+                            const id = f.id(src, a.path);
+                            const pages = try f.arena.alloc(w.ViewStackPage, a.labels.len);
+                            for (pages, a.labels, 0..) |*pg, t, i| pg.* = .{ .name = try std.fmt.allocPrint(f.arena, "{d}", .{i}), .title = t };
+                            const at = @min(a.index.?.*, pages.len -| 1);
+                            var rest = r;
+                            const from = f.semantics.nodes.items.len;
+                            if (p.switcher) |kind| if (pages.len > 0) {
+                                const ch = w.controlHeight(f);
+                                var shown: []const u8 = pages[at].name;
+                                if (try w.viewSwitcher(f, src, .{ .x = r.x, .y = r.y, .w = r.w, .h = ch }, pages, &shown, .{ .kind = kind, .stack = id })) {
+                                    for (pages, 0..) |pg, i| if (std.mem.eql(u8, pg.name, shown)) {
+                                        a.index.?.* = i;
+                                    };
+                                    try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                                }
+                                rest = .{ .x = r.x, .y = r.y + ch, .w = r.w, .h = @max(0, r.h - ch) };
+                            };
+                            if (pages.len == 0) return;
+                            var vs = try w.beginViewStack(f, id, rest, pages, pages[@min(a.index.?.*, pages.len - 1)].name, .{ .transition = p.transition });
+                            while (try vs.next()) |b| {
+                                const i = std.fmt.parseInt(usize, b.name, 10) catch continue;
+                                _ = try ui.buildRoom(a, a.kids.items[i..][0..1], b.rect, false);
+                            }
+                            try vs.end();
+                        },
+                        .info_bar => {
+                            const res = try w.infoBar(f, comptime infoSrc(), r, a.text, a.flag.?, optsOf(w.InfoBarOptions, p, a.path));
+                            if (res.closed) try ui.send(a.msgs[0], escapeAt(f));
+                        },
+                        .status_bar => try w.statusBar(f, r, p.left, p.right),
+                        .preferences_group => {
+                            var g = try w.beginPreferencesGroup(f, @src(), r, a.text, p.description, .{ .key = a.path });
+                            var count = std.EnumArray(Kind, usize).initFill(0);
+                            for (a.kids.items) |kid| {
+                                const n = count.get(kid.kind);
+                                count.set(kid.kind, n + 1);
+                                kid.path = childPath(a.path, keyOf(kid), kid.kind, n);
+                                try ui.buildRow(&g, kid);
+                            }
+                            _ = try g.end();
+                        },
+                        .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
+                        .list => {
+                            const from = f.semantics.nodes.items.len;
+                            var lst = try w.beginList(f, @src(), r, a.count, a.index.?, optsOf(w.ListOptions, p, a.path));
+                            while (try lst.next()) |row_| {
+                                const node_ = a.row_fn.?(ui.app, ui, row_.index);
+                                if (ui.failed) |e| return e;
+                                try ui.buildOne(node_.any, childPath(a.path, keyOf(node_.any) orelse row_.index, .list, 0), row_.inner());
+                            }
+                            const res = try lst.end();
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
+                            if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .choose));
+                        },
+                        .table => {
+                            const from = f.semantics.nodes.items.len;
+                            var tbl = try w.beginTable(f, @src(), r, a.columns, a.count, @ptrCast(@alignCast(a.bound.?)), @ptrCast(@alignCast(a.bound2.?)), optsOf(w.TableOptions, p, a.path));
+                            while (try tbl.next()) |row_| for (0..a.columns.len) |c| {
+                                const at = try row_.cell(c);
+                                const node_ = a.cell_fn.?(ui.app, ui, row_.index, c);
+                                if (ui.failed) |e| return e;
+                                try ui.buildOne(node_.any, childPath(a.path, row_.index, .table, c), at);
+                            };
+                            const res = try tbl.end();
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.sorted) try ui.send(a.msgs[1], eventAt(f, from, .activate));
+                            if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
+                        },
+                        .tab_bar => {
+                            const from = f.semantics.nodes.items.len;
+                            var o = optsOf(w.TabsOptions, p, a.path);
+                            o.closable = p.closable;
+                            o.reorder = p.reorder;
+                            const res = try w.tabBar(f, @src(), r, a.labels, a.index.?, o);
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (a.at_msg) |m| for (res.closed) |i| try ui.send(m(i), eventAt(f, from, .any));
+                            if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .any));
+                        },
+                        .toolbar => try w.toolbar(f, @src(), r, itemsAt(w.ToolbarItem, a), optsOf(w.ToolbarOptions, p, a.path)),
+                        .menu_bar => _ = try w.menuBar(f, @src(), r, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path)),
+                        .menu_button => _ = try w.menuButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path)),
+                        .split_button => {
+                            const from = f.semantics.nodes.items.len;
+                            const res = try w.splitButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path));
+                            if (res.pressed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .context_menu => {
+                            for (a.kids.items) |kid| {
+                                if (kid.kind == .dialog) continue; // built last
+                                try ui.build(l, kid);
+                            }
+                            _ = try w.contextMenu(f, @src(), r, itemsAt(w.MenuItem, a), optsOf(w.MenuOptions, p, a.path));
+                        },
+                        .palette => if (comptime @hasField(App, "gpa")) {
+                            _ = try w.palette(f, @src(), a.flag.?, ui.app.gpa, a.list.?, itemsAt(w.PaletteItem, a), .{ .key = a.path, .label = p.label, .placeholder = p.placeholder, .width = p.palette_width, .rows = p.rows });
+                        },
+                        .toasts => _ = try w.toasts(f, @src(), @ptrCast(@alignCast(a.bound.?))),
+                        .shortcuts_dialog => if (comptime @hasField(App, "gpa")) {
+                            try w.shortcutsDialog(f, @src(), a.flag.?, ui.app.gpa, a.list.?, itemsAt(w.ShortcutsSection, a), optsOf(w.ShortcutsDialogOptions, p, a.path));
+                        },
+                        .about_dialog => {
+                            const res = try w.aboutDialog(f, @src(), a.flag.?, @as(*const w.About, @ptrCast(@alignCast(a.items.?))).*, .{ .key = a.path });
+                            if (res.website) try ui.send(a.msgs[0], f.events.len);
+                        },
+                        .preferences_dialog => if (comptime @hasField(App, "gpa")) {
+                            const pages = itemsAt(w.PreferencesPage, a);
+                            if (try w.beginPreferencesDialog(f, @src(), a.flag.?, ui.app.gpa, @ptrCast(@alignCast(a.bound.?)), pages, .{ .key = a.path })) |dlg| {
+                                var d = dlg;
+                                while (try d.next()) |b| {
+                                    for (pages, 0..) |pg, i| if (std.mem.eql(u8, pg.name, b.name) and i < a.kids.items.len) {
+                                        _ = try ui.buildRoom(a, a.kids.items[i..][0..1], b.rect, false);
+                                    };
+                                }
+                                try d.end();
+                            }
+                        },
                         .combobox => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
@@ -1432,6 +2341,11 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
     l.solve(f.client);
     try ui.build(&l, top);
     for (ui.dialogs.items) |d| try ui.buildDialog(d);
+    if (comptime @hasDecl(App, "Msg") and @typeInfo(App.Msg) == .@"union" and @hasField(App.Msg, "action")) if (ui.heard.items.len > 0) {
+        // After the widgets: the actions they fired, and shortcuts.
+        for (try @import("../core/action.zig").dispatch(f, ui.heard.items)) |k|
+            try ui.sent.append(f.arena, .{ .at = f.events.len, .msg = .{ .action = ui.heard.items[k].name } });
+    };
     if (comptime @hasDecl(App, "Msg")) {
         // In the order of the events behind them; a frame's own order
         // (the tree's) where they share one.
@@ -1440,14 +2354,19 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
                 return a.at < b.at;
             }
         }.lt);
-        const R = @typeInfo(@TypeOf(App.update)).@"fn".return_type.?;
+        const U = @typeInfo(@TypeOf(App.update)).@"fn";
+        const R = U.return_type.?;
         for (ui.sent.items) |m| {
-            if (@typeInfo(R) == .error_union) try App.update(app, m.msg) else App.update(app, m.msg);
+            // `update(app, f, msg)`: the frame too, for what acts on it
+            // (a form's `next` and `submit`, focus, the clipboard).
+            const r = if (comptime U.param_types.len == 3) App.update(app, f, m.msg) else App.update(app, m.msg);
+            if (@typeInfo(R) == .error_union) try r;
         }
     }
 }
 
 const root_path: u64 = 0x7a75692d62756c64; // "zui-buld"
+const zero_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 
 /// A child's path: its parent's and its key, else its kind and its
 /// place among its parent's children of that kind.
@@ -1521,6 +2440,19 @@ fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
         .text, .paste => act == .edit or act == .any,
         else => false,
     };
+}
+
+fn infoSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// `r` cut to `clip` (empty where they don't meet).
+fn cutTo(r: Rect, clip: Rect) Rect {
+    const x0 = @max(r.x, clip.x);
+    const y0 = @max(r.y, clip.y);
+    const x1 = @min(r.x + r.w, clip.x + clip.w);
+    const y1 = @min(r.y + r.h, clip.y + clip.h);
+    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
 }
 
 /// Where a badge goes over a button: inside its end by a small step.
@@ -2420,4 +3352,435 @@ test "builder #863: a text area edits its field with undo through the app's hist
         }
     }{});
     try testing.expectEqualStrings("", app.notes.items);
+}
+
+/// #864: containers laying out their children in a room of their own.
+const Rooms = struct {
+    gpa: std.mem.Allocator,
+    share: f32 = 0.5,
+    more: bool = false,
+    page: usize = 0,
+    notice: bool = true,
+    dark: bool = false,
+    name: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = enum { more, page, dark, closed, reset };
+    pub fn update(app: *Rooms, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Rooms) void {
+        app.name.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(_: *const Rooms, ui: *Ui(Rooms)) void {
+        var many = ui.scroll().set(.height, .fixed(120)).set(.width, .fixed(200)).set(.gap, .sm);
+        for (0..12) |i| _ = many.mount(.{ui.button(ui.fmt("Item {d}", .{i})).set(.key, i)});
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.infoBar("Saved", .notice).on(.close, .closed),
+            ui.split(.share).set(.height, .fixed(140)).set(.label, "Sides").mount(.{
+                many,
+                ui.panel("Detail").set(.padding, .all(.sm)).mount(.{ui.label("Right side")}),
+            }),
+            ui.expander("More", .more).set(.width, .fixed(300)).on(.change, .more).mount(.{ui.label("Hidden text")}),
+            ui.viewStack(&.{ "One", "Two" }, .page).set(.width, .fixed(300)).set(.height, .fixed(80)).on(.change, .page).mount(.{
+                ui.label("First page"),
+                ui.label("Second page"),
+            }),
+            ui.preferencesGroup("Look").set(.width, .fixed(400)).mount(.{
+                ui.switchRow("Dark", .dark).on(.change, .dark),
+                ui.entryRow("Name", .name),
+                ui.buttonRow("Reset").on(.click, .reset),
+            }),
+            ui.statusBar().set(.left, &.{"Ready"}),
+        });
+    }
+    fn build(app: *Rooms, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runRooms(t: *t_ui.TestUi, app: *Rooms, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 520, 900, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Rooms.build);
+}
+
+test "builder #864: containers lay their children out in their own room" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRooms(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    // The split's two panes side by side.
+    const item = try nodeIn(nodes, .button, "Item 0");
+    const right = try nodeIn(nodes, .label, "Right side");
+    try testing.expect(right.bounds.x > item.bounds.x + item.bounds.w);
+    try testing.expect((try nodeIn(nodes, .separator, "Sides")).bounds.h > 0);
+    // The scroll: later items clipped, and a scrollbar.
+    try testing.expect((try nodeIn(nodes, .button, "Item 11")).state.clipped);
+    try testing.expect(!item.state.clipped);
+    // A closed expander builds no content; the shown page only.
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Hidden text"));
+    _ = try nodeIn(nodes, .label, "First page");
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Second page"));
+    _ = try nodeIn(nodes, .tab, "Two");
+    _ = try nodeIn(nodes, .@"switch", "Dark");
+    _ = try nodeIn(nodes, .text_input, "Name");
+    _ = try nodeIn(nodes, .button, "Reset");
+}
+
+test "builder #864: containers' bindings and messages" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRooms(&t, &app, Nothing{});
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "More") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.more);
+    try runRooms(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "Hidden text");
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .tab, "Two") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(1, app.page);
+    try runRooms(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "Second page");
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .@"switch", "Dark") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.dark);
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Close") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(!app.notice);
+    try testing.expectEqualSlices(Rooms.Msg, &.{ .more, .page, .dark, .closed }, app.log.items);
+}
+
+test "builder #864: a row outside a preferences group is an error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Lone = struct {
+        fn screen(_: *const Rooms, ui: *Ui(Rooms)) void {
+            _ = ui.root().mount(.{ui.buttonRow("Stray")});
+        }
+        fn build(app: *Rooms, f: *Frame) !void {
+            try render(f, app, screen);
+        }
+    };
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    var win: Headless = try .open(testing.allocator, 200, 200, 1);
+    defer win.close();
+    try testing.expectError(error.RowOutsideGroup, t.ui.run(testing.io, &win, &app, Lone.build));
+}
+
+/// #865: a list, a table and a tab bar, their rows' indexes in messages.
+const Rows_ = struct {
+    gpa: std.mem.Allocator,
+    names: [40][]const u8 = blk: {
+        var n: [40][]const u8 = undefined;
+        for (&n, 0..) |*x, i| x.* = std.fmt.comptimePrint("Row {d}", .{i});
+        break :blk n;
+    },
+    picked: usize = 0,
+    selection: w.Selection = .{},
+    sort: ?w.Sort = null,
+    tab: usize = 0,
+    tabs: [3][]const u8 = .{ "a.zig", "b.zig", "c.zig" },
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = union(enum) { open: usize, close_tab: usize, moved: Move, pick, sorted };
+    pub fn update(app: *Rows_, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Rows_) void {
+        app.log.deinit(app.gpa);
+    }
+    fn row(app: *const Rows_, ui: *Ui(Rows_), i: usize) Ui(Rows_).Node {
+        return ui.label(app.names[i]).node();
+    }
+    fn cell(app: *const Rows_, ui: *Ui(Rows_), i: usize, c: usize) Ui(Rows_).Node {
+        return ui.label(if (c == 0) app.names[i] else ui.fmt("{d}", .{i * 10})).node();
+    }
+    fn screen(app: *const Rows_, ui: *Ui(Rows_)) void {
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.tabBar(&app.tabs, .tab).set(.closable, true).set(.reorder, true).set(.label, "Files").onIndex(.close_tab).onMove(.moved),
+            ui.list(app.names.len, .picked, row).set(.label, "Names").set(.height, .fixed(120)).on(.change, .pick).onIndex(.open),
+            ui.table(&.{ .{ .label = "Name" }, .{ .label = "Size" } }, app.names.len, .selection, .sort, cell).set(.label, "Files").set(.height, .fixed(120)).on(.sort, .sorted),
+        });
+    }
+    fn build(app: *Rows_, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runRows(t: *t_ui.TestUi, app: *Rows_, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 480, 420, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Rows_.build);
+}
+
+test "builder #865: a list and a table build only the rows in view, each from the app's function" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rows_ = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRows(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    _ = try nodeIn(nodes, .label, "Row 0");
+    _ = try nodeIn(nodes, .label, "10");
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Row 39"));
+    _ = try nodeIn(nodes, .columnheader, "Size");
+    _ = try nodeIn(nodes, .tab, "b.zig");
+}
+
+test "builder #865: rows, tabs and headers send messages carrying their index" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rows_ = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRows(&t, &app, Nothing{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .label, "Row 2") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(2, app.picked);
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            press(win, .enter);
+        }
+    }{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Close a.zig") catch unreachable).bounds);
+        }
+    }{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .columnheader, "Size") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualDeep(&[_]Rows_.Msg{ .pick, .{ .open = 2 }, .{ .close_tab = 0 }, .sorted }, app.log.items);
+}
+
+/// #866: actions heard from toolbars, menus and shortcuts.
+const Acts = struct {
+    const Action = @import("../core/action.zig").Action;
+    gpa: std.mem.Allocator,
+    acts: [2]Action = .{
+        .{ .name = "save", .label = "Save", .shortcut = .{ .key = .s, .mods = .{ .ctrl = true } } },
+        .{ .name = "open", .label = "Open" },
+    },
+    palette_open: bool = false,
+    query: std.ArrayList(u8) = .empty,
+    keys_open: bool = false,
+    keys_query: std.ArrayList(u8) = .empty,
+    toasts: w.Toasts = .{},
+    log: std.ArrayList(Msg) = .empty,
+    names: std.ArrayList(u8) = .empty,
+
+    pub const Msg = union(enum) { action: []const u8, main };
+    pub fn update(app: *Acts, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+        if (msg == .action) {
+            try app.names.appendSlice(app.gpa, msg.action);
+            try app.names.append(app.gpa, ' ');
+        }
+    }
+    fn deinit(app: *Acts) void {
+        for ([_]*std.ArrayList(u8){ &app.query, &app.keys_query, &app.names }) |l| l.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(app: *const Acts, ui: *Ui(Acts)) void {
+        ui.actions(&app.acts);
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.menuBar(&.{.{ .label = "File", .items = &.{.{ .action = &app.acts[1] }} }}),
+            ui.toolbar(&.{ .{ .action = &app.acts[0] }, .separator, .{ .action = &app.acts[1] } }).set(.label, "Tools"),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.splitButton("Run", &.{.{ .action = &app.acts[1] }}).on(.click, .main),
+                ui.menuButton("More", &.{.{ .action = &app.acts[0] }}),
+                ui.button("Hint").set(.tooltip, "Says more"),
+            }),
+            ui.contextMenu(&.{.{ .action = &app.acts[0] }}).mount(.{ui.label("Right click here")}),
+            ui.palette(&.{.{ .action = &app.acts[1] }}, .palette_open, .query),
+            ui.shortcutsDialog(&.{.{ .title = "File", .actions = &app.acts }}, .keys_open, .keys_query),
+            ui.toasts(.toasts),
+        });
+    }
+    fn build(app: *Acts, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runActs(t: *t_ui.TestUi, app: *Acts, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 520, 400, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Acts.build);
+}
+
+test "builder #866: toolbars, menus and buttons are built; actions they fire reach update by name" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    _ = try nodeIn(nodes, .toolbar, "Tools");
+    _ = try nodeIn(nodes, .menuitem, "File");
+    _ = try nodeIn(nodes, .button, "More");
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .button, "Save") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualStrings("save ", app.names.items);
+    // A shortcut is heard too.
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            win.inject(.{ .key = .{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+        }
+    }{});
+    try testing.expectEqualStrings("save save ", app.names.items);
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .button, "Run") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(Acts.Msg.main, app.log.items[app.log.items.len - 1]);
+}
+
+test "builder #866: a node's tooltip describes its widget" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    try testing.expectEqualStrings("Says more", (try nodeIn(t.ui.semantics, .button, "Hint")).description);
+}
+
+test "builder #866 review: a menu's items given as a literal of runtime values outlive the screen function" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    // The menu's items: copied into the frame's arena, not read from
+    // where the screen function built them.
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .menuitem, "File") catch unreachable).bounds);
+        }
+    }{});
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .menuitem, "Open") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualStrings("open ", app.names.items);
+}
+
+/// #868: an update taking the frame.
+const WithFrame = struct {
+    serial: u64 = 0,
+    pub const Msg = enum { go };
+    pub fn update(app: *WithFrame, f: *Frame, _: Msg) void {
+        app.serial = f.serial;
+    }
+    fn screen(_: *const WithFrame, ui: *Ui(WithFrame)) void {
+        _ = ui.root().mount(.{ui.button("Go").on(.click, .go)});
+    }
+    fn build(app: *WithFrame, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "builder #868: update(app, f, msg) gets the frame its message came in" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: WithFrame = .{};
+    var win: Headless = try .open(testing.allocator, 200, 100, 1);
+    try t.ui.run(testing.io, &win, &app, WithFrame.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 200, 100, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .button, "Go")).bounds);
+    try t.ui.run(testing.io, &win2, &app, WithFrame.build);
+    try testing.expect(app.serial != 0);
+}
+
+/// #868: a radio group bound to an enum.
+const Sized = struct {
+    size: enum { small, medium, large } = .small,
+    fn screen(_: *const Sized, ui: *Ui(Sized)) void {
+        _ = ui.root().mount(.{ui.radioGroup(&.{ "Small", "Medium", "Large" }, .size).set(.label, "Size")});
+    }
+    fn build(app: *Sized, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "builder #868: a radio group bound to an enum chooses by the enum's order" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Sized = .{};
+    var win: Headless = try .open(testing.allocator, 300, 200, 1);
+    try t.ui.run(testing.io, &win, &app, Sized.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Large")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Sized.build);
+    try testing.expectEqual(.large, app.size);
+}
+
+test "builder #868 review: Right moves a radio group to the next radio, whatever its layout" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Sized = .{};
+    var win: Headless = try .open(testing.allocator, 300, 200, 1);
+    try t.ui.run(testing.io, &win, &app, Sized.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Small")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Sized.build);
+    var win3: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win3.close();
+    win3.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
+    try t.ui.run(testing.io, &win3, &app, Sized.build);
+    try testing.expectEqual(.medium, app.size);
 }

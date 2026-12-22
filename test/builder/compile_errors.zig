@@ -49,6 +49,8 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("radio_no_bind")) _ = ui.radioGroup(&.{"x"}, .on);
     if (comptime is("form_field_not_form")) _ = ui.formField(.count, "x", .{}, "x");
     if (comptime is("date_bind_type")) _ = ui.dateField("x", .on);
+    if (comptime is("actions_without_msg")) ui.actions(&.{});
+    if (comptime is("index_on_button")) _ = ui.button("x").onIndex(.go);
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
