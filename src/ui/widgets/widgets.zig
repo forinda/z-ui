@@ -295,6 +295,8 @@ pub const fieldContent = field_mod.content;
 pub const fieldLabelContent = field_mod.labelContent;
 pub const Field = field_mod.Field;
 pub const FieldOptions = field_mod.Options;
+/// The room a field keeps around its control, above and below.
+pub const fieldMargins = field_mod.margins;
 pub const FieldState = field_mod.FieldState;
 pub const ShowError = field_mod.Show;
 /// A form's errors listed in an `alert`, each focusing its field

@@ -47,6 +47,8 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("slider_bind_type")) _ = ui.slider("x", .count);
     if (comptime is("toggle_group_bind_type")) _ = ui.toggleGroup(&.{"x"}, .count);
     if (comptime is("radio_no_bind")) _ = ui.radioGroup(&.{"x"}, .on);
+    if (comptime is("form_field_not_form")) _ = ui.formField(.count, "x", .{}, "x");
+    if (comptime is("date_bind_type")) _ = ui.dateField("x", .on);
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {

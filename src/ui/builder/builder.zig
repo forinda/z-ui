@@ -47,6 +47,19 @@ const layout = @import("../core/layout.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
+const Color = @import("../render/color.zig").Color;
+const PlainDate = @import("../time/calendar.zig").PlainDate;
+const PlainTime = @import("../time/calendar.zig").PlainTime;
+
+/// The most row indexes a form field's path takes.
+const max_rows = 4;
+
+/// A tuple of `n` row indexes, for `zui.Form.field`.
+fn Rows(comptime n: usize) type {
+    var types: [n]type = undefined;
+    for (&types) |*t| t.* = usize;
+    return @Tuple(&types);
+}
 const w = @import("../widgets/widgets.zig");
 const placement = @import("grid.zig");
 const file = @import("screen.zig");
@@ -139,6 +152,18 @@ pub const Kind = enum {
     shortcut_label,
     time_label,
     image,
+    // #863: fields and pickers.
+    field,
+    form_field,
+    combobox,
+    multi_select,
+    dropdown,
+    date_field,
+    time_field,
+    calendar,
+    color_button,
+    color_picker,
+    text_area,
 };
 
 /// What every node has: its size, its key among its siblings (in place
@@ -215,6 +240,25 @@ pub const Shortcuts = struct { shortcuts: []const @import("../core/action.zig").
 /// When a time label's time is.
 pub const At = struct { at: @import("../time/zone.zig").Instant = .{ .ns = 0 } };
 
+/// A form field's own (`zui.Form`): the control made for its value's
+/// type, and what that control takes.
+pub const FormField = struct {
+    hint: []const u8 = "",
+    /// Text: a password, many lines; a `bool`: a switch.
+    control: FormControl = .auto,
+    /// Text: a combobox of these; a `usize`: a dropdown of these.
+    options: []const []const u8 = &.{},
+    placeholder: []const u8 = "",
+    max_len: usize = std.math.maxInt(usize),
+};
+
+/// The control a form field makes, where its value's type allows more
+/// than one.
+pub const FormControl = enum { auto, password, text_area, @"switch" };
+
+/// A dropdown's, a combobox's options.
+pub const Options = struct { options: []const []const u8 = &.{} };
+
 /// An image's pixels.
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
 
@@ -222,7 +266,7 @@ pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .
 /// carries yet (a tab strip's closes and moves).
 // ponytail: tabs neither close nor move: `tabBar`'s results as messages
 // (`.close`, `.move` events) would bring them.
-const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder" };
+const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder", "field" };
 
 /// A kind's props: `Common`, then its container's or widget's own
 /// (its `Options` but `key`, `history`, `on_key`, `texts`, `panel` and
@@ -256,6 +300,14 @@ pub fn Props(comptime k: Kind) type {
         .shortcut_label => Merge(&.{ Common, w.ShortcutLabelOptions, Shortcuts }),
         .time_label => Merge(&.{ Common, w.TimeLabelOptions, At }),
         .image => Merge(&.{ Common, w.ImageOptions, Picture }),
+        .field => Merge(&.{ Common, w.FieldOptions }),
+        .form_field => Merge(&.{ Common, FormField }),
+        .combobox, .multi_select => Merge(&.{ Common, w.ComboboxOptions }),
+        .dropdown => Merge(&.{ Common, w.MenuOptions }),
+        .date_field, .calendar => Merge(&.{ Common, w.DateOptions }),
+        .time_field => Merge(&.{ Common, w.TimeOptions }),
+        .color_button, .color_picker => Merge(&.{ Common, w.ColorPickerOptions }),
+        .text_area => Merge(&.{ Common, w.TextAreaOptions }),
     };
 }
 
@@ -286,7 +338,8 @@ pub fn Event(comptime k: Kind) type {
     return switch (k) {
         .button, .icon_button => enum { click },
         .checkbox, .@"switch", .segmented, .tabs, .radio_group, .toggle_button, .toggle_group, .slider, .number_field => enum { change },
-        .text_field, .search_field => enum { change, submit },
+        .text_field, .search_field, .text_area => enum { change, submit },
+        .form_field, .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
         .rich_label => enum { link },
         .dialog => enum { close },
         else => enum {},
@@ -307,6 +360,8 @@ pub fn Ui(comptime App: type) type {
 
         f: *Frame,
         app: *App,
+        /// The field being built: a date field puts its reading in it.
+        in_field: ?*w.Field = null,
         /// The first error a call hit.
         failed: ?anyerror = null,
         top: ?*Any = null,
@@ -329,6 +384,14 @@ pub fn Ui(comptime App: type) type {
             real: ?*f32 = null,
             number: ?*f64 = null,
             flags: ?[]bool = null,
+            /// Other bindings, by kind: a date's, a time's, a colour's,
+            /// a multi-select's picks and query, a text area's history.
+            bound: ?*anyopaque = null,
+            bound2: ?*anyopaque = null,
+            /// A form field's control, made for its form and path.
+            form: ?*const fn (ui: *Self, a: *Any, r: Rect) anyerror!void = null,
+            form_content: ?*const fn (ui: *Self, a: *Any) anyerror!layout.Content = null,
+            rows: [max_rows]usize = @splat(0),
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -417,7 +480,7 @@ pub fn Ui(comptime App: type) type {
 
         fn isContainer(k: Kind) bool {
             return switch (k) {
-                .row, .column, .grid, .dialog, .tabs => true,
+                .row, .column, .grid, .dialog, .tabs, .field => true,
                 else => false,
             };
         }
@@ -686,6 +749,213 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// A label, a hint or an error under it (`.hint`, `.@"error"`,
+        /// `.required`) around one control, mounted in it: the field's
+        /// label names the control, its message describes it.
+        pub fn field(ui: *Self, label_: []const u8) Of(.field) {
+            const n = Of(.field).make(ui);
+            n.any.text = label_;
+            return n;
+        }
+
+        /// A field of the app's `zui.Form` field `form` at `path` (row
+        /// indexes `rows`, a tuple, for `[]` steps), labelled `label_`:
+        /// the form's rules, its errors when they show, its value
+        /// edited by a control made for the value's type: text (a text
+        /// field; `.control` a password or many lines; `.options` a
+        /// combobox), `bool` (a checkbox; a switch), `f64` (a number
+        /// field), `usize` with `.options` (a dropdown), `?PlainDate`,
+        /// `PlainTime`, `Color`.
+        pub fn formField(ui: *Self, comptime form: Field, comptime path: []const u8, rows: anytype, label_: []const u8) Of(.form_field) {
+            const F = @FieldType(App, @tagName(form));
+            if (comptime @typeInfo(F) != .@"struct" or !@hasDecl(F, "Bound") or !@hasField(F, "values")) @compileError("builder: a form field binds a zui.Form field; " ++ @tagName(form) ++ " is " ++ @typeName(F));
+            const n = Of(.form_field).make(ui);
+            n.any.text = label_;
+            const R = @TypeOf(rows);
+            const count = @typeInfo(R).@"struct".field_names.len;
+            if (count > max_rows) @compileError("builder: a form field's path takes at most 4 row indexes");
+            inline for (0..count) |k| n.any.rows[k] = @intCast(rows[k]);
+            const Glue = FormGlue(F, form, path, count);
+            n.any.form = Glue.build;
+            n.any.form_content = Glue.content;
+            return n;
+        }
+
+        fn FormGlue(comptime F: type, comptime form: Field, comptime path: []const u8, comptime count: usize) type {
+            return struct {
+                fn indexes(a: *const Any) Rows(count) {
+                    var t: Rows(count) = undefined;
+                    inline for (0..count) |k| t[k] = a.rows[k];
+                    return t;
+                }
+                fn V() type {
+                    // `field`'s indexes are `anytype`: its type from a call never run.
+                    const fm: *F = undefined;
+                    const fr: *Frame = undefined;
+                    const B = @typeInfo(@TypeOf(fm.field(fr, path, @as(Rows(count), undefined), undefined, "", .{}))).error_union.payload;
+                    return @typeInfo(@FieldType(B, "value")).pointer.child;
+                }
+                fn content(ui: *Self, a: *Any) anyerror!layout.Content {
+                    const f = ui.f;
+                    const p = Of(.form_field).propsOf(a);
+                    const s = f.scale;
+                    const ch = w.controlHeight(f);
+                    const T = V();
+                    const control: layout.Content = if (T == std.ArrayList(u8))
+                        (if (p.control == .text_area) try w.fixedContent(f, @round(200 * s), 4 * ch) else try w.fixedContent(f, @round(200 * s), ch))
+                    else if (T == bool)
+                        try w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox)
+                    else if (T == ?PlainDate)
+                        try w.dateFieldContent(f, .{})
+                    else if (T == PlainTime)
+                        try w.timeFieldContent(f, .{})
+                    else if (T == usize)
+                        try w.fixedContent(f, @round(200 * s), ch)
+                    else
+                        try w.fixedContent(f, @round(120 * s), ch);
+                    // A check carries its label itself: the field shows none.
+                    return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint });
+                }
+                fn build(ui: *Self, a: *Any, r: Rect) anyerror!void {
+                    const f = ui.f;
+                    const p = Of(.form_field).propsOf(a);
+                    const fm = &@field(ui.app, @tagName(form));
+                    const T = V();
+                    const src = @src();
+                    const fld = try fm.field(f, path, indexes(a), r, if (T == bool) "" else a.text, .{ .key = p.key, .hint = p.hint });
+                    const from = f.semantics.nodes.items.len;
+                    const c = fld.control;
+                    const key = a.path;
+                    var changed = false;
+                    var act: Act = .any;
+                    if (T == std.ArrayList(u8)) {
+                        if (p.options.len > 0) {
+                            changed = (try w.combobox(f, src, c, fm.gpa, fld.value, p.options, .{ .key = key, .label = a.text, .placeholder = p.placeholder })).changed;
+                        } else if (p.control == .text_area) {
+                            changed = (try w.textArea(f, src, c, fm.gpa, fld.value, .{ .key = key, .label = a.text, .placeholder = p.placeholder, .max_len = p.max_len })).changed;
+                            act = .edit;
+                        } else {
+                            changed = (try w.textInput(f, src, c, fm.gpa, fld.value, .{ .key = key, .placeholder = p.placeholder, .max_len = p.max_len, .password = p.control == .password, .trailing = if (fld.pending) c.h else 0 })).changed;
+                            act = .edit;
+                        }
+                    } else if (T == bool) {
+                        changed = if (p.control == .@"switch")
+                            try w.toggle(f, src, c, a.text, fld.value, .{ .key = key })
+                        else
+                            try w.checkbox(f, src, c, a.text, fld.value, .{ .key = key });
+                        act = .activate;
+                    } else if (T == f64) {
+                        changed = try w.numberField(f, src, c, fld.value, .{ .key = key, .label = a.text });
+                    } else if (T == usize) {
+                        if (p.options.len == 0) return error.DropdownWithoutOptions;
+                        changed = try w.dropdown(f, src, c, p.options, fld.value, .{ .key = key, .label = a.text });
+                    } else if (T == ?PlainDate) {
+                        var inner = fld.field;
+                        changed = (try w.dateField(f, src, c, fld.value, .{ .key = key, .label = a.text, .field = &inner })).changed;
+                        var b = fld;
+                        b.field = inner;
+                        try fm.endField(f, b);
+                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
+                        return;
+                    } else if (T == PlainTime) {
+                        changed = try w.timeField(f, src, c, fld.value, .{ .key = key, .label = a.text });
+                    } else if (T == Color) {
+                        changed = (try w.colorButton(f, src, c, fld.value, .{ .key = key, .label = a.text })).changed;
+                    } else @compileError("builder: a form field makes no control for a " ++ @typeName(T) ++ "; build it in a custom node");
+                    try fm.endField(f, fld);
+                    if (fld.pending) {
+                        const in = @round(c.h / 4);
+                        try w.spinner(f, .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in }, .{ .label = "Checking" });
+                    }
+                    if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
+                }
+            };
+        }
+
+        /// A combobox: a text field editing the app's `std.ArrayList(u8)`
+        /// field `bind` over a list of `options` filtered as one types.
+        pub fn combobox(ui: *Self, label_: []const u8, options: []const []const u8, comptime bind: Field) Of(.combobox) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a combobox needs App.gpa, the allocator its text grows with");
+            const n = Of(.combobox).make(ui);
+            n.any.labels = ui.kept(options);
+            n.any.list = ui.ptr(std.ArrayList(u8), "combobox", bind);
+            Of(.combobox).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// Several of `options` picked, as chips: the app's
+        /// `std.ArrayList(std.ArrayList(u8))` field `picked`, what's
+        /// typed its `std.ArrayList(u8)` field `query`.
+        pub fn multiSelect(ui: *Self, label_: []const u8, options: []const []const u8, comptime picked: Field, comptime query: Field) Of(.multi_select) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a multi-select needs App.gpa, the allocator its text grows with");
+            const n = Of(.multi_select).make(ui);
+            n.any.labels = ui.kept(options);
+            n.any.bound = ui.ptr(std.ArrayList(std.ArrayList(u8)), "multi-select", picked);
+            n.any.list = ui.ptr(std.ArrayList(u8), "multi-select's query", query);
+            Of(.multi_select).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// One of `options` from a menu, its index in the app's `usize` field `bind`.
+        pub fn dropdown(ui: *Self, label_: []const u8, options: []const []const u8, comptime bind: Field) Of(.dropdown) {
+            const n = Of(.dropdown).make(ui);
+            n.any.labels = ui.kept(options);
+            n.any.index = ui.ptr(usize, "dropdown", bind);
+            Of(.dropdown).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A date typed in words or picked, the app's `?zui.time.PlainDate` field `bind`.
+        pub fn dateField(ui: *Self, label_: []const u8, comptime bind: Field) Of(.date_field) {
+            const n = Of(.date_field).make(ui);
+            n.any.bound = ui.ptr(?PlainDate, "date field", bind);
+            Of(.date_field).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// Hours and minutes, the app's `zui.time.PlainTime` field `bind`.
+        pub fn timeField(ui: *Self, label_: []const u8, comptime bind: Field) Of(.time_field) {
+            const n = Of(.time_field).make(ui);
+            n.any.bound = ui.ptr(PlainTime, "time field", bind);
+            Of(.time_field).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A month to pick a day in, the app's `?zui.time.PlainDate` field `bind`.
+        pub fn calendar(ui: *Self, comptime bind: Field) Of(.calendar) {
+            const n = Of(.calendar).make(ui);
+            n.any.bound = ui.ptr(?PlainDate, "calendar", bind);
+            return n;
+        }
+
+        /// A swatch opening a colour picker, the app's `zui.Color` field `bind`.
+        pub fn colorButton(ui: *Self, label_: []const u8, comptime bind: Field) Of(.color_button) {
+            const n = Of(.color_button).make(ui);
+            n.any.bound = ui.ptr(Color, "colour button", bind);
+            Of(.color_button).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A colour picker shown inline, the app's `zui.Color` field `bind`.
+        pub fn colorPicker(ui: *Self, label_: []const u8, comptime bind: Field) Of(.color_picker) {
+            const n = Of(.color_picker).make(ui);
+            n.any.bound = ui.ptr(Color, "colour picker", bind);
+            Of(.color_picker).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// Text on many lines, the app's `std.ArrayList(u8)` field `bind`
+        /// (grown with `App.gpa`); undo and redo through its
+        /// `zui.widgets.TextHistory` field `history` when given.
+        pub fn textArea(ui: *Self, label_: []const u8, comptime bind: Field, comptime history: ?Field) Of(.text_area) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a text area needs App.gpa, the allocator its text grows with");
+            const n = Of(.text_area).make(ui);
+            n.any.list = ui.ptr(std.ArrayList(u8), "text area", bind);
+            if (history) |h| n.any.bound = ui.ptr(w.TextHistory, "text area's history", h);
+            Of(.text_area).propsOf(n.any).label = label_;
+            return n;
+        }
+
         /// `draw(ctx, f, rect)` at the node's rect (0 × 0 unless sized);
         /// `ctx` is copied.
         pub fn custom(ui: *Self, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Frame, Rect) anyerror!void) Of(.custom) {
@@ -733,7 +1003,7 @@ pub fn Ui(comptime App: type) type {
                     st.cell.cross_align = p.cell_cross_align;
                     const ch = w.controlHeight(f);
                     var placed: ?[]layout.Cell = null;
-                    if (comptime isContainer(k) and k != .tabs) {
+                    if (comptime isContainer(k) and k != .tabs and k != .field) {
                         st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
                         st.gap = p.gap.of(f);
                     }
@@ -745,6 +1015,24 @@ pub fn Ui(comptime App: type) type {
                             if (k == .row) st.wrap = p.wrap;
                         },
                         .dialog, .tabs => st.dir = .column,
+                        .field => {
+                            // The control laid out between the label's line and the message's.
+                            if (a.kids.items.len != 1) return error.FieldWithoutOneControl;
+                            const m = w.fieldMargins(f, a.text, optsOf(w.FieldOptions, p, 0));
+                            st.dir = .column;
+                            st.cross_align = .stretch;
+                            st.padding = .{ .top = m.top, .bottom = m.bottom };
+                        },
+                        .form_field => st.content = try a.form_content.?(ui, a),
+                        .combobox => st.content = try w.fixedContent(f, @round(200 * s), ch),
+                        .multi_select => st.content = try w.multiSelectContent(f, @as(*std.ArrayList(std.ArrayList(u8)), @ptrCast(@alignCast(a.bound.?))).items),
+                        .dropdown => st.content = try w.fixedContent(f, @round(200 * s), ch),
+                        .date_field => st.content = try w.dateFieldContent(f, optsOf(w.DateOptions, p, 0)),
+                        .time_field => st.content = try w.timeFieldContent(f, optsOf(w.TimeOptions, p, 0)),
+                        .calendar => st.content = try w.calendarContent(f, optsOf(w.DateOptions, p, 0)),
+                        .color_button => st.content = try w.fixedContent(f, 2 * ch, ch),
+                        .color_picker => st.content = try w.colorPickerContent(f, optsOf(w.ColorPickerOptions, p, 0)),
+                        .text_area => st.content = try w.fixedContent(f, @round(200 * s), 4 * ch),
                         .grid => {
                             // Dialogs take no cell: they're built over the rest.
                             var wants: std.ArrayList(placement.Want) = .empty;
@@ -1014,6 +1302,63 @@ pub fn Ui(comptime App: type) type {
                         .shortcut_label => try w.shortcutLabel(f, r, p.shortcuts, optsOf(w.ShortcutLabelOptions, p, 0)),
                         .time_label => try w.timeLabel(f, @src(), r, p.at, optsOf(w.TimeLabelOptions, p, a.path)),
                         .image => if (p.pixels.pixels.len > 0) try w.image(f, r, p.pixels, optsOf(w.ImageOptions, p, a.path)),
+                        .field => {
+                            var fld = try w.beginField(f, @src(), r, a.text, optsOf(w.FieldOptions, p, a.path));
+                            const was = ui.in_field;
+                            ui.in_field = &fld;
+                            defer ui.in_field = was;
+                            try ui.build(l, a.kids.items[0]);
+                            try fld.end();
+                        },
+                        .form_field => try a.form.?(ui, a, r),
+                        .combobox => if (comptime @hasField(App, "gpa")) {
+                            const from = f.semantics.nodes.items.len;
+                            if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .multi_select => if (comptime @hasField(App, "gpa")) {
+                            const from = f.semantics.nodes.items.len;
+                            const picked: *std.ArrayList(std.ArrayList(u8)) = @ptrCast(@alignCast(a.bound.?));
+                            if ((try w.multiSelect(f, @src(), r, ui.app.gpa, picked, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .dropdown => {
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.dropdown(f, @src(), r, a.labels, a.index.?, optsOf(w.MenuOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .date_field => {
+                            const from = f.semantics.nodes.items.len;
+                            var o = optsOf(w.DateOptions, p, a.path);
+                            o.field = ui.in_field;
+                            if ((try w.dateField(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), o)).changed)
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .time_field => {
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.timeField(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), optsOf(w.TimeOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .calendar => {
+                            const from = f.semantics.nodes.items.len;
+                            if ((try w.calendar(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), optsOf(w.DateOptions, p, a.path))).changed)
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .color_button, .color_picker => {
+                            const from = f.semantics.nodes.items.len;
+                            const v: *Color = @ptrCast(@alignCast(a.bound.?));
+                            const o = optsOf(w.ColorPickerOptions, p, a.path);
+                            const res = if (k == .color_button) try w.colorButton(f, @src(), r, v, o) else try w.colorPicker(f, @src(), r, v, o);
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .text_area => if (comptime @hasField(App, "gpa")) {
+                            const from = f.semantics.nodes.items.len;
+                            var o = optsOf(w.TextAreaOptions, p, a.path);
+                            if (a.bound) |h| o.history = @ptrCast(@alignCast(h));
+                            const res = try w.textArea(f, @src(), r, ui.app.gpa, a.list.?, o);
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
+                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                        },
                     }
                 },
             }
@@ -1926,4 +2271,153 @@ test "builder #862: a rich label's link sends its message, a badge reads with it
         }
     }{});
     try testing.expectEqualSlices(Controls.Msg, &.{.link}, app.log.items);
+}
+
+/// #863: a `zui.Form`'s fields, and the pickers bound to the app.
+const Fields = struct {
+    const Values = struct {
+        email: std.ArrayList(u8) = .empty,
+        news: bool = false,
+        seats: f64 = 1,
+    };
+    const FormOf = @import("../widgets/form.zig").Form(Values);
+    const rules = [_]FormOf.PathRules{FormOf.rule("email", &.{ .required, .email })};
+
+    gpa: std.mem.Allocator,
+    form: FormOf,
+    name: std.ArrayList(u8) = .empty,
+    country: std.ArrayList(u8) = .empty,
+    tags: std.ArrayList(std.ArrayList(u8)) = .empty,
+    tag_query: std.ArrayList(u8) = .empty,
+    size: usize = 0,
+    when: PlainTime = .{ .hour = 9, .minute = 30 },
+    tint: Color = .hex(0x3584e4),
+    notes: std.ArrayList(u8) = .empty,
+    history: w.TextHistory,
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = enum { email, news, size, notes };
+    pub fn update(app: *Fields, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn init(gpa: std.mem.Allocator) !Fields {
+        return .{ .gpa = gpa, .form = try .init(gpa, .{}, .{ .rules = &rules, .show = .input }), .history = .init(gpa) };
+    }
+    fn deinit(app: *Fields) void {
+        app.form.deinit();
+        for ([_]*std.ArrayList(u8){ &app.name, &app.country, &app.tag_query, &app.notes }) |l| l.deinit(app.gpa);
+        for (app.tags.items) |*t| t.deinit(app.gpa);
+        app.tags.deinit(app.gpa);
+        app.history.deinit();
+        app.log.deinit(app.gpa);
+    }
+    fn screen(_: *const Fields, ui: *Ui(Fields)) void {
+        _ = ui.root().set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
+            ui.field("Name").set(.hint, "As on your card").mount(.{ui.textField("Name", .name)}),
+            ui.formField(.form, "email", .{}, "Email").set(.width, .fixed(260)).on(.change, .email),
+            ui.formField(.form, "news", .{}, "Send me news").set(.control, .@"switch").on(.change, .news),
+            ui.formField(.form, "seats", .{}, "Seats"),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.combobox("Country", &.{ "Kenya", "Ghana", "Peru" }, .country),
+                ui.dropdown("Size", &.{ "Small", "Large" }, .size).on(.change, .size),
+            }),
+            ui.multiSelect("Tags", &.{ "red", "blue" }, .tags, .tag_query).set(.width, .fixed(260)),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.timeField("Time", .when),
+                ui.colorButton("Tint", .tint),
+            }),
+            ui.textArea("Notes", .notes, .history).set(.width, .fixed(260)).on(.change, .notes),
+        });
+    }
+    fn build(app: *Fields, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runFields(t: *t_ui.TestUi, app: *Fields, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 560, 900, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Fields.build);
+}
+
+test "builder #863: fields, form fields and pickers are built, labelled and described" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Fields = try .init(testing.allocator);
+    defer app.deinit();
+    try runFields(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    const Role = @import("../core/semantics.zig").Role;
+    for ([_]struct { Role, []const u8 }{
+        .{ .text_input, "Name" },  .{ .text_input, "Email" }, .{ .@"switch", "Send me news" },
+        .{ .spinbutton, "Seats" }, .{ .combobox, "Country" }, .{ .combobox, "Size" },
+        .{ .combobox, "Tags" },    .{ .group, "Time" },       .{ .button, "Tint" },
+        .{ .text_input, "Notes" },
+    }) |want| {
+        const n = nodeIn(nodes, want[0], want[1]) catch |err| {
+            std.debug.print("missing {t} {s}\n", .{ want[0], want[1] });
+            return err;
+        };
+        try testing.expect(n.bounds.w > 0 and n.bounds.h > 0);
+    }
+    // A field's label above its control, its hint describing it.
+    const name = try nodeIn(nodes, .text_input, "Name");
+    const label_ = try nodeIn(nodes, .label, "Name");
+    try testing.expect(label_.bounds.y + label_.bounds.h <= name.bounds.y);
+    try testing.expect(std.mem.indexOf(u8, name.description, "As on your card") != null);
+    // The form's rule marks Email required.
+    try testing.expect((try nodeIn(nodes, .text_input, "Email")).state.required);
+}
+
+test "builder #863: a form field edits the form's value, shows its error, and sends its message" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Fields = try .init(testing.allocator);
+    defer app.deinit();
+    try runFields(&t, &app, Nothing{});
+    try runFields(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .text_input, "Email") catch unreachable).bounds);
+            win.inject(.{ .text = .init("ada") });
+        }
+    }{});
+    try testing.expectEqualStrings("ada", app.form.values.email.items);
+    try testing.expectEqualSlices(Fields.Msg, &.{.email}, app.log.items);
+    try runFields(&t, &app, Nothing{});
+    try testing.expect((try nodeIn(t.ui.semantics, .text_input, "Email")).state.invalid);
+    try runFields(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .@"switch", "Send me news") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.form.values.news);
+    try testing.expectEqualSlices(Fields.Msg, &.{ .email, .news }, app.log.items);
+}
+
+test "builder #863: a text area edits its field with undo through the app's history" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Fields = try .init(testing.allocator);
+    defer app.deinit();
+    try runFields(&t, &app, Nothing{});
+    try runFields(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .text_input, "Notes") catch unreachable).bounds);
+            win.inject(.{ .text = .init("hi") });
+        }
+    }{});
+    try testing.expectEqualStrings("hi", app.notes.items);
+    try runFields(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            win.inject(.{ .key = .{ .sym = .z, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+        }
+    }{});
+    try testing.expectEqualStrings("", app.notes.items);
 }

@@ -113,6 +113,8 @@ pub fn build(b: *std.Build) void {
         .{ "slider_bind_type", "a slider binds a f32 field; count is u32" },
         .{ "toggle_group_bind_type", "a toggle group binds an array or slice of bool; count is u32" },
         .{ "radio_no_bind", "a radio group binds a usize field; on is bool" },
+        .{ "form_field_not_form", "a form field binds a zui.Form field; count is u32" },
+        .{ "date_bind_type", "a date field binds a ?time.calendar.PlainDate field; on is bool" },
         .{ "search_no_gpa", "a search field needs App.gpa, the allocator its text grows with" },
         .{ "no_gpa", "a text field needs App.gpa, the allocator its text grows with" },
         .{ "msg_without_update", "App.Msg needs App.update(app: *App, msg: App.Msg)" },
