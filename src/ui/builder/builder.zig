@@ -156,12 +156,16 @@ pub const Grid = struct {
 /// A checkbox's or switch's value when it isn't bound to a field.
 pub const Checked = struct { checked: bool = false };
 
-/// Options fields the builder sets itself.
-const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title" };
+/// Options fields the builder sets itself, or whose results no message
+/// carries yet (a tab strip's closes and moves).
+// ponytail: tabs neither close nor move: `tabBar`'s results as messages
+// (`.close`, `.move` events) would bring them.
+const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder" };
 
 /// A kind's props: `Common`, then its container's or widget's own
 /// (its `Options` but `key`, `history`, `on_key`, `texts`, `panel` and
-/// `title`, which the builder sets).
+/// `title`, which the builder sets, and a tab strip's `closable` and
+/// `reorder`).
 pub fn Props(comptime k: Kind) type {
     return switch (k) {
         .row => Merge(&.{ Common, Container, Flex, Wrap }),
@@ -639,7 +643,7 @@ pub fn Ui(comptime App: type) type {
                             const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
                             // An icon alone: its name as a tooltip too.
                             if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
-                            if (clicked) try ui.send(a.msgs[0], eventAt(f, from));
+                            if (clicked) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .checkbox, .@"switch" => {
                             const src = @src();
@@ -650,19 +654,18 @@ pub fn Ui(comptime App: type) type {
                             const from = f.semantics.nodes.items.len;
                             const changed = if (k == .checkbox) try w.checkbox(f, src, r, a.text, &v, o) else try w.toggle(f, src, r, a.text, &v, o);
                             if (a.flag) |b| b.* = v;
-                            if (changed) try ui.send(a.msgs[0], eventAt(f, from));
+                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .segmented => {
                             const from = f.semantics.nodes.items.len;
                             if (try w.segmented(f, @src(), r, a.labels, a.index.?, optsOf(w.SegmentedOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, from));
+                                try ui.send(a.msgs[0], eventAt(f, from, .choose));
                         },
                         .text_field => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             const res = try w.textInput(f, @src(), r, ui.app.gpa, a.list.?, optsOf(w.TextInputOptions, p, a.path));
-                            const at = eventAt(f, from);
-                            if (res.changed) try ui.send(a.msgs[0], at);
-                            if (res.submitted) try ui.send(a.msgs[1], at);
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
+                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
                         },
                         .tabs => {
                             const src = @src();
@@ -671,7 +674,7 @@ pub fn Ui(comptime App: type) type {
                             if (a.kids.items.len > 0) o.panel = panel; // only a panel that's built
                             const from = f.semantics.nodes.items.len;
                             if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
-                                try ui.send(a.msgs[0], eventAt(f, from));
+                                try ui.send(a.msgs[0], eventAt(f, from, .choose));
                             if (a.kids.items.len == 0) return;
                             // The page laid out is the one chosen before the strip's input.
                             const page = for (a.kids.items) |kid| {
@@ -819,9 +822,14 @@ fn optsOf(comptime O: type, p: anytype, key: u64) O {
 /// `from` on: a segmented control's segments, a strip's tabs), else
 /// the frame's last left release (a click; one a frame, #534), else
 /// after them all.
-fn eventAt(f: *const Frame, from: usize) usize {
+/// What kind of event a widget's message comes from: a button's or
+/// check's activation, a choice moved by keys, a text field's edit or
+/// its Enter.
+const Act = enum { activate, choose, edit, submit };
+
+fn eventAt(f: *const Frame, from: usize, act: Act) usize {
     if (f.targets.len == f.events.len) for (f.events, f.targets, 0..) |e, t, k| {
-        if (t == .none or !(e == .key or e == .text or e == .paste)) continue;
+        if (t == .none or !acts(e, act)) continue;
         for (f.semantics.nodes.items[from..]) |n| if (n.id == t) return k;
     };
     var last: ?usize = null;
@@ -829,6 +837,22 @@ fn eventAt(f: *const Frame, from: usize) usize {
         if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) last = k;
     }
     return last orelse f.events.len;
+}
+
+/// Whether `e`, sent to a widget, is what could have made it send a
+/// message of `act`: a key going down that does that, or text.
+fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
+    return switch (e) {
+        .key => |key| key.pressed and switch (key.sym) {
+            .enter => act != .edit,
+            .space => act == .activate or act == .choose,
+            .left, .right, .up, .down, .home, .end => act == .choose,
+            .tab, .escape => false,
+            else => act == .edit,
+        },
+        .text, .paste => act == .edit,
+        else => false,
+    };
 }
 
 fn escapeAt(f: *const Frame) usize {
@@ -1356,10 +1380,41 @@ test "builder: a message's event is the first key, text or paste sent to any nod
     f.events = &events;
     f.targets = &.{ .none, member, .none };
     try f.describe(.{ .id = @fromBackingInt(@intCast(7)), .role = .radio_group, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 } });
-    try testing.expectEqual(2, eventAt(&f, 0)); // nothing sent to it: the last click
+    try testing.expectEqual(2, eventAt(&f, 0, .choose)); // nothing sent to it: the last click
     const from = f.semantics.nodes.items.len;
     try f.describe(.{ .id = member, .role = .radio, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 } });
-    try testing.expectEqual(1, eventAt(&f, from));
+    try testing.expectEqual(1, eventAt(&f, from, .choose));
+}
+
+test "builder: a message's event is the key that acted, not a release or another key sent to the widget; a text field's edit and Enter apart (#858 review)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    const b: Id = @fromBackingInt(@intCast(42));
+    const Ev = @import("../platform/event.zig").Event;
+    // B had the focus: a release, then an arrow; Enter later presses it.
+    const events = [_]Ev{
+        .{ .key = .{ .sym = .a, .code = 0, .pressed = false } },
+        .{ .key = .{ .sym = .down, .code = 0, .pressed = true } },
+        .{ .key = .{ .sym = .tab, .code = 0, .pressed = true } },
+        .{ .key = .{ .sym = .enter, .code = 0, .pressed = true } },
+        .{ .text = .{ .len = 1 } },
+    };
+    f.events = &events;
+    f.targets = &.{ b, b, .none, b, b };
+    try f.describe(.{ .id = b, .role = .button, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 } });
+    try testing.expectEqual(3, eventAt(&f, 0, .activate));
+    try testing.expectEqual(1, eventAt(&f, 0, .choose));
+    // A field: Enter, then typing: its submit before its change.
+    try testing.expectEqual(3, eventAt(&f, 0, .submit));
+    try testing.expectEqual(4, eventAt(&f, 0, .edit));
+}
+
+test "builder: tabs take no closable or reorder, whose closes and moves no message carries (#858 review)" {
+    try testing.expect(!@hasField(Props(.tabs), "closable"));
+    try testing.expect(!@hasField(Props(.tabs), "reorder"));
+    try testing.expect(@hasField(Props(.tabs), "modified"));
 }
 
 test "builder: a grid's children are built (and take Tab) in the order of their cells" {

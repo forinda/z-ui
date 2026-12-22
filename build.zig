@@ -94,6 +94,9 @@ pub fn build(b: *std.Build) void {
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
+        // Goldens (images and semantic trees) read at run time: a change
+        // to one, or one added or removed, runs the tests again.
+        for ([_][]const u8{ "src/ui/render/testdata/golden", "examples/testdata", "examples/testdata/golden" }) |dir| trackFiles(b, run_tests, dir);
         test_step.dependOn(&run_tests.step);
     }
     // The builder's compile-time checks (#848, and screen files' #850): each must fail to
@@ -364,6 +367,22 @@ fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) v
         return;
     }) |e| {
         if (e.kind == .file and std.mem.endsWith(u8, e.name, ".svg")) run.addFileInput(dir.path(b, e.name));
+    }
+}
+
+/// Every regular file in the repo's folder `sub` an input of `run`, and
+/// its entries a configure input. A folder that isn't there adds none.
+fn trackFiles(b: *std.Build, run: *std.Build.Step.Run, sub: []const u8) void {
+    const io = b.graph.io;
+    var d = b.root.openDir(io, sub, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    b.dependOnDirectoryContents(b.path(sub));
+    var it = d.iterate();
+    while (it.next(io) catch {
+        run.has_side_effects = true;
+        return;
+    }) |e| {
+        if (e.kind == .file) run.addFileInput(b.path(b.fmt("{s}/{s}", .{ sub, e.name })));
     }
 }
 

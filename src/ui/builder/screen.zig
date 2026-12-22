@@ -282,6 +282,11 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
         fn call(c: Ctx, a: *const App, ui: *builder.Ui(App)) void {
             // The root fills the client area, as `Ui.root`'s does.
             const top = make(App, ui, a, c.slots, c.screen.*).set(.width, .grow).set(.height, .grow);
+            // A slot at the root may give a dialog too.
+            if (top.any.kind == .dialog) {
+                ui.failed = ui.failed orelse error.DialogRoot;
+                return;
+            }
             if (!top.any.dead) ui.top = top.any;
         }
     }.call);
@@ -775,4 +780,21 @@ test "#850 review: a dialog as a screen's root is an error, not a dialog built t
     defer l.deinit();
     var f = try t.frame(300, 200, 1);
     try testing.expectError(error.DialogRoot, show(&f, &app, l.screen, All.slots));
+}
+
+test "#858 review: a dialog a root slot gives is an error too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: All = .{ .open = true };
+    defer app.deinit();
+    var l = try load(All, testing.allocator, ".{ .slot = .total }", null);
+    defer l.deinit();
+    const dialog = struct {
+        fn total(_: *const All, ui: *All.Ui) All.Ui.Node {
+            return ui.dialog("Slotted", .open).node();
+        }
+    };
+    var f = try t.frame(300, 200, 1);
+    try testing.expectError(error.DialogRoot, show(&f, &app, l.screen, .{ .total = dialog.total }));
 }
