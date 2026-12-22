@@ -144,6 +144,16 @@ pub fn addFile(a: *Assets, name: []const u8, path: []const u8) error{OutOfMemory
     try a.add(name, .{ .path = p });
 }
 
+/// Adds every `media.Embedded` declared in `set` (a module `assetSet`
+/// made, #881) under its name; its other declarations left alone. Each
+/// one named is in the binary, as with any `@embedFile`.
+pub fn addEmbedded(a: *Assets, comptime set: type) error{OutOfMemory}!void {
+    inline for (comptime std.meta.declarations(set)) |d| {
+        const v = @field(set, d);
+        if (@TypeOf(v) == load.Embedded) try a.addBytes(v.name, v.bytes);
+    }
+}
+
 fn add(a: *Assets, name: []const u8, source: Source) error{OutOfMemory}!void {
     try a.entries.ensureUnusedCapacity(a.gpa, 1);
     const e = try a.gpa.create(Entry);
@@ -492,6 +502,7 @@ test "#880: a file asset loads off the frame thread: the first frame sees it loa
     var w: Headless = try .open(testing.allocator, 100, 100, 1);
     defer w.close();
     var app: Watcher = .{};
+    w.advance(1000); // a second of frames: the one after the landing shown
     try ui.run(testing.io, &w, &app, Watcher.build);
     try testing.expect(app.n >= 2);
     try testing.expectEqual(.loading, app.seen[0]);
@@ -652,4 +663,18 @@ test "#880 review: deinit with loads landed on io and never polled frees each on
     try testing.expectEqual(.loading, a.get("file", 1, 0));
     a.settle();
     a.deinit();
+}
+
+test "#881: a built-in set registered whole, each under its declaration's name" {
+    const set = struct {
+        pub const logo: load.Embedded = .{ .name = "logo", .kind = .png, .bytes = png_bytes };
+        pub const icon: load.Embedded = .{ .name = "icon", .kind = .png, .bytes = other_png };
+        pub const unrelated = 3;
+    };
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    try a.addEmbedded(set);
+    try testing.expectEqual(2, a.entries.count());
+    try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, a.get("logo", 1, 0).ready.size());
+    try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, a.get("icon", 1, 0).ready.size());
 }
