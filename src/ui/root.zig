@@ -199,6 +199,14 @@ pub const Icon = icons.Icon;
 /// Decoders for what apps open: compressed streams (`inflate`), images
 /// (`png`, `jpeg`, `gif`, `svg`) and documents (`pdf`).
 pub const media = struct {
+    /// Any file the decoders below read, by its signature: `sniff`, and
+    /// `load` into a `Media` (an image, an animation, an SVG, a PDF).
+    pub const Kind = @import("media/load.zig").Kind;
+    pub const Media = @import("media/load.zig").Media;
+    pub const LoadOptions = @import("media/load.zig").Options;
+    pub const LoadError = @import("media/load.zig").Error;
+    pub const sniff = @import("media/load.zig").sniff;
+    pub const load = @import("media/load.zig").load;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
@@ -391,6 +399,7 @@ test {
     _ = @import("icons/iconify.zig");
     _ = @import("time/time.zig");
     _ = @import("media/inflate.zig");
+    _ = @import("media/load.zig");
     _ = @import("media/png.zig");
     _ = @import("media/jpeg.zig");
     _ = @import("media/animation.zig");
