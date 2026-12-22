@@ -47,6 +47,8 @@ const layout = @import("../core/layout.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
+const Media = @import("../media/load.zig").Media;
+const Asset = @import("../core/Assets.zig").Asset;
 const Color = @import("../render/color.zig").Color;
 const Scroll = @import("../core/scroll.zig").Scroll;
 const PlainDate = @import("../time/calendar.zig").PlainDate;
@@ -153,6 +155,10 @@ pub const Kind = enum {
     shortcut_label,
     time_label,
     image,
+    // #882: media from assets.
+    picture,
+    image_view,
+    pdf_view,
     // #863: fields and pickers.
     field,
     form_field,
@@ -355,6 +361,21 @@ pub const Move = w.ListMove;
 /// An image's pixels.
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
 
+/// Where a picture's media comes from (#882): an asset by name
+/// (`Frame.asset`, `zui.Assets`), else media the app holds (borrowed
+/// until `render` returns).
+pub const AssetRef = struct {
+    asset: []const u8 = "",
+    media: ?*const Media = null,
+};
+
+/// A picture's own (#882): a PDF's page shown, and what's drawn when
+/// its media failed (nothing when null).
+pub const PictureProps = struct {
+    page: usize = 0,
+    fallback: ?Icon = null,
+};
+
 /// Options fields the builder sets itself, or whose results no message
 /// carries yet (a tab strip's closes and moves).
 // ponytail: tabs neither close nor move: `tabBar`'s results as messages
@@ -393,6 +414,9 @@ pub fn Props(comptime k: Kind) type {
         .shortcut_label => Merge(&.{ Common, w.ShortcutLabelOptions, Shortcuts }),
         .time_label => Merge(&.{ Common, w.TimeLabelOptions, At }),
         .image => Merge(&.{ Common, w.ImageOptions, Picture }),
+        .picture => Merge(&.{ Common, w.ImageOptions, AssetRef, PictureProps }),
+        .image_view => Merge(&.{ Common, w.ImageViewOptions, AssetRef }),
+        .pdf_view => Merge(&.{ Common, w.PdfViewOptions, AssetRef }),
         .field => Merge(&.{ Common, w.FieldOptions }),
         .form_field => Merge(&.{ Common, FormField }),
         .form_label, .form_errors => Common,
@@ -1051,6 +1075,52 @@ pub fn Ui(comptime App: type) type {
             const n = Of(.image).make(ui);
             Of(.image).propsOf(n.any).pixels = pixels;
             return n;
+        }
+
+        /// Media fitted in its rect (#882, `.fit` contain, cover, fill):
+        /// an image drawn, an animation played, an SVG drawn sharp at
+        /// any size, a PDF's page (`.page`), its fit size the media's.
+        /// `what` names an asset (`Frame.asset`) or is a `*const Media`.
+        /// While loading nothing is drawn and its node is busy; failed,
+        /// its `.fallback` icon is drawn and its node describes the
+        /// error. Without a `.label` a ready picture is decoration.
+        pub fn picture(ui: *Self, what: anytype) Of(.picture) {
+            const n = Of(.picture).make(ui);
+            setSource(Of(.picture).propsOf(n.any), what);
+            return n;
+        }
+
+        /// An image to zoom and pan (`widgets.imageView`) from an asset
+        /// or a `*const Media`; growing unless sized. An SVG or a PDF is
+        /// shown as `picture` shows it.
+        pub fn imageView(ui: *Self, what: anytype) Of(.image_view) {
+            const n = Of(.image_view).make(ui);
+            setSource(Of(.image_view).propsOf(n.any), what);
+            return n;
+        }
+
+        /// A PDF's pages to scroll and zoom (`widgets.pdfView`) from an
+        /// asset or a `*const Media`, its state the app's
+        /// `?zui.widgets.PdfView` field `bind`: made (with `App.gpa`)
+        /// for the document, and made again when the document changes
+        /// (its asset reloaded); the app frees it. Growing unless sized.
+        pub fn pdfView(ui: *Self, what: anytype, comptime bind: Field) Of(.pdf_view) {
+            const n = Of(.pdf_view).make(ui);
+            if (!@hasField(App, "gpa")) @compileError("builder: a PDF view needs App.gpa, the allocator its pages are read with");
+            setSource(Of(.pdf_view).propsOf(n.any), what);
+            n.any.bound = ui.ptr(?w.PdfView, "PDF view", bind);
+            return n;
+        }
+
+        fn setSource(p: anytype, what: anytype) void {
+            switch (@typeInfo(@TypeOf(what))) {
+                .pointer => |pi| if (pi.child == Media) {
+                    p.media = what;
+                } else {
+                    p.asset = what;
+                },
+                else => p.asset = what,
+            }
         }
 
         /// A label, a hint or an error under it (`.hint`, `.@"error"`,
@@ -1806,6 +1876,14 @@ pub fn Ui(comptime App: type) type {
                         .shortcut_label => st.content = try w.shortcutLabelContent(f, p.shortcuts),
                         .time_label => st.content = try w.timeLabelContent(f, p.at, optsOf(w.TimeLabelOptions, p, 0)),
                         .image => st.content = try w.fixedContent(f, @round(@as(f32, @floatFromInt(p.pixels.width)) * s), @round(@as(f32, @floatFromInt(p.pixels.height)) * s)),
+                        .picture => {
+                            const size: Media.Size = if (mediaOf(f, p) == .ready) mediaSize(mediaOf(f, p).ready, p.page) else .{ .w = 0, .h = 0 };
+                            st.content = try w.fixedContent(f, @round(size.w * s), @round(size.h * s));
+                        },
+                        .image_view, .pdf_view => {
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
                     }
                     a.node = try l.node(parent, st);
                     // Laid out in their own room when built.
@@ -2057,6 +2135,35 @@ pub fn Ui(comptime App: type) type {
                         .shortcut_label => try w.shortcutLabel(f, r, p.shortcuts, optsOf(w.ShortcutLabelOptions, p, 0)),
                         .time_label => try w.timeLabel(f, @src(), r, p.at, optsOf(w.TimeLabelOptions, p, a.path)),
                         .image => if (p.pixels.pixels.len > 0) try w.image(f, r, p.pixels, optsOf(w.ImageOptions, p, a.path)),
+                        .picture => try drawPicture(f, r, mediaOf(f, p), p, a.path),
+                        .image_view => switch (mediaOf(f, p)) {
+                            .ready => |m| switch (m.value) {
+                                .image => |img| _ = try w.imageView(f, @src(), r, .{ .still = .{ .pixels = img.pixels, .width = img.width, .height = img.height } }, optsOf(w.ImageViewOptions, p, a.path)),
+                                .animation => |*an| _ = try w.imageView(f, @src(), r, .{ .animated = an }, optsOf(w.ImageViewOptions, p, a.path)),
+                                else => try drawPicture(f, r, .{ .ready = m }, .{ .label = p.label }, a.path),
+                            },
+                            else => |st| try drawPicture(f, r, st, .{ .label = p.label }, a.path),
+                        },
+                        .pdf_view => if (comptime @hasField(App, "gpa")) switch (mediaOf(f, p)) {
+                            .ready => |m| switch (m.value) {
+                                .document => |*doc| {
+                                    const view: *?w.PdfView = @ptrCast(@alignCast(a.bound.?));
+                                    // A document's caches are the frame thread's: shared
+                                    // media, read (and cached into) here only.
+                                    const d: *@TypeOf(doc.*) = @constCast(doc);
+                                    if (view.*) |*v| if (v.doc != d) {
+                                        const zoom = v.zoom;
+                                        v.deinit();
+                                        view.* = w.PdfView.init(ui.app.gpa, d);
+                                        view.*.?.zoom = zoom;
+                                    };
+                                    if (view.* == null) view.* = w.PdfView.init(ui.app.gpa, d);
+                                    _ = try w.pdfView(f, @src(), r, &view.*.?, optsOf(w.PdfViewOptions, p, a.path));
+                                },
+                                else => try drawPicture(f, r, .{ .ready = m }, .{ .label = p.label }, a.path),
+                            },
+                            else => |st| try drawPicture(f, r, st, .{ .label = p.label }, a.path),
+                        },
                         .field => {
                             var fld = try w.beginField(f, @src(), r, a.text, optsOf(w.FieldOptions, p, a.path));
                             const was = ui.in_field;
@@ -2447,6 +2554,71 @@ fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
         .text, .paste => act == .edit or act == .any,
         else => false,
     };
+}
+
+/// A picture's media this frame: what the app gave, else its asset.
+fn mediaOf(f: *Frame, p: anytype) Asset {
+    if (p.media) |m| return .{ .ready = m };
+    return f.asset(p.asset);
+}
+
+/// Media's size in logical pixels: a PDF's by its page.
+fn mediaSize(m: *const Media, page: usize) Media.Size {
+    if (m.value == .document) {
+        const doc = &m.value.document;
+        if (page >= doc.pageCount()) return .{ .w = 0, .h = 0 };
+        const sz = doc.pageSize(page);
+        return .{ .w = sz.w, .h = sz.h };
+    }
+    return m.size();
+}
+
+/// A picture as #882 draws it, `st` its media's state.
+fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
+    const P = switch (@typeInfo(@TypeOf(p))) {
+        .pointer => |pi| pi.child,
+        else => @TypeOf(p),
+    };
+    const label_: []const u8 = p.label;
+    switch (st) {
+        .loading => try f.describe(.{ .role = .image, .label = label_, .bounds = r, .busy = true }),
+        .failed => |err| {
+            const fallback: ?Icon = if (@hasField(P, "fallback")) p.fallback else null;
+            if (fallback) |ic| try w.icon(f, r, ic, .{});
+            try f.describe(.{ .role = .image, .label = label_, .bounds = r });
+            f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = @errorName(err);
+        },
+        .ready => |m| {
+            const fit: w.Fit = if (@hasField(P, "fit")) p.fit else .contain;
+            const opts: w.ImageOptions = .{ .fit = fit, .label = label_, .key = path, .filter = if (@hasField(P, "filter")) p.filter else .linear };
+            switch (m.value) {
+                .image => |img| try w.image(f, r, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, opts),
+                .animation => |*an| try w.animation(f, @src(), r, an, opts),
+                .vector, .document => {
+                    const page: usize = if (@hasField(P, "page")) p.page else 0;
+                    const size = mediaSize(m, page);
+                    const to = w.fitImage(r, size.w, size.h, fit);
+                    if (fit == .cover) try f.draw(.{ .push_clip = r });
+                    switch (m.value) {
+                        .vector => |*doc| try doc.draw(to, f),
+                        .document => |*doc| draw: {
+                            // ponytail: a PDF page is read every frame it's drawn;
+                            // `pdfView` keeps the pages it shows.
+                            var pg = @constCast(doc).page(f.arena, page) catch |err| switch (err) {
+                                error.OutOfMemory => return err,
+                                else => break :draw,
+                            };
+                            defer pg.deinit();
+                            try pg.draw(to, f);
+                        },
+                        else => unreachable,
+                    }
+                    if (fit == .cover) try f.draw(.pop_clip);
+                    if (label_.len > 0) try f.describe(.{ .role = .image, .label = label_, .bounds = r });
+                },
+            }
+        },
+    }
 }
 
 fn infoSrc() std.builtin.SourceLocation {
@@ -3838,4 +4010,135 @@ test "builder #858 review: a shortcut pressed before a click reaches update befo
     try testing.expectEqual(2, app.log.items.len);
     try testing.expect(app.log.items[0] == .action);
     try testing.expectEqual(Acts.Msg.main, app.log.items[1]);
+}
+
+/// #882: pictures, an image view and a PDF view from assets.
+const Pictures = struct {
+    gpa: std.mem.Allocator,
+    doc: ?w.PdfView = null,
+    pub const fixtures = struct {
+        const png = @embedFile("../media/testdata/bmp/bgr24.png");
+        const gif = @embedFile("../media/testdata/gif/anim.gif");
+        const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"#36c\"/></svg>";
+        const pdf = @embedFile("../media/testdata/pdf/aes128.pdf");
+    };
+    fn add(a: *@import("../core/Assets.zig")) !void {
+        try a.addBytes("photo", fixtures.png);
+        try a.addBytes("clip", fixtures.gif);
+        try a.addBytes("drawing", fixtures.svg);
+        try a.addBytes("report", fixtures.pdf);
+        try a.addFile("gone", "/nonexistent/zui-882.png");
+    }
+    fn deinit(app: *Pictures) void {
+        if (app.doc) |*d| d.deinit();
+    }
+    fn screen(_: *const Pictures, ui: *Ui(Pictures)) void {
+        _ = ui.root().set(.padding, .all(.sm)).set(.gap, .sm).mount(.{
+            ui.row().set(.gap, .sm).mount(.{
+                ui.picture("photo").set(.label, "Photo"),
+                ui.picture("clip").set(.label, "Clip"),
+                ui.picture("drawing").set(.label, "Drawing"),
+                ui.picture("report").set(.label, "Report").set(.width, .fixed(40)).set(.height, .fixed(50)),
+                ui.picture("gone").set(.label, "Gone").set(.fallback, @import("../icons/lucide.zig").image_off).set(.width, .fixed(16)).set(.height, .fixed(16)),
+                ui.picture("photo"), // decoration
+            }),
+            ui.row().set(.gap, .sm).set(.width, .grow).set(.height, .fixed(120)).mount(.{
+                ui.imageView("photo").set(.label, "Photo view").set(.width, .grow).set(.height, .grow),
+                ui.pdfView("report", .doc).set(.label, "Report view").set(.width, .grow).set(.height, .grow),
+            }),
+        });
+    }
+};
+
+test "builder #882: a picture of each kind at its media's size; loading busy, failed its fallback and error; decoration has no node" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    try Pictures.add(&t.ui.assets);
+    t.ui.assets.io = testing.io;
+    var app: Pictures = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    const Role = @import("../core/semantics.zig").Role;
+    {
+        var f = try t.frame(480, 320, 1);
+        try render(&f, &app, Pictures.screen);
+        const photo = nodeOf(&f, .image, "Photo") orelse return error.TestExpectedNode;
+        try testing.expect(photo.state.busy);
+        try f.end();
+    }
+    t.ui.assets.settle();
+    _ = t.ui.assets.poll();
+    var f = try t.frame(480, 320, 1);
+    try render(&f, &app, Pictures.screen);
+    const photo = nodeOf(&f, .image, "Photo") orelse return error.TestExpectedNode;
+    try testing.expect(!photo.state.busy);
+    try testing.expectEqual(Rect{ .x = 4, .y = 4, .w = 13, .h = 7 }, photo.bounds); // padding .sm
+    const drawing = nodeOf(&f, .image, "Drawing") orelse return error.TestExpectedNode;
+    try testing.expectEqual(@as(f32, 20), drawing.bounds.w);
+    try testing.expectEqual(@as(f32, 10), drawing.bounds.h);
+    try testing.expect(nodeOf(&f, .image, "Clip") != null);
+    try testing.expect(nodeOf(&f, .image, "Report") != null);
+    const gone = nodeOf(&f, .image, "Gone") orelse return error.TestExpectedNode;
+    try testing.expectEqualStrings("Unreadable", gone.description);
+    var images: usize = 0;
+    for (f.semantics.nodes.items) |n| if (n.role == Role.image and n.label.len == 0) {
+        images += 1;
+    };
+    try testing.expectEqual(0, images); // the decorative one
+    try testing.expect(nodeOf(&f, .image, "Photo view") != null);
+    try testing.expect(nodeOf(&f, .document, "Report view") != null);
+    try testing.expect(app.doc != null); // bound: made from the asset
+    try f.end();
+}
+
+test "builder #882: a PDF view's state is made again when its asset's document changes" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    try Pictures.add(&t.ui.assets);
+    var app: Pictures = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    {
+        var f = try t.frame(480, 320, 1);
+        try render(&f, &app, Pictures.screen);
+        try f.end();
+    }
+    const first = app.doc.?.doc;
+    try t.ui.assets.addBytes("report", Pictures.fixtures.pdf); // replaced: a new document
+    var f = try t.frame(480, 320, 1);
+    try render(&f, &app, Pictures.screen);
+    try f.end();
+    try testing.expect(app.doc.?.doc != first);
+    try testing.expect(app.doc.?.doc == &t.ui.assets.entries.get("report").?.media.?.value.document);
+}
+
+test "builder #882: pictures, an image view and a PDF view drawn, dark and light, and audited" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    try Pictures.add(&t.ui.assets); // no io: decoded as asked, ready at once
+    const golden = @import("../render/golden.zig");
+    const themes = [_]@import("../core/theme.zig").Theme{ .dark, .light };
+    inline for (.{ "builder_pictures_dark", "builder_pictures_light" }, 0..) |name, k| {
+        t.ui.theme = themes[k];
+        var app: Pictures = .{ .gpa = testing.allocator };
+        defer app.deinit();
+        {
+            var f0 = try t.frame(360, 200, 1);
+            try render(&f0, &app, Pictures.screen);
+            try f0.end();
+        }
+        var f = try t.frame(360, 200, 1);
+        try render(&f, &app, Pictures.screen);
+        try f.end();
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        var a = try @import("../core/audit.zig").audit(testing.allocator, .fromFrame(&f, b));
+        defer a.deinit();
+        try a.expectAccessible(.{});
+    }
 }

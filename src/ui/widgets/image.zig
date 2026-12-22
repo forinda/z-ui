@@ -20,6 +20,7 @@ const Ui = @import("../core/Ui.zig");
 const DrawList = @import("../render/DrawList.zig");
 const Rect = DrawList.Rect;
 const Store = @import("../core/store.zig").Store;
+const common = @import("common.zig");
 /// An animated image's frames and timing (`zui.media.Animation`).
 pub const Animation = @import("../media/animation.zig").Animation;
 
@@ -52,27 +53,27 @@ pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (st.start == null or f.time_ms < st.last) st.start = f.time_ms;
     st.last = f.time_ms;
     const shown = anim.at(@intCast(f.time_ms - st.start.?));
-    if (shown.next_ms) |left| f.redrawIn(left);
+    // Off screen, no frames for it (#882); its clock goes on.
+    if (shown.next_ms) |left| if (common.onScreen(f, rect)) f.redrawIn(left);
     if (anim.frames.len == 0) return image(f, rect, .{ .pixels = &.{}, .width = 0, .height = 0 }, opts);
     try image(f, rect, .{ .pixels = anim.frames[shown.index].pixels, .width = anim.width, .height = anim.height }, opts);
 }
 
 /// Draws `px` into `rect` (pixels). An image with no pixels, or fewer
 /// than its size says, draws nothing.
+/// Where something `iw` × `ih` goes in `rect` by `fit`: centered.
+pub fn fitted(rect: Rect, iw: f32, ih: f32, fit: Fit) Rect {
+    if (fit == .fill or iw <= 0 or ih <= 0) return rect;
+    const sx = rect.w / iw;
+    const sy = rect.h / ih;
+    const s = if (fit == .contain) @min(sx, sy) else @max(sx, sy);
+    return .{ .x = rect.x + (rect.w - iw * s) / 2, .y = rect.y + (rect.h - ih * s) / 2, .w = iw * s, .h = ih * s };
+}
+
 pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMemory}!void {
     if (opts.label.len > 0) try f.describe(.{ .role = .image, .label = opts.label, .bounds = rect });
     if (px.width == 0 or px.height == 0 or px.pixels.len / px.width < px.height) return;
-    const iw: f32 = @floatFromInt(px.width);
-    const ih: f32 = @floatFromInt(px.height);
-    const to = switch (opts.fit) {
-        .fill => rect,
-        .contain, .cover => fit: {
-            const sx = rect.w / iw;
-            const sy = rect.h / ih;
-            const s = if (opts.fit == .contain) @min(sx, sy) else @max(sx, sy);
-            break :fit Rect{ .x = rect.x + (rect.w - iw * s) / 2, .y = rect.y + (rect.h - ih * s) / 2, .w = iw * s, .h = ih * s };
-        },
-    };
+    const to = fitted(rect, @floatFromInt(px.width), @floatFromInt(px.height), opts.fit);
     const cmd: DrawList.Command = .{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = opts.filter } };
     if (opts.fit == .cover) {
         try f.draw(.{ .push_clip = rect });
@@ -144,6 +145,24 @@ test "an animation shows the frame its time says and asks for a frame when the n
     // A second by key starts at its own time.
     try testing.expectEqual(&a1[0], try At.build(&ui, &anim, 5200, 2, &redraw));
     try testing.expectEqual(100, redraw.?); // the new one's first frame
+}
+
+test "#882: an animation off screen asks for no frames, and goes on from its time when it's back" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a0: [1]u32 = .{0xffff0000};
+    var a1: [1]u32 = .{0xff00ff00};
+    var frames = [_]@import("../media/animation.zig").Frame{ .{ .pixels = &a0, .delay_ms = 100 }, .{ .pixels = &a1, .delay_ms = 100 } };
+    const anim: Animation = .{ .width = 1, .height = 1, .frames = &frames, .plays = 1 };
+    for ([_]struct { Rect, ?u32 }{
+        .{ .{ .x = 0, .y = 0, .w = 10, .h = 10 }, 100 },
+        .{ .{ .x = 500, .y = 0, .w = 10, .h = 10 }, null }, // past the window
+        .{ .{ .x = 0, .y = -20, .w = 10, .h = 10 }, null },
+    }) |c| {
+        var f = try ui.begin(100, 100, 1);
+        try animation(&f, @src(), c[0], &anim, .{});
+        try testing.expectEqual(c[1], f.redraw_in);
+    }
 }
 
 test "review of #369: a clock that goes back, past or not past the start, starts the animation over" {
