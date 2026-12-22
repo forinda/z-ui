@@ -323,3 +323,18 @@ test "golden: a search field, empty and with text, dark and light" {
         try golden.expectMatches(b, name);
     }
 }
+
+test "#840: a search field's clear button is a 24 px target at scale 1" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var q: std.ArrayList(u8) = .empty;
+    defer q.deinit(testing.allocator);
+    try q.appendSlice(testing.allocator, "abc");
+    var f = try t.frame(300, 80, 1);
+    _ = try searchField(&f, @src(), .{ .x = 10, .y = 10, .w = 240, .h = common.controlHeight(&f) }, testing.allocator, &q, .{});
+    try f.end();
+    var a = try @import("../core/audit.zig").audit(testing.allocator, .fromFrame(&f, null));
+    defer a.deinit();
+    try a.expectAccessible(.{});
+}

@@ -822,8 +822,10 @@ pub fn dateField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (!st.editing) setText(st, value.*);
 
     const inset = @round(3 * f.scale);
-    const bs = @max(0, rect.h - 2 * inset);
-    const brect: Rect = .{ .x = rect.x + rect.w - inset - bs, .y = rect.y + inset, .w = bs, .h = bs };
+    // At least WCAG 2.5.8's 24 px target, reaching the field's edges
+    // when it must (#840).
+    const bs = @max(0, @max(rect.h - 2 * inset, @min(rect.h, @round(common.min_target * f.scale))));
+    const brect: Rect = .{ .x = rect.x + rect.w - inset - bs, .y = rect.y + @round((rect.h - bs) / 2), .w = bs, .h = bs };
     try f.pushId(id);
     const tid = f.id(comptime fieldSrc(), 0);
     const bid = f.id(comptime buttonSrc(), 0);
@@ -2901,4 +2903,18 @@ test "golden: today from the wall clock, dark, light and high contrast" {
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+test "#840: a date field's calendar button is a 24 px target at scale 1, its first frame passing the audit" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: ?PlainDate = null;
+    var f = try t.frame(300, 80, 1);
+    const h = common.controlHeight(&f);
+    _ = try dateField(&f, @src(), .{ .x = 10, .y = 10, .w = 240, .h = h }, &v, .{ .label = "Due", .today = ymd(2026, 12, 9) });
+    try f.end();
+    var a = try @import("../core/audit.zig").audit(testing.allocator, .fromFrame(&f, null));
+    defer a.deinit();
+    try a.expectAccessible(.{});
 }
