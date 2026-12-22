@@ -275,6 +275,8 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
     if (@hasDecl(App, "Slot")) inline for (@typeInfo(App.Slot).@"enum".field_names) |n| {
         if (!@hasField(@TypeOf(slots), n)) @compileError("builder: slot " ++ n ++ " has no function in show's slots");
     };
+    // A dialog is built over a screen, not as one.
+    if (screen == .dialog) return error.DialogRoot;
     const Ctx = struct { screen: *const Screen(App), slots: @TypeOf(slots) };
     return builder.renderWith(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
         fn call(c: Ctx, a: *const App, ui: *builder.Ui(App)) void {
@@ -361,8 +363,13 @@ fn toProp(ui: anytype, v: anytype) switch (@TypeOf(v)) {
 pub const max_bytes = 1 << 20;
 /// The deepest a loaded screen's nodes nest.
 pub const max_depth = 32;
-/// The most nodes a loaded screen has.
+/// The most nodes a loaded screen has; a grid's tracks and a segmented
+/// control's or tab strip's labels count as nodes too.
 pub const max_nodes = 4096;
+/// The most errors a refused file reports.
+pub const max_errors = 16;
+/// The longest number in a file, in bytes.
+pub const max_number = 64;
 
 /// A screen `load` read, in an arena of its own.
 pub fn Loaded(comptime App: type) type {
@@ -383,7 +390,7 @@ pub const LoadError = error{ TooLarge, TooDeep, TooManyNodes, Malformed, ParseZo
 /// once read.
 pub const Problem = struct {
     arena: ?std.heap.ArenaAllocator = null,
-    diag: std.zon.parse.Diagnostics = undefined,
+    diag: std.zon.parse.Diagnostics = .{ .errors = &.{} },
 
     pub fn deinit(p: *Problem) void {
         if (p.arena) |*a| a.deinit();
@@ -413,15 +420,24 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
     const source = try a.dupeSentinel(u8, bytes, 0);
     // A node is three braces deep.
     try shallow(source, 3 * max_depth + 3);
-    var diag: std.zon.parse.Diagnostics = undefined;
-    l.screen = std.zon.parse.fromSlice(Screen(App), .{
-        .gpa = gpa,
+    var ast = try std.zig.Ast.parse(gpa, source, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    var zoir = try std.zig.ZonGen.generate(gpa, ast, .{ .parse_str_lits = false });
+    defer zoir.deinit(gpa);
+    // Each error's place is found from the file's start: only the first
+    // few, so a file of errors costs no more than one.
+    var shown = zoir;
+    shown.compile_errors = zoir.compile_errors[0..@min(zoir.compile_errors.len, max_errors)];
+    var diag: std.zon.parse.Diagnostics = .{ .errors = &.{} };
+    l.screen = std.zon.parse.fromZoir(Screen(App), .{
         .arena = a,
-        .source = source,
+        .ast = &ast,
+        .zoir = &shown,
         .diagnostics = &diag,
     }) catch |e| {
         // The errors live in the arena: it goes to the problem.
         if (e == error.ParseZon) if (problem) |p| {
+            p.deinit();
             p.* = .{ .arena = l.arena, .diag = diag };
             kept = true;
         };
@@ -440,10 +456,21 @@ fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var minus = false;
+    var period = false;
     while (true) {
         const t = tokens.next();
-        if (minus and t.tag != .number_literal and !(t.tag == .identifier and std.mem.eql(u8, src[t.loc.start..t.loc.end], "inf"))) return error.Malformed;
+        const text = src[t.loc.start..t.loc.end];
+        if (minus and t.tag != .number_literal and !(t.tag == .identifier and std.mem.eql(u8, text, "inf"))) return error.Malformed;
+        // A name after a period; else only ZON's values.
+        if (t.tag == .identifier and !period) {
+            for ([_][]const u8{ "true", "false", "null", "inf", "nan" }) |v| {
+                if (std.mem.eql(u8, text, v)) break;
+            } else return error.Malformed;
+        }
+        // Long numbers cost the parser quadratic time.
+        if (t.tag == .number_literal and text.len > max_number) return error.Malformed;
         minus = false;
+        period = t.tag == .period;
         switch (t.tag) {
             .eof => return,
             .l_brace => {
@@ -466,10 +493,39 @@ fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadErr
     switch (n) {
         .slot => {},
         inline else => |fp| {
-            if (@hasField(@TypeOf(fp), "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
-            if (@hasField(@TypeOf(fp), "children")) for (fp.children) |c| try walk(App, c, depth + 1, count);
+            const F = @TypeOf(fp);
+            if (@hasField(F, "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
+            // What a frame lays out or builds once each: in the budget.
+            if (@hasField(F, "columns")) count.* += fp.columns.len + fp.rows.len;
+            if (@hasField(F, "labels")) count.* += fp.labels.len;
+            if (count.* > max_nodes) return error.TooManyNodes;
+            inline for (@typeInfo(F).@"struct".field_names) |name| {
+                if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name))) return error.Malformed;
+            }
+            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, count);
         },
     }
+}
+
+/// Whether no number in `v` is NaN (a size, a track, spacing; a
+/// maximum may be infinite, as `layout.Size`'s is by default).
+fn known(v: anytype) bool {
+    const V = @TypeOf(v);
+    return switch (@typeInfo(V)) {
+        .float => !std.math.isNan(v),
+        .optional => if (v) |x| known(x) else true,
+        .pointer => |p| if (p.child == u8) true else for (v) |x| {
+            if (!known(x)) break false;
+        } else true,
+        .@"struct" => |st| blk: {
+            inline for (st.field_names) |n| if (!known(@field(v, n))) break :blk false;
+            break :blk true;
+        },
+        .@"union" => switch (v) {
+            inline else => |x| known(x),
+        },
+        else => true,
+    };
 }
 
 /// Writes `screen` as a file, fields in a fixed order, those at their
@@ -477,7 +533,10 @@ fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadErr
 pub fn write(screen: anytype, w: *std.Io.Writer) std.Io.Writer.Error!void {
     @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
     // Recursive: as deep as it is (`load` bounds it).
-    try std.zon.stringify.serializeArbitraryDepth(screen, .{ .emit_default_optional_fields = false }, w);
+    // ponytail: a loaded screen near `max_bytes` may write out past it
+    // (floats as all their digits); a tool writing screens that size
+    // needs a bigger `max_bytes`.
+    try std.zon.stringify.serializeArbitraryDepth(screen, .{ .whitespace = false, .emit_default_optional_fields = false }, w);
     try w.writeByte('\n');
 }
 
@@ -656,4 +715,64 @@ test "#850: out of memory while loading is an error, nothing leaked" {
             l.deinit();
         }
     }.run, .{});
+}
+
+test "#850 review: ZON's own tokens only, short numbers, budgets for tracks and labels, few errors, no NaN" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "?", "[]", "*const ", "comptime ", "try ", "if (a) " }) |unit| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        while (text.items.len < 200_000) try text.appendSlice(gpa, unit);
+        try text.appendSlice(gpa, "u8");
+        try testing.expectError(error.Malformed, load(All, gpa, text.items, null));
+    }
+    // A stray name, not after a period.
+    try testing.expectError(error.Malformed, load(All, gpa, ".{ .label = .{ .text = x } }", null));
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    try long.appendSlice(gpa, ".{ .label = .{ .text = \"\", .key = ");
+    for (0..max_number + 1) |_| try long.append(gpa, '9');
+    try long.appendSlice(gpa, " } }");
+    try testing.expectError(error.Malformed, load(All, gpa, long.items, null));
+    // Labels count toward the nodes.
+    var labels: std.ArrayList(u8) = .empty;
+    defer labels.deinit(gpa);
+    try labels.appendSlice(gpa, ".{ .segmented = .{ .bind = .pick, .labels = .{ ");
+    for (0..max_nodes) |_| try labels.appendSlice(gpa, "\"\", ");
+    try labels.appendSlice(gpa, "} } }");
+    try testing.expectError(error.TooManyNodes, load(All, gpa, labels.items, null));
+    // A file of errors reports the first few, quickly.
+    var errs: std.ArrayList(u8) = .empty;
+    defer errs.deinit(gpa);
+    try errs.appendSlice(gpa, ".{ .grid = .{ .children = .{}, .columns = .{ ");
+    for (0..50_000) |_| try errs.appendSlice(gpa, ".{ .fr = 'xx' }, "); // each an error of its own
+    try errs.appendSlice(gpa, "} } }");
+    var problem: Problem = .{};
+    defer problem.deinit();
+    try testing.expectError(error.ParseZon, load(All, gpa, errs.items, &problem));
+    try testing.expect(problem.diag.errors.len <= max_errors);
+    // Reused: the first problem's memory freed (the testing allocator says).
+    try testing.expectError(error.ParseZon, load(All, gpa, ".{ .nope = 1 }", &problem));
+    // NaN refused; an infinite maximum is a size's default.
+    try testing.expectError(error.Malformed, load(All, gpa, ".{ .label = .{ .text = \"\", .width = .{ .fixed = nan } } }", null));
+    var ok = try load(All, gpa, ".{ .label = .{ .text = \"\", .width = .{ .size = .{ .kind = .grow, .max = inf } } } }", null);
+    ok.deinit();
+    // A fresh problem formats as nothing.
+    var fresh: Problem = .{};
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try out.writer.print("{f}", .{fresh.fmt("x.zon")});
+    fresh.deinit();
+}
+
+test "#850 review: a dialog as a screen's root is an error, not a dialog built twice" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: All = .{ .open = true };
+    defer app.deinit();
+    var l = try load(All, testing.allocator, ".{ .dialog = .{ .bind = .open, .children = .{} } }", null);
+    defer l.deinit();
+    var f = try t.frame(300, 200, 1);
+    try testing.expectError(error.DialogRoot, show(&f, &app, l.screen, All.slots));
 }
