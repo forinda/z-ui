@@ -417,7 +417,7 @@ fn Merge(comptime parts: []const type) type {
         var names: []const [:0]const u8 = &.{};
         var types: []const type = &.{};
         var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
-        @setEvalBranchQuota(200_000);
+        @setEvalBranchQuota(2_000_000);
         for (parts, 0..) |P, i| {
             const info = @typeInfo(P).@"struct";
             next: for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
