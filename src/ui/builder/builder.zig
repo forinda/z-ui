@@ -716,14 +716,48 @@ pub fn Ui(comptime App: type) type {
         /// `v`, a slice other than text copied into the frame's arena: a
         /// literal like `&.{ .fixed(60), .fr(1) }` is on the screen
         /// function's stack, gone before `render` reads it.
+        ///
+        /// Deep: slices inside the elements (a menu's items, a submenu's,
+        /// a shortcuts section's actions) are copied too, as a literal
+        /// holding runtime values is a temporary of the screen function.
+        // ponytail: pointers (`*const Action`) aren't followed: they name
+        // the app's data; text (`[]const u8`) is the app's or a literal's.
         fn kept(ui: *Self, v: anytype) @TypeOf(v) {
             const V = @TypeOf(v);
             const info = @typeInfo(V);
             if (info != .pointer or info.pointer.size != .slice or info.pointer.child == u8) return v;
-            return ui.f.arena.dupe(info.pointer.child, v) catch {
+            const out = ui.f.arena.dupe(info.pointer.child, v) catch {
                 ui.fail(error.OutOfMemory);
                 return &.{};
             };
+            for (out) |*e| ui.keptIn(e);
+            return out;
+        }
+
+        /// `kept` for the slices inside `e`.
+        fn keptIn(ui: *Self, e: anytype) void {
+            const E = @typeInfo(@TypeOf(e)).pointer.child;
+            switch (@typeInfo(E)) {
+                .@"struct" => |st| inline for (st.field_names) |n| ui.keptField(&@field(e.*, n)),
+                .@"union" => |u| if (u.tag_type != null) switch (e.*) {
+                    inline else => |*payload| ui.keptField(payload),
+                },
+                else => {},
+            }
+        }
+
+        fn keptField(ui: *Self, fp: anytype) void {
+            const F = @typeInfo(@TypeOf(fp)).pointer.child;
+            switch (@typeInfo(F)) {
+                .pointer => |pt| if (pt.size == .slice and pt.child != u8) {
+                    fp.* = ui.kept(fp.*);
+                },
+                .optional => |o| if (@typeInfo(o.child) == .pointer and @typeInfo(o.child).pointer.size == .slice and @typeInfo(o.child).pointer.child != u8) {
+                    if (fp.*) |x| fp.* = ui.kept(x);
+                },
+                .@"struct", .@"union" => ui.keptIn(fp),
+                else => {},
+            }
         }
 
         fn fail(ui: *Self, err: anyerror) void {
@@ -3521,4 +3555,27 @@ test "builder #866: a node's tooltip describes its widget" {
     defer app.deinit();
     try runActs(&t, &app, Nothing{});
     try testing.expectEqualStrings("Says more", (try nodeIn(t.ui.semantics, .button, "Hint")).description);
+}
+
+test "builder #866 review: a menu's items given as a literal of runtime values outlive the screen function" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    // The menu's items: copied into the frame's arena, not read from
+    // where the screen function built them.
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .menuitem, "File") catch unreachable).bounds);
+        }
+    }{});
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .menuitem, "Open") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualStrings("open ", app.names.items);
 }
