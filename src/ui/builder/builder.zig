@@ -33,7 +33,7 @@
 //! messages; React's keys (https://react.dev/learn/rendering-lists) for
 //! ids.
 // ponytail: messages only, no callbacks; what the builder doesn't wrap
-// (lists, tables, menus) goes through `custom`. Slots by name come with
+// (the navigation view, popups, docks) goes through `custom`. Slots by name come with
 // ZON screens (#850). A container doesn't scroll or clip: `cut` leaves
 // out children past its end until a list kind comes, and a dialog
 // taller than the window isn't cut. A text field has no visible label
@@ -180,6 +180,10 @@ pub const Kind = enum {
     entry_row,
     spin_row,
     button_row,
+    // #865: collections.
+    list,
+    table,
+    tab_bar,
 };
 
 /// What every node has: its size, its key among its siblings (in place
@@ -301,6 +305,17 @@ pub const GroupProps = struct { description: []const u8 = "" };
 /// A spin row's range.
 pub const SpinProps = struct { spin: w.SpinRange = .{} };
 
+/// A tab bar's own: what a strip without pages may do, its closes
+/// and moves sent as messages (`onIndex`, `onMove`).
+pub const TabBarFlags = struct {
+    pub const keep_all = true;
+    closable: bool = false,
+    reorder: bool = false,
+};
+
+/// A row moved: `from` its index now, `to` its index once moved.
+pub const Move = w.ListMove;
+
 /// An image's pixels.
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
 
@@ -360,6 +375,9 @@ pub fn Props(comptime k: Kind) type {
         .preferences_group => Merge(&.{ Common, GroupProps }),
         .action_row, .switch_row, .combo_row, .entry_row, .button_row => Merge(&.{ Common, w.PreferenceRowOptions }),
         .spin_row => Merge(&.{ Common, w.PreferenceRowOptions, SpinProps }),
+        .list => Merge(&.{ Common, w.ListOptions }),
+        .table => Merge(&.{ Common, w.TableOptions }),
+        .tab_bar => Merge(&.{ Common, w.TabsOptions, TabBarFlags }),
     };
 }
 
@@ -374,7 +392,7 @@ fn Merge(comptime parts: []const type) type {
             const info = @typeInfo(P).@"struct";
             next: for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
                 // Widgets' Options lose what the builder sets; `Common`'s `key` stays.
-                if (i > 0) for (dropped) |d| if (std.mem.eql(u8, n, d)) continue :next;
+                if (i > 0 and !@hasDecl(P, "keep_all")) for (dropped) |d| if (std.mem.eql(u8, n, d)) continue :next;
                 for (names) |seen| if (std.mem.eql(u8, n, seen)) @compileError("builder: two props named " ++ n);
                 names = names ++ .{n};
                 types = types ++ .{T};
@@ -394,6 +412,8 @@ pub fn Event(comptime k: Kind) type {
         .form_field, .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
         .split, .expander, .view_stack, .switch_row, .combo_row, .entry_row, .spin_row => enum { change },
         .info_bar => enum { close },
+        .list, .tab_bar => enum { change },
+        .table => enum { change, sort },
         .action_row, .button_row => enum { click },
         .rich_label => enum { link },
         .dialog => enum { close },
@@ -447,6 +467,14 @@ pub fn Ui(comptime App: type) type {
             form: ?*const fn (ui: *Self, a: *Any, r: Rect) anyerror!void = null,
             form_content: ?*const fn (ui: *Self, a: *Any) anyerror!layout.Content = null,
             rows: [max_rows]usize = @splat(0),
+            /// A list's or table's row count, columns and how to build them.
+            count: usize = 0,
+            columns: []const w.Column = &.{},
+            row_fn: ?*const fn (*const App, *Self, usize) Node = null,
+            cell_fn: ?*const fn (*const App, *Self, usize, usize) Node = null,
+            /// Messages carrying a row's index, or a move.
+            at_msg: ?*const fn (usize) Msg = null,
+            move_msg: ?*const fn (Move) Msg = null,
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -512,6 +540,34 @@ pub fn Ui(comptime App: type) type {
                 pub fn on(n: This, comptime e: Event(k), msg: Msg) This {
                     if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
                     if (!n.any.dead) n.any.msgs[@backingInt(e)] = msg;
+                    return n;
+                }
+
+                /// Sends `App.Msg`'s `tag` with the row's index when a row
+                /// is activated (a list's, a table's: Enter, a double
+                /// click) or a tab closed (a tab bar's).
+                pub fn onIndex(n: This, comptime tag: @EnumLiteral()) This {
+                    if (comptime k != .list and k != .table and k != .tab_bar) @compileError("builder: a " ++ @tagName(k) ++ " sends no index");
+                    if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
+                    if (!n.any.dead) n.any.at_msg = struct {
+                        fn m(i: usize) Msg {
+                            return @unionInit(Msg, @tagName(tag), i);
+                        }
+                    }.m;
+                    return n;
+                }
+
+                /// Sends `App.Msg`'s `tag` with a `Move` when a row or a
+                /// tab is dragged to a new place (`.reorder`); the app
+                /// moves it.
+                pub fn onMove(n: This, comptime tag: @EnumLiteral()) This {
+                    if (comptime k != .list and k != .tab_bar) @compileError("builder: a " ++ @tagName(k) ++ " sends no move");
+                    if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
+                    if (!n.any.dead) n.any.move_msg = struct {
+                        fn m(mv: Move) Msg {
+                            return @unionInit(Msg, @tagName(tag), mv);
+                        }
+                    }.m;
                     return n;
                 }
 
@@ -1124,6 +1180,43 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// `count` rows, only those in view built, each the node `row`
+        /// makes (`make_row`) for its index; the selected one's index in the app's
+        /// `usize` field `bind`. `.onIndex(.open)` on activation,
+        /// `.onMove(.moved)` with `.reorder`.
+        pub fn list(ui: *Self, count: usize, comptime bind: Field, comptime make_row: fn (*const App, *Self, usize) Node) Of(.list) {
+            const n = Of(.list).make(ui);
+            n.any.count = count;
+            n.any.index = ui.ptr(usize, "list", bind);
+            n.any.row_fn = make_row;
+            return n;
+        }
+
+        /// A table of `columns` over `count` rows, only those in view
+        /// built, each cell the node `cell` makes for its row and
+        /// column; the selection in the app's `zui.widgets.Selection`
+        /// field `selection`, the sort (the app sorts) in its
+        /// `?zui.widgets.Sort` field `sort`.
+        pub fn table(ui: *Self, columns: []const w.Column, count: usize, comptime selection: Field, comptime sort: Field, comptime make_cell: fn (*const App, *Self, usize, usize) Node) Of(.table) {
+            const n = Of(.table).make(ui);
+            n.any.columns = ui.kept(columns);
+            n.any.count = count;
+            n.any.bound = ui.ptr(w.Selection, "table", selection);
+            n.any.bound2 = ui.ptr(?w.Sort, "table's sort", sort);
+            n.any.cell_fn = make_cell;
+            return n;
+        }
+
+        /// A tab strip without pages (a document's tabs): the chosen
+        /// one's index in the app's `usize` field `bind`; `.closable`
+        /// sends `.onIndex(.close_tab)`, `.reorder` `.onMove(.moved)`.
+        pub fn tabBar(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.tab_bar) {
+            const n = Of(.tab_bar).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.index = ui.ptr(usize, "tab bar", bind);
+            return n;
+        }
+
         /// A combobox: a text field editing the app's `std.ArrayList(u8)`
         /// field `bind` over a list of `options` filtered as one types.
         pub fn combobox(ui: *Self, label_: []const u8, options: []const []const u8, comptime bind: Field) Of(.combobox) {
@@ -1294,6 +1387,14 @@ pub fn Ui(comptime App: type) type {
                         .status_bar => {},
                         .preferences_group => st.content = try w.preferencesGroupContent(f, a.text, p.description, a.kids.items.len),
                         .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
+                        .list, .table => {
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
+                        .tab_bar => {
+                            st.height = .fixed(ch);
+                            if (p.width.kind == .fit) st.width = .grow;
+                        },
                         .combobox => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .multi_select => st.content = try w.multiSelectContent(f, @as(*std.ArrayList(std.ArrayList(u8)), @ptrCast(@alignCast(a.bound.?))).items),
                         .dropdown => st.content = try w.fixedContent(f, @round(200 * s), ch),
@@ -1414,6 +1515,17 @@ pub fn Ui(comptime App: type) type {
             return switch (a.kind) {
                 inline else => |k| Of(k).propsOf(a).key,
             };
+        }
+
+        /// `kid` alone laid out to fill `r` and built: a list's row, a
+        /// table's cell.
+        fn buildOne(ui: *Self, kid: *Any, path: u64, r: Rect) anyerror!void {
+            var l: layout.Layout = .init(ui.f.arena);
+            l.direction = ui.f.direction;
+            const top = try l.node(.none, .{ .dir = .row, .cross_align = .center, .width = .fixed(r.w), .height = .fixed(r.h) });
+            try ui.place(&l, kid, top, path, .{});
+            l.solve(r);
+            try ui.build(&l, kid);
         }
 
         /// A preferences group's row.
@@ -1693,6 +1805,43 @@ pub fn Ui(comptime App: type) type {
                             _ = try g.end();
                         },
                         .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
+                        .list => {
+                            const from = f.semantics.nodes.items.len;
+                            var lst = try w.beginList(f, @src(), r, a.count, a.index.?, optsOf(w.ListOptions, p, a.path));
+                            while (try lst.next()) |row_| {
+                                const node_ = a.row_fn.?(ui.app, ui, row_.index);
+                                if (ui.failed) |e| return e;
+                                try ui.buildOne(node_.any, childPath(a.path, keyOf(node_.any) orelse row_.index, .list, 0), row_.inner());
+                            }
+                            const res = try lst.end();
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
+                            if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .choose));
+                        },
+                        .table => {
+                            const from = f.semantics.nodes.items.len;
+                            var tbl = try w.beginTable(f, @src(), r, a.columns, a.count, @ptrCast(@alignCast(a.bound.?)), @ptrCast(@alignCast(a.bound2.?)), optsOf(w.TableOptions, p, a.path));
+                            while (try tbl.next()) |row_| for (0..a.columns.len) |c| {
+                                const at = try row_.cell(c);
+                                const node_ = a.cell_fn.?(ui.app, ui, row_.index, c);
+                                if (ui.failed) |e| return e;
+                                try ui.buildOne(node_.any, childPath(a.path, row_.index, .table, c), at);
+                            };
+                            const res = try tbl.end();
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (res.sorted) try ui.send(a.msgs[1], eventAt(f, from, .activate));
+                            if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
+                        },
+                        .tab_bar => {
+                            const from = f.semantics.nodes.items.len;
+                            var o = optsOf(w.TabsOptions, p, a.path);
+                            o.closable = p.closable;
+                            o.reorder = p.reorder;
+                            const res = try w.tabBar(f, @src(), r, a.labels, a.index.?, o);
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                            if (a.at_msg) |m| for (res.closed) |i| try ui.send(m(i), eventAt(f, from, .any));
+                            if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .any));
+                        },
                         .combobox => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
@@ -2953,4 +3102,99 @@ test "builder #864: a row outside a preferences group is an error" {
     var win: Headless = try .open(testing.allocator, 200, 200, 1);
     defer win.close();
     try testing.expectError(error.RowOutsideGroup, t.ui.run(testing.io, &win, &app, Lone.build));
+}
+
+/// #865: a list, a table and a tab bar, their rows' indexes in messages.
+const Rows_ = struct {
+    gpa: std.mem.Allocator,
+    names: [40][]const u8 = blk: {
+        var n: [40][]const u8 = undefined;
+        for (&n, 0..) |*x, i| x.* = std.fmt.comptimePrint("Row {d}", .{i});
+        break :blk n;
+    },
+    picked: usize = 0,
+    selection: w.Selection = .{},
+    sort: ?w.Sort = null,
+    tab: usize = 0,
+    tabs: [3][]const u8 = .{ "a.zig", "b.zig", "c.zig" },
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = union(enum) { open: usize, close_tab: usize, moved: Move, pick, sorted };
+    pub fn update(app: *Rows_, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Rows_) void {
+        app.log.deinit(app.gpa);
+    }
+    fn row(app: *const Rows_, ui: *Ui(Rows_), i: usize) Ui(Rows_).Node {
+        return ui.label(app.names[i]).node();
+    }
+    fn cell(app: *const Rows_, ui: *Ui(Rows_), i: usize, c: usize) Ui(Rows_).Node {
+        return ui.label(if (c == 0) app.names[i] else ui.fmt("{d}", .{i * 10})).node();
+    }
+    fn screen(app: *const Rows_, ui: *Ui(Rows_)) void {
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.tabBar(&app.tabs, .tab).set(.closable, true).set(.reorder, true).set(.label, "Files").onIndex(.close_tab).onMove(.moved),
+            ui.list(app.names.len, .picked, row).set(.label, "Names").set(.height, .fixed(120)).on(.change, .pick).onIndex(.open),
+            ui.table(&.{ .{ .label = "Name" }, .{ .label = "Size" } }, app.names.len, .selection, .sort, cell).set(.label, "Files").set(.height, .fixed(120)).on(.sort, .sorted),
+        });
+    }
+    fn build(app: *Rows_, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runRows(t: *t_ui.TestUi, app: *Rows_, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 480, 420, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Rows_.build);
+}
+
+test "builder #865: a list and a table build only the rows in view, each from the app's function" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rows_ = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRows(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    _ = try nodeIn(nodes, .label, "Row 0");
+    _ = try nodeIn(nodes, .label, "10");
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Row 39"));
+    _ = try nodeIn(nodes, .columnheader, "Size");
+    _ = try nodeIn(nodes, .tab, "b.zig");
+}
+
+test "builder #865: rows, tabs and headers send messages carrying their index" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rows_ = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRows(&t, &app, Nothing{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .label, "Row 2") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(2, app.picked);
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            press(win, .enter);
+        }
+    }{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Close a.zig") catch unreachable).bounds);
+        }
+    }{});
+    try runRows(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .columnheader, "Size") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualDeep(&[_]Rows_.Msg{ .pick, .{ .open = 2 }, .{ .close_tab = 0 }, .sorted }, app.log.items);
 }

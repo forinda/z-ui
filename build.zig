@@ -114,6 +114,7 @@ pub fn build(b: *std.Build) void {
         .{ "toggle_group_bind_type", "a toggle group binds an array or slice of bool; count is u32" },
         .{ "radio_no_bind", "a radio group binds a usize field; on is bool" },
         .{ "form_field_not_form", "a form field binds a zui.Form field; count is u32" },
+        .{ "index_on_button", "builder: a button sends no index" },
         .{ "date_bind_type", "a date field binds a ?time.calendar.PlainDate field; on is bool" },
         .{ "search_no_gpa", "a search field needs App.gpa, the allocator its text grows with" },
         .{ "no_gpa", "a text field needs App.gpa, the allocator its text grows with" },
