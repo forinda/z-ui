@@ -125,6 +125,8 @@ pub fn build(b: *std.Build) void {
         .{ "zon_missing_msg", "enum compile_errors.App.Msg has no member named 'nope'" },
         .{ "zon_bad_bind", "enum builder.screen.Bound(compile_errors.App,bool) has no member named 'count'" },
         .{ "zon_unfilled_slot", "builder: slot list has no function in show's slots" },
+        .{ "pdf_view_bind_type", "a PDF view binds a ?widgets.pdf_view.PdfView field; on is bool" },
+        .{ "zon_unknown_asset", "has no member named 'nope'" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();
@@ -216,8 +218,38 @@ pub fn build(b: *std.Build) void {
         }) });
         check_size.addArtifactArg(exe);
     }
+    // #881: an asset set from a folder of fixtures, used as an app would.
+    const fixtures = generateAssets(b, assetsTool(b), zui, b.path("src/ui/media/testdata/ico"));
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("test/assets/set.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "assets", .module = fixtures } },
+    }), .filters = test_filters })).step);
     // A filtered run is about some tests; the size check isn't one.
     if (test_filters.len == 0) test_step.dependOn(&check_size.step);
+
+    // #888: an app with no fonts set draws in the bundled sans; with
+    // `bundled_sans` off, nothing (warned once), the fonts not in it.
+    const check_fonts = b.addRunArtifact(b.addExecutable(.{ .name = "check-fonts", .root_module = b.createModule(.{
+        .root_source_file = b.path("test/fonts/check.zig"),
+        .target = b.graph.host,
+    }) }));
+    for ([_]bool{ true, false }) |with| {
+        const opts = b.addOptions();
+        opts.addOption(bool, "sans", with);
+        const exe = b.addExecutable(.{ .name = if (with) "fonts-with" else "fonts-without", .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fonts/app.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .imports = &.{ .{ .name = "zui", .module = zuiModule(b, target, .ReleaseSmall) }, .{ .name = "options", .module = opts.createModule() } },
+        }) });
+        const run_app = b.addRunArtifact(exe);
+        check_fonts.step.dependOn(&run_app.step);
+        check_fonts.addArtifactArg(exe);
+    }
+    if (test_filters.len == 0) test_step.dependOn(&check_fonts.step);
 
     const gen_icons_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_icons.zig"),
@@ -227,6 +259,12 @@ pub fn build(b: *std.Build) void {
     }), .filters = test_filters }));
     gen_icons_tests.setCwd(b.path("."));
     test_step.dependOn(&gen_icons_tests.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gen_assets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters })).step);
 }
 
 /// zui's module (src/ui/root.zig) for `target`, built with `optimize`.
@@ -324,6 +362,45 @@ pub fn iconSet(b: *std.Build, zui_dep: *std.Build.Dependency, source: IconSource
     return generateIcons(b, iconsTool(zui_dep.builder), zui_dep.module("zui"), source, false);
 }
 
+/// For an app's build.zig (#881): a folder of media files (images,
+/// animations, SVGs, PDFs) built into a module of `zui.media.Embedded`
+/// declarations, each a file's bytes and kind, named by its file name
+/// without the extension, `-` and `.` as `_`. Each file is checked as
+/// `zui.media.load` reads it at build time: one it doesn't know or
+/// refuses fails the build, naming it. Edits, additions and removals in
+/// the folder generate it again; only the files the app names end up in
+/// its binary (or all, registered by `zui.Assets.addEmbedded`).
+///
+///     const art = @import("z_ui").assetSet(b, zui_dep, b.path("assets"));
+///     exe.root_module.addImport("assets", art);
+///
+/// then `ui.assets.addEmbedded(@import("assets"))` and
+/// `f.asset("logo")`, or `@import("assets").logo.bytes`.
+pub fn assetSet(b: *std.Build, zui_dep: *std.Build.Dependency, dir: std.Build.LazyPath) *std.Build.Module {
+    return generateAssets(b, assetsTool(zui_dep.builder), zui_dep.module("zui"), dir);
+}
+
+fn assetsTool(b: *std.Build) *std.Build.Step.Compile {
+    const host_zui = b.createModule(.{ .root_source_file = b.path("src/ui/root.zig"), .target = b.graph.host });
+    host_zui.addOptions("build_options", buildOptions(b));
+    return b.addExecutable(.{ .name = "gen-assets", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/gen_assets.zig"),
+        .target = b.graph.host,
+        .imports = &.{.{ .name = "zui", .module = host_zui }},
+    }) });
+}
+
+fn generateAssets(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.Module, dir: std.Build.LazyPath) *std.Build.Module {
+    const run = b.addRunArtifact(tool);
+    run.addDirectoryArg(dir);
+    trackDir(b, run, dir, "");
+    const out = run.addOutputDirectoryArg("assets");
+    return b.createModule(.{
+        .root_source_file = out.path(b, "assets.zig"),
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    });
+}
+
 /// `quiet`: print only icons skipped, not the license.
 fn generateIcons(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.Module, source: IconSource, quiet: bool) *std.Build.Module {
     // What it prints (the set's license, icons skipped) shows in the
@@ -335,7 +412,7 @@ fn generateIcons(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.M
         .svg_dir => |p| {
             run.addArg("--svg-dir");
             run.addDirectoryArg(p);
-            trackSvgs(b, run, p);
+            trackDir(b, run, p, ".svg");
         },
     }
     return b.createModule(.{
@@ -349,8 +426,9 @@ fn generateIcons(b: *std.Build, tool: *std.Build.Step.Compile, zui: *std.Build.M
 /// takes them) is made an input, and the folder's entries a configure
 /// input, so an edit, a new file or a removed one generates again. A
 /// folder generated by another step can't be listed before it's made:
-/// that run always goes.
-fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) void {
+/// that run always goes. Only names ending in `suffix` (any, when
+/// empty), hidden files left out.
+fn trackDir(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath, suffix: []const u8) void {
     const io = b.graph.io;
     const root: std.Build.Cache.Path, const sub = switch (dir) {
         .src_path => |sp| .{ sp.owner.root, sp.sub_path },
@@ -374,7 +452,7 @@ fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) v
         run.has_side_effects = true;
         return;
     }) |e| {
-        if (e.kind == .file and std.mem.endsWith(u8, e.name, ".svg")) run.addFileInput(dir.path(b, e.name));
+        if (e.kind == .file and e.name[0] != '.' and std.mem.endsWith(u8, e.name, suffix)) run.addFileInput(dir.path(b, e.name));
     }
 }
 

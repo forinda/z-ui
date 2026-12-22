@@ -207,15 +207,18 @@ pub const Scroll = struct {
         s.y = std.math.clamp(s.y, 0, @max(0, b.content_h - b.view.h));
     }
 
-    /// Starts drawing the content: clips to `viewport`.
+    /// Starts drawing the content: clips to `viewport`, drawing and the
+    /// pointer (#831).
     pub fn begin(s: *const Scroll, f: *Ui.Frame, viewport: Rect) error{OutOfMemory}!void {
         _ = s;
         try f.draw(.{ .push_clip = viewport });
+        try f.pushInputClip(viewport);
     }
 
     /// Ends the content started by `begin`.
     pub fn end(s: *const Scroll, f: *Ui.Frame) error{OutOfMemory}!void {
         _ = s;
+        f.popInputClip();
         try f.draw(.pop_clip);
     }
 };
@@ -565,4 +568,64 @@ test "content billions of pixels tall still scrolls a notch at a time" {
     try frame(&ui, &s, bounds(100, 2e9), &.{.{ .pointer_enter = inside }});
     try frame(&ui, &s, bounds(100, 2e9), &.{wheel(1)});
     try testing.expectEqual(1_700_000_040, s.y);
+}
+
+/// #831: a header at y 0–20 over a scroll view's viewport (y 20–100),
+/// its content's button at `button` registered after the header.
+fn underHeader(ui: *Ui, button: Rect, events: []const Event) !struct { header: bool, button: bool } {
+    for (events) |e| ui.addEvent(e);
+    var f = try ui.begin(200, 200, 1);
+    const header = try f.interact(testId(10), .{ .x = 0, .y = 0, .w = 100, .h = 20 }, .{ .click = true });
+    const s: Scroll = .{};
+    try s.begin(&f, .{ .x = 0, .y = 20, .w = 100, .h = 80 });
+    const b = try f.interact(testId(11), button, .{ .click = true, .focus = true });
+    try s.end(&f);
+    // After `end`, regions aren't cut any more.
+    const after = try f.interact(testId(12), .{ .x = 0, .y = 150, .w = 10, .h = 10 }, .{ .click = true });
+    _ = after;
+    try f.end();
+    return .{ .header = header.clicked, .button = b.clicked };
+}
+
+fn clickAt(x: f32, y: f32) [3]Event {
+    const p: Event.Point = .{ .x = x, .y = y };
+    return .{ .{ .pointer_motion = p }, .{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } }, .{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } } };
+}
+
+test "#831: content scrolled under a fixed header doesn't take the header's click; half shown, it takes clicks on its shown half only" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const half: Rect = .{ .x = 0, .y = 5, .w = 100, .h = 30 }; // y 5–35: 5–20 under the header
+    _ = try underHeader(&ui, half, &.{});
+    var got = try underHeader(&ui, half, &clickAt(50, 10));
+    try testing.expect(got.header);
+    try testing.expect(!got.button);
+    got = try underHeader(&ui, half, &clickAt(50, 30));
+    try testing.expect(got.button);
+    // Wholly out of view: no click, wherever it was.
+    const gone: Rect = .{ .x = 0, .y = 120, .w = 100, .h = 20 };
+    _ = try underHeader(&ui, gone, &.{});
+    got = try underHeader(&ui, gone, &clickAt(50, 130));
+    try testing.expect(!got.button);
+}
+
+test "#831: a node half scrolled out keeps its bounds, its shown part cut to both views; a popup's nodes inside aren't cut" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(200, 200, 1);
+    const s: Scroll = .{};
+    try s.begin(&f, .{ .x = 0, .y = 20, .w = 100, .h = 80 });
+    try s.begin(&f, .{ .x = 50, .y = 0, .w = 100, .h = 200 });
+    const b: Rect = .{ .x = 0, .y = 0, .w = 100, .h = 40 };
+    try f.describe(.{ .id = testId(5), .role = .button, .label = "B", .bounds = b });
+    try f.pushLayer(.popup);
+    try f.describe(.{ .id = testId(6), .role = .menu, .label = "M", .bounds = b });
+    try f.popLayer();
+    try s.end(&f);
+    try s.end(&f);
+    const nodes = f.semantics.nodes.items;
+    try testing.expectEqual(b, nodes[0].bounds);
+    try testing.expectEqual(Rect{ .x = 50, .y = 20, .w = 50, .h = 20 }, nodes[0].shown.?);
+    try testing.expectEqual(null, nodes[1].shown);
+    try f.end();
 }

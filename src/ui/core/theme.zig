@@ -51,6 +51,11 @@ pub const Theme = struct {
     spacing: Spacing = .{},
     radii: Radii = .{},
     text_sizes: TextSizes = .{},
+    /// A control's height in logical pixels: buttons, fields, rows of
+    /// menus and lists (`widgets.controlHeight`). 0, the default, is the
+    /// body text's line and `spacing.sm` above and below (about 25 px,
+    /// compact); never shorter than that. GNOME's controls are 34 (#841).
+    control_height: f32 = 0,
     /// How code is colored, by what each token is (`Syntax`). The
     /// presets' colors are held to 4.5:1 on `colors.background` only.
     // ponytail: selected code keeps its colors, some under 4.5:1 on
@@ -649,6 +654,7 @@ pub const Theme = struct {
         if (s.radius) |r| scaleTo(&out.radii, "md", r, &.{ "sm", "md", "lg" });
         if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
         if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
+        if (s.control_height) |h| out.control_height = @max(0, h);
         return out;
     }
 
@@ -689,6 +695,8 @@ pub const Style = struct {
     /// (`text_sizes.body`) becomes this, the caption, code and title sizes
     /// scaled with it.
     text_size: ?f32 = null,
+    /// A control's height in logical pixels (`Theme.control_height`).
+    control_height: ?f32 = null,
 
     /// Whether `s` overrides nothing.
     pub fn isEmpty(s: Style) bool {

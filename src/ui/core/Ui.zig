@@ -147,6 +147,7 @@ pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
 pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
+pub const Assets = @import("Assets.zig");
 const Net = @import("../net/Net.zig");
 /// A request answered (`Frame.fetched`): its id and the response, or
 /// why none came.
@@ -284,6 +285,9 @@ waker: Waker,
 /// on `run`'s `Io` (set when null); answers in `Frame.fetched`. Their
 /// timeouts count on the frame clock. `deinit` ends those in flight.
 net: Net,
+/// Media by name, loaded once and shared across frames and windows
+/// (#880, `Frame.asset`).
+assets: Assets,
 /// Sign-ins from frames (`Frame.signIn`): their listeners run on `run`'s
 /// `Io`, their device polls through `net`; results in
 /// `Frame.signed_in`.
@@ -382,6 +386,11 @@ stats_hook: ?stats_.Hook = null,
 /// primary first, registered in `glyphs`. Set by the app; widgets draw
 /// no text without them.
 faces: []const Face = &.{},
+/// #888: zui's bundled sans, set up by `run` when the app set no
+/// `faces`; owned, freed by `deinit`.
+default_sans: ?*@import("../font/sans.zig").Sans = null,
+/// The missing fonts warned of (bundled sans off, no `faces`).
+warned_no_faces: bool = false,
 /// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
 clock_ms: i64 = 0,
 /// The wall clock frames are built at (`Frame.now`): a headless
@@ -833,6 +842,9 @@ pub const Frame = struct {
     /// The clips pushed (`push_clip`) and not yet popped, each cut to the
     /// ones before it in its layer: what's drawn now is cut to the last.
     clips: std.ArrayList(DrawList.Rect) = .empty,
+    /// #831: where input goes is cut to (`pushInputClip`, a scroll
+    /// view's viewport), each cut to the ones before it in its layer.
+    input_clips: std.ArrayList(InputClip) = .empty,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -1075,6 +1087,8 @@ pub const Frame = struct {
     /// Where fuzzy rankings are kept; null in frames built by hand, where
     /// `rank` ranks into the arena.
     ranks: ?*fuzzy.Ranks = null,
+    /// `Ui.assets` (#880).
+    assets: ?*Assets = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
     /// the topmost scroll region under the pointer; for a left press,
     /// the widget pressed (so an app can take presses in order with keys
@@ -1211,6 +1225,52 @@ pub const Frame = struct {
             },
             else => {},
         }
+    }
+
+    /// From here until `popInputClip`, widgets take the pointer only
+    /// inside `r` (and the input clips around it): a scroll view's
+    /// viewport, so what's scrolled under a fixed header or out of sight
+    /// takes no click, and a screen reader's hit test finds only what's
+    /// shown (`Node.shown`). Keys and Tab still reach a widget scrolled
+    /// out: a scroll view brings it into view where it does so itself
+    /// (the About dialog's pages).
+    ///
+    /// The cut is made at `popInputClip`, so a widget between them still
+    /// sees its own whole region (a scroll view bringing the focused
+    /// control into view reads it).
+    pub fn pushInputClip(f: *Frame, r: DrawList.Rect) error{OutOfMemory}!void {
+        try f.input_clips.append(f.arena, .{
+            .rect = r,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .nodes_from = f.semantics.nodes.items.len,
+            .layer = f.currentLayer(),
+        });
+    }
+
+    /// Ends what `pushInputClip` began: the regions added since cut to
+    /// it (wholly outside: empty, a Tab stop still, no pointer), and the
+    /// nodes described since in its layer given their shown part
+    /// (`Node.shown`; a popup's nodes, in a layer of their own, aren't).
+    pub fn popInputClip(f: *Frame) void {
+        const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].input_clips_from else 0;
+        if (f.input_clips.items.len <= from) return;
+        const c = f.input_clips.pop().?;
+        if (f.input) |in| for (in.next.items[@min(c.regions_from, in.next.items.len)..]) |*r| {
+            r.rect = cut(c.rect, r.rect);
+        };
+        for (f.semantics.nodes.items[@min(c.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
+            if (n.layer == c.layer) n.shown = cut(c.rect, n.shown orelse n.bounds);
+        }
+    }
+
+    /// A `pushInputClip` not popped yet.
+    pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// The `Node.layer` a node described now is given.
+    fn currentLayer(f: *const Frame) u32 {
+        if (f.open_layers.items.len == 0) return 0;
+        const at = f.open_layers.items[f.open_layers.items.len - 1].index;
+        return @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
     }
 
     /// What's drawn now is cut to; null when nothing is (a layer starts
@@ -1692,10 +1752,7 @@ pub const Frame = struct {
             };
         }
         // Layers are painted by z, then in the order pushed (`end`).
-        if (f.open_layers.items.len > 0) {
-            const at = f.open_layers.items[f.open_layers.items.len - 1].index;
-            f.semantics.nodes.items[i].layer = @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
-        }
+        f.semantics.nodes.items[i].layer = f.currentLayer();
         return i;
     }
 
@@ -1722,6 +1779,7 @@ pub const Frame = struct {
             .outer = f.list,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
             .clips_from = f.clips.items.len,
+            .input_clips_from = f.input_clips.items.len,
         });
         f.list = .{};
     }
@@ -1733,6 +1791,7 @@ pub const Frame = struct {
         layer.list = f.list;
         f.list = open.outer;
         f.clips.shrinkRetainingCapacity(open.clips_from);
+        f.input_clips.shrinkRetainingCapacity(open.input_clips_from);
         if (f.input) |in| {
             layer.regions = try f.arena.dupe(routing.Region, in.next.items[open.regions_from..]);
             in.next.shrinkRetainingCapacity(open.regions_from);
@@ -1988,6 +2047,13 @@ pub const Frame = struct {
     /// changes, so a palette of thousands of items doesn't rank again
     /// while it sits open (its labels are still hashed). Valid until the
     /// next frame.
+    /// Asset `name` (`Ui.assets`, #880): `loading` (a frame is built
+    /// when it lands), `ready` (valid until the frame ends) or `failed`.
+    pub fn asset(f: *Frame, name: []const u8) Assets.Asset {
+        const a = f.assets orelse return .{ .failed = error.UnknownAsset };
+        return a.get(name, f.serial, @intCast(@max(0, f.time_ms)));
+    }
+
     pub fn rank(f: *Frame, owner: Id, query: []const u8, count: usize, ctx: anytype) error{OutOfMemory}![]const usize {
         if (f.ranks) |r| return r.get(@backingInt(f.window_id), @backingInt(owner), query, count, ctx);
         return fuzzy.rank(f.arena, query, count, ctx);
@@ -2214,7 +2280,34 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+}
+
+/// What an app's root file may set as `pub const zui_options`, read
+/// at compile time as `std_options` is (#888).
+pub const Options = struct {
+    /// zui's bundled sans (Inter, about 1.2 MB) as the widget font of a
+    /// `Ui` whose app set no `faces`. Off, the fonts aren't in the
+    /// binary, and a frame drawing text with no faces logs it once.
+    bundled_sans: bool = true,
+};
+
+/// The app's `zui_options`, else the defaults.
+pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @import("root").zui_options else .{};
+
+/// #888: zui's bundled sans as `faces` when the app set none, set up
+/// once and owned by the `Ui`; nothing when it set its own.
+fn defaultFaces(ui: *Ui) !void {
+    if (ui.faces.len > 0 or ui.default_sans != null) return;
+    if (comptime !app_options.bundled_sans) {
+        if (!ui.warned_no_faces) log.warn("no fonts: text draws nothing; set ui.faces (zui.fonts.Sans, or fonts from zui.font.discovery)", .{});
+        ui.warned_no_faces = true;
+        return;
+    }
+    const s = try ui.gpa.create(@import("../font/sans.zig").Sans);
+    errdefer ui.gpa.destroy(s);
+    try s.init(ui);
+    ui.default_sans = s;
 }
 
 /// Builds a frame `width` × `height` at `scale` for `window` with
@@ -2665,10 +2758,12 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
     ui.sign_in.deinit();
     ui.net.deinit();
+    ui.assets.deinit();
     ui.windows.deinit();
     if (ui.desktop) |*d| d.deinit();
     ui.waker.deinit();
@@ -2759,6 +2854,7 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// which closes them.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
+    try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasDecl(W, "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
@@ -2781,9 +2877,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const run_sign_in = ui.sign_in.io == null;
     if (run_sign_in) ui.sign_in.io = io;
     ui.sign_in.waker = &ui.waker;
+    const run_assets = ui.assets.io == null;
+    if (run_assets) ui.assets.io = io;
+    ui.assets.waker = &ui.waker;
     defer {
         if (run_sign_in) ui.sign_in.release(&ui.net); // its requests through `net`: first
         if (run_net) ui.net.release();
+        if (run_assets) ui.assets.release();
     }
 
     defer if (run_io) if (ui.render_threads.io) |r| if (r.userdata == io.userdata and r.vtable == io.vtable) {
@@ -2841,6 +2941,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // Sign-ins: deadlines, device polls (their answers just taken).
         _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
+        // Assets that landed: any window may draw them (#880). A stepped
+        // clock waits for what started, so it lands in this turn.
+        if (!@hasField(W, "wake_fd")) ui.assets.settle();
+        if (ui.assets.poll()) {
+            main.touch();
+            ui.markOthers(null);
+        }
         if (ui.net.progressed(ui.clock_ms)) {
             // Any window may show it.
             main.touch();
@@ -3034,7 +3141,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // or no eventfd could be made) looks again soon while requests
             // run, or an answer came after this turn looked.
             const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
-            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -3587,6 +3694,7 @@ const OpenLayer = struct {
     outer: DrawList,
     regions_from: usize,
     clips_from: usize,
+    input_clips_from: usize,
 };
 
 /// The part of `b` inside `a` (empty, at `b`'s corner, when none is).
@@ -4016,6 +4124,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
         .ranks = &ui.ranks,
+        .assets = &ui.assets,
         .targets = targets,
         .faces = ui.faces,
         .window_id = ui.building,
@@ -9556,4 +9665,41 @@ test "#747: the app's text source goes to screen readers with every window's vie
     try testing.expectEqual(@as(*anyopaque, &ctx), v.source.?.ctx);
     try testing.expectEqual(1, v.others.len);
     try testing.expectEqual(@as(*anyopaque, &ctx), v.others[0].source.?.ctx);
+}
+
+test "#888: an app that sets no fonts draws its text in zui's bundled sans" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 200, 100, 1);
+    defer w.close();
+    const App = struct {
+        glyphs: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            try @import("../widgets/widgets.zig").label(f, .{ .x = 0, .y = 0, .w = 200, .h = 40 }, "Hello", .{});
+            app.glyphs = 0;
+            for (f.list.commands.items) |c| if (c == .glyph) {
+                app.glyphs += 1;
+            };
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(5, app.glyphs);
+}
+
+test "#888: fonts the app set are used, and the bundled sans never parsed" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var mono = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").mono);
+    var faces = [_]Face{.{ .font = &mono, .id = try ui.glyphs.addFont(mono) }};
+    ui.faces = &faces;
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 200, 100, 1);
+    defer w.close();
+    const App = struct {
+        fn build(_: *@This(), _: *Frame) !void {}
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(ui.default_sans == null);
+    try testing.expectEqual(&faces[0], &ui.faces[0]);
 }

@@ -104,6 +104,8 @@ pub const IconOptions = icon_mod.Options;
 
 pub const image = image_mod.image;
 pub const ImageOptions = image_mod.Options;
+/// Where an image goes in a rect by its fit (#882).
+pub const fitImage = image_mod.fitted;
 pub const imageView = @import("image_view.zig").imageView;
 pub const ImageViewOptions = @import("image_view.zig").Options;
 pub const ImageSource = @import("image_view.zig").Source;
@@ -146,6 +148,7 @@ pub const textInputSelectAll = text_input_mod.selectAll;
 pub const numberField = number_mod.numberField;
 pub const NumberOptions = number_mod.Options;
 pub const toasts = toast_mod.toasts;
+pub const toastsIn = toast_mod.toastsIn;
 pub const Toasts = toast_mod.Toasts;
 pub const ToastOptions = toast_mod.ShowOptions;
 

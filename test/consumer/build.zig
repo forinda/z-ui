@@ -44,6 +44,18 @@ pub fn build(b: *std.Build) void {
     }) });
     b.step("icons", "Test the app's own icons").dependOn(&b.addRunArtifact(icons_test).step);
 
+    // The app's own pictures, as the media guide gives them: a folder of
+    // media files into a module of `zui.media.Embedded`s (check.sh
+    // writes assets/ and assets_test.zig).
+    const art = @import("z_ui").assetSet(b, zui_dep, b.path("assets"));
+    const assets_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("assets_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "assets", .module = art } },
+    }) });
+    b.step("assets", "Test the app's own pictures").dependOn(&b.addRunArtifact(assets_test).step);
+
     // A golden screenshot test, as the testing guide gives it
     // (`zui.testing.golden`; check.sh writes golden_test.zig): run in the
     // project's folder, where its goldens are, and every time (the

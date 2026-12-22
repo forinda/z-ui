@@ -158,6 +158,9 @@ pub fn Screen(comptime App: type) type {
         spin_row: Node(App, .spin_row, This),
         button_row: Node(App, .button_row, This),
         tab_bar: Node(App, .tab_bar, This),
+        picture: Node(App, .picture, This),
+        image_view: Node(App, .image_view, This),
+        pdf_view: Node(App, .pdf_view, This),
         /// Filled by the app's function of that name (`App.Slot`).
         slot: SlotOf(App),
     };
@@ -172,6 +175,8 @@ const Spec = struct {
     /// A binding that may be left out (a check showing `.checked`).
     optional: bool = false,
     icon: bool = false,
+    /// An asset by name (#882): `App.assets`' when it has them.
+    asset: bool = false,
     children: bool = false,
 };
 
@@ -205,6 +210,8 @@ fn spec(comptime k: Kind) Spec {
         .time_field => .{ .bind = Time },
         .color_button, .color_picker => .{ .bind = Color },
         .progress, .progress_ring, .spinner, .separator, .status_bar => .{},
+        .picture, .image_view => .{ .asset = true },
+        .pdf_view => .{ .asset = true, .bind = ?@import("../widgets/widgets.zig").PdfView },
         else => @compileError("builder: no file holds a " ++ @tagName(k)),
     };
 }
@@ -238,6 +245,32 @@ pub fn Icons(comptime App: type) type {
         for (&values, 0..) |*v, i| v.* = i;
         return @Enum(I, .exhaustive, &names, &values);
     }
+}
+
+/// An asset a file names (#882): one of `App.assets`' `zui.media.Embedded`
+/// declarations (a set `assetSet` made, registered by `addEmbedded`)
+/// when App has them, so a name it lacks doesn't compile; else any name.
+pub fn AssetName(comptime App: type) type {
+    comptime {
+        if (!@hasDecl(App, "assets")) return []const u8;
+        const Embedded = @import("../media/load.zig").Embedded;
+        var names: []const [:0]const u8 = &.{};
+        for (std.meta.declarations(App.assets)) |d| {
+            if (@TypeOf(@field(App.assets, d)) == Embedded) names = names ++ .{d};
+        }
+        if (names.len == 0) return []const u8;
+        const I = std.math.IntFittingRange(0, names.len - 1);
+        var values: [names.len]I = undefined;
+        for (&values, 0..) |*v, i| v.* = i;
+        return @Enum(I, .exhaustive, names, &values);
+    }
+}
+
+fn assetName(comptime App: type, a: AssetName(App)) []const u8 {
+    if (AssetName(App) == []const u8) return a;
+    return switch (a) {
+        inline else => |t| @field(App.assets, @tagName(t)).name,
+    };
 }
 
 fn iconOf(comptime App: type, i: Icons(App)) @import("../icons/icons.zig").Icon {
@@ -298,6 +331,11 @@ fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
             types = types ++ .{Icons(App)};
             attrs = attrs ++ .{none};
         }
+        if (sp.asset) {
+            names = names ++ .{"asset"};
+            types = types ++ .{AssetName(App)};
+            attrs = attrs ++ .{none};
+        }
         if (sp.text) |t| {
             names = names ++ .{t};
             types = types ++ .{[]const u8};
@@ -354,7 +392,7 @@ fn valuePtr(comptime T: type, comptime v: T) *const anyopaque {
 /// Props a file doesn't hold: a style (a theme's work, and more types
 /// than std.zon's checks take), a label's highlight spans, a tab's icons.
 fn left_out(comptime name: []const u8) bool {
-    for ([_][]const u8{ "highlight", "icons", "spans", "shortcuts", "at", "pixels", "badge", "suffix", "icon", "actions", "select", "folds", "swatches", "min", "max", "today", "names", "spin" }) |o| if (std.mem.eql(u8, name, o)) return true;
+    for ([_][]const u8{ "highlight", "icons", "spans", "shortcuts", "at", "pixels", "badge", "suffix", "icon", "actions", "select", "folds", "swatches", "min", "max", "today", "names", "spin", "asset", "media", "fallback" }) |o| if (std.mem.eql(u8, name, o)) return true;
     return false;
 }
 
@@ -455,7 +493,7 @@ fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytyp
             };
             const info = @typeInfo(Props(k)).@"struct";
             inline for (info.field_names) |name| {
-                if (comptime @hasField(@TypeOf(fp), name)) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
+                if (comptime @hasField(@TypeOf(fp), name) and !std.mem.eql(u8, name, "asset")) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
             }
             if (comptime @hasDecl(App, "Msg")) inline for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
                 if (@field(fp, "on_" ++ e)) |m| node = node.on(@field(builder.Event(k), e), m);
@@ -518,6 +556,9 @@ fn makeKind(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, fp: anyt
         .spinner => ui.spinner(),
         .separator => ui.separator(),
         .status_bar => ui.statusBar(),
+        .picture => ui.picture(assetName(App, fp.asset)),
+        .image_view => ui.imageView(assetName(App, fp.asset)),
+        .pdf_view => ui.pdfView(assetName(App, fp.asset), b),
         else => comptime unreachable,
     };
 }
@@ -1131,4 +1172,80 @@ test "#858 review: a slider's bounds are held in a file; a status bar keeps its 
     try testing.expectEqual(Size{ .fixed = 24 }, kids[1].status_bar.height);
     // Out-of-range bounds are refused as other numbers are.
     try testing.expectError(error.Malformed, load(More, testing.allocator, ".{ .slider = .{ .text = \"V\", .bind = .vol, .min = 1e300 } }", null));
+}
+
+test "#882 review: a file's slider bounds reach the slider drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var l = try load(More, testing.allocator, ".{ .slider = .{ .text = \"Volume\", .bind = .vol, .min = 0, .max = 1 } }", null);
+    defer l.deinit();
+    var app: More = .{};
+    defer app.deinit();
+    var f = try t.frame(300, 100, 1);
+    try show(&f, &app, l.screen, .{});
+    const n = for (f.semantics.nodes.items) |n| {
+        if (n.role == .slider) break n;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(1, n.range.?.max);
+    try f.end();
+}
+
+/// #882: pictures by asset name, checked against `App.assets`.
+const Pictured = struct {
+    gpa: std.mem.Allocator = testing.allocator,
+    doc: ?@import("../widgets/widgets.zig").PdfView = null,
+    // ponytail: std.zon can't parse an App with no bool field (a check's
+    // empty enum of bindings); one here until `Bound` makes that void.
+    shown: bool = false,
+    pub const assets = struct {
+        pub const logo: @import("../media/load.zig").Embedded = .{ .name = "logo", .kind = .png, .bytes = @embedFile("../media/testdata/bmp/bgr24.png") };
+        pub const report: @import("../media/load.zig").Embedded = .{ .name = "report", .kind = .pdf, .bytes = @embedFile("../media/testdata/pdf/aes128.pdf") };
+    };
+    const Ui = builder.Ui(Pictured);
+    fn chain(_: *const Pictured, ui: *Ui) void {
+        _ = ui.root().set(.gap, .sm).mount(.{
+            ui.picture("logo").set(.label, "Logo").set(.fit, .cover),
+            ui.imageView("logo").set(.label, "Zoom").set(.height, .fixed(80)),
+            ui.pdfView("report", .doc).set(.label, "Report").set(.height, .fixed(120)),
+        });
+    }
+};
+
+const pictured_bytes =
+    \\.{ .column = .{ .gap = .sm, .children = .{
+    \\    .{ .picture = .{ .fit = .cover, .label = "Logo", .asset = .logo } },
+    \\    .{ .image_view = .{ .height = .{ .fixed = 80 }, .label = "Zoom", .asset = .logo } },
+    \\    .{ .pdf_view = .{ .height = .{ .fixed = 120 }, .label = "Report", .asset = .report, .bind = .doc } },
+    \\} } }
+;
+
+test "#882: a file's pictures by asset name draw what the chain draws; load and write round trip" {
+    var l = try load(Pictured, testing.allocator, pictured_bytes, null);
+    defer l.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(l.screen, &out.writer);
+    var again = try load(Pictured, testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqualDeep(l.screen, again.screen);
+
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.ui.assets.addEmbedded(Pictured.assets);
+    var trees: [2][]u8 = undefined;
+    for (0..2) |i| {
+        var app: Pictured = .{};
+        defer if (app.doc) |*d| d.deinit();
+        var f = try t.frame(400, 320, 1);
+        if (i == 0) try builder.render(&f, &app, Pictured.chain) else try show(&f, &app, l.screen, .{});
+        var tree: std.Io.Writer.Allocating = .init(testing.allocator);
+        try semantics.write(f.semantics.nodes.items, &tree.writer);
+        trees[i] = try tree.toOwnedSlice();
+        try f.end();
+    }
+    defer for (trees) |x| testing.allocator.free(x);
+    try testing.expectEqualStrings(trees[0], trees[1]);
+    try testing.expect(std.mem.indexOf(u8, trees[1], "Report") != null);
 }

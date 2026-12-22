@@ -232,8 +232,6 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "form", null);
     defer window.close();
@@ -265,8 +263,6 @@ test "form: labels fit their column, fields take the rest, the buttons span both
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
 
@@ -396,8 +392,6 @@ test "form: Country is a combobox filtering as it's typed; Down and Enter pick, 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 640, 520, 1);
@@ -426,8 +420,6 @@ test "form: Username is checked with the server once left: a taken one says so, 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
     var w: zui.headless.Window = try .open(gpa, 640, 560, 1);
@@ -468,8 +460,6 @@ test "form: at 400 px a link's field and its Remove button fit inside the window
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
     try app.addLink();

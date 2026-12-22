@@ -61,6 +61,51 @@ test "the app's own icon and a bundled one" {
 }
 ZIG
 zig build icons --summary all
+# The app's own pictures (build.zig's `assetSet`), from a folder of media
+# files; a commit from before them has no `assets` step.
+if grep -q 'b.step("assets"' build.zig; then
+    mkdir assets
+    git -C "$root" show "$rev:src/ui/media/testdata/ico/bmp16.png" >assets/logo.png
+    cat >assets_test.zig <<'ZIG'
+const std = @import("std");
+const zui = @import("zui");
+const App = struct {
+    fn build(_: *App, f: *zui.Ui.Frame) !void {
+        switch (f.asset("logo")) {
+            .ready => |m| {
+                const img = m.value.image;
+                try zui.widgets.image(f, .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, .{});
+            },
+            .loading => {},
+            .failed => |err| return err,
+        }
+    }
+};
+test "the app's own picture, built in and shown" {
+    try std.testing.expectEqual(zui.media.Kind.png, @import("assets").logo.kind);
+    var ui = zui.Ui.init(std.testing.allocator);
+    defer ui.deinit();
+    try ui.assets.addEmbedded(@import("assets"));
+    var w: zui.headless.Window = try .open(std.testing.allocator, 32, 16, 1);
+    defer w.close();
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    const bg = w.bitmap().get(31, 8);
+    var drawn: usize = 0;
+    for (0..16) |y| for (0..16) |x| {
+        if (w.bitmap().get(@intCast(x), @intCast(y)) != bg) drawn += 1;
+    };
+    try std.testing.expect(drawn > 0);
+}
+ZIG
+    zig build assets --summary all
+    # A file the loader refuses fails the build, naming it.
+    printf 'not a picture' >assets/notes.png
+    if zig build assets >assets.log 2>&1; then echo "a bad asset built" >&2; exit 1; fi
+    grep -q 'notes.png' assets.log || { cat assets.log >&2; echo "the build didn't name the bad asset" >&2; exit 1; }
+    rm assets/notes.png
+fi
 # A golden screenshot test (`zui.testing.golden`): hello's window drawn
 # headless, written by the first run as a reviewer would accept it, then
 # matched exactly by the second.

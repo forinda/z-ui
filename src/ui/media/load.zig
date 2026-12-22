@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: MIT
+
+//! One call for any file zui's decoders read (#879): `sniff` tells the
+//! format from the bytes' signature, never from a file name, and `load`
+//! decodes it into a `Media`: pixels (PNG, JPEG, BMP, ICO and CUR, a
+//! still GIF or WebP), frames (an animated GIF or WebP), vector paths
+//! (SVG) or a document (PDF). One `Options` budget goes to every decoder.
+//!
+//! Signatures: PNG (RFC 2083 §3.1), JPEG's SOI marker (ITU T.81 B.1.1.2),
+//! GIF87a/GIF89a, RIFF....WEBP (RFC 9649 §2.4), BMP's "BM", ICO and CUR's
+//! reserved 0 and type 1 or 2, PDF's `%PDF-` within its first 1024 bytes
+//! (ISO 32000-1 §7.5.2; readers allow junk before it), and an SVG's
+//! `<svg` root after a byte order mark, an XML declaration, comments,
+//! processing instructions and a doctype.
+
+const std = @import("std");
+const png = @import("png.zig");
+const jpeg = @import("jpeg.zig");
+const gif = @import("gif.zig");
+const webp = @import("webp.zig");
+const bmp = @import("bmp.zig");
+const ico = @import("ico.zig");
+const svg = @import("svg.zig");
+const pdf = @import("pdf/pdf.zig");
+const Animation = @import("animation.zig").Animation;
+
+/// A format `sniff` tells and `load` reads.
+pub const Kind = enum { png, jpeg, gif, webp, bmp, ico, svg, pdf };
+
+/// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
+pub const Image = png.Image;
+
+/// What `load` gives back.
+pub const Error = error{
+    /// No format `sniff` knows.
+    Unsupported,
+    /// The format its signature says, broken (or a signature that lies).
+    Malformed,
+    /// Over `Options`' budget.
+    TooLarge,
+} || std.mem.Allocator.Error;
+
+/// How much `load` takes on: one budget for every decoder.
+/// A file built into an app (`assetSet` in zui's build.zig, #881): its
+/// name in the set, its kind as sniffed at build time and its bytes.
+pub const Embedded = struct {
+    name: []const u8,
+    kind: Kind,
+    bytes: []const u8,
+};
+
+pub const Options = struct {
+    /// The most pixels an image or an animation's canvas may have; an
+    /// animation's frames and working copies together twice that (each
+    /// 4 bytes).
+    max_pixels: u64 = 1 << 26,
+    /// The most bytes taken in.
+    max_bytes: u64 = 256 << 20,
+    /// The most a PDF keeps decoded: its cross-references, object
+    /// streams and fonts (`pdf.File.Options.max_kept`).
+    max_kept: u64 = 256 << 20,
+    /// An ICO or CUR's entry nearest this size (pixels); 0: the largest.
+    icon_size: u32 = 0,
+    /// A PDF keeps the caller's bytes, which must then outlive the
+    /// `Media`; off, it keeps a copy of its own.
+    borrow: bool = false,
+    /// SVG's own budgets, its `currentColor` and fonts for its text.
+    svg: svg.Options = .{},
+};
+
+/// A decoded file. Free it with `deinit`.
+pub const Media = struct {
+    /// The format it was read as.
+    kind: Kind,
+    value: Value,
+    /// Which load this is (`zui.Assets` numbers each it lands, from 1;
+    /// 0 for media loaded otherwise): a reload into the same place has
+    /// another, so what was made for the last (a PDF view's pages) can
+    /// tell.
+    id: u64 = 0,
+
+    pub const Value = union(enum) {
+        /// A still picture.
+        image: Image,
+        /// Frames with delays (an animated GIF or WebP).
+        animation: Animation,
+        /// Vector paths, sharp at any size (SVG).
+        vector: svg.Document,
+        /// Pages (PDF), its bytes kept as `Options.borrow` says.
+        document: pdf.Document,
+    };
+
+    /// Width and height: an image's or animation's in pixels, an SVG's
+    /// as it asks, a PDF's first page in points (0 × 0 with no pages).
+    pub const Size = struct { w: f32, h: f32 };
+
+    pub fn size(m: *const Media) Size {
+        return switch (m.value) {
+            .image => |i| .{ .w = @floatFromInt(i.width), .h = @floatFromInt(i.height) },
+            .animation => |a| .{ .w = @floatFromInt(a.width), .h = @floatFromInt(a.height) },
+            .vector => |v| .{ .w = v.width, .h = v.height },
+            .document => |*d| if (d.pageCount() == 0) .{ .w = 0, .h = 0 } else blk: {
+                const p = d.pageSize(0);
+                break :blk .{ .w = p.w, .h = p.h };
+            },
+        };
+    }
+
+    /// Frees what it holds; `gpa` is the allocator `load` was given.
+    pub fn deinit(m: *Media, gpa: std.mem.Allocator) void {
+        switch (m.value) {
+            .image => |i| i.deinit(gpa),
+            .animation => |a| a.deinit(gpa),
+            .vector => |*v| v.deinit(),
+            .document => |*d| d.deinit(),
+        }
+        m.* = undefined;
+    }
+};
+
+/// The format `bytes` are in, by their signature; null: none known.
+pub fn sniff(bytes: []const u8) ?Kind {
+    const starts = std.mem.startsWith;
+    if (starts(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
+    if (starts(u8, bytes, "\xFF\xD8\xFF")) return .jpeg;
+    if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
+    if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
+    if (starts(u8, bytes, "BM")) return .bmp;
+    // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
+    if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
+    if (svgRoot(bytes)) return .svg;
+    // Last: the loosest match (readers allow junk before the header).
+    if (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) return .pdf;
+    return null;
+}
+
+/// Whether the first element is `<svg`: past a byte order mark, white
+/// space, an XML declaration, processing instructions, comments and a
+/// doctype (its internal subset's brackets matched), within 4 KiB; the
+/// root named `svg` or `prefix:svg` (SVG 2 §5.1).
+// ponytail: brackets and `>` inside a doctype's quoted literals, and a
+// prolog past 4 KiB, read as no SVG (never as another format).
+fn svgRoot(bytes: []const u8) bool {
+    const head = bytes[0..@min(bytes.len, 4096)];
+    var i: usize = if (std.mem.startsWith(u8, head, "\xEF\xBB\xBF")) 3 else 0;
+    while (true) {
+        while (i < head.len and std.ascii.isWhitespace(head[i])) i += 1;
+        const rest = head[i..];
+        if (std.mem.startsWith(u8, rest, "<?")) {
+            i += 2 + (std.mem.indexOf(u8, rest[2..], "?>") orelse return false) + 2;
+        } else if (std.mem.startsWith(u8, rest, "<!--")) {
+            i += 4 + (std.mem.indexOf(u8, rest[4..], "-->") orelse return false) + 3;
+        } else if (std.mem.startsWith(u8, rest, "<!DOCTYPE")) {
+            var depth: usize = 0;
+            var k: usize = 9;
+            while (k < rest.len) : (k += 1) switch (rest[k]) {
+                '[' => depth += 1,
+                ']' => depth -|= 1,
+                '>' => if (depth == 0) break,
+                else => {},
+            };
+            if (k >= rest.len) return false;
+            i += k + 1;
+        } else {
+            if (rest.len < 2 or rest[0] != '<') return false;
+            var end: usize = 1;
+            while (end < rest.len and !(std.ascii.isWhitespace(rest[end]) or rest[end] == '>' or rest[end] == '/')) end += 1;
+            if (end == rest.len) return false; // the name not ended
+            const name = rest[1..end];
+            return std.mem.eql(u8, name, "svg") or (std.mem.endsWith(u8, name, ":svg") and name.len > 4);
+        }
+    }
+}
+
+/// Decodes `bytes` as the format `sniff` says. Nothing is borrowed after
+/// it returns, but a PDF's bytes with `Options.borrow`.
+pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Media {
+    const kind = sniff(bytes) orelse return error.Unsupported;
+    if (bytes.len > opts.max_bytes) return error.TooLarge;
+    const total = opts.max_pixels *| 2;
+    const value: Media.Value = switch (kind) {
+        .png => .{ .image = try png.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .jpeg => .{ .image = try jpeg.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .bmp => .{ .image = try bmp.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        // ponytail: a cursor's hotspot isn't kept; `ico.decode` has it.
+        .ico => .{ .image = (try ico.decode(gpa, bytes, .{ .size = opts.icon_size, .max_pixels = opts.max_pixels })).image },
+        .gif => stillOrAnimated(gpa, try gif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
+        .webp => stillOrAnimated(gpa, try webp.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
+        .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
+        .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
+    };
+    return .{ .kind = kind, .value = value };
+}
+
+/// One frame is an image, its delay dropped; more an animation.
+fn stillOrAnimated(gpa: std.mem.Allocator, a: Animation) Media.Value {
+    if (a.frames.len != 1) return .{ .animation = a };
+    const pixels = a.frames[0].pixels;
+    gpa.free(a.frames);
+    return .{ .image = .{ .width = a.width, .height = a.height, .pixels = pixels } };
+}
+
+fn openPdf(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
+    const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+    errdefer if (!opts.borrow) gpa.free(kept);
+    var doc = pdf.Document.open(gpa, kept, .{ .file = .{ .max_kept = @intCast(@min(opts.max_kept, std.math.maxInt(usize))) } }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.TooLarge,
+        error.Encrypted, error.Unsupported => error.Unsupported,
+        else => error.Malformed,
+    };
+    if (!opts.borrow) doc.owned = kept;
+    return doc;
+}
+
+const testing = std.testing;
+
+const fixtures = struct {
+    const png_file = @embedFile("testdata/bmp/bgr24.png");
+    const jpeg_file = @embedFile("testdata/jpeg/g420.jpg");
+    const gif_file = @embedFile("testdata/gif/anim.gif");
+    const webp_still = @embedFile("testdata/webp/grad.webp");
+    const webp_anim = @embedFile("testdata/webp/anim.webp");
+    const bmp_file = @embedFile("testdata/bmp/bgr24.bmp");
+    const ico_file = @embedFile("testdata/ico/png.ico");
+    const pdf_file = @embedFile("testdata/pdf/aes128.pdf");
+    const svg_file =
+        "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
+        "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\"/></svg>";
+};
+
+test "#879: sniff tells each format by its signature, and nothing else" {
+    try testing.expectEqual(Kind.png, sniff(fixtures.png_file).?);
+    try testing.expectEqual(Kind.jpeg, sniff(fixtures.jpeg_file).?);
+    try testing.expectEqual(Kind.gif, sniff(fixtures.gif_file).?);
+    try testing.expectEqual(Kind.webp, sniff(fixtures.webp_still).?);
+    try testing.expectEqual(Kind.bmp, sniff(fixtures.bmp_file).?);
+    try testing.expectEqual(Kind.ico, sniff(fixtures.ico_file).?);
+    try testing.expectEqual(Kind.pdf, sniff(fixtures.pdf_file).?);
+    try testing.expectEqual(Kind.svg, sniff(fixtures.svg_file).?);
+    try testing.expectEqual(Kind.svg, sniff("<svg/>").?);
+    try testing.expectEqual(Kind.pdf, sniff("junk\n%PDF-1.4\n").?);
+    try testing.expectEqual(Kind.ico, sniff(&.{ 0, 0, 2, 0, 1, 0 }).?); // a CUR
+    // Not one: text, an svg not at the root, a longer name, an open
+    // comment, another RIFF, an ICO of no images, a GIF version unknown.
+    for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00WAVE", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
+        try testing.expectEqual(@as(?Kind, null), sniff(b));
+    }
+}
+
+fn expectSamePixels(want: Image, got: Image) !void {
+    try testing.expectEqual(want.width, got.width);
+    try testing.expectEqual(want.height, got.height);
+    try testing.expectEqualSlices(u32, want.pixels, got.pixels);
+}
+
+test "#879: load gives each format's own decoder's pixels; a still GIF or WebP is an image, an animated one an animation" {
+    const gpa = testing.allocator;
+    inline for (.{
+        .{ fixtures.png_file, Kind.png },
+        .{ fixtures.jpeg_file, Kind.jpeg },
+        .{ fixtures.bmp_file, Kind.bmp },
+        .{ fixtures.webp_still, Kind.webp },
+    }) |c| {
+        var m = try load(gpa, c[0], .{});
+        defer m.deinit(gpa);
+        try testing.expectEqual(c[1], m.kind);
+        const want = switch (c[1]) {
+            .png => try png.decode(gpa, c[0], .{}),
+            .jpeg => try jpeg.decode(gpa, c[0], .{}),
+            .bmp => try bmp.decode(gpa, c[0], .{}),
+            .webp => try webp.decode(gpa, c[0], .{}),
+            else => unreachable,
+        };
+        defer want.deinit(gpa);
+        try expectSamePixels(want, m.value.image);
+        try testing.expectEqual(@as(f32, @floatFromInt(want.width)), m.size().w);
+    }
+    {
+        var m = try load(gpa, fixtures.ico_file, .{ .icon_size = 16 });
+        defer m.deinit(gpa);
+        const want = try ico.decode(gpa, fixtures.ico_file, .{ .size = 16 });
+        defer want.deinit(gpa);
+        try expectSamePixels(want.image, m.value.image);
+    }
+    inline for (.{ .{ fixtures.gif_file, Kind.gif }, .{ fixtures.webp_anim, Kind.webp } }) |c| {
+        var m = try load(gpa, c[0], .{});
+        defer m.deinit(gpa);
+        try testing.expectEqual(c[1], m.kind);
+        const want = if (c[1] == .gif) try gif.decode(gpa, c[0], .{}) else try webp.decodeAnimation(gpa, c[0], .{});
+        defer want.deinit(gpa);
+        const got = m.value.animation;
+        try testing.expect(want.frames.len > 1);
+        try testing.expectEqual(want.frames.len, got.frames.len);
+        for (want.frames, got.frames) |w, g| {
+            try testing.expectEqual(w.delay_ms, g.delay_ms);
+            try testing.expectEqualSlices(u32, w.pixels, g.pixels);
+        }
+    }
+    {
+        const still = try @import("test_gif.zig").encode(gpa, .{ .width = 2, .height = 1, .palette = &.{ .{ 255, 0, 0 }, .{ 0, 0, 255 } }, .frames = &.{.{ .w = 2, .h = 1, .indices = &.{ 0, 1 } }} });
+        defer gpa.free(still);
+        var m = try load(gpa, still, .{});
+        defer m.deinit(gpa);
+        try testing.expectEqual(Kind.gif, m.kind);
+        try testing.expectEqual(2, m.value.image.width);
+    }
+}
+
+test "#879: an SVG is vector paths at the size it asks; a PDF a document that keeps a copy of its bytes, or the caller's with borrow" {
+    const gpa = testing.allocator;
+    {
+        var m = try load(gpa, fixtures.svg_file, .{});
+        defer m.deinit(gpa);
+        try testing.expectEqual(Kind.svg, m.kind);
+        try testing.expectEqual(Media.Size{ .w = 20, .h = 10 }, m.size());
+        try testing.expect(m.value.vector.items.len > 0);
+    }
+    {
+        const copy = try gpa.dupe(u8, fixtures.pdf_file);
+        var m = load(gpa, copy, .{}) catch |e| {
+            gpa.free(copy);
+            return e;
+        };
+        defer m.deinit(gpa);
+        @memset(copy, 0); // the caller's bytes gone: the document has its own
+        gpa.free(copy);
+        try testing.expectEqual(Kind.pdf, m.kind);
+        try testing.expect(m.value.document.pageCount() > 0);
+        try testing.expect(m.size().w > 0);
+        var page = try m.value.document.page(gpa, 0);
+        page.deinit();
+    }
+    {
+        var m = try load(gpa, fixtures.pdf_file, .{ .borrow = true });
+        defer m.deinit(gpa);
+        try testing.expectEqual(@as(?[]const u8, null), m.value.document.owned);
+    }
+}
+
+test "#879: unknown, empty, lying, too large and cut short bytes are errors, never a panic" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.Unsupported, load(gpa, "", .{}));
+    try testing.expectError(error.Unsupported, load(gpa, "hello", .{}));
+    // A JPEG's signature, a PNG after it: read as a JPEG, and broken.
+    const lying = "\xFF\xD8\xFF" ++ fixtures.png_file;
+    try testing.expectEqual(Kind.jpeg, sniff(lying).?);
+    try testing.expectError(error.Malformed, load(gpa, lying, .{}));
+    try testing.expectError(error.TooLarge, load(gpa, fixtures.png_file, .{ .max_pixels = 4 }));
+    try testing.expectError(error.TooLarge, load(gpa, fixtures.png_file, .{ .max_bytes = 16 }));
+    try testing.expectError(error.TooLarge, load(gpa, fixtures.gif_file, .{ .max_pixels = 4 }));
+    inline for (.{ fixtures.png_file, fixtures.jpeg_file, fixtures.gif_file, fixtures.webp_still, fixtures.webp_anim, fixtures.bmp_file, fixtures.ico_file, fixtures.svg_file, fixtures.pdf_file }) |file| {
+        for (0..file.len) |n| {
+            if (load(gpa, file[0..n], .{})) |m| {
+                var mm = m;
+                mm.deinit(gpa);
+            } else |_| {}
+        }
+    }
+}
+
+/// `checkAllAllocationFailures` over an allocator that refuses every
+/// resize: it counts allocations, not resizes, and the test allocator
+/// grows a block in place only while its bucket has room (more so in a
+/// release build), so with resizes allowed how many allocations a load
+/// makes would hang on what ran before it (NondeterministicMemoryUsage).
+fn checkOom(bytes: []const u8) !void {
+    var no_resize: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(no_resize.allocator(), loadAndFree, .{bytes});
+}
+
+fn loadAndFree(gpa: std.mem.Allocator, bytes: []const u8) !void {
+    var m = try load(gpa, bytes, .{});
+    m.deinit(gpa);
+}
+
+// One test a format, each through `checkOom`.
+test "#879: out of memory at every allocation leaks nothing: PNG" {
+    try checkOom(fixtures.png_file);
+}
+test "#879: out of memory at every allocation leaks nothing: GIF" {
+    try checkOom(fixtures.gif_file);
+}
+test "#879: out of memory at every allocation leaks nothing: WebP" {
+    try checkOom(fixtures.webp_still);
+}
+test "#879: out of memory at every allocation leaks nothing: ICO" {
+    try checkOom(fixtures.ico_file);
+}
+test "#879: out of memory at every allocation leaks nothing: SVG" {
+    try checkOom(fixtures.svg_file);
+}
+test "#879: out of memory at every allocation leaks nothing: PDF" {
+    try checkOom(fixtures.pdf_file);
+}
+
+test "#879 review: an SVG naming %PDF- early is an SVG; a prefixed svg root too" {
+    try testing.expectEqual(Kind.svg, sniff("<!-- exported from %PDF-1.4 --><svg/>").?);
+    try testing.expectEqual(Kind.svg, sniff("<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>").?);
+    try testing.expectEqual(@as(?Kind, null), sniff("<s:svgs/>"));
+}
+
+test "#879 review: a PDF's decoded budget is its own, not max_bytes" {
+    // Taken in at its own size, it still decodes with the default kept.
+    var m = try load(testing.allocator, fixtures.pdf_file, .{ .max_bytes = fixtures.pdf_file.len });
+    defer m.deinit(testing.allocator);
+    try testing.expect(m.value.document.file.kept_left > 1 << 20);
+    var small = try load(testing.allocator, fixtures.pdf_file, .{ .max_kept = 12345 });
+    defer small.deinit(testing.allocator);
+    try testing.expect(small.value.document.file.kept_left <= 12345);
+}
+
+test "#879: out of memory at every allocation leaks nothing: JPEG" {
+    try checkOom(fixtures.jpeg_file);
+}
+test "#879: out of memory at every allocation leaks nothing: BMP" {
+    try checkOom(fixtures.bmp_file);
+}
+test "#879: out of memory at every allocation leaks nothing: an animated WebP" {
+    try checkOom(fixtures.webp_anim);
+}

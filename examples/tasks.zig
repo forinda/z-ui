@@ -273,14 +273,6 @@ const nav_icons = [_]zui.icons.Icon{ zui.icons.lucide.list_todo, zui.icons.lucid
 
 const Rect = zui.DrawList.Rect;
 
-/// A control's height: 36 logical pixels, as web forms have them, over
-/// zui's denser default (the text's line and a little).
-// ponytail: widgets that size themselves (the date field) keep zui's;
-// a theme token for it is #841.
-fn controlH(f: *const zui.Ui.Frame) f32 {
-    return @max(zui.widgets.controlHeight(f), @round(36 * f.scale));
-}
-
 /// A status's color: the dot in its pill (a mark, not text).
 fn statusColor(f: *const zui.Ui.Frame, st: Status) zui.Color {
     const c = f.theme.colors;
@@ -376,6 +368,9 @@ pub const App = struct {
     new_after_save: bool = false,
 
     toasts: zui.widgets.Toasts = .{},
+    /// Where the drawer drew this frame (window pixels): the toasts
+    /// stay left of it.
+    drawer_at: ?Rect = null,
     /// The issue last deleted, for Undo, and its toast.
     deleted: ?Issue = null,
     undo_toast: u32 = 0,
@@ -569,8 +564,8 @@ pub const App = struct {
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         f.title = "Tasks";
         // Roomier than zui's dense default, as web apps are: every
-        // spacing token half again.
-        try f.pushStyle(.{ .padding = 12 });
+        // spacing token half again, controls 36 px high.
+        try f.pushStyle(.{ .padding = 12, .control_height = 36 });
         defer f.pop();
         // Heard before the form is built: the field the focus leaves
         // takes its text (a date typed) before the issue is saved. The
@@ -594,10 +589,14 @@ pub const App = struct {
             if (new_now and !app.save_now) try app.startNew(f);
             app.new_after_save = new_now and app.save_now;
         }
+        app.drawer_at = null;
         try zui.builder.render(f, app, screen);
         if (app.new_after_save and app.editing == .none) try app.startNew(f);
         if (app.problem != null and !app.problem_shown) app.problem = null;
-        if (app.has_profile) if (try zui.widgets.toasts(f, @src(), &app.toasts)) |id| if (id == app.undo_toast) try app.undoDelete();
+        // Clear of an open drawer, its buttons with it.
+        var area = f.client;
+        if (app.drawer_at) |d| area.w = @max(0, d.x - area.x);
+        if (app.has_profile) if (try zui.widgets.toastsIn(f, @src(), &app.toasts, area)) |id| if (id == app.undo_toast) try app.undoDelete();
     }
 
     /// The form's drawer, in logical pixels.
@@ -620,7 +619,7 @@ pub const App = struct {
         for (app.store.issues.items) |it| open += @intFromBool(it.status != .done);
         // The issue's form slides in from the right while one is edited.
         const drawer_t: f32 = if (app.editing == .none) 0 else f.animateFrom(f.id(@src(), 0), 0, 1, zui.animate.transition) catch 1;
-        const h = controlH(f) / f.scale;
+        const h = zui.widgets.controlHeight(f) / f.scale;
         const body = ui.row().set(.width, .grow).set(.height, .{ .kind = .grow, .min = 0 }).set(.gap, if (drawer_t > 0) .xl else .px(0)).mount(.{
             ui.custom(app, issues).set(.width, .grow).set(.height, .grow),
         });
@@ -668,6 +667,7 @@ pub const App = struct {
         // Laid out at its full width from its left edge, cut to what has
         // slid in.
         const pad = @round(f.theme.spacing.xl * f.scale);
+        app.drawer_at = r;
         try f.draw(.{ .push_clip = .{ .x = r.x, .y = r.y - pad, .w = r.w + pad, .h = r.h + 2 * pad } });
         try app.issueForm(f, .{ .x = r.x, .y = r.y, .w = @round(drawer_w * f.scale), .h = r.h }, app.save_now);
         try f.draw(.pop_clip);
@@ -929,7 +929,7 @@ pub const App = struct {
         const ic = try l.node(col, .{ .width = .fixed(@round(48 * s)), .height = .fixed(@round(48 * s)) });
         const a = try l.node(col, .{ .content = try w.labelContent(f, head, .{ .role = .heading }) });
         const b = try l.node(col, .{ .content = try w.labelContent(f, text, .{}) });
-        const btn = if (none) try l.node(col, .{ .width = .fixed(@round(140 * s)), .height = .fixed(controlH(f)) }) else null;
+        const btn = if (none) try l.node(col, .{ .width = .fixed(@round(140 * s)), .height = .fixed(zui.widgets.controlHeight(f)) }) else null;
         l.solve(rect);
         try w.icon(f, l.rect(ic), zui.icons.lucide.inbox, .{ .size = @round(48 * s), .color = f.theme.colors.text_muted });
         try w.label(f, l.rect(a), head, .{ .role = .heading, .@"align" = .center });
@@ -966,7 +966,7 @@ pub const App = struct {
         const form = &app.draft;
         const c = f.theme.colors;
         const s = f.scale;
-        const h = controlH(f);
+        const h = zui.widgets.controlHeight(f);
         const gap = @round(f.theme.spacing.md * s);
         const pad = @round(f.theme.spacing.xl * s);
         const heading = switch (app.editing) {
@@ -1233,9 +1233,6 @@ pub fn main(init: std.process.Init) !void {
     var app = try App.init(gpa, io, dirs.config, dirs.data);
     defer app.deinit();
 
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
-
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "Tasks", null);
     defer window.close();
     try window.setAppId(app_id);
@@ -1442,7 +1439,7 @@ test "tasks: an issue is checked, saved, numbered by the key, and there at the n
     defer audit.deinit();
     // ponytail: the date field's calendar button is 19 px at scale 1
     // (#840); drop this once it's 24.
-    try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .target_size, .label = "Choose Date" }} });
+    try audit.expectAccessible(.{});
 
     // The next launch reads it back.
     var again = try Store.load(testing.allocator, testing.io, h.dataDir());
@@ -1511,9 +1508,10 @@ test "tasks: a title too short is refused; an issue edited keeps its number and 
     try testing.expect(h.app.editing == .issue and h.app.editing.issue == 1);
     {
         // The row clicked is selected and focused: its text still reads.
+        // The second save's toast stays left of the drawer (`toastsIn`).
         var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
         defer audit.deinit();
-        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .target_size, .label = "Choose Date" }} });
+        try audit.expectAccessible(.{});
     }
     try h.fill(.{ .role = .text_input, .label = "Title" }, "ab");
     try h.press(.s, .{ .ctrl = true });
@@ -1523,7 +1521,7 @@ test "tasks: a title too short is refused; an issue edited keeps its number and 
         // The drawer open, an error showing: still accessible.
         var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
         defer audit.deinit();
-        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .target_size, .label = "Choose Date" }} });
+        try audit.expectAccessible(.{});
     }
 
     // The next day: edited, it keeps its number and when it was made.

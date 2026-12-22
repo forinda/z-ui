@@ -278,9 +278,11 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     var result: Result = .{};
     var press: @FieldType(List, "press") = null;
     // A selection the caller moved since last frame (keys in a field
-    // above, a folder folded) is brought into view, as keys here do.
+    // above, a folder folded) is brought into view, as keys here do; so
+    // is the one a field's list first shows with (a combobox opened on
+    // its value, #845).
     const seen = try f.state(?usize, Id.of(id, @src(), 1));
-    var moved = seen.* != null and seen.*.? != selected.*;
+    var moved = if (seen.*) |was| was != selected.* else !opts.focusable and selected.* > 0;
     // On the press, as list boxes do: where it went down is known only then.
     if (i.pressed and count > 0) {
         const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);
@@ -329,7 +331,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
         };
     };
     // Keys move the view to the selection; a press is on a row in view.
-    if (moved) {
+    // No room for a row yet (a first frame laid out short): later.
+    const room = rect.h >= row_h;
+    if (moved and room) {
         const y = @as(f64, @floatFromInt(selected.*)) * row_h;
         if (y < scroll.y) scroll.y = y;
         if (y + row_h > scroll.y + rect.h) scroll.y = y + row_h - rect.h;
@@ -372,7 +376,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     if (opts.anchor) |a| if (@min(a.*, count -| 1) != old_anchor) {
         result.changed = true;
     };
-    seen.* = selected.*;
+    if (room or !moved) seen.* = selected.*;
     const anchor = if (opts.anchor) |a| blk: {
         a.* = @min(a.*, count -| 1);
         break :blk a.*;
@@ -956,4 +960,23 @@ test "#427: with none_selected no row is drawn or described selected, yet the on
         for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.color, f.theme.colors.selection) and !std.meta.eql(c.rect.color, f.theme.colors.selection_unfocused));
     }
     try testing.expect(std.mem.indexOfScalar(usize, built.items, 8) != null);
+}
+
+test "#845 review: a field's list first laid out with no height scrolls to its selection once it has room" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 3;
+    var built: std.ArrayList(usize) = .empty;
+    defer built.deinit(testing.allocator);
+    for ([_]f32{ 0, 100 }) |h| {
+        built.clearRetainingCapacity();
+        var f = try t.frame(200, 200, 1);
+        var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = h }, 10, &sel, .{ .row_h = test_row_h, .focusable = false });
+        while (try l.next()) |row| try built.append(testing.allocator, row.index);
+        _ = try l.end();
+        try f.end();
+    }
+    try testing.expectEqual(0, built.items[0]); // from the top: row 3 shows
+    try testing.expect(std.mem.indexOfScalar(usize, built.items, 3) != null);
 }

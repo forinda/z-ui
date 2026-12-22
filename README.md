@@ -130,10 +130,6 @@ const Ui = zui.builder.Ui(App);
 pub fn main(init: std.process.Init) !void {
     var ui = zui.Ui.init(init.gpa);
     defer ui.deinit();
-    // Widgets draw text in zui's bundled sans (Inter).
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
-
     var window = try zui.Window.openFromEnv(init.gpa, init.environ_map, "hello", null);
     defer window.close();
 

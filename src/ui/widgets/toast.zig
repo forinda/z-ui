@@ -108,6 +108,12 @@ const show_curve: animate.Curve = .eased(300, .ease_out_cubic);
 /// Takes down the ones whose time is up and, on Escape, the newest.
 /// Returns the id of a toast whose action was pressed (taken down too).
 pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toasts) !?u32 {
+    return toastsIn(f, src, list, f.client);
+}
+
+/// `toasts` in the bottom right corner of `area` (window pixels): clear
+/// of a drawer or a panel beside it.
+pub fn toastsIn(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toasts, area: Rect) !?u32 {
     const id = f.id(src, 0);
     // Time up: gone; the soonest left asks for its frame.
     var k: usize = 0;
@@ -137,7 +143,6 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
     const ctl_h = common.controlHeight(f);
     const h = ctl_h + 2 * gap;
     const margin = @round(f.theme.spacing.xl * s);
-    const area = f.client;
     const most_w = @min(@round(360 * s), @max(0, area.w - 2 * margin));
     const c = f.theme.colors;
     const radius = f.theme.radii.lg * s;
@@ -237,6 +242,20 @@ test "toasts show in the bottom right corner, the newest lowest; each goes after
     try testing.expectEqual(0, statuses(&f, &r));
     try testing.expectEqual(null, f.redraw_in);
     try testing.expectEqual(0, list.len);
+}
+
+test "#840 review: toastsIn puts them in an area's corner, clear of what's beside it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var list: Toasts = .{};
+    _ = list.show("Saved", .{});
+    var f = try t.frame(400, 300, 1);
+    _ = try toastsIn(&f, @src(), &list, .{ .x = 0, .y = 0, .w = 250, .h = 300 });
+    try f.end();
+    var boxes: [4]Rect = undefined;
+    try testing.expectEqual(1, statuses(&f, &boxes));
+    try testing.expect(boxes[0].x + boxes[0].w <= 250);
 }
 
 test "#413: each toast fades in on its own when it comes, over libadwaita's 300 ms, then they idle" {

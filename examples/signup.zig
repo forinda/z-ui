@@ -151,8 +151,6 @@ pub fn main(init: std.process.Init) !void {
 
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(gpa, init.environ_map, "signup", null);
     defer window.close();
@@ -195,8 +193,6 @@ test "signup: Next checks the step shown, Enter means Next, Billing only for the
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
 
@@ -265,8 +261,6 @@ test "signup: a step's fields span the window, as the indicator and the buttons 
     const gpa = testing.allocator;
     var ui = zui.Ui.init(gpa);
     defer ui.deinit();
-    var sans: zui.fonts.Sans = undefined;
-    try sans.init(&ui);
     var app: App = try .init(gpa);
     defer app.deinit();
     try run(&ui, &app, &.{});

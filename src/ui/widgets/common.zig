@@ -109,12 +109,17 @@ pub fn focusRing(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void 
     try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
 }
 
+/// The smallest target a control takes, in logical px: WCAG 2.2's 2.5.8
+/// (AA), which `zui.testing.audit` checks.
+pub const min_target = 24;
+
 /// The height of a one-line control (button, text field): a line of body
-/// text and the theme's small spacing above and below, whole pixels.
+/// text and the theme's small spacing above and below, whole pixels;
+/// taller when the theme's `control_height` says (#841).
 pub fn controlHeight(f: *const Ui.Frame) f32 {
     const size = f.theme.text_sizes.body * f.scale;
     const line = if (f.faces.len > 0) measure.lineMetrics(f.faces[0].font, size).height else size * 1.25;
-    return @ceil(line + 2 * f.theme.spacing.sm * f.scale);
+    return @max(@ceil(line + 2 * f.theme.spacing.sm * f.scale), @round(f.theme.control_height * f.scale));
 }
 
 /// Content of a fixed size, for layout (`layout.Content`).
@@ -371,4 +376,23 @@ test "#440: a chevron points right closed, left in a right-to-left frame; down o
         try testing.expectApproxEqAbs(50, c[2].line.to.x, 0.01);
         try f.end();
     }
+}
+
+test "#841: the theme's control height sets every control's height; a style sets it for a region; 0 keeps it from the text" {
+    const t_ui = @import("test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 2);
+    const from_text = controlHeight(&f);
+    try std.testing.expect(from_text < 2 * 36);
+    try f.pushStyle(.{ .control_height = 36 });
+    try std.testing.expectEqual(2 * 36, controlHeight(&f));
+    f.pop();
+    try std.testing.expectEqual(from_text, controlHeight(&f));
+    // Never shorter than the text's line.
+    try f.pushStyle(.{ .control_height = 4 });
+    try std.testing.expectEqual(from_text, controlHeight(&f));
+    f.pop();
+    try f.end();
 }

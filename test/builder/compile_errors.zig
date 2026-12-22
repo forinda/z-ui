@@ -23,6 +23,12 @@ const Slotted = struct {
     pub const Slot = enum { list };
 };
 
+const WithAssets = struct {
+    pub const assets = struct {
+        pub const logo: zui.media.Embedded = .{ .name = "logo", .kind = .png, .bytes = "" };
+    };
+};
+
 const NoGpa = struct {
     text: std.ArrayList(u8) = .empty,
 };
@@ -51,6 +57,7 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("date_bind_type")) _ = ui.dateField("x", .on);
     if (comptime is("actions_without_msg")) ui.actions(&.{});
     if (comptime is("index_on_button")) _ = ui.button("x").onIndex(.go);
+    if (comptime is("pdf_view_bind_type")) _ = ui.pdfView("x", .on);
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
@@ -66,6 +73,7 @@ test {
     if (comptime is("zon_unknown_prop")) _ = @as(zb.Screen(App), @import("zon/unknown_prop.zon"));
     if (comptime is("zon_missing_msg")) _ = @as(zb.Screen(App), @import("zon/missing_msg.zon"));
     if (comptime is("zon_bad_bind")) _ = @as(zb.Screen(App), @import("zon/bad_bind.zon"));
+    if (comptime is("zon_unknown_asset")) _ = @as(zb.Screen(WithAssets), @import("zon/unknown_asset.zon"));
     if (comptime is("zon_unfilled_slot")) {
         var f: zui.Ui.Frame = undefined;
         var app: Slotted = .{};

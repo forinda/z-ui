@@ -1429,8 +1429,10 @@ const Call = struct {
         const nodes = c.view.nodes;
         const n = nodes[i];
         if (n.state.disabled or n.state.clipped) return false;
-        const x = n.bounds.x + n.bounds.w / 2;
-        const y = n.bounds.y + n.bounds.h / 2;
+        // A node half scrolled out: the centre of what shows (#831).
+        const r = n.shown orelse n.bounds;
+        const x = r.x + r.w / 2;
+        const y = r.y + r.h / 2;
         const w: f32 = @floatFromInt(c.view.width);
         const h: f32 = @floatFromInt(c.view.height);
         if (!(x >= 0 and y >= 0 and x < w and y < h)) return false; // NaN too
@@ -1935,7 +1937,9 @@ const Call = struct {
         for (nodes[start..], start..) |n, j| {
             if (depth) |d| if (n.depth <= d) break;
             const obj: Object = .{ .node = @intCast(j) };
-            if (n.layer >= top and !n.state.clipped and exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) {
+            // A node half scrolled out: only its shown part (#831).
+            const in_shown = if (n.shown) |r| (Box{ .x = c.logical(r.x), .y = c.logical(r.y), .w = c.logical(r.w), .h = c.logical(r.h) }).contains(x, y) else true;
+            if (n.layer >= top and !n.state.clipped and in_shown and exported(nodes, @intCast(j)) and c.extents(obj).contains(x, y)) {
                 hit = obj;
                 top = n.layer;
             }
@@ -4878,4 +4882,33 @@ test "#747: a large document's caret moves and the app's edits go as events, its
         \\000000000000000e Object.TextSelectionChanged  0 ""
         \\
     );
+}
+
+test "#831: a point on a node's part scrolled out finds what's under it, not the node" {
+    var h = try Harness.init();
+    defer h.deinit();
+    // The button half scrolled out: shown only on its right half.
+    var nodes = test_nodes;
+    nodes[1].shown = rect(30, 10, 20, 20);
+    const view: View = .{ .nodes = &nodes, .title = "Test", .width = 400, .height = 320, .scale = 2, .active = true };
+    // (12, 10) logical is (24, 20) pixels: the button's hidden half.
+    var hidden = try h.ok(view, window_path, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 12), @as(i32, 10), @as(u32, 1) });
+    defer hidden.deinit();
+    try testing.expectEqualStrings(path_prefix ++ "000000000000000a", try hidden.ref());
+    var shown = try h.ok(view, window_path, component_iface, "GetAccessibleAtPoint", "iiu", .{ @as(i32, 20), @as(i32, 10), @as(u32, 1) });
+    defer shown.deinit();
+    try testing.expectEqualStrings(p_b, try shown.ref());
+}
+
+test "#831 review: DoAction on a node half scrolled out clicks its shown part" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var nodes = test_nodes;
+    nodes[1].shown = rect(30, 10, 20, 20); // the button's right half
+    const view: View = .{ .nodes = &nodes, .title = "Test", .width = 400, .height = 320, .scale = 2, .active = true };
+    var a = try h.ok(view, p_b, action_iface, "DoAction", "i", .{@as(i32, 0)});
+    defer a.deinit();
+    try testing.expect(try a.reader.boolean());
+    const asked = h.bridge.takeRequests();
+    try testing.expectEqual(Asked{ .request = .{ .click = .{ .x = 40, .y = 20 } } }, asked[0]);
 }
