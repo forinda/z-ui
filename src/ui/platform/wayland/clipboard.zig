@@ -707,7 +707,9 @@ pub const Clipboard = struct {
                     // over another window's it is read like any other.
                     const ours = cb.out.source != 0;
                     const own = ours and surface == cb.out.origin;
-                    if (!own and o.text == null and !o.uris) {
+                    const png = o.pick(&.{formats.png}) != null;
+                    const jpeg = o.pick(&.{formats.jpeg}) != null;
+                    if (!own and o.text == null and !o.uris and !png and !jpeg) {
                         cb.forget(c, id); // nothing we take
                         return true;
                     }
@@ -716,7 +718,7 @@ pub const Clipboard = struct {
                     // Our own may be a move only: either suits a drop here.
                     const actions: u32 = if (ours) op.action_copy | op.action_move else op.action_copy;
                     if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ actions, @as(u32, op.action_copy) });
-                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris } });
+                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris, .png = png, .jpeg = jpeg } });
                 },
                 op.device_motion => {
                     _ = try r.uint(); // time
@@ -813,19 +815,28 @@ pub const Clipboard = struct {
     }
 
     /// Says whether a drop of the drag in progress would be taken, and
-    /// as what: `text/uri-list` or `text/plain` (the offer's best text
-    /// type); null for no. Sends `accept` only when it changes.
+    /// as what: `text/uri-list`, `text/plain` (the offer's best text
+    /// type), `image/png` or `image/jpeg`; null for no. Sends `accept` only when it changes.
     pub fn acceptDrag(cb: *Clipboard, c: *Connection, kind: ?[]const u8) Error!void {
         if (cb.drag.offer == 0 or cb.drag.dropped) return;
         const o = cb.find(cb.drag.offer) orelse return;
         const mime: ?[]const u8 = if (kind) |k|
-            (if (cb.drag.own) cb.ownType() else if (std.mem.eql(u8, k, uri_list) and o.uris) uri_list else if (std.mem.eql(u8, k, "text/plain") and o.text != null) text_types[o.text.?] else null)
+            (if (cb.drag.own) cb.ownType() else if (std.mem.eql(u8, k, uri_list) and o.uris) uri_list else if (std.mem.eql(u8, k, "text/plain") and o.text != null) text_types[o.text.?] else imageType(o, k))
         else
             null;
         const same = if (mime) |m| (if (cb.drag.accepted) |a| std.mem.eql(u8, a, m) else false) else cb.drag.accepted == null;
         if (same) return;
         cb.drag.accepted = mime;
         try c.request(cb.drag.offer, op.offer_accept, .{ cb.drag.serial, mime });
+    }
+
+    /// `formats.png` or `formats.jpeg` when `kind` is it and the offer
+    /// has it (any case: asked for as named here).
+    // ponytail: an offer naming it in other case is asked for it in
+    // lower case; GTK and Qt name it so.
+    fn imageType(o: *const Offer, kind: []const u8) ?[]const u8 {
+        for ([_][]const u8{ formats.png, formats.jpeg }) |m| if (std.mem.eql(u8, kind, m) and o.pick(&.{m}) != null) return m;
+        return null;
     }
 
     /// The first type our drag out offers (it lives as long as the

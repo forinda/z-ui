@@ -190,6 +190,7 @@ const formats = @import("../platform/formats.zig");
 const png_file = @import("../render/png.zig");
 const media_png = @import("../media/png.zig");
 const media_jpeg = @import("../media/jpeg.zig");
+const media_load = @import("../media/load.zig");
 
 const Ui = @This();
 
@@ -1547,6 +1548,70 @@ pub const Frame = struct {
         return d.chooseFile(mode, options);
     }
 
+    /// The file dialog (`chooseFile`) for one picture or document
+    /// `zui.media` reads (#883): filtered to its formats unless `options`
+    /// has filters of its own, one file (`multiple` ignored). The file
+    /// chosen is added to `Ui.assets` as `name` (`Assets.addFile`,
+    /// replacing one by that name) before the frame that hears it, whose
+    /// `chosen` has the answer by the id returned, as `chooseFile`'s;
+    /// `asset(name)` then gives it, loading or failed (`Assets.Failure`:
+    /// a file that isn't one it reads is `Unsupported`). Errors as
+    /// `chooseFile`'s.
+    pub fn openMedia(f: *Frame, name: []const u8, options: FileChooser) file_chooser.Error!u32 {
+        const a = f.assets orelse return error.NoPortal;
+        var opts = options;
+        opts.multiple = false;
+        if (opts.filters.len == 0) opts.filters = &media_filters;
+        try a.opens.ensureUnusedCapacity(a.gpa, 1);
+        const owned = try a.gpa.dupe(u8, name);
+        errdefer a.gpa.free(owned);
+        const dialog = try f.chooseFile(.open, opts);
+        a.opens.appendAssumeCapacity(.{ .id = dialog, .name = owned });
+        return dialog;
+    }
+
+    /// A drop target over `rect` for a picture or document (#883): a
+    /// file (`text/uri-list`: its first local file, `Assets.addFile`) or
+    /// an image's data (`media_drops`: PNG and JPEG from other apps, any
+    /// of them from the app's own drags; a copy, `Assets.addCopy`),
+    /// added to `Ui.assets` as `name` when dropped here. As
+    /// `dropTarget`: the drag while over it, `dropped` the frame it
+    /// lands. A drop of no local file adds nothing (logged at info).
+    pub fn dropMedia(f: *Frame, rect: DrawList.Rect, name: []const u8) error{OutOfMemory}!?drag.Drop {
+        const d = f.dropTarget(rect, &media_drops) orelse return null;
+        if (d.dropped) _ = try f.takeMedia(name, d.payload.kind, d.payload.data);
+        return d;
+    }
+
+    /// Pastes a picture or document (#883): a copied file (a file
+    /// manager's `text/uri-list`), else an image's data (`media_drops`'
+    /// types), added to `Ui.assets` as `name`, as `dropMedia`. True when
+    /// one was; false when the clipboard has none, and while another
+    /// app's data is read (a `paste` event says it's in: paste again).
+    pub fn pasteMedia(f: *Frame, name: []const u8) error{OutOfMemory}!bool {
+        const got = try f.pasteData(&media_drops) orelse return false;
+        return f.takeMedia(name, got.mime, got.data);
+    }
+
+    /// `data` of MIME `kind` (`media_drops`) as asset `name`: a URI
+    /// list's first local file, else the bytes copied. False when it
+    /// names no local file.
+    fn takeMedia(f: *Frame, name: []const u8, kind: []const u8, data: []const u8) error{OutOfMemory}!bool {
+        const a = f.assets orelse return false;
+        if (!std.mem.eql(u8, kind, drag.Drags.uri_kind)) {
+            try a.addCopy(name, data);
+            return true;
+        }
+        var it = drag.uris(data);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        while (it.next(&buf) catch unreachable) |u| if (u.path) |path| {
+            try a.addFile(name, path);
+            return true;
+        };
+        log.info("a drop or paste named no local file", .{});
+        return false;
+    }
+
     /// Whether a color can be picked from the screen (`pickColor`): the
     /// desktop's Screenshot portal is there and new enough. The first
     /// call asks it (false until it answers; its answer brings a frame).
@@ -2058,7 +2123,7 @@ pub const Frame = struct {
     /// Asset `name` (`Ui.assets`, #880): `loading` (a frame is built
     /// when it lands), `ready` (valid until the frame ends) or `failed`.
     pub fn asset(f: *Frame, name: []const u8) Assets.Asset {
-        const a = f.assets orelse return .{ .failed = error.UnknownAsset };
+        const a = f.assets orelse return .{ .failed = .{ .err = error.UnknownAsset } };
         return a.get(name, f.serial, @intCast(@max(0, f.time_ms)));
     }
 
@@ -3983,6 +4048,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         for (d.opened.items) |o| if (!ui.sign_in.openAnswered(&ui.net, o.id, o.result == .opened)) try opens.append(arena, o);
         opened = opens.items;
         d.opened.clearRetainingCapacity();
+        for (d.chosen.items) |c| try ui.assets.chose(c.id, c.paths);
         const picks = try arena.alloc(Chosen, d.chosen.items.len);
         for (picks, d.chosen.items) |*to, from| to.* = try from.dupe(arena);
         chosen = picks;
@@ -4040,7 +4106,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var released = false;
     for (events) |e| switch (e) {
         // The app's own drag back from outside stays the app's.
-        .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) try ui.drags.startOutside(d.text, d.uris),
+        .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) try ui.drags.startOutside(d),
         .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
         // Its source hears how a drag out ended; one dropped in the app
         // already ended.
@@ -6340,6 +6406,249 @@ test "a file chosen from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqual(app.id, app.heard[1][0].id);
     try testing.expectEqual(.chosen, app.heard[1][0].result);
     try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
+}
+
+/// What `Frame.dropMedia` and `pasteMedia` take, best first (#883): a
+/// file's name, else an image's data.
+const media_drops = [_][]const u8{ drag.Drags.uri_kind, drag.Drags.png_kind, drag.Drags.jpeg_kind };
+
+/// `Frame.openMedia`'s filter: what `zui.media` reads.
+const media_filters = [_]file_chooser.Filter{.{ .name = "Pictures and documents", .globs = &media_load.globs, .mimes = &media_load.mimes }};
+
+/// #883's pictures: two PNGs of different sizes and a JPEG.
+const media_fixtures = struct {
+    const png13 = @embedFile("../media/testdata/bmp/bgr24.png"); // 13 × 7
+    const png16 = @embedFile("../media/testdata/ico/bmp16.png"); // 16 × 16
+    const jpeg = @embedFile("../media/testdata/jpeg/g420.jpg");
+};
+
+/// What asset `name` is in a frame of its own, and its width when ready.
+fn mediaState(ui: *Ui, name: []const u8) struct { tag: std.meta.Tag(Assets.Asset), w: f32, failure: ?Assets.Failure } {
+    const a = ui.assets.get(name, ui.frames_begun + 1, 0);
+    return .{ .tag = a, .w = if (a == .ready) a.ready.size().w else 0, .failure = if (a == .failed) a.failed else null };
+}
+
+test "#883: a picture opened through the file dialog: filtered to what media reads, the file chosen added as an asset, heard by its id" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pic.png", .data = media_fixtures.png16 });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const uri = try std.fmt.allocPrint(testing.allocator, "file://{s}/pic.png", .{dir});
+    defer testing.allocator.free(uri);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        uri: []const u8,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: ?u32 = null,
+        last: std.meta.Tag(Assets.Asset) = .loading,
+        width: f32 = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.chosen) |c| app.heard = c.id;
+            if (app.heard != null) {
+                const a = f.asset("picked");
+                app.last = a;
+                if (a == .ready) app.width = a.ready.size().w;
+            }
+            if (app.frames != 1) return;
+            app.id = try f.openMedia("picked", .{ .title = "Open Image", .multiple = true });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("OpenFile", call.message.header.fields.member.?);
+            // Filtered to what media reads, by MIME type and glob.
+            for ([_][]const u8{ "image/png", "application/pdf", "image/svg+xml", "*.webp", "*.JPG" }) |want|
+                try testing.expect(std.mem.indexOf(u8, call.message.body, want) != null);
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/t");
+            try app.t.bus.reply(call.message, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const dict = try w.beginArray('{');
+            try w.structure();
+            try w.string("uris");
+            try w.variant("as");
+            const uris = try w.beginArray('s');
+            try w.string(app.uri);
+            try w.endArray(uris);
+            try w.endArray(dict);
+            try app.t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/t", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{ .t = &t, .uri = uri };
+    win.advance(1000);
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(app.id, app.heard.?);
+    try testing.expectEqual(.ready, app.last);
+    try testing.expectEqual(16, app.width);
+    try testing.expectEqual(0, ui.assets.opens.items.len); // answered: forgotten
+}
+
+test "#883: a file dropped on a media target and an image dropped from another app become the asset; a link to no local file adds nothing" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a b.png", .data = media_fixtures.png13 });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const list = try std.fmt.allocPrint(testing.allocator, "# a comment\r\nhttps://example.org/x.png\r\nfile://{s}/a%20b.png\r\n", .{dir});
+    defer testing.allocator.free(list);
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        dropped: usize = 0,
+        over: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            const d = try f.dropMedia(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, "dropped") orelse return;
+            app.over = true;
+            if (d.dropped) app.dropped += 1;
+        }
+    };
+    var app: App = .{};
+    // A file from a file manager.
+    ui.addEvent(.{ .drag_enter = .{ .x = 1, .y = 1, .uris = true, .text = true } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("text/uri-list", w.acceptedDrag().?);
+    try w.dropFrom(list, 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e);
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(1, app.dropped);
+    var s = mediaState(&ui, "dropped");
+    try testing.expectEqual(.ready, s.tag);
+    try testing.expectEqual(13, s.w);
+    // An image from a browser: its PNG's bytes, copied.
+    ui.addEvent(.{ .drag_enter = .{ .x = 1, .y = 1, .png = true, .jpeg = true } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("image/png", w.acceptedDrag().?);
+    try w.dropFrom(media_fixtures.png16, 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e);
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(2, app.dropped);
+    s = mediaState(&ui, "dropped");
+    try testing.expectEqual(.ready, s.tag);
+    try testing.expectEqual(16, s.w);
+    // A JPEG alone.
+    ui.addEvent(.{ .drag_enter = .{ .x = 1, .y = 1, .jpeg = true } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqualStrings("image/jpeg", w.acceptedDrag().?);
+    try w.dropFrom(media_fixtures.jpeg, 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e);
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    s = mediaState(&ui, "dropped");
+    try testing.expectEqual(.ready, s.tag);
+    try testing.expectEqual(.jpeg, ui.assets.entries.get("dropped").?.media.?.kind);
+    // Text alone isn't taken; a list of links to no local file adds
+    // nothing: the JPEG stays.
+    ui.addEvent(.{ .drag_enter = .{ .x = 1, .y = 1, .text = true } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(null, w.acceptedDrag());
+    ui.addEvent(.drag_leave);
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    ui.addEvent(.{ .drag_enter = .{ .x = 1, .y = 1, .uris = true } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try w.dropFrom("https://example.org/x.png\r\n", 1, 1);
+    while (w.nextEvent()) |e| ui.addEvent(e);
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expectEqual(4, app.dropped);
+    try testing.expectEqual(.jpeg, ui.assets.entries.get("dropped").?.media.?.kind);
+}
+
+test "#883: an image pasted, a copied file pasted; text alone pastes nothing" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c.png", .data = media_fixtures.png13 });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const list = try std.fmt.allocPrint(testing.allocator, "file://{s}/c.png\r\n", .{dir});
+    defer testing.allocator.free(list);
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        pasted: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.pasted = try f.pasteMedia("pasted");
+        }
+    };
+    var app: App = .{};
+    _ = try w.setClipboardData(&.{ .{ .mime = formats.html, .data = "<img>" }, .{ .mime = formats.png, .data = media_fixtures.png16 } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expect(app.pasted);
+    var s = mediaState(&ui, "pasted");
+    try testing.expectEqual(.ready, s.tag);
+    try testing.expectEqual(16, s.w);
+    // A file copied in a file manager: its path, read from disk.
+    _ = try w.setClipboardData(&.{ .{ .mime = "text/uri-list", .data = list }, .{ .mime = formats.text, .data = list } });
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expect(app.pasted);
+    s = mediaState(&ui, "pasted");
+    try testing.expectEqual(13, s.w);
+    try testing.expect(ui.assets.entries.get("pasted").?.source == .path);
+    _ = try w.setClipboardData(&.{.{ .mime = formats.text, .data = "words" }});
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    try testing.expect(!app.pasted);
+    try testing.expectEqual(13, mediaState(&ui, "pasted").w);
+}
+
+test "#883: a file of a type media doesn't read is refused with a message; a JPEG it can't read names its format" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "just words\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const list = try std.fmt.allocPrint(testing.allocator, "file://{s}/notes.txt\r\n", .{dir});
+    defer testing.allocator.free(list);
+    // Arithmetic coding: a JPEG zui doesn't read.
+    const jpeg = try testing.allocator.dupe(u8, media_fixtures.jpeg);
+    defer testing.allocator.free(jpeg);
+    const sof = std.mem.indexOf(u8, jpeg, "\xff\xc0").?;
+    jpeg[sof + 1] = 0xc9;
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            _ = try f.pasteMedia("x");
+        }
+    };
+    var app: App = .{};
+    _ = try w.setClipboardData(&.{.{ .mime = "text/uri-list", .data = list }});
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    var buf: [128]u8 = undefined;
+    var s = mediaState(&ui, "x");
+    try testing.expectEqual(Assets.Failure{ .err = error.Unsupported }, s.failure.?);
+    try testing.expectEqualStrings("Not a picture or document that can be opened.", try std.fmt.bufPrint(&buf, "{f}", .{s.failure.?}));
+    _ = try w.setClipboardData(&.{.{ .mime = formats.jpeg, .data = jpeg }});
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    s = mediaState(&ui, "x");
+    try testing.expectEqual(Assets.Failure{ .err = error.Unsupported, .kind = .jpeg }, s.failure.?);
+    try testing.expectEqualStrings("This JPEG can't be read: it uses a feature that isn't supported.", try std.fmt.bufPrint(&buf, "{f}", .{s.failure.?}));
+    // Damaged: its format named too.
+    _ = try w.setClipboardData(&.{.{ .mime = formats.png, .data = media_fixtures.png16[0..40] }});
+    _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
+    s = mediaState(&ui, "x");
+    try testing.expectEqualStrings("This PNG is damaged.", try std.fmt.bufPrint(&buf, "{f}", .{s.failure.?}));
 }
 
 test "#569: picking a color from a frame: the next frame offers it and hears the color" {

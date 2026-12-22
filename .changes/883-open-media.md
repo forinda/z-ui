@@ -1,0 +1,1 @@
+**Open, drop and paste a person's file** into `Ui.assets`: `Frame.openMedia`, `Frame.dropMedia`, `Frame.pasteMedia`. `Assets.Asset.failed` now holds an `Assets.Failure` (the error and the format the bytes were in, `{f}` in words) instead of an error: write `.failed => |fl| fl.err` where you matched the error, or print `fl` for a message.
