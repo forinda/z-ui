@@ -282,11 +282,14 @@ fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
         @setEvalBranchQuota(50_000);
         const info = @typeInfo(Props(k)).@"struct";
         for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
-            if (left_out(n)) continue;
+            // A slider's or number field's bounds are numbers a file
+            // holds; a date's are left out.
+            const bounds = (std.mem.eql(u8, n, "min") or std.mem.eql(u8, n, "max")) and (T == f32 or T == f64);
+            if (left_out(n) and !bounds) continue;
             const F = FileType(T) orelse continue;
             names = names ++ .{n};
             types = types ++ .{F};
-            const fa: std.lang.Type.Struct.FieldAttributes = if (F == T) a else .{ .default_value_ptr = fileDefault(F) };
+            const fa: std.lang.Type.Struct.FieldAttributes = if (F == T) a else .{ .default_value_ptr = fileDefault(k, n, F) };
             attrs = attrs ++ .{fa};
         }
         const sp = spec(k);
@@ -364,7 +367,12 @@ fn FileType(comptime T: type) ?type {
     return if (zonable(T)) T else null;
 }
 
-fn fileDefault(comptime F: type) *const anyopaque {
+fn fileDefault(comptime k: Kind, comptime n: []const u8, comptime F: type) *const anyopaque {
+    // A status bar's maker sizes it: a line high, the whole width.
+    if (F == Size and k == .status_bar) {
+        if (comptime std.mem.eql(u8, n, "width")) return valuePtr(Size, .grow);
+        if (comptime std.mem.eql(u8, n, "height")) return valuePtr(Size, .{ .fixed = 24 });
+    }
     if (F == Size) return valuePtr(Size, .fit);
     if (F == []const Track) return valuePtr([]const Track, &.{});
     if (F == Padding) return valuePtr(Padding, .{ .pixels = 0 });
@@ -1112,4 +1120,15 @@ test "#867 review: nodes inside containers that lay out their own weigh twice pe
     for (0..32) |_| try w.writeAll(".{ .label = .{ .text = \"x\" } }, ");
     for (0..8) |_| try w.writeAll(" } } }");
     try testing.expectError(error.TooManyNodes, load(More, testing.allocator, w.buffered(), null));
+}
+
+test "#858 review: a slider's bounds are held in a file; a status bar keeps its maker's size" {
+    var l = try load(More, testing.allocator, ".{ .column = .{ .children = .{ .{ .slider = .{ .text = \"Volume\", .bind = .vol, .min = 0, .max = 1 } }, .{ .status_bar = .{} } } } }", null);
+    defer l.deinit();
+    const kids = l.screen.column.children;
+    try testing.expectEqual(1, kids[0].slider.max);
+    try testing.expectEqual(Size.grow, kids[1].status_bar.width);
+    try testing.expectEqual(Size{ .fixed = 24 }, kids[1].status_bar.height);
+    // Out-of-range bounds are refused as other numbers are.
+    try testing.expectError(error.Malformed, load(More, testing.allocator, ".{ .slider = .{ .text = \"V\", .bind = .vol, .min = 1e300 } }", null));
 }

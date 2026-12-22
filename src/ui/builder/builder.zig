@@ -711,7 +711,10 @@ pub fn Ui(comptime App: type) type {
             return .{ .ctx = m, .max_width = l.rect(top).w, .min_width = 0, .height = struct {
                 fn height(ctx: *const anyopaque, width: f32) f32 {
                     const mm: *const Measure = @ptrCast(@alignCast(ctx));
-                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = width, .h = 1e6 }, false, true) catch return mm.extra;
+                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = width, .h = 1e6 }, false, true) catch |e| {
+                        mm.ui.fail(e);
+                        return mm.extra;
+                    };
                     return mm.extra + ll.rect(t).h;
                 }
             }.height };
@@ -1475,6 +1478,10 @@ pub fn Ui(comptime App: type) type {
             if (!n.any.dead) {
                 const copy = ui.f.arena.create(w.About) catch return ui.dead(.about_dialog);
                 copy.* = about;
+                // The credits' lists may be the screen's temporaries; the
+                // dialog is built after it returns. Their strings are text.
+                inline for (.{ "developers", "designers", "artists", "translators" }) |c|
+                    @field(copy, c) = ui.f.arena.dupe([]const u8, @field(about, c)) catch return ui.dead(.about_dialog);
                 n.any.items = @ptrCast(copy);
             }
             n.any.flag = ui.ptr(bool, "about dialog", open);
@@ -2165,7 +2172,7 @@ pub fn Ui(comptime App: type) type {
                                 const at = try row_.cell(c);
                                 const node_ = a.cell_fn.?(ui.app, ui, row_.index, c);
                                 if (ui.failed) |e| return e;
-                                try ui.buildOne(node_.any, childPath(a.path, row_.index, .table, c), at);
+                                try ui.buildOne(node_.any, childPath(childPath(a.path, row_.index, .table, 0), null, .table, c), at);
                             };
                             const res = try tbl.end();
                             if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
@@ -2339,12 +2346,17 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
     l.direction = f.direction;
     try ui.place(&l, top, .none, root_path, .{});
     l.solve(f.client);
+    // A measurement that failed in the solve (out of memory) is kept.
+    if (ui.failed) |e| return e;
     try ui.build(&l, top);
     for (ui.dialogs.items) |d| try ui.buildDialog(d);
+    if (ui.failed) |e| return e;
     if (comptime @hasDecl(App, "Msg") and @typeInfo(App.Msg) == .@"union" and @hasField(App.Msg, "action")) if (ui.heard.items.len > 0) {
         // After the widgets: the actions they fired, and shortcuts.
-        for (try @import("../core/action.zig").dispatch(f, ui.heard.items)) |k|
-            try ui.sent.append(f.arena, .{ .at = f.events.len, .msg = .{ .action = ui.heard.items[k].name } });
+        // A shortcut at its key's place among the frame's events; what
+        // fired without one (a toolbar, a menu) after them.
+        for (try @import("../core/action.zig").dispatchAt(f, ui.heard.items)) |t|
+            try ui.sent.append(f.arena, .{ .at = t.event orelse f.events.len, .msg = .{ .action = ui.heard.items[t.action].name } });
     };
     if (comptime @hasDecl(App, "Msg")) {
         // In the order of the events behind them; a frame's own order
@@ -3783,4 +3795,61 @@ test "builder #868 review: Right moves a radio group to the next radio, whatever
     win3.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
     try t.ui.run(testing.io, &win3, &app, Sized.build);
     try testing.expectEqual(.medium, app.size);
+}
+
+/// #858 review: buttons in a table's cells.
+const Cells = struct {
+    gpa: std.mem.Allocator,
+    selection: w.Selection = .{},
+    sort: ?w.Sort = null,
+    log: std.ArrayList(Msg) = .empty,
+    pub const Msg = enum { a, b };
+    pub fn update(app: *Cells, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn cell(_: *const Cells, ui: *Ui(Cells), i: usize, c: usize) Ui(Cells).Node {
+        return ui.button(ui.fmt("{s}{d}", .{ if (c == 0) "A" else "B", i })).on(.click, if (c == 0) .a else .b).node();
+    }
+    fn screen(_: *const Cells, ui: *Ui(Cells)) void {
+        _ = ui.root().mount(.{ui.table(&.{ .{ .label = "A" }, .{ .label = "B" } }, 2, .selection, .sort, cell).set(.label, "T").set(.height, .fixed(120))});
+    }
+    fn build(app: *Cells, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "builder #858 review: two buttons in one table row are told apart" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Cells = .{ .gpa = testing.allocator };
+    defer app.log.deinit(app.gpa);
+    var win: Headless = try .open(testing.allocator, 400, 300, 1);
+    try t.ui.run(testing.io, &win, &app, Cells.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .button, "B0")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Cells.build);
+    try testing.expectEqualSlices(Cells.Msg, &.{.b}, app.log.items);
+}
+
+test "builder #858 review: a shortcut pressed before a click reaches update before the click's message" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            win.inject(.{ .key = .{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+            clickOn(win, (nodeIn(nodes_, .button, "Run") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(2, app.log.items.len);
+    try testing.expect(app.log.items[0] == .action);
+    try testing.expectEqual(Acts.Msg.main, app.log.items[1]);
 }
