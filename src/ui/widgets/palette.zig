@@ -63,7 +63,20 @@ pub const Options = struct {
     /// On opening, the item highlighted first (an index in `items`);
     /// null or out of range: the first match.
     initial: ?usize = null,
+    /// The field's text when the palette opens, in place of empty, the
+    /// caret at its end (#832: an app's prefix, `>` for commands).
+    opening_text: []const u8 = "",
+    /// The bytes at the query's start left out of matching and of the
+    /// matched letters' highlight (#832): the app's prefix, set each
+    /// frame. Past the query's end: matched as an empty query. A change
+    /// to the query before it alone keeps the highlighted row.
+    match_from: usize = 0,
 };
+
+/// What of `query` is matched: past `opts.match_from` (#832).
+fn matchedPart(query: []const u8, opts: Options) []const u8 {
+    return query[@min(opts.match_from, query.len)..];
+}
 
 /// Builds the palette while `open.*`; the index in `items` of the item
 /// chosen this frame (the palette then closes). `query` is the field's
@@ -79,6 +92,8 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     if (opening) {
         st.* = .{ .open = true, .focus_before = opts.return_focus orelse f.input.?.focused };
         query.clearRetainingCapacity();
+        try query.appendSlice(gpa, opts.opening_text);
+        try text_input.caretToEnd(f, Id.of(id, field_src, 0));
     }
     const items = try resolve(f.arena, items_in);
     try f.pushId(id);
@@ -97,7 +112,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
     // Sized for the matches before this frame's typing (the field reads
     // it inside the popup); filtered again after, the list scrolls if
     // more match, and the popup fits them the next frame.
-    var matches = try filter(f, id, query.items, items);
+    var matches = try filter(f, id, matchedPart(query.items, opts), items);
     // Opening on `initial`: its place among the matches (all of them,
     // the query being empty).
     if (opening) if (opts.initial) |want| for (matches, 0..) |m, k| {
@@ -129,12 +144,11 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
             else => {},
         }
     };
-    const before = query.items.len;
-    const before_hash = std.hash.Wyhash.hash(0, query.items);
+    const before = std.hash.Wyhash.hash(0, matchedPart(query.items, opts));
     _ = try text_input.textInput(f, field_src, .{ .x = in.x, .y = in.y, .w = in.w, .h = field_h }, gpa, query, .{ .placeholder = opts.placeholder, .label = opts.label });
-    if (query.items.len != before or std.hash.Wyhash.hash(0, query.items) != before_hash) {
+    if (std.hash.Wyhash.hash(0, matchedPart(query.items, opts)) != before) {
         st.selected = 0;
-        matches = try filter(f, id, query.items, items);
+        matches = try filter(f, id, matchedPart(query.items, opts), items);
     }
     if (matches.len > 0) {
         const last: isize = @intCast(matches.len - 1);
@@ -155,7 +169,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         const item = items[matches[row.index]];
         const in_row = row.inner(); // clear of the scrollbar
         const r: Rect = .{ .x = in_row.x + pad_x, .y = in_row.y, .w = @max(0, in_row.w - 2 * pad_x), .h = in_row.h };
-        const lit = try common.matched(f, query.items, item.label);
+        const lit = try common.matched(f, matchedPart(query.items, opts), item.label);
         if (item.detail.len > 0) {
             const dw = @min(r.w / 2, @ceil(measure.width(f.faces, item.detail, f.theme.text_sizes.caption * s)));
             try label.label(f, .{ .x = r.x, .y = r.y, .w = @max(0, r.w - dw - pad_x), .h = r.h }, item.label, .{ .highlight = lit });
@@ -279,6 +293,11 @@ const Fixture = struct {
     /// `Options.initial` and what `Options.highlighted` was given.
     initial: ?usize = null,
     highlighted: ?usize = 99,
+    /// `Options.opening_text` and `match_from`; glyphs drawn in the
+    /// matched letters' color last frame.
+    opening_text: []const u8 = "",
+    match_from: usize = 0,
+    lit: usize = 0,
 
     fn init(x: *Fixture) !void {
         x.* = .{};
@@ -297,7 +316,7 @@ const Fixture = struct {
         // Something focused before: the palette gives it back on close.
         x.behind = f.id(@src(), 0);
         _ = try f.interact(x.behind, .{ .x = 0, .y = 560, .w = 800, .h = 40 }, .{ .click = true, .focus = true });
-        x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{ .initial = x.initial, .highlighted = &x.highlighted });
+        x.chosen = try palette(&f, @src(), &x.open, testing.allocator, &x.query, &commands, .{ .initial = x.initial, .highlighted = &x.highlighted, .opening_text = x.opening_text, .match_from = x.match_from });
         x.shown.clearRetainingCapacity();
         x.bounds.clearRetainingCapacity();
         for (f.semantics.nodes.items) |n| if (n.role == .label) {
@@ -306,7 +325,11 @@ const Fixture = struct {
                 try x.bounds.append(testing.allocator, n.bounds);
             };
         };
-        try f.end();
+        try f.end(); // the popup's layer put on the list
+        x.lit = 0;
+        for (f.list.commands.items) |c| if (c == .glyph and std.meta.eql(c.glyph.color, f.theme.colors.accent)) {
+            x.lit += 1;
+        };
     }
 };
 
@@ -552,4 +575,63 @@ test "with more items than fit, the shortcuts stay clear of the scrollbar" {
         try f.end();
         try testing.expect(details > 0);
     }
+}
+
+test "#832: opening with text puts the caret at its end; typing appends" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opening_text = ">";
+    try x.frame();
+    try testing.expectEqualStrings(">", x.query.items);
+    t_ui.typeText(&x.t.ui, "of");
+    try x.frame();
+    try testing.expectEqualStrings(">of", x.query.items);
+}
+
+test "#832: match_from ranks on the rest of the query and highlights only within the labels" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opening_text = ">";
+    x.match_from = 1;
+    try x.frame();
+    t_ui.typeText(&x.t.ui, "pro");
+    try x.frame();
+    try testing.expectEqual(1, x.shown.items.len);
+    try testing.expectEqualStrings("proof", x.shown.items[0]);
+    try testing.expectEqual(3, x.lit); // p, r and o, not ">"
+}
+
+test "#832: a match_from past the query's end lists every item" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opening_text = "x";
+    x.match_from = 5;
+    try x.frame();
+    try x.frame();
+    try testing.expectEqual(commands.len, x.shown.items.len);
+}
+
+test "#832: a change before match_from alone keeps the highlighted row; one after it starts again at the first" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opening_text = ">";
+    x.match_from = 1;
+    x.initial = 3;
+    try x.frame();
+    try testing.expectEqual(3, x.highlighted);
+    // The prefix edited (a mode switch the app reads): ">" to "#".
+    t_ui.key(&x.t.ui, .home);
+    t_ui.key(&x.t.ui, .delete);
+    t_ui.typeText(&x.t.ui, "#");
+    try x.frame();
+    try testing.expectEqualStrings("#", x.query.items);
+    try testing.expectEqual(3, x.highlighted);
+    t_ui.key(&x.t.ui, .end);
+    t_ui.typeText(&x.t.ui, "s");
+    try x.frame();
+    try testing.expectEqual(0, x.highlighted);
 }
