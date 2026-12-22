@@ -25,8 +25,14 @@
 //! filtered groups, color glyphs, variable font instances, gradients
 //! that repeat, reflect or fade, and glyphs of fonts it can't embed.
 //!
+//! Untrusted fonts: a TrueType face is embedded only when its directory
+//! is the parsed face's (glyf, loca, hmtx the same, head, hhea, maxp
+//! there) and its glyphs don't overlap in glyf, so a subset is never
+//! bigger than its font; else, like a CID-keyed CFF font, its glyphs
+//! are drawn as images. Fallback images share `Options.max_raster_total`.
+//!
 //! ponytail: a CFF font is embedded whole (FontFile3 OpenType), not
-//! subset, and one in a collection is drawn as an image; ToUnicode comes
+//! subset, and one in a collection or CID-keyed is drawn as an image; ToUnicode comes
 //! from the font's cmap reversed (code points below U+20000), so a
 //! ligature or an alternate the cmap doesn't name copies as nothing;
 //! each glyph is its own text object; images aren't shared between
@@ -58,8 +64,12 @@ pub const Page = struct {
 /// How pages are written.
 pub const Options = struct {
     /// A pixel's size in points (1/72 inch): 0.75 is 96 pixels to the
-    /// inch. Pages are at most 14,400 points a side (PDF's limit).
+    /// inch. Pages are at most 14,400 points a side (PDF's limit);
+    /// values are clamped to 1e-3..1e3, others (NaN, 0, negative) 0.75.
     points_per_pixel: f32 = 0.75,
+    /// Pixels the whole document's fallback images may hold together;
+    /// past it a command needing one is left out.
+    max_raster_total: usize = 4 * max_raster_pixels,
 };
 
 /// What writing fails with: memory, the writer, or the software
@@ -78,7 +88,7 @@ const max_side_pt = 14400;
 pub fn write(gpa: std.mem.Allocator, out: *std.Io.Writer, pages: []const Page, glyphs: *GlyphCache, opts: Options) Error!void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var d: Doc = .{ .a = arena.allocator(), .gpa = gpa, .glyphs = glyphs };
+    var d: Doc = .{ .a = arena.allocator(), .gpa = gpa, .glyphs = glyphs, .raster_left = opts.max_raster_total };
     defer if (d.rasterizer) |*r| r.deinit(gpa);
     _ = try d.reserve(); // 1: the catalog
     _ = try d.reserve(); // 2: the page tree
@@ -169,6 +179,10 @@ const Doc = struct {
     xobjects: std.ArrayList(u32) = .empty,
     patterns: std.ArrayList(u32) = .empty,
     fonts: std.AutoArrayHashMapUnmanaged(u16, UsedFont) = .empty,
+    /// Whether each font seen can be embedded (`embeddable`).
+    checked: std.AutoHashMapUnmanaged(u16, bool) = .empty,
+    /// Fallback image pixels the document may still hold.
+    raster_left: usize = 0,
     alphas: std.AutoHashMapUnmanaged(u8, u32) = .empty,
     window: ?[]u8 = null,
     // The page being written.
@@ -220,7 +234,7 @@ const Doc = struct {
     }
 
     fn page(d: *Doc, p: Page, ppp_in: f32) Error!u32 {
-        const ppp = if (std.math.isFinite(ppp_in) and ppp_in > 0) ppp_in else 0.75;
+        const ppp = if (std.math.isFinite(ppp_in) and ppp_in > 0) std.math.clamp(ppp_in, 1e-3, 1e3) else 0.75;
         d.width = if (std.math.isFinite(p.width)) std.math.clamp(p.width, 1, max_side_pt / ppp) else 1;
         d.height = if (std.math.isFinite(p.height)) std.math.clamp(p.height, 1, max_side_pt / ppp) else 1;
         d.page_buf = .empty;
@@ -325,7 +339,8 @@ const Doc = struct {
         try d.ext_g.append(d.a, state);
         try d.emit("q ", .{});
         if (g.clip) |c| {
-            try d.segments(c.segments, c.transform);
+            // An empty clip path clips everything, as zui draws it.
+            if (c.segments.len == 0) try d.emit("0 0 0 0 re ", .{}) else try d.segments(c.segments, c.transform);
             try d.emit("{s} n ", .{if (c.rule == .even_odd) "W*" else "W"});
         }
         try d.emit("/R{d} gs /R{d} Do Q\n", .{ state, f });
@@ -447,6 +462,7 @@ const Doc = struct {
     }
 
     fn pathCmd(d: *Doc, cmds: []const Command, i: usize, p: path.Path) Error!void {
+        if (p.segments.len == 0) return;
         const op: []const u8 = if (p.stroke != null) "S" else if (p.rule == .even_odd) "f*" else "f";
         switch (p.paint) {
             .solid => |c| if (p.stroke != null) try d.stroke(c) else try d.fill(c),
@@ -548,8 +564,11 @@ const Doc = struct {
 
     /// An image XObject of premultiplied ARGB pixels, its alpha a soft mask.
     fn imageObject(d: *Doc, pixels: []const u32, w: usize, h: usize, stride: usize, smooth: bool) error{OutOfMemory}!u32 {
-        const rgb = try d.a.alloc(u8, w * h * 3);
-        const al = try d.a.alloc(u8, w * h);
+        // Only the deflated bytes are kept.
+        const rgb = try d.gpa.alloc(u8, w * h * 3);
+        defer d.gpa.free(rgb);
+        const al = try d.gpa.alloc(u8, w * h);
+        defer d.gpa.free(al);
         var opaque_all = true;
         for (0..h) |y| for (0..w) |x| {
             const p = pixels[y * stride + x];
@@ -580,7 +599,8 @@ const Doc = struct {
         if (x1 <= x0 or y1 <= y0) return;
         const w: usize = @intFromFloat(x1 - x0);
         const h: usize = @intFromFloat(y1 - y0);
-        if (w * h > max_raster_pixels) return;
+        if (w * h > max_raster_pixels or w * h > d.raster_left) return;
+        d.raster_left -= w * h;
         const moved = try d.gpa.alloc(Command, cmds.len);
         defer d.gpa.free(moved);
         for (moved, cmds) |*m, c| m.* = DrawList.translated(c, -x0, -y0);
@@ -602,7 +622,13 @@ const Doc = struct {
         if (g.font >= fonts.len) return;
         const f = &fonts[g.font];
         if (g.id >= f.num_glyphs) return;
-        if (!embeddable(f)) {
+        // Checked once a font: `subsetFits` reads every glyph's loca entry.
+        const ok = d.checked.get(g.font) orelse ok: {
+            const v = embeddable(f);
+            try d.checked.put(d.a, g.font, v);
+            break :ok v;
+        };
+        if (!ok) {
             const s = if (std.math.isFinite(g.size)) @abs(g.size) else 0;
             return d.raster(cmds[i .. i + 1], .{ .x = g.x - s, .y = g.y - 1.5 * s, .w = 3 * s + 2, .h = 2.5 * s + 2 });
         }
@@ -648,16 +674,19 @@ const Doc = struct {
                 v /= 26;
             }
             const name = try std.fmt.allocPrint(d.a, "{s}+ZuiFont{d}", .{ &tag, k });
-            const truetype = f.tables.glyf != null;
-            const program = if (truetype) p: {
-                const bytes = try subset(d.a, f, u.used.keys());
+            const truetype = trueType(f);
+            // A subset that can't be made (`embeddable` checked it can)
+            // leaves the font unembedded: viewers put one in its place.
+            const program: ?u32 = if (truetype) p: {
+                const bytes = try subset(d.a, f, u.used.keys()) orelse break :p null;
                 break :p try d.stream(try std.fmt.allocPrint(d.a, "/Length1 {d}", .{bytes.len}), bytes);
             } else try d.stream("/Subtype /OpenType", f.data);
+            const file = if (program) |o| try std.fmt.allocPrint(d.a, " /{s} {d} 0 R", .{ if (truetype) "FontFile2" else "FontFile3", o }) else "";
             const b = f.bbox;
-            const fd = try d.add(try std.fmt.allocPrint(d.a, "<< /Type /FontDescriptor /FontName /{s} /Flags 4 /FontBBox [{f} {f} {f} {f}] /ItalicAngle 0 /Ascent {f} /Descent {f} /CapHeight {f} /StemV 80 /{s} {d} 0 R >>", .{
+            const fd = try d.add(try std.fmt.allocPrint(d.a, "<< /Type /FontDescriptor /FontName /{s} /Flags 4 /FontBBox [{f} {f} {f} {f}] /ItalicAngle 0 /Ascent {f} /Descent {f} /CapHeight {f} /StemV 80{s} >>", .{
                 name,                                       num(@as(f32, @floatFromInt(b.x_min)) * em),    num(@as(f32, @floatFromInt(b.y_min)) * em),     num(@as(f32, @floatFromInt(b.x_max)) * em),
                 num(@as(f32, @floatFromInt(b.y_max)) * em), num(@as(f32, @floatFromInt(f.ascender)) * em), num(@as(f32, @floatFromInt(f.descender)) * em), num(@as(f32, @floatFromInt(f.ascender)) * em),
-                if (truetype) "FontFile2" else "FontFile3", program,
+                file,
             }));
             var widths: std.ArrayList(u8) = .empty;
             for (u.used.keys()) |gid| try widths.print(d.a, "{d} [{f}] ", .{ gid, num(@as(f32, @floatFromInt(f.hMetric(gid).advance)) * em) });
@@ -723,11 +752,22 @@ fn pathBounds(p: path.Path) Rect {
     return .{ .x = x0 - g, .y = y0 - g, .w = x1 - x0 + 2 * g, .h = y1 - y0 + 2 * g };
 }
 
-/// Whether a font's glyphs can be written as text in it.
+/// Whether a font's outlines are TrueType's, what a subset is made of.
+fn trueType(f: *const Font) bool {
+    return f.tables.glyf != null and f.tables.loca != null;
+}
+
+/// Whether a font's glyphs can be written as text in it: a TrueType
+/// face whose directory is found and whose glyphs don't overlap
+/// (`subsetFits`), or a CFF font, not CID-keyed, outside a collection.
 fn embeddable(f: *const Font) bool {
     if (f.varied or f.hasColor()) return false;
-    if (f.tables.glyf != null and f.tables.loca != null) return tableDirectory(f) != null;
-    return f.tables.cff != null and !std.mem.startsWith(u8, f.data, "ttcf");
+    if (trueType(f)) return tableDirectory(f) != null and subsetFits(f);
+    // ponytail: a CID-keyed CFF font (a ROS) is drawn as images: its
+    // codes would have to be the charset's CIDs, not glyph ids, with W,
+    // ToUnicode and CIDSystemInfo keyed to match.
+    const cff = f.cff orelse return false;
+    return f.tables.cff != null and !cff.cid and !std.mem.startsWith(u8, f.data, "ttcf");
 }
 
 fn be16(b: []const u8, at: usize) ?u16 {
@@ -741,8 +781,11 @@ fn be32(b: []const u8, at: usize) ?u32 {
 }
 
 /// The face's table records (16 bytes each): in a collection, the face
-/// whose glyf is the font's.
+/// whose glyf, loca and hmtx are the parsed font's and which has the
+/// head, hhea and maxp a subset copies; null when none is.
 fn tableDirectory(f: *const Font) ?[]const u8 {
+    const want_glyf = f.tables.glyf orelse return null;
+    const want_loca = f.tables.loca orelse return null;
     const data = f.data;
     const collection = std.mem.startsWith(u8, data, "ttcf");
     const faces: u32 = if (collection) @min(be32(data, 8) orelse 0, Font.max_faces) else 1;
@@ -752,7 +795,12 @@ fn tableDirectory(f: *const Font) ?[]const u8 {
         if (start + 12 + @as(usize, count) * 16 > data.len) return null;
         const dir = data[start + 12 ..][0 .. @as(usize, count) * 16];
         const glyf = tableIn(data, dir, "glyf") orelse continue;
-        if (glyf.ptr == f.tables.glyf.?.ptr) return dir;
+        const loca = tableIn(data, dir, "loca") orelse continue;
+        const hmtx = tableIn(data, dir, "hmtx") orelse continue;
+        if (glyf.ptr != want_glyf.ptr or loca.ptr != want_loca.ptr or hmtx.ptr != f.hmtx.ptr) continue;
+        if ((tableIn(data, dir, "head") orelse continue).len < 54) continue;
+        if (tableIn(data, dir, "hhea") == null or tableIn(data, dir, "maxp") == null) continue;
+        return dir;
     }
     return null;
 }
@@ -771,8 +819,8 @@ fn tableIn(data: []const u8, dir: []const u8, tag: *const [4]u8) ?[]const u8 {
 
 /// Glyph `g`'s bytes in glyf, empty when the font's loca is off.
 fn glyphData(f: *const Font, g: u16) []const u8 {
-    const loca = f.tables.loca.?;
-    const glyf = f.tables.glyf.?;
+    const loca = f.tables.loca orelse return &.{};
+    const glyf = f.tables.glyf orelse return &.{};
     const at: usize = g;
     const s: usize, const e: usize = if (f.long_loca)
         .{ be32(loca, 4 * at) orelse return &.{}, be32(loca, 4 * at + 4) orelse return &.{} }
@@ -782,20 +830,31 @@ fn glyphData(f: *const Font, g: u16) []const u8 {
     return glyf[s..e];
 }
 
+/// Whether every glyph's bytes, padded, come to no more than glyf with
+/// a glyph's padding each: true of any font whose glyphs don't overlap.
+/// A subset is then never bigger than its font (its loca, a hostile
+/// font's every entry at one big glyph, can't make it so).
+fn subsetFits(f: *const Font) bool {
+    const glyf = f.tables.glyf orelse return false;
+    var total: u64 = 0;
+    for (0..f.num_glyphs) |g| total += (glyphData(f, @intCast(g)).len + 3) / 4 * 4;
+    return total <= glyf.len + 3 * @as(u64, f.num_glyphs) and total + f.data.len <= std.math.maxInt(u32);
+}
+
 /// A TrueType font holding only `used` glyphs (and glyph 0, and the
 /// glyphs composites are made of), every glyph id kept: head, hhea,
 /// maxp, hmtx and the hinting tables copied, glyf and loca (long) made
-/// anew.
-fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMemory}![]const u8 {
-    const dir = tableDirectory(f).?;
+/// anew; null when the font has no such face or the subset's offsets
+/// don't fit (`embeddable` checks they do).
+fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMemory}!?[]const u8 {
+    const dir = tableDirectory(f) orelse return null;
     const keep = try a.alloc(bool, f.num_glyphs);
     @memset(keep, false);
+    // Each glyph queued once, when first kept: at most num_glyphs.
     var todo: std.ArrayList(u16) = .empty;
-    try todo.append(a, 0);
-    try todo.appendSlice(a, used);
+    try queue(a, &todo, keep, 0);
+    for (used) |g| try queue(a, &todo, keep, g);
     while (todo.pop()) |g| {
-        if (g >= f.num_glyphs or keep[g]) continue;
-        keep[g] = true;
         const b = glyphData(f, g);
         if (b.len < 10 or (std.mem.readInt(i16, b[0..2], .big) >= 0)) continue;
         // A composite: its components, each once (`keep`), so bounded.
@@ -803,7 +862,7 @@ fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMe
         while (true) {
             const flags = be16(b, at) orelse break;
             const comp = be16(b, at + 2) orelse break;
-            try todo.append(a, comp);
+            try queue(a, &todo, keep, comp);
             at += 4 + @as(usize, if (flags & 1 != 0) 4 else 2) + @as(usize, if (flags & 8 != 0) 2 else if (flags & 0x40 != 0) 4 else if (flags & 0x80 != 0) 8 else 0);
             if (flags & 0x20 == 0) break;
         }
@@ -811,13 +870,13 @@ fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMe
     var glyf: std.ArrayList(u8) = .empty;
     var loca: std.ArrayList(u8) = .empty;
     for (0..f.num_glyphs) |g| {
-        try appendBe32(a, &loca, @intCast(glyf.items.len));
+        try appendBe32(a, &loca, std.math.cast(u32, glyf.items.len) orelse return null);
         if (!keep[g]) continue;
         try glyf.appendSlice(a, glyphData(f, @intCast(g)));
         while (glyf.items.len % 4 != 0) try glyf.append(a, 0);
     }
-    try appendBe32(a, &loca, @intCast(glyf.items.len));
-    const head = try a.dupe(u8, tableIn(f.data, dir, "head").?);
+    try appendBe32(a, &loca, std.math.cast(u32, glyf.items.len) orelse return null);
+    const head = try a.dupe(u8, tableIn(f.data, dir, "head") orelse return null);
     if (head.len >= 54) {
         @memset(head[8..12], 0); // checkSumAdjustment, set below
         std.mem.writeInt(i16, head[50..52], 1, .big); // long loca
@@ -836,13 +895,13 @@ fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMe
     while (pow * 2 <= count) : (log2 += 1) pow *= 2;
     try appendBe32(a, &out, 0x00010000);
     for ([_]u16{ count, pow * 16, log2, count * 16 - pow * 16 }) |v| try appendBe16(a, &out, v);
-    var offset: u32 = 12 + 16 * @as(u32, count);
+    var offset: u64 = 12 + 16 * @as(u64, count);
     for (tables.items) |t| {
         try out.appendSlice(a, t.tag);
         try appendBe32(a, &out, checksum(t.data));
-        try appendBe32(a, &out, offset);
-        try appendBe32(a, &out, @intCast(t.data.len));
-        offset += @intCast((t.data.len + 3) / 4 * 4);
+        try appendBe32(a, &out, std.math.cast(u32, offset) orelse return null);
+        try appendBe32(a, &out, std.math.cast(u32, t.data.len) orelse return null);
+        offset += (t.data.len + 3) / 4 * 4;
     }
     var head_at: usize = 0;
     for (tables.items) |t| {
@@ -852,6 +911,12 @@ fn subset(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutOfMe
     }
     if (head.len >= 12) std.mem.writeInt(u32, out.items[head_at + 8 ..][0..4], 0xB1B0AFBA -% checksum(out.items), .big);
     return out.items;
+}
+
+fn queue(a: std.mem.Allocator, todo: *std.ArrayList(u16), keep: []bool, g: u16) error{OutOfMemory}!void {
+    if (g >= keep.len or keep[g]) return;
+    keep[g] = true;
+    try todo.append(a, g);
 }
 
 fn checksum(b: []const u8) u32 {
@@ -922,6 +987,8 @@ fn toUnicode(a: std.mem.Allocator, f: *const Font, used: []const u16) error{OutO
 const testing = std.testing;
 const pdf = @import("../media/pdf/pdf.zig");
 const bundled = @import("../font/bundled.zig");
+const inflate = @import("../media/inflate.zig");
+const TestFont = @import("../font/test_font.zig").TestFont;
 
 const Sink = struct {
     list: *std.ArrayList(Command),
@@ -1108,7 +1175,7 @@ test "a subset keeps every glyph id, the used ones' outlines and composites' par
     defer arena.deinit();
     const f = try Font.parse(bundled.sans);
     const a_ = f.glyphIndex('a');
-    const s = try subset(arena.allocator(), &f, &.{a_});
+    const s = (try subset(arena.allocator(), &f, &.{a_})).?;
     const sub = try Font.parse(s);
     try testing.expectEqual(f.num_glyphs, sub.num_glyphs);
     try testing.expect(glyphData(&sub, a_).len > 0);
@@ -1125,7 +1192,7 @@ test "a subset keeps every glyph id, the used ones' outlines and composites' par
     }
     const c = composite.?;
     const comp = be16(glyphData(&f, c), 12).?;
-    const s2 = try subset(arena.allocator(), &f, &.{c});
+    const s2 = (try subset(arena.allocator(), &f, &.{c})).?;
     const sub2 = try Font.parse(s2);
     try testing.expect(glyphData(&sub2, comp).len > 0);
     // The whole file's checksum is what head says it is.
@@ -1173,6 +1240,196 @@ test "pages sized in points; synthetic styles; hostile commands written as a doc
     }
     try testing.expect(std.mem.indexOf(u8, out.written(), "nan") == null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "inf") == null);
+}
+
+/// Where `tag`'s record is in a font's (not a collection's) directory.
+fn recordOf(data: []const u8, tag: *const [4]u8) usize {
+    const count = be16(data, 4).?;
+    for (0..count) |i| {
+        if (std.mem.eql(u8, data[12 + 16 * i ..][0..4], tag)) return 12 + 16 * i;
+    }
+    unreachable;
+}
+
+/// A page of glyphs `ids` in `font`, written; the caller frees it.
+fn writeGlyphs(glyphs: *GlyphCache, font: u16, ids: []const u16) ![]u8 {
+    var cmds: std.ArrayList(Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    for (ids, 0..) |id, i| try cmds.append(testing.allocator, .{ .glyph = .{ .font = font, .id = id, .size = 12, .x = @floatFromInt(4 + 8 * (i % 20)), .y = @floatFromInt(14 + 14 * (i / 20)), .color = .hex(0) } });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try write(testing.allocator, &out.writer, &.{.{ .commands = cmds.items, .width = 200, .height = 100 }}, glyphs, .{});
+    var d = try pdf.Document.open(testing.allocator, out.written(), .{});
+    d.deinit();
+    return out.toOwnedSlice();
+}
+
+test "a font with glyf and a CFF table but no loca is not taken for TrueType" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    var t: TestFont = .{ .cff = true, .extra = &.{.{ .tag = "glyf", .data = "glyf data" }} };
+    defer t.deinit();
+    const f = try glyphs.addFont(try Font.parse(try t.build(false)));
+    const cff = try writeGlyphs(&glyphs, f, &.{1});
+    defer testing.allocator.free(cff);
+    try testing.expect(std.mem.indexOf(u8, cff, "/FontFile3") != null);
+
+    const a_ = (try Font.parse(bundled.sans)).glyphIndex('a');
+    const no_loca = try testing.allocator.dupe(u8, bundled.sans);
+    defer testing.allocator.free(no_loca);
+    @memcpy(no_loca[recordOf(no_loca, "loca")..][0..4], "CFF ");
+    const f1 = try glyphs.addFont(try Font.parse(no_loca));
+    const one = try writeGlyphs(&glyphs, f1, &.{a_});
+    defer testing.allocator.free(one);
+    try testing.expect(std.mem.indexOf(u8, one, "/FontFile2") == null);
+}
+
+test "in a collection, a decoy face holding another's glyf, hmtx and loca but no head is not the face embedded" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const a_ = (try Font.parse(bundled.sans)).glyphIndex('a');
+    const shift = 12 + 8 + 12 + 3 * 16;
+    const ttc = try testing.allocator.alloc(u8, shift + bundled.sans.len);
+    defer testing.allocator.free(ttc);
+    @memset(ttc[0..shift], 0);
+    @memcpy(ttc[shift..], bundled.sans);
+    @memcpy(ttc[0..4], "ttcf");
+    std.mem.writeInt(u32, ttc[4..8], 0x00010000, .big);
+    std.mem.writeInt(u32, ttc[8..12], 2, .big);
+    std.mem.writeInt(u32, ttc[12..16], 20, .big);
+    std.mem.writeInt(u32, ttc[16..20], shift, .big);
+    std.mem.writeInt(u32, ttc[20..24], 0x00010000, .big);
+    std.mem.writeInt(u16, ttc[24..26], 3, .big);
+    const count = be16(bundled.sans, 4).?;
+    for (0..count) |i| {
+        const at = shift + 12 + 16 * i + 8;
+        std.mem.writeInt(u32, ttc[at..][0..4], be32(ttc, at).? + shift, .big);
+    }
+    for ([_]*const [4]u8{ "glyf", "hmtx", "loca" }, 0..) |tag, i| @memcpy(ttc[32 + 16 * i ..][0..16], ttc[shift + recordOf(bundled.sans, tag) ..][0..16]);
+    const f2 = try glyphs.addFont(try Font.parseFace(ttc, 1));
+    const two = try writeGlyphs(&glyphs, f2, &.{a_});
+    defer testing.allocator.free(two);
+    try testing.expect(std.mem.indexOf(u8, two, "/FontFile2") != null);
+}
+
+test "glyphs overlapping in glyf (every other loca entry its end) are drawn as images, the file bounded" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const overlap = try testing.allocator.dupe(u8, bundled.sans);
+    defer testing.allocator.free(overlap);
+    const sans = try Font.parse(bundled.sans);
+    const loca_at = be32(overlap, recordOf(overlap, "loca") + 8).?;
+    const glyf_len = sans.tables.glyf.?.len;
+    for (0..@as(usize, sans.num_glyphs) + 1) |k| {
+        const v: u32 = if (k % 2 == 0) 0 else @intCast(glyf_len);
+        if (sans.long_loca)
+            std.mem.writeInt(u32, overlap[loca_at + 4 * k ..][0..4], v, .big)
+        else
+            std.mem.writeInt(u16, overlap[loca_at + 2 * k ..][0..2], @intCast(@min(v / 2, 0xffff)), .big);
+    }
+    const f3 = try glyphs.addFont(try Font.parse(overlap));
+    var ids: [60]u16 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(2 * i + 2);
+    const three = try writeGlyphs(&glyphs, f3, &ids);
+    defer testing.allocator.free(three);
+    try testing.expect(three.len < bundled.sans.len);
+}
+
+/// Page 1's content stream, inflated; the caller frees it.
+fn contentOf(doc: []const u8) ![]u8 {
+    const at = std.mem.indexOf(u8, doc, "/Contents ").? + "/Contents ".len;
+    const end = std.mem.indexOfScalarPos(u8, doc, at, ' ').?;
+    const head = try std.fmt.allocPrint(testing.allocator, "\n{s} 0 obj", .{doc[at..end]});
+    defer testing.allocator.free(head);
+    const obj = std.mem.indexOf(u8, doc, head).?;
+    const s = std.mem.indexOfPos(u8, doc, obj, "stream\n").? + "stream\n".len;
+    const e = std.mem.indexOfPos(u8, doc, s, "\nendstream").?;
+    return inflate.zlib(testing.allocator, doc[s..e], 1 << 24);
+}
+
+fn writeOne(cmds: []const Command, glyphs: *GlyphCache, opts: Options) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try write(testing.allocator, &out.writer, &.{.{ .commands = cmds, .width = 100, .height = 100 }}, glyphs, opts);
+    var d = try pdf.Document.open(testing.allocator, out.written(), .{});
+    d.deinit();
+    return out.toOwnedSlice();
+}
+
+test "points_per_pixel past its range is clamped: pages of 1e-3 to 1e3 points a pixel" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 1, .y = 1 } } }};
+    const cmds = [_]Command{
+        .{ .rect = .{ .bounds = .{ .x = 1, .y = 1, .w = 8, .h = 8 }, .color = .hex(0xff0000) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .filter = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = .hex(0) } },
+        .pop_group,
+    };
+    for ([_]f32{ 1e5, 1e-30, 1e30 }) |ppp| {
+        const doc = try writeOne(&cmds, &glyphs, .{ .points_per_pixel = ppp });
+        defer testing.allocator.free(doc);
+        var d = try pdf.Document.open(testing.allocator, doc, .{});
+        defer d.deinit();
+        const size = d.pageSize(0);
+        try testing.expect(size.w >= 100 * 1e-3 * 0.99 and size.w <= max_side_pt);
+    }
+}
+
+test "fallback images stop at the document's budget; the rest are left out" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var cmds: [10]Command = undefined;
+    for (&cmds) |*c| c.* = .{ .shadow = .{ .bounds = .{ .x = 10, .y = 10, .w = 40, .h = 40 }, .color = .hexa(0x00000080), .blur = 4 } };
+    const doc = try writeOne(&cmds, &glyphs, .{ .max_raster_total = 10_000 });
+    defer testing.allocator.free(doc);
+    const images = std.mem.count(u8, doc, "/ColorSpace /DeviceRGB");
+    try testing.expect(images >= 1 and images <= 4);
+    // The budget is the document's, not each page's.
+    var two: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer two.deinit();
+    try write(testing.allocator, &two.writer, &.{ .{ .commands = &cmds, .width = 100, .height = 100 }, .{ .commands = &cmds, .width = 100, .height = 100 } }, &glyphs, .{ .max_raster_total = 10_000 });
+    try testing.expectEqual(images, std.mem.count(u8, two.written(), "/ColorSpace /DeviceRGB"));
+    const all = try writeOne(&cmds, &glyphs, .{});
+    defer testing.allocator.free(all);
+    try testing.expectEqual(10, std.mem.count(u8, all, "/ColorSpace /DeviceRGB"));
+}
+
+test "a CFF font is embedded whole; a CID-keyed one, whose codes would be CIDs, is drawn as images" {
+    var t: TestFont = .{ .cff = true };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const plain = try glyphs.addFont(f);
+    var keyed = f;
+    keyed.cff.?.cid = true;
+    const cid = try glyphs.addFont(keyed);
+    const one = try writeOne(&.{.{ .glyph = .{ .font = plain, .id = 1, .size = 40, .x = 10, .y = 60, .color = .hex(0) } }}, &glyphs, .{});
+    defer testing.allocator.free(one);
+    try testing.expect(std.mem.indexOf(u8, one, "/FontFile3") != null);
+    try testing.expect(std.mem.indexOf(u8, one, "/CIDFontType0") != null);
+    const two = try writeOne(&.{.{ .glyph = .{ .font = cid, .id = 1, .size = 40, .x = 10, .y = 60, .color = .hex(0) } }}, &glyphs, .{});
+    defer testing.allocator.free(two);
+    try testing.expect(std.mem.indexOf(u8, two, "/FontFile3") == null);
+    try testing.expect(std.mem.indexOf(u8, two, "/Subtype /Image") != null);
+}
+
+test "a group clipped to an empty path clips everything; an empty path draws nothing" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const doc = try writeOne(&.{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 50, .h = 50 }, .clip = .{ .segments = &.{}, .paint = .{ .solid = .hex(0) } }, .opacity = 128 } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 50, .h = 50 }, .color = .hex(0) } },
+        .pop_group,
+        .{ .path = .{ .segments = &.{}, .paint = .{ .solid = .hex(0) } } },
+    }, &glyphs, .{});
+    defer testing.allocator.free(doc);
+    const content = try contentOf(doc);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.indexOf(u8, content, "q W n") == null);
+    try testing.expect(std.mem.indexOf(u8, content, "0 0 0 0 re W n") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "cm f Q") == null);
 }
 
 test "out of memory anywhere leaks nothing" {
