@@ -489,6 +489,7 @@ test {
     _ = @import("builder/grid.zig");
     _ = @import("builder/builder.zig");
     _ = @import("builder/screen.zig");
+    _ = @import("builder/live.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");

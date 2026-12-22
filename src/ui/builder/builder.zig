@@ -75,6 +75,8 @@ pub const write = file.write;
 pub const Loaded = file.Loaded;
 pub const Problem = file.Problem;
 pub const LoadError = file.LoadError;
+/// A screen file read again when it changes (#725): `live.zig`.
+pub const Live = @import("live.zig").Live;
 
 /// Spacing: a theme step (`Theme.Spacing`) or logical pixels.
 pub const Space = union(enum) {

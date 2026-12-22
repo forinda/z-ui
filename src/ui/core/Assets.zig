@@ -77,7 +77,8 @@ const Source = union(enum) {
     path: [:0]const u8,
 };
 
-const Stamp = struct { size: u64, mtime: i96 };
+/// A file's size and modification time: what tells it changed.
+pub const Stamp = struct { size: u64, mtime: i96 };
 
 const Entry = struct {
     name: []const u8,
@@ -253,8 +254,14 @@ fn recheck(a: *Assets, e: *Entry, now_ms: u64) void {
 
 /// The file's size and mtime; null when it can't be looked at.
 fn stampOf(a: *Assets, path: [:0]const u8) ?Stamp {
+    return fileStamp(a.fileIo(), path);
+}
+
+/// A file's size and mtime (statx on Linux, else through `io`); null
+/// when it can't be looked at. Live screen files too (`builder.Live`).
+pub fn fileStamp(io: Io, path: [:0]const u8) ?Stamp {
     if (builtin.os.tag != .linux) {
-        const st = std.Io.Dir.cwd().statFile(a.fileIo(), path, .{}) catch return null;
+        const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
         return .{ .size = st.size, .mtime = st.mtime.nanoseconds };
     }
     const linux = std.os.linux;
@@ -339,14 +346,20 @@ fn work(a: *Assets, j: *Job) void {
 // ponytail: off Linux a file swapped for a FIFO between the look and
 // the read blocks this job's thread (never the frame's, given an `io`).
 fn readFile(a: *Assets, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
-    if (builtin.os.tag == .linux) return files.read(a.gpa, path, max);
-    const io = a.fileIo();
+    return readWhole(a.gpa, a.fileIo(), path, max);
+}
+
+/// A regular file whole, at most `max` bytes (past it, `max` bytes: the
+/// caller's check refuses them); null when it can't be read. Never
+/// blocks on a FIFO (`files.read` on Linux).
+pub fn readWhole(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    if (builtin.os.tag == .linux) return files.read(gpa, path, max);
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     if (st.kind != .file) return null;
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a.gpa, .limited(max)) catch |err| switch (err) {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // Past `max`: the caller's check refuses it, as files.read's.
-        error.StreamTooLong => try a.gpa.alloc(u8, max),
+        error.StreamTooLong => try gpa.alloc(u8, max),
         else => null,
     };
 }

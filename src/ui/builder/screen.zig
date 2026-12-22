@@ -44,8 +44,7 @@ const Props = builder.Props;
 
 // ponytail: customs, lists, tables, menus and the standard dialogs
 // aren't in files (a slot builds them: they take functions or
-// pointers); the app picks up a changed file by `load`ing the bytes it's
-// given, nothing watches files.
+// pointers). A file read again when it changes: `live.zig` (#725).
 
 /// A size in a file: `.fit`, `.grow`, `.{ .fixed = 80 }`, `.{ .percent
 /// = 50 }`, or any `layout.Size` as `.{ .size = .{ ... } }`.
