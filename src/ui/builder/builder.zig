@@ -49,6 +49,16 @@ const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
 const w = @import("../widgets/widgets.zig");
 const placement = @import("grid.zig");
+const file = @import("screen.zig");
+
+/// A screen as a file (#850): `screen.zig`.
+pub const Screen = file.Screen;
+pub const show = file.show;
+pub const load = file.load;
+pub const write = file.write;
+pub const Loaded = file.Loaded;
+pub const Problem = file.Problem;
+pub const LoadError = file.LoadError;
 
 /// Spacing: a theme step (`Theme.Spacing`) or logical pixels.
 pub const Space = union(enum) {
@@ -174,7 +184,7 @@ fn Merge(comptime parts: []const type) type {
         var names: []const [:0]const u8 = &.{};
         var types: []const type = &.{};
         var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
-        @setEvalBranchQuota(20_000);
+        @setEvalBranchQuota(200_000);
         for (parts, 0..) |P, i| {
             const info = @typeInfo(P).@"struct";
             next: for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
@@ -531,7 +541,7 @@ pub fn Ui(comptime App: type) type {
                                     break :blk .{ .column = kp.column, .row = kp.row, .column_span = kp.column_span, .row_span = kp.row_span };
                                 },
                             });
-                            const cols: u32 = @intCast(@max(1, p.columns.len));
+                            const cols: u32 = @intCast(std.math.clamp(p.columns.len, 1, layout.max_tracks));
                             const got = try placement.autoPlace(f.arena, cols, @intCast(@min(p.rows.len, layout.max_tracks)), wants.items);
                             placed = got.cells;
                             st.grid = .{
@@ -727,11 +737,21 @@ pub fn Ui(comptime App: type) type {
 /// widgets, then sends the frame's messages to `App.update` in the order
 /// of the events behind them. Returns the first error.
 pub fn render(f: *Frame, app: anytype, comptime screen: fn (*const @TypeOf(app.*), *Ui(@TypeOf(app.*))) void) !void {
+    return renderWith(f, app, {}, struct {
+        fn call(_: void, a: *const @TypeOf(app.*), ui: *Ui(@TypeOf(app.*))) void {
+            screen(a, ui);
+        }
+    }.call);
+}
+
+/// `render` with a context `screen` is called with first: a screen read
+/// from a file (`show`).
+pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@TypeOf(ctx), *const @TypeOf(app.*), *Ui(@TypeOf(app.*))) void) !void {
     const App = @TypeOf(app.*);
     var ui: Ui(App) = .{ .f = f, .app = app };
     // zui draws only what's built: the window's background first.
     try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
-    screen(app, &ui);
+    screen(ctx, app, &ui);
     if (ui.failed) |e| return e;
     const top = ui.top orelse return;
     try ui.collect(top, false);

@@ -96,7 +96,7 @@ pub fn build(b: *std.Build) void {
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
         test_step.dependOn(&run_tests.step);
     }
-    // The builder's compile-time checks (#848): each screen must fail to
+    // The builder's compile-time checks (#848, and screen files' #850): each must fail to
     // compile, with an error line ending as given.
     for ([_][2][]const u8{
         .{ "unknown_prop", "has no member named 'kind'" },
@@ -109,6 +109,11 @@ pub fn build(b: *std.Build) void {
         .{ "leaf_mount", "a label has no children" },
         .{ "no_gpa", "a text field needs App.gpa, the allocator its text grows with" },
         .{ "msg_without_update", "App.Msg needs App.update(app: *App, msg: App.Msg)" },
+        .{ "zon_unknown_kind", "expected type 'builder.screen.Screen(compile_errors.App)'" },
+        .{ "zon_unknown_prop", "unexpected field 'kind'" },
+        .{ "zon_missing_msg", "enum compile_errors.App.Msg has no member named 'nope'" },
+        .{ "zon_bad_bind", "enum builder.screen.Bound(compile_errors.App,bool) has no member named 'count'" },
+        .{ "zon_unfilled_slot", "builder: slot list has no function in show's slots" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();

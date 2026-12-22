@@ -1,0 +1,24 @@
+// A screen of every kind a file holds (#850), the same nodes as the
+// `chain` in screen.zig's tests.
+.{ .column = .{ .padding = .lg, .gap = .md, .children = .{
+    .{ .row = .{ .gap = .sm, .cross_align = .center, .children = .{
+        .{ .label = .{ .text = "Projects", .role = .title, .width = .grow } },
+        .{ .button = .{ .text = "Go", .kind = .primary, .on_click = .go } },
+    } } },
+    .{ .checkbox = .{ .text = "Agree", .bind = .agree, .on_change = .toggled } },
+    .{ .@"switch" = .{ .text = "Save automatically", .bind = .autosave } },
+    .{ .segmented = .{ .labels = .{ "One", "Two" }, .label = "Pick", .bind = .pick, .on_change = .picked } },
+    .{ .text_field = .{ .label = "Name", .bind = .name, .placeholder = "Your name", .width = .{ .fixed = 240 }, .on_submit = .named } },
+    .{ .grid = .{ .columns = .{ .fit, .{ .fr = 1 } }, .gap = .sm, .children = .{
+        .{ .label = .{ .text = "Key" } },
+        .{ .label = .{ .text = "Value" } },
+    } } },
+    .{ .tabs = .{ .labels = .{ "First", "Second" }, .bind = .tab, .children = .{
+        .{ .label = .{ .text = "First page" } },
+        .{ .label = .{ .text = "Second page" } },
+    } } },
+    .{ .slot = .total },
+    .{ .dialog = .{ .title = "Settings", .bind = .open, .on_close = .closed, .children = .{
+        .{ .button = .{ .text = "OK" } },
+    } } },
+} } }
