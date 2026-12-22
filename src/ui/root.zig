@@ -203,6 +203,8 @@ pub const media = struct {
     /// `load` into a `Media` (an image, an animation, an SVG, a PDF).
     pub const Kind = @import("media/load.zig").Kind;
     pub const Media = @import("media/load.zig").Media;
+    /// A file built in by `assetSet` (#881).
+    pub const Embedded = @import("media/load.zig").Embedded;
     pub const LoadOptions = @import("media/load.zig").Options;
     pub const LoadError = @import("media/load.zig").Error;
     pub const sniff = @import("media/load.zig").sniff;

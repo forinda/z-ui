@@ -41,6 +41,14 @@ pub const Error = error{
 } || std.mem.Allocator.Error;
 
 /// How much `load` takes on: one budget for every decoder.
+/// A file built into an app (`assetSet` in zui's build.zig, #881): its
+/// name in the set, its kind as sniffed at build time and its bytes.
+pub const Embedded = struct {
+    name: []const u8,
+    kind: Kind,
+    bytes: []const u8,
+};
+
 pub const Options = struct {
     /// The most pixels an image or an animation's canvas may have; an
     /// animation's frames and working copies together twice that (each
