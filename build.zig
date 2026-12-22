@@ -160,6 +160,22 @@ pub fn build(b: *std.Build) void {
     // It reads the committed file: a change to that alone runs it again.
     pairs_tests.addFileInput(b.path("docs/theme-pairs.json"));
     test_step.dependOn(&pairs_tests.step);
+    // Reference screenshots (#859): `zig build docs-shots -- <dir>` draws
+    // the website's reference pictures into <dir>; `test` draws them all.
+    const shots_run = b.addRunArtifact(b.addExecutable(.{ .name = "docs-shots", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/docs_shots.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "zui", .module = zuiModule(b, b.graph.host, .ReleaseSafe) }},
+    }) }));
+    shots_run.addPassthruArgs();
+    b.step("docs-shots", "Draw the website's reference screenshots into the directory given after --").dependOn(&shots_run.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/docs_shots.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters })).step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one
     // icon of the whole set, one of a set of only that icon, and two.
