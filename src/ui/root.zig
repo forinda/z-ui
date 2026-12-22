@@ -492,6 +492,7 @@ test {
     _ = @import("render/png.zig");
     _ = @import("render/golden.zig");
     _ = @import("builder/grid.zig");
+    _ = @import("builder/builder.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");

@@ -1,0 +1,849 @@
+// SPDX-License-Identifier: MIT
+
+//! `zui.builder` (#848): screens composed as chains on one node model.
+//! An app's `screen` function makes nodes (`ui.row()`, `ui.button("Save")`),
+//! sets their props with one generic `set` checked at compile time
+//! against the kind's props, sends messages on events (`.on(.click,
+//! .save)`) to `App.update`, binds widgets to the app's fields by name,
+//! and mounts children; `render` lays the tree out with `zui.layout`
+//! (grid children placed automatically, `grid.zig`), builds each widget
+//! at its rect, and then sends the frame's messages in event order.
+//!
+//! ```zig
+//! const zb = zui.builder;
+//! const Ui = zb.Ui(App);
+//! fn screen(app: *const App, ui: *Ui) void {
+//!     ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+//!         ui.label(ui.fmt("Clicked {d} times.", .{app.clicks})).set(.role, .title),
+//!         ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
+//!     });
+//! }
+//! // in build: try zb.render(f, app, screen);
+//! ```
+//!
+//! Sizes and spacing are logical pixels, multiplied by the frame's
+//! scale. Text is borrowed until `render` returns: literals and the
+//! app's data live long enough; text made for the frame goes through
+//! `ui.fmt` (the frame's arena). Chains take no `try`: the first error
+//! is kept and `render` returns it.
+//!
+//! Elm's architecture (https://guide.elm-lang.org/architecture/) for
+//! messages; React's keys (https://react.dev/learn/rendering-lists) for
+//! ids.
+// ponytail: messages only, no callbacks; what the builder doesn't wrap
+// (lists, tables, menus) goes through `custom`. Slots by name come with
+// ZON screens (#850). A container doesn't scroll: `cut` leaves out
+// children past its end until a list kind comes.
+
+const std = @import("std");
+const Ui_ = @import("../core/Ui.zig");
+const Frame = Ui_.Frame;
+const layout = @import("../core/layout.zig");
+const Rect = @import("../render/DrawList.zig").Rect;
+const Id = @import("../core/id.zig").Id;
+const Icon = @import("../icons/icons.zig").Icon;
+const w = @import("../widgets/widgets.zig");
+const placement = @import("grid.zig");
+
+/// Spacing: a theme step (`Theme.Spacing`) or logical pixels.
+pub const Space = union(enum) {
+    xs,
+    sm,
+    md,
+    lg,
+    xl,
+    xxl,
+    pixels: f32,
+
+    /// `v` logical pixels.
+    pub fn px(v: f32) Space {
+        return .{ .pixels = v };
+    }
+
+    /// In the frame's pixels.
+    fn of(s: Space, f: *const Frame) f32 {
+        const sp = f.theme.spacing;
+        return @round(f.scale * switch (s) {
+            .xs => sp.xs,
+            .sm => sp.sm,
+            .md => sp.md,
+            .lg => sp.lg,
+            .xl => sp.xl,
+            .xxl => sp.xxl,
+            .pixels => |v| v,
+        });
+    }
+};
+
+/// Space inside a container's edges.
+pub const Padding = struct {
+    left: Space = .{ .pixels = 0 },
+    top: Space = .{ .pixels = 0 },
+    right: Space = .{ .pixels = 0 },
+    bottom: Space = .{ .pixels = 0 },
+
+    /// The same on every side.
+    pub fn all(s: Space) Padding {
+        return .{ .left = s, .top = s, .right = s, .bottom = s };
+    }
+
+    /// `x` left and right, `y` top and bottom.
+    pub fn xy(x: Space, y: Space) Padding {
+        return .{ .left = x, .top = y, .right = x, .bottom = y };
+    }
+};
+
+/// The kinds of node.
+pub const Kind = enum { row, column, grid, label, button, icon_button, checkbox, @"switch", segmented, text_field, dialog, tabs, custom };
+
+/// What every node has: its size, its key among its siblings (in place
+/// of its position, so it keeps its state when they're reordered), and
+/// in a grid its cell (`column` or `row` set only to leave the flow).
+pub const Common = struct {
+    width: layout.Size = .fit,
+    height: layout.Size = .fit,
+    key: ?u64 = null,
+    column: ?u32 = null,
+    row: ?u32 = null,
+    column_span: u32 = 1,
+    row_span: u32 = 1,
+    cell_main_align: layout.Align = .stretch,
+    cell_cross_align: layout.Align = .stretch,
+};
+
+/// What every container has. `cut`: children not wholly inside it
+/// aren't built (a list longer than its room).
+pub const Container = struct {
+    padding: Padding = .{},
+    gap: Space = .{ .pixels = 0 },
+    cut: bool = false,
+};
+
+/// Rows' and columns' own.
+pub const Flex = struct {
+    main_align: layout.Align = .start,
+    cross_align: layout.Align = .start,
+};
+
+/// A row's: children on as many lines as they need.
+pub const Wrap = struct { wrap: bool = false };
+
+/// A grid's: its tracks (`layout.Track`: `.fit`, `.fr(n)`, `.fixed(px)`),
+/// rows added as its children need them.
+pub const Grid = struct {
+    columns: []const layout.Track = &.{},
+    rows: []const layout.Track = &.{},
+    row_gap: ?Space = null,
+};
+
+/// A checkbox's or switch's value when it isn't bound to a field.
+pub const Checked = struct { checked: bool = false };
+
+/// Options fields the builder sets itself.
+const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title" };
+
+/// A kind's props: `Common`, then its container's or widget's own
+/// (its `Options` but `key`, `history`, `on_key`, `texts`, `panel` and
+/// `title`, which the builder sets).
+pub fn Props(comptime k: Kind) type {
+    return switch (k) {
+        .row => Merge(&.{ Common, Container, Flex, Wrap }),
+        .column => Merge(&.{ Common, Container, Flex }),
+        .grid => Merge(&.{ Common, Container, Grid }),
+        .label => Merge(&.{ Common, w.LabelOptions }),
+        .button, .icon_button => Merge(&.{ Common, w.ButtonOptions }),
+        .checkbox, .@"switch" => Merge(&.{ Common, w.CheckOptions, Checked }),
+        .segmented => Merge(&.{ Common, w.SegmentedOptions }),
+        .text_field => Merge(&.{ Common, w.TextInputOptions }),
+        .dialog => Merge(&.{ Common, Container, w.DialogOptions }),
+        .tabs => Merge(&.{ Common, w.TabsOptions }),
+        .custom => Common,
+    };
+}
+
+/// The fields of `parts` in one struct, defaults kept, `dropped` left out.
+fn Merge(comptime parts: []const type) type {
+    comptime {
+        var names: []const [:0]const u8 = &.{};
+        var types: []const type = &.{};
+        var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
+        @setEvalBranchQuota(20_000);
+        for (parts, 0..) |P, i| {
+            const info = @typeInfo(P).@"struct";
+            next: for (info.field_names, info.field_types, info.field_attrs) |n, T, a| {
+                // Widgets' Options lose what the builder sets; `Common`'s `key` stays.
+                if (i > 0) for (dropped) |d| if (std.mem.eql(u8, n, d)) continue :next;
+                for (names) |seen| if (std.mem.eql(u8, n, seen)) @compileError("builder: two props named " ++ n);
+                names = names ++ .{n};
+                types = types ++ .{T};
+                attrs = attrs ++ .{a};
+            }
+        }
+        return @Struct(.auto, null, names, types[0..types.len], attrs[0..attrs.len]);
+    }
+}
+
+/// A kind's events: what `on` takes.
+pub fn Event(comptime k: Kind) type {
+    return switch (k) {
+        .button, .icon_button => enum { click },
+        .checkbox, .@"switch", .segmented, .tabs => enum { change },
+        .text_field => enum { change, submit },
+        .dialog => enum { close },
+        else => enum {},
+    };
+}
+
+/// A builder for screens of `App`: `const Ui = zui.builder.Ui(App);`.
+/// `App.Msg` (any type, usually a tagged union) is what `on` sends, to
+/// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets.
+pub fn Ui(comptime App: type) type {
+    const has_msg = @hasDecl(App, "Msg");
+    if (has_msg and !@hasDecl(App, "update")) @compileError("builder: App.Msg needs App.update(app: *App, msg: App.Msg)");
+    return struct {
+        const Self = @This();
+        /// What `on` sends.
+        pub const Msg = if (has_msg) App.Msg else enum { @"declare App.Msg and App.update to send messages" };
+        const Field = std.meta.FieldEnum(App);
+
+        f: *Frame,
+        app: *App,
+        /// The first error a call hit.
+        failed: ?anyerror = null,
+        top: ?*Any = null,
+        /// Set by `render`: messages sent, dialogs to build last.
+        sent: std.ArrayList(Sent) = .empty,
+        dialogs: std.ArrayList(*Any) = .empty,
+
+        const Sent = struct { at: usize, msg: Msg };
+
+        const Any = struct {
+            kind: Kind,
+            props: *anyopaque,
+            text: []const u8 = "",
+            labels: []const []const u8 = &.{},
+            icon: ?Icon = null,
+            flag: ?*bool = null,
+            index: ?*usize = null,
+            list: ?*std.ArrayList(u8) = null,
+            msgs: [2]?Msg = .{ null, null },
+            kids: std.ArrayList(*Any) = .empty,
+            custom: ?Custom = null,
+            dead: bool = false,
+            /// Set by `render`.
+            node: layout.Node = .none,
+            path: u64 = 0,
+            /// A tab strip's own row.
+            strip: layout.Node = .none,
+        };
+
+        const Custom = struct {
+            ctx: *const anyopaque,
+            draw: *const fn (*const anyopaque, *Frame, Rect) anyerror!void,
+        };
+
+        /// A node of any kind: what components return and `mount` takes.
+        /// `set` sets the props every node has.
+        pub const Node = struct {
+            ui: *Self,
+            any: *Any,
+
+            pub fn set(n: Node, comptime p: std.meta.FieldEnum(Common), v: @FieldType(Common, @tagName(p))) Node {
+                switch (n.any.kind) {
+                    inline else => |k| @field(Of(k).propsOf(n.any), @tagName(p)) = v,
+                }
+                return n;
+            }
+        };
+
+        /// A node of kind `k`, as its maker returns it.
+        pub fn Of(comptime k: Kind) type {
+            return struct {
+                const This = @This();
+                ui: *Self,
+                any: *Any,
+
+                /// Where a node goes when out of memory: chains go on, writing here.
+                var dead_props: Props(k) = .{};
+                var dead_any: Any = .{ .kind = k, .props = &dead_props, .dead = true };
+
+                fn propsOf(a: *Any) *Props(k) {
+                    return @ptrCast(@alignCast(a.props));
+                }
+
+                fn make(ui: *Self) This {
+                    const a = ui.f.arena.create(Any) catch return ui.dead(k);
+                    const p = ui.f.arena.create(Props(k)) catch return ui.dead(k);
+                    p.* = .{};
+                    a.* = .{ .kind = k, .props = p };
+                    return .{ .ui = ui, .any = a };
+                }
+
+                /// Sets prop `p` (one of `Props(k)`'s fields) to `v`.
+                pub fn set(n: This, comptime p: std.meta.FieldEnum(Props(k)), v: @FieldType(Props(k), @tagName(p))) This {
+                    @field(propsOf(n.any), @tagName(p)) = n.ui.kept(v);
+                    return n;
+                }
+
+                /// Sends `msg` to `App.update` when `e` happens.
+                pub fn on(n: This, comptime e: Event(k), msg: Msg) This {
+                    if (!has_msg) @compileError("builder: declare App.Msg and App.update to send messages");
+                    if (!n.any.dead) n.any.msgs[@backingInt(e)] = msg;
+                    return n;
+                }
+
+                /// Adds `children` (a tuple of nodes) under it, in order.
+                pub fn mount(n: This, children: anytype) This {
+                    if (comptime !isContainer(k)) @compileError("builder: a " ++ @tagName(k) ++ " has no children");
+                    inline for (children) |c| {
+                        const C = @TypeOf(c);
+                        if (comptime !@hasField(C, "any") or @FieldType(C, "any") != *Any) @compileError("builder: mount takes nodes; got " ++ @typeName(C));
+                        if (!n.any.dead and !c.any.dead) n.any.kids.append(n.ui.f.arena, c.any) catch n.ui.fail(error.OutOfMemory);
+                    }
+                    return n;
+                }
+
+                /// As a node of any kind.
+                pub fn node(n: This) Node {
+                    return .{ .ui = n.ui, .any = n.any };
+                }
+            };
+        }
+
+        fn isContainer(k: Kind) bool {
+            return switch (k) {
+                .row, .column, .grid, .dialog, .tabs => true,
+                else => false,
+            };
+        }
+
+        /// `v`, a slice other than text copied into the frame's arena: a
+        /// literal like `&.{ .fixed(60), .fr(1) }` is on the screen
+        /// function's stack, gone before `render` reads it.
+        fn kept(ui: *Self, v: anytype) @TypeOf(v) {
+            const V = @TypeOf(v);
+            const info = @typeInfo(V);
+            if (info != .pointer or info.pointer.size != .slice or info.pointer.child == u8) return v;
+            return ui.f.arena.dupe(info.pointer.child, v) catch {
+                ui.fail(error.OutOfMemory);
+                return &.{};
+            };
+        }
+
+        fn fail(ui: *Self, err: anyerror) void {
+            if (ui.failed == null) ui.failed = err;
+        }
+
+        fn dead(ui: *Self, comptime k: Kind) Of(k) {
+            ui.fail(error.OutOfMemory);
+            return .{ .ui = ui, .any = &Of(k).dead_any };
+        }
+
+        fn bound(comptime T: type, comptime what: []const u8, comptime b: Field) *T {
+            if (@FieldType(App, @tagName(b)) != T) @compileError("builder: a " ++ what ++ " binds a " ++ @typeName(T) ++ " field; " ++ @tagName(b) ++ " is " ++ @typeName(@FieldType(App, @tagName(b))));
+            return undefined;
+        }
+
+        fn ptr(ui: *Self, comptime T: type, comptime what: []const u8, comptime b: Field) *T {
+            _ = bound(T, what, b);
+            return &@field(ui.app, @tagName(b));
+        }
+
+        /// The screen's root: a column filling the window's client area.
+        pub fn root(ui: *Self) Of(.column) {
+            const n = Of(.column).make(ui);
+            if (!n.any.dead) {
+                Of(.column).propsOf(n.any).width = .grow;
+                Of(.column).propsOf(n.any).height = .grow;
+                ui.top = n.any;
+            }
+            return n;
+        }
+
+        /// Children side by side.
+        pub fn row(ui: *Self) Of(.row) {
+            return Of(.row).make(ui);
+        }
+
+        /// Children one above the other.
+        pub fn column(ui: *Self) Of(.column) {
+            return Of(.column).make(ui);
+        }
+
+        /// Children on a grid's cells, in order, row by row.
+        pub fn grid(ui: *Self) Of(.grid) {
+            return Of(.grid).make(ui);
+        }
+
+        /// A line of text (`widgets.label`).
+        pub fn label(ui: *Self, text: []const u8) Of(.label) {
+            const n = Of(.label).make(ui);
+            n.any.text = text;
+            return n;
+        }
+
+        /// A button (`widgets.button`); `.on(.click, msg)`.
+        pub fn button(ui: *Self, text: []const u8) Of(.button) {
+            const n = Of(.button).make(ui);
+            n.any.text = text;
+            return n;
+        }
+
+        /// A square button showing `what`, named `text` (`widgets.iconButton`).
+        pub fn iconButton(ui: *Self, what: Icon, text: []const u8) Of(.icon_button) {
+            const n = Of(.icon_button).make(ui);
+            n.any.text = text;
+            n.any.icon = what;
+            return n;
+        }
+
+        /// A checkbox bound to the app's `bool` field `bind`, or showing
+        /// `.checked` when null (rows in a loop: a value and a message).
+        pub fn checkbox(ui: *Self, text: []const u8, comptime bind: ?Field) Of(.checkbox) {
+            const n = Of(.checkbox).make(ui);
+            n.any.text = text;
+            if (bind) |b| n.any.flag = ui.ptr(bool, "checkbox", b);
+            return n;
+        }
+
+        /// A switch, as `checkbox`.
+        pub fn switch_(ui: *Self, text: []const u8, comptime bind: ?Field) Of(.@"switch") {
+            const n = Of(.@"switch").make(ui);
+            n.any.text = text;
+            if (bind) |b| n.any.flag = ui.ptr(bool, "switch", b);
+            return n;
+        }
+
+        /// One of `labels`, the chosen one's index in the app's `usize` field `bind`.
+        pub fn segmented(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.segmented) {
+            const n = Of(.segmented).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.index = ui.ptr(usize, "segmented control", bind);
+            return n;
+        }
+
+        /// A single-line text field editing the app's `std.ArrayList(u8)`
+        /// field `bind`, grown with `App.gpa`. `label` names it for
+        /// screen readers.
+        pub fn textField(ui: *Self, label_: []const u8, comptime bind: Field) Of(.text_field) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a text field needs App.gpa, the allocator its text grows with");
+            const n = Of(.text_field).make(ui);
+            n.any.list = ui.ptr(std.ArrayList(u8), "text field", bind);
+            Of(.text_field).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A modal dialog titled `title`, shown while the app's `bool`
+        /// field `open` is true; Escape sets it false (`.on(.close, msg)`).
+        /// Mount it always: built closed, it gives the focus back.
+        pub fn dialog(ui: *Self, title: []const u8, comptime open: Field) Of(.dialog) {
+            const n = Of(.dialog).make(ui);
+            n.any.text = title;
+            n.any.flag = ui.ptr(bool, "dialog", open);
+            return n;
+        }
+
+        /// A tab strip over its children, a page per label: only the
+        /// chosen one (the app's `usize` field `bind`) is built.
+        pub fn tabs(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.tabs) {
+            const n = Of(.tabs).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.index = ui.ptr(usize, "tab strip", bind);
+            return n;
+        }
+
+        /// `draw(ctx, f, rect)` at the node's rect (0 × 0 unless sized);
+        /// `ctx` is copied.
+        pub fn custom(ui: *Self, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Frame, Rect) anyerror!void) Of(.custom) {
+            const C = @TypeOf(ctx);
+            const n = Of(.custom).make(ui);
+            if (n.any.dead) return n;
+            const copy = ui.f.arena.create(C) catch return ui.dead(.custom);
+            copy.* = ctx;
+            n.any.custom = .{ .ctx = copy, .draw = struct {
+                fn call(p: *const anyopaque, f: *Frame, r: Rect) anyerror!void {
+                    const c: *const C = @ptrCast(@alignCast(p));
+                    return draw(c.*, f, r);
+                }
+            }.call };
+            return n;
+        }
+
+        /// `format` with `args` in the frame's arena.
+        pub fn fmt(ui: *Self, comptime format: []const u8, args: anytype) []const u8 {
+            return std.fmt.allocPrint(ui.f.arena, format, args) catch {
+                ui.fail(error.OutOfMemory);
+                return "";
+            };
+        }
+
+        fn send(ui: *Self, msg: ?Msg, at: usize) !void {
+            if (msg) |m| try ui.sent.append(ui.f.arena, .{ .at = at, .msg = m });
+        }
+
+        /// Adds `a` and what's under it to `l`, under `parent`.
+        fn place(ui: *Self, l: *layout.Layout, a: *Any, parent: layout.Node, path: u64, cell: layout.Cell) !void {
+            const f = ui.f;
+            const s = f.scale;
+            a.path = path;
+            switch (a.kind) {
+                inline else => |k| {
+                    const p = Of(k).propsOf(a);
+                    if (k == .dialog) {
+                        if (parent != .none) return ui.dialogs.append(f.arena, a);
+                    }
+                    var st: layout.Style = .{ .width = scaled(p.width, s), .height = scaled(p.height, s), .cell = cell };
+                    st.cell.main_align = p.cell_main_align;
+                    st.cell.cross_align = p.cell_cross_align;
+                    const ch = w.controlHeight(f);
+                    var placed: ?[]layout.Cell = null;
+                    if (comptime isContainer(k) and k != .tabs) {
+                        st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
+                        st.gap = p.gap.of(f);
+                    }
+                    switch (k) {
+                        .row, .column => {
+                            st.dir = if (k == .row) .row else .column;
+                            st.main_align = p.main_align;
+                            st.cross_align = p.cross_align;
+                            if (k == .row) st.wrap = p.wrap;
+                        },
+                        .dialog, .tabs => st.dir = .column,
+                        .grid => {
+                            const wants = try f.arena.alloc(placement.Want, a.kids.items.len);
+                            for (a.kids.items, wants) |kid, *want| want.* = switch (kid.kind) {
+                                inline else => |kk| blk: {
+                                    const kp = Of(kk).propsOf(kid);
+                                    break :blk .{ .column = kp.column, .row = kp.row, .column_span = kp.column_span, .row_span = kp.row_span };
+                                },
+                            };
+                            const cols: u32 = @intCast(@max(1, p.columns.len));
+                            const got = try placement.autoPlace(f.arena, cols, @intCast(@min(p.rows.len, layout.max_tracks)), wants);
+                            placed = got.cells;
+                            st.grid = .{
+                                .columns = try scaledTracks(f.arena, p.columns, 1, s),
+                                .rows = try scaledTracks(f.arena, p.rows, got.rows, s),
+                                .row_gap = if (p.row_gap) |g| g.of(f) else null,
+                            };
+                        },
+                        .label => st.content = try w.labelContent(f, a.text, optsOf(w.LabelOptions, p, 0)),
+                        .button => st.content = try w.buttonContent(f, a.text),
+                        .icon_button => st.content = try w.fixedContent(f, ch, ch),
+                        .checkbox => st.content = try w.checkContent(f, a.text, .checkbox),
+                        .@"switch" => st.content = try w.checkContent(f, a.text, .@"switch"),
+                        .segmented => st.content = try w.segmentedContent(f, a.labels),
+                        // ponytail: a field's fit width is fixed; size it with `width`.
+                        .text_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
+                        .custom => {},
+                    }
+                    a.node = try l.node(parent, st);
+                    if (k == .tabs) {
+                        a.strip = try l.node(a.node, .{ .width = .grow, .height = .fixed(ch) });
+                        if (a.kids.items.len == 0) return;
+                        const at = @min(a.index.?.*, a.kids.items.len - 1);
+                        const kid = a.kids.items[at];
+                        return ui.place(l, kid, a.node, childPath(path, keyOf(kid), at), .{});
+                    }
+                    for (a.kids.items, 0..) |kid, n| {
+                        try ui.place(l, kid, a.node, childPath(path, keyOf(kid), n), if (placed) |c| c[n] else .{});
+                    }
+                },
+            }
+        }
+
+        fn keyOf(a: *Any) ?u64 {
+            return switch (a.kind) {
+                inline else => |k| Of(k).propsOf(a).key,
+            };
+        }
+
+        /// Builds `a`'s widget at its rect, then what's under it.
+        fn build(ui: *Self, l: *const layout.Layout, a: *Any) !void {
+            const f = ui.f;
+            if (a.kind == .dialog and a.node == .none) return; // built last
+            const r = l.rect(a.node);
+            switch (a.kind) {
+                inline else => |k| {
+                    const p = Of(k).propsOf(a);
+                    switch (k) {
+                        .row, .column, .grid, .dialog => for (a.kids.items) |kid| {
+                            if (kid.node == .none) continue; // a dialog
+                            const kr = l.rect(kid.node);
+                            if (p.cut and (kr.y + kr.h > r.y + r.h or kr.x + kr.w > r.x + r.w)) continue;
+                            try ui.build(l, kid);
+                        },
+                        .label => try w.label(f, r, a.text, optsOf(w.LabelOptions, p, 0)),
+                        .button, .icon_button => {
+                            const src = @src();
+                            const o = optsOf(w.ButtonOptions, p, a.path);
+                            const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
+                            if (clicked) try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                        },
+                        .checkbox, .@"switch" => {
+                            const src = @src();
+                            var v = if (a.flag) |b| b.* else p.checked;
+                            const o = optsOf(w.CheckOptions, p, a.path);
+                            const changed = if (k == .checkbox) try w.checkbox(f, src, r, a.text, &v, o) else try w.toggle(f, src, r, a.text, &v, o);
+                            if (a.flag) |b| b.* = v;
+                            if (changed) try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                        },
+                        .segmented => {
+                            const src = @src();
+                            if (try w.segmented(f, src, r, a.labels, a.index.?, optsOf(w.SegmentedOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                        },
+                        .text_field => if (comptime @hasField(App, "gpa")) {
+                            const src = @src();
+                            const res = try w.textInput(f, src, r, ui.app.gpa, a.list.?, optsOf(w.TextInputOptions, p, a.path));
+                            const at = eventAt(f, res.id);
+                            if (res.changed) try ui.send(a.msgs[0], at);
+                            if (res.submitted) try ui.send(a.msgs[1], at);
+                        },
+                        .tabs => {
+                            const src = @src();
+                            const panel = f.id(src, a.path ^ 1);
+                            var o = optsOf(w.TabsOptions, p, a.path);
+                            o.panel = panel;
+                            if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
+                                try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                            if (a.kids.items.len == 0) return;
+                            // The page laid out is the one chosen before the strip's input.
+                            const page = for (a.kids.items) |kid| {
+                                if (kid.node != .none) break kid;
+                            } else return;
+                            const shown = @min(a.index.?.*, a.labels.len -| 1);
+                            try f.beginNode(.{ .id = panel, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
+                            defer f.endNode();
+                            try ui.build(l, page);
+                        },
+                        .custom => if (a.custom) |c| try c.draw(c.ctx, f, r),
+                    }
+                },
+            }
+        }
+
+        /// A dialog: its content laid out at its fit height, then built
+        /// in the dialog's room, over the rest.
+        fn buildDialog(ui: *Self, a: *Any) !void {
+            const f = ui.f;
+            const s = f.scale;
+            const p = Of(.dialog).propsOf(a);
+            const width = if (p.width.kind == .fixed) @round(p.width.value * s) else @round(400 * s);
+            const pad = @round(f.theme.spacing.lg * s);
+            const title_h = if (a.text.len > 0) w.controlHeight(f) + @round(f.theme.spacing.sm * s) else 0;
+            var fit: layout.Layout = .init(f.arena);
+            fit.direction = f.direction;
+            const saved = p.*;
+            p.width = .grow;
+            p.height = .fit;
+            try ui.place(&fit, a, .none, a.path, .{});
+            fit.solve(.{ .x = 0, .y = 0, .w = @max(0, width - 2 * pad), .h = 1e6 });
+            const height = if (p.height.kind == .fixed) saved.height.value * s else fit.rect(a.node).h + 2 * pad + title_h;
+            const was = a.flag.?.*;
+            const src = @src();
+            if (try w.beginDialog(f, src, a.flag.?, width, @round(height), .{ .key = a.path, .title = a.text, .label = p.label })) |dlg| {
+                var l: layout.Layout = .init(f.arena);
+                l.direction = f.direction;
+                p.height = .grow;
+                try ui.place(&l, a, .none, a.path, .{});
+                l.solve(dlg.rect);
+                try ui.build(&l, a);
+                p.* = saved;
+                try dlg.end();
+            }
+            p.* = saved;
+            if (was and !a.flag.?.*) try ui.send(a.msgs[0], escapeAt(f));
+        }
+    };
+}
+
+/// Runs `screen` for `app`, lays its tree out in `f.client`, builds its
+/// widgets, then sends the frame's messages to `App.update` in the order
+/// of the events behind them. Returns the first error.
+pub fn render(f: *Frame, app: anytype, comptime screen: fn (*const @TypeOf(app.*), *Ui(@TypeOf(app.*))) void) !void {
+    const App = @TypeOf(app.*);
+    var ui: Ui(App) = .{ .f = f, .app = app };
+    // zui draws only what's built: the window's background first.
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+    screen(app, &ui);
+    if (ui.failed) |e| return e;
+    const top = ui.top orelse return;
+    var l: layout.Layout = .init(f.arena);
+    l.direction = f.direction;
+    try ui.place(&l, top, .none, root_path, .{});
+    l.solve(f.client);
+    try ui.build(&l, top);
+    for (ui.dialogs.items) |d| try ui.buildDialog(d);
+    if (comptime @hasDecl(App, "Msg")) {
+        // In the order of the events behind them; a frame's own order
+        // (the tree's) where they share one.
+        std.sort.insertion(Ui(App).Sent, ui.sent.items, {}, struct {
+            fn lt(_: void, a: Ui(App).Sent, b: Ui(App).Sent) bool {
+                return a.at < b.at;
+            }
+        }.lt);
+        const R = @typeInfo(@TypeOf(App.update)).@"fn".return_type.?;
+        for (ui.sent.items) |m| {
+            if (@typeInfo(R) == .error_union) try App.update(app, m.msg) else App.update(app, m.msg);
+        }
+    }
+}
+
+const root_path: u64 = 0x7a75692d62756c64; // "zui-buld"
+
+/// A child's path: its parent's and its key, else its place.
+fn childPath(parent: u64, key: ?u64, index: usize) u64 {
+    const parts: [2]u64 = if (key) |k| .{ 1, k } else .{ 0, index };
+    return std.hash.Wyhash.hash(parent, std.mem.asBytes(&parts));
+}
+
+fn scaled(sz: layout.Size, s: f32) layout.Size {
+    var o = sz;
+    if (o.kind == .fixed) o.value = @round(o.value * s);
+    if (o.min) |m| o.min = @round(m * s);
+    if (std.math.isFinite(o.max)) o.max = @round(o.max * s);
+    return o;
+}
+
+fn scaledTracks(arena: std.mem.Allocator, given: []const layout.Track, n: usize, s: f32) ![]layout.Track {
+    const out = try arena.alloc(layout.Track, @max(given.len, n));
+    for (out, 0..) |*t, k| {
+        t.* = if (k < given.len) given[k] else .fit;
+        if (t.kind == .fixed) t.value = @round(t.value * s);
+        t.min = @round(t.min * s);
+        if (std.math.isFinite(t.max)) t.max = @round(t.max * s);
+    }
+    return out;
+}
+
+/// `O` (a widget's Options) from `p`'s fields of the same names.
+fn optsOf(comptime O: type, p: anytype, key: u64) O {
+    var o: O = .{};
+    inline for (@typeInfo(O).@"struct".field_names) |n| {
+        if (comptime @hasField(@TypeOf(p.*), n) and !std.mem.eql(u8, n, "key")) @field(o, n) = @field(p.*, n);
+    }
+    if (@hasField(O, "key")) o.key = key;
+    return o;
+}
+
+/// The frame's event behind something widget `id` did: the first key
+/// or text sent to it, else the frame's last left release (a click;
+/// one a frame, #534), else after them all.
+fn eventAt(f: *const Frame, id: Id) usize {
+    if (f.targets.len == f.events.len) for (f.events, f.targets, 0..) |e, t, k| {
+        if (t == id and (e == .key or e == .text)) return k;
+    };
+    var last: ?usize = null;
+    for (f.events, 0..) |e, k| {
+        if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) last = k;
+    }
+    return last orelse f.events.len;
+}
+
+fn escapeAt(f: *const Frame) usize {
+    for (f.events, 0..) |e, k| if (e == .key and e.key.pressed and e.key.sym == .escape) return k;
+    return f.events.len;
+}
+
+const testing = std.testing;
+const t_ui = @import("../widgets/test_ui.zig");
+
+fn nodeOf(f: *const Frame, role: @import("../core/semantics.zig").Role, label_: []const u8) ?@import("../core/semantics.zig").Node {
+    for (f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, label_)) return n;
+    return null;
+}
+
+fn center(r: Rect) [2]f32 {
+    return .{ r.x + r.w / 2, r.y + r.h / 2 };
+}
+
+const Counter = struct {
+    clicks: u32 = 0,
+    pub const Msg = enum { clicked };
+    pub fn update(app: *Counter, msg: Msg) void {
+        switch (msg) {
+            .clicked => app.clicks += 1,
+        }
+    }
+    fn screen(app: *const Counter, ui: *Ui(Counter)) void {
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+            ui.label(ui.fmt("Clicked {d} times.", .{app.clicks})).set(.role, .title),
+            ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
+        });
+    }
+};
+
+test "builder: a label over a button in a padded column, each its content's size; a click sends its message" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Counter = .{};
+    for ([_]f32{ 1, 2 }) |s| {
+        var f = try t.frame(400 * s, 200 * s, s);
+        try render(&f, &app, Counter.screen);
+        const lbl = nodeOf(&f, .label, "Clicked 0 times.") orelse return error.NoLabel;
+        const btn = nodeOf(&f, .button, "Click me") orelse return error.NoButton;
+        const pad = 16 * s;
+        try testing.expectEqual(pad, lbl.bounds.x);
+        try testing.expectEqual(pad, lbl.bounds.y);
+        try testing.expectEqual(lbl.bounds.y + lbl.bounds.h + pad, btn.bounds.y);
+        try testing.expectEqual((try w.buttonContent(&f, "Click me")).max_width, btn.bounds.w);
+        // the background first
+        try testing.expectEqual(f.theme.colors.background, t_ui.first(&f, .rect).?.color);
+    }
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, Counter.screen);
+    const c = center((nodeOf(&f, .button, "Click me") orelse return error.NoButton).bounds);
+    t_ui.click(&t.ui, c[0], c[1]);
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Counter.screen);
+    try testing.expectEqual(1, app.clicks);
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Counter.screen);
+    _ = nodeOf(&f, .label, "Clicked 1 times.") orelse return error.NoLabel;
+}
+
+const Props_ = struct {
+    fn screen(_: *const Props_, ui: *Ui(Props_)) void {
+        _ = ui.root().mount(.{
+            ui.row().set(.padding, .{ .left = .px(10), .top = .px(6) }).set(.gap, .px(4)).set(.main_align, .end).set(.width, .fixed(300)).mount(.{
+                ui.button("A").set(.width, .fixed(50)).set(.height, .fixed(20)),
+                ui.button("B").set(.width, .fixed(50)).set(.height, .fixed(20)),
+            }),
+            ui.grid().set(.columns, &.{ .fixed(60), .fr(1) }).set(.gap, .md).set(.row_gap, .sm).set(.width, .fixed(300)).mount(.{
+                ui.button("C").set(.height, .fixed(20)),
+                ui.button("D").set(.height, .fixed(20)),
+                ui.button("E").set(.height, .fixed(20)).set(.column_span, 2),
+                ui.button("F").set(.height, .fixed(20)).set(.column, 1).set(.width, .fixed(40)).set(.cell_main_align, .end),
+            }),
+        });
+    }
+};
+
+test "builder: flex and grid props set the layout: padding, gap, alignment, sizes, tracks, spans, cells; logical values scaled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Props_ = .{};
+    for ([_]f32{ 1, 2 }) |s| {
+        var f = try t.frame(400 * s, 400 * s, s);
+        try render(&f, &app, Props_.screen);
+        const a = (nodeOf(&f, .button, "A") orelse return error.NoNode).bounds;
+        const b = (nodeOf(&f, .button, "B") orelse return error.NoNode).bounds;
+        // right-aligned in 300: 300 - 50 - 4 - 50 = 196 past the padding's 10
+        try testing.expectEqual(Rect{ .x = 196 * s, .y = 6 * s, .w = 50 * s, .h = 20 * s }, a);
+        try testing.expectEqual(Rect{ .x = 250 * s, .y = 6 * s, .w = 50 * s, .h = 20 * s }, b);
+        const top = 26 * s; // the row: 6 + 20, no bottom padding
+        const gap = 8 * s;
+        const row_gap = 4 * s;
+        const c = (nodeOf(&f, .button, "C") orelse return error.NoNode).bounds;
+        const d = (nodeOf(&f, .button, "D") orelse return error.NoNode).bounds;
+        const e = (nodeOf(&f, .button, "E") orelse return error.NoNode).bounds;
+        const g = (nodeOf(&f, .button, "F") orelse return error.NoNode).bounds;
+        try testing.expectEqual(Rect{ .x = 0, .y = top, .w = 60 * s, .h = 20 * s }, c);
+        try testing.expectEqual(Rect{ .x = 60 * s + gap, .y = top, .w = 300 * s - 60 * s - gap, .h = 20 * s }, d);
+        try testing.expectEqual(Rect{ .x = 0, .y = top + 20 * s + row_gap, .w = 300 * s, .h = 20 * s }, e);
+        // column 1 only: the next row, at its column's end
+        try testing.expectEqual(Rect{ .x = 300 * s - 40 * s, .y = top + 2 * (20 * s + row_gap), .w = 40 * s, .h = 20 * s }, g);
+    }
+}
