@@ -362,8 +362,10 @@ pub const Move = w.ListMove;
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
 
 /// Where a picture's media comes from (#882): an asset by name
-/// (`Frame.asset`, `zui.Assets`), else media the app holds (borrowed
-/// until `render` returns).
+/// (`Frame.asset`, `zui.Assets`), else media the app holds: borrowed
+/// until the frame is rendered, and by a PDF view's bound state for as
+/// long as it's kept. Media the app replaces at the same address needs
+/// another `Media.id` for a PDF view to see it.
 pub const AssetRef = struct {
     asset: []const u8 = "",
     media: ?*const Media = null,
@@ -2151,17 +2153,18 @@ pub fn Ui(comptime App: type) type {
                                     // A document's caches are the frame thread's: shared
                                     // media, read (and cached into) here only.
                                     const d: *@TypeOf(doc.*) = @constCast(doc);
-                                    // A reload lands in the same place: told by its id, not its address.
-                                    const made = try f.state(struct { id: u64 = 0 }, f.id(@src(), a.path));
-                                    const stale = made.id != m.id;
-                                    made.id = m.id;
-                                    if (view.*) |*v| if (v.doc != d or stale) {
+                                    // A reload lands in the same place: told by its id,
+                                    // kept with the view (so views sharing a binding agree).
+                                    if (view.*) |*v| if (v.doc != d or v.source != m.id) {
+                                        // Its pages this frame drew stay borrowed by the draw list.
+                                        if (v.drawnIn(f.serial)) return error.PdfViewShared;
                                         const zoom = v.zoom;
                                         v.deinit();
                                         view.* = w.PdfView.init(ui.app.gpa, d);
                                         view.*.?.zoom = zoom;
                                     };
                                     if (view.* == null) view.* = w.PdfView.init(ui.app.gpa, d);
+                                    view.*.?.source = m.id;
                                     _ = try w.pdfView(f, @src(), r, &view.*.?, optsOf(w.PdfViewOptions, p, a.path));
                                 },
                                 else => try drawPicture(f, r, .{ .ready = m }, .{ .label = p.label }, a.path),
@@ -4206,4 +4209,48 @@ test "builder #882 review: a PDF picture's page lives as long as the frame drawi
     const b = try t.render(&f);
     defer testing.allocator.free(b.pixels);
     try @import("../render/golden.zig").expectMatches(b, "builder_pictures_dark");
+}
+
+const SharedPdf = struct {
+    gpa: std.mem.Allocator,
+    doc: ?w.PdfView = null,
+    other: ?*const Media = null,
+    fn deinit(app: *SharedPdf) void {
+        if (app.doc) |*d| d.deinit();
+    }
+    fn twice(_: *const SharedPdf, ui: *Ui(SharedPdf)) void {
+        _ = ui.root().set(.gap, .sm).mount(.{
+            ui.pdfView("report", .doc).set(.label, "One").set(.height, .fixed(80)),
+            ui.pdfView("report", .doc).set(.label, "Two").set(.height, .fixed(80)),
+        });
+    }
+    fn apart(app: *const SharedPdf, ui: *Ui(SharedPdf)) void {
+        _ = ui.root().set(.gap, .sm).mount(.{
+            ui.pdfView("report", .doc).set(.label, "One").set(.height, .fixed(80)),
+            ui.pdfView(app.other.?, .doc).set(.label, "Two").set(.height, .fixed(80)),
+        });
+    }
+};
+
+test "builder #882 review: two PDF views of one document sharing a binding keep its state; of two documents, an error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    try t.ui.assets.addBytes("report", Pictures.fixtures.pdf);
+    var app: SharedPdf = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    for (0..2) |i| {
+        var f = try t.frame(300, 200, 1);
+        try render(&f, &app, SharedPdf.twice);
+        try f.end();
+        if (i == 0) app.doc.?.max_kept = 3; // a mark: a view made again has the default
+    }
+    try testing.expectEqual(3, app.doc.?.max_kept);
+    var other = try @import("../media/load.zig").load(testing.allocator, Pictures.fixtures.pdf, .{});
+    defer other.deinit(testing.allocator);
+    app.other = &other;
+    var f = try t.frame(300, 200, 1);
+    try testing.expectError(error.PdfViewShared, render(&f, &app, SharedPdf.apart));
+    try f.end();
 }

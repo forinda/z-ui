@@ -43,6 +43,10 @@ pub const PdfView = struct {
     /// The most pages kept read.
     max_kept: usize = 16,
     kept: std.AutoHashMapUnmanaged(usize, Kept) = .empty,
+    /// What it was made for, when the caller tells (`zui.builder`: the
+    /// media's `Media.id`): a document reloaded at the same address has
+    /// another.
+    source: u64 = 0,
 
     const Kept = struct {
         /// Null: it couldn't be read.
@@ -53,6 +57,14 @@ pub const PdfView = struct {
 
     pub fn init(gpa: std.mem.Allocator, doc: *pdf.Document) PdfView {
         return .{ .gpa = gpa, .doc = doc };
+    }
+
+    /// Whether a frame drew any of its pages: those the frame's draw
+    /// list borrows until it's rendered.
+    pub fn drawnIn(v: *const PdfView, serial: u64) bool {
+        var it = v.kept.valueIterator();
+        while (it.next()) |k| if (k.used == serial) return true;
+        return false;
     }
 
     /// Frees the pages read.
