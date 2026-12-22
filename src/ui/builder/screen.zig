@@ -493,7 +493,7 @@ fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytyp
             };
             const info = @typeInfo(Props(k)).@"struct";
             inline for (info.field_names) |name| {
-                if (comptime @hasField(@TypeOf(fp), name) and !left_out(name)) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
+                if (comptime @hasField(@TypeOf(fp), name) and !std.mem.eql(u8, name, "asset")) node = node.set(@field(std.meta.FieldEnum(Props(k)), name), toProp(ui, @field(fp, name)));
             }
             if (comptime @hasDecl(App, "Msg")) inline for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
                 if (@field(fp, "on_" ++ e)) |m| node = node.on(@field(builder.Event(k), e), m);
@@ -1172,6 +1172,23 @@ test "#858 review: a slider's bounds are held in a file; a status bar keeps its 
     try testing.expectEqual(Size{ .fixed = 24 }, kids[1].status_bar.height);
     // Out-of-range bounds are refused as other numbers are.
     try testing.expectError(error.Malformed, load(More, testing.allocator, ".{ .slider = .{ .text = \"V\", .bind = .vol, .min = 1e300 } }", null));
+}
+
+test "#882 review: a file's slider bounds reach the slider drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var l = try load(More, testing.allocator, ".{ .slider = .{ .text = \"Volume\", .bind = .vol, .min = 0, .max = 1 } }", null);
+    defer l.deinit();
+    var app: More = .{};
+    defer app.deinit();
+    var f = try t.frame(300, 100, 1);
+    try show(&f, &app, l.screen, .{});
+    const n = for (f.semantics.nodes.items) |n| {
+        if (n.role == .slider) break n;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(1, n.range.?.max);
+    try f.end();
 }
 
 /// #882: pictures by asset name, checked against `App.assets`.
