@@ -129,6 +129,8 @@ pub const checkbox = check_mod.checkbox;
 pub const toggle = check_mod.toggle;
 pub const radio = check_mod.radio;
 pub const CheckOptions = check_mod.Options;
+/// A checkbox's or switch's size for layout (#848).
+pub const checkContent = check_mod.content;
 
 pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
@@ -247,6 +249,8 @@ pub const Badge = badge_mod.Badge;
 pub const BadgeOptions = badge_mod.Options;
 
 pub const segmented = segmented_mod.segmented;
+/// A segmented control's size for layout (#848).
+pub const segmentedContent = segmented_mod.content;
 pub const SegmentedOptions = segmented_mod.Options;
 pub const toggleButton = segmented_mod.toggleButton;
 pub const toggleGroup = segmented_mod.toggleGroup;
