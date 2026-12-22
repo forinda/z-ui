@@ -96,6 +96,32 @@ pub fn build(b: *std.Build) void {
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
         test_step.dependOn(&run_tests.step);
     }
+    // The builder's compile-time checks (#848): each screen must fail to
+    // compile, with an error line ending as given.
+    for ([_][2][]const u8{
+        .{ "unknown_prop", "has no member named 'kind'" },
+        .{ "wrong_type", "found 'bool'" },
+        .{ "no_event", "has no member named 'click'" },
+        .{ "bad_msg", "has no member named 'nope'" },
+        .{ "bad_bind_name", "has no member named 'nope'" },
+        .{ "bad_bind_type", "a checkbox binds a bool field; count is u32" },
+        .{ "mount_non_node", "mount takes nodes; got comptime_int" },
+        .{ "leaf_mount", "a label has no children" },
+        .{ "no_gpa", "a text field needs App.gpa, the allocator its text grows with" },
+        .{ "msg_without_update", "App.Msg needs App.update(app: *App, msg: App.Msg)" },
+    }) |c| {
+        if (test_filters.len > 0) break; // a filtered run is about some tests
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "name", c[0]);
+        const t = b.addTest(.{ .name = b.fmt("builder-{s}", .{c[0]}), .root_module = b.createModule(.{
+            .root_source_file = b.path("test/builder/compile_errors.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "case", .module = opts.createModule() } },
+        }) });
+        t.expect_errors = .{ .contains = c[1] };
+        test_step.dependOn(&t.step);
+    }
     // bench: zui's benchmarks (tools/bench), always a release build,
     // whatever -Doptimize says (zui and the examples too): numbers from
     // debug builds mislead. Tested, small, with everything else.

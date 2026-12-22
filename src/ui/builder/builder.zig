@@ -297,7 +297,7 @@ pub fn Ui(comptime App: type) type {
                     if (comptime !isContainer(k)) @compileError("builder: a " ++ @tagName(k) ++ " has no children");
                     inline for (children) |c| {
                         const C = @TypeOf(c);
-                        if (comptime !@hasField(C, "any") or @FieldType(C, "any") != *Any) @compileError("builder: mount takes nodes; got " ++ @typeName(C));
+                        if (comptime @typeInfo(C) != .@"struct" or !@hasField(C, "any") or @FieldType(C, "any") != *Any) @compileError("builder: mount takes nodes; got " ++ @typeName(C));
                         if (!n.any.dead and !c.any.dead) n.any.kids.append(n.ui.f.arena, c.any) catch n.ui.fail(error.OutOfMemory);
                     }
                     return n;
@@ -988,8 +988,8 @@ test "builder: a keyed row keeps its focus and state when the rows are reordered
     const two = try nodeIn(t.ui.semantics, .checkbox, "Two");
     const send = try nodeIn(t.ui.semantics, .button, "Send");
     @import("../core/finder.zig").focus(&t.ui, two);
-    std.mem.reverse([]const u8, &app.rows);
-    std.mem.reverse(bool, &app.checked);
+    std.mem.rotate([]const u8, &app.rows, 1); // Two first
+    std.mem.rotate(bool, &app.checked, 1);
     try runWith(&t, &app, Nothing{});
     const moved = try nodeIn(t.ui.semantics, .checkbox, "Two");
     try testing.expectEqual(two.id, moved.id);

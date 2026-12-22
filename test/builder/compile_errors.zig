@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: MIT
+
+//! The builder's compile-time checks (#848): each case (the build
+//! option `case`, set by build.zig) is a screen that must not compile,
+//! and build.zig checks the error says why.
+
+const std = @import("std");
+const zui = @import("zui");
+const case = @import("case").name;
+const zb = zui.builder;
+
+const App = struct {
+    gpa: std.mem.Allocator,
+    on: bool = false,
+    count: u32 = 0,
+    text: std.ArrayList(u8) = .empty,
+    pub const Msg = enum { go };
+    pub fn update(_: *App, _: Msg) void {}
+};
+
+const NoGpa = struct {
+    text: std.ArrayList(u8) = .empty,
+};
+
+const NoUpdate = struct {
+    pub const Msg = enum { go };
+};
+
+fn is(comptime name: []const u8) bool {
+    return comptime std.mem.eql(u8, case, name);
+}
+
+fn screen(_: *const App, ui: *zb.Ui(App)) void {
+    if (comptime is("unknown_prop")) _ = ui.label("x").set(.kind, .primary);
+    if (comptime is("wrong_type")) _ = ui.row().set(.gap, true);
+    if (comptime is("no_event")) _ = ui.label("x").on(.click, .go);
+    if (comptime is("bad_msg")) _ = ui.button("x").on(.click, .nope);
+    if (comptime is("bad_bind_name")) _ = ui.checkbox("x", .nope);
+    if (comptime is("bad_bind_type")) _ = ui.checkbox("x", .count);
+    if (comptime is("mount_non_node")) _ = ui.row().mount(.{3});
+    if (comptime is("leaf_mount")) _ = ui.label("x").mount(.{});
+}
+
+fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
+    if (comptime is("no_gpa")) _ = ui.textField("x", .text);
+}
+
+test {
+    _ = &screen;
+    _ = &noGpa;
+    if (comptime is("msg_without_update")) _ = zb.Ui(NoUpdate);
+}
