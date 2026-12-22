@@ -24,16 +24,21 @@
 //! Sizes and spacing are logical pixels, multiplied by the frame's
 //! scale. Text is borrowed until `render` returns: literals and the
 //! app's data live long enough; text made for the frame goes through
-//! `ui.fmt` (the frame's arena). Chains take no `try`: the first error
-//! is kept and `render` returns it.
+//! `ui.fmt` (the frame's arena). A bound text field's list may grow (and
+//! move) while the frame is built: show its text elsewhere through
+//! `ui.fmt`, never as `app.draft.items`. Chains take no `try`: the first
+//! error is kept and `render` returns it.
 //!
 //! Elm's architecture (https://guide.elm-lang.org/architecture/) for
 //! messages; React's keys (https://react.dev/learn/rendering-lists) for
 //! ids.
 // ponytail: messages only, no callbacks; what the builder doesn't wrap
 // (lists, tables, menus) goes through `custom`. Slots by name come with
-// ZON screens (#850). A container doesn't scroll: `cut` leaves out
-// children past its end until a list kind comes.
+// ZON screens (#850). A container doesn't scroll or clip: `cut` leaves
+// out children past its end until a list kind comes, and a dialog
+// taller than the window isn't cut. A text field has no visible label
+// (its `label` is its name for screen readers; `beginField` through
+// `custom`). The window's minimum size isn't set from the screen's.
 
 const std = @import("std");
 const Ui_ = @import("../core/Ui.zig");
@@ -102,6 +107,8 @@ pub const Kind = enum { row, column, grid, label, button, icon_button, checkbox,
 pub const Common = struct {
     width: layout.Size = .fit,
     height: layout.Size = .fit,
+    /// A row's own id (a database id, a hash of what it is), never its
+    /// index: an index is what no key gives already.
     key: ?u64 = null,
     column: ?u32 = null,
     row: ?u32 = null,
@@ -235,6 +242,8 @@ pub fn Ui(comptime App: type) type {
             path: u64 = 0,
             /// A tab strip's own row.
             strip: layout.Node = .none,
+            /// Its cell in a grid: grid children are built in cell order.
+            cell: [2]u32 = .{ 0, 0 },
         };
 
         const Custom = struct {
@@ -440,6 +449,8 @@ pub fn Ui(comptime App: type) type {
             const n = Of(.dialog).make(ui);
             n.any.text = title;
             n.any.flag = ui.ptr(bool, "dialog", open);
+            // Its state by the field it's bound to, wherever it's mounted.
+            n.any.path = std.hash.Wyhash.hash(root_path, @tagName(open));
             return n;
         }
 
@@ -485,13 +496,15 @@ pub fn Ui(comptime App: type) type {
         fn place(ui: *Self, l: *layout.Layout, a: *Any, parent: layout.Node, path: u64, cell: layout.Cell) !void {
             const f = ui.f;
             const s = f.scale;
-            a.path = path;
+            if (a.kind == .dialog) {
+                if (parent != .none) return; // built last (`collect`)
+            } else a.path = path;
             switch (a.kind) {
                 inline else => |k| {
                     const p = Of(k).propsOf(a);
-                    if (k == .dialog) {
-                        if (parent != .none) return ui.dialogs.append(f.arena, a);
-                    }
+                    if (k == .tabs and a.labels.len != a.kids.items.len) return error.TabsWithoutPages;
+                    if (comptime @hasField(Props(k), "style")) try f.pushStyle(p.style);
+                    defer if (comptime @hasField(Props(k), "style")) f.pop();
                     var st: layout.Style = .{ .width = scaled(p.width, s), .height = scaled(p.height, s), .cell = cell };
                     st.cell.main_align = p.cell_main_align;
                     st.cell.cross_align = p.cell_cross_align;
@@ -510,15 +523,16 @@ pub fn Ui(comptime App: type) type {
                         },
                         .dialog, .tabs => st.dir = .column,
                         .grid => {
-                            const wants = try f.arena.alloc(placement.Want, a.kids.items.len);
-                            for (a.kids.items, wants) |kid, *want| want.* = switch (kid.kind) {
+                            // Dialogs take no cell: they're built over the rest.
+                            var wants: std.ArrayList(placement.Want) = .empty;
+                            for (a.kids.items) |kid| if (kid.kind != .dialog) try wants.append(f.arena, switch (kid.kind) {
                                 inline else => |kk| blk: {
                                     const kp = Of(kk).propsOf(kid);
                                     break :blk .{ .column = kp.column, .row = kp.row, .column_span = kp.column_span, .row_span = kp.row_span };
                                 },
-                            };
+                            });
                             const cols: u32 = @intCast(@max(1, p.columns.len));
-                            const got = try placement.autoPlace(f.arena, cols, @intCast(@min(p.rows.len, layout.max_tracks)), wants);
+                            const got = try placement.autoPlace(f.arena, cols, @intCast(@min(p.rows.len, layout.max_tracks)), wants.items);
                             placed = got.cells;
                             st.grid = .{
                                 .columns = try scaledTracks(f.arena, p.columns, 1, s),
@@ -542,13 +556,34 @@ pub fn Ui(comptime App: type) type {
                         if (a.kids.items.len == 0) return;
                         const at = @min(a.index.?.*, a.kids.items.len - 1);
                         const kid = a.kids.items[at];
-                        return ui.place(l, kid, a.node, childPath(path, keyOf(kid), at), .{});
+                        return ui.place(l, kid, a.node, childPath(a.path, keyOf(kid), kid.kind, at), .{});
                     }
-                    for (a.kids.items, 0..) |kid, n| {
-                        try ui.place(l, kid, a.node, childPath(path, keyOf(kid), n), if (placed) |c| c[n] else .{});
+                    // Unkeyed children by their place among those of their
+                    // kind: a label shown above a field doesn't move its id.
+                    var count = std.EnumArray(Kind, usize).initFill(0);
+                    var cells: usize = 0;
+                    for (a.kids.items) |kid| {
+                        const n = count.get(kid.kind);
+                        count.set(kid.kind, n + 1);
+                        var at_cell: layout.Cell = .{};
+                        if (placed) |c| if (kid.kind != .dialog) {
+                            at_cell = c[cells];
+                            cells += 1;
+                            kid.cell = .{ at_cell.row, at_cell.column };
+                        };
+                        try ui.place(l, kid, a.node, childPath(a.path, keyOf(kid), kid.kind, n), at_cell);
                     }
                 },
             }
+        }
+
+        /// Finds the dialogs anywhere under `a`, pages not shown too.
+        fn collect(ui: *Self, a: *Any, in_dialog: bool) !void {
+            if (a.kind == .dialog) {
+                if (in_dialog) return error.NestedDialog;
+                try ui.dialogs.append(ui.f.arena, a);
+            }
+            for (a.kids.items) |kid| try ui.collect(kid, in_dialog or a.kind == .dialog);
         }
 
         fn keyOf(a: *Any) ?u64 {
@@ -566,36 +601,56 @@ pub fn Ui(comptime App: type) type {
                 inline else => |k| {
                     const p = Of(k).propsOf(a);
                     switch (k) {
-                        .row, .column, .grid, .dialog => for (a.kids.items) |kid| {
-                            if (kid.node == .none) continue; // a dialog
-                            const kr = l.rect(kid.node);
-                            if (p.cut and (kr.y + kr.h > r.y + r.h or kr.x + kr.w > r.x + r.w)) continue;
-                            try ui.build(l, kid);
+                        .row, .column, .grid, .dialog => {
+                            var kids = a.kids.items;
+                            if (k == .grid) {
+                                // In the order of their cells: Tab follows the layout.
+                                kids = try f.arena.dupe(*Any, kids);
+                                std.sort.insertion(*Any, kids, {}, struct {
+                                    fn lt(_: void, x: *Any, y: *Any) bool {
+                                        return x.cell[0] < y.cell[0] or (x.cell[0] == y.cell[0] and x.cell[1] < y.cell[1]);
+                                    }
+                                }.lt);
+                            }
+                            for (kids) |kid| {
+                                if (kid.kind == .dialog) continue; // built last
+                                const kr = l.rect(kid.node);
+                                // Cut along its main axis only: wider than a column, a child still shows (ellipsized).
+                                const past = if (k == .row) kr.x < r.x or kr.x + kr.w > r.x + r.w else kr.y < r.y or kr.y + kr.h > r.y + r.h;
+                                if (p.cut and past) continue;
+                                try ui.build(l, kid);
+                            }
                         },
                         .label => try w.label(f, r, a.text, optsOf(w.LabelOptions, p, 0)),
                         .button, .icon_button => {
                             const src = @src();
                             const o = optsOf(w.ButtonOptions, p, a.path);
+                            const from = f.semantics.nodes.items.len;
                             const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
-                            if (clicked) try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                            // An icon alone: its name as a tooltip too.
+                            if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
+                            if (clicked) try ui.send(a.msgs[0], eventAt(f, from));
                         },
                         .checkbox, .@"switch" => {
                             const src = @src();
+                            // Neither bound nor heard: a toggle would go nowhere.
+                            if (a.flag == null and a.msgs[0] == null) return error.UnboundCheck;
                             var v = if (a.flag) |b| b.* else p.checked;
                             const o = optsOf(w.CheckOptions, p, a.path);
+                            const from = f.semantics.nodes.items.len;
                             const changed = if (k == .checkbox) try w.checkbox(f, src, r, a.text, &v, o) else try w.toggle(f, src, r, a.text, &v, o);
                             if (a.flag) |b| b.* = v;
-                            if (changed) try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                            if (changed) try ui.send(a.msgs[0], eventAt(f, from));
                         },
                         .segmented => {
-                            const src = @src();
-                            if (try w.segmented(f, src, r, a.labels, a.index.?, optsOf(w.SegmentedOptions, p, a.path)))
-                                try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.segmented(f, @src(), r, a.labels, a.index.?, optsOf(w.SegmentedOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from));
                         },
                         .text_field => if (comptime @hasField(App, "gpa")) {
-                            const src = @src();
-                            const res = try w.textInput(f, src, r, ui.app.gpa, a.list.?, optsOf(w.TextInputOptions, p, a.path));
-                            const at = eventAt(f, res.id);
+                            const from = f.semantics.nodes.items.len;
+                            const res = try w.textInput(f, @src(), r, ui.app.gpa, a.list.?, optsOf(w.TextInputOptions, p, a.path));
+                            const at = eventAt(f, from);
                             if (res.changed) try ui.send(a.msgs[0], at);
                             if (res.submitted) try ui.send(a.msgs[1], at);
                         },
@@ -603,9 +658,10 @@ pub fn Ui(comptime App: type) type {
                             const src = @src();
                             const panel = f.id(src, a.path ^ 1);
                             var o = optsOf(w.TabsOptions, p, a.path);
-                            o.panel = panel;
+                            if (a.kids.items.len > 0) o.panel = panel; // only a panel that's built
+                            const from = f.semantics.nodes.items.len;
                             if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
-                                try ui.send(a.msgs[0], eventAt(f, f.id(src, a.path)));
+                                try ui.send(a.msgs[0], eventAt(f, from));
                             if (a.kids.items.len == 0) return;
                             // The page laid out is the one chosen before the strip's input.
                             const page = for (a.kids.items) |kid| {
@@ -616,7 +672,12 @@ pub fn Ui(comptime App: type) type {
                             defer f.endNode();
                             try ui.build(l, page);
                         },
-                        .custom => if (a.custom) |c| try c.draw(c.ctx, f, r),
+                        .custom => if (a.custom) |c| {
+                            // Its widgets' ids under its own: one draw function, many nodes.
+                            try f.pushId(f.id(@src(), a.path));
+                            defer f.popId();
+                            try c.draw(c.ctx, f, r);
+                        },
                     }
                 },
             }
@@ -628,7 +689,14 @@ pub fn Ui(comptime App: type) type {
             const f = ui.f;
             const s = f.scale;
             const p = Of(.dialog).propsOf(a);
-            const width = if (p.width.kind == .fixed) @round(p.width.value * s) else @round(400 * s);
+            const was = a.flag.?.*;
+            const src = @src();
+            if (!was) {
+                // Closed: nothing to measure; built so the focus goes back.
+                if (try w.beginDialog(f, src, a.flag.?, 0, 0, .{ .key = a.path })) |dlg| try dlg.end();
+                return;
+            }
+            const width = @min(f.client.w, if (p.width.kind == .fixed) @round(p.width.value * s) else @round(400 * s));
             const pad = @round(f.theme.spacing.lg * s);
             const title_h = if (a.text.len > 0) w.controlHeight(f) + @round(f.theme.spacing.sm * s) else 0;
             var fit: layout.Layout = .init(f.arena);
@@ -638,9 +706,7 @@ pub fn Ui(comptime App: type) type {
             p.height = .fit;
             try ui.place(&fit, a, .none, a.path, .{});
             fit.solve(.{ .x = 0, .y = 0, .w = @max(0, width - 2 * pad), .h = 1e6 });
-            const height = if (p.height.kind == .fixed) saved.height.value * s else fit.rect(a.node).h + 2 * pad + title_h;
-            const was = a.flag.?.*;
-            const src = @src();
+            const height = if (saved.height.kind == .fixed) saved.height.value * s else fit.rect(a.node).h + 2 * pad + title_h;
             if (try w.beginDialog(f, src, a.flag.?, width, @round(height), .{ .key = a.path, .title = a.text, .label = p.label })) |dlg| {
                 var l: layout.Layout = .init(f.arena);
                 l.direction = f.direction;
@@ -668,6 +734,7 @@ pub fn render(f: *Frame, app: anytype, comptime screen: fn (*const @TypeOf(app.*
     screen(app, &ui);
     if (ui.failed) |e| return e;
     const top = ui.top orelse return;
+    try ui.collect(top, false);
     var l: layout.Layout = .init(f.arena);
     l.direction = f.direction;
     try ui.place(&l, top, .none, root_path, .{});
@@ -691,9 +758,10 @@ pub fn render(f: *Frame, app: anytype, comptime screen: fn (*const @TypeOf(app.*
 
 const root_path: u64 = 0x7a75692d62756c64; // "zui-buld"
 
-/// A child's path: its parent's and its key, else its place.
-fn childPath(parent: u64, key: ?u64, index: usize) u64 {
-    const parts: [2]u64 = if (key) |k| .{ 1, k } else .{ 0, index };
+/// A child's path: its parent's and its key, else its kind and its
+/// place among its parent's children of that kind.
+fn childPath(parent: u64, key: ?u64, kind: Kind, index: usize) u64 {
+    const parts: [3]u64 = if (key) |k| .{ 1, k, 0 } else .{ 0, @backingInt(kind), index };
     return std.hash.Wyhash.hash(parent, std.mem.asBytes(&parts));
 }
 
@@ -726,12 +794,15 @@ fn optsOf(comptime O: type, p: anytype, key: u64) O {
     return o;
 }
 
-/// The frame's event behind something widget `id` did: the first key
-/// or text sent to it, else the frame's last left release (a click;
-/// one a frame, #534), else after them all.
-fn eventAt(f: *const Frame, id: Id) usize {
+/// The frame's event behind something a widget did: the first key,
+/// text or paste sent to one of the nodes it described (from node
+/// `from` on: a segmented control's segments, a strip's tabs), else
+/// the frame's last left release (a click; one a frame, #534), else
+/// after them all.
+fn eventAt(f: *const Frame, from: usize) usize {
     if (f.targets.len == f.events.len) for (f.events, f.targets, 0..) |e, t, k| {
-        if (t == id and (e == .key or e == .text)) return k;
+        if (t == .none or !(e == .key or e == .text or e == .paste)) continue;
+        for (f.semantics.nodes.items[from..]) |n| if (n.id == t) return k;
     };
     var last: ?usize = null;
     for (f.events, 0..) |e, k| {
@@ -1106,4 +1177,194 @@ test "builder: out of memory is an error from render, never a panic" {
             try render(&f, &app, Form.screen);
         }
     }.run, .{&t});
+}
+
+/// Screens for the review's cases (#848), one per `mode`.
+const Edge = struct {
+    mode: enum { hint, customs, cut, dialog_height, dialog_in_tab, nested, tabs_mismatch, grid_order, icon, unbound } = .hint,
+    hint: bool = false,
+    open: bool = false,
+    inner: bool = false,
+    tab: usize = 1,
+    pick: usize = 0,
+    log: std.ArrayList(Msg) = .empty,
+    gpa: std.mem.Allocator = testing.allocator,
+    text: std.ArrayList(u8) = .empty,
+
+    pub const Msg = enum { pick, go };
+    pub fn update(app: *Edge, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Edge) void {
+        app.log.deinit(app.gpa);
+        app.text.deinit(app.gpa);
+    }
+    fn screen(app: *const Edge, ui: *Ui(Edge)) void {
+        const root = ui.root();
+        switch (app.mode) {
+            .hint => {
+                if (app.hint) _ = root.mount(.{ui.label("A hint")});
+                _ = root.mount(.{ui.textField("Name", .text)});
+            },
+            .customs => for (0..2) |i| {
+                _ = root.mount(.{ui.custom(i, struct {
+                    fn draw(_: usize, f: *Frame, r: Rect) anyerror!void {
+                        _ = try w.button(f, @src(), r, "Row", .{});
+                    }
+                }.draw).set(.width, .fixed(50)).set(.height, .fixed(20))});
+            },
+            .cut => _ = root.mount(.{ui.column().set(.width, .fixed(100)).set(.cut, true).mount(.{
+                ui.button("A wide button, wider than its column"),
+            })}),
+            .dialog_height => _ = root.mount(.{ui.dialog("Tall", .open).set(.height, .fixed(300)).mount(.{ui.button("OK")})}),
+            .dialog_in_tab => _ = root.mount(.{ui.tabs(&.{ "One", "Two" }, .tab).mount(.{
+                ui.column().mount(.{ui.dialog("Hidden page's", .open).mount(.{ui.button("OK")})}),
+                ui.label("Two's page"),
+            })}),
+            .nested => _ = root.mount(.{ui.dialog("Outer", .open).mount(.{ui.dialog("Inner", .inner)})}),
+            .tabs_mismatch => _ = root.mount(.{ui.tabs(&.{ "One", "Two" }, .tab).mount(.{ui.label("One's page")})}),
+            .grid_order => _ = root.mount(.{ui.grid().set(.columns, &.{ .fit, .fit }).mount(.{
+                ui.button("Second"),
+                ui.button("First").set(.row, 0).set(.column, 0),
+            })}),
+            .icon => _ = root.mount(.{ui.iconButton(.{ .width = 24, .height = 24, .shapes = &.{} }, "Settings")}),
+            .unbound => _ = root.mount(.{ui.checkbox("Lost", null)}),
+        }
+    }
+};
+
+fn edgeFrame(t: *t_ui.TestUi, app: *Edge) !Frame {
+    var f = try t.frame(480, 400, 1);
+    try render(&f, app, Edge.screen);
+    return f;
+}
+
+test "builder: a node mounted before another of another kind leaves the later one's id (and focus) alone" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{};
+    defer app.deinit();
+    var f = try edgeFrame(&t, &app);
+    const before = (nodeOf(&f, .text_input, "Name") orelse return error.NoNode).id;
+    app.hint = true;
+    f = try edgeFrame(&t, &app);
+    try testing.expectEqual(before, (nodeOf(&f, .text_input, "Name") orelse return error.NoNode).id);
+}
+
+test "builder: widgets two customs draw with one function have ids of their own" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .customs };
+    defer app.deinit();
+    const f = try edgeFrame(&t, &app);
+    var ids: [2]Id = undefined;
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |node| if (node.role == .button) {
+        ids[n] = node.id;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expect(ids[0] != ids[1]);
+}
+
+test "builder: cut leaves out only what passes a column's end, not what's wider than it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .cut };
+    defer app.deinit();
+    var f = try edgeFrame(&t, &app);
+    _ = nodeOf(&f, .button, "A wide button, wider than its column") orelse return error.NoNode;
+}
+
+test "builder: a dialog's fixed height is kept" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .dialog_height, .open = true };
+    defer app.deinit();
+    var f = try edgeFrame(&t, &app);
+    try testing.expectEqual(@as(f32, 300), (nodeOf(&f, .dialog, "Tall") orelse return error.NoNode).bounds.h);
+}
+
+test "builder: a dialog under a page not shown still opens, and isn't a grid cell" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .dialog_in_tab, .open = true };
+    defer app.deinit();
+    var f = try edgeFrame(&t, &app);
+    _ = nodeOf(&f, .dialog, "Hidden page's") orelse return error.NoNode;
+}
+
+test "builder: a dialog in a dialog, or tabs with more labels than pages, is an error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .nested, .open = true };
+    defer app.deinit();
+    var f = try t.frame(480, 400, 1);
+    try testing.expectError(error.NestedDialog, render(&f, &app, Edge.screen));
+    app.mode = .tabs_mismatch;
+    f = try t.frame(480, 400, 1);
+    try testing.expectError(error.TabsWithoutPages, render(&f, &app, Edge.screen));
+}
+
+test "builder: an unbound checkbox without a change message is an error: its toggle would go nowhere" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .unbound };
+    defer app.deinit();
+    var f = try t.frame(480, 400, 1);
+    try testing.expectError(error.UnboundCheck, render(&f, &app, Edge.screen));
+}
+
+test "builder: a message's event is the first key, text or paste sent to any node its widget described (a segment, a tab), else the click" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    const member: Id = @fromBackingInt(@intCast(42));
+    const events = [_]@import("../platform/event.zig").Event{
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 0, .y = 0 } },
+        .{ .key = .{ .sym = .right, .code = 0, .pressed = true } },
+        .{ .pointer_button = .{ .button = .left, .pressed = false, .x = 0, .y = 0 } },
+    };
+    f.events = &events;
+    f.targets = &.{ .none, member, .none };
+    try f.describe(.{ .id = @fromBackingInt(@intCast(7)), .role = .radio_group, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 } });
+    try testing.expectEqual(2, eventAt(&f, 0)); // nothing sent to it: the last click
+    const from = f.semantics.nodes.items.len;
+    try f.describe(.{ .id = member, .role = .radio, .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 } });
+    try testing.expectEqual(1, eventAt(&f, from));
+}
+
+test "builder: a grid's children are built (and take Tab) in the order of their cells" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .grid_order };
+    defer app.deinit();
+    const f = try edgeFrame(&t, &app);
+    var order: [2][]const u8 = undefined;
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |node| if (node.role == .button) {
+        order[n] = node.label;
+        n += 1;
+    };
+    try testing.expectEqualStrings("First", order[0]);
+    try testing.expectEqualStrings("Second", order[1]);
+}
+
+test "builder: an icon button has a tooltip of its name" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Edge = .{ .mode = .icon };
+    defer app.deinit();
+    var f = try edgeFrame(&t, &app);
+    try testing.expectEqualStrings("Settings", (nodeOf(&f, .button, "Settings") orelse return error.NoNode).description);
 }

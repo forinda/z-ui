@@ -96,12 +96,15 @@ pub fn toggle(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 }
 
 /// A checkbox's or a switch's size for layout: the mark, a small gap and
-/// its text, a control high (`common.controlHeight`).
+/// its text, a control high (`common.controlHeight`); it may shrink to
+/// the mark, its text ellipsized.
 pub fn content(f: *Ui.Frame, text: []const u8, kind: enum { checkbox, @"switch" }) error{OutOfMemory}!layout.Content {
     const h = @round(f.theme.text_sizes.body * f.scale);
     const mark = if (kind == .checkbox) h else @round(h * 1.8);
     const text_w = (try label.content(f, text, .{})).max_width;
-    return common.fixedContent(f, @ceil(mark + f.theme.spacing.sm * f.scale + text_w), common.controlHeight(f));
+    var c = try common.fixedContent(f, @ceil(mark + f.theme.spacing.sm * f.scale + text_w), common.controlHeight(f));
+    c.min_width = mark; // narrower, the text ellipsizes
+    return c;
 }
 
 /// A circle, dotted when `current.*` is `value`, and `text` after it.
@@ -568,7 +571,8 @@ test "#848: a checkbox's and a switch's content: the mark, a small gap and the t
         const gap = f.theme.spacing.sm * s;
         const box = try content(&f, "Wrap lines", .checkbox);
         try testing.expectEqual(@ceil(h + gap + text_w), box.max_width);
-        try testing.expectEqual(box.max_width, box.min_width);
+        // narrower, the text ellipsizes: the mark stays
+        try testing.expectEqual(h, box.min_width);
         try testing.expectEqual(common.controlHeight(&f), box.height(box.ctx, box.max_width));
         const sw_c = try content(&f, "Wrap lines", .@"switch");
         try testing.expectEqual(@ceil(@round(h * 1.8) + gap + text_w), sw_c.max_width);

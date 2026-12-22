@@ -66,9 +66,6 @@ pub const ToggleOptions = struct {
     disabled: bool = false,
 };
 
-/// A segmented control across `rect` (pixels): one segment per label,
-/// equally wide. `current` is the chosen segment's index (pulled back
-/// inside the list); true when it changed.
 /// A segmented control's size for layout: equal segments, each as wide
 /// as the widest label needs as a button (`button.content`), a control
 /// high.
@@ -78,6 +75,9 @@ pub fn content(f: *Ui.Frame, labels: []const []const u8) error{OutOfMemory}!layo
     return common.fixedContent(f, widest * @as(f32, @floatFromInt(labels.len)), common.controlHeight(f));
 }
 
+/// A segmented control across `rect` (pixels): one segment per label,
+/// equally wide. `current` is the chosen segment's index (pulled back
+/// inside the list); true when it changed.
 pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, current: *usize, opts: Options) error{OutOfMemory}!bool {
     try f.pushStyle(opts.style);
     defer f.pop();

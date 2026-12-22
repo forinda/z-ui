@@ -15,7 +15,8 @@ const zui = @import("zui");
 /// zui logs every Wayland message at `debug`; keep the terminal quiet.
 pub const std_options: std.Options = .{ .log_level = .info };
 
-const Item = struct { text: []u8, done: bool = false };
+/// An item; `id` is its own, kept when items are reordered or removed.
+const Item = struct { id: u64, text: []u8, done: bool = false };
 
 /// The app's state; `build` draws a frame from it. Public so zui's
 /// benchmarks (tools/bench) build its frames.
@@ -24,6 +25,8 @@ pub const App = struct {
     /// What's typed in the field: the app's, edited by the field bound to it.
     draft: std.ArrayList(u8) = .empty,
     items: std.ArrayList(Item) = .empty,
+    /// The next item's id.
+    next_id: u64 = 0,
 
     /// Frees what the app holds.
     pub fn deinit(app: *App) void {
@@ -38,7 +41,8 @@ pub const App = struct {
         if (text.len == 0) return;
         const owned = try app.gpa.dupe(u8, text);
         errdefer app.gpa.free(owned);
-        try app.items.append(app.gpa, .{ .text = owned });
+        try app.items.append(app.gpa, .{ .id = app.next_id, .text = owned });
+        app.next_id += 1;
         app.draft.clearRetainingCapacity();
     }
 
@@ -65,8 +69,9 @@ pub const App = struct {
         var done: usize = 0;
         for (app.items.items, 0..) |it, i| {
             done += @intFromBool(it.done);
-            // A key per item: its id, and so its focus, stays with it.
-            _ = list.mount(.{ui.checkbox(it.text, null).set(.checked, it.done).set(.width, .grow).set(.key, i).on(.change, .{ .toggle = i })});
+            // Keyed by the item's own id, not its place: its focus and
+            // state stay with it when items move.
+            _ = list.mount(.{ui.checkbox(it.text, null).set(.checked, it.done).set(.width, .grow).set(.key, it.id).on(.change, .{ .toggle = i })});
         }
         _ = ui.root().mount(.{
             ui.column().set(.width, .grow).set(.height, shrinks).set(.padding, .all(.lg)).set(.gap, .lg).mount(.{
@@ -235,7 +240,7 @@ test "todo: its window and tree as they were drawn, dark and light, more items t
     defer app.deinit();
     try app.draft.appendSlice(gpa, "Call the bank");
     for ([_][]const u8{ "Buy milk", "Write docs", "Water the plants", "Fix the bike", "Book the train", "Read a chapter", "Back up photos" }, 0..) |t, i| {
-        try app.items.append(gpa, .{ .text = try gpa.dupe(u8, t), .done = i == 1 });
+        try app.items.append(gpa, .{ .id = i, .text = try gpa.dupe(u8, t), .done = i == 1 });
     }
     for ([_]zui.Theme{ .dark, .light }, [_][]const u8{ "todo", "todo_light" }) |theme, name| {
         ui.theme = theme;
