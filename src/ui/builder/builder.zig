@@ -184,6 +184,17 @@ pub const Kind = enum {
     list,
     table,
     tab_bar,
+    // #866: actions, menus and the app's standard dialogs.
+    toolbar,
+    menu_bar,
+    menu_button,
+    split_button,
+    context_menu,
+    palette,
+    toasts,
+    shortcuts_dialog,
+    about_dialog,
+    preferences_dialog,
 };
 
 /// What every node has: its size, its key among its siblings (in place
@@ -201,6 +212,8 @@ pub const Common = struct {
     row_span: u32 = 1,
     cell_main_align: layout.Align = .stretch,
     cell_cross_align: layout.Align = .stretch,
+    /// Shown by the node's widget on hover or focus (`widgets.tooltip`).
+    tooltip: []const u8 = "",
 };
 
 /// What every container has. `cut`: children not wholly inside it
@@ -313,6 +326,15 @@ pub const TabBarFlags = struct {
     reorder: bool = false,
 };
 
+/// A palette's own (its `Options` but `width`, a layout prop here).
+pub const PaletteProps = struct {
+    label: []const u8 = "Command palette",
+    placeholder: []const u8 = "",
+    /// Its width, logical pixels.
+    palette_width: f32 = 560,
+    rows: usize = 10,
+};
+
 /// A row moved: `from` its index now, `to` its index once moved.
 pub const Move = w.ListMove;
 
@@ -378,6 +400,14 @@ pub fn Props(comptime k: Kind) type {
         .list => Merge(&.{ Common, w.ListOptions }),
         .table => Merge(&.{ Common, w.TableOptions }),
         .tab_bar => Merge(&.{ Common, w.TabsOptions, TabBarFlags }),
+        .toolbar => Merge(&.{ Common, w.ToolbarOptions }),
+        .menu_bar => Merge(&.{ Common, w.MenuOptions }),
+        .context_menu => Merge(&.{ Common, Container, Flex, w.MenuOptions }),
+        .menu_button, .split_button => Merge(&.{ Common, w.MenuButtonOptions }),
+        .palette => Merge(&.{ Common, PaletteProps }),
+        .toasts, .about_dialog => Common,
+        .shortcuts_dialog => Merge(&.{ Common, w.ShortcutsDialogOptions }),
+        .preferences_dialog => Common,
     };
 }
 
@@ -414,6 +444,8 @@ pub fn Event(comptime k: Kind) type {
         .info_bar => enum { close },
         .list, .tab_bar => enum { change },
         .table => enum { change, sort },
+        .split_button => enum { click },
+        .about_dialog => enum { website },
         .action_row, .button_row => enum { click },
         .rich_label => enum { link },
         .dialog => enum { close },
@@ -435,6 +467,8 @@ pub fn Ui(comptime App: type) type {
 
         f: *Frame,
         app: *App,
+        /// Actions the frame's widgets may fire, heard after them (`actions`).
+        heard: std.ArrayList(@import("../core/action.zig").Action) = .empty,
         /// The field being built: a date field puts its reading in it.
         in_field: ?*w.Field = null,
         /// The first error a call hit.
@@ -475,6 +509,8 @@ pub fn Ui(comptime App: type) type {
             /// Messages carrying a row's index, or a move.
             at_msg: ?*const fn (usize) Msg = null,
             move_msg: ?*const fn (Move) Msg = null,
+            /// A toolbar's, a menu's, a palette's, a dialog's own.
+            items: ?*const anyopaque = null,
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -593,7 +629,7 @@ pub fn Ui(comptime App: type) type {
         /// gives (a pane, a scrolled column, a page) when it's built.
         fn ownRoom(k: Kind) bool {
             return switch (k) {
-                .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
+                .scroll, .panel, .split, .expander, .view_stack, .preferences_group, .preferences_dialog => true,
                 else => false,
             };
         }
@@ -672,7 +708,7 @@ pub fn Ui(comptime App: type) type {
 
         fn isContainer(k: Kind) bool {
             return switch (k) {
-                .row, .column, .grid, .dialog, .tabs, .field, .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
+                .row, .column, .grid, .dialog, .tabs, .field, .scroll, .panel, .split, .expander, .view_stack, .preferences_group, .context_menu, .preferences_dialog => true,
                 else => false,
             };
         }
@@ -1180,6 +1216,125 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// `list` (borrowed until `render` returns: the app's) heard
+        /// this frame: their shortcuts, and every widget firing them
+        /// (toolbars, menus, the palette, buttons with an `action`),
+        /// each sent to `update` as `App.Msg{ .action = name }` after
+        /// the widgets' messages. Call it once per list, anywhere.
+        pub fn actions(ui: *Self, list_: []const @import("../core/action.zig").Action) void {
+            if (comptime !has_msg or @typeInfo(Msg) != .@"union" or !@hasField(Msg, "action") or @FieldType(Msg, "action") != []const u8)
+                @compileError("builder: actions are sent as App.Msg{ .action = name }: give App.Msg an `action: []const u8`");
+            ui.heard.appendSlice(ui.f.arena, list_) catch ui.fail(error.OutOfMemory);
+        }
+
+        fn itemsOf(ui: *Self, comptime T: type, v: []const T) *const anyopaque {
+            const copy = ui.f.arena.create([]const T) catch {
+                ui.fail(error.OutOfMemory);
+                return @ptrCast(&@as([]const T, &.{}));
+            };
+            copy.* = ui.kept(v);
+            return @ptrCast(copy);
+        }
+
+        fn itemsAt(comptime T: type, a: *const Any) []const T {
+            return @as(*const []const T, @ptrCast(@alignCast(a.items.?))).*;
+        }
+
+        /// A row of `items` (actions as buttons, separators, spacers),
+        /// those that don't fit in an overflow menu; each fires its action.
+        pub fn toolbar(ui: *Self, items: []const w.ToolbarItem) Of(.toolbar) {
+            const n = Of(.toolbar).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.ToolbarItem, items);
+            return n;
+        }
+
+        /// A window's menus; an item with an `action` fires it.
+        pub fn menuBar(ui: *Self, menus: []const w.Menu) Of(.menu_bar) {
+            const n = Of(.menu_bar).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.Menu, menus);
+            return n;
+        }
+
+        /// A button opening a menu of `items` under it.
+        pub fn menuButton(ui: *Self, text: []const u8, items: []const w.MenuItem) Of(.menu_button) {
+            const n = Of(.menu_button).make(ui);
+            n.any.text = text;
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// A button (`.on(.click, msg)`) and an arrow opening a menu of `items`.
+        pub fn splitButton(ui: *Self, text: []const u8, items: []const w.MenuItem) Of(.split_button) {
+            const n = Of(.split_button).make(ui);
+            n.any.text = text;
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// Its children in a column, a right click (or the Menu key)
+        /// on them opening a menu of `items`.
+        pub fn contextMenu(ui: *Self, items: []const w.MenuItem) Of(.context_menu) {
+            const n = Of(.context_menu).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.MenuItem, items);
+            return n;
+        }
+
+        /// The command palette over `items`, shown while the app's
+        /// `bool` field `open` is true, its query the app's
+        /// `std.ArrayList(u8)` field `query`; a chosen item fires its action.
+        pub fn palette(ui: *Self, items: []const w.PaletteItem, comptime open: Field, comptime query: Field) Of(.palette) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a palette needs App.gpa, the allocator its query grows with");
+            const n = Of(.palette).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.PaletteItem, items);
+            n.any.flag = ui.ptr(bool, "palette", open);
+            n.any.list = ui.ptr(std.ArrayList(u8), "palette's query", query);
+            return n;
+        }
+
+        /// The app's `zui.widgets.Toasts` field `bind` over the window's corner.
+        pub fn toasts(ui: *Self, comptime bind: Field) Of(.toasts) {
+            const n = Of(.toasts).make(ui);
+            n.any.bound = ui.ptr(w.Toasts, "toasts", bind);
+            return n;
+        }
+
+        /// The keyboard shortcuts of `sections`' actions in a dialog,
+        /// shown while the app's `bool` field `open` is true, searched
+        /// with its `std.ArrayList(u8)` field `query`.
+        pub fn shortcutsDialog(ui: *Self, sections: []const w.ShortcutsSection, comptime open: Field, comptime query: Field) Of(.shortcuts_dialog) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a shortcuts dialog needs App.gpa, the allocator its query grows with");
+            const n = Of(.shortcuts_dialog).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.ShortcutsSection, sections);
+            n.any.flag = ui.ptr(bool, "shortcuts dialog", open);
+            n.any.list = ui.ptr(std.ArrayList(u8), "shortcuts dialog's query", query);
+            return n;
+        }
+
+        /// The app's About dialog, shown while its `bool` field `open`
+        /// is true; `.on(.website, msg)` when its website row is chosen.
+        pub fn aboutDialog(ui: *Self, about: w.About, comptime open: Field) Of(.about_dialog) {
+            const n = Of(.about_dialog).make(ui);
+            if (!n.any.dead) {
+                const copy = ui.f.arena.create(w.About) catch return ui.dead(.about_dialog);
+                copy.* = about;
+                n.any.items = @ptrCast(copy);
+            }
+            n.any.flag = ui.ptr(bool, "about dialog", open);
+            return n;
+        }
+
+        /// The app's preferences in a dialog of `pages`, a child per
+        /// page, shown while its `bool` field `open` is true, its
+        /// `zui.widgets.Preferences` field `prefs` (page, search).
+        pub fn preferencesDialog(ui: *Self, pages: []const w.PreferencesPage, comptime open: Field, comptime prefs: Field) Of(.preferences_dialog) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a preferences dialog needs App.gpa, the allocator its search grows with");
+            const n = Of(.preferences_dialog).make(ui);
+            if (!n.any.dead) n.any.items = ui.itemsOf(w.PreferencesPage, pages);
+            n.any.flag = ui.ptr(bool, "preferences dialog", open);
+            n.any.bound = ui.ptr(w.Preferences, "preferences dialog", prefs);
+            return n;
+        }
+
         /// `count` rows, only those in view built, each the node `row`
         /// makes (`make_row`) for its index; the selected one's index in the app's
         /// `usize` field `bind`. `.onIndex(.open)` on activation,
@@ -1395,6 +1550,20 @@ pub fn Ui(comptime App: type) type {
                             st.height = .fixed(ch);
                             if (p.width.kind == .fit) st.width = .grow;
                         },
+                        .toolbar, .menu_bar => {
+                            st.height = .fixed(ch);
+                            if (p.width.kind == .fit) st.width = .grow;
+                        },
+                        .menu_button, .split_button => {
+                            const b = try w.buttonContent(f, a.text);
+                            st.content = try w.fixedContent(f, b.max_width + ch, ch);
+                        },
+                        .context_menu => {
+                            st.dir = .column;
+                            st.main_align = p.main_align;
+                            st.cross_align = p.cross_align;
+                        },
+                        .palette, .toasts, .shortcuts_dialog, .about_dialog, .preferences_dialog => {},
                         .combobox => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .multi_select => st.content = try w.multiSelectContent(f, @as(*std.ArrayList(std.ArrayList(u8)), @ptrCast(@alignCast(a.bound.?))).items),
                         .dropdown => st.content = try w.fixedContent(f, @round(200 * s), ch),
@@ -1552,8 +1721,20 @@ pub fn Ui(comptime App: type) type {
             }
         }
 
-        /// Builds `a`'s widget at its rect, then what's under it.
-        fn build(ui: *Self, l: *const layout.Layout, a: *Any) !void {
+        /// Builds `a`'s widget at its rect, then what's under it, then
+        /// its tooltip.
+        fn build(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
+            try ui.buildKind(l, a);
+            if (a.kind == .dialog and a.node == .none) return;
+            switch (a.kind) {
+                inline else => |k| {
+                    const p = Of(k).propsOf(a);
+                    if (p.tooltip.len > 0) try w.tooltip(ui.f, @src(), l.rect(a.node), p.tooltip, .{ .key = a.path });
+                },
+            }
+        }
+
+        fn buildKind(ui: *Self, l: *const layout.Layout, a: *Any) anyerror!void {
             const f = ui.f;
             if (a.kind == .dialog and a.node == .none) return; // built last
             const r = l.rect(a.node);
@@ -1842,6 +2023,44 @@ pub fn Ui(comptime App: type) type {
                             if (a.at_msg) |m| for (res.closed) |i| try ui.send(m(i), eventAt(f, from, .any));
                             if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .any));
                         },
+                        .toolbar => try w.toolbar(f, @src(), r, itemsAt(w.ToolbarItem, a), optsOf(w.ToolbarOptions, p, a.path)),
+                        .menu_bar => _ = try w.menuBar(f, @src(), r, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path)),
+                        .menu_button => _ = try w.menuButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path)),
+                        .split_button => {
+                            const from = f.semantics.nodes.items.len;
+                            const res = try w.splitButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path));
+                            if (res.pressed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .context_menu => {
+                            for (a.kids.items) |kid| {
+                                if (kid.kind == .dialog) continue; // built last
+                                try ui.build(l, kid);
+                            }
+                            _ = try w.contextMenu(f, @src(), r, itemsAt(w.MenuItem, a), optsOf(w.MenuOptions, p, a.path));
+                        },
+                        .palette => if (comptime @hasField(App, "gpa")) {
+                            _ = try w.palette(f, @src(), a.flag.?, ui.app.gpa, a.list.?, itemsAt(w.PaletteItem, a), .{ .key = a.path, .label = p.label, .placeholder = p.placeholder, .width = p.palette_width, .rows = p.rows });
+                        },
+                        .toasts => _ = try w.toasts(f, @src(), @ptrCast(@alignCast(a.bound.?))),
+                        .shortcuts_dialog => if (comptime @hasField(App, "gpa")) {
+                            try w.shortcutsDialog(f, @src(), a.flag.?, ui.app.gpa, a.list.?, itemsAt(w.ShortcutsSection, a), optsOf(w.ShortcutsDialogOptions, p, a.path));
+                        },
+                        .about_dialog => {
+                            const res = try w.aboutDialog(f, @src(), a.flag.?, @as(*const w.About, @ptrCast(@alignCast(a.items.?))).*, .{ .key = a.path });
+                            if (res.website) try ui.send(a.msgs[0], f.events.len);
+                        },
+                        .preferences_dialog => if (comptime @hasField(App, "gpa")) {
+                            const pages = itemsAt(w.PreferencesPage, a);
+                            if (try w.beginPreferencesDialog(f, @src(), a.flag.?, ui.app.gpa, @ptrCast(@alignCast(a.bound.?)), pages, .{ .key = a.path })) |dlg| {
+                                var d = dlg;
+                                while (try d.next()) |b| {
+                                    for (pages, 0..) |pg, i| if (std.mem.eql(u8, pg.name, b.name) and i < a.kids.items.len) {
+                                        _ = try ui.buildRoom(a, a.kids.items[i..][0..1], b.rect, false);
+                                    };
+                                }
+                                try d.end();
+                            }
+                        },
                         .combobox => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
@@ -1963,6 +2182,11 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
     l.solve(f.client);
     try ui.build(&l, top);
     for (ui.dialogs.items) |d| try ui.buildDialog(d);
+    if (comptime @hasDecl(App, "Msg") and @typeInfo(App.Msg) == .@"union" and @hasField(App.Msg, "action")) if (ui.heard.items.len > 0) {
+        // After the widgets: the actions they fired, and shortcuts.
+        for (try @import("../core/action.zig").dispatch(f, ui.heard.items)) |k|
+            try ui.sent.append(f.arena, .{ .at = f.events.len, .msg = .{ .action = ui.heard.items[k].name } });
+    };
     if (comptime @hasDecl(App, "Msg")) {
         // In the order of the events behind them; a frame's own order
         // (the tree's) where they share one.
@@ -3197,4 +3421,104 @@ test "builder #865: rows, tabs and headers send messages carrying their index" {
         }
     }{});
     try testing.expectEqualDeep(&[_]Rows_.Msg{ .pick, .{ .open = 2 }, .{ .close_tab = 0 }, .sorted }, app.log.items);
+}
+
+/// #866: actions heard from toolbars, menus and shortcuts.
+const Acts = struct {
+    const Action = @import("../core/action.zig").Action;
+    gpa: std.mem.Allocator,
+    acts: [2]Action = .{
+        .{ .name = "save", .label = "Save", .shortcut = .{ .key = .s, .mods = .{ .ctrl = true } } },
+        .{ .name = "open", .label = "Open" },
+    },
+    palette_open: bool = false,
+    query: std.ArrayList(u8) = .empty,
+    keys_open: bool = false,
+    keys_query: std.ArrayList(u8) = .empty,
+    toasts: w.Toasts = .{},
+    log: std.ArrayList(Msg) = .empty,
+    names: std.ArrayList(u8) = .empty,
+
+    pub const Msg = union(enum) { action: []const u8, main };
+    pub fn update(app: *Acts, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+        if (msg == .action) {
+            try app.names.appendSlice(app.gpa, msg.action);
+            try app.names.append(app.gpa, ' ');
+        }
+    }
+    fn deinit(app: *Acts) void {
+        for ([_]*std.ArrayList(u8){ &app.query, &app.keys_query, &app.names }) |l| l.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(app: *const Acts, ui: *Ui(Acts)) void {
+        ui.actions(&app.acts);
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.menuBar(&.{.{ .label = "File", .items = &.{.{ .action = &app.acts[1] }} }}),
+            ui.toolbar(&.{ .{ .action = &app.acts[0] }, .separator, .{ .action = &app.acts[1] } }).set(.label, "Tools"),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.splitButton("Run", &.{.{ .action = &app.acts[1] }}).on(.click, .main),
+                ui.menuButton("More", &.{.{ .action = &app.acts[0] }}),
+                ui.button("Hint").set(.tooltip, "Says more"),
+            }),
+            ui.contextMenu(&.{.{ .action = &app.acts[0] }}).mount(.{ui.label("Right click here")}),
+            ui.palette(&.{.{ .action = &app.acts[1] }}, .palette_open, .query),
+            ui.shortcutsDialog(&.{.{ .title = "File", .actions = &app.acts }}, .keys_open, .keys_query),
+            ui.toasts(.toasts),
+        });
+    }
+    fn build(app: *Acts, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runActs(t: *t_ui.TestUi, app: *Acts, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 520, 400, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Acts.build);
+}
+
+test "builder #866: toolbars, menus and buttons are built; actions they fire reach update by name" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    _ = try nodeIn(nodes, .toolbar, "Tools");
+    _ = try nodeIn(nodes, .menuitem, "File");
+    _ = try nodeIn(nodes, .button, "More");
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .button, "Save") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualStrings("save ", app.names.items);
+    // A shortcut is heard too.
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            win.inject(.{ .key = .{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+        }
+    }{});
+    try testing.expectEqualStrings("save save ", app.names.items);
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            clickOn(win, (nodeIn(nodes_, .button, "Run") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(Acts.Msg.main, app.log.items[app.log.items.len - 1]);
+}
+
+test "builder #866: a node's tooltip describes its widget" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    try testing.expectEqualStrings("Says more", (try nodeIn(t.ui.semantics, .button, "Hint")).description);
 }
