@@ -25,7 +25,44 @@ const pdf = @import("pdf/pdf.zig");
 const Animation = @import("animation.zig").Animation;
 
 /// A format `sniff` tells and `load` reads.
-pub const Kind = enum { png, jpeg, gif, webp, bmp, ico, svg, pdf };
+pub const Kind = enum {
+    png,
+    jpeg,
+    gif,
+    webp,
+    bmp,
+    ico,
+    svg,
+    pdf,
+
+    /// Its name as people write it ("PNG", "WebP"), for messages.
+    pub fn name(k: Kind) []const u8 {
+        return switch (k) {
+            .png => "PNG",
+            .jpeg => "JPEG",
+            .gif => "GIF",
+            .webp => "WebP",
+            .bmp => "BMP",
+            .ico => "ICO",
+            .svg => "SVG",
+            .pdf => "PDF",
+        };
+    }
+};
+
+/// The MIME types of what `load` reads (#883: a file dialog's filter,
+/// what a drop or paste is taken as), the common names of each.
+pub const mimes = [_][]const u8{
+    "image/png",   "image/jpeg",               "image/gif",    "image/webp",    "image/bmp",
+    "image/x-bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/svg+xml", "application/pdf",
+};
+
+/// The file names of what `load` reads, as globs: a file dialog's filter
+/// (#883). Lower and upper case, as globs match case and all.
+pub const globs = [_][]const u8{
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg", "*.pdf",
+    "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG", "*.PDF",
+};
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
 pub const Image = png.Image;
