@@ -209,6 +209,13 @@ fn spec(comptime k: Kind) Spec {
     };
 }
 
+fn ownRoom(comptime k: Kind) bool {
+    return switch (k) {
+        .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
+        else => false,
+    };
+}
+
 fn usable(comptime App: type, comptime k: Kind) bool {
     const sp = spec(k);
     if (sp.icon and @typeInfo(Icons(App)).@"enum".field_names.len == 0) return false;
@@ -535,6 +542,10 @@ pub const max_depth = 32;
 /// The most nodes a loaded screen has; a grid's tracks and a segmented
 /// control's or tab strip's labels count as nodes too.
 pub const max_nodes = 4096;
+/// The deepest containers that lay out their own children (scroll,
+/// panel, split, expander, view stack, preferences group) nest: each
+/// measures what's inside it again.
+pub const max_rooms = 8;
 /// The most errors a refused file reports.
 pub const max_errors = 16;
 /// The longest number in a file, in bytes.
@@ -613,7 +624,7 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
         return e;
     };
     var count: usize = 0;
-    try walk(App, l.screen, 1, &count);
+    try walk(App, l.screen, 1, 0, &count);
     return l;
 }
 
@@ -655,13 +666,13 @@ fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
 }
 
 /// Counts `n`'s nodes into `count` and checks its depth.
-fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadError!void {
-    if (depth > max_depth) return error.TooDeep;
+fn walk(comptime App: type, n: Screen(App), depth: usize, rooms: usize, count: *usize) LoadError!void {
+    if (depth > max_depth or rooms > max_rooms) return error.TooDeep;
     count.* += 1;
     if (count.* > max_nodes) return error.TooManyNodes;
     switch (n) {
         .slot => if (comptime SlotOf(App) == void) return error.Malformed,
-        inline else => |fp| {
+        inline else => |fp, tag| {
             const F = @TypeOf(fp);
             if (@hasField(F, "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
             // What a frame lays out or builds once each: in the budget.
@@ -669,29 +680,39 @@ fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadErr
             if (@hasField(F, "labels")) count.* += fp.labels.len;
             if (count.* > max_nodes) return error.TooManyNodes;
             inline for (@typeInfo(F).@"struct".field_names) |name| {
-                if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name))) return error.Malformed;
+                if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name), comptime std.mem.eql(u8, name, "max"))) return error.Malformed;
             }
-            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, count);
+            // A container laying out its own children measures them
+            // again at each level above: their nesting bounded apart.
+            const inner = rooms + @intFromBool(comptime ownRoom(@field(Kind, @tagName(tag))));
+            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, inner, count);
         },
     }
 }
 
 /// Whether no number in `v` is NaN (a size, a track, spacing; a
 /// maximum may be infinite, as `layout.Size`'s is by default).
-fn known(v: anytype) bool {
+/// The largest a loaded number is, either way: logical pixels, a
+/// share, a step. Past it widgets would turn sizes into integers that
+/// don't fit.
+pub const max_magnitude = 1e6;
+
+/// Whether `v` holds only numbers a frame can lay out: no NaN, none
+/// past `max_magnitude`; infinity only as a `max` (a size's "none").
+fn known(v: anytype, comptime inf_ok: bool) bool {
     const V = @TypeOf(v);
     return switch (@typeInfo(V)) {
-        .float => !std.math.isNan(v),
-        .optional => if (v) |x| known(x) else true,
+        .float => !std.math.isNan(v) and (@abs(v) <= max_magnitude or (inf_ok and v == std.math.inf(V))),
+        .optional => if (v) |x| known(x, inf_ok) else true,
         .pointer => |p| if (p.child == u8) true else for (v) |x| {
-            if (!known(x)) break false;
+            if (!known(x, false)) break false;
         } else true,
         .@"struct" => |st| blk: {
-            inline for (st.field_names) |n| if (!known(@field(v, n))) break :blk false;
+            inline for (st.field_names) |n| if (!known(@field(v, n), comptime std.mem.eql(u8, n, "max"))) break :blk false;
             break :blk true;
         },
         .@"union" => switch (v) {
-            inline else => |x| known(x),
+            inline else => |x| known(x, false),
         },
         else => true,
     };
@@ -1057,4 +1078,28 @@ test "#867: a file naming an icon App doesn't list is refused, saying where" {
     defer out.deinit();
     try out.writer.print("{f}", .{p.fmt("x.zon")});
     try testing.expect(std.mem.indexOf(u8, out.written(), "x.zon:1:") != null);
+}
+
+test "#867 review: sizes past max_magnitude, infinities but a max, and containers measuring their own nested past max_rooms are refused" {
+    for ([_][]const u8{
+        ".{ .split = .{ .bind = .vol, .width = .{ .fixed = 1e300 }, .children = .{} } }",
+        ".{ .column = .{ .gap = .{ .pixels = -1e9 }, .children = .{} } }",
+        ".{ .column = .{ .width = .{ .fixed = inf }, .children = .{} } }",
+    }) |bytes| try testing.expectError(error.Malformed, load(More, testing.allocator, bytes, null));
+    var ok = try load(More, testing.allocator, ".{ .column = .{ .width = .{ .size = .{ .kind = .grow, .max = inf } }, .children = .{} } }", null);
+    ok.deinit();
+    // 9 panels inside each other: refused; 8: read.
+    var buf: [2048]u8 = undefined;
+    for ([_]usize{ 8, 9 }) |n| {
+        var w: std.Io.Writer = .fixed(&buf);
+        for (0..n) |_| try w.writeAll(".{ .panel = .{ .children = .{ ");
+        try w.writeAll(".{ .label = .{ .text = \"x\" } }");
+        for (0..n) |_| try w.writeAll(" } } }");
+        if (n > max_rooms) {
+            try testing.expectError(error.TooDeep, load(More, testing.allocator, w.buffered(), null));
+        } else {
+            var l = try load(More, testing.allocator, w.buffered(), null);
+            l.deinit();
+        }
+    }
 }
