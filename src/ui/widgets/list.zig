@@ -278,9 +278,11 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     var result: Result = .{};
     var press: @FieldType(List, "press") = null;
     // A selection the caller moved since last frame (keys in a field
-    // above, a folder folded) is brought into view, as keys here do.
+    // above, a folder folded) is brought into view, as keys here do; so
+    // is the one a field's list first shows with (a combobox opened on
+    // its value, #845).
     const seen = try f.state(?usize, Id.of(id, @src(), 1));
-    var moved = seen.* != null and seen.*.? != selected.*;
+    var moved = if (seen.*) |was| was != selected.* else !opts.focusable and selected.* > 0;
     // On the press, as list boxes do: where it went down is known only then.
     if (i.pressed and count > 0) {
         const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);

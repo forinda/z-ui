@@ -163,6 +163,9 @@ const State = struct {
     active: ?usize = null,
     /// The field was focused last frame: a blur is told.
     had_focus: bool = false,
+    /// Edited since the list opened: it lists the text's matches, else
+    /// every option (#845).
+    filtering: bool = false,
 };
 
 /// A change and the event it came from, to put them in order.
@@ -301,12 +304,13 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     const arrow_id: Id = .of(id, @src(), 1);
     const ai = if (opts.disabled) Interaction{} else try f.interact(arrow_id, arrow, .{ .click = true });
     if (ai.clicked) {
-        st.open = !st.open;
-        st.active = null;
+        if (st.open) {
+            st.open = false;
+            st.active = null;
+        } else try b.open(null);
         f.focus(typed.id);
     } else if (b.field_pressed and !was_open and !opts.disabled) {
-        st.open = true;
-        st.active = null;
+        try b.open(null);
         if (picked != null) f.focus(typed.id);
     }
     try icon.icon(f, arrow, if (st.open) lucide.chevron_up else lucide.chevron_down, .{ .size = 16, .color = if (opts.disabled) c.text_muted else c.text });
@@ -390,7 +394,17 @@ const Builder = struct {
         b.seen = try b.f.arena.dupe(u8, b.text.items);
         b.st.open = true;
         b.st.active = null;
+        b.st.filtering = true;
         try b.rank();
+    }
+
+    /// Opened without typing: every option, the one the text names
+    /// active, else `fallback` (#845; GTK's entry completion).
+    fn open(b: *Builder, fallback: ?usize) error{OutOfMemory}!void {
+        b.st.open = true;
+        b.st.filtering = false;
+        try b.rank();
+        b.st.active = b.named() orelse fallback;
     }
 
     /// The chip clicked removed, unless something before it took it.
@@ -401,7 +415,13 @@ const Builder = struct {
     }
 
     fn rank(b: *Builder) error{OutOfMemory}!void {
-        b.matches = try b.f.rank(b.field, b.text.items, b.options.len, Labels{ .options = b.options });
+        if (b.st.filtering) {
+            b.matches = try b.f.rank(b.field, b.text.items, b.options.len, Labels{ .options = b.options });
+        } else {
+            const all = try b.f.arena.alloc(usize, b.options.len);
+            for (all, 0..) |*m, k| m.* = k;
+            b.matches = all;
+        }
         if (b.st.active) |a| if (a >= b.matches.len) {
             b.st.active = null;
         };
@@ -479,19 +499,15 @@ const Builder = struct {
         const count = b.matches.len;
         const page = @max(1, b.opts.rows);
         switch (k.sym) {
-            .down => if (m.alt) {
-                st.open = true;
-            } else if (!st.open) {
-                st.open = true;
-                st.active = if (count > 0) 0 else null;
-            } else if (count > 0) {
+            .down => if (!st.open) {
+                try b.open(if (m.alt or b.options.len == 0) null else 0);
+            } else if (m.alt) {} else if (count > 0) {
                 st.active = if (st.active) |a| @min(a + 1, count - 1) else 0;
             },
             .up => if (m.alt) {
                 st.open = false;
             } else if (!st.open) {
-                st.open = true;
-                st.active = if (count > 0) count - 1 else null;
+                try b.open(if (b.options.len > 0) b.options.len - 1 else null);
             } else if (count > 0) {
                 st.active = if (st.active) |a| a -| 1 else count - 1;
             },
@@ -1313,4 +1329,63 @@ test "#432: at a short window's bottom edge the list goes above the field, shrun
     const g = last.?;
     try testing.expect(g.state.selected);
     try testing.expect(g.bounds.y >= l.y and g.bounds.y + g.bounds.h <= l.y + l.h);
+}
+
+test "#845: opened without typing, by Alt+Down, Down, a press or the arrow, every option is listed, the one the text names active; the text stays" {
+    const Open = enum { alt_down, down, press, arrow };
+    for ([_]Open{ .alt_down, .down, .press, .arrow }) |how| {
+        var x: Fixture = undefined;
+        try x.init();
+        defer x.deinit();
+        try x.text.appendSlice(testing.allocator, "ghana");
+        try x.focusField();
+        switch (how) {
+            .alt_down => t_ui.keyWith(&x.t.ui, .down, .{ .alt = true }),
+            .down => t_ui.key(&x.t.ui, .down),
+            .press => t_ui.click(&x.t.ui, at_rect.x + 20, at_rect.y + 10),
+            .arrow => t_ui.click(&x.t.ui, at_rect.x + at_rect.w - 8, at_rect.y + 10),
+        }
+        try x.frame();
+        var buf: [16][]const u8 = undefined;
+        const shown = x.rows(&buf);
+        try testing.expectEqual(countries.len, shown.len);
+        for (countries, shown) |w, got| try testing.expectEqualStrings(w, got);
+        const ghana = x.row("Ghana").?;
+        try testing.expect(ghana.state.selected and ghana.state.focused); // heard on opening
+        try testing.expectEqualStrings("ghana", x.text.items);
+        try testing.expect(!x.r.changed);
+    }
+}
+
+test "#845: a long list opens scrolled to the option the text names" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.opts.rows = 3;
+    try x.text.appendSlice(testing.allocator, "Ghana");
+    try x.focusField();
+    t_ui.keyWith(&x.t.ui, .down, .{ .alt = true });
+    try x.frame();
+    try x.frame(); // scrolled once the list knows its rows
+    try testing.expect(x.row("Ghana").?.state.selected);
+}
+
+test "#845: an edit after opening filters; the text cleared lists every option again, the list as tall as its rows that frame" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.text.appendSlice(testing.allocator, "ghana");
+    try x.focusField();
+    t_ui.keyWith(&x.t.ui, .down, .{ .alt = true });
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    t_ui.key(&x.t.ui, .backspace);
+    try x.frame();
+    var buf: [16][]const u8 = undefined;
+    try testing.expectEqual(1, x.rows(&buf).len); // "ghan": Ghana alone
+    const one = x.node(.list).?.bounds.h;
+    for (0..4) |_| t_ui.key(&x.t.ui, .backspace);
+    try x.frame();
+    try testing.expectEqual(countries.len, x.rows(&buf).len);
+    try testing.expect(x.node(.list).?.bounds.h > one * 5);
 }
