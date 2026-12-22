@@ -2590,11 +2590,11 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
     const label_: []const u8 = p.label;
     switch (st) {
         .loading => try f.describe(.{ .role = .image, .label = label_, .bounds = r, .busy = true }),
-        .failed => |err| {
+        .failed => |fl| {
             const fallback: ?Icon = if (@hasField(P, "fallback")) p.fallback else null;
             if (fallback) |ic| try w.icon(f, r, ic, .{});
             try f.describe(.{ .role = .image, .label = label_, .bounds = r });
-            f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = @errorName(err);
+            f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = try std.fmt.allocPrint(f.arena, "{f}", .{fl});
         },
         .ready => |m| {
             const fit: w.Fit = if (@hasField(P, "fit")) p.fit else .contain;
@@ -4090,7 +4090,7 @@ test "builder #882: a picture of each kind at its media's size; loading busy, fa
     try testing.expect(nodeOf(&f, .image, "Clip") != null);
     try testing.expect(nodeOf(&f, .image, "Report") != null);
     const gone = nodeOf(&f, .image, "Gone") orelse return error.TestExpectedNode;
-    try testing.expectEqualStrings("Unreadable", gone.description);
+    try testing.expectEqualStrings("The file can't be read.", gone.description);
     var images: usize = 0;
     for (f.semantics.nodes.items) |n| if (n.role == Role.image and n.label.len == 0) {
         images += 1;

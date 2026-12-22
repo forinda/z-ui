@@ -37,13 +37,39 @@ pub const Error = load.Error || error{
     Unreadable,
 };
 
+/// Why an asset isn't there, and the format its bytes said they are in
+/// (#883: `media.sniff`; null when unread or none is known):
+/// `Unsupported` with a kind is a file of that format zui doesn't read
+/// (a CMYK JPEG, an encrypted PDF), without one a format it doesn't know.
+pub const Failure = struct {
+    err: Error,
+    kind: ?load.Kind = null,
+
+    /// In words for the person who opened it ("This JPEG can't be
+    /// read: it uses a feature that isn't supported."), with `{f}`.
+    pub fn format(fl: Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const k = if (fl.kind) |k| k.name() else "file";
+        switch (fl.err) {
+            error.Unsupported => if (fl.kind == null)
+                try w.writeAll("Not a picture or document that can be opened.")
+            else
+                try w.print("This {s} can't be read: it uses a feature that isn't supported.", .{k}),
+            error.Malformed => try w.print("This {s} is damaged.", .{k}),
+            error.TooLarge => try w.print("This {s} is too large to open.", .{k}),
+            error.Unreadable => try w.writeAll("The file can't be read."),
+            error.UnknownAsset => try w.writeAll("Nothing has been opened."),
+            error.OutOfMemory => try w.writeAll("Not enough memory to open it."),
+        }
+    }
+};
+
 /// What `Frame.asset` gives.
 pub const Asset = union(enum) {
     /// Being decoded; a frame is built when it lands.
     loading,
     /// Ready; valid until the frame ends.
     ready: *const Media,
-    failed: Error,
+    failed: Failure,
 };
 
 gpa: std.mem.Allocator,
@@ -69,10 +95,18 @@ kept: usize = 0,
 serial: u64 = 0,
 /// Loads finished, decoded or refused (tests).
 loads: u64 = 0,
+/// File dialogs whose file becomes an asset (`Frame.openMedia`, #883),
+/// until answered (`chose`).
+opens: std.ArrayList(Open) = .empty,
+
+/// A file dialog's id, and the asset its file is added as (owned).
+const Open = struct { id: u32, name: []u8 };
 
 const Source = union(enum) {
     /// The app's: outlives the asset.
     bytes: []const u8,
+    /// A copy (`addCopy`): freed with the asset.
+    owned: []const u8,
     /// Owned.
     path: [:0]const u8,
 };
@@ -83,7 +117,7 @@ const Entry = struct {
     name: []const u8,
     source: Source,
     media: ?Media = null,
-    failed: ?Error = null,
+    failed: ?Failure = null,
     cost: usize = 0,
     /// The frame (`Frame.serial`) that last asked.
     used: u64 = 0,
@@ -98,6 +132,8 @@ const Job = struct {
     entry: ?*Entry,
     source: Source,
     result: Error!Media = error.UnknownAsset,
+    /// What the bytes said they are (`load.sniff`), read or not.
+    kind: ?load.Kind = null,
     stamp: ?Stamp = null,
     /// A recheck: the stamp it had. The same again, nothing is read
     /// (`unchanged`).
@@ -124,6 +160,8 @@ pub fn deinit(a: *Assets) void {
     a.jobs.deinit(a.gpa);
     for (a.entries.values()) |e| a.freeEntry(e);
     a.entries.deinit(a.gpa);
+    for (a.opens.items) |o| a.gpa.free(o.name);
+    a.opens.deinit(a.gpa);
     a.* = undefined;
 }
 
@@ -142,12 +180,32 @@ pub fn addBytes(a: *Assets, name: []const u8, bytes: []const u8) error{OutOfMemo
     try a.add(name, .{ .bytes = bytes });
 }
 
+/// Adds a copy of `bytes` as asset `name`, replacing one by that name:
+/// a drop's or a paste's (#883), gone with the frame.
+pub fn addCopy(a: *Assets, name: []const u8, bytes: []const u8) error{OutOfMemory}!void {
+    const copy = try a.gpa.dupe(u8, bytes);
+    errdefer a.gpa.free(copy);
+    try a.add(name, .{ .owned = copy });
+}
+
 /// Adds the file at `path` (copied) as asset `name`, replacing one by
 /// that name.
 pub fn addFile(a: *Assets, name: []const u8, path: []const u8) error{OutOfMemory}!void {
     const p = try a.gpa.dupeSentinel(u8, path, 0);
     errdefer a.gpa.free(p);
     try a.add(name, .{ .path = p });
+}
+
+/// A file dialog's answer (`Frame.chosen`): when it is one
+/// `Frame.openMedia` opened, its first path (if any: cancelled or failed
+/// has none) becomes the asset it named, and the dialog is forgotten.
+pub fn chose(a: *Assets, id: u32, paths: []const []const u8) error{OutOfMemory}!void {
+    for (a.opens.items, 0..) |o, i| if (o.id == id) {
+        if (paths.len > 0) try a.addFile(o.name, paths[0]);
+        a.gpa.free(o.name);
+        _ = a.opens.swapRemove(i);
+        return;
+    };
 }
 
 /// Adds every `media.Embedded` declared in `set` (a module `assetSet`
@@ -180,11 +238,15 @@ pub fn remove(a: *Assets, name: []const u8) void {
 fn freeEntry(a: *Assets, e: *Entry) void {
     if (e.job) |j| {
         // Borrowed bytes may go once the asset does: let their load end.
-        if (e.source == .bytes) a.waitFor(j);
+        if (e.source != .path) a.waitFor(j);
         a.orphan(j);
     }
     a.dropMedia(e);
-    if (e.source == .path) a.gpa.free(e.source.path);
+    switch (e.source) {
+        .bytes => {},
+        .owned => |b| a.gpa.free(b),
+        .path => |p| a.gpa.free(p),
+    }
     a.gpa.free(e.name);
     a.gpa.destroy(e);
 }
@@ -226,21 +288,21 @@ fn dropJob(a: *Assets, j: *Job) void {
 pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
     a.serial = serial;
     _ = a.take(serial);
-    const e = a.entries.get(name) orelse return .{ .failed = error.UnknownAsset };
+    const e = a.entries.get(name) orelse return .{ .failed = .{ .err = error.UnknownAsset } };
     const first = e.used != serial;
     defer e.used = serial;
     if (first and e.job == null and e.source == .path and (e.media != null or e.failed != null)) a.recheck(e, now_ms);
     if (e.media == null and e.failed == null and e.job == null) {
         e.checked_ms = now_ms; // read now: looked at again from here
         a.start(e) catch |err| {
-            e.failed = err;
+            e.failed = .{ .err = err };
         };
     }
     if (first and e.job != null and a.io == null) _ = a.take(null); // decoded here: landed already
     if (e.media) |*m| return .{ .ready = m };
-    if (e.failed) |err| return .{ .failed = err }; // until a look again finds it
+    if (e.failed) |fl| return .{ .failed = fl }; // until a look again finds it
     if (e.job != null) return .loading;
-    return .{ .failed = error.UnknownAsset };
+    return .{ .failed = .{ .err = error.UnknownAsset } };
 }
 
 /// A file asset looked at again: changed on disk, it loads again.
@@ -277,7 +339,7 @@ fn startJob(a: *Assets, e: *Entry, check: ?(?Stamp)) error{OutOfMemory}!void {
     const j = try a.gpa.create(Job);
     errdefer a.gpa.destroy(j);
     const source: Source = switch (e.source) {
-        .bytes => |b| .{ .bytes = b },
+        .bytes, .owned => |b| .{ .bytes = b },
         .path => |p| .{ .path = try a.gpa.dupeSentinel(u8, p, 0) },
     };
     errdefer if (source == .path) a.gpa.free(source.path);
@@ -308,7 +370,10 @@ fn task(a: *Assets, j: *Job) void {
 /// `io`.
 fn work(a: *Assets, j: *Job) void {
     const result: Error!Media = switch (j.source) {
-        .bytes => |b| load.load(a.gpa, b, a.opts),
+        .bytes, .owned => |b| blk: {
+            j.kind = load.sniff(b);
+            break :blk load.load(a.gpa, b, a.opts);
+        },
         .path => |p| blk: {
             j.stamp = a.stampOf(p);
             if (j.check) |was| if (std.meta.eql(j.stamp, was)) {
@@ -319,6 +384,7 @@ fn work(a: *Assets, j: *Job) void {
             const bytes = (a.readFile(p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
             defer a.gpa.free(bytes);
             j.read_len = bytes.len;
+            j.kind = load.sniff(bytes);
             if (bytes.len > max) break :blk error.TooLarge;
             // A PDF keeps its own copy: the bytes go when this ends.
             var o = a.opts;
@@ -403,7 +469,7 @@ fn land(a: *Assets, j: *Job) bool {
         e.stamp = j.stamp;
         log.info("asset {s}: {t}", .{ e.name, err });
         if (e.media != null) return false;
-        e.failed = err;
+        e.failed = .{ .err = err, .kind = j.kind };
         return true;
     };
     j.result = error.UnknownAsset; // taken
@@ -413,7 +479,7 @@ fn land(a: *Assets, j: *Job) bool {
         mm.deinit(a.gpa);
         e.stamp = j.stamp; // not read again until it changes
         if (e.media != null) return false;
-        e.failed = error.TooLarge;
+        e.failed = .{ .err = error.TooLarge, .kind = j.kind };
         return true;
     }
     a.dropMedia(e);
@@ -438,7 +504,7 @@ fn costOf(m: *const Media, j: *const Job) usize {
             break :blk c;
         },
         .vector, .document => switch (j.source) {
-            .bytes => |b| b.len,
+            .bytes, .owned => |b| b.len,
             .path => j.read_len,
         },
     };
@@ -565,9 +631,9 @@ test "#880: a missing file, a directory, a FIFO and one over the budget fail wit
     a.opts.max_bytes = 16;
     try testing.expectEqual(.loading, a.get("huge", 1, 0));
     a.settle();
-    for ([_][]const u8{ "missing", "dir", "fifo" }) |n| try testing.expectEqual(Asset{ .failed = error.Unreadable }, a.get(n, 2, 0));
-    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("huge", 2, 0));
-    try testing.expectEqual(Asset{ .failed = error.UnknownAsset }, a.get("nope", 2, 0));
+    for ([_][]const u8{ "missing", "dir", "fifo" }) |n| try testing.expectEqual(Asset{ .failed = .{ .err = error.Unreadable } }, a.get(n, 2, 0));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.TooLarge, .kind = .png } }, a.get("huge", 2, 0));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.UnknownAsset } }, a.get("nope", 2, 0));
 }
 
 test "#880: two windows share one asset, loaded once" {
@@ -609,7 +675,7 @@ test "#880: past the budget the least recently drawn goes, never one drawn this 
     try testing.expect(a.entries.get("b").?.media != null and a.entries.get("c").?.media != null);
     a.budget = one - 1;
     try a.addBytes("big", png_bytes);
-    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("big", 6, 0));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.TooLarge, .kind = .png } }, a.get("big", 6, 0));
 }
 
 test "#880: a file changed on disk loads again once rechecked; one now broken keeps the old media" {
@@ -629,7 +695,7 @@ test "#880: a file changed on disk loads again once rechecked; one now broken ke
     try sc.write("pic.png", "not a picture at all, and longer");
     try testing.expectEqual(second, a.get("pic", 4, 400).ready.size()); // the old kept
     a.remove("pic");
-    try testing.expectEqual(Asset{ .failed = error.UnknownAsset }, a.get("pic", 5, 500));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.UnknownAsset } }, a.get("pic", 5, 500));
 }
 
 test "#880 review: within one frame an asset stays as first given, changed on disk or not" {
@@ -721,7 +787,7 @@ test "#880 review: a file too large for the budget isn't read again until it cha
     a.recheck_ms = 0;
     a.budget = 100;
     try a.addFile("pic", sc.path("pic.png"));
-    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("pic", 1, 0));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.TooLarge, .kind = .png } }, a.get("pic", 1, 0));
     const loads = a.loads;
     _ = a.get("pic", 2, 10);
     _ = a.get("pic", 3, 20);
@@ -775,7 +841,7 @@ test "#880 review: a file missing at first is found once it's there, looked at o
     _ = a.get("pic", 1, 0);
     a.settle();
     try testing.expect(a.poll());
-    try testing.expectEqual(Asset{ .failed = error.Unreadable }, a.get("pic", 2, 10));
+    try testing.expectEqual(Asset{ .failed = .{ .err = error.Unreadable } }, a.get("pic", 2, 10));
     a.settle();
     try testing.expect(!a.poll()); // still missing: no frame
     try sc.write("pic.png", png_bytes);
