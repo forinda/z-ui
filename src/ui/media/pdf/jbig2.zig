@@ -44,6 +44,13 @@ pub const Error = error{
 /// The most pixels a page or region side may have.
 pub const max_side = 1 << 20;
 
+/// The most generic regions an image may have.
+pub const max_regions = 1024;
+
+/// The most bytes an image's `JBIG2Globals` stream may decode to: only
+/// its page information is drawn from (dictionaries are skipped).
+pub const max_globals = 1 << 16;
+
 /// Decodes the segments of `globals` then `data` into `height` rows of
 /// `width` pixels, each row `(width + 7) / 8` bytes, most significant
 /// bit first, 0 black (PDF's sense; JBIG2's 1 is black). Pixels outside
@@ -52,11 +59,11 @@ pub const max_side = 1 << 20;
 /// `budget` (bytes).
 pub fn decode(a: std.mem.Allocator, globals: []const u8, data: []const u8, width: u32, height: u32, budget: *usize) Error![]u8 {
     if (width > max_side or height > max_side) return error.TooLarge;
-    var d: Decoder = .{ .a = a, .budget = budget };
+    var d: Decoder = .{ .a = a, .budget = budget, .width = width, .height = height };
     try d.segments(globals);
     if (!d.ended) try d.segments(data);
     const stride = (@as(usize, width) + 7) / 8;
-    const bytes = stride * height;
+    const bytes = std.math.mul(usize, stride, height) catch return error.TooLarge;
     try d.charge(bytes);
     const out = try a.alloc(u8, bytes);
     @memset(out, 0xff);
@@ -91,9 +98,15 @@ pub const Bitmap = struct {
 const Decoder = struct {
     a: std.mem.Allocator,
     budget: *usize,
-    /// Region pixels decoded, all regions together: past a few pages'
-    /// worth, `TooLarge` (a stream of tiny-page, huge-region segments).
+    /// The image's own size (its dictionary's, not the stream's): no
+    /// page is larger.
+    width: u32,
+    height: u32,
+    /// Region pixels decoded and contexts cleared, all regions
+    /// together: past a few images' worth, `TooLarge` (a stream of
+    /// many small or huge regions).
     work: u64 = 0,
+    regions: u32 = 0,
     page: ?Bitmap = null,
     /// The page's height wasn't given: it grows with its regions and
     /// stripes.
@@ -153,7 +166,7 @@ const Decoder = struct {
         const h = try r.int(u32);
         _ = try r.take(8); // resolution
         const flags = try r.int(u8);
-        if (w > max_side or (h > max_side and h != 0xffffffff)) return error.TooLarge;
+        if (w > d.width or (h > d.height and h != 0xffffffff)) return error.TooLarge;
         d.default_pixel = @intCast(flags >> 2 & 1);
         d.striped = h == 0xffffffff;
         const stride = (@as(usize, w) + 7) / 8;
@@ -164,21 +177,29 @@ const Decoder = struct {
     /// Makes the page at least `h` rows tall, new rows the default pixel.
     fn grow(d: *Decoder, h: u32) Error!void {
         const page = if (d.page) |*pg| pg else return error.Malformed;
-        if (h <= page.h) return;
-        if (h > max_side) return error.TooLarge;
-        const bytes = page.stride * h;
-        try d.charge(bytes);
-        const data = try d.a.alloc(u8, bytes);
-        @memcpy(data[0..page.data.len], page.data);
-        @memset(data[page.data.len..], if (d.default_pixel == 1) 0xff else 0);
-        page.data = data;
-        page.h = h;
+        // A striped page grows no taller than the image: rows below it
+        // aren't drawn.
+        const rows = @min(h, d.height);
+        if (rows <= page.h) return;
+        const have = if (page.stride == 0) rows else page.data.len / page.stride;
+        if (rows > have) {
+            // Room for twice the rows (up to the image's), so stripe
+            // after stripe costs about the page, not its square.
+            const room = @min(@max(rows, 2 * page.h), d.height);
+            const bytes = std.math.mul(usize, page.stride, room) catch return error.TooLarge;
+            try d.charge(bytes);
+            const data = try d.a.alloc(u8, bytes);
+            @memcpy(data[0..page.data.len], page.data);
+            @memset(data[page.data.len..], if (d.default_pixel == 1) 0xff else 0);
+            page.data = data;
+        }
+        page.h = rows;
     }
 
     /// `unknown`: the segment's length wasn't given, so its data ends
     /// with a marker and the rows it has.
     fn genericRegion(d: *Decoder, body: []const u8, unknown: bool) Error!void {
-        const page = d.page orelse return error.Malformed;
+        if (d.page == null) return error.Malformed;
         var r: Reader = .{ .bytes = body };
         const w = try r.int(u32);
         var h = try r.int(u32);
@@ -202,17 +223,23 @@ const Decoder = struct {
         }
         if (w == 0 or h == 0) return;
         if (w > max_side or h > max_side) return error.TooLarge;
-        d.work += @as(u64, w) * h;
-        if (d.work > @max(@as(u64, page.w) * @max(page.h, 1), 1 << 20) * 4) return error.TooLarge;
+        d.regions += 1;
+        if (d.regions > max_regions) return error.TooLarge;
+        d.work += @as(u64, w) * h + if (mmr) 0 else contexts[template];
+        if (d.work > @max(@as(u64, d.width) * d.height, 1 << 20) * 4) return error.TooLarge;
         const stride = (@as(usize, w) + 7) / 8;
+        const bytes = std.math.mul(usize, stride, h) catch return error.TooLarge;
         var region: Bitmap = .{ .w = w, .h = h, .stride = stride, .data = &.{} };
         if (mmr) {
             region.data = try ccitt.decode(d.a, coded, .{ .k = -1, .columns = w, .black_is_1 = true }, w, h, d.budget);
         } else {
-            try d.charge(stride * h);
-            region.data = try d.a.alloc(u8, stride * h);
+            try d.charge(bytes);
+            region.data = try d.a.alloc(u8, bytes);
             @memset(region.data, 0);
-            decodeGeneric(&region, coded, template, tpgdon, at);
+            try d.charge(contexts[template]);
+            const cx = try d.a.alloc(u8, contexts[template]);
+            @memset(cx, 0);
+            decodeGeneric(&region, coded, cx, template, tpgdon, at);
         }
         if (d.striped) try d.grow(@intCast(@min(@as(u64, y) + h, max_side + 1)));
         combine(d.page.?, region, x, y, op);
@@ -311,12 +338,17 @@ fn context(b: *const Bitmap, x: i64, y: i64, template: u2, at: [4][2]i8) u16 {
     return cx;
 }
 
+/// How many contexts each template's pixels make (16, 13, 10, 10 bits).
+const contexts = [4]u32{ 1 << 16, 1 << 13, 1 << 10, 1 << 10 };
+
 /// Generic region decoding with the arithmetic coder (6.2.5.7).
-fn decodeGeneric(b: *Bitmap, data: []const u8, template: u2, tpgdon: bool, at: [4][2]i8) void {
+/// `cx`: the template's contexts, zeroed. Rows after the data ran out
+/// (the coder would read 0xFF forever) aren't decoded.
+fn decodeGeneric(b: *Bitmap, data: []const u8, cx: []u8, template: u2, tpgdon: bool, at: [4][2]i8) void {
     var mq: Mq = .init(data);
-    var cx: [1 << 16]u8 = @splat(0);
     var ltp: u1 = 0;
     for (0..b.h) |y| {
+        if (mq.ranOut()) return;
         if (tpgdon) {
             ltp ^= mq.bit(&cx[sltp_context[template]]);
             if (ltp == 1) {
@@ -357,6 +389,12 @@ pub const Mq = struct {
     clow: u32 = 0,
     a: u32 = 0x8000,
     ct: u32 = 0,
+    /// Bytes fed from past the data's end (or its end marker).
+    past: u32 = 0,
+
+    /// How many bytes past the end a stream's last decisions may need:
+    /// past them, the data has run out.
+    const max_past = 8;
 
     /// INITDEC.
     pub fn init(data: []const u8) Mq {
@@ -368,6 +406,12 @@ pub const Mq = struct {
         return m;
     }
 
+    /// Whether more bytes were fed from past the data's end than its
+    /// last decisions need.
+    pub fn ranOut(m: *const Mq) bool {
+        return m.past > max_past;
+    }
+
     fn byteAt(data: []const u8, i: usize) u32 {
         return if (i < data.len) data[i] else 0xff;
     }
@@ -375,6 +419,7 @@ pub const Mq = struct {
     fn byteIn(m: *Mq) void {
         if (byteAt(m.data, m.bp) == 0xff) {
             if (byteAt(m.data, m.bp + 1) > 0x8f) {
+                m.past +|= 1;
                 m.clow += 0xff00;
                 m.ct = 8;
             } else {
@@ -687,6 +732,100 @@ test "budgets: the page and regions are charged before they're allocated, and re
     _ = try decode(a, "", many.out.items, 10, 10, &budget);
     try many.segment(38, &info, null);
     try testing.expectError(error.TooLarge, decode(a, "", many.out.items, 10, 10, &budget));
+}
+
+test "the image's own size bounds the page: a larger page refused, a striped one grown no taller, work by the image" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A page wider or taller than the image: refused, nothing charged.
+    for ([_][2]u32{ .{ 11, 10 }, .{ 10, 11 } }) |size| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(size[0], size[1], 0);
+        var budget: usize = 1 << 30;
+        try testing.expectError(error.TooLarge, decode(a, "", s.out.items, 10, 10, &budget));
+        try testing.expectEqual(1 << 30, budget);
+    }
+    // A striped page whose stripe ends far below the image: grown only
+    // to the image's height (8 × 4: 4 rows of a byte, then the output).
+    var tall: test_jbig2.Stream = .{ .gpa = a };
+    try tall.page(8, 0xffffffff, 0);
+    try tall.endOfStripe(max_side - 2);
+    var budget: usize = 1 << 30;
+    _ = try decode(a, "", tall.out.items, 8, 4, &budget);
+    try testing.expectEqual((1 << 30) - 4 - 4, budget);
+}
+
+test "each region's fixed cost counts as work; regions an image are bounded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 1 × 1 arithmetic regions of template 0 cost their 2^16 contexts
+    // each: 63 fit the work of a small image (4 × 2^20), 64 don't.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(1, 1, 0);
+    for (0..63) |_| try s.region(.{ .rows = &.{"#"} });
+    var budget: usize = 1 << 30;
+    _ = try decode(a, "", s.out.items, 1, 1, &budget);
+    try s.region(.{ .rows = &.{"#"} });
+    try testing.expectError(error.TooLarge, decode(a, "", s.out.items, 1, 1, &budget));
+    // Template 2's contexts are 2^10: 64 of them fit.
+    var t: test_jbig2.Stream = .{ .gpa = a };
+    try t.page(1, 1, 0);
+    for (0..64) |_| try t.region(.{ .rows = &.{"#"}, .template = 2 });
+    _ = try decode(a, "", t.out.items, 1, 1, &budget);
+    // MMR regions cost their pixels only, but past `max_regions` they
+    // stop.
+    var m: test_jbig2.Stream = .{ .gpa = a };
+    try m.page(1, 1, 0);
+    for (0..max_regions) |_| try m.region(.{ .rows = &.{"#"}, .mmr = true });
+    _ = try decode(a, "", m.out.items, 1, 1, &budget);
+    try m.region(.{ .rows = &.{"#"}, .mmr = true });
+    try testing.expectError(error.TooLarge, decode(a, "", m.out.items, 1, 1, &budget));
+}
+
+test "a striped page grows by doubling: stripes cost about the page, not its square" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 0xffffffff, 0);
+    for (0..128) |i| try s.endOfStripe(@intCast(i * 8 + 7));
+    var budget: usize = 1 << 30;
+    _ = try decode(a, "", s.out.items, 8, 1024, &budget);
+    // The output's 1024 bytes and pages of 8, 16 ... 1024 rows.
+    try testing.expect((1 << 30) - budget <= 3 * 1024);
+}
+
+test "a region's contexts are charged, as big as its template makes; one whose data ran out stops" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { u2, usize }{ .{ 0, 1 << 16 }, .{ 1, 1 << 13 }, .{ 2, 1 << 10 }, .{ 3, 1 << 10 } }) |case| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(1, 1, 0);
+        try s.region(.{ .rows = &.{"#"}, .template = case[0] });
+        var budget: usize = 1 << 30;
+        _ = try decode(a, "", s.out.items, 1, 1, &budget);
+        // The page's byte, the region's, its contexts, the output's.
+        try testing.expectEqual((1 << 30) - 3 - case[1], budget);
+    }
+    // A black region cut to a few bytes: rows past them aren't decoded
+    // (the coder would read 0xFF forever), so stay white.
+    const line: [64]u8 = @splat('#');
+    const black = try a.alloc([]const u8, 64);
+    @memset(black, &line);
+    var full: test_jbig2.Stream = .{ .gpa = a };
+    try full.page(64, 64, 0);
+    try full.region(.{ .rows = black });
+    var cut: test_jbig2.Stream = .{ .gpa = a };
+    try cut.page(64, 64, 0);
+    // The region's header and adaptive pixels (26 bytes) after the
+    // page's segment and its own header, then 4 bytes of its data.
+    const body = 11 + 19 + 11;
+    try cut.segment(38, full.out.items[body .. body + 26 + 4], null);
+    const got = try decodeTest(a, "", cut.out.items, 64, 64);
+    try testing.expectEqualSlices(u8, &(@as([8]u8, @splat(0xff))), got[63 * 8 ..][0..8]);
 }
 
 test "every prefix and byte flips: an error or an image, never a crash; out of memory leaks nothing" {

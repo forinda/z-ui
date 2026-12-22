@@ -34,7 +34,7 @@ pub const Filter = struct { name: []const u8, parms: syntax.Dict = .{} };
 pub const Decoded = struct { data: []const u8, image: ?Filter = null };
 
 /// The filters' names, including their abbreviations (inline images).
-fn canonical(name: []const u8) []const u8 {
+pub fn canonical(name: []const u8) []const u8 {
     const short = [_][2][]const u8{
         .{ "Fl", "FlateDecode" },     .{ "LZW", "LZWDecode" },      .{ "AHx", "ASCIIHexDecode" },
         .{ "A85", "ASCII85Decode" },  .{ "RL", "RunLengthDecode" }, .{ "DCT", "DCTDecode" },

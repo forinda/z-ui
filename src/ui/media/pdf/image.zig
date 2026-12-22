@@ -76,8 +76,10 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     if (space == .pattern) return null;
     const n = space.components();
     const row = (@as(u64, w) * n * bpc + 7) / 8;
-    // A PNG predictor adds a tag byte to each row.
-    const decoded = file.decode(a, s, @intCast((row + 1) * h + 64)) catch |e| switch (e) {
+    // A PNG predictor adds a tag byte to each row. A scan's coded data
+    // can be bigger than its samples: held to the page's budget.
+    const limit: usize = if (try endsInScan(file, s)) file.page_left else @intCast((row + 1) * h + 64);
+    const decoded = file.decode(a, s, limit) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -145,6 +147,17 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     return .{ .width = w, .height = h, .pixels = pixels };
 }
 
+/// Whether `s`'s last filter is a scan's (CCITTFaxDecode, JBIG2Decode).
+fn endsInScan(file: *File, s: syntax.Stream) File.Error!bool {
+    const names = if (s.dict.get("Filter")) |x| try file.resolve(x) else return false;
+    const last = switch (names) {
+        .name => names,
+        .array => |arr| if (arr.len == 0) return false else try file.resolve(arr[arr.len - 1]),
+        else => return false,
+    };
+    return last == .name and isScan(filters.canonical(last.name));
+}
+
 fn isScan(name: []const u8) bool {
     return std.mem.eql(u8, name, "CCITTFaxDecode") or std.mem.eql(u8, name, "JBIG2Decode");
 }
@@ -164,6 +177,7 @@ fn scan(file: *File, a: std.mem.Allocator, img: filters.Filter, data: []const u8
             .k = @intFromFloat(std.math.clamp(try num(file, p, "K") orelse 0, -1, 1 << 20)),
             .columns = @intFromFloat(std.math.clamp(columns, 0, ccitt.max_columns + 1)),
             .byte_align = try flag(file, p, "EncodedByteAlign"),
+            .end_of_line = try flag(file, p, "EndOfLine"),
             .black_is_1 = try flag(file, p, "BlackIs1"),
         }, w, h, &file.page_left);
     } else blk: {
@@ -171,7 +185,7 @@ fn scan(file: *File, a: std.mem.Allocator, img: filters.Filter, data: []const u8
         if (p.get("JBIG2Globals")) |g| switch (try file.resolve(g)) {
             // A globals stream with an image filter of its own is
             // nonsense: its bytes are read as they are.
-            .stream => |gs| globals = (file.decode(a, gs, file.page_left) catch |e| switch (e) {
+            .stream => |gs| globals = (file.decode(a, gs, @min(file.page_left, jbig2.max_globals)) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return null,
             }).data,
@@ -526,7 +540,7 @@ test "CCITT fax images: Group 4 and Group 3 samples, BlackIs1, a stencil, Column
     const plain = (try testImage(&arena, &.{try imageStream(a, "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 4 >>", g4)}, red)).?;
     try testing.expectEqualSlices(u32, &want, plain.pixels);
     const g3 = try test_ccitt.encode(a, &rows, .{ .k = 2, .eol = true, .byte_align = true });
-    const mixed = (try testImage(&arena, &.{try imageStream(a, "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCF /DecodeParms << /K 2 /EncodedByteAlign true >>", g3)}, red)).?;
+    const mixed = (try testImage(&arena, &.{try imageStream(a, "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCF /DecodeParms << /K 2 /EncodedByteAlign true /EndOfLine true >>", g3)}, red)).?;
     try testing.expectEqualSlices(u32, &want, mixed.pixels);
     const inverted = (try testImage(&arena, &.{try imageStream(a, "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /BlackIs1 true >>", g4)}, red)).?;
     try testing.expectEqualSlices(u32, &.{ w, k, k, w, k, w, w, k }, inverted.pixels);
@@ -555,6 +569,50 @@ test "JBIG2 images: the page from the globals, the region from the image; symbol
     try t.page(3, 2, 0);
     try t.segment(6, "a text region", null);
     try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode", t.out.items)}, red));
+}
+
+test "a scan under another filter may inflate past its samples' size: coded data can be bigger" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_][]const u8{ "#..##..#", ".##..##." };
+    // 200 bytes of fill before the first EOL: the coded lines are far
+    // bigger than the 2 × 1 bytes they decode to.
+    var fax: std.ArrayList(u8) = .empty;
+    try fax.appendNTimes(a, 0, 200);
+    try fax.appendSlice(a, try test_ccitt.encode(a, &rows, .{ .k = 0, .eol = true }));
+    const len: u16 = @intCast(fax.items.len);
+    var z: std.ArrayList(u8) = .empty;
+    try z.appendSlice(a, &.{ 0x78, 0x01, 1, @truncate(len), @intCast(len >> 8), @truncate(~len), @intCast(~len >> 8) });
+    try z.appendSlice(a, fax.items);
+    var adler: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(fax.items), .big);
+    try z.appendSlice(a, &adler);
+    const k, const w = .{ 0xff000000, 0xffffffff };
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/FlateDecode /CCITTFaxDecode] /DecodeParms [null << /K 0 /Columns 8 >>]", z.items)}, red)).?;
+    try testing.expectEqualSlices(u32, &.{ k, w, w, k, k, w, w, k, w, k, k, w, w, k, k, w }, img.pixels);
+}
+
+test "JBIG2 globals are held to a small fixed size, whatever the page's budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.region(.{ .rows = &.{ "#.#", ".#." } });
+    // The page, then an extension segment padding the globals to
+    // `jbig2.max_globals` bytes and one past.
+    for ([_]usize{ jbig2.max_globals, jbig2.max_globals + 1 }) |size| {
+        var g: test_jbig2.Stream = .{ .gpa = a };
+        try g.page(3, 2, 0);
+        const pad = try a.alloc(u8, size - g.out.items.len - 11);
+        @memset(pad, 0);
+        try g.segment(62, pad, null);
+        const img = try testImage(&arena, &.{
+            try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 3 0 R >>", s.out.items),
+            try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ g.out.items.len, g.out.items }),
+        }, red);
+        try testing.expectEqual(size == jbig2.max_globals, img != null);
+    }
 }
 
 test "a scan's samples are charged to the page, and one past its budget isn't drawn" {

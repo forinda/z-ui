@@ -44,8 +44,11 @@ pub const Params = struct {
     k: i64 = 0,
     /// `Columns`: pixels a coded line has.
     columns: u32 = 1728,
-    /// `EncodedByteAlign`: each line begins on a byte.
+    /// `EncodedByteAlign`: each line begins on a byte (with
+    /// `end_of_line`, each EOL ends on one).
     byte_align: bool = false,
+    /// `EndOfLine`: an EOL comes before each line.
+    end_of_line: bool = false,
     /// `BlackIs1`: black pixels are written as 1 (else as 0).
     black_is_1: bool = false,
 };
@@ -64,7 +67,7 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, hei
     const out_bytes = std.math.mul(usize, stride, height) catch return error.TooLarge;
     // Two lines of changes: at most a change a column, two sentinels.
     const changes = @as(usize, p.columns) + 2;
-    const need = out_bytes + 2 * changes * @sizeOf(u32);
+    const need = std.math.add(usize, out_bytes, 2 * changes * @sizeOf(u32)) catch return error.TooLarge;
     if (need > budget.*) return error.TooLarge;
     budget.* -= need;
     const white: u8 = if (p.black_is_1) 0 else 0xff;
@@ -80,8 +83,12 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, hei
     var ref_len: usize = 0; // the line above every first line: white
     for (0..height) |row| {
         // Fill and end-of-line codes before the line; two in a row end
-        // the data (Group 4's EOFB, Group 3's RTC).
+        // the data (Group 4's EOFB, Group 3's RTC). Byte-aligned lines
+        // without EOLs are read from their byte, so a line's padding
+        // never joins the next code's leading zeros into an EOL; with
+        // EOLs the padding is the EOL's fill, before it.
         var eols: usize = 0;
+        if (p.byte_align and !p.end_of_line) r.alignByte();
         while (!r.atEnd()) {
             const c = r.peek(12);
             if (c == 0) {
@@ -409,10 +416,34 @@ test "every layout round-trips: Group 4, Group 3 one- and two-dimensional, EOLs,
         const want = try packRows(a, rows, width, false);
         for (layouts) |l| {
             const data = try test_ccitt.encode(a, rows, l);
-            const got = try decodeAll(data, .{ .k = l.k, .columns = @intCast(width), .byte_align = l.byte_align }, @intCast(width), 12);
+            const got = try decodeAll(data, .{ .k = l.k, .columns = @intCast(width), .byte_align = l.byte_align, .end_of_line = l.eol }, @intCast(width), 12);
             defer testing.allocator.free(got);
             try testing.expectEqualSlices(u8, want, got);
         }
+    }
+}
+
+test "byte-aligned lines: a line's padding and the next code's leading zeros aren't an EOL" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Group 4: V0 then 7 padding zeros, then VL3 (0000010).
+    const g4_rows: []const []const u8 = &.{ "........", ".....###", ".....###" };
+    // One-dimensional: 1799 white and a black (6 padding zeros), then
+    // white 1792's makeup code (00000001000).
+    const last = try a.alloc(u8, 1800);
+    @memset(last, '.');
+    last[1799] = '#';
+    const white = try a.alloc(u8, 1800);
+    @memset(white, '.');
+    const g3_rows: []const []const u8 = &.{ last, white, last };
+    for ([_]struct { []const []const u8, i64 }{ .{ g4_rows, -1 }, .{ g3_rows, 0 } }) |case| {
+        const rows, const k = case;
+        const width: u32 = @intCast(rows[0].len);
+        const data = try test_ccitt.encode(a, rows, .{ .k = k, .byte_align = true, .end = false });
+        const got = try decodeAll(data, .{ .k = k, .columns = width, .byte_align = true }, width, @intCast(rows.len));
+        defer testing.allocator.free(got);
+        try testing.expectEqualSlices(u8, try packRows(a, rows, width, false), got);
     }
 }
 
