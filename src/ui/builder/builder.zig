@@ -460,7 +460,7 @@ pub fn Ui(comptime App: type) type {
             if (n.any.dead) return n;
             const copy = ui.f.arena.create(C) catch return ui.dead(.custom);
             copy.* = ctx;
-            n.any.custom = .{ .ctx = copy, .draw = struct {
+            n.any.custom = .{ .ctx = @ptrCast(copy), .draw = struct {
                 fn call(p: *const anyopaque, f: *Frame, r: Rect) anyerror!void {
                     const c: *const C = @ptrCast(@alignCast(p));
                     return draw(c.*, f, r);
@@ -846,4 +846,264 @@ test "builder: flex and grid props set the layout: padding, gap, alignment, size
         // column 1 only: the next row, at its column's end
         try testing.expectEqual(Rect{ .x = 300 * s - 40 * s, .y = top + 2 * (20 * s + row_gap), .w = 40 * s, .h = 20 * s }, g);
     }
+}
+
+const Headless = @import("../platform/headless/Window.zig");
+
+/// A form: a field and a button sending messages, a checkbox bound to a
+/// field, keyed rows, a tab strip and a dialog.
+const Form = struct {
+    gpa: std.mem.Allocator,
+    draft: std.ArrayList(u8) = .empty,
+    agree: bool = false,
+    tab: usize = 0,
+    settings_open: bool = false,
+    rows: [3][]const u8 = .{ "One", "Two", "Three" },
+    checked: [3]bool = .{ false, true, false },
+    /// What `update` saw, in order.
+    log: std.ArrayList(Msg) = .empty,
+    agree_seen: ?bool = null,
+    draft_seen: usize = 0,
+
+    pub const Msg = union(enum) { submit, click, agreed, toggle: usize, tab, closed, open };
+    pub fn update(app: *Form, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+        switch (msg) {
+            .agreed => {
+                app.agree_seen = app.agree;
+                app.draft_seen = app.draft.items.len;
+            },
+            .toggle => |i| app.checked[i] = !app.checked[i],
+            .open => app.settings_open = true,
+            else => {},
+        }
+    }
+    fn deinit(app: *Form) void {
+        app.draft.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(app: *const Form, ui: *Ui(Form)) void {
+        const rows = ui.column();
+        for (app.rows, app.checked, 0..) |text, on, i| {
+            const key = std.hash.Wyhash.hash(0, text);
+            _ = rows.mount(.{ui.checkbox(text, null).set(.checked, on).set(.key, key).on(.change, .{ .toggle = i })});
+        }
+        _ = ui.root().set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
+            ui.button("Send").on(.click, .click),
+            ui.textField("Name", .draft).set(.width, .grow).on(.submit, .submit),
+            ui.checkbox("Agree", .agree).on(.change, .agreed),
+            rows,
+            ui.tabs(&.{ "General", "Advanced" }, .tab).set(.width, .fixed(300)).set(.height, .fixed(80)).on(.change, .tab).mount(.{
+                ui.label("General page"),
+                ui.textField("Advanced field", .draft),
+            }),
+            ui.button("Settings").on(.click, .open),
+            ui.dialog("Settings", .settings_open).set(.width, .fixed(240)).on(.close, .closed).mount(.{
+                ui.switch_("Dark", .agree),
+                ui.button("Done"),
+            }),
+        });
+    }
+    fn build(app: *Form, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn nodeIn(nodes: []const @import("../core/semantics.zig").Node, role: @import("../core/semantics.zig").Role, label_: []const u8) !@import("../core/semantics.zig").Node {
+    for (nodes) |n| if (n.role == role and std.mem.eql(u8, n.label, label_)) return n;
+    return error.NoNode;
+}
+
+fn clickOn(win: *Headless, r: Rect) void {
+    const c = center(r);
+    win.inject(.{ .pointer_motion = .{ .x = c[0], .y = c[1] } });
+    win.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = c[0], .y = c[1] } });
+    win.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = c[0], .y = c[1] } });
+}
+
+fn press(win: *Headless, k: @import("../platform/key.zig").Key) void {
+    win.inject(.{ .key = .{ .sym = k, .code = 0, .pressed = true } });
+}
+
+/// Runs `app` on a new headless window with the events `inject` puts in.
+fn runWith(t: *t_ui.TestUi, app: *Form, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 480, 400, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Form.build);
+}
+
+const Nothing = struct {
+    fn put(_: Nothing, _: *Headless, _: []const @import("../core/semantics.zig").Node) void {}
+};
+
+test "builder: messages reach update once each, in the order of their events, even against the tree's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Form = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runWith(&t, &app, Nothing{});
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .text_input, "Name") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(0, app.log.items.len);
+    // Enter in the field, then a click on Send, which comes first in the
+    // tree: one frame (built twice by `run`), two messages.
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            press(win, .enter);
+            clickOn(win, (nodeIn(nodes, .button, "Send") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualSlices(Form.Msg, &.{ .submit, .click }, app.log.items);
+}
+
+test "builder: a bound checkbox writes the app's field before update runs" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Form = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runWith(&t, &app, Nothing{});
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .checkbox, "Agree") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.agree);
+    try testing.expectEqual(true, app.agree_seen);
+    try testing.expectEqualSlices(Form.Msg, &.{.agreed}, app.log.items);
+}
+
+test "builder: a keyed row keeps its focus and state when the rows are reordered; unkeyed ids stay put" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Form = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runWith(&t, &app, Nothing{});
+    const two = try nodeIn(t.ui.semantics, .checkbox, "Two");
+    const send = try nodeIn(t.ui.semantics, .button, "Send");
+    @import("../core/finder.zig").focus(&t.ui, two);
+    std.mem.reverse([]const u8, &app.rows);
+    std.mem.reverse(bool, &app.checked);
+    try runWith(&t, &app, Nothing{});
+    const moved = try nodeIn(t.ui.semantics, .checkbox, "Two");
+    try testing.expectEqual(two.id, moved.id);
+    try testing.expect(moved.state.focused and moved.state.checked);
+    try testing.expectEqual(send.id, (try nodeIn(t.ui.semantics, .button, "Send")).id);
+}
+
+test "builder: tabs build only the chosen page; another tab shows its page and sends change" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Form = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runWith(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "General page");
+    try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .text_input, "Advanced field"));
+    const panel = try nodeIn(t.ui.semantics, .tab_panel, "General");
+    try testing.expectEqual(panel.id, (try nodeIn(t.ui.semantics, .tab, "General")).controls);
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .tab, "Advanced") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(1, app.tab);
+    try testing.expectEqualSlices(Form.Msg, &.{.tab}, app.log.items);
+    try runWith(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .text_input, "Advanced field");
+    try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .label, "General page"));
+}
+
+test "builder: a bound dialog opens with its first control focused, traps Tab, closes on Escape with its message and gives the focus back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Form = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runWith(&t, &app, Nothing{});
+    try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .dialog, "Settings"));
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Settings") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.settings_open);
+    try runWith(&t, &app, Nothing{});
+    const dlg = try nodeIn(t.ui.semantics, .dialog, "Settings");
+    const dark = try nodeIn(t.ui.semantics, .@"switch", "Dark");
+    try testing.expect(dark.state.focused);
+    try testing.expectEqual(@as(f32, 240), dlg.bounds.w);
+    // inside the panel, below its title
+    try testing.expect(dark.bounds.y > dlg.bounds.y and dark.bounds.y + dark.bounds.h <= dlg.bounds.y + dlg.bounds.h);
+    const done = try nodeIn(t.ui.semantics, .button, "Done");
+    try testing.expect(done.bounds.y + done.bounds.h <= dlg.bounds.y + dlg.bounds.h);
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            press(win, .tab);
+            press(win, .tab); // round to the switch: Tab stays inside
+        }
+    }{});
+    try testing.expect((try nodeIn(t.ui.semantics, .@"switch", "Dark")).state.focused);
+    try runWith(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            press(win, .escape);
+        }
+    }{});
+    try testing.expect(!app.settings_open);
+    try testing.expectEqualSlices(Form.Msg, &.{ .open, .closed }, app.log.items);
+    try runWith(&t, &app, Nothing{});
+    try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .dialog, "Settings"));
+    try testing.expect((try nodeIn(t.ui.semantics, .button, "Settings")).state.focused);
+}
+
+const Cut = struct {
+    drawn: ?Rect = null,
+    fn screen(app: *const Cut, ui: *Ui(Cut)) void {
+        _ = ui.root().mount(.{
+            ui.column().set(.height, .{ .kind = .fixed, .value = 60, .min = 0 }).set(.cut, true).mount(.{
+                ui.button("In").set(.height, .fixed(40)),
+                ui.button("Out").set(.height, .fixed(40)),
+            }),
+            ui.custom(@constCast(app), struct {
+                fn draw(c: *Cut, _: *Frame, r: Rect) anyerror!void {
+                    c.drawn = r;
+                }
+            }.draw).set(.width, .fixed(30)).set(.height, .fixed(10)),
+        });
+    }
+};
+
+test "builder: custom draws at its rect; cut leaves out children past the container's end" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Cut = .{};
+    var f = try t.frame(200, 200, 2);
+    try render(&f, &app, Cut.screen);
+    try testing.expectEqual(Rect{ .x = 0, .y = 120, .w = 60, .h = 20 }, app.drawn.?);
+    _ = nodeOf(&f, .button, "In") orelse return error.NoNode;
+    try testing.expect(nodeOf(&f, .button, "Out") == null);
+}
+
+test "builder: out of memory is an error from render, never a panic" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, tu: *t_ui.TestUi) !void {
+            var app: Form = .{ .gpa = gpa };
+            defer app.deinit();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var f = try tu.frame(480, 400, 1);
+            f.arena = arena.allocator();
+            try render(&f, &app, Form.screen);
+        }
+    }.run, .{&t});
 }
