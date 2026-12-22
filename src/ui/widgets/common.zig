@@ -109,6 +109,10 @@ pub fn focusRing(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void 
     try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
 }
 
+/// The smallest target a control takes, in logical px: WCAG 2.2's 2.5.8
+/// (AA), which `zui.testing.audit` checks.
+pub const min_target = 24;
+
 /// The height of a one-line control (button, text field): a line of body
 /// text and the theme's small spacing above and below, whole pixels;
 /// taller when the theme's `control_height` says (#841).
