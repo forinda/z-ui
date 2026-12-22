@@ -67,8 +67,6 @@ group: Io.Group = .init,
 kept: usize = 0,
 /// The last frame that asked (`get`).
 serial: u64 = 0,
-/// The id the last media landed was given (`Media.id`).
-last_id: u64 = 0,
 /// Loads finished, decoded or refused (tests).
 loads: u64 = 0,
 
@@ -419,9 +417,7 @@ fn land(a: *Assets, j: *Job) bool {
         return true;
     }
     a.dropMedia(e);
-    a.last_id += 1;
     e.media = m;
-    e.media.?.id = a.last_id;
     e.failed = null;
     e.cost = cost;
     e.stamp = j.stamp;

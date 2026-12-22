@@ -364,8 +364,9 @@ pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .
 /// Where a picture's media comes from (#882): an asset by name
 /// (`Frame.asset`, `zui.Assets`), else media the app holds: borrowed
 /// until the frame is rendered, and by a PDF view's bound state for as
-/// long as it's kept. Media the app replaces at the same address needs
-/// another `Media.id` for a PDF view to see it.
+/// long as it's kept. Media loaded again into the same place has
+/// another `Media.id` (`media.load` numbers each), which a PDF view
+/// sees.
 pub const AssetRef = struct {
     asset: []const u8 = "",
     media: ?*const Media = null,
@@ -4253,4 +4254,38 @@ test "builder #882 review: two PDF views of one document sharing a binding keep 
     var f = try t.frame(300, 200, 1);
     try testing.expectError(error.PdfViewShared, render(&f, &app, SharedPdf.apart));
     try f.end();
+}
+
+const OwnPdf = struct {
+    gpa: std.mem.Allocator,
+    doc: ?w.PdfView = null,
+    media: Media,
+    fn deinit(app: *OwnPdf) void {
+        if (app.doc) |*d| d.deinit();
+        app.media.deinit(app.gpa);
+    }
+    fn screen(app: *const OwnPdf, ui: *Ui(OwnPdf)) void {
+        _ = ui.root().mount(.{ui.pdfView(&app.media, .doc).set(.label, "Mine")});
+    }
+};
+
+test "builder #882 review: an app's own PDF replaced at the same address makes the view again" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: OwnPdf = .{ .gpa = testing.allocator, .media = try @import("../media/load.zig").load(testing.allocator, Pictures.fixtures.pdf, .{}) };
+    defer app.deinit();
+    {
+        var f = try t.frame(300, 200, 1);
+        try render(&f, &app, OwnPdf.screen);
+        try f.end();
+    }
+    app.doc.?.max_kept = 3; // a mark: a view made again has the default
+    app.media.deinit(testing.allocator);
+    app.media = try @import("../media/load.zig").load(testing.allocator, Pictures.fixtures.pdf, .{}); // the same place
+    var f = try t.frame(300, 200, 1);
+    try render(&f, &app, OwnPdf.screen);
+    try f.end();
+    try testing.expectEqual(16, app.doc.?.max_kept);
 }
