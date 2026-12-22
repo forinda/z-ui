@@ -46,9 +46,6 @@
 //! Spec: https://www.rfc-editor.org/rfc/rfc9110 (HTTP semantics; §14,
 //! range requests; §13.1.5, If-Range),
 //! https://fetch.spec.whatwg.org/#http-redirect-fetch (redirects).
-// ponytail: no retries. An opt-in for idempotent requests (GET, HEAD,
-// PUT, DELETE) after a network error, honouring `Retry-After`, if apps
-// keep writing their own (E36, #515).
 // ponytail: a stream's unread bytes are one buffer, shifted down on
 // each take (at most `unread_bytes` moved a frame). A ring buffer if
 // big buffers show in frame times.
@@ -94,6 +91,9 @@ jobs: std.ArrayList(*Job) = .empty,
 done: std.ArrayList(*Job) = .empty,
 /// Event streams (`listen`): the frame thread's alone.
 sources: std.ArrayList(*Source) = .empty,
+/// Requests waiting to be tried again (`Request.retry`): no task runs
+/// for them; `poll` starts one when their wait is over.
+waiting: std.ArrayList(*Job) = .empty,
 /// Every request's watchdog task.
 group: Io.Group = .init,
 next_id: u32 = 1,
@@ -171,6 +171,23 @@ pub const Request = struct {
     /// `.limits.body_bytes` and `.timeouts.total_ms` off: `maxInt(u64)`
     /// and null; `idle_ms` still ends one gone quiet.
     stream: ?Stream = null,
+    /// Try again after a failure that may pass (`Retry`); null: once.
+    retry: ?Retry = null,
+};
+
+/// When a request is tried again (`Request.retry`): a connection that
+/// couldn't be made or broke before an answer, a 408, a 429 or a 5xx.
+/// Only methods that may be sent twice (GET, HEAD, PUT, DELETE,
+/// OPTIONS), or any with an `Idempotency-Key` header; never a stream.
+/// The wait doubles from `base_ms` to `max_ms`, each jittered to
+/// between half and all of it; a `Retry-After` (seconds, or a date
+/// against the answer's `Date`) is waited instead, held to `max_ms`.
+/// On the frame clock (`poll`); the last try's answer is the answer.
+pub const Retry = struct {
+    /// Tries after the first.
+    attempts: u8 = 3,
+    base_ms: u32 = 500,
+    max_ms: u32 = 30_000,
 };
 
 /// How a streamed body (`Request.stream`) is handed to frames.
@@ -455,6 +472,13 @@ const Job = struct {
     own: bool = false,
     /// A streamed body's (`Request.stream`); null for a whole one.
     stream: ?Stream = null,
+    /// `Request.retry`; `tries` made after the first. In `waiting`: the
+    /// wait a `Retry-After` asked (`hint_ms`), and when it ends
+    /// (`due_ms`, set by `poll`).
+    retry: ?Retry = null,
+    tries: u8 = 0,
+    hint_ms: ?u32 = null,
+    due_ms: ?i64 = null,
     /// A stream's bytes read and not yet taken: `unread` of them at the
     /// start of `pending` (`Stream.unread_bytes` long, made by `fetch`).
     /// Under `net.mutex`.
@@ -504,6 +528,8 @@ pub fn deinit(net: *Net) void {
     net.sources.deinit(net.gpa);
     for (net.jobs.items) |j| j.destroy();
     for (net.done.items) |j| j.destroy();
+    for (net.waiting.items) |j| j.destroy();
+    net.waiting.deinit(net.gpa);
     net.jobs.deinit(net.gpa);
     net.done.deinit(net.gpa);
     net.* = undefined;
@@ -522,6 +548,11 @@ pub fn release(net: *Net) void {
             j.cancelled.store(true, .release);
             j.stop.set(io);
         }
+        for (net.waiting.items) |j| {
+            j.outcome = error.Cancelled;
+            net.done.appendAssumeCapacity(j); // room made by fetch
+        }
+        net.waiting.clearRetainingCapacity();
     }
     net.group.await(io) catch {};
     if (net.client) |*c| c.deinit();
@@ -649,16 +680,20 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
         .own = own,
         .stream = request.stream,
         .pending = pending,
+        .retry = request.retry,
     };
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
-    if (net.jobs.items.len + net.done.items.len >= max_requests) return error.TooManyRequests;
+    if (net.jobs.items.len + net.waiting.items.len + net.done.items.len >= max_requests) return error.TooManyRequests;
     if (own_save) |sv| for (net.jobs.items) |j| if (j.save) |other| {
         if (clashes(sv.key, other.key) or clashes(other.key, sv.key)) return error.PathInUse;
     };
     // Room for its answer now: a task never allocates to hand it over.
     try net.jobs.ensureUnusedCapacity(gpa, 1);
-    try net.done.ensureTotalCapacity(gpa, net.jobs.items.len + net.done.items.len + 1);
+    const all = net.jobs.items.len + net.waiting.items.len + net.done.items.len + 1;
+    try net.done.ensureTotalCapacity(gpa, all);
+    // And to wait, if it may be tried again: the task never allocates.
+    if (request.retry != null) try net.waiting.ensureTotalCapacity(gpa, all);
     if (net.client == null) net.client = .{ .allocator = gpa, .io = io, .read_buffer_size = max_head_bytes };
     net.group.concurrent(io, watch, .{job}) catch return error.NoIo;
     net.jobs.appendAssumeCapacity(job);
@@ -943,6 +978,12 @@ pub fn cancel(net: *Net, id: u32) void {
         if (cancels(j)) j.cancelled.store(true, .release);
         return;
     };
+    for (net.waiting.items, 0..) |j, i| if (j.id == id) {
+        _ = net.waiting.swapRemove(i);
+        j.outcome = error.Cancelled;
+        net.done.appendAssumeCapacity(j); // room made by fetch
+        return;
+    };
 }
 
 /// Whether a download to `a` would write a file another to `b` uses:
@@ -976,6 +1017,28 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     var next: ?i64 = null;
+    // Those waiting to be tried again: their time set, else started.
+    var w: usize = 0;
+    while (w < net.waiting.items.len) {
+        const j = net.waiting.items[w];
+        const due = j.due_ms orelse blk: {
+            const at = now_ms + (j.hint_ms orelse backoff(j));
+            j.due_ms = at;
+            break :blk at;
+        };
+        if (now_ms < due) {
+            next = @min(next orelse due, due);
+            w += 1;
+            continue;
+        }
+        net.jobs.ensureUnusedCapacity(net.gpa, 1) catch {
+            next = @min(next orelse now_ms + progress_ms, now_ms + progress_ms); // room later
+            w += 1;
+            continue;
+        };
+        _ = net.waiting.swapRemove(w);
+        net.restart(j, now_ms);
+    }
     for (net.jobs.items) |j| {
         if (j.save != null) {
             // The next look for progress: never now, or a stall spins.
@@ -1097,7 +1160,7 @@ pub fn busy(net: *Net) bool {
     const io = net.io orelse return false;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
-    return net.jobs.items.len > 0;
+    return net.jobs.items.len > 0 or net.waiting.items.len > 0;
 }
 
 /// The answers since the last call, oldest first, copied into `arena`
@@ -1268,6 +1331,22 @@ fn check(request: Request, download_: bool) FetchError!void {
     }
     if (request.body != null and !request.method.requestHasBody()) return error.InvalidRequest;
     if (request.stream) |st| if (st.unread_bytes == 0 or st.frame_bytes == 0 or st.unread_bytes > max_unread_bytes) return error.InvalidRequest;
+    if (request.retry != null) {
+        // A stream's bytes are the app's as they come: none twice.
+        if (request.stream != null) return error.InvalidRequest;
+        const keyed = for (request.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "idempotency-key")) break true;
+        } else false;
+        if (!keyed and !idempotent(request.method)) return error.InvalidRequest;
+    }
+}
+
+/// Methods that may be sent twice (RFC 9110 §9.2.2), CONNECT and TRACE aside.
+fn idempotent(m: Method) bool {
+    return switch (m) {
+        .GET, .HEAD, .PUT, .DELETE, .OPTIONS => true,
+        else => false,
+    };
 }
 
 fn isWeb(scheme: []const u8) bool {
@@ -1313,6 +1392,14 @@ fn finish(net: *Net, job: *Job) void {
         defer net.mutex.unlock(io);
         const i = std.mem.indexOfScalar(*Job, net.jobs.items, job).?; // put there by fetch
         _ = net.jobs.orderedRemove(i);
+        if (retries(job)) {
+            job.hint_ms = retryAfter(job);
+            job.due_ms = null;
+            net.waiting.appendAssumeCapacity(job); // room made by fetch
+            log.info("request {d}: tried again ({d} of {d})", .{ job.id, job.tries + 1, job.retry.?.attempts });
+            if (net.waker) |w| w.wake(); // `poll` sets its time
+            return;
+        }
         // Logged from copies: once in `done`, `take` may free it.
         id = job.id;
         outcome = job.outcome;
@@ -1321,6 +1408,86 @@ fn finish(net: *Net, job: *Job) void {
     // Its id and error only: URLs and headers carry tokens.
     if (outcome) |_| {} else |err| log.info("request {d} failed: {t}", .{ id, err });
     if (net.waker) |w| w.wake();
+}
+
+/// Whether `job`, just ended, is tried again (`Request.retry`).
+fn retries(job: *const Job) bool {
+    const r = job.retry orelse return false;
+    if (job.tries >= r.attempts or job.cancelled.load(.acquire)) return false;
+    if (job.outcome) |_| {
+        return job.status == 408 or job.status == 429 or (job.status >= 500 and job.status <= 599);
+    } else |err| return switch (err) {
+        error.Network => true,
+        // Connecting took too long: no byte of it was answered.
+        error.Timeout => !job.connected.load(.acquire),
+        else => false,
+    };
+}
+
+/// A `Retry-After` answer's wait in ms (RFC 9110 §10.2.3): seconds, or
+/// a date less the answer's `Date`; held to `max_ms`. Null for none, or
+/// one that doesn't read.
+fn retryAfter(job: *const Job) ?u32 {
+    const max = job.retry.?.max_ms;
+    var after: ?[]const u8 = null;
+    var date: ?[]const u8 = null;
+    for (job.resp_headers.items) |h| {
+        const name = job.resp_text.items[h.name[0]..h.name[1]];
+        const value = std.mem.trim(u8, job.resp_text.items[h.value[0]..h.value[1]], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "retry-after")) after = value;
+        if (std.ascii.eqlIgnoreCase(name, "date")) date = value;
+    }
+    const a = after orelse return null;
+    if (decimal(a)) |secs| return @intCast(@min(secs *| 1000, max));
+    const at = httpDate(a) orelse return null;
+    const now = httpDate(date orelse return null) orelse return null;
+    if (at <= now) return 0;
+    return @intCast(@min(@as(u64, @intCast(at - now)) *| 1000, max));
+}
+
+/// The wait before try `job.tries + 1`: doubling from `base_ms`, held
+/// to `max_ms`, then jittered to between half and all of it.
+fn backoff(job: *const Job) u32 {
+    const r = job.retry.?;
+    const shift: u6 = @intCast(@min(job.tries, 31));
+    const full: u32 = @intCast(@min(@as(u64, r.base_ms) << shift, r.max_ms));
+    // ponytail: jitter from the job's id and try, not a random source:
+    // enough to spread an app's requests apart, the same for every run.
+    var x: u64 = (@as(u64, job.id) << 8 | job.tries) +% 0x9e3779b97f4a7c15;
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    x ^= x >> 31;
+    const half = full / 2;
+    return half + @as(u32, @intCast(x % (@as(u64, full - half) + 1)));
+}
+
+/// `job`, out of `waiting`, sent again at `now_ms`. Under the lock.
+fn restart(net: *Net, job: *Job, now_ms: i64) void {
+    const io = net.io.?;
+    job.tries += 1;
+    job.hint_ms = null;
+    job.due_ms = null;
+    job.stop = .unset;
+    job.timed_out.store(false, .release);
+    job.connected.store(false, .release);
+    job.progress.store(0, .release);
+    job.seen = 0;
+    job.seen_connected = false;
+    job.started_ms = now_ms;
+    job.since_ms = now_ms;
+    job.outcome = {};
+    job.status = 0;
+    job.resp_headers.clearRetainingCapacity();
+    job.resp_text.clearRetainingCapacity();
+    job.resp_body.clearRetainingCapacity();
+    job.final_url.clearRetainingCapacity();
+    net.jobs.appendAssumeCapacity(job); // room made by `poll`
+    net.group.concurrent(io, watch, .{job}) catch {
+        _ = net.jobs.pop();
+        job.outcome = error.Network;
+        net.done.appendAssumeCapacity(job); // room made by fetch
+        if (net.waker) |w| w.wake();
+    };
 }
 
 /// The work: the request and its redirects, the answer into `job`.
@@ -2279,6 +2446,129 @@ test "a 200's status, headers and body come back with its id" {
     try testing.expectEqualStrings("text/plain", r.header("content-type").?);
     try testing.expectEqualStrings("hello", r.body);
     try testing.expectEqualStrings(t.url(&buf, "/hello"), r.url);
+}
+
+/// Waits (real time, at most 5 s) until `n` requests wait to be tried
+/// again.
+fn waitRetrying(net: *Net, n: usize) !void {
+    for (0..5000) |_| {
+        {
+            net.mutex.lockUncancelable(net.io.?);
+            defer net.mutex.unlock(net.io.?);
+            if (net.waiting.items.len == n) return;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "#805: a 503 and a 500 tried again after a jittered, doubling wait; the 200 is the answer" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .attempts = 3, .base_ms = 1000 } }, 0);
+    var now: i64 = 0;
+    for ([_][]const u8{ "503 Busy", "500 Oops" }, [_]i64{ 1000, 2000 }) |status, wait| {
+        _ = try t.answer(try std.fmt.allocPrint(t.arena.allocator(), "HTTP/1.1 {s}\r\nContent-Length: 0\r\n\r\n", .{status}));
+        try waitRetrying(&t.net, 1);
+        const due = t.net.poll(now).?;
+        // Between half and all of the wait (jitter), the same when asked again.
+        try testing.expect(due >= now + @divExact(wait, 2) and due <= now + wait);
+        try testing.expectEqual(due, t.net.poll(now + 1).?);
+        try testing.expectEqual(0, (try t.net.take(t.arena.allocator())).len); // no answer meanwhile
+        try testing.expect(t.net.busy());
+        now = due;
+        _ = t.net.poll(now);
+    }
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    const got = try t.one();
+    try testing.expectEqual(id, got.id);
+    try testing.expectEqualStrings("ok", (try got.result).body);
+}
+
+test "#805: tries run out: the last answer is the answer; a 404 or a POST's 503 isn't tried again" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .attempts = 1, .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 502 Bad\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1);
+    _ = t.net.poll(0); // its time set
+    _ = t.net.poll(1000);
+    _ = try t.answer("HTTP/1.1 504 Late\r\nContent-Length: 0\r\n\r\n");
+    try testing.expectEqual(504, (try (try t.one()).result).status);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{} }, 0);
+    _ = try t.answer("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n");
+    try testing.expectEqual(404, (try (try t.one()).result).status);
+    // A POST with an Idempotency-Key may be tried again; without, refused.
+    try testing.expectError(error.InvalidRequest, t.net.fetch(.{ .url = t.url(&buf, "/"), .method = .POST, .body = "x", .retry = .{} }, 0));
+    try testing.expectError(error.InvalidRequest, t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{}, .stream = .{} }, 0));
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .method = .POST, .body = "x", .headers = &.{.{ .name = "Idempotency-Key", .value = "k1" }}, .retry = .{ .attempts = 1, .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1);
+    _ = t.net.poll(0); // its time set
+    _ = t.net.poll(1000);
+    const head = try t.answer("HTTP/1.1 201 Made\r\nContent-Length: 0\r\n\r\n");
+    try testing.expect(std.mem.endsWith(u8, head, "x") or std.mem.indexOf(u8, head, "POST") != null);
+    try testing.expectEqual(201, (try (try t.one()).result).status);
+}
+
+test "#805: Retry-After as seconds or a date (against the answer's Date), held to max_ms" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_][]const u8{
+        "Retry-After: 2\r\n",
+        "Retry-After: 600\r\n",
+        "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: Sun, 06 Nov 1994 08:49:40 GMT\r\n",
+        "Retry-After: soon\r\n", // not one: the backoff, 100 at most
+    }, [_]?i64{ 2000, 5000, 3000, null }) |header, want| {
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .attempts = 1, .base_ms = 100, .max_ms = 5000 } }, 0);
+        _ = try t.answer(try std.fmt.allocPrint(t.arena.allocator(), "HTTP/1.1 429 Slow\r\n{s}Content-Length: 0\r\n\r\n", .{header}));
+        try waitRetrying(&t.net, 1);
+        const due = t.net.poll(0).?;
+        if (want) |w| try testing.expectEqual(w, due) else try testing.expect(due <= 100);
+        _ = t.net.poll(due);
+        _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        _ = try t.one();
+    }
+}
+
+test "#805: a refused connection is tried again; a cancel while waiting answers Cancelled, nothing sent" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    const id = try t.net.fetch(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 10 } }, 0);
+    try waitRetrying(&t.net, 1);
+    _ = t.net.poll(0); // its time set
+    _ = t.net.poll(1000);
+    try waitRetrying(&t.net, 0); // sent again
+    try waitRetrying(&t.net, 1); // refused again
+    t.net.cancel(id);
+    const got = try t.one();
+    try testing.expectEqual(id, got.id);
+    try testing.expectError(error.Cancelled, got.result);
+    try testing.expect(!t.net.busy());
+    try testing.expectEqual(null, t.net.poll(1_000_000));
+}
+
+test "#805: a request waiting to be tried again is cancelled by release, and freed by deinit" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1);
+    t.net.release();
+    t.net.io = testing.io;
+    try testing.expectError(error.Cancelled, (try t.one()).result);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1); // left for deinit
 }
 
 test "a 404 is an answer, not an error" {
