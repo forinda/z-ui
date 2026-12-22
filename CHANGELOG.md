@@ -10,6 +10,39 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-22
+
+### Added
+
+- **builder:** radio groups, toggles, sliders, number and search fields, progress, icons, rich and shortcut labels, images ([#870](https://github.com/forinda/z-ui/pull/870))
+- **builder:** fields, zui.Form fields, comboboxes, multi-selects, dropdowns, date, time and colour pickers, text areas ([#871](https://github.com/forinda/z-ui/pull/871))
+- **builder:** scroll, panels, splits, expanders, view stacks, info bars, status bars and preference rows ([#872](https://github.com/forinda/z-ui/pull/872))
+- **builder:** lists, tables and tab bars, with messages carrying a row's index or a move ([#873](https://github.com/forinda/z-ui/pull/873))
+- **builder:** toolbars, menus, the palette, toasts, tooltips and the standard dialogs, actions heard as messages ([#874](https://github.com/forinda/z-ui/pull/874))
+- **builder:** screen files hold every kind ZON can spell, styles, and icons by name ([#875](https://github.com/forinda/z-ui/pull/875))
+- **builder:** form, signup, tasks and widgets built with zui.builder ([#876](https://github.com/forinda/z-ui/pull/876))
+- **tools:** zig build docs-shots draws the website's reference screenshots ([#860](https://github.com/forinda/z-ui/pull/860))
+- **builder:** zui.builder, screens as chains on one node model ([#856](https://github.com/forinda/z-ui/pull/856))
+- **builder:** screens as ZON files: Screen, show, load and write ([#857](https://github.com/forinda/z-ui/pull/857))
+
+### Changed
+
+- **Breaking:** **Names that say what they hold** (#851). Search and replace:
+  - a key event's key: `.key = .{ .key = .tab }` is `.key = .{ .sym = .tab }`, `e.key.key` is `e.key.sym`;
+  - a platform window's pixel buffer (`Window.frame()`'s type) is `Buffer`, not `Frame`;
+  - a theme's text sizes are `text_sizes`, their smallest `caption`: `f.theme.text.small` is `f.theme.text_sizes.caption`, `f.theme.text.body` is `f.theme.text_sizes.body`;
+  - `f.popTheme()` is `f.pop()`, ending either `pushTheme` or `pushStyle`;
+  - every `begin*` returns what its `.end()` closes: `const p = try w.beginPanel(...)` then `p.rect` and `p.end()` (was `w.endPanel(f)`); `if (try w.beginDialog(...)) |d|` then `d.rect` and `try d.end()` (was `w.endDialog(f)`), the same for `beginPopup`; `try fld.end()` for `w.endField(f, fld)`, and the same for expanders, reveals, fades, view stacks, navigation views, docks, dock layouts and the preferences dialog; an expander row: `const row = try g.beginExpanderRow(...)`, `if (row.open)` its rows, `try row.end()`;
+  - `f.redraw_in = ms` is `f.redrawIn(ms)` (the soonest asked wins);
+  - a grid cell's `.justify` and `.alignment` are `.main_align` and `.cross_align`;
+  - `f.content` (the window less zui's title bar) is `f.client`;
+  - `f.add(command)` is `f.draw(command)`; SVG and PDF draw into anything with `draw(DrawList.Command)`. ([#854](https://github.com/forinda/z-ui/pull/854))
+- **Breaking:** **Draw command fields** say what they hold: every command names its area `bounds` (`.rect = .{ .rect = r }` is now `.rect = .{ .bounds = r }`, and the same for `border`, `shadow`, `image` and `push_group`), a glyph command's glyph is `id` (`.glyph = .{ .glyph = g }` is now `.glyph = .{ .id = g }`), and an image command's buffer size is `pixel_width` and `pixel_height` (were `width` and `height`). A search and replace covers each; `border.width` and `line.width` are unchanged. ([#852](https://github.com/forinda/z-ui/pull/852))
+
+### Fixed
+
+- **builder:** keep a failed measurement's error, copy About credits, tell table cells apart by column, order shortcuts by their key, slider bounds and status bar size in files
+
 ## [0.11.0] - 2026-12-18
 
 ### Added
@@ -426,7 +459,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/forinda/z-ui/releases/tag/v0.12.0
 [0.11.0]: https://github.com/forinda/z-ui/releases/tag/v0.11.0
 [0.10.0]: https://github.com/forinda/z-ui/releases/tag/v0.10.0
 [0.9.0]: https://github.com/forinda/z-ui/releases/tag/v0.9.0
