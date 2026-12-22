@@ -527,6 +527,7 @@ test {
     _ = @import("widgets/label.zig");
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");
+    _ = @import("widgets/preview.zig");
     _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");
