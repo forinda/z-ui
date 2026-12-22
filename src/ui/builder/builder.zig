@@ -1144,8 +1144,14 @@ pub fn Ui(comptime App: type) type {
                     const s = f.scale;
                     const ch = w.controlHeight(f);
                     const T = V();
+                    // Beside its label, in a grid's `fr` column: as wide as
+                    // the column gives, no minimum of its own.
+                    const fit_w: f32 = if (p.beside) 0 else @round(200 * s);
+                    // A check with nothing to say under it: no message line.
+                    if (comptime plain(T)) if (p.hint.len == 0 and !@field(ui.app, @tagName(form)).requires(path))
+                        return w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox);
                     const control: layout.Content = if (T == std.ArrayList(u8))
-                        (if (p.control == .text_area) try w.fixedContent(f, @round(200 * s), 4 * ch) else try w.fixedContent(f, @round(200 * s), ch))
+                        (if (p.control == .text_area) try w.fixedContent(f, fit_w, 4 * ch) else try w.fixedContent(f, fit_w, ch))
                     else if (T == bool)
                         try w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox)
                     else if (T == ?PlainDate)
@@ -1161,11 +1167,26 @@ pub fn Ui(comptime App: type) type {
                     // A check carries its label itself: the field shows none.
                     return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint, .label_rect = if (p.beside) zero_rect else null });
                 }
+                /// A `bool` at a plain path (no rows, no nesting): with
+                /// nothing to say under it, a checkbox alone, no field.
+                fn plain(comptime T: type) bool {
+                    return T == bool and std.mem.indexOfAny(u8, path, ".[") == null;
+                }
                 fn build(ui: *Self, a: *Any, r: Rect) anyerror!void {
                     const f = ui.f;
                     const p = Of(.form_field).propsOf(a);
                     const fm = &@field(ui.app, @tagName(form));
                     const T = V();
+                    if (comptime plain(T)) if (p.hint.len == 0 and !fm.requires(path)) {
+                        const from = f.semantics.nodes.items.len;
+                        const v = &@field(fm.values, path);
+                        const changed = if (p.control == .@"switch")
+                            try w.toggle(f, @src(), r, a.text, v, .{ .key = a.path })
+                        else
+                            try w.checkbox(f, @src(), r, a.text, v, .{ .key = a.path });
+                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        return;
+                    };
                     const src = @src();
                     const beside: ?Rect = if (p.beside) ui.beside_label orelse zero_rect else null;
                     if (p.beside) ui.beside_label = null;
@@ -1229,7 +1250,7 @@ pub fn Ui(comptime App: type) type {
                         const at: Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
                         try w.spinner(f, at, .{ .label = if (p.checking.len > 0) p.checking else "Checking" });
                         // Said as it appears (a busy button alone isn't).
-                        if (p.checking.len > 0) try f.describe(.{ .role = .status, .label = try std.fmt.allocPrint(f.arena, "{s}…", .{p.checking}), .bounds = at });
+                        try f.describe(.{ .role = .status, .label = try std.fmt.allocPrint(f.arena, "{s}…", .{if (p.checking.len > 0) p.checking else "Checking"}), .bounds = at });
                     }
                     if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
                     if (submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
@@ -1959,7 +1980,7 @@ pub fn Ui(comptime App: type) type {
                         .radio_group => {
                             const gid = f.id(@src(), a.path);
                             const from = f.semantics.nodes.items.len;
-                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = if (p.horizontal) .horizontal else .vertical });
+                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = .both });
                             const ch = w.controlHeight(f);
                             const gap = @round(f.theme.spacing.md * f.scale);
                             var x = r.x;
@@ -3743,4 +3764,23 @@ test "builder #868: a radio group bound to an enum chooses by the enum's order" 
     clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Large")).bounds);
     try t.ui.run(testing.io, &win2, &app, Sized.build);
     try testing.expectEqual(.large, app.size);
+}
+
+test "builder #868 review: Right moves a radio group to the next radio, whatever its layout" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Sized = .{};
+    var win: Headless = try .open(testing.allocator, 300, 200, 1);
+    try t.ui.run(testing.io, &win, &app, Sized.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Small")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Sized.build);
+    var win3: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win3.close();
+    win3.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
+    try t.ui.run(testing.io, &win3, &app, Sized.build);
+    try testing.expectEqual(.medium, app.size);
 }

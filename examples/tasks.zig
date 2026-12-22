@@ -705,14 +705,14 @@ pub const App = struct {
     /// The profile's fields and a button saying `action`.
     fn profileFields(_: *App, ui: *Ui, action: []const u8, comptime msg: Msg) Ui.Node {
         const wide = msg == .welcomed;
-        return ui.column().set(.width, .grow).set(.gap, .sm).mount(.{
+        return ui.column().set(.width, .grow).set(.cross_align, .stretch).set(.gap, .sm).mount(.{
             ui.formField(.profile, "name", .{}, "Name").set(.placeholder, "Ada Lovelace").set(.max_len, 254).on(.submit, msg),
             ui.formField(.profile, "email", .{}, "Email").set(.placeholder, "ada@example.org").set(.max_len, 254).on(.submit, msg),
             ui.formField(.profile, "key", .{}, "Key").set(.hint, "2 to 5 capital letters, like ZUI.").set(.placeholder, "ZUI").set(.max_len, 254).on(.submit, msg),
             // Room above the button as between fields, whose message
             // lines keep some below them.
             ui.column().set(.height, .fixed(ui.f.theme.spacing.md)),
-            ui.button(action).set(.kind, .primary).set(.width, if (wide) .grow else .fixed(140)).on(.click, msg),
+            ui.row().mount(.{ui.button(action).set(.kind, .primary).set(.width, if (wide) .grow else .fixed(140)).on(.click, msg)}),
         }).node();
     }
 

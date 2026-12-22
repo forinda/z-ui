@@ -102,14 +102,14 @@ pub const App = struct {
         const last = app.onLast();
         // The step's fields only: the others aren't built.
         const fields = switch (step) {
-            0 => ui.column().set(.width, .grow).set(.gap, .md).mount(.{
+            0 => ui.column().set(.width, .grow).set(.cross_align, .stretch).set(.gap, .md).mount(.{
                 ui.formField(.form, "email", .{}, "Email").set(.hint, "We never share it.").set(.max_len, 254),
                 ui.formField(.form, "password", .{}, "Password").set(.hint, "At least 8 characters.").set(.control, .password).set(.max_len, 254),
             }),
-            1 => ui.column().set(.width, .grow).mount(.{
+            1 => ui.column().set(.width, .grow).set(.cross_align, .stretch).mount(.{
                 ui.formField(.form, "plan", .{}, "Plan").set(.hint, "Paid adds the billing step.").set(.control, .segmented).set(.options, &.{ "Free", "Paid" }),
             }),
-            else => ui.column().set(.width, .grow).mount(.{
+            else => ui.column().set(.width, .grow).set(.cross_align, .stretch).mount(.{
                 ui.formField(.form, "card", .{}, "Card number").set(.max_len, 19).set(.placeholder, "4242 4242 4242 4242"),
             }),
         };
@@ -259,4 +259,18 @@ test "signup: Next checks the step shown, Enter means Next, Billing only for the
     try run(&ui, &app, &.{.{ .click = try node(&ui, .button, "Create account") }});
     try testing.expectEqual(1, app.sent);
     try testing.expectEqual(0, app.form.values.card.items.len);
+}
+
+test "signup: a step's fields span the window, as the indicator and the buttons do" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = try .init(gpa);
+    defer app.deinit();
+    try run(&ui, &app, &.{});
+    const email = (try node(&ui, .text_input, "Email")).bounds;
+    const next = (try node(&ui, .button, "Next")).bounds;
+    try testing.expectEqual(next.x + next.w, email.x + email.w);
 }

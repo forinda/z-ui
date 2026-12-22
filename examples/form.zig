@@ -463,3 +463,23 @@ test "form: Username is checked with the server once left: a taken one says so, 
     try testing.expect(!app.form.pending("username")); // answered, not still asking
     try testing.expectEqual(2, app.asked);
 }
+
+test "form: at 400 px a link's field and its Remove button fit inside the window" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = try .init(gpa);
+    defer app.deinit();
+    try app.addLink();
+    var w: zui.headless.Window = try .open(gpa, 400, 640, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const remove = try find(&ui, .button, "Remove");
+    const name = try find(&ui, .text_input, "Name");
+    try testing.expect(remove.x + remove.w <= name.x + name.w);
+    // The checkbox row is a checkbox high: no message line under it.
+    const news = try find(&ui, .checkbox, "Send me news");
+    try testing.expect(news.h <= name.h);
+}
