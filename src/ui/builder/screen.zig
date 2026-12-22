@@ -14,12 +14,14 @@
 //! } } }
 //! ```
 //!
-//! `Screen(App)` is the file's type: a node is one kind (`row`,
-//! `column`, `grid`, `label`, `button`, `checkbox`, `switch`,
-//! `segmented`, `text_field`, `dialog`, `tabs`) holding the props
-//! `.set` takes, by the same names, or a `slot` the app fills with a
-//! chain (lists, conditions: what a file can't say). Its text (`text`,
-//! `title`, `labels`), its binding (`bind`: a field of `App` of the
+//! `Screen(App)` is the file's type: a node is one kind (the layouts,
+//! controls, fields, pickers, containers, preference rows and tab
+//! bars whose props and bindings ZON spells: `spec` lists them, #867)
+//! holding the props `.set` takes, by the same names, a `style`
+//! among them, or a `slot` the app fills with a chain (lists, tables,
+//! menus, conditions: what a file can't say). Icons by name (`.icon =
+//! .save`): `App.icons`' declarations, so only those are compiled in.
+//! Its text (`text`, `title`, `labels`), its binding (`bind`: a field of `App` of the
 //! type the kind binds, so a wrong one is an unknown name), its
 //! messages (`on_click`, `on_change`, `on_submit`, `on_close`: values
 //! of `App.Msg`) and its `children`. Values a chain writes with a
@@ -40,8 +42,9 @@ const Frame = @import("../core/Ui.zig").Frame;
 const Kind = builder.Kind;
 const Props = builder.Props;
 
-// ponytail: icon buttons, customs and styles aren't in files (a slot
-// builds them, a theme styles); the app picks up a changed file by `load`ing the bytes it's
+// ponytail: customs, lists, tables, menus and the standard dialogs
+// aren't in files (a slot builds them: they take functions or
+// pointers); the app picks up a changed file by `load`ing the bytes it's
 // given, nothing watches files.
 
 /// A size in a file: `.fit`, `.grow`, `.{ .fixed = 80 }`, `.{ .percent
@@ -103,11 +106,9 @@ pub const Padding = union(enum) {
     }
 };
 
-/// The kinds a file holds.
-const file_kinds = [_]Kind{ .row, .column, .grid, .label, .button, .checkbox, .@"switch", .segmented, .text_field, .dialog, .tabs };
-
 /// A screen file's type for `App`: one node, the screen's root (it
-/// fills the window's client area, as `Ui.root` does).
+/// fills the window's client area, as `Ui.root` does). Its kinds are
+/// those whose props and bindings ZON spells (#850, #867).
 pub fn Screen(comptime App: type) type {
     return union(enum) {
         const This = @This();
@@ -116,19 +117,139 @@ pub fn Screen(comptime App: type) type {
         grid: Node(App, .grid, This),
         label: Node(App, .label, This),
         button: Node(App, .button, This),
+        icon_button: Node(App, .icon_button, This),
+        icon: Node(App, .icon, This),
         checkbox: Node(App, .checkbox, This),
         @"switch": Node(App, .@"switch", This),
         segmented: Node(App, .segmented, This),
         text_field: Node(App, .text_field, This),
         dialog: Node(App, .dialog, This),
         tabs: Node(App, .tabs, This),
+        radio_group: Node(App, .radio_group, This),
+        toggle_button: Node(App, .toggle_button, This),
+        slider: Node(App, .slider, This),
+        number_field: Node(App, .number_field, This),
+        search_field: Node(App, .search_field, This),
+        progress: Node(App, .progress, This),
+        progress_ring: Node(App, .progress_ring, This),
+        spinner: Node(App, .spinner, This),
+        separator: Node(App, .separator, This),
+        field: Node(App, .field, This),
+        combobox: Node(App, .combobox, This),
+        dropdown: Node(App, .dropdown, This),
+        date_field: Node(App, .date_field, This),
+        time_field: Node(App, .time_field, This),
+        calendar: Node(App, .calendar, This),
+        color_button: Node(App, .color_button, This),
+        color_picker: Node(App, .color_picker, This),
+        text_area: Node(App, .text_area, This),
+        scroll: Node(App, .scroll, This),
+        panel: Node(App, .panel, This),
+        split: Node(App, .split, This),
+        expander: Node(App, .expander, This),
+        view_stack: Node(App, .view_stack, This),
+        info_bar: Node(App, .info_bar, This),
+        status_bar: Node(App, .status_bar, This),
+        preferences_group: Node(App, .preferences_group, This),
+        action_row: Node(App, .action_row, This),
+        switch_row: Node(App, .switch_row, This),
+        combo_row: Node(App, .combo_row, This),
+        entry_row: Node(App, .entry_row, This),
+        spin_row: Node(App, .spin_row, This),
+        button_row: Node(App, .button_row, This),
+        tab_bar: Node(App, .tab_bar, This),
         /// Filled by the app's function of that name (`App.Slot`).
         slot: SlotOf(App),
     };
 }
 
+/// What a file's node of a kind holds besides its props: its text
+/// (under `text`'s name), labels, binding, icon, children.
+const Spec = struct {
+    text: ?[:0]const u8 = null,
+    labels: bool = false,
+    bind: ?type = null,
+    /// A binding that may be left out (a check showing `.checked`).
+    optional: bool = false,
+    icon: bool = false,
+    children: bool = false,
+};
+
+fn spec(comptime k: Kind) Spec {
+    const Date = @import("../time/calendar.zig").PlainDate;
+    const Time = @import("../time/calendar.zig").PlainTime;
+    const Color = @import("../render/color.zig").Color;
+    const List = std.ArrayList(u8);
+    return switch (k) {
+        .row, .column, .grid, .scroll => .{ .children = true },
+        .label, .button, .action_row, .button_row => .{ .text = "text" },
+        .icon_button => .{ .text = "text", .icon = true },
+        .icon => .{ .icon = true },
+        .checkbox, .@"switch", .toggle_button => .{ .text = "text", .bind = bool, .optional = true },
+        .segmented, .tabs, .radio_group, .tab_bar => .{ .labels = true, .bind = usize },
+        .view_stack => .{ .labels = true, .bind = usize, .children = true },
+        .dropdown, .combo_row => .{ .text = "text", .labels = true, .bind = usize },
+        .text_field, .search_field, .text_area => .{ .bind = List },
+        .combobox => .{ .labels = true, .bind = List },
+        .slider => .{ .text = "text", .bind = f32 },
+        .number_field => .{ .bind = f64 },
+        .spin_row => .{ .text = "text", .bind = f64 },
+        .entry_row => .{ .text = "text", .bind = List },
+        .switch_row => .{ .text = "text", .bind = bool },
+        .info_bar => .{ .text = "text", .bind = bool },
+        .dialog, .expander => .{ .text = "title", .bind = bool, .children = true },
+        .panel, .preferences_group => .{ .text = "title", .children = true },
+        .field => .{ .text = "text", .children = true },
+        .split => .{ .bind = f32, .children = true },
+        .date_field, .calendar => .{ .bind = ?Date },
+        .time_field => .{ .bind = Time },
+        .color_button, .color_picker => .{ .bind = Color },
+        .progress, .progress_ring, .spinner, .separator, .status_bar => .{},
+        else => @compileError("builder: no file holds a " ++ @tagName(k)),
+    };
+}
+
+fn ownRoom(comptime k: Kind) bool {
+    return switch (k) {
+        .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
+        else => false,
+    };
+}
+
+fn usable(comptime App: type, comptime k: Kind) bool {
+    const sp = spec(k);
+    if (sp.icon and @typeInfo(Icons(App)).@"enum".field_names.len == 0) return false;
+    if (sp.bind) |B| if (!sp.optional and @typeInfo(Bound(App, B)).@"enum".field_names.len == 0) return false;
+    return true;
+}
+
+/// The icons a file names: `App.icons`' declarations (`pub const
+/// icons = struct { pub const save = zui.icons.lucide.save; }`), so
+/// only those are compiled in.
+pub fn Icons(comptime App: type) type {
+    comptime {
+        if (!@hasDecl(App, "icons")) return enum {};
+        const decls = std.meta.declarations(App.icons);
+        if (decls.len == 0) return enum {};
+        var names: [decls.len][:0]const u8 = undefined;
+        for (&names, decls) |*n, d| n.* = d;
+        const I = std.math.IntFittingRange(0, decls.len - 1);
+        var values: [decls.len]I = undefined;
+        for (&values, 0..) |*v, i| v.* = i;
+        return @Enum(I, .exhaustive, &names, &values);
+    }
+}
+
+fn iconOf(comptime App: type, i: Icons(App)) @import("../icons/icons.zig").Icon {
+    return switch (i) {
+        inline else => |t| @field(App.icons, @tagName(t)),
+    };
+}
+
 fn SlotOf(comptime App: type) type {
-    return if (@hasDecl(App, "Slot")) App.Slot else enum {};
+    // An app without slots: `void` (ZON can't parse an empty enum), a
+    // `.slot` refused by `load` and by `show`.
+    return if (@hasDecl(App, "Slot")) App.Slot else void;
 }
 
 /// The fields of `App` of type `T`, as an enum: what a kind binding a
@@ -152,6 +273,9 @@ pub fn Bound(comptime App: type, comptime T: type) type {
 /// text, binding, messages and children.
 fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
     comptime {
+        // A kind `App` can't bind (no field of its type, no icons): a
+        // node of it names what's missing and builds nothing.
+        if (!usable(App, k)) return struct { @"App has no field (or icon) this kind needs": bool };
         var names: []const [:0]const u8 = &.{};
         var types: []const type = &.{};
         var attrs: []const std.lang.Type.Struct.FieldAttributes = &.{};
@@ -165,33 +289,31 @@ fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
             const fa: std.lang.Type.Struct.FieldAttributes = if (F == T) a else .{ .default_value_ptr = fileDefault(F) };
             attrs = attrs ++ .{fa};
         }
-        switch (k) {
-            .label, .button, .checkbox, .@"switch" => {
-                names = names ++ .{"text"};
-                types = types ++ .{[]const u8};
-                attrs = attrs ++ .{none};
-            },
-            .dialog => {
-                names = names ++ .{ "title", "bind" };
-                types = types ++ .{ []const u8, Bound(App, bool) };
-                attrs = attrs ++ .{ withDefault([]const u8, ""), none };
-            },
-            .segmented, .tabs => {
-                names = names ++ .{ "labels", "bind" };
-                types = types ++ .{ []const []const u8, Bound(App, usize) };
-                attrs = attrs ++ .{ none, none };
-            },
-            .text_field => {
-                names = names ++ .{"bind"};
-                types = types ++ .{Bound(App, std.ArrayList(u8))};
-                attrs = attrs ++ .{none};
-            },
-            else => {},
+        const sp = spec(k);
+        if (sp.icon) {
+            names = names ++ .{"icon"};
+            types = types ++ .{Icons(App)};
+            attrs = attrs ++ .{none};
         }
-        if (k == .checkbox or k == .@"switch") {
+        if (sp.text) |t| {
+            names = names ++ .{t};
+            types = types ++ .{[]const u8};
+            attrs = attrs ++ .{if (k == .dialog or k == .panel) withDefault([]const u8, "") else none};
+        }
+        if (sp.labels) {
+            names = names ++ .{"labels"};
+            types = types ++ .{[]const []const u8};
+            attrs = attrs ++ .{none};
+        }
+        if (sp.bind) |B| {
             names = names ++ .{"bind"};
-            types = types ++ .{?Bound(App, bool)};
-            attrs = attrs ++ .{withDefault(?Bound(App, bool), null)};
+            if (sp.optional) {
+                types = types ++ .{?Bound(App, B)};
+                attrs = attrs ++ .{withDefault(?Bound(App, B), null)};
+            } else {
+                types = types ++ .{Bound(App, B)};
+                attrs = attrs ++ .{none};
+            }
         }
         if (@hasDecl(App, "Msg")) for (@typeInfo(builder.Event(k)).@"enum".field_names) |e| {
             names = names ++ .{"on_" ++ e};
@@ -199,7 +321,7 @@ fn Node(comptime App: type, comptime k: Kind, comptime N: type) type {
             attrs = attrs ++ .{withDefault(?App.Msg, null)};
         };
         switch (k) {
-            .row, .column, .grid, .dialog, .tabs => {
+            .row, .column, .grid, .dialog, .tabs, .field, .scroll, .panel, .split, .expander, .view_stack, .preferences_group => {
                 names = names ++ .{"children"};
                 types = types ++ .{[]const N};
                 // Always written (`.{}` for none): a default would need
@@ -229,7 +351,7 @@ fn valuePtr(comptime T: type, comptime v: T) *const anyopaque {
 /// Props a file doesn't hold: a style (a theme's work, and more types
 /// than std.zon's checks take), a label's highlight spans, a tab's icons.
 fn left_out(comptime name: []const u8) bool {
-    for ([_][]const u8{ "style", "highlight", "icons" }) |o| if (std.mem.eql(u8, name, o)) return true;
+    for ([_][]const u8{ "highlight", "icons", "spans", "shortcuts", "at", "pixels", "badge", "suffix", "icon", "actions", "select", "folds", "swatches", "min", "max", "today", "names", "spin" }) |o| if (std.mem.eql(u8, name, o)) return true;
     return false;
 }
 
@@ -252,7 +374,9 @@ fn fileDefault(comptime F: type) *const anyopaque {
 /// Whether ZON holds a `T`: plain data, no pointers but slices.
 fn zonable(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .bool, .int, .float, .@"enum", .void => true,
+        .bool, .int, .float, .void => true,
+        // An id's `_`: ZON writes no value of a non-exhaustive enum.
+        .@"enum" => |e| e.mode == .exhaustive,
         .optional => |o| zonable(o.child),
         .array => |a| zonable(a.child),
         .pointer => |p| p.size == .slice and p.attrs.@"const" and zonable(p.child),
@@ -296,33 +420,30 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
 fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytype, n: Screen(App)) builder.Ui(App).Node {
     const Field = std.meta.FieldEnum(App);
     switch (n) {
-        .slot => |s| switch (s) {
+        .slot => |s| if (comptime SlotOf(App) == void) {
+            ui.failed = ui.failed orelse error.NoSlots;
+            return ui.row().node();
+        } else switch (s) {
             inline else => |tag| return @field(slots, @tagName(tag))(app, ui),
         },
         inline else => |fp, tag| {
             const k = comptime @field(Kind, @tagName(tag));
-            var node = switch (k) {
-                .row => ui.row(),
-                .column => ui.column(),
-                .grid => ui.grid(),
-                .label => ui.label(fp.text),
-                .button => ui.button(fp.text),
-                .checkbox, .@"switch" => if (fp.bind) |b| switch (b) {
-                    inline else => |t| check(App, ui, k, fp.text, @field(Field, @tagName(t))),
-                } else check(App, ui, k, fp.text, null),
-                .segmented => switch (fp.bind) {
-                    inline else => |t| ui.segmented(fp.labels, @field(Field, @tagName(t))),
-                },
-                .tabs => switch (fp.bind) {
-                    inline else => |t| ui.tabs(fp.labels, @field(Field, @tagName(t))),
-                },
-                .text_field => switch (fp.bind) {
-                    inline else => |t| ui.textField(fp.label, @field(Field, @tagName(t))),
-                },
-                .dialog => switch (fp.bind) {
-                    inline else => |t| ui.dialog(fp.title, @field(Field, @tagName(t))),
-                },
-                else => comptime unreachable,
+            if (comptime !usable(App, k)) {
+                ui.failed = ui.failed orelse error.KindUnavailable;
+                return ui.row().node();
+            }
+            var node = try_make: {
+                const sp = comptime spec(k);
+                if (comptime sp.bind == null) break :try_make makeKind(App, ui, k, fp, {});
+                if (comptime sp.optional) {
+                    if (fp.bind) |b| switch (b) {
+                        inline else => |t| break :try_make makeKind(App, ui, k, fp, @field(Field, @tagName(t))),
+                    };
+                    break :try_make makeKind(App, ui, k, fp, null);
+                }
+                switch (fp.bind) {
+                    inline else => |t| break :try_make makeKind(App, ui, k, fp, @field(Field, @tagName(t))),
+                }
             };
             const info = @typeInfo(Props(k)).@"struct";
             inline for (info.field_names) |name| {
@@ -339,8 +460,58 @@ fn make(comptime App: type, ui: *builder.Ui(App), app: *const App, slots: anytyp
     }
 }
 
-fn check(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, text: []const u8, comptime b: ?std.meta.FieldEnum(App)) builder.Ui(App).Of(k) {
-    return if (k == .checkbox) ui.checkbox(text, b) else ui.switch_(text, b);
+/// A file's node of kind `k` from its maker, `b` its binding (a field
+/// of `App`, null, or none: `{}`).
+fn makeKind(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, fp: anytype, comptime b: anytype) builder.Ui(App).Of(k) {
+    return switch (k) {
+        .row => ui.row(),
+        .column => ui.column(),
+        .grid => ui.grid(),
+        .scroll => ui.scroll(),
+        .label => ui.label(fp.text),
+        .button => ui.button(fp.text),
+        .icon_button => ui.iconButton(iconOf(App, fp.icon), fp.text),
+        .icon => ui.icon(iconOf(App, fp.icon)),
+        .checkbox => ui.checkbox(fp.text, b),
+        .@"switch" => ui.switch_(fp.text, b),
+        .toggle_button => ui.toggleButton(fp.text, b),
+        .segmented => ui.segmented(fp.labels, b),
+        .tabs => ui.tabs(fp.labels, b),
+        .radio_group => ui.radioGroup(fp.labels, b),
+        .tab_bar => ui.tabBar(fp.labels, b),
+        .view_stack => ui.viewStack(fp.labels, b),
+        .dropdown => ui.dropdown(fp.text, fp.labels, b),
+        .combo_row => ui.comboRow(fp.text, fp.labels, b),
+        .text_field => ui.textField(fp.label, b),
+        .search_field => ui.searchField(fp.label, b),
+        .text_area => ui.textArea(fp.label, b, null),
+        .combobox => ui.combobox(fp.label, fp.labels, b),
+        .slider => ui.slider(fp.text, b),
+        .number_field => ui.numberField(fp.label, b),
+        .spin_row => ui.spinRow(fp.text, b),
+        .entry_row => ui.entryRow(fp.text, b),
+        .switch_row => ui.switchRow(fp.text, b),
+        .action_row => ui.actionRow(fp.text),
+        .button_row => ui.buttonRow(fp.text),
+        .info_bar => ui.infoBar(fp.text, b),
+        .dialog => ui.dialog(fp.title, b),
+        .expander => ui.expander(fp.title, b),
+        .panel => ui.panel(fp.title),
+        .preferences_group => ui.preferencesGroup(fp.title),
+        .field => ui.field(fp.text),
+        .split => ui.split(b),
+        .date_field => ui.dateField(fp.label, b),
+        .calendar => ui.calendar(b),
+        .time_field => ui.timeField(fp.label, b),
+        .color_button => ui.colorButton(fp.label, b),
+        .color_picker => ui.colorPicker(fp.label, b),
+        .progress => ui.progress(fp.value),
+        .progress_ring => ui.progressRing(fp.value),
+        .spinner => ui.spinner(),
+        .separator => ui.separator(),
+        .status_bar => ui.statusBar(),
+        else => comptime unreachable,
+    };
 }
 
 /// A file's value as the prop `set` takes.
@@ -371,6 +542,10 @@ pub const max_depth = 32;
 /// The most nodes a loaded screen has; a grid's tracks and a segmented
 /// control's or tab strip's labels count as nodes too.
 pub const max_nodes = 4096;
+/// The deepest containers that lay out their own children (scroll,
+/// panel, split, expander, view stack, preferences group) nest: each
+/// measures what's inside it again.
+pub const max_rooms = 8;
 /// The most errors a refused file reports.
 pub const max_errors = 16;
 /// The longest number in a file, in bytes.
@@ -449,7 +624,7 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
         return e;
     };
     var count: usize = 0;
-    try walk(App, l.screen, 1, &count);
+    try walk(App, l.screen, 1, 0, 1, &count);
     return l;
 }
 
@@ -490,44 +665,54 @@ fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
     }
 }
 
-/// Counts `n`'s nodes into `count` and checks its depth.
-fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadError!void {
-    if (depth > max_depth) return error.TooDeep;
-    count.* += 1;
+/// Counts `n`'s nodes into `count`, each by its `weight`: what laying
+/// it out costs. A container laying out its own children measures them
+/// again at each level above, so its children weigh twice what it does.
+fn walk(comptime App: type, n: Screen(App), depth: usize, rooms: usize, weight: usize, count: *usize) LoadError!void {
+    if (depth > max_depth or rooms > max_rooms) return error.TooDeep;
+    count.* += weight;
     if (count.* > max_nodes) return error.TooManyNodes;
     switch (n) {
-        .slot => {},
-        inline else => |fp| {
+        .slot => if (comptime SlotOf(App) == void) return error.Malformed,
+        inline else => |fp, tag| {
             const F = @TypeOf(fp);
             if (@hasField(F, "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
             // What a frame lays out or builds once each: in the budget.
-            if (@hasField(F, "columns")) count.* += fp.columns.len + fp.rows.len;
-            if (@hasField(F, "labels")) count.* += fp.labels.len;
+            if (@hasField(F, "columns")) count.* += weight * (fp.columns.len + fp.rows.len);
+            if (@hasField(F, "labels")) count.* += weight * fp.labels.len;
             if (count.* > max_nodes) return error.TooManyNodes;
             inline for (@typeInfo(F).@"struct".field_names) |name| {
-                if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name))) return error.Malformed;
+                if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name), comptime std.mem.eql(u8, name, "max"))) return error.Malformed;
             }
-            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, count);
+            const room = comptime ownRoom(@field(Kind, @tagName(tag)));
+            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, rooms + @intFromBool(room), if (room) 2 * weight else weight, count);
         },
     }
 }
 
 /// Whether no number in `v` is NaN (a size, a track, spacing; a
 /// maximum may be infinite, as `layout.Size`'s is by default).
-fn known(v: anytype) bool {
+/// The largest a loaded number is, either way: logical pixels, a
+/// share, a step. Past it widgets would turn sizes into integers that
+/// don't fit.
+pub const max_magnitude = 1e6;
+
+/// Whether `v` holds only numbers a frame can lay out: no NaN, none
+/// past `max_magnitude`; infinity only as a `max` (a size's "none").
+fn known(v: anytype, comptime inf_ok: bool) bool {
     const V = @TypeOf(v);
     return switch (@typeInfo(V)) {
-        .float => !std.math.isNan(v),
-        .optional => if (v) |x| known(x) else true,
+        .float => !std.math.isNan(v) and (@abs(v) <= max_magnitude or (inf_ok and v == std.math.inf(V))),
+        .optional => if (v) |x| known(x, inf_ok) else true,
         .pointer => |p| if (p.child == u8) true else for (v) |x| {
-            if (!known(x)) break false;
+            if (!known(x, false)) break false;
         } else true,
         .@"struct" => |st| blk: {
-            inline for (st.field_names) |n| if (!known(@field(v, n))) break :blk false;
+            inline for (st.field_names) |n| if (!known(@field(v, n), comptime std.mem.eql(u8, n, "max"))) break :blk false;
             break :blk true;
         },
         .@"union" => switch (v) {
-            inline else => |x| known(x),
+            inline else => |x| known(x, false),
         },
         else => true,
     };
@@ -797,4 +982,134 @@ test "#858 review: a dialog a root slot gives is an error too" {
     };
     var f = try t.frame(300, 200, 1);
     try testing.expectError(error.DialogRoot, show(&f, &app, l.screen, .{ .total = dialog.total }));
+}
+
+/// #867: an app for the kinds files gained.
+const More = struct {
+    gpa: std.mem.Allocator = testing.allocator,
+    on: bool = false,
+    vol: f32 = 0.25,
+    num: f64 = 3,
+    page: usize = 0,
+    opened: bool = true,
+    name: std.ArrayList(u8) = .empty,
+
+    pub const icons = struct {
+        pub const save = @import("../icons/lucide.zig").save;
+    };
+    fn deinit(app: *More) void {
+        app.name.deinit(app.gpa);
+    }
+
+    const Ui = builder.Ui(More);
+    fn chain(_: *const More, ui: *Ui) void {
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.row().set(.gap, .sm).mount(.{
+                ui.iconButton(icons.save, "Save"),
+                ui.icon(icons.save),
+                ui.toggleButton("Bold", .on),
+            }),
+            ui.slider("Volume", .vol),
+            ui.radioGroup(&.{ "Small", "Large" }, .page),
+            ui.progress(0.5),
+            ui.separator(),
+            ui.field("Name").mount(.{ui.textField("Name", .name)}),
+            ui.panel("Box").set(.style, .{ .radius = 13 }).mount(.{ui.label("Inside")}),
+            ui.expander("More", .opened).mount(.{ui.label("Hidden")}),
+            ui.preferencesGroup("General").mount(.{
+                ui.switchRow("Sync", .on),
+                ui.spinRow("Count", .num),
+            }),
+        });
+    }
+};
+
+const more_file: Screen(More) = @import("testdata/more.zon");
+const more_bytes = @embedFile("testdata/more.zon");
+
+fn drawnMore(t: *t_ui.TestUi, app: *More, from_file: ?Screen(More)) !struct { tree: []u8, commands: usize, styled: usize } {
+    var f = try t.frame(560, 720, 1);
+    if (from_file) |s| try show(&f, app, s, .{}) else try builder.render(&f, app, More.chain);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try semantics.write(f.semantics.nodes.items, &out.writer);
+    // The panel's style: its box rounded at 13 px.
+    var styled: usize = 0;
+    for (f.list.commands.items) |c| if (c == .rect and c.rect.radius.top_left == 13) {
+        styled += 1;
+    };
+    return .{ .tree = try out.toOwnedSlice(), .commands = f.list.commands.items.len, .styled = styled };
+}
+
+test "#867: a file of the new kinds, an icon by name and a style draws what the chain draws" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: More = .{};
+    defer app.deinit();
+    const want = try drawnMore(&t, &app, null);
+    defer testing.allocator.free(want.tree);
+    const got = try drawnMore(&t, &app, more_file);
+    defer testing.allocator.free(got.tree);
+    try testing.expectEqualStrings(want.tree, got.tree);
+    try testing.expectEqual(want.commands, got.commands);
+    try testing.expect(std.mem.indexOf(u8, got.tree, "Hidden") != null); // the open expander
+    try testing.expectEqual(want.styled, got.styled);
+    try testing.expect(got.styled > 0);
+}
+
+test "#867: load reads the new kinds, and write gives them back" {
+    var l = try load(More, testing.allocator, more_bytes, null);
+    defer l.deinit();
+    try testing.expectEqualDeep(more_file, l.screen);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(l.screen, &out.writer);
+    var again = try load(More, testing.allocator, out.written(), null);
+    defer again.deinit();
+    try testing.expectEqualDeep(more_file, again.screen);
+}
+
+test "#867: a file naming an icon App doesn't list is refused, saying where" {
+    var p: Problem = .{};
+    defer p.deinit();
+    try testing.expectError(error.ParseZon, load(More, testing.allocator, ".{ .icon = .{ .icon = .trash } }", &p));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try out.writer.print("{f}", .{p.fmt("x.zon")});
+    try testing.expect(std.mem.indexOf(u8, out.written(), "x.zon:1:") != null);
+}
+
+test "#867 review: sizes past max_magnitude, infinities but a max, and containers measuring their own nested past max_rooms are refused" {
+    for ([_][]const u8{
+        ".{ .split = .{ .bind = .vol, .width = .{ .fixed = 1e300 }, .children = .{} } }",
+        ".{ .column = .{ .gap = .{ .pixels = -1e9 }, .children = .{} } }",
+        ".{ .column = .{ .width = .{ .fixed = inf }, .children = .{} } }",
+    }) |bytes| try testing.expectError(error.Malformed, load(More, testing.allocator, bytes, null));
+    var ok = try load(More, testing.allocator, ".{ .column = .{ .width = .{ .size = .{ .kind = .grow, .max = inf } }, .children = .{} } }", null);
+    ok.deinit();
+    // 9 panels inside each other: refused; 8: read.
+    var buf: [2048]u8 = undefined;
+    for ([_]usize{ 8, 9 }) |n| {
+        var w: std.Io.Writer = .fixed(&buf);
+        for (0..n) |_| try w.writeAll(".{ .panel = .{ .children = .{ ");
+        try w.writeAll(".{ .label = .{ .text = \"x\" } }");
+        for (0..n) |_| try w.writeAll(" } } }");
+        if (n > max_rooms) {
+            try testing.expectError(error.TooDeep, load(More, testing.allocator, w.buffered(), null));
+        } else {
+            var l = try load(More, testing.allocator, w.buffered(), null);
+            l.deinit();
+        }
+    }
+}
+
+test "#867 review: nodes inside containers that lay out their own weigh twice per level, so wide nesting can't pass the budget" {
+    // 8 panels deep, then 32 labels: 32 × 2^8 = 8192 past max_nodes.
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (0..8) |_| try w.writeAll(".{ .panel = .{ .children = .{ ");
+    for (0..32) |_| try w.writeAll(".{ .label = .{ .text = \"x\" } }, ");
+    for (0..8) |_| try w.writeAll(" } } }");
+    try testing.expectError(error.TooManyNodes, load(More, testing.allocator, w.buffered(), null));
 }
