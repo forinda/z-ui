@@ -153,8 +153,14 @@ pub const Document = struct {
     /// readers on several threads take turns.
     /// Every task on the same `io`.
     pub fn spawn(d: *Document, io: std.Io, comptime func: anytype, args: anytype) error{ConcurrencyUnavailable}!void {
-        // Set once, before any task reads it (`page`).
-        if (d.sync.io == null) d.sync.io = io;
+        // Set once, before any task reads it (`page`). Another Io (a
+        // second `run` on a document that outlived the first) is refused:
+        // the first may be gone, and the group's tasks are its. The caller
+        // reads on its own thread then.
+        // ponytail: one Io a document; a group per Io if apps need more.
+        if (d.sync.io) |old| {
+            if (old.userdata != io.userdata or old.vtable != io.vtable) return error.ConcurrencyUnavailable;
+        } else d.sync.io = io;
         try d.sync.group.concurrent(io, func, args);
     }
 
@@ -891,6 +897,20 @@ test "#741: pages of one document read on several tasks at once give what one re
     p.deinit();
     while (done.load(.acquire) < outs.len) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     for (outs) |o| try testing.expectEqual([2]u8{ 3, 1 }, o);
+}
+
+test "#741: a document's tasks all run on the Io of its first: another is refused" {
+    const T = struct {
+        fn run() void {}
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var doc = try helloDoc(arena.allocator());
+    defer doc.deinit();
+    try doc.spawn(testing.io, T.run, .{});
+    var other = testing.io;
+    other.userdata = @ptrFromInt(0x1000);
+    try testing.expectError(error.ConcurrencyUnavailable, doc.spawn(other, T.run, .{}));
 }
 
 test "#741: a document freed stops its tasks taking more work" {
