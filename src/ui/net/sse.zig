@@ -31,6 +31,10 @@ pub const Message = struct {
 /// The default `Parser.max_event`: 1 MiB.
 pub const default_max_event = 1 << 20;
 
+/// The longest last event ID kept: a longer `id` field is ignored
+/// (each event carries the ID, and it is sent as a header).
+pub const max_id = 1024;
+
 /// The `text/event-stream` parser (WHATWG HTML §9.2.6). Fed bytes in
 /// any pieces; owns its buffers (`deinit`).
 pub const Parser = struct {
@@ -55,6 +59,9 @@ pub const Parser = struct {
     after_cr: bool = false,
     /// How much of a BOM the stream's start matched; 3: past the start.
     bom: u2 = 0,
+    /// The last event ID copied into this feed's arena: its events share
+    /// it (null when it changed or a new feed began).
+    id_copy: ?[]const u8 = null,
 
     pub fn deinit(p: *Parser, gpa: std.mem.Allocator) void {
         p.line.deinit(gpa);
@@ -81,6 +88,7 @@ pub const Parser = struct {
     /// the event being read, never more: the stream reads on.
     pub fn feed(p: *Parser, gpa: std.mem.Allocator, bytes: []const u8, arena: std.mem.Allocator, out: *std.ArrayList(Message)) error{OutOfMemory}!void {
         var failed = false;
+        p.id_copy = null; // another arena, perhaps
         var i: usize = 0;
         while (i < bytes.len) : (i += 1) {
             const c = bytes[i];
@@ -144,8 +152,10 @@ pub const Parser = struct {
             if (p.dropping) return;
             p.keep(gpa, &p.data, value, "\n");
         } else if (std.mem.eql(u8, name, "id")) {
-            // An ID with a NUL in it is ignored (it can't go in a header).
-            if (std.mem.indexOfScalar(u8, value, 0) != null) return;
+            // An ID with a NUL in it is ignored (it can't go in a header),
+            // and one past `max_id` (every event carries it).
+            if (std.mem.indexOfScalar(u8, value, 0) != null or value.len > max_id) return;
+            p.id_copy = null;
             p.last_id.clearRetainingCapacity();
             p.last_id.appendSlice(gpa, value) catch {
                 p.last_id.clearRetainingCapacity();
@@ -189,10 +199,12 @@ pub const Parser = struct {
         const data = p.data.items[0 .. p.data.items.len - 1]; // its last LF
         const event = if (p.event.items.len == 0) "message" else p.event.items;
         try out.ensureUnusedCapacity(arena, 1);
+        const id = p.id_copy orelse try text(arena, p.last_id.items);
+        p.id_copy = id;
         out.appendAssumeCapacity(.{
             .event = try text(arena, event),
             .data = try text(arena, data),
-            .id = try text(arena, p.last_id.items),
+            .id = id,
         });
     }
 };
@@ -288,6 +300,18 @@ test "an event past the bound is dropped whole, its id still counts; a long comm
     try testing.expectEqual(2, p.dropped);
     // Lines of 4 KiB held in a few hundred bytes: the bound, not the line.
     try testing.expect(p.line.capacity < 512 and p.data.capacity < 512);
+}
+
+test "review of #803: an id past max_id is ignored; the events of a feed share one copy of their id" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var p: Parser = .{};
+    defer p.deinit(testing.allocator);
+    const long: [max_id + 1]u8 = @splat('i');
+    const got = try parse(arena.allocator(), &p, "id: 3\nid: " ++ long ++ "\ndata: a\n\ndata: b\n\n", 1 << 20);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqualStrings("3", got[0].id);
+    try testing.expectEqual(got[0].id.ptr, got[1].id.ptr);
 }
 
 test "a line that never ends stays bounded" {

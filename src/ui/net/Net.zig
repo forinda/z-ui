@@ -682,9 +682,10 @@ pub const Listen = struct {
     /// An event's most bytes (`sse.Parser.max_event`): past it the event
     /// is dropped and the stream reads on.
     max_event: usize = sse.default_max_event,
-    /// The reconnection time until the server's `retry` field sets it;
-    /// failing connections back off from it, doubling to
-    /// `max_backoff_ms`.
+    /// The reconnection time until the server's `retry` field sets it
+    /// (held to `min_retry_ms`..`max_backoff_ms`); connections that fail
+    /// or close before an event back off from it, doubling to
+    /// `max_backoff_ms`; an event starts the backoff over.
     retry_ms: u32 = 3_000,
     /// How each connection's bytes are read (backpressure).
     stream: Stream = .{},
@@ -692,6 +693,9 @@ pub const Listen = struct {
 
 /// The longest a listen waits before trying again.
 pub const max_backoff_ms = 60_000;
+
+/// The shortest reconnection time a server's `retry` sets.
+pub const min_retry_ms = 500;
 
 /// What happened to a listen (`takeEvents`, `Frame.server_events`), in
 /// the frame's arena.
@@ -730,7 +734,8 @@ const Source = struct {
     delay_ms: u32,
     state: union(enum) {
         /// The own request reading the stream; `open` once its head was.
-        connected: struct { job: u32, open: bool = false },
+        /// `heard` once an event came on it.
+        connected: struct { job: u32, open: bool = false, heard: bool = false },
         /// Connecting again at this time (the frame clock).
         waiting: i64,
         /// Ended (`unlisten`, `closed`): its request's answer dropped once
@@ -773,7 +778,7 @@ pub fn listen(net: *Net, opts: Listen, now_ms: i64) FetchError!u32 {
     var copy = opts;
     copy.url = url;
     copy.headers = headers;
-    const retry = @max(opts.retry_ms, 1);
+    const retry = std.math.clamp(opts.retry_ms, 1, max_backoff_ms);
     s.* = .{ .id = 0, .owned = owned, .headers = headers, .opts = copy, .parser = .{ .max_event = @max(opts.max_event, 1) }, .retry_ms = retry, .delay_ms = retry, .state = .{ .waiting = now_ms } };
     try net.sources.ensureUnusedCapacity(gpa, 1);
     const job = try net.connect(s, now_ms);
@@ -851,16 +856,17 @@ pub fn takeEvents(net: *Net, arena: std.mem.Allocator, now_ms: i64) error{OutOfM
             .connected => |*c| c,
             else => continue,
         };
-        while (try net.takeOwnChunk(c.job, arena)) |chunk| {
+        // One chunk a call (at most `Stream.frame_bytes`): the rest for
+        // the next frames (`answered` says they're there).
+        if (try net.takeOwnChunk(c.job, arena)) |chunk| {
             if (chunk.head) |h| {
                 if (!isEventStream(h)) {
                     try out.append(arena, .{ .id = s.id, .kind = .{ .closed = .{ .status = h.status, .err = if (h.status == 200) error.BadResponse else null } } });
                     net.cancel(c.job);
                     s.state = .{ .closing = c.job };
-                    break;
+                    continue;
                 }
                 c.open = true;
-                s.delay_ms = s.retry_ms;
                 s.parser.restart();
                 try out.append(arena, .{ .id = s.id, .kind = .open });
             }
@@ -869,17 +875,25 @@ pub fn takeEvents(net: *Net, arena: std.mem.Allocator, now_ms: i64) error{OutOfM
             s.parser.feed(net.gpa, chunk.data, arena, &msgs) catch {};
             for (msgs.items) |m| try out.append(arena, .{ .id = s.id, .kind = .{ .message = m } });
             if (s.parser.retry_ms) |r| {
-                s.retry_ms = @max(r, 1);
+                s.retry_ms = std.math.clamp(r, min_retry_ms, max_backoff_ms);
                 s.parser.retry_ms = null;
             }
+            // An event came: the backoff starts over.
+            if (msgs.items.len > 0) {
+                c.heard = true;
+                s.delay_ms = s.retry_ms;
+            }
+            continue;
         }
         if (s.state != .connected) continue;
         const got = try net.takeOwn(c.job, arena) orelse continue;
-        // The connection ended: closed cleanly by the server after its
-        // head (the reconnection time), else failed (backing off).
+        // The connection ended: closed cleanly by the server after an
+        // event (the reconnection time), else failed or closed with
+        // nothing said (backing off).
         const failed: ?Error = if (got.result) |_| (if (c.open) null else error.BadResponse) else |e| e;
-        const in_ms = if (failed == null) s.retry_ms else s.delay_ms;
-        if (failed != null) s.delay_ms = @min(s.delay_ms *| 2, max_backoff_ms);
+        const backs_off = failed != null or !c.heard;
+        const in_ms = if (backs_off) s.delay_ms else s.retry_ms;
+        if (backs_off) s.delay_ms = @min(s.delay_ms *| 2, max_backoff_ms);
         s.state = .{ .waiting = now_ms + in_ms };
         try out.append(arena, .{ .id = s.id, .kind = .{ .reconnecting = .{ .err = failed, .in_ms = in_ms } } });
     }
@@ -4107,7 +4121,7 @@ test "listen: a 204, a 500 or a 200 of another type closes it for good" {
     }
 }
 
-test "listen: failing to connect backs off, doubling to the most; opening starts it over" {
+test "listen: failing to connect backs off, doubling to the most" {
     var t: TestCase = try .init();
     defer t.deinit();
     var buf: [64]u8 = undefined;
@@ -4126,7 +4140,7 @@ test "listen: failing to connect backs off, doubling to the most; opening starts
     }
 }
 
-test "listen: opening starts the backoff over; a stream's bytes never reach the app's chunks, taken first or not" {
+test "listen: an event starts the backoff over; a stream's bytes never reach the app's chunks, taken first or not" {
     var t: TestCase = try .init();
     defer t.deinit();
     var buf: [64]u8 = undefined;
@@ -4171,6 +4185,70 @@ test "listen: opening starts the backoff over; a stream's bytes never reach the 
     const again = try waitEvents(&t, now, 1);
     try testing.expect(again[0].kind.reconnecting.err != null);
     try testing.expectEqual(1000, again[0].kind.reconnecting.in_ms);
+}
+
+test "review of #803: a frame takes a stream's bytes up to frame_bytes, the rest in later ones" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.listen(.{ .url = t.url(&buf, "/"), .stream = .{ .frame_bytes = 64 } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    const one = "data: 0123456789\n\n"; // 18 bytes
+    var all: [event_stream_head.len + 20 * one.len]u8 = undefined;
+    @memcpy(all[0..event_stream_head.len], event_stream_head);
+    for (0..20) |i| @memcpy(all[event_stream_head.len + i * one.len ..][0..one.len], one);
+    try c.send(&all);
+    var messages: usize = 0;
+    for (0..5000) |_| {
+        var in_call: usize = 0;
+        for (try t.net.takeEvents(t.arena.allocator(), 0)) |e| if (e.kind == .message) {
+            in_call += 1;
+        };
+        // 64 bytes hold at most 4 of them (a partial one completed next).
+        try testing.expect(in_call <= 4);
+        messages += in_call;
+        if (messages == 20) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+}
+
+test "review of #803: the server's retry is held to 500 ms .. max_backoff_ms; a clean close with no event backs off" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.listen(.{ .url = t.url(&buf, "/"), .retry_ms = 1000 }, 0);
+    var now: i64 = 0;
+    // Opened and closed with no event, twice: backing off, doubling.
+    for ([_]u32{ 1000, 2000 }) |want| {
+        {
+            const c = try t.server.accept();
+            defer TestServer.done(c);
+            _ = try c.readRequest();
+            try c.send(event_stream_head);
+            _ = try waitEvents(&t, now, 1);
+        }
+        const lost = try waitEvents(&t, now, 1);
+        try testing.expectEqual(null, lost[0].kind.reconnecting.err);
+        try testing.expectEqual(want, lost[0].kind.reconnecting.in_ms);
+        now += want;
+        _ = t.net.poll(now);
+    }
+    // An event, then a retry too short or too long: held in bounds.
+    inline for (.{ "retry: 1\ndata: x\n\n", "retry: 99999999\ndata: x\n\n" }, .{ min_retry_ms, max_backoff_ms }) |body, want| {
+        {
+            const c = try t.server.accept();
+            defer TestServer.done(c);
+            _ = try c.readRequest();
+            try c.send(event_stream_head ++ body);
+            _ = try waitEvents(&t, now, 2);
+        }
+        const lost = try waitEvents(&t, now, 1);
+        try testing.expectEqual(want, lost[0].kind.reconnecting.in_ms);
+        now += want;
+        _ = t.net.poll(now);
+    }
 }
 
 test "listen: stopping ends it: no more events, nothing reconnects" {
