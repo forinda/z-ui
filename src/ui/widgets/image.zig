@@ -54,7 +54,7 @@ pub fn animation(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.last = f.time_ms;
     const shown = anim.at(@intCast(f.time_ms - st.start.?));
     // Off screen, no frames for it (#882); its clock goes on.
-    if (shown.next_ms) |left| if (common.onScreen(f, rect)) f.redrawIn(left);
+    if (shown.next_ms) |left| if (common.visible(f, rect) != null) f.redrawIn(left);
     if (anim.frames.len == 0) return image(f, rect, .{ .pixels = &.{}, .width = 0, .height = 0 }, opts);
     try image(f, rect, .{ .pixels = anim.frames[shown.index].pixels, .width = anim.width, .height = anim.height }, opts);
 }
@@ -163,6 +163,23 @@ test "#882: an animation off screen asks for no frames, and goes on from its tim
         try animation(&f, @src(), c[0], &anim, .{});
         try testing.expectEqual(c[1], f.redraw_in);
     }
+}
+
+test "#882 review: an animation on screen asks for its frame whatever the node built before it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a0: [1]u32 = .{0xffff0000};
+    var a1: [1]u32 = .{0xff00ff00};
+    var frames = [_]@import("../media/animation.zig").Frame{ .{ .pixels = &a0, .delay_ms = 100 }, .{ .pixels = &a1, .delay_ms = 100 } };
+    const anim: Animation = .{ .width = 1, .height = 1, .frames = &frames, .plays = 1 };
+    var f = try ui.begin(100, 100, 1);
+    // A labelled picture scrolled out of view, then the animation in it.
+    try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 100, .h = 100 } });
+    try image(&f, .{ .x = 0, .y = 500, .w = 10, .h = 10 }, .{ .pixels = &a0, .width = 1, .height = 1 }, .{ .label = "Gone" });
+    try f.draw(.pop_clip);
+    try testing.expect(f.semantics.nodes.items[f.semantics.nodes.items.len - 1].state.clipped);
+    try animation(&f, @src(), .{ .x = 0, .y = 0, .w = 10, .h = 10 }, &anim, .{});
+    try testing.expectEqual(100, f.redraw_in);
 }
 
 test "review of #369: a clock that goes back, past or not past the start, starts the animation over" {
