@@ -156,6 +156,8 @@ pub const Kind = enum {
     // #863: fields and pickers.
     field,
     form_field,
+    form_label,
+    form_errors,
     combobox,
     multi_select,
     dropdown,
@@ -245,7 +247,11 @@ pub const Grid = struct {
 pub const Checked = struct { checked: bool = false };
 
 /// A badge over a button's end (`widgets.badge`): a count, a word, a dot.
-pub const Badged = struct { badge: ?w.Badge = null };
+pub const Badged = struct {
+    badge: ?w.Badge = null,
+    /// What the badge counts, read with it ("3 presses").
+    badge_label: []const u8 = "",
+};
 
 /// A radio group's own: what it chooses, its radios side by side.
 pub const RadioGroup = struct {
@@ -276,6 +282,12 @@ pub const At = struct { at: @import("../time/zone.zig").Instant = .{ .ns = 0 } }
 /// A form field's own (`zui.Form`): the control made for its value's
 /// type, and what that control takes.
 pub const FormField = struct {
+    /// Its label beside it, not above: in the `formLabel` built before
+    /// it (a grid's first column).
+    beside: bool = false,
+    /// While its async check waits: the spinner's name, and a `status`
+    /// node saying it with an ellipsis ("Checking the username…").
+    checking: []const u8 = "",
     hint: []const u8 = "",
     /// Text: a password, many lines; a `bool`: a switch.
     control: FormControl = .auto,
@@ -287,7 +299,9 @@ pub const FormField = struct {
 
 /// The control a form field makes, where its value's type allows more
 /// than one.
-pub const FormControl = enum { auto, password, text_area, @"switch" };
+/// `segmented`: a `usize` or an enum as a segmented control (an
+/// enum's labels its `options`, in its order), not a dropdown.
+pub const FormControl = enum { auto, password, text_area, @"switch", segmented };
 
 /// A dropdown's, a combobox's options.
 pub const Options = struct { options: []const []const u8 = &.{} };
@@ -381,6 +395,7 @@ pub fn Props(comptime k: Kind) type {
         .image => Merge(&.{ Common, w.ImageOptions, Picture }),
         .field => Merge(&.{ Common, w.FieldOptions }),
         .form_field => Merge(&.{ Common, FormField }),
+        .form_label, .form_errors => Common,
         .combobox, .multi_select => Merge(&.{ Common, w.ComboboxOptions }),
         .dropdown => Merge(&.{ Common, w.MenuOptions }),
         .date_field, .calendar => Merge(&.{ Common, w.DateOptions }),
@@ -439,7 +454,8 @@ pub fn Event(comptime k: Kind) type {
         .button, .icon_button => enum { click },
         .checkbox, .@"switch", .segmented, .tabs, .radio_group, .toggle_button, .toggle_group, .slider, .number_field => enum { change },
         .text_field, .search_field, .text_area => enum { change, submit },
-        .form_field, .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
+        .form_field => enum { change, submit },
+        .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
         .split, .expander, .view_stack, .switch_row, .combo_row, .entry_row, .spin_row => enum { change },
         .info_bar => enum { close },
         .list, .tab_bar => enum { change },
@@ -455,7 +471,8 @@ pub fn Event(comptime k: Kind) type {
 
 /// A builder for screens of `App`: `const Ui = zui.builder.Ui(App);`.
 /// `App.Msg` (any type, usually a tagged union) is what `on` sends, to
-/// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets.
+/// `App.update(*App, Msg) void` (or `!void`) after the frame's widgets;
+/// `App.update(*App, *Frame, Msg)` also gets the frame.
 pub fn Ui(comptime App: type) type {
     const has_msg = @hasDecl(App, "Msg");
     if (has_msg and !@hasDecl(App, "update")) @compileError("builder: App.Msg needs App.update(app: *App, msg: App.Msg)");
@@ -471,6 +488,9 @@ pub fn Ui(comptime App: type) type {
         heard: std.ArrayList(@import("../core/action.zig").Action) = .empty,
         /// The field being built: a date field puts its reading in it.
         in_field: ?*w.Field = null,
+        /// The last `formLabel`'s rect: where the next form field with
+        /// `beside` draws its label.
+        beside_label: ?Rect = null,
         /// The first error a call hit.
         failed: ?anyerror = null,
         top: ?*Any = null,
@@ -511,6 +531,8 @@ pub fn Ui(comptime App: type) type {
             move_msg: ?*const fn (Move) Msg = null,
             /// A toolbar's, a menu's, a palette's, a dialog's own.
             items: ?*const anyopaque = null,
+            /// An enum binding's: its choice written back from `index`.
+            write_back: ?*const fn (a: *const Any) void = null,
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -889,7 +911,24 @@ pub fn Ui(comptime App: type) type {
         pub fn radioGroup(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.radio_group) {
             const n = Of(.radio_group).make(ui);
             n.any.labels = ui.kept(labels);
-            n.any.index = ui.ptr(usize, "radio group", bind);
+            const T = @FieldType(App, @tagName(bind));
+            if (comptime @typeInfo(T) == .@"enum") {
+                // An enum: chosen by its fields' order, written back
+                // once the radios are built.
+                const e = ui.ptr(T, "radio group", bind);
+                const slot = ui.f.arena.create(usize) catch return ui.dead(.radio_group);
+                slot.* = enumIndex(T, e.*);
+                n.any.index = slot;
+                n.any.bound = @ptrCast(e);
+                n.any.write_back = struct {
+                    fn back(a: *const Any) void {
+                        const v: *T = @ptrCast(@alignCast(a.bound.?));
+                        inline for (@typeInfo(T).@"enum".field_names, 0..) |name, k| {
+                            if (k == a.index.?.*) v.* = @field(T, name);
+                        }
+                    }
+                }.back;
+            } else n.any.index = ui.ptr(usize, "radio group", bind);
             return n;
         }
 
@@ -1043,6 +1082,48 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// A form field's label in a cell of its own (a grid's first
+        /// column, as wide as the longest): the next form field with
+        /// `.beside` draws it there.
+        pub fn formLabel(ui: *Self, comptime form: Field, comptime path: []const u8, text: []const u8) Of(.form_label) {
+            const n = Of(.form_label).make(ui);
+            n.any.text = text;
+            const G = struct {
+                fn content(u: *Self, a: *Any) anyerror!layout.Content {
+                    const fm = &@field(u.app, @tagName(form));
+                    return w.fieldLabelContent(u.f, a.text, .{ .label_rect = zero_rect, .required = fm.requires(path) });
+                }
+                fn build(u: *Self, _: *Any, r: Rect) anyerror!void {
+                    u.beside_label = r;
+                }
+            };
+            n.any.form = G.build;
+            n.any.form_content = G.content;
+            return n;
+        }
+
+        /// `form`'s error summary (`widgets.formErrors`): every problem,
+        /// each a link to its field.
+        pub fn formErrors(ui: *Self, comptime form: Field) Of(.form_errors) {
+            const n = Of(.form_errors).make(ui);
+            const G = struct {
+                fn content(u: *Self, _: *Any) anyerror!layout.Content {
+                    return w.formErrorsContent(u.f, &@field(u.app, @tagName(form)));
+                }
+                fn build(u: *Self, _: *Any, r: Rect) anyerror!void {
+                    try w.formErrors(u.f, @src(), r, &@field(u.app, @tagName(form)), .{});
+                }
+            };
+            n.any.form = G.build;
+            n.any.form_content = G.content;
+            return n;
+        }
+
+        fn enumIndex(comptime E: type, v: E) usize {
+            inline for (@typeInfo(E).@"enum".field_names, 0..) |n, k| if (v == @field(E, n)) return k;
+            return 0;
+        }
+
         fn FormGlue(comptime F: type, comptime form: Field, comptime path: []const u8, comptime count: usize) type {
             return struct {
                 fn indexes(a: *const Any) Rows(count) {
@@ -1063,32 +1144,58 @@ pub fn Ui(comptime App: type) type {
                     const s = f.scale;
                     const ch = w.controlHeight(f);
                     const T = V();
+                    // Beside its label, in a grid's `fr` column: as wide as
+                    // the column gives, no minimum of its own.
+                    const fit_w: f32 = if (p.beside) 0 else @round(200 * s);
+                    // A check with nothing to say under it: no message line.
+                    if (comptime plain(T)) if (p.hint.len == 0 and !@field(ui.app, @tagName(form)).requires(path))
+                        return w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox);
                     const control: layout.Content = if (T == std.ArrayList(u8))
-                        (if (p.control == .text_area) try w.fixedContent(f, @round(200 * s), 4 * ch) else try w.fixedContent(f, @round(200 * s), ch))
+                        (if (p.control == .text_area) try w.fixedContent(f, fit_w, 4 * ch) else try w.fixedContent(f, fit_w, ch))
                     else if (T == bool)
                         try w.checkContent(f, a.text, if (p.control == .@"switch") .@"switch" else .checkbox)
                     else if (T == ?PlainDate)
                         try w.dateFieldContent(f, .{})
                     else if (T == PlainTime)
                         try w.timeFieldContent(f, .{})
+                    else if ((T == usize or @typeInfo(T) == .@"enum") and p.control == .segmented)
+                        try w.segmentedContent(f, p.options)
                     else if (T == usize)
                         try w.fixedContent(f, @round(200 * s), ch)
                     else
                         try w.fixedContent(f, @round(120 * s), ch);
                     // A check carries its label itself: the field shows none.
-                    return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint });
+                    return F.fieldContent(f, if (T == bool) "" else a.text, control, .{ .hint = p.hint, .label_rect = if (p.beside) zero_rect else null });
+                }
+                /// A `bool` at a plain path (no rows, no nesting): with
+                /// nothing to say under it, a checkbox alone, no field.
+                fn plain(comptime T: type) bool {
+                    return T == bool and std.mem.indexOfAny(u8, path, ".[") == null;
                 }
                 fn build(ui: *Self, a: *Any, r: Rect) anyerror!void {
                     const f = ui.f;
                     const p = Of(.form_field).propsOf(a);
                     const fm = &@field(ui.app, @tagName(form));
                     const T = V();
+                    if (comptime plain(T)) if (p.hint.len == 0 and !fm.requires(path)) {
+                        const from = f.semantics.nodes.items.len;
+                        const v = &@field(fm.values, path);
+                        const changed = if (p.control == .@"switch")
+                            try w.toggle(f, @src(), r, a.text, v, .{ .key = a.path })
+                        else
+                            try w.checkbox(f, @src(), r, a.text, v, .{ .key = a.path });
+                        if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        return;
+                    };
                     const src = @src();
-                    const fld = try fm.field(f, path, indexes(a), r, if (T == bool) "" else a.text, .{ .key = p.key, .hint = p.hint });
+                    const beside: ?Rect = if (p.beside) ui.beside_label orelse zero_rect else null;
+                    if (p.beside) ui.beside_label = null;
+                    const fld = try fm.field(f, path, indexes(a), r, if (T == bool) "" else a.text, .{ .key = p.key, .hint = p.hint, .label_rect = beside });
                     const from = f.semantics.nodes.items.len;
                     const c = fld.control;
                     const key = a.path;
                     var changed = false;
+                    var submitted = false;
                     var act: Act = .any;
                     if (T == std.ArrayList(u8)) {
                         if (p.options.len > 0) {
@@ -1097,8 +1204,10 @@ pub fn Ui(comptime App: type) type {
                             changed = (try w.textArea(f, src, c, fm.gpa, fld.value, .{ .key = key, .label = a.text, .placeholder = p.placeholder, .max_len = p.max_len })).changed;
                             act = .edit;
                         } else {
-                            changed = (try w.textInput(f, src, c, fm.gpa, fld.value, .{ .key = key, .placeholder = p.placeholder, .max_len = p.max_len, .password = p.control == .password, .trailing = if (fld.pending) c.h else 0 })).changed;
+                            const res = try w.textInput(f, src, c, fm.gpa, fld.value, .{ .key = key, .placeholder = p.placeholder, .max_len = p.max_len, .password = p.control == .password, .trailing = if (fld.pending) c.h else 0 });
+                            changed = res.changed;
                             act = .edit;
+                            if (res.submitted) submitted = true;
                         }
                     } else if (T == bool) {
                         changed = if (p.control == .@"switch")
@@ -1108,9 +1217,20 @@ pub fn Ui(comptime App: type) type {
                         act = .activate;
                     } else if (T == f64) {
                         changed = try w.numberField(f, src, c, fld.value, .{ .key = key, .label = a.text });
-                    } else if (T == usize) {
+                    } else if (T == usize or @typeInfo(T) == .@"enum") {
                         if (p.options.len == 0) return error.DropdownWithoutOptions;
-                        changed = try w.dropdown(f, src, c, p.options, fld.value, .{ .key = key, .label = a.text });
+                        // An enum by its fields' order, not their values.
+                        var i: usize = if (T == usize) fld.value.* else enumIndex(T, fld.value.*);
+                        changed = if (p.control == .segmented)
+                            try w.segmented(f, src, c, p.options, &i, .{ .key = key, .label = a.text })
+                        else
+                            try w.dropdown(f, src, c, p.options, &i, .{ .key = key, .label = a.text });
+                        act = .choose;
+                        if (T == usize) {
+                            fld.value.* = i;
+                        } else inline for (@typeInfo(T).@"enum".field_names, 0..) |n, k| {
+                            if (k == i) fld.value.* = @field(T, n);
+                        }
                     } else if (T == ?PlainDate) {
                         var inner = fld.field;
                         changed = (try w.dateField(f, src, c, fld.value, .{ .key = key, .label = a.text, .field = &inner })).changed;
@@ -1127,9 +1247,13 @@ pub fn Ui(comptime App: type) type {
                     try fm.endField(f, fld);
                     if (fld.pending) {
                         const in = @round(c.h / 4);
-                        try w.spinner(f, .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in }, .{ .label = "Checking" });
+                        const at: Rect = .{ .x = c.x + c.w - c.h + in, .y = c.y + in, .w = c.h - 2 * in, .h = c.h - 2 * in };
+                        try w.spinner(f, at, .{ .label = if (p.checking.len > 0) p.checking else "Checking" });
+                        // Said as it appears (a busy button alone isn't).
+                        try f.describe(.{ .role = .status, .label = try std.fmt.allocPrint(f.arena, "{s}…", .{if (p.checking.len > 0) p.checking else "Checking"}), .bounds = at });
                     }
                     if (changed) try ui.send(a.msgs[0], eventAt(f, from, act));
+                    if (submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
                 }
             };
         }
@@ -1557,7 +1681,7 @@ pub fn Ui(comptime App: type) type {
                             st.cross_align = .stretch;
                             st.padding = .{ .top = m.top, .bottom = m.bottom };
                         },
-                        .form_field => st.content = try a.form_content.?(ui, a),
+                        .form_field, .form_label, .form_errors => st.content = try a.form_content.?(ui, a),
                         .scroll, .panel => st.content = try ui.measured(a, 0),
                         .split => {
                             if (a.kids.items.len != 2) return error.SplitWithoutTwoPanes;
@@ -1804,7 +1928,7 @@ pub fn Ui(comptime App: type) type {
                             const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
                             // An icon alone: its name as a tooltip too.
                             if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
-                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{});
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label });
                             if (clicked) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .checkbox, .@"switch" => {
@@ -1856,7 +1980,7 @@ pub fn Ui(comptime App: type) type {
                         .radio_group => {
                             const gid = f.id(@src(), a.path);
                             const from = f.semantics.nodes.items.len;
-                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = if (p.horizontal) .horizontal else .vertical });
+                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = .both });
                             const ch = w.controlHeight(f);
                             const gap = @round(f.theme.spacing.md * f.scale);
                             var x = r.x;
@@ -1868,6 +1992,7 @@ pub fn Ui(comptime App: type) type {
                                 if (try w.radio(f, @src(), at, t, a.index.?, i, .{ .key = a.path +% i, .style = p.style, .disabled = p.disabled })) changed = true;
                             }
                             f.endFocusGroup();
+                            if (a.write_back) |back| back(a);
                             if (changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
                         },
                         .toggle_button => {
@@ -1877,7 +2002,7 @@ pub fn Ui(comptime App: type) type {
                             const from = f.semantics.nodes.items.len;
                             const changed = try w.toggleButton(f, src, r, a.text, &v, optsOf(w.ToggleOptions, p, a.path));
                             if (a.flag) |b| b.* = v;
-                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .on_accent = v });
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .label = p.badge_label, .on_accent = v });
                             if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .toggle_group => {
@@ -1933,7 +2058,7 @@ pub fn Ui(comptime App: type) type {
                             try ui.build(l, a.kids.items[0]);
                             try fld.end();
                         },
-                        .form_field => try a.form.?(ui, a, r),
+                        .form_field, .form_label, .form_errors => try a.form.?(ui, a, r),
                         .scroll => {
                             const bar = @round(8 * f.scale);
                             const sid = f.id(@src(), a.path);
@@ -2229,14 +2354,19 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
                 return a.at < b.at;
             }
         }.lt);
-        const R = @typeInfo(@TypeOf(App.update)).@"fn".return_type.?;
+        const U = @typeInfo(@TypeOf(App.update)).@"fn";
+        const R = U.return_type.?;
         for (ui.sent.items) |m| {
-            if (@typeInfo(R) == .error_union) try App.update(app, m.msg) else App.update(app, m.msg);
+            // `update(app, f, msg)`: the frame too, for what acts on it
+            // (a form's `next` and `submit`, focus, the clipboard).
+            const r = if (comptime U.param_types.len == 3) App.update(app, f, m.msg) else App.update(app, m.msg);
+            if (@typeInfo(R) == .error_union) try r;
         }
     }
 }
 
 const root_path: u64 = 0x7a75692d62756c64; // "zui-buld"
+const zero_rect: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 
 /// A child's path: its parent's and its key, else its kind and its
 /// place among its parent's children of that kind.
@@ -3578,4 +3708,79 @@ test "builder #866 review: a menu's items given as a literal of runtime values o
         }
     }{});
     try testing.expectEqualStrings("open ", app.names.items);
+}
+
+/// #868: an update taking the frame.
+const WithFrame = struct {
+    serial: u64 = 0,
+    pub const Msg = enum { go };
+    pub fn update(app: *WithFrame, f: *Frame, _: Msg) void {
+        app.serial = f.serial;
+    }
+    fn screen(_: *const WithFrame, ui: *Ui(WithFrame)) void {
+        _ = ui.root().mount(.{ui.button("Go").on(.click, .go)});
+    }
+    fn build(app: *WithFrame, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "builder #868: update(app, f, msg) gets the frame its message came in" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: WithFrame = .{};
+    var win: Headless = try .open(testing.allocator, 200, 100, 1);
+    try t.ui.run(testing.io, &win, &app, WithFrame.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 200, 100, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .button, "Go")).bounds);
+    try t.ui.run(testing.io, &win2, &app, WithFrame.build);
+    try testing.expect(app.serial != 0);
+}
+
+/// #868: a radio group bound to an enum.
+const Sized = struct {
+    size: enum { small, medium, large } = .small,
+    fn screen(_: *const Sized, ui: *Ui(Sized)) void {
+        _ = ui.root().mount(.{ui.radioGroup(&.{ "Small", "Medium", "Large" }, .size).set(.label, "Size")});
+    }
+    fn build(app: *Sized, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+test "builder #868: a radio group bound to an enum chooses by the enum's order" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Sized = .{};
+    var win: Headless = try .open(testing.allocator, 300, 200, 1);
+    try t.ui.run(testing.io, &win, &app, Sized.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Large")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Sized.build);
+    try testing.expectEqual(.large, app.size);
+}
+
+test "builder #868 review: Right moves a radio group to the next radio, whatever its layout" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Sized = .{};
+    var win: Headless = try .open(testing.allocator, 300, 200, 1);
+    try t.ui.run(testing.io, &win, &app, Sized.build);
+    win.close();
+    var win2: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win2.close();
+    clickOn(&win2, (try nodeIn(t.ui.semantics, .radio, "Small")).bounds);
+    try t.ui.run(testing.io, &win2, &app, Sized.build);
+    var win3: Headless = try .open(testing.allocator, 300, 200, 1);
+    defer win3.close();
+    win3.inject(.{ .key = .{ .sym = .right, .code = 0, .pressed = true } });
+    try t.ui.run(testing.io, &win3, &app, Sized.build);
+    try testing.expectEqual(.medium, app.size);
 }
