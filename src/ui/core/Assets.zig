@@ -6,7 +6,8 @@
 //! file (`addFile`); both are decoded off the frame thread on `run`'s
 //! `Io`, as `Net`'s requests run, and land in a later frame. No frame
 //! waits on disk: a file is opened non-blocking and only a regular file
-//! is read (`files.read`), its size checked against the budget.
+//! is read (`files.read`; off Linux looked at, then read), its size
+//! checked against the budget.
 //!
 //! Kept within `budget` bytes, decoded sizes counted: past it, the least
 //! recently drawn not drawn this frame are dropped, and loaded again
@@ -229,14 +230,17 @@ pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
 fn recheck(a: *Assets, e: *Entry, now_ms: u64) void {
     if (e.checked_ms) |t| if (now_ms -| t < a.recheck_ms) return;
     e.checked_ms = now_ms;
-    const now = stampOf(e.source.path);
+    const now = a.stampOf(e.source.path);
     if (std.meta.eql(now, e.stamp)) return;
     a.start(e) catch {};
 }
 
 /// The file's size and mtime; null when it can't be looked at.
-fn stampOf(path: [:0]const u8) ?Stamp {
-    if (builtin.os.tag != .linux) return null;
+fn stampOf(a: *Assets, path: [:0]const u8) ?Stamp {
+    if (builtin.os.tag != .linux) {
+        const st = std.Io.Dir.cwd().statFile(a.fileIo(), path, .{}) catch return null;
+        return .{ .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
     const linux = std.os.linux;
     var st: linux.Statx = undefined;
     if (linux.errno(linux.statx(linux.AT.FDCWD, path, 0, .{ .SIZE = true, .MTIME = true }, &st)) != .SUCCESS) return null;
@@ -280,9 +284,9 @@ fn work(a: *Assets, j: *Job) void {
     const result: Error!Media = switch (j.source) {
         .bytes => |b| load.load(a.gpa, b, a.opts),
         .path => |p| blk: {
-            j.stamp = stampOf(p);
+            j.stamp = a.stampOf(p);
             const max: usize = @intCast(@min(a.opts.max_bytes, std.math.maxInt(usize) - 1));
-            const bytes = (files.read(a.gpa, p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
+            const bytes = (a.readFile(p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
             defer a.gpa.free(bytes);
             j.read_len = bytes.len;
             if (bytes.len > max) break :blk error.TooLarge;
@@ -297,6 +301,30 @@ fn work(a: *Assets, j: *Job) void {
     j.result = result;
     j.done = true;
     if (a.io) |io| j.finished.set(io);
+}
+
+/// A regular file's bytes, at most `max` (null: missing, not a regular
+/// file, unreadable). On Linux opened without blocking (a FIFO never
+/// waits); elsewhere looked at first, then read.
+// ponytail: off Linux a file swapped for a FIFO between the look and
+// the read blocks this job's thread (never the frame's, given an `io`).
+fn readFile(a: *Assets, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    if (builtin.os.tag == .linux) return files.read(a.gpa, path, max);
+    const io = a.fileIo();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a.gpa, .limited(max)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Past `max`: the caller's check refuses it, as files.read's.
+        error.StreamTooLong => try a.gpa.alloc(u8, max),
+        else => null,
+    };
+}
+
+/// What file calls block on off Linux: the jobs' `io`, else (decoded as
+/// asked) a single-threaded one.
+fn fileIo(a: *Assets) Io {
+    return a.io orelse std.Io.Threaded.global_single_threaded.io();
 }
 
 /// Takes the jobs that landed into their assets, keeping within the
