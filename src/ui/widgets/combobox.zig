@@ -309,7 +309,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
             st.active = null;
         } else try b.open(null);
         f.focus(typed.id);
-    } else if (b.field_pressed and !was_open and !opts.disabled) {
+    } else if (b.field_pressed and !was_open and !st.open and !opts.disabled) { // not opened by typing this frame
         try b.open(null);
         if (picked != null) f.focus(typed.id);
     }
@@ -1355,6 +1355,20 @@ test "#845: opened without typing, by Alt+Down, Down, a press or the arrow, ever
         try testing.expectEqualStrings("ghana", x.text.items);
         try testing.expect(!x.r.changed);
     }
+}
+
+test "#845 review: a press and typing in one frame list what the typing matches" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.focusField(); // focused, the list closed
+    t_ui.click(&x.t.ui, at_rect.x + 20, at_rect.y + 10);
+    t_ui.typeText(&x.t.ui, "gha");
+    try x.frame();
+    var buf: [16][]const u8 = undefined;
+    const shown = x.rows(&buf);
+    try testing.expectEqual(1, shown.len);
+    try testing.expectEqualStrings("Ghana", shown[0]);
 }
 
 test "#845: a long list opens scrolled to the option the text names" {
