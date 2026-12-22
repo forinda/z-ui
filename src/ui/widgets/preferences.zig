@@ -90,6 +90,12 @@ pub const row_height = 50;
 pub const GroupOptions = struct {
     /// Tells apart groups built by the same call (in a loop).
     key: u64 = 0,
+    /// `card`: the rows in one rounded box (libadwaita's boxed list);
+    /// `flat`: no fill or border round them, only the lines between,
+    /// as GNOME Settings' newer pages lay them out (#844).
+    style: Style = .card,
+
+    pub const Style = enum { card, flat };
 };
 
 /// How a row is built. Fields some kinds don't use say which use them.
@@ -171,6 +177,8 @@ pub const Group = struct {
     /// sized by `end`).
     node: usize,
     box: usize,
+    /// `GroupOptions.style` `flat`: no box (#844).
+    flat: bool = false,
     /// The last row's hover fill, rounded at the bottom by `end`.
     last_fill: ?usize = null,
     /// Between `beginExpanderRow` and its `end`.
@@ -406,7 +414,7 @@ pub const Group = struct {
         const f = g.f;
         const c = f.theme.colors;
         const radius = f.theme.radii.lg * f.scale;
-        if (g.rows > 0) {
+        if (g.rows > 0 and !g.flat) {
             const box: Rect = .{ .x = g.rect.x, .y = g.top, .w = g.rect.w, .h = g.y - g.top };
             f.list.commands.items[g.box] = .{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } };
             if (g.last_fill) |k| {
@@ -443,7 +451,7 @@ pub const Group = struct {
             if (hover > 0) {
                 const r = f.theme.radii.lg * s;
                 g.last_fill = f.list.commands.items.len;
-                try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control_hover.fade(hover), .radius = if (first) .{ .top_left = r, .top_right = r } else .{} } });
+                try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control_hover.fade(hover), .radius = if (first and !g.flat) .{ .top_left = r, .top_right = r } else .{} } });
             }
         }
         if (!first) try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = edge(f) }, .color = c.border } });
@@ -607,9 +615,9 @@ pub fn beginPreferencesGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocat
     const top = rect.y + title_h + desc_h + gap;
     // The box goes under the rows; its size is known at `end`.
     const box = f.list.commands.items.len;
-    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
+    if (opts.style == .card) try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
     try f.pushId(id);
-    return .{ .f = f, .id = id, .rect = rect, .top = top, .y = top, .node = node, .box = box };
+    return .{ .f = f, .id = id, .rect = rect, .top = top, .y = top, .node = node, .box = box, .flat = opts.style == .flat };
 }
 
 /// A group's size for layout (`layout.Content`): its header over `rows`
@@ -1348,5 +1356,44 @@ test "golden (#751): a combobox row, its list open, dark, light and both high co
             defer testing.allocator.free(b.pixels);
             try golden.expectMatches(b, name);
         }
+    }
+}
+
+test "#844: a flat group draws no card: no fill or border round its rows; its lines, hover fill (square) and title stay" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var on = false;
+    for (0..2) |_| {
+        t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 60 } }); // over the first row
+        var f = try t.frame(400, 300, 1);
+        var g = try beginPreferencesGroup(&f, @src(), .{ .x = 10, .y = 10, .w = 380, .h = 0 }, "Editor", "", .{ .style = .flat });
+        _ = try g.switchRow(@src(), "Word wrap", &on, .{});
+        _ = try g.switchRow(@src(), "Line numbers", &on, .{});
+        const h = try g.end();
+        const top = g.top;
+        var borders: usize = 0;
+        var surface: usize = 0;
+        var lines: usize = 0;
+        var rounded_hover = false;
+        for (f.list.commands.items) |c| switch (c) {
+            .border => |b| if (b.bounds.y == top and b.bounds.w == 380) {
+                borders += 1;
+            },
+            .rect => |r| {
+                if (std.meta.eql(r.color, f.theme.colors.surface) and r.bounds.y == top) surface += 1;
+                if (r.bounds.h == edge(&f) and r.bounds.w == 380) lines += 1;
+                if (r.radius.top_left > 0 and r.bounds.y == top) rounded_hover = true;
+            },
+            else => {},
+        };
+        try testing.expectEqual(0, borders);
+        try testing.expectEqual(0, surface);
+        try testing.expectEqual(1, lines); // between the two rows
+        try testing.expect(!rounded_hover);
+        try testing.expectEqual(top - 10 + 2 * row_height, h);
+        try testing.expect(f.semantics.nodes.items.len > 0 and f.semantics.nodes.items[0].role == .group);
+        try f.end();
     }
 }
