@@ -192,12 +192,11 @@ fn scrolled(f: *Ui.Frame, st: *State, page: Page, view: Rect, top: bool, about: 
         .legal => try legalPage(f, at, about, opts),
         .notes => try textSection(f, at, if (about.version.len > 0) try std.fmt.allocPrint(f.arena, "Version {s}", .{about.version}) else "What's New", about.release_notes),
     };
-    try sc.end(f);
-    // What's scrolled out takes no pointer: input isn't clipped with
-    // drawing. It stays a Tab stop, and a control the focus comes to
-    // (Tab, Shift+Tab, Back) is scrolled into view, from the next frame.
+    // A control the focus comes to (Tab, Shift+Tab, Back) is scrolled
+    // into view, from the next frame: read before `end` cuts what's
+    // scrolled out (it stays a Tab stop, taking no pointer).
     if (f.input) |inp| {
-        for (inp.next.items[@min(regions, inp.next.items.len)..]) |*r| {
+        for (inp.next.items[@min(regions, inp.next.items.len)..]) |r| {
             if (top and r.id == inp.focused and r.id != st.focused) {
                 const up: f64 = r.rect.y - view.y;
                 const below: f64 = r.rect.y + r.rect.h - (view.y + view.h);
@@ -207,10 +206,10 @@ fn scrolled(f: *Ui.Frame, st: *State, page: Page, view: Rect, top: bool, about: 
                     f.redraw = true;
                 }
             }
-            r.rect = cut(r.rect, view);
         }
         if (top) st.focused = inp.focused;
     }
+    try sc.end(f);
     try sc.bars(f, sid, bounds, f.theme.scrollbar());
 }
 
@@ -334,13 +333,6 @@ fn textSection(f: *Ui.Frame, at: Rect, heading: []const u8, text: []const u8) !f
 fn lineHeight(f: *const Ui.Frame, size: f32) f32 {
     if (f.faces.len == 0) return @ceil(size * f.scale * 1.25);
     return @ceil(measure.lineMetrics(f.faces[0].font, size * f.scale).height);
-}
-
-/// `r` cut to `to`; empty (0 wide or high) when they don't meet.
-fn cut(r: Rect, to: Rect) Rect {
-    const x = @max(r.x, to.x);
-    const y = @max(r.y, to.y);
-    return .{ .x = x, .y = y, .w = @max(0, @min(r.x + r.w, to.x + to.w) - x), .h = @max(0, @min(r.y + r.h, to.y + to.h) - y) };
 }
 
 const testing = std.testing;

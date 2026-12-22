@@ -2073,14 +2073,9 @@ pub fn Ui(comptime App: type) type {
                             const content_h = try f.state(f32, .of(sid, @src(), 0));
                             const bounds: Scroll.Bounds = .{ .hit = r, .view = r, .content_w = r.w, .content_h = content_h.*, .step = 3 * w.controlHeight(f), .bar = bar };
                             try sc.update(f, sid, bounds);
-                            const regions = if (f.input) |inp| inp.next.items.len else 0;
                             try sc.begin(f, r);
                             content_h.* = try ui.buildRoom(a, a.kids.items, .{ .x = r.x, .y = r.y - @as(f32, @floatCast(sc.y)), .w = @max(0, r.w - bar), .h = 0 }, true);
                             try sc.end(f);
-                            // What's scrolled out takes no pointer: input isn't clipped with drawing.
-                            if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*reg| {
-                                reg.rect = cutTo(reg.rect, r);
-                            };
                             try sc.bars(f, sid, bounds, f.theme.scrollbar());
                         },
                         .panel => {
@@ -2456,15 +2451,6 @@ fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
 
 fn infoSrc() std.builtin.SourceLocation {
     return @src();
-}
-
-/// `r` cut to `clip` (empty where they don't meet).
-fn cutTo(r: Rect, clip: Rect) Rect {
-    const x0 = @max(r.x, clip.x);
-    const y0 = @max(r.y, clip.y);
-    const x1 = @min(r.x + r.w, clip.x + clip.w);
-    const y1 = @min(r.y + r.h, clip.y + clip.h);
-    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
 }
 
 /// Where a badge goes over a button: inside its end by a small step.

@@ -197,6 +197,11 @@ pub const Node = struct {
     /// is drawn over one of a lower; 0 is the base. Within a layer, later
     /// nodes are drawn over earlier ones.
     layer: u32 = 0,
+    /// #831: the part of `bounds` a scroll view shows (empty when it's
+    /// scrolled wholly out); null when no scroll view cuts it. Bounds
+    /// stay whole, as GTK reports a widget's allocation; a screen
+    /// reader's hit test looks only here.
+    shown: ?Rect = null,
     /// The numbers behind `value` for a widget holding a value in a range
     /// (slider, progress bar, number field, scrollbar); null for others.
     range: ?Range = null,
