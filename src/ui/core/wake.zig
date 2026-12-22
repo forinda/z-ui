@@ -25,6 +25,8 @@ const linux = std.os.linux;
 const Waker = @This();
 
 requested: std.atomic.Value(bool) = .init(false),
+/// Background jobs under way (`begin`, `done`).
+pending: std.atomic.Value(u32) = .init(0),
 /// Readable while a wake is pending (Linux); -1 elsewhere or when the
 /// eventfd couldn't be made.
 fd: i32 = -1,
@@ -73,6 +75,31 @@ pub fn take(w: *Waker) bool {
     return w.requested.swap(false, .acq_rel);
 }
 
+/// A background job starts (a widget's own, on `Frame.io`): `busy` and
+/// `settle` count it until `done`. Any thread.
+pub fn begin(w: *Waker) void {
+    _ = w.pending.fetchAdd(1, .acq_rel);
+}
+
+/// A job ended; it wakes the loop when `wake` (one that ran out of
+/// memory doesn't, so it doesn't ask frame after frame). Any thread.
+pub fn done(w: *Waker, wake_loop: bool) void {
+    // Woken first: a settle that sees no job sees its wake.
+    if (wake_loop) w.wake();
+    _ = w.pending.fetchSub(1, .acq_rel);
+}
+
+/// Whether jobs are under way.
+pub fn busy(w: *const Waker) bool {
+    return w.pending.load(.acquire) > 0;
+}
+
+/// Waits until no job is under way (a headless window's stepped clock:
+/// what started lands in its turn). Loop thread.
+pub fn settle(w: *Waker, io: std.Io) void {
+    while (w.busy()) io.sleep(.fromMilliseconds(1), .awake) catch return;
+}
+
 const testing = std.testing;
 
 fn readable(fd: i32, timeout_ms: i32) bool {
@@ -109,4 +136,27 @@ test "a wake split by a take (flag taken, fd written after) leaves nothing reada
     // every wait returns at once (a busy loop).
     _ = w.take();
     try testing.expect(!readable(w.fd, 0));
+}
+
+test "#741: begin and done count background jobs; settle returns once the last is done; done wakes" {
+    var w: Waker = .init();
+    defer w.deinit();
+    try testing.expect(!w.busy());
+    w.begin();
+    w.begin();
+    try testing.expect(w.busy());
+    const Job = struct {
+        fn run(wk: *Waker, io: std.Io) void {
+            io.sleep(.fromMilliseconds(20), .awake) catch {};
+            wk.done(true);
+        }
+    };
+    var g: std.Io.Group = .init;
+    try g.concurrent(testing.io, Job.run, .{ &w, testing.io });
+    w.done(false); // ran out of memory: no wake
+    try testing.expect(!w.take());
+    w.settle(testing.io);
+    try testing.expect(!w.busy());
+    try testing.expect(w.take());
+    g.await(testing.io) catch {};
 }

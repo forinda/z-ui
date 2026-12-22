@@ -97,6 +97,20 @@ pub const Document = struct {
     opts: Options,
     /// Bytes `deinit` frees with `gpa`, if the document was given them.
     owned: ?[]const u8 = null,
+    /// Readers on other threads (`spawn`): its lock and their group.
+    sync: *Sync,
+
+    /// The document's caches (fonts, forms, images) are shared by every
+    /// page read: once a task reads it, reads take this lock in turn.
+    // ponytail: one lock a document: a page read on the frame's thread
+    // (a builder picture of the same document, a reload freeing it)
+    // waits for one a task is reading. Reads that share no caches would
+    // run side by side.
+    const Sync = struct {
+        mutex: std.Io.Mutex = .init,
+        group: std.Io.Group = .init,
+        io: ?std.Io = null,
+    };
 
     /// Opens the document in `bytes`.
     pub fn open(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
@@ -111,14 +125,27 @@ pub const Document = struct {
         file.* = try File.open(a, bytes, opts.file);
         const cache = try a.create(content.Cache);
         cache.* = .{};
-        return .{ .gpa = gpa, .arena = arena, .file = file, .cache = cache, .pages = try file.pages(), .opts = opts };
+        const sync = try a.create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = file, .cache = cache, .pages = try file.pages(), .opts = opts, .sync = sync };
     }
 
     /// Frees the document (and the pages' fonts, which it keeps).
+    /// Waits for its tasks first (`spawn`).
     pub fn deinit(d: *Document) void {
+        if (d.sync.io) |io| d.sync.group.await(io) catch {};
         if (d.owned) |b| d.gpa.free(b);
         d.arena.deinit();
         d.gpa.destroy(d.arena);
+    }
+
+    /// Runs `func(args)` on `io` in the document's own group: `deinit`
+    /// waits for it. From then on `page` takes the document's lock, so
+    /// readers on several threads take turns.
+    /// Every task on the same `io`.
+    pub fn spawn(d: *Document, io: std.Io, comptime func: anytype, args: anytype) error{ConcurrencyUnavailable}!void {
+        d.sync.io = io;
+        try d.sync.group.concurrent(io, func, args);
     }
 
     /// How many pages it has.
@@ -142,6 +169,8 @@ pub const Document = struct {
     /// `gpa` (freed by `Page.deinit`).
     pub fn page(d: *Document, gpa: std.mem.Allocator, i: usize) Error!Page {
         if (i >= d.pages.len) return error.NoSuchPage;
+        if (d.sync.io) |io| d.sync.mutex.lockUncancelable(io);
+        defer if (d.sync.io) |io| d.sync.mutex.unlock(io);
         const pg = d.pages[i];
         var p: Page = .{ .arena = .init(gpa), .shown = shownOf(pg) };
         errdefer p.arena.deinit();
@@ -811,4 +840,57 @@ test "review of #369: text is read in the order a turned page shows it" {
     const t = try p.text(testing.allocator);
     defer testing.allocator.free(t);
     try testing.expectEqualStrings("Top\nBottom", t);
+}
+
+fn helloDoc(a: std.mem.Allocator) !Document {
+    return testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 50 100 Td (Next) Tj ET BT /F1 10 Tf 100 200 Td (World) Tj -60 0 Td (Hello) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    });
+}
+
+const Reader = struct {
+    fn run(d: *Document, out: *[2]u8, k: usize, done: *std.atomic.Value(u32)) void {
+        defer _ = done.fetchAdd(1, .release);
+        // Late, so `deinit` comes first (and, for many, at once).
+        testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+        for (0..8) |r| {
+            var p = d.page(testing.allocator, (k + r) % 2) catch return;
+            defer p.deinit();
+            out[0] = @intCast(p.spans.len);
+        }
+        out[1] = 1;
+    }
+};
+
+// Racy by nature: without the lock the document's caches are written by
+// several tasks at once, which Debug's safety checks catch in some runs.
+test "#741: pages of one document read on several tasks at once give what one reader gives" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d = try helloDoc(arena.allocator());
+    defer d.deinit();
+    var outs: [32][2]u8 = @splat(.{ 0, 0 });
+    var done: std.atomic.Value(u32) = .init(0);
+    for (&outs, 0..) |*o, k| try d.spawn(testing.io, Reader.run, .{ &d, o, k, &done });
+    var p = try d.page(testing.allocator, 0); // and one on this thread
+    p.deinit();
+    while (done.load(.acquire) < outs.len) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    for (outs) |o| try testing.expectEqual([2]u8{ 3, 1 }, o);
+}
+
+test "#741: deinit waits for a read in flight" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d = try helloDoc(arena.allocator());
+    var out: [2]u8 = .{ 0, 0 };
+    var done: std.atomic.Value(u32) = .init(0);
+    try d.spawn(testing.io, Reader.run, .{ &d, &out, 0, &done });
+    d.deinit();
+    try testing.expectEqual(1, done.load(.acquire));
+    try testing.expectEqual(1, out[1]);
 }

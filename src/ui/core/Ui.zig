@@ -281,6 +281,8 @@ a11y_others: bool = false,
 value_request: ?ValueRequest = null,
 /// Wakes `run` from other threads (`wake`).
 waker: Waker,
+/// `run`'s Io while it runs (`Frame.io`).
+running_io: ?std.Io = null,
 /// HTTP requests from frames (`Frame.fetch`), run off the frame thread
 /// on `run`'s `Io` (set when null); answers in `Frame.fetched`. Their
 /// timeouts count on the frame clock. `deinit` ends those in flight.
@@ -832,6 +834,12 @@ pub const Frame = struct {
     /// 1 for the first): tells a frame from the next one built, for
     /// state an app keeps per frame (a form's fields built).
     serial: u64 = 0,
+    /// `run`'s Io, for a widget's own work off the frame's thread (a
+    /// PDF view's pages); null outside `run`: do it on the frame's thread.
+    io: ?std.Io = null,
+    /// Wakes the loop when that work is done (`Waker.begin`, `done`);
+    /// null with `io`.
+    waker: ?*Waker = null,
     /// What the frame draws. While a layer is being built (`pushLayer`),
     /// that layer's commands; after `end`, the base and every layer.
     list: DrawList = .{},
@@ -2880,6 +2888,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const run_assets = ui.assets.io == null;
     if (run_assets) ui.assets.io = io;
     ui.assets.waker = &ui.waker;
+    ui.running_io = io;
+    defer ui.running_io = null;
     defer {
         if (run_sign_in) ui.sign_in.release(&ui.net); // its requests through `net`: first
         if (run_net) ui.net.release();
@@ -2924,6 +2934,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (!ui.retireMain(window)) return;
         }
         try ui.openQueued(window);
+        // A stepped clock (headless) waits for widgets' jobs (a PDF
+        // view's pages): what started lands in this turn.
+        if (!@hasField(W, "wake_fd")) ui.waker.settle(io);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
         // The app's timers came due, its fds are ready or a worker
         // posted: the next frame hears them.
@@ -3141,7 +3154,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // or no eventfd could be made) looks again soon while requests
             // run, or an answer came after this turn looked.
             const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
-            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy() or ui.waker.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -4073,6 +4086,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     return .{
         .arena = arena,
         .serial = ui.frames_begun,
+        .io = ui.running_io,
+        .waker = if (ui.running_io != null) &ui.waker else null,
         .width = width,
         .height = height,
         .scale = scale * ui.zoomNow(),
