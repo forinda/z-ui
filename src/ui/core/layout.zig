@@ -74,9 +74,9 @@
 // covers two-dimensional layouts). Lines don't spread over the free
 // cross space (align-content): add a field when a layout needs it.
 // ponytail: grid cells are placed only where they say: no auto-placement
-// and no implicit tracks; a cell past the last track goes on it. Add a
-// row-major cursor (CSS's sparse auto-placement) when forms of many rows
-// want to skip numbering them.
+// and no implicit tracks; a cell past the last track goes on it.
+// `zui.builder` places its grids' children itself (builder/grid.zig,
+// CSS's sparse auto-placement) and adds the rows they need.
 
 const std = @import("std");
 const Rect = @import("../render/DrawList.zig").Rect;

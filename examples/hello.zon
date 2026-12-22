@@ -1,0 +1,7 @@
+// hello's screen as a file (#850), the nodes `App.screen` builds as a
+// chain: what a design tool reads and writes. The text follows the
+// count, which a file can't say: a slot, `App.text`.
+.{ .column = .{ .padding = .xl, .gap = .xl, .children = .{
+    .{ .slot = .text },
+    .{ .button = .{ .text = "Click me", .kind = .primary, .on_click = .clicked } },
+} } }

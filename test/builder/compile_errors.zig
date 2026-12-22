@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+
+//! The builder's compile-time checks (#848): each case (the build
+//! option `case`, set by build.zig) is a screen that must not compile,
+//! and build.zig checks the error says why.
+
+const std = @import("std");
+const zui = @import("zui");
+const case = @import("case").name;
+const zb = zui.builder;
+
+const App = struct {
+    gpa: std.mem.Allocator,
+    on: bool = false,
+    count: u32 = 0,
+    text: std.ArrayList(u8) = .empty,
+    pub const Msg = enum { go };
+    pub fn update(_: *App, _: Msg) void {}
+};
+
+const Slotted = struct {
+    on: bool = false,
+    pub const Slot = enum { list };
+};
+
+const NoGpa = struct {
+    text: std.ArrayList(u8) = .empty,
+};
+
+const NoUpdate = struct {
+    pub const Msg = enum { go };
+};
+
+fn is(comptime name: []const u8) bool {
+    return comptime std.mem.eql(u8, case, name);
+}
+
+fn screen(_: *const App, ui: *zb.Ui(App)) void {
+    if (comptime is("unknown_prop")) _ = ui.label("x").set(.kind, .primary);
+    if (comptime is("wrong_type")) _ = ui.row().set(.gap, true);
+    if (comptime is("no_event")) _ = ui.label("x").on(.click, .go);
+    if (comptime is("bad_msg")) _ = ui.button("x").on(.click, .nope);
+    if (comptime is("bad_bind_name")) _ = ui.checkbox("x", .nope);
+    if (comptime is("bad_bind_type")) _ = ui.checkbox("x", .count);
+    if (comptime is("mount_non_node")) _ = ui.row().mount(.{3});
+    if (comptime is("leaf_mount")) _ = ui.label("x").mount(.{});
+    if (comptime is("slider_bind_type")) _ = ui.slider("x", .count);
+    if (comptime is("toggle_group_bind_type")) _ = ui.toggleGroup(&.{"x"}, .count);
+    if (comptime is("radio_no_bind")) _ = ui.radioGroup(&.{"x"}, .on);
+    if (comptime is("form_field_not_form")) _ = ui.formField(.count, "x", .{}, "x");
+    if (comptime is("date_bind_type")) _ = ui.dateField("x", .on);
+    if (comptime is("actions_without_msg")) ui.actions(&.{});
+    if (comptime is("index_on_button")) _ = ui.button("x").onIndex(.go);
+}
+
+fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
+    if (comptime is("no_gpa")) _ = ui.textField("x", .text);
+    if (comptime is("search_no_gpa")) _ = ui.searchField("x", .text);
+}
+
+test {
+    _ = &screen;
+    _ = &noGpa;
+    if (comptime is("msg_without_update")) _ = zb.Ui(NoUpdate);
+    if (comptime is("zon_unknown_kind")) _ = @as(zb.Screen(App), @import("zon/unknown_kind.zon"));
+    if (comptime is("zon_unknown_prop")) _ = @as(zb.Screen(App), @import("zon/unknown_prop.zon"));
+    if (comptime is("zon_missing_msg")) _ = @as(zb.Screen(App), @import("zon/missing_msg.zon"));
+    if (comptime is("zon_bad_bind")) _ = @as(zb.Screen(App), @import("zon/bad_bind.zon"));
+    if (comptime is("zon_unfilled_slot")) {
+        var f: zui.Ui.Frame = undefined;
+        var app: Slotted = .{};
+        zb.show(&f, &app, @import("zon/unfilled_slot.zon"), .{}) catch {};
+    }
+}

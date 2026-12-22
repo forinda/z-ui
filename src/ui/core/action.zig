@@ -102,19 +102,32 @@ pub const Action = struct {
 // held there. A held key fires once: an `Action.repeat` when one should
 // repeat (zoom in).
 pub fn dispatch(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]const usize {
-    var out: std.ArrayList(usize) = .empty;
+    const heard = try dispatchAt(f, actions);
+    const out = try f.arena.alloc(usize, heard.len);
+    for (out, heard) |*o, h| o.* = h.action;
+    return out;
+}
+
+/// An action heard: its index, and the frame event behind it (a
+/// shortcut's key; null for what fired, the tray, an activation).
+pub const Heard = struct { action: usize, event: ?usize };
+
+/// `dispatch`, each action with the event behind it: for a caller
+/// ordering actions among the frame's other input (`zui.builder`).
+pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]const Heard {
+    var out: std.ArrayList(Heard) = .empty;
     // Keys and activations once a frame; what fires after, each call.
     const events = if (f.dispatched) &.{} else f.events;
     const activations = if (f.dispatched) &.{} else f.activations;
     const tray = if (f.dispatched) &.{} else f.tray_events;
     for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key)) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
-            try out.append(f.arena, k);
+            try out.append(f.arena, .{ .action = k, .event = n });
         };
     };
-    for (f.fired.items) |name| if (named(actions, name)) |k| try out.append(f.arena, k);
-    for (tray) |*e| if (e.* == .chosen) if (named(actions, e.chosen.action())) |k| try out.append(f.arena, k);
-    for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, k);
+    for (f.fired.items) |name| if (named(actions, name)) |k| try out.append(f.arena, .{ .action = k, .event = null });
+    for (tray) |*e| if (e.* == .chosen) if (named(actions, e.chosen.action())) |k| try out.append(f.arena, .{ .action = k, .event = null });
+    for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     f.fired.clearRetainingCapacity();
     f.dispatched = true;
     return out.items;

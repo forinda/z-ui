@@ -94,7 +94,49 @@ pub fn build(b: *std.Build) void {
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
+        // Goldens (images and semantic trees) read at run time: a change
+        // to one, or one added or removed, runs the tests again.
+        for ([_][]const u8{ "src/ui/render/testdata/golden", "examples/testdata", "examples/testdata/golden" }) |dir| trackFiles(b, run_tests, dir);
         test_step.dependOn(&run_tests.step);
+    }
+    // The builder's compile-time checks (#848, and screen files' #850): each must fail to
+    // compile, with an error line ending as given.
+    for ([_][2][]const u8{
+        .{ "unknown_prop", "has no member named 'kind'" },
+        .{ "wrong_type", "found 'bool'" },
+        .{ "no_event", "has no member named 'click'" },
+        .{ "bad_msg", "has no member named 'nope'" },
+        .{ "bad_bind_name", "has no member named 'nope'" },
+        .{ "bad_bind_type", "a checkbox binds a bool field; count is u32" },
+        .{ "mount_non_node", "mount takes nodes; got comptime_int" },
+        .{ "leaf_mount", "a label has no children" },
+        .{ "slider_bind_type", "a slider binds a f32 field; count is u32" },
+        .{ "toggle_group_bind_type", "a toggle group binds an array or slice of bool; count is u32" },
+        .{ "radio_no_bind", "a radio group binds a usize field; on is bool" },
+        .{ "form_field_not_form", "a form field binds a zui.Form field; count is u32" },
+        .{ "actions_without_msg", "actions are sent as App.Msg{ .action = name }: give App.Msg an `action: []const u8`" },
+        .{ "index_on_button", "builder: a button sends no index" },
+        .{ "date_bind_type", "a date field binds a ?time.calendar.PlainDate field; on is bool" },
+        .{ "search_no_gpa", "a search field needs App.gpa, the allocator its text grows with" },
+        .{ "no_gpa", "a text field needs App.gpa, the allocator its text grows with" },
+        .{ "msg_without_update", "App.Msg needs App.update(app: *App, msg: App.Msg)" },
+        .{ "zon_unknown_kind", "expected type 'builder.screen.Screen(compile_errors.App)'" },
+        .{ "zon_unknown_prop", "unexpected field 'kind'" },
+        .{ "zon_missing_msg", "enum compile_errors.App.Msg has no member named 'nope'" },
+        .{ "zon_bad_bind", "enum builder.screen.Bound(compile_errors.App,bool) has no member named 'count'" },
+        .{ "zon_unfilled_slot", "builder: slot list has no function in show's slots" },
+    }) |c| {
+        if (test_filters.len > 0) break; // a filtered run is about some tests
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "name", c[0]);
+        const t = b.addTest(.{ .name = b.fmt("builder-{s}", .{c[0]}), .root_module = b.createModule(.{
+            .root_source_file = b.path("test/builder/compile_errors.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "zui", .module = zui }, .{ .name = "case", .module = opts.createModule() } },
+        }) });
+        t.expect_errors = .{ .contains = c[1] };
+        test_step.dependOn(&t.step);
     }
     // bench: zui's benchmarks (tools/bench), always a release build,
     // whatever -Doptimize says (zui and the examples too): numbers from
@@ -129,6 +171,22 @@ pub fn build(b: *std.Build) void {
     // It reads the committed file: a change to that alone runs it again.
     pairs_tests.addFileInput(b.path("docs/theme-pairs.json"));
     test_step.dependOn(&pairs_tests.step);
+    // Reference screenshots (#859): `zig build docs-shots -- <dir>` draws
+    // the website's reference pictures into <dir>; `test` draws them all.
+    const shots_run = b.addRunArtifact(b.addExecutable(.{ .name = "docs-shots", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/docs_shots.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "zui", .module = zuiModule(b, b.graph.host, .ReleaseSafe) }},
+    }) }));
+    shots_run.addPassthruArgs();
+    b.step("docs-shots", "Draw the website's reference screenshots into the directory given after --").dependOn(&shots_run.step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/docs_shots.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters })).step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one
     // icon of the whole set, one of a set of only that icon, and two.
@@ -317,6 +375,22 @@ fn trackSvgs(b: *std.Build, run: *std.Build.Step.Run, dir: std.Build.LazyPath) v
         return;
     }) |e| {
         if (e.kind == .file and std.mem.endsWith(u8, e.name, ".svg")) run.addFileInput(dir.path(b, e.name));
+    }
+}
+
+/// Every regular file in the repo's folder `sub` an input of `run`, and
+/// its entries a configure input. A folder that isn't there adds none.
+fn trackFiles(b: *std.Build, run: *std.Build.Step.Run, sub: []const u8) void {
+    const io = b.graph.io;
+    var d = b.root.openDir(io, sub, .{ .iterate = true }) catch return;
+    defer d.close(io);
+    b.dependOnDirectoryContents(b.path(sub));
+    var it = d.iterate();
+    while (it.next(io) catch {
+        run.has_side_effects = true;
+        return;
+    }) |e| {
+        if (e.kind == .file) run.addFileInput(b.path(b.fmt("{s}/{s}", .{ sub, e.name })));
     }
 }
 

@@ -129,6 +129,8 @@ pub const checkbox = check_mod.checkbox;
 pub const toggle = check_mod.toggle;
 pub const radio = check_mod.radio;
 pub const CheckOptions = check_mod.Options;
+/// A checkbox's or switch's size for layout (#848).
+pub const checkContent = check_mod.content;
 
 pub const slider = slider_mod.slider;
 pub const SliderOptions = slider_mod.Options;
@@ -247,6 +249,8 @@ pub const Badge = badge_mod.Badge;
 pub const BadgeOptions = badge_mod.Options;
 
 pub const segmented = segmented_mod.segmented;
+/// A segmented control's size for layout (#848).
+pub const segmentedContent = segmented_mod.content;
 pub const SegmentedOptions = segmented_mod.Options;
 pub const toggleButton = segmented_mod.toggleButton;
 pub const toggleGroup = segmented_mod.toggleGroup;
@@ -291,6 +295,8 @@ pub const fieldContent = field_mod.content;
 pub const fieldLabelContent = field_mod.labelContent;
 pub const Field = field_mod.Field;
 pub const FieldOptions = field_mod.Options;
+/// The room a field keeps around its control, above and below.
+pub const fieldMargins = field_mod.margins;
 pub const FieldState = field_mod.FieldState;
 pub const ShowError = field_mod.Show;
 /// A form's errors listed in an `alert`, each focusing its field
@@ -315,6 +321,7 @@ pub const ViewStackPage = view_stack_mod.Page;
 pub const ViewStackTransition = view_stack_mod.Transition;
 pub const viewStackPageId = view_stack_mod.pageId;
 pub const viewSwitcher = view_stack_mod.viewSwitcher;
+pub const SwitcherKind = view_stack_mod.SwitcherKind;
 pub const ViewSwitcherOptions = view_stack_mod.SwitcherOptions;
 /// Pages pushed and popped with a back button (`navigation.zig`, #678).
 pub const Navigation = navigation_mod.Navigation;

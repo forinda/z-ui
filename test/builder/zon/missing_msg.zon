@@ -1,0 +1,1 @@
+.{ .button = .{ .text = "x", .on_click = .nope } }

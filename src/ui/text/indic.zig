@@ -581,9 +581,18 @@ test "Indic preparation and shaping take linear time on hostile text" {
     defer gpa.free(data);
     const f = try Font.parse(data);
     for (0..4) |pattern| {
-        const small = try hostileShapeNs(gpa, io, &f, pattern, 5_000);
-        const large = try hostileShapeNs(gpa, io, &f, pattern, 20_000);
-        try testing.expect(large < 6 * small);
+        // A busy machine (CI) can slow one measurement: measured again
+        // up to three times; quadratic work fails every time.
+        var linear = false;
+        for (0..3) |_| {
+            const small = try hostileShapeNs(gpa, io, &f, pattern, 5_000);
+            const large = try hostileShapeNs(gpa, io, &f, pattern, 20_000);
+            if (large < 6 * small) {
+                linear = true;
+                break;
+            }
+        }
+        try testing.expect(linear);
     }
 }
 

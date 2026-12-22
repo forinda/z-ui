@@ -310,6 +310,14 @@ const Measured = struct {
 };
 
 /// Heights around the control (pixels).
+/// The room a field keeps above its control (its label's line and a
+/// gap) and below it (a gap and its message's line): for a layout that
+/// places the control itself (`zui.builder`'s fields).
+pub fn margins(f: *const Ui.Frame, label: []const u8, opts: Options) struct { top: f32, bottom: f32 } {
+    const g = geometry(f, label, opts);
+    return .{ .top = g.top, .bottom = g.bottom };
+}
+
 const Geometry = struct {
     label_h: f32,
     message_h: f32,
