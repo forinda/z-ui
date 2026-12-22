@@ -64,6 +64,8 @@ mutex: Io.Mutex = .init,
 group: Io.Group = .init,
 /// Decoded bytes kept now.
 kept: usize = 0,
+/// The last frame that asked (`get`).
+serial: u64 = 0,
 
 const Source = union(enum) {
     /// The app's: outlives the asset.
@@ -94,6 +96,8 @@ const Job = struct {
     source: Source,
     result: Error!Media = error.UnknownAsset,
     stamp: ?Stamp = null,
+    /// The file's bytes read: what an SVG or PDF from it costs at least.
+    read_len: usize = 0,
     done: bool = false,
 };
 
@@ -152,7 +156,11 @@ pub fn remove(a: *Assets, name: []const u8) void {
 }
 
 fn freeEntry(a: *Assets, e: *Entry) void {
-    if (e.job) |j| a.orphan(j);
+    if (e.job) |j| {
+        // Borrowed bytes may go once the asset does: let their load end.
+        if (e.source == .bytes) a.waitFor(j);
+        a.orphan(j);
+    }
     a.dropMedia(e);
     if (e.source == .path) a.gpa.free(e.source.path);
     a.gpa.free(e.name);
@@ -164,6 +172,18 @@ fn dropMedia(a: *Assets, e: *Entry) void {
     e.media = null;
     a.kept -= e.cost;
     e.cost = 0;
+}
+
+fn waitFor(a: *Assets, j: *Job) void {
+    const io = a.io orelse return;
+    while (true) {
+        {
+            a.mutex.lockUncancelable(io);
+            defer a.mutex.unlock(io);
+            if (j.done) return;
+        }
+        io.sleep(.fromMilliseconds(1), .awake) catch return;
+    }
 }
 
 /// A job's asset is gone: its answer, when it lands, is freed.
@@ -184,18 +204,22 @@ fn dropJob(a: *Assets, j: *Job) void {
 
 /// Asset `name` for the frame numbered `serial` at `now_ms`: started
 /// loading if it isn't, checked for changes if a file.
+/// What it gives stays as it is until the frame ends: a reload landing
+/// meanwhile waits for the next frame (`poll`).
 pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
-    _ = a.poll();
+    a.serial = serial;
+    _ = a.take(serial);
     const e = a.entries.get(name) orelse return .{ .failed = error.UnknownAsset };
-    e.used = serial;
-    if (e.job == null and e.source == .path and (e.media != null or e.failed != null)) a.recheck(e, now_ms);
+    const first = e.used != serial;
+    defer e.used = serial;
+    if (first and e.job == null and e.source == .path and (e.media != null or e.failed != null)) a.recheck(e, now_ms);
     if (e.media == null and e.failed == null and e.job == null) {
         e.checked_ms = now_ms; // read now: looked at again from here
         a.start(e) catch |err| {
             e.failed = err;
         };
     }
-    if (e.job != null and a.io == null) _ = a.poll(); // decoded here: landed already
+    if (first and e.job != null and a.io == null) _ = a.take(null); // decoded here: landed already
     if (e.media) |*m| return .{ .ready = m };
     if (e.job != null) return .loading;
     return .{ .failed = e.failed orelse error.UnknownAsset };
@@ -260,6 +284,7 @@ fn work(a: *Assets, j: *Job) void {
             const max: usize = @intCast(@min(a.opts.max_bytes, std.math.maxInt(usize) - 1));
             const bytes = (files.read(a.gpa, p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
             defer a.gpa.free(bytes);
+            j.read_len = bytes.len;
             if (bytes.len > max) break :blk error.TooLarge;
             // A PDF keeps its own copy: the bytes go when this ends.
             var o = a.opts;
@@ -276,6 +301,11 @@ fn work(a: *Assets, j: *Job) void {
 /// Takes the jobs that landed into their assets, keeping within the
 /// budget; whether any did (a frame is built for them).
 pub fn poll(a: *Assets) bool {
+    return a.take(null);
+}
+
+/// `poll`, but within frame `frame` an asset it drew keeps its media.
+fn take(a: *Assets, frame: ?u64) bool {
     var landed: [16]*Job = undefined;
     var n: usize = 0;
     {
@@ -283,7 +313,9 @@ pub fn poll(a: *Assets) bool {
         defer if (a.io) |io| a.mutex.unlock(io);
         var k: usize = 0;
         while (k < a.jobs.items.len and n < landed.len) {
-            if (a.jobs.items[k].done) {
+            const j = a.jobs.items[k];
+            const held = if (frame) |fr| if (j.entry) |e| e.media != null and e.used == fr else false else false;
+            if (j.done and !held) {
                 landed[n] = a.jobs.swapRemove(k);
                 n += 1;
             } else k += 1;
@@ -305,7 +337,7 @@ fn land(a: *Assets, j: *Job) void {
         return a.dropJob(j);
     };
     j.result = error.UnknownAsset; // taken
-    const cost = costOf(&m, j.source);
+    const cost = costOf(&m, j);
     if (cost > a.budget) {
         var mm = m;
         mm.deinit(a.gpa);
@@ -319,13 +351,13 @@ fn land(a: *Assets, j: *Job) void {
     e.stamp = j.stamp;
     a.kept += cost;
     a.dropJob(j);
-    a.evict(e.used);
+    a.evict(a.serial, e);
 }
 
 /// What `m` holds in memory, near enough: pixels exactly, an SVG or PDF
 /// by its source's size.
 // ponytail: vector and document costs are their bytes, not their arenas.
-fn costOf(m: *const Media, source: Source) usize {
+fn costOf(m: *const Media, j: *const Job) usize {
     return switch (m.value) {
         .image => |i| i.pixels.len * 4,
         .animation => |an| blk: {
@@ -333,19 +365,19 @@ fn costOf(m: *const Media, source: Source) usize {
             for (an.frames) |f| c += f.pixels.len * 4;
             break :blk c;
         },
-        .vector, .document => switch (source) {
+        .vector, .document => switch (j.source) {
             .bytes => |b| b.len,
-            .path => 4096,
+            .path => j.read_len,
         },
     };
 }
 
 /// Drops the least recently drawn until the budget holds, never one
-/// drawn in frame `serial`.
-fn evict(a: *Assets, serial: u64) void {
+/// drawn in frame `serial` nor `keep`, just landed.
+fn evict(a: *Assets, serial: u64, keep: *Entry) void {
     while (a.kept > a.budget) {
         var oldest: ?*Entry = null;
-        for (a.entries.values()) |e| if (e.media != null and e.used < serial) {
+        for (a.entries.values()) |e| if (e.media != null and e.used < serial and e != keep) {
             if (oldest == null or e.used < oldest.?.used) oldest = e;
         };
         const e = oldest orelse return;
@@ -525,4 +557,56 @@ test "#880: a file changed on disk loads again once rechecked; one now broken ke
     try testing.expectEqual(second, a.get("pic", 4, 400).ready.size()); // the old kept
     a.remove("pic");
     try testing.expectEqual(Asset{ .failed = error.UnknownAsset }, a.get("pic", 5, 500));
+}
+
+test "#880 review: within one frame an asset stays as first given, changed on disk or not" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.recheck_ms = 0;
+    try a.addFile("pic", sc.path("pic.png"));
+    const first = a.get("pic", 1, 0).ready;
+    try sc.write("pic.png", other_png);
+    try testing.expectEqual(first, a.get("pic", 1, 10).ready); // the same frame: kept
+    try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, first.size());
+    try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, a.get("pic", 2, 20).ready.size());
+
+    // Loaded on `io`: a reload landing while frame 3 draws waits for
+    // the next frame.
+    a.io = testing.io;
+    try sc.write("pic.png", png_bytes);
+    const held = a.get("pic", 3, 30).ready; // starts the reload
+    a.settle();
+    try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, a.get("pic", 3, 30).ready.size());
+    try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, held.size());
+    try testing.expect(a.poll()); // between frames: it lands
+    try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, a.get("pic", 4, 40).ready.size());
+}
+
+test "#880 review: a file's SVG costs at least the bytes read" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    const doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><!--" ++ @as([9000]u8, @splat('x')) ++ "--><rect width=\"4\" height=\"4\"/></svg>";
+    try sc.write("pic.svg", doc);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    try a.addFile("pic", sc.path("pic.svg"));
+    try testing.expect(a.get("pic", 1, 0) == .ready);
+    try testing.expect(a.kept >= doc.len);
+}
+
+test "#880 review: removing an asset whose bytes are loading waits for the load, so the bytes may go" {
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.io = testing.io;
+    const bytes = try testing.allocator.dupe(u8, png_bytes);
+    try a.addBytes("pic", bytes);
+    try testing.expectEqual(.loading, a.get("pic", 1, 0));
+    a.remove("pic");
+    for (a.jobs.items) |j| try testing.expect(j.done);
+    testing.allocator.free(bytes);
+    a.settle();
+    _ = a.poll();
 }
