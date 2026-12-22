@@ -39,7 +39,7 @@ const State = struct {
     nodes_from: usize = 0,
 };
 
-/// Starts a dialog `w` × `h` pixels in the middle of `Frame.content`,
+/// Starts a dialog `w` × `h` pixels in the middle of `Frame.client`,
 /// over the window dimmed, when `open`; returns the rectangle for its
 /// content (below its title) in a `DialogView`, or null when closed.
 /// Escape closes it (`open` false). Build its content, then call its
@@ -60,7 +60,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
 
     const s = f.scale;
     const c = f.theme.colors;
-    const area = f.content;
+    const area = f.client;
     try f.pushLayer(.modal);
     try f.dialogs.append(f.arena, st);
     // Its content's ids are its own: dialogs from one call in a loop.

@@ -566,7 +566,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.sm * s);
         const h = controlH(f);
 
-        const area = try app.problemBar(f, f.content);
+        const area = try app.problemBar(f, f.client);
 
         var open: usize = 0;
         for (app.store.issues.items) |it| open += @intFromBool(it.status != .done);
@@ -714,7 +714,7 @@ pub const App = struct {
         const pad = @round(f.theme.spacing.xl * s);
         const width = @round(420 * s);
         const intro = "Set up your profile to start. Your key numbers your issues: ZUI-1, ZUI-2 and on.";
-        const area = try app.problemBar(f, f.content);
+        const area = try app.problemBar(f, f.client);
         var l: L.Layout = .init(f.arena);
         const page = try l.node(.none, .{ .dir = .column, .width = .grow, .height = .grow, .main_align = .center, .cross_align = .center, .padding = .all(pad), .gap = @round(f.theme.spacing.lg * s) });
         const mark = try l.node(page, .{ .width = .fixed(@round(72 * s)), .height = .fixed(@round(72 * s)) });

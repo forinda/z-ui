@@ -137,7 +137,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
     const ctl_h = common.controlHeight(f);
     const h = ctl_h + 2 * gap;
     const margin = @round(f.theme.spacing.xl * s);
-    const area = f.content;
+    const area = f.client;
     const most_w = @min(@round(360 * s), @max(0, area.w - 2 * margin));
     const c = f.theme.colors;
     const radius = f.theme.radii.lg * s;

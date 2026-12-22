@@ -467,7 +467,7 @@ pub fn zoomNow(ui: *const Ui) f32 {
 /// `Frame.window.decorations`.
 pub const TitleBar = enum {
     /// The system's when it offers them (KDE, Sway), zui's otherwise:
-    /// a title bar above `Frame.content`, and resize borders.
+    /// a title bar above `Frame.client`, and resize borders.
     auto,
     /// The app's: it builds its own title bar (widgets/window.zig:
     /// `titleBar`, or `dragArea` with `windowControlsStart` and
@@ -950,9 +950,9 @@ pub const Frame = struct {
     /// Whether the window is the focused one (activated, on Wayland):
     /// carets and selection colors show it.
     focused: bool = true,
-    /// Where the app's content goes, in pixels: the whole window, less
+    /// The client area, where the app draws, in pixels: the whole window, less
     /// zui's title bar when zui draws one (`Ui.title_bar`).
-    content: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    client: DrawList.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// The window's frame as the system reports it: who draws the title
     /// bar and borders, maximized or tiled, which controls it supports.
     window: WindowFrame = .{},
@@ -2291,7 +2291,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.scale = scale;
     const bar_h = if (own_bar) @min(height, window_widgets.titleBarHeight(&f)) else 0;
     f.scale = zoomed;
-    f.content = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
+    f.client = .{ .x = 0, .y = bar_h, .w = width, .h = height - bar_h };
     // A drop from another app: its data, read by the window, is the
     // drag's payload.
     // (A frame has one drop at most: `takes`.)
@@ -3969,7 +3969,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .height = height,
         .scale = scale * ui.zoomNow(),
         .zoom = ui.zoomNow(),
-        .content = .{ .x = 0, .y = 0, .w = width, .h = height },
+        .client = .{ .x = 0, .y = 0, .w = width, .h = height },
         .time_ms = ui.clock_ms,
         .wall = ui.wall,
         .zone_changed = ui.zone_news,
@@ -6852,7 +6852,7 @@ const FrameSpy = struct {
     frames: usize = 0,
     closed: bool = false,
     fn build(app: *@This(), f: *Frame) !void {
-        app.content = f.content;
+        app.content = f.client;
         app.window = f.window;
         app.frames += 1;
         for (f.events) |e| if (e == .close) {
@@ -9321,7 +9321,7 @@ test "#639: Frame.setZoom zooms the window its frame is for: the main one's ever
 const ZoomBar = struct {
     top: f32 = -1,
     fn build(app: *ZoomBar, f: *Frame) !void {
-        app.top = f.content.y;
+        app.top = f.client.y;
         try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
     }
 };

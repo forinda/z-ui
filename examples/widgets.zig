@@ -133,7 +133,7 @@ pub const App = struct {
         const middle = try l.node(window, .{ .width = .grow, .height = shrinks });
         const status_bar = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         // A menu bar along the top: each title opens its menu.
         // Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0): the window's content

@@ -114,7 +114,7 @@ pub const App = struct {
         const bw: L.Size = .fixed(@round(130 * s));
         const back = if (first) null else try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
         const go_on = try l.node(buttons, .{ .width = bw, .height = .fixed(h) });
-        l.solve(f.content);
+        l.solve(f.client);
 
         _ = try w.stepIndicator(f, @src(), l.rect(indicator), form, .{ .label = "Sign-up steps" });
         // The step's fields only: the others aren't built.

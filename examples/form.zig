@@ -222,7 +222,7 @@ pub const App = struct {
         const cancel = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         const send = try l.node(buttons, .{ .width = .fixed(@round(90 * s)), .height = .fixed(h) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         try w.formErrors(f, @src(), l.rect(summary), form, .{});
         inline for (rows, 0..) |r, k| {

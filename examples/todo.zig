@@ -72,7 +72,7 @@ pub const App = struct {
         for (rows) |*row| row.* = try l.node(list, .{ .width = .grow, .height = .fixed(h) });
         const status = try l.node(window, .{ .width = .grow, .height = .fixed(@round(f.theme.text_sizes.caption * s * 2)) });
         // In the window less its title bar, when zui draws one.
-        l.solve(f.content);
+        l.solve(f.client);
 
         try w.label(f, l.rect(heading), "Tasks", .{ .role = .title });
 

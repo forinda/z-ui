@@ -45,7 +45,7 @@ pub const App = struct {
         // The text is a title in the theme's type scale (bold, larger).
         const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{ .role = .title }) });
         const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
-        l.solve(f.content);
+        l.solve(f.client);
 
         // Then each widget is drawn at its node's rect. `@src()` gives
         // the button a stable identity across frames, so zui can tell
