@@ -69,6 +69,8 @@ kept: usize = 0,
 serial: u64 = 0,
 /// The id the last media landed was given (`Media.id`).
 last_id: u64 = 0,
+/// Loads finished, decoded or refused (tests).
+loads: u64 = 0,
 
 const Source = union(enum) {
     /// The app's: outlives the asset.
@@ -99,6 +101,10 @@ const Job = struct {
     source: Source,
     result: Error!Media = error.UnknownAsset,
     stamp: ?Stamp = null,
+    /// A recheck: the stamp it had. The same again, nothing is read
+    /// (`unchanged`).
+    check: ?(?Stamp) = null,
+    unchanged: bool = false,
     /// The file's bytes read: what an SVG or PDF from it costs at least.
     read_len: usize = 0,
     done: bool = false,
@@ -234,17 +240,17 @@ pub fn get(a: *Assets, name: []const u8, serial: u64, now_ms: u64) Asset {
     }
     if (first and e.job != null and a.io == null) _ = a.take(null); // decoded here: landed already
     if (e.media) |*m| return .{ .ready = m };
+    if (e.failed) |err| return .{ .failed = err }; // until a look again finds it
     if (e.job != null) return .loading;
-    return .{ .failed = e.failed orelse error.UnknownAsset };
+    return .{ .failed = error.UnknownAsset };
 }
 
 /// A file asset looked at again: changed on disk, it loads again.
 fn recheck(a: *Assets, e: *Entry, now_ms: u64) void {
     if (e.checked_ms) |t| if (now_ms -| t < a.recheck_ms) return;
     e.checked_ms = now_ms;
-    const now = a.stampOf(e.source.path);
-    if (std.meta.eql(now, e.stamp)) return;
-    a.start(e) catch {};
+    // Looked at by the job, off the frame thread (a slow disk).
+    a.startCheck(e, e.stamp) catch {};
 }
 
 /// The file's size and mtime; null when it can't be looked at.
@@ -260,6 +266,16 @@ fn stampOf(a: *Assets, path: [:0]const u8) ?Stamp {
 }
 
 fn start(a: *Assets, e: *Entry) error{OutOfMemory}!void {
+    return a.startJob(e, null);
+}
+
+fn startCheck(a: *Assets, e: *Entry, was: ?Stamp) error{OutOfMemory}!void {
+    return a.startJob(e, was);
+}
+
+/// `start`, but with `check` an unchanged file (or one still missing)
+/// is left as it is.
+fn startJob(a: *Assets, e: *Entry, check: ?(?Stamp)) error{OutOfMemory}!void {
     const j = try a.gpa.create(Job);
     errdefer a.gpa.destroy(j);
     const source: Source = switch (e.source) {
@@ -267,7 +283,7 @@ fn start(a: *Assets, e: *Entry) error{OutOfMemory}!void {
         .path => |p| .{ .path = try a.gpa.dupeSentinel(u8, p, 0) },
     };
     errdefer if (source == .path) a.gpa.free(source.path);
-    j.* = .{ .entry = e, .source = source };
+    j.* = .{ .entry = e, .source = source, .check = check };
     const io = a.io orelse {
         try a.jobs.append(a.gpa, j);
         e.job = j;
@@ -297,6 +313,10 @@ fn work(a: *Assets, j: *Job) void {
         .bytes => |b| load.load(a.gpa, b, a.opts),
         .path => |p| blk: {
             j.stamp = a.stampOf(p);
+            if (j.check) |was| if (std.meta.eql(j.stamp, was)) {
+                j.unchanged = true;
+                break :blk error.UnknownAsset;
+            };
             const max: usize = @intCast(@min(a.opts.max_bytes, std.math.maxInt(usize) - 1));
             const bytes = (a.readFile(p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
             defer a.gpa.free(bytes);
@@ -342,7 +362,10 @@ fn fileIo(a: *Assets) Io {
 /// Takes the jobs that landed into their assets, keeping within the
 /// budget; whether any did (a frame is built for them).
 pub fn poll(a: *Assets) bool {
-    return a.take(null);
+    const changed = a.take(null);
+    // What the last frame didn't draw goes, if over (its own may not).
+    if (a.kept > a.budget) a.evict(a.serial, null);
+    return changed;
 }
 
 /// `poll`, but within frame `frame` an asset it drew keeps its media.
@@ -364,28 +387,36 @@ fn take(a: *Assets, frame: ?u64) bool {
             } else k += 1;
         }
     }
-    for (landed[0..n]) |j| a.land(j);
-    return n > 0;
+    var changed = false;
+    for (landed[0..n]) |j| changed = a.land(j) or changed;
+    return changed;
 }
 
-fn land(a: *Assets, j: *Job) void {
-    const e = j.entry orelse return a.dropJob(j);
+/// Whether it changed what an asset gives.
+fn land(a: *Assets, j: *Job) bool {
+    defer a.dropJob(j);
+    const e = j.entry orelse return false;
     e.job = null;
+    if (j.unchanged) return false;
+    a.loads += 1;
     const m = j.result catch |err| {
         // A reload that failed keeps what it had; the file as it was
         // then isn't tried again until it changes.
-        if (e.media == null) e.failed = err;
         e.stamp = j.stamp;
         log.info("asset {s}: {t}", .{ e.name, err });
-        return a.dropJob(j);
+        if (e.media != null) return false;
+        e.failed = err;
+        return true;
     };
     j.result = error.UnknownAsset; // taken
     const cost = costOf(&m, j);
     if (cost > a.budget) {
         var mm = m;
         mm.deinit(a.gpa);
-        if (e.media == null) e.failed = error.TooLarge;
-        return a.dropJob(j);
+        e.stamp = j.stamp; // not read again until it changes
+        if (e.media != null) return false;
+        e.failed = error.TooLarge;
+        return true;
     }
     a.dropMedia(e);
     a.last_id += 1;
@@ -395,8 +426,8 @@ fn land(a: *Assets, j: *Job) void {
     e.cost = cost;
     e.stamp = j.stamp;
     a.kept += cost;
-    a.dropJob(j);
     a.evict(a.serial, e);
+    return true;
 }
 
 /// What `m` holds in memory, near enough: pixels exactly, an SVG or PDF
@@ -419,7 +450,7 @@ fn costOf(m: *const Media, j: *const Job) usize {
 
 /// Drops the least recently drawn until the budget holds, never one
 /// drawn in frame `serial` nor `keep`, just landed.
-fn evict(a: *Assets, serial: u64, keep: *Entry) void {
+fn evict(a: *Assets, serial: u64, keep: ?*Entry) void {
     while (a.kept > a.budget) {
         var oldest: ?*Entry = null;
         for (a.entries.values()) |e| if (e.media != null and e.used < serial and e != keep) {
@@ -683,4 +714,77 @@ test "#881: a built-in set registered whole, each under its declaration's name" 
     try testing.expectEqual(2, a.entries.count());
     try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, a.get("logo", 1, 0).ready.size());
     try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, a.get("icon", 1, 0).ready.size());
+}
+
+test "#880 review: a file too large for the budget isn't read again until it changes" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", other_png);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.recheck_ms = 0;
+    a.budget = 100;
+    try a.addFile("pic", sc.path("pic.png"));
+    try testing.expectEqual(Asset{ .failed = error.TooLarge }, a.get("pic", 1, 0));
+    const loads = a.loads;
+    _ = a.get("pic", 2, 10);
+    _ = a.get("pic", 3, 20);
+    try testing.expectEqual(loads, a.loads);
+}
+
+test "#880 review: media past the budget is dropped once no frame draws it, without another load" {
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.budget = 1100; // 364 + 1024 together don't fit
+    try a.addBytes("small", png_bytes);
+    try a.addBytes("big", other_png);
+    _ = a.get("small", 1, 0).ready;
+    _ = a.get("big", 1, 0).ready; // both drawn in frame 1: both kept
+    try testing.expect(a.kept > a.budget);
+    _ = a.get("small", 2, 10).ready;
+    _ = a.poll();
+    try testing.expect(a.kept <= a.budget);
+    try testing.expect(a.get("small", 3, 20) == .ready);
+}
+
+test "#880 review: a file is looked at again off the frame thread; unchanged, no frame is asked" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.io = testing.io;
+    a.recheck_ms = 0;
+    try a.addFile("pic", sc.path("pic.png"));
+    try testing.expect(a.get("pic", 1, 0) == .loading);
+    a.settle();
+    try testing.expect(a.poll());
+    try testing.expect(a.get("pic", 2, 10) == .ready); // looked at: a job does it
+    try testing.expect(a.busy());
+    a.settle();
+    try testing.expect(!a.poll()); // unchanged: nothing to build a frame for
+    try testing.expect(a.get("pic", 3, 20) == .ready);
+    a.settle();
+    _ = a.poll();
+}
+
+test "#880 review: a file missing at first is found once it's there, looked at off the frame thread" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    a.io = testing.io;
+    a.recheck_ms = 0;
+    try a.addFile("pic", sc.path("pic.png"));
+    _ = a.get("pic", 1, 0);
+    a.settle();
+    try testing.expect(a.poll());
+    try testing.expectEqual(Asset{ .failed = error.Unreadable }, a.get("pic", 2, 10));
+    a.settle();
+    try testing.expect(!a.poll()); // still missing: no frame
+    try sc.write("pic.png", png_bytes);
+    _ = a.get("pic", 3, 20);
+    a.settle();
+    try testing.expect(a.poll());
+    try testing.expect(a.get("pic", 4, 30) == .ready);
 }
