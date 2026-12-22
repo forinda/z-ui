@@ -73,10 +73,10 @@ pub const Media = struct {
     /// The format it was read as.
     kind: Kind,
     value: Value,
-    /// Which load this is (`zui.Assets` numbers each it lands, from 1;
-    /// 0 for media loaded otherwise): a reload into the same place has
-    /// another, so what was made for the last (a PDF view's pages) can
-    /// tell.
+    /// Which load this is: `load` numbers each it returns, from 1, in
+    /// the whole process (0: made otherwise). Media loaded again into the
+    /// same place has another, so what was made for the last (a PDF
+    /// view's pages) can tell.
     id: u64 = 0,
 
     pub const Value = union(enum) {
@@ -189,8 +189,11 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
     };
-    return .{ .kind = kind, .value = value };
+    return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
+
+/// The id the next load gets (`Media.id`): loads run on any thread.
+var next_id: std.atomic.Value(u64) = .init(1);
 
 /// One frame is an image, its delay dropped; more an animation.
 fn stillOrAnimated(gpa: std.mem.Allocator, a: Animation) Media.Value {
