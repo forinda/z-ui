@@ -10,8 +10,9 @@
 //! thread, by a task in the document's group: a page not in yet is a
 //! blank sheet, its node busy, and the loop is woken as each comes in.
 //! Its allocator is then used from that task too: it must be safe from
-//! any thread (the app's gpa is). `Options.find` marks every place a text shows on the
-//! pages in view.
+//! any thread (the app's gpa is). `Options.find` searches the whole
+//! document (each page's text read as the pages are), marks where it
+//! shows, and `PdfView.step` goes from match to match.
 //!
 //!     var view: zui.widgets.PdfView = .init(gpa, &doc);
 //!     defer view.deinit();
@@ -22,8 +23,7 @@
 //! the width) for the app to set from its own buttons.
 //!
 //! Spec: https://developer.gnome.org/hig/patterns/containers/document-views.html
-// ponytail: a selection stays on one page (#904); find marks the pages in
-// view, not the whole document, and doesn't step through matches (#905).
+// ponytail: a selection stays on one page (#904).
 // A read that ran out of memory is tried again in the next frame built
 // for another reason.
 
@@ -38,6 +38,7 @@ const common = @import("common.zig");
 const Waker = @import("../core/wake.zig");
 const progress = @import("progress.zig");
 const edit = @import("edit.zig");
+const find_bar = @import("find_bar.zig");
 
 /// A PDF view's document, the pages it read and its zoom: the app's,
 /// kept across frames.
@@ -56,6 +57,22 @@ pub const PdfView = struct {
     source: u64 = 0,
     /// Pages read, on whatever thread (tests).
     pages_read: u64 = 0,
+    /// Each page's text, read for find (#905; `Document.textOf`): null
+    /// until read. Each page's matches of the find (`count_key`): null
+    /// until counted.
+    // ponytail: every page's text is kept while a find is on; a 10,000
+    // page document keeps all of it.
+    texts: []?[]u8 = &.{},
+    counts: []?u32 = &.{},
+    count_key: u64 = 0,
+    /// The current match (`step`): its page and byte in that page's text.
+    current_match: ?Match = null,
+    pending_step: ?Direction = null,
+    /// The current match still to scroll into view (its page not read).
+    reveal: bool = false,
+    /// No reader could start (another run's Io, no threads): texts are
+    /// read on the frame's thread.
+    reader_refused: bool = false,
     /// The text selected, on one page (#904): bytes of its
     /// `pdf.TextLayout`'s text, the anchor where it began.
     // ponytail: a selection stays on one page; across pages, a
@@ -74,6 +91,7 @@ pub const PdfView = struct {
     shared: ?*Shared = null,
 
     pub const Selection = struct { page: usize, anchor: usize, caret: usize };
+    pub const Match = struct { page: usize, at: usize };
 
     const Kept = struct {
         /// Null: it couldn't be read.
@@ -101,6 +119,7 @@ pub const PdfView = struct {
         if (v.shared) |sh| {
             sh.lock();
             sh.wanted_len = 0; // the reader stops after the page it's on
+            sh.scan = false;
             sh.unlock();
             // Never given up on (a cancel): the reader still holds `sh`;
             // read under the lock, which it lets go last (`stop`).
@@ -113,8 +132,13 @@ pub const PdfView = struct {
             }
             for (sh.landed.items) |*l| if (l.page) |*p| p.deinit();
             sh.landed.deinit(v.gpa);
+            for (sh.texts_landed.items) |l| v.gpa.free(l.text);
+            sh.texts_landed.deinit(v.gpa);
             v.gpa.destroy(sh);
         }
+        for (v.texts) |t| if (t) |x| v.gpa.free(x);
+        v.gpa.free(v.texts);
+        v.gpa.free(v.counts);
         var it = v.kept.valueIterator();
         while (it.next()) |k| if (k.page) |*p| p.deinit();
         v.kept.deinit(v.gpa);
@@ -131,6 +155,15 @@ pub const PdfView = struct {
         const hi = @min(@max(sel.anchor, sel.caret), l.text.len);
         return l.text[lo..hi];
     }
+
+    /// Steps to the next or previous match of the view's find, wrapping,
+    /// and scrolls it into view: done by the next `pdfView` built, with
+    /// that frame's query.
+    pub fn step(v: *PdfView, dir: Direction) void {
+        v.pending_step = dir;
+    }
+
+    pub const Direction = enum { next, previous };
 
     /// Tests: the reader waits before each page until `releaseReads`.
     pub fn holdReads(v: *PdfView) void {
@@ -157,6 +190,12 @@ const Shared = struct {
     reading_page: ?usize = null,
     /// Pages read, for the next frame to keep.
     landed: std.ArrayList(PdfView.Kept.Landed) = .empty,
+    /// Find (#905): read every page's text, from `scan_next` on, once
+    /// no wanted page is left; the texts read for the next frame.
+    scan: bool = false,
+    scan_next: usize = 0,
+    scanning_page: ?usize = null,
+    texts_landed: std.ArrayList(struct { k: usize, text: []u8 }) = .empty,
     reading: std.atomic.Value(bool) = .init(false),
 
     const max_wanted = 64;
@@ -177,7 +216,31 @@ fn reader(v: *PdfView, sh: *Shared) void {
     while (true) {
         while (v.held.load(.acquire)) sh.io.sleep(.fromMilliseconds(1), .awake) catch std.Thread.yield() catch {};
         sh.lock();
-        if (sh.wanted_len == 0 or v.doc.stopping()) return stop(sh, waker, landed_any);
+        if (v.doc.stopping()) return stop(sh, waker, landed_any);
+        if (sh.wanted_len == 0) {
+            // No page to show: a page's text to find in.
+            if (!sh.scan or sh.scan_next >= v.doc.pageCount()) return stop(sh, waker, landed_any);
+            const k = sh.scan_next;
+            sh.scan_next += 1;
+            sh.scanning_page = k;
+            sh.texts_landed.ensureUnusedCapacity(v.gpa, 1) catch return stop(sh, waker, landed_any);
+            sh.unlock();
+            const text: []u8 = v.doc.textOf(v.gpa, k) catch |e| switch (e) {
+                error.OutOfMemory => {
+                    sh.lock();
+                    sh.scanning_page = null;
+                    return stop(sh, waker, landed_any);
+                },
+                else => &.{},
+            };
+            sh.lock();
+            sh.texts_landed.appendAssumeCapacity(.{ .k = k, .text = text });
+            sh.scanning_page = null;
+            sh.unlock();
+            landed_any = true;
+            waker.wake();
+            continue;
+        }
         const k = sh.wanted[0];
         std.mem.copyForwards(usize, sh.wanted[0 .. sh.wanted_len - 1], sh.wanted[1..sh.wanted_len]);
         sh.wanted_len -= 1;
@@ -214,7 +277,7 @@ fn stop(sh: *Shared, waker: *Waker, landed_any: bool) void {
 /// With `f.io`: the pages read since the last frame kept; the ones in
 /// view it lacks (`want`) handed to the reader, which starts if it isn't
 /// going. Null `f.io`: nothing (pages are read as drawn).
-fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize) error{OutOfMemory}!bool {
+fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize, scan: bool) error{OutOfMemory}!bool {
     const io = f.io orelse return false;
     const waker = f.waker orelse return false;
     const sh = view.shared orelse blk: {
@@ -239,6 +302,19 @@ fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize) error{OutOfMemory
         got.value_ptr.* = .{ .page = l.page, .used = f.serial };
     }
     sh.landed.clearRetainingCapacity();
+    for (sh.texts_landed.items) |l| {
+        if (l.k < view.texts.len and view.texts[l.k] == null) view.texts[l.k] = l.text else view.gpa.free(l.text);
+    }
+    sh.texts_landed.clearRetainingCapacity();
+    // The first page whose text isn't in, but the one being read.
+    sh.scan = scan and view.texts.len == view.doc.pageCount();
+    if (sh.scan) {
+        sh.scan_next = view.texts.len;
+        for (view.texts, 0..) |t, k| if (t == null and sh.scanning_page != k) {
+            sh.scan_next = k;
+            break;
+        };
+    }
     sh.wanted_len = 0;
     for (want) |k| {
         if (sh.wanted_len == Shared.max_wanted) break;
@@ -246,7 +322,8 @@ fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize) error{OutOfMemory
         sh.wanted[sh.wanted_len] = k;
         sh.wanted_len += 1;
     }
-    if (sh.wanted_len == 0 or sh.reading.load(.acquire)) return true;
+    const scanning = sh.scan and sh.scan_next < view.texts.len;
+    if ((sh.wanted_len == 0 and !scanning) or sh.reading.load(.acquire)) return true;
     sh.reading.store(true, .release);
     waker.begin();
     view.doc.spawn(io, reader, .{ view, sh }) catch {
@@ -254,8 +331,10 @@ fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize) error{OutOfMemory
         sh.reading.store(false, .release);
         waker.done(false);
         sh.wanted_len = 0;
+        view.reader_refused = true;
         return false;
     };
+    view.reader_refused = false;
     return true;
 }
 
@@ -265,8 +344,12 @@ pub const Options = struct {
     label: []const u8 = "",
     /// Tells apart views built by the same call (in a loop).
     key: u64 = 0,
-    /// Text to mark where it shows, case aside (ASCII); empty for none.
+    /// Text to find, through the whole document (#905); empty for none.
     find: []const u8 = "",
+    /// Upper and lower case apart (else ASCII case aside).
+    match_case: bool = false,
+    /// Only where it's a whole word.
+    whole_word: bool = false,
 };
 
 /// What a PDF view did this frame.
@@ -277,6 +360,9 @@ pub const Result = struct {
     page: usize = 0,
     /// Places `find` shows on the pages in view.
     matches: usize = 0,
+    /// Matches through the document, the current one (`step`) among
+    /// them, `searching` while pages are still being read: a find bar's.
+    count: find_bar.Count = .{},
     /// Pages in view still being read (off the frame's thread): `matches`
     /// may grow (a find bar's `Count.searching`).
     pending: usize = 0,
@@ -338,11 +424,12 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             if (m.ctrl and e.key.sym != .@"0") view.zoom = z;
         }
     };
+    const counted = try findIn(f, view, opts, rect, s, z, gap);
     bounds = boundsOf(view, rect, z, gap, bar, widest);
     s.x = std.math.clamp(s.x, 0, @max(0, bounds.content_w - rect.w));
     s.y = std.math.clamp(s.y, 0, @max(0, bounds.content_h - rect.h));
 
-    var result: Result = .{ .zoom = z, .page = current(view, s.y + rect.h / 2, z, gap) };
+    var result: Result = .{ .zoom = z, .page = current(view, s.y + rect.h / 2, z, gap), .count = counted };
     const inner: f32 = @floatCast(@max(rect.w - 2 * gap - bar, widest * z));
     // The pages in view, and their paper.
     var shown: std.ArrayList(struct { k: usize, paper: Rect }) = .empty;
@@ -358,7 +445,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     }
     const want = try f.arena.alloc(usize, shown.items.len);
     for (shown.items, want) |sp, *k| k.* = sp.k;
-    const off_thread = try exchange(view, f, want);
+    const off_thread = try exchange(view, f, want, opts.find.len > 0);
     const pages = try f.arena.alloc(Shown, shown.items.len);
     for (shown.items, pages) |sp, *pg| {
         // Off the frame's thread a page not in yet is a blank sheet.
@@ -414,10 +501,10 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
                     try under.append(f.arena, .{ .rect = .{ .bounds = .{ .x = @min(a.x, z2.x), .y = @min(a.y, z2.y), .w = @abs(z2.x - a.x), .h = @abs(z2.y - a.y) }, .color = color } });
                 }
             };
+            if (opts.find.len > 0) result.matches += try mark(f, view, k, p, l, paper, opts, &under);
             try p.drawOver(paper, f, under.items);
-            if (opts.find.len > 0) result.matches += try mark(f, p, paper, opts.find);
         } else try f.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
-        try f.beginNode(.{ .role = .document, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper, .busy = waiting, .caret = caret, .read_only = true });
+        try f.beginNode(.{ .role = .document, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper, .busy = waiting, .caret = caret orelse matchCaret(view, k, opts, text.len), .read_only = true });
         if (waiting) {
             // Coming: a spinner on its sheet, so it isn't taken for empty.
             result.pending += 1;
@@ -617,32 +704,223 @@ fn forget(view: *PdfView, serial: u64) error{OutOfMemory}!void {
     }
 }
 
-/// Marks each place `find` shows in a span of `p` drawn into `paper`
-/// (ASCII case aside); how many.
-// ponytail: a match's place within its span is its share of the span's
-// bytes (glyph places aren't kept); a match across spans isn't found.
-fn mark(f: *Ui.Frame, p: *const pdf.Page, paper: Rect, find: []const u8) error{OutOfMemory}!usize {
-    const t = p.transformFor(paper);
-    const color = f.theme.colors.accent.fade(0.35);
+/// Adds a mark under each place the find shows on page `k` (`p`, its
+/// text laid out as `l`, drawn into `paper`) to `under`: a box per span
+/// it covers, the current match stronger. How many.
+fn mark(f: *Ui.Frame, view: *const PdfView, k: usize, p: *const pdf.Page, l: pdf.TextLayout, paper: Rect, opts: Options, under: *std.ArrayList(DrawList.Command)) error{OutOfMemory}!usize {
+    const onto = p.fitFor(paper);
     var count: usize = 0;
-    for (p.spans) |sp| {
-        if (sp.text.len < find.len) continue;
-        var from: usize = 0;
-        while (from + find.len <= sp.text.len) {
-            const at = std.ascii.findIgnoreCasePos(sp.text, from, find) orelse break;
-            from = at + find.len;
-            const len: f32 = @floatFromInt(sp.text.len);
-            const x0 = sp.x + sp.width * @as(f32, @floatFromInt(at)) / len;
-            const x1 = sp.x + sp.width * @as(f32, @floatFromInt(at + find.len)) / len;
-            const a = t.apply(.{ .x = x0, .y = sp.y - 0.25 * sp.size });
-            const b = t.apply(.{ .x = x1, .y = sp.y + 0.85 * sp.size });
-            const r: Rect = .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .w = @abs(b.x - a.x), .h = @abs(b.y - a.y) };
-            if (!(r.w > 0 and r.h > 0) or !std.math.isFinite(r.x + r.y + r.w + r.h)) continue;
-            try f.draw(.{ .rect = .{ .bounds = r, .color = color } });
-            count += 1;
+    var from: usize = 0;
+    // Paper is white whatever the theme: the light theme's accent (high
+    // contrast's at high contrast); the current match outlined too.
+    const Theme = @import("../core/theme.zig").Theme;
+    const accent = if (f.theme.level == .aaa) Theme.light.highContrast().colors.accent else Theme.light.colors.accent;
+    while (nextMatch(l.text, opts, from)) |at| : (from = at + opts.find.len) {
+        count += 1;
+        const now = if (view.current_match) |c| c.page == k and c.at == at else false;
+        for (try l.boxes(f.arena, at, at + opts.find.len)) |b| {
+            const a = onto.apply(.{ .x = b.x, .y = b.y });
+            const e = onto.apply(.{ .x = b.x + b.w, .y = b.y + b.h });
+            const r: Rect = .{ .x = @min(a.x, e.x), .y = @min(a.y, e.y), .w = @abs(e.x - a.x), .h = @abs(e.y - a.y) };
+            try under.append(f.arena, .{ .rect = .{ .bounds = r, .color = accent.fade(if (now) 0.7 else 0.35) } });
+            if (now) try under.append(f.arena, .{ .border = .{ .bounds = r, .color = accent, .width = @max(1, @round(f.scale)) } });
         }
     }
     return count;
+}
+
+/// Pages counted a frame (a query changed recounts them all).
+const counts_a_frame = 64;
+
+/// The current match as page `k`'s caret, for screen readers (as GTK's
+/// search selects it).
+fn matchCaret(view: *const PdfView, k: usize, opts: Options, len: usize) ?@import("../core/semantics.zig").Caret {
+    const m = view.current_match orelse return null;
+    if (m.page != k or opts.find.len == 0) return null;
+    return .of(m.at + opts.find.len, m.at, len);
+}
+
+/// The most matches counted through a document.
+// ponytail: past it the count stops; ASCII case folding, no regex, no
+// match across lines (the query has no newline).
+pub const max_matches = 100_000;
+
+/// Pages whose text a frame reads for find without an Io.
+const texts_a_frame = 4;
+
+/// Where the find next shows in `text` from byte `from`, as `opts` asks
+/// (case, whole word).
+fn nextMatch(text: []const u8, opts: Options, from: usize) ?usize {
+    const q = opts.find;
+    if (q.len == 0) return null;
+    var i = from;
+    while (i + q.len <= text.len) {
+        const at = (if (opts.match_case) std.mem.indexOfPos(u8, text, i, q) else std.ascii.findIgnoreCasePos(text, i, q)) orelse return null;
+        if (!opts.whole_word or ((at == 0 or !wordByte(text[at - 1])) and (at + q.len == text.len or !wordByte(text[at + q.len])))) return at;
+        i = at + 1;
+    }
+    return null;
+}
+
+fn wordByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
+}
+
+fn countIn(text: []const u8, opts: Options) u32 {
+    var n: u32 = 0;
+    var from: usize = 0;
+    while (nextMatch(text, opts, from)) |at| : (from = at + opts.find.len) {
+        n += 1;
+        if (n == max_matches) break;
+    }
+    return n;
+}
+
+/// The find through the whole document (#905): pages' texts read (here
+/// a few a frame without an Io), counted, a step taken and its match
+/// scrolled into view. The count for a find bar.
+fn findIn(f: *Ui.Frame, view: *PdfView, opts: Options, rect: Rect, s: *Scroll, z: f32, gap: f32) error{OutOfMemory}!find_bar.Count {
+    if (opts.find.len == 0) {
+        view.current_match = null;
+        view.pending_step = null;
+        view.reveal = false;
+        // The texts go with the find.
+        for (view.texts) |t| if (t) |x| view.gpa.free(x);
+        view.gpa.free(view.texts);
+        view.gpa.free(view.counts);
+        view.texts = &.{};
+        view.counts = &.{};
+        return .{};
+    }
+    const n = view.doc.pageCount();
+    if (view.texts.len != n) {
+        const texts = try view.gpa.alloc(?[]u8, n);
+        errdefer view.gpa.free(texts);
+        const counts = try view.gpa.alloc(?u32, n);
+        @memset(texts, null);
+        @memset(counts, null);
+        view.texts = texts;
+        view.counts = counts;
+        view.count_key = 0;
+    }
+    // The pages read already give their text: a step starts where one is.
+    var kept = view.kept.iterator();
+    while (kept.next()) |e| if (e.key_ptr.* < n and view.texts[e.key_ptr.*] == null) if (e.value_ptr.page) |*p| {
+        const t = try p.text(view.gpa);
+        view.texts[e.key_ptr.*] = t;
+    };
+    if (f.io == null or f.waker == null or view.reader_refused) {
+        var read: usize = 0;
+        for (view.texts, 0..) |*t, k| if (t.* == null) {
+            if (read == texts_a_frame) {
+                f.redrawIn(0);
+                break;
+            }
+            read += 1;
+            t.* = view.doc.textOf(view.gpa, k) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => &.{},
+            };
+        };
+    }
+    var h = std.hash.Wyhash.init(0);
+    h.update(opts.find);
+    h.update(&.{ @intFromBool(opts.match_case), @intFromBool(opts.whole_word) });
+    const key = h.final() | 1;
+    if (key != view.count_key) {
+        @memset(view.counts, null);
+        view.count_key = key;
+        view.current_match = null;
+    }
+    var count: find_bar.Count = .{};
+    var counted: usize = 0;
+    for (view.texts, view.counts) |t, *c| {
+        const text = t orelse {
+            count.searching = true;
+            continue;
+        };
+        if (c.* == null) {
+            if (counted == counts_a_frame) {
+                count.searching = true;
+                f.redrawIn(0);
+                continue;
+            }
+            counted += 1;
+            c.* = countIn(text, opts);
+        }
+        count.total += c.*.?;
+    }
+    count.total = @min(count.total, max_matches);
+    if (view.pending_step) |dir| {
+        view.pending_step = null;
+        const start: PdfView.Match = view.current_match orelse .{ .page = current(view, s.y + rect.h / 2, z, gap), .at = 0 };
+        if (stepFrom(view, opts, start, dir, view.current_match != null)) |m| {
+            view.current_match = m;
+            view.reveal = true;
+        }
+    }
+    // Into view: its line a third of the way down; its page's top till
+    // that page is read, then its line.
+    if (view.reveal) if (view.current_match) |m| {
+        s.y = pageTop(view, z, gap, m.page) - gap;
+        if (view.kept.getPtr(m.page)) |kp| {
+            view.reveal = false;
+            if (kp.page) |*p| {
+                const l = try p.layout(f.arena);
+                const b = try l.boxes(f.arena, m.at, m.at + opts.find.len);
+                if (b.len > 0) {
+                    s.y = pageTop(view, z, gap, m.page) + b[0].y * z - rect.h / 3;
+                    s.x = gap + (b[0].x + b[0].w / 2) * z - rect.w / 2;
+                }
+            }
+        }
+    };
+    if (view.current_match) |m| {
+        var at: usize = 0;
+        for (view.counts[0..m.page]) |c| at += c orelse 0;
+        var from: usize = 0;
+        const text = view.texts[m.page].?;
+        while (nextMatch(text, opts, from)) |x| : (from = x + opts.find.len) {
+            if (x >= m.at) break;
+            at += 1;
+        }
+        count.current = if (count.total > 0) @min(at, count.total - 1) else null;
+    }
+    return count;
+}
+
+/// The match after (or before) `start`, through the pages read, wrapping;
+/// `strict`: not `start` itself.
+fn stepFrom(view: *const PdfView, opts: Options, start: PdfView.Match, dir: PdfView.Direction, strict: bool) ?PdfView.Match {
+    const n = view.texts.len;
+    if (n == 0) return null;
+    var k: usize = 0;
+    while (k <= n) : (k += 1) {
+        const page = switch (dir) {
+            .next => (start.page + k) % n,
+            .previous => (start.page + n - k % n) % n,
+        };
+        const text = view.texts[page] orelse continue;
+        switch (dir) {
+            .next => {
+                const from = if (k == 0) start.at + (if (strict) opts.find.len else 0) else 0;
+                if (nextMatch(text, opts, from)) |at| {
+                    if (k == n and at >= start.at + @intFromBool(strict)) return null;
+                    return .{ .page = page, .at = at };
+                }
+            },
+            .previous => {
+                var last: ?usize = null;
+                var from: usize = 0;
+                while (nextMatch(text, opts, from)) |at| : (from = at + opts.find.len) {
+                    if (k == 0 and (at > start.at or (strict and at == start.at))) break;
+                    last = at;
+                }
+                if (last) |at| return .{ .page = page, .at = at };
+            },
+        }
+    }
+    return null;
 }
 
 const testing = std.testing;
@@ -687,9 +965,14 @@ const Fixture = struct {
     prim: t_ui.FakeClipboard = .{},
 
     fn init(x: *Fixture) !void {
+        return x.initWith(try threePages());
+    }
+
+    /// Over `bytes` (the fixture's to free).
+    fn initWith(x: *Fixture, bytes: []u8) !void {
         x.* = .{};
         try x.t.init();
-        x.bytes = try threePages();
+        x.bytes = bytes;
         x.doc = try pdf.Document.open(testing.allocator, x.bytes, .{});
         x.view = .init(testing.allocator, &x.doc);
     }
@@ -926,6 +1209,263 @@ test "#904: the I-beam over a page's text, not over its blank paper" {
     try testing.expectEqual(.default, x.f.cursor);
 }
 
+/// Three pages to search: "hello" and " world" two spans of one line
+/// over "Hello again"; "say hello"; "worldly HELLO".
+fn findPages() ![]u8 {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const stream = struct {
+        fn of(al: std.mem.Allocator, s: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(al, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ s.len, s });
+        }
+    }.of;
+    return test_pdf.build(testing.allocator, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 200 100] /Resources << /Font << /F1 6 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 8 0 R >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        try stream(a.allocator(), "BT /F1 10 Tf 20 50 Td (hello) Tj ( world) Tj 0 -20 Td (Hello again) Tj ET"),
+        try stream(a.allocator(), "BT /F1 10 Tf 20 50 Td (say hello) Tj ET"),
+        try stream(a.allocator(), "BT /F1 10 Tf 20 50 Td (worldly HELLO) Tj ET"),
+    } });
+}
+
+const semantics_Caret = @import("../core/semantics.zig").Caret;
+
+fn markColor(f: *const Ui.Frame) @import("../render/color.zig").Color {
+    const Theme = @import("../core/theme.zig").Theme;
+    return if (f.theme.level == .aaa) Theme.light.highContrast().colors.accent else Theme.light.colors.accent;
+}
+
+test "#905 review: matches don't overlap" {
+    try testing.expectEqual(1, countIn("aaa", .{ .find = "aa" }));
+    try testing.expectEqual(2, countIn("aaaa", .{ .find = "aa" }));
+}
+
+fn marksOf(f: *const Ui.Frame, alpha: f32) usize {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, markColor(f).fade(alpha))) {
+        n += 1;
+    };
+    return n;
+}
+
+test "#905: find counts through the whole document, pages not in view too; case and whole word" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    x.opts.find = "hello";
+    try x.frame();
+    try testing.expectEqual(find_bar.Count{ .total = 4 }, x.last.count);
+    x.opts.match_case = true;
+    try x.frame();
+    try testing.expectEqual(find_bar.Count{ .total = 2 }, x.last.count);
+    x.opts.match_case = false;
+    x.opts.find = "world";
+    try x.frame();
+    try testing.expectEqual(2, x.last.count.total);
+    x.opts.whole_word = true;
+    try x.frame();
+    try testing.expectEqual(1, x.last.count.total);
+    x.opts.find = "orld"; // "w" before it
+    try x.frame();
+    try testing.expectEqual(0, x.last.count.total);
+}
+
+test "#905: without an Io a few pages' text a frame, another frame asked till all are in" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var objects: std.ArrayList([]const u8) = .empty;
+    try objects.append(a.allocator(), "<< /Type /Catalog /Pages 2 0 R >>");
+    try objects.append(a.allocator(), "<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 6 /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> >>");
+    try objects.append(a.allocator(), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (0..6) |_| try objects.append(a.allocator(), "<< /Type /Page /Parent 2 0 R /Contents 10 0 R >>");
+    try objects.append(a.allocator(), "<< /Length 38 >>\nstream\nBT /F1 10 Tf 20 50 Td (hello) Tj ET\nendstream");
+    var x: Fixture = undefined;
+    try x.initWith(try test_pdf.build(testing.allocator, .{ .objects = objects.items }));
+    defer x.deinit();
+    x.opts.find = "hello";
+    try x.frame();
+    try testing.expectEqual(find_bar.Count{ .total = 4, .searching = true }, x.last.count);
+    try testing.expectEqual(0, x.f.redraw_in.?);
+    try x.frame();
+    try testing.expectEqual(find_bar.Count{ .total = 6 }, x.last.count);
+}
+
+test "#905 review: a step starts at the page in view, its text taken from the page read, before the rest is in" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var objects: std.ArrayList([]const u8) = .empty;
+    try objects.append(a.allocator(), "<< /Type /Catalog /Pages 2 0 R >>");
+    try objects.append(a.allocator(), "<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 6 /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> >>");
+    try objects.append(a.allocator(), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (0..6) |_| try objects.append(a.allocator(), "<< /Type /Page /Parent 2 0 R /Contents 10 0 R >>");
+    try objects.append(a.allocator(), "<< /Length 38 >>\nstream\nBT /F1 10 Tf 20 50 Td (hello) Tj ET\nendstream");
+    var x: Fixture = undefined;
+    try x.initWith(try test_pdf.build(testing.allocator, .{ .objects = objects.items }));
+    defer x.deinit();
+    try x.frame();
+    t_ui.click(&x.t.ui, 100, 50);
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    try x.frame();
+    x.opts.find = "hello";
+    x.view.step(.next);
+    try x.frame();
+    try testing.expect(x.view.current_match.?.page >= 4);
+}
+
+test "#905: a match across two spans is marked on its glyphs, on both; the current one stronger" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    x.opts.find = "o w";
+    try x.frame();
+    try testing.expectEqual(1, x.last.count.total);
+    try testing.expectEqual(2, marksOf(&x.f, 0.35)); // a box on each span
+    x.view.step(.next);
+    try x.frame();
+    try testing.expectEqual(0, x.last.count.current.?);
+    try testing.expectEqual(0, marksOf(&x.f, 0.35));
+    try testing.expectEqual(2, marksOf(&x.f, 0.7));
+    // Not by shade alone: outlined too.
+    var outlined: usize = 0;
+    for (x.f.list.commands.items) |c| if (c == .border and std.meta.eql(c.border.color, markColor(&x.f))) {
+        outlined += 1;
+    };
+    try testing.expectEqual(2, outlined);
+    // A find cleared lets the texts go.
+    // On the first line, right of "hell": past x = 8 + 20 + 15.
+    for (x.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, markColor(&x.f).fade(0.7))) {
+        try testing.expect(c.rect.bounds.x > 8 + 20 + 15 and c.rect.bounds.y > 8 + 35 and c.rect.bounds.y + c.rect.bounds.h < 8 + 55);
+    };
+    x.opts.find = "";
+    try x.frame();
+    try testing.expectEqual(0, x.view.texts.len);
+}
+
+test "#905: step goes through the matches in document order and wraps both ways, scrolling each into view" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    x.opts.find = "hello";
+    try x.frame();
+    const want = [_]usize{ 0, 1, 2, 3, 0 };
+    for (want) |k| {
+        x.view.step(.next);
+        try x.frame();
+        try testing.expectEqual(k, x.last.count.current.?);
+    }
+    x.view.step(.previous);
+    try x.frame();
+    try testing.expectEqual(3, x.last.count.current.?);
+    try testing.expectEqual(2, x.last.page); // scrolled to its page
+    // Screen readers: the match is the page's caret ("worldly HELLO").
+    var told = false;
+    for (x.f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Page 3 of 3")) {
+        told = true;
+        try testing.expectEqual(semantics_Caret{ .at = 13, .anchor = 8 }, n.caret.?);
+    };
+    try testing.expect(told);
+    // Another query: no current one.
+    x.opts.find = "say";
+    try x.frame();
+    try testing.expectEqual(find_bar.Count{ .total = 1 }, x.last.count);
+}
+
+test "#905: off the frame's thread the count grows as pages come in, searching till all are; a query changed meanwhile counts anew" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    x.io = true;
+    x.view.holdReads();
+    x.opts.find = "world";
+    try x.frame();
+    try testing.expect(x.last.count.searching);
+    try testing.expectEqual(0, x.last.count.total);
+    x.opts.find = "hello";
+    try x.frame();
+    x.view.releaseReads();
+    var frames: usize = 0;
+    while (x.last.count.searching) : (frames += 1) {
+        try testing.expect(frames < 50);
+        x.t.ui.waker.settle(testing.io);
+        _ = x.t.ui.waker.take();
+        try x.frame();
+    }
+    try testing.expectEqual(4, x.last.count.total);
+}
+
+test "#905: out of memory reading or counting: an error, nothing kept half, the count right once memory is back" {
+    var fail_at: usize = 0;
+    while (true) : (fail_at += 1) {
+        var x: Fixture = undefined;
+        try x.initWith(try findPages());
+        defer x.deinit();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        x.view.gpa = failing.allocator();
+        x.opts.find = "hello";
+        const failed = if (x.frame()) false else |e| blk: {
+            try testing.expectEqual(error.OutOfMemory, e);
+            break :blk true;
+        };
+        if (failed) x.f.end() catch {};
+        failing.fail_index = std.math.maxInt(usize);
+        try x.frame();
+        try testing.expectEqual(find_bar.Count{ .total = 4 }, x.last.count);
+        if (!failed) break;
+    }
+}
+
+test "#905: the view freed while a long document's text is read: it waits, nothing leaked" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var objects: std.ArrayList([]const u8) = .empty;
+    try objects.append(a.allocator(), "<< /Type /Catalog /Pages 2 0 R >>");
+    var kids: std.ArrayList(u8) = .empty;
+    for (0..500) |k| try kids.print(a.allocator(), "{d} 0 R ", .{k + 4});
+    try objects.append(a.allocator(), try std.fmt.allocPrint(a.allocator(), "<< /Type /Pages /Kids [{s}] /Count 500 /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> >>", .{kids.items}));
+    try objects.append(a.allocator(), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (0..500) |_| try objects.append(a.allocator(), "<< /Type /Page /Parent 2 0 R /Contents 504 0 R >>");
+    try objects.append(a.allocator(), "<< /Length 38 >>\nstream\nBT /F1 10 Tf 20 50 Td (hello) Tj ET\nendstream");
+    var x: Fixture = undefined;
+    try x.initWith(try test_pdf.build(testing.allocator, .{ .objects = objects.items }));
+    defer x.deinit();
+    x.io = true;
+    x.opts.find = "hello";
+    try x.frame();
+    try testing.expect(x.last.count.searching);
+}
+
+test "#905: typing in a find bar and Enter in one frame finds and steps to the first match" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    var find: find_bar.Find = .{};
+    defer find.deinit(testing.allocator);
+    const bar_src = @src();
+    const view_src = @src();
+    find.show(false);
+    var f: Ui.Frame = undefined;
+    for (0..2) |_| { // the field focused a frame on (#631)
+        f = try x.t.frame(300, 260, 1);
+        _ = try find_bar.findBar(&f, bar_src, .{ .x = 0, .y = 220, .w = 300, .h = 40 }, testing.allocator, &find, .{});
+        _ = try pdfView(&f, view_src, .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &x.view, .{ .find = find.query.items });
+        try f.end();
+        x.t.ui.clock_ms += 16;
+    }
+    t_ui.typeText(&x.t.ui, "hello");
+    t_ui.key(&x.t.ui, .enter);
+    f = try x.t.frame(300, 260, 1);
+    const r = try find_bar.findBar(&f, bar_src, .{ .x = 0, .y = 220, .w = 300, .h = 40 }, testing.allocator, &find, .{});
+    for (r.changes) |c| if (c == .next) x.view.step(.next);
+    const got = try pdfView(&f, view_src, .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &x.view, .{ .find = find.query.items });
+    try f.end();
+    try testing.expectEqual(find_bar.Count{ .current = 0, .total = 4 }, got.count);
+}
+
 test "#240: scrolling reads the pages coming into view, keeps at most max_kept" {
     var x: Fixture = undefined;
     try x.init();
@@ -981,7 +1521,7 @@ test "#240: find marks each place the text shows on the pages in view, case asid
     x.opts.find = "WORLD";
     try x.frame();
     try testing.expectEqual(1, x.last.matches);
-    const accent = x.f.theme.colors.accent.fade(0.35);
+    const accent = markColor(&x.f).fade(0.35);
     var marks: std.ArrayList(Rect) = .empty;
     for (x.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, accent)) try marks.append(x.f.arena, c.rect.bounds);
     try testing.expectEqual(1, marks.items.len);

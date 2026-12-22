@@ -94,6 +94,9 @@ pub const Output = struct {
 pub const Limits = struct {
     max_items: usize = 1 << 20,
     max_spans: usize = 1 << 18,
+    /// Text only (#905): nothing drawn, no glyph outline made, no image
+    /// decoded.
+    text_only: bool = false,
     /// Bytes of text the page's spans keep, all told: past it a span
     /// keeps none (#904: each byte costs a caret too).
     max_text: usize = 1 << 22,
@@ -266,6 +269,8 @@ const Interp = struct {
     tm: Transform = .identity,
     tlm: Transform = .identity,
     ops: usize = 0,
+    /// Items a text-only run didn't keep (`Limits.text_only`).
+    skipped: usize = 0,
     /// Bytes of text the spans kept (`Limits.max_text`).
     text_used: usize = 0,
     forms: usize = 0,
@@ -301,6 +306,18 @@ const Interp = struct {
     }
 
     fn add(it: *Interp, item: Item) IErr!void {
+        // Text alone: counted, not kept, so it stops where a drawn run
+        // would.
+        // ponytail: images aren't decoded, so the page's decode budget
+        // lasts longer than a drawn run's.
+        if (it.limits.text_only) {
+            if (it.out.items.items.len + it.skipped >= it.limits.max_items) {
+                it.full = true;
+                return;
+            }
+            it.skipped += 1;
+            return;
+        }
         if ((item == .shape or item == .image) and (it.gs.blend != .normal or it.gs.smask != null)) return it.addBlended(item);
         if (it.out.items.items.len >= it.limits.max_items) {
             it.full = true;
@@ -691,7 +708,7 @@ const Interp = struct {
             const before_starts = starts.items.len;
             const p0 = it.pen();
             const mode = ts.mode;
-            if (f.type3) |t3| {
+            if (it.limits.text_only) {} else if (f.type3) |t3| {
                 if (mode != 3 and mode != 7 and code.value < 256) {
                     const trm = (Transform{ .a = ts.size * ts.th, .d = ts.size, .f = ts.rise }).then(it.tm).then(it.gs.ctm);
                     try it.type3Glyph(t3, t3.procs[code.value], trm);
@@ -1059,6 +1076,7 @@ const Interp = struct {
     /// Draws image `s`; `key`, its object number, keeps it decoded for
     /// the page's other uses (unless it's a stencil, in the fill color).
     fn drawImage(it: *Interp, s: syntax.Stream, res: Dict, key: ?u32) IErr!void {
+        if (it.limits.text_only) return;
         const mask = try it.file.resolve(s.dict.get("ImageMask") orelse .null);
         const cacheable = key != null and !(mask == .boolean and mask.boolean);
         const img = (if (cacheable) it.images.get(key.?) else null) orelse decoded: {
