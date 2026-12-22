@@ -254,7 +254,7 @@ macOS; M1–M5 are the history). Editor issues go to forinda/swala. One branch a
 
 Claude Code setup in `.claude/`:
 
-- **Agents** (`agents/`): `planner` (read-only; returns a story's plan, decisions for the maintainer first) and
+- **Agents** (`agents/`): builders (`zui-builder`: a story from its issue to a PR into a batch branch, in a shared clone of its own, beside other builders; `media-builder`, `platform-builder`, `widget-builder`: the same with their area's rules, reviewing their own diff against that area's reviewer checklist), `planner` (read-only; returns a story's plan, decisions for the maintainer first) and
   read-only reviewers: `ui-reviewer`, `a11y-reviewer`, `protocol-reviewer` (Wayland, D-Bus, portals, AT-SPI),
   `text-reviewer` (fonts, text, media, time); `zui-content` (YouTube titles, descriptions, tags, five thumbnail
   variants and posters for zui's streams, from the repo's facts; drafts only; swala's is `swala-content` there).
