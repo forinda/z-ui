@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The smallest zui app: a window with a line of text and a button that
-//! counts its clicks, one under the other (`zui.layout`). The getting
+//! counts its clicks, one under the other (`zui.builder`). The getting
 //! started guide walks through it
 //! (https://zui.forinda.org/guide/getting-started).
 //!
@@ -13,47 +13,48 @@ const zui = @import("zui");
 /// zui logs every Wayland message at `debug`; keep the terminal quiet.
 pub const std_options: std.Options = .{ .log_level = .info };
 
-/// The app's state, kept across frames. zui is immediate mode: `build`
-/// draws the whole window from it every frame, and widgets report what
-/// happened to them (a button returns true on the frame it's pressed).
-/// Public so zui's benchmarks build its frames too.
+/// The app's state, kept across frames. zui is immediate mode: the
+/// screen is drawn from it every frame. Public so zui's benchmarks build
+/// its frames too.
 pub const App = struct {
     clicks: u32 = 0,
 
-    /// Draws a frame. Sizes are in pixels: the theme's are logical, so
-    /// they're multiplied by `f.scale` (2 on a HiDPI screen).
-    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-        const w = zui.widgets;
-        f.title = "hello";
-        // zui draws only what's built: the window's background first.
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+    /// What the screen asks for: here, one thing.
+    pub const Msg = enum { clicked };
 
-        var buf: [64]u8 = undefined;
+    /// Changes the state for a message, after the frame's widgets.
+    pub fn update(app: *App, msg: Msg) void {
+        switch (msg) {
+            .clicked => app.clicks += 1,
+        }
+    }
+
+    /// The window: a column padded from its edges, the text (a title in
+    /// the theme's type scale: bold, larger), then the button, each as
+    /// big as its content. Sizes are logical pixels; spacing a theme
+    /// step.
+    fn screen(app: *const App, ui: *Ui) void {
         const text = switch (app.clicks) {
             0 => "Hello from zui.",
             1 => "Clicked once.",
-            else => try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks}),
+            else => ui.fmt("Clicked {d} times.", .{app.clicks}),
         };
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+            ui.label(text).set(.role, .title),
+            ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
+        });
+    }
 
-        // A column, padded from the window's edges: the text, then the
-        // button, each as big as its content (`labelContent`,
-        // `buttonContent`). `solve` places them in `f.client`: the
-        // window less its title bar, when zui draws one.
-        const pad = f.theme.spacing.xl * f.scale;
-        var l: zui.layout.Layout = .init(f.arena);
-        const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
-        // The text is a title in the theme's type scale (bold, larger).
-        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{ .role = .title }) });
-        const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
-        l.solve(f.client);
-
-        // Then each widget is drawn at its node's rect. `@src()` gives
-        // the button a stable identity across frames, so zui can tell
-        // it's the one pressed (and keep its hover, focus).
-        try w.label(f, l.rect(label), text, .{ .role = .title });
-        if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
+    /// Draws a frame: lays the screen out in the window (less its title
+    /// bar, when zui draws one), builds its widgets, then sends
+    /// `update` what was clicked.
+    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+        f.title = "hello";
+        try zui.builder.render(f, app, screen);
     }
 };
+
+const Ui = zui.builder.Ui(App);
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
