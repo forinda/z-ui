@@ -1219,9 +1219,10 @@ pub const Frame = struct {
     /// From here until `popInputClip`, widgets take the pointer only
     /// inside `r` (and the input clips around it): a scroll view's
     /// viewport, so what's scrolled under a fixed header or out of sight
-    /// takes no click. Semantic bounds are cut to it too. Keys and Tab
-    /// still reach a widget scrolled out (a scroll view brings the
-    /// focused one into view).
+    /// takes no click, and a screen reader's hit test finds only what's
+    /// shown (`Node.shown`). Keys and Tab still reach a widget scrolled
+    /// out: a scroll view brings it into view where it does so itself
+    /// (the About dialog's pages).
     ///
     /// The cut is made at `popInputClip`, so a widget between them still
     /// sees its own whole region (a scroll view bringing the focused
@@ -1231,13 +1232,14 @@ pub const Frame = struct {
             .rect = r,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
             .nodes_from = f.semantics.nodes.items.len,
+            .layer = f.currentLayer(),
         });
     }
 
     /// Ends what `pushInputClip` began: the regions added since cut to
     /// it (wholly outside: empty, a Tab stop still, no pointer), and the
-    /// semantic nodes half inside it cut to their shown part (wholly
-    /// outside, they keep their place: `clipped`).
+    /// nodes described since in its layer given their shown part
+    /// (`Node.shown`; a popup's nodes, in a layer of their own, aren't).
     pub fn popInputClip(f: *Frame) void {
         const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].input_clips_from else 0;
         if (f.input_clips.items.len <= from) return;
@@ -1246,12 +1248,19 @@ pub const Frame = struct {
             r.rect = cut(c.rect, r.rect);
         };
         for (f.semantics.nodes.items[@min(c.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
-            if (overlaps(c.rect, n.bounds)) n.bounds = cut(c.rect, n.bounds);
+            if (n.layer == c.layer) n.shown = cut(c.rect, n.shown orelse n.bounds);
         }
     }
 
     /// A `pushInputClip` not popped yet.
-    pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize };
+    pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// The `Node.layer` a node described now is given.
+    fn currentLayer(f: *const Frame) u32 {
+        if (f.open_layers.items.len == 0) return 0;
+        const at = f.open_layers.items[f.open_layers.items.len - 1].index;
+        return @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
+    }
 
     /// What's drawn now is cut to; null when nothing is (a layer starts
     /// unclipped).
@@ -1732,10 +1741,7 @@ pub const Frame = struct {
             };
         }
         // Layers are painted by z, then in the order pushed (`end`).
-        if (f.open_layers.items.len > 0) {
-            const at = f.open_layers.items[f.open_layers.items.len - 1].index;
-            f.semantics.nodes.items[i].layer = @as(u32, @backingInt(f.layers.items[at].z)) << 16 | @as(u32, @intCast(@min(at + 1, 0xffff)));
-        }
+        f.semantics.nodes.items[i].layer = f.currentLayer();
         return i;
     }
 

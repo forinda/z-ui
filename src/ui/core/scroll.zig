@@ -609,16 +609,23 @@ test "#831: content scrolled under a fixed header doesn't take the header's clic
     try testing.expect(!got.button);
 }
 
-test "#831: a node half scrolled out is as big as its shown part; nested views cut to both" {
+test "#831: a node half scrolled out keeps its bounds, its shown part cut to both views; a popup's nodes inside aren't cut" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     var f = try ui.begin(200, 200, 1);
     const s: Scroll = .{};
     try s.begin(&f, .{ .x = 0, .y = 20, .w = 100, .h = 80 });
     try s.begin(&f, .{ .x = 50, .y = 0, .w = 100, .h = 200 });
-    try f.describe(.{ .id = testId(5), .role = .button, .label = "B", .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 40 } });
+    const b: Rect = .{ .x = 0, .y = 0, .w = 100, .h = 40 };
+    try f.describe(.{ .id = testId(5), .role = .button, .label = "B", .bounds = b });
+    try f.pushLayer(.popup);
+    try f.describe(.{ .id = testId(6), .role = .menu, .label = "M", .bounds = b });
+    try f.popLayer();
     try s.end(&f);
     try s.end(&f);
-    try testing.expectEqual(Rect{ .x = 50, .y = 20, .w = 50, .h = 20 }, f.semantics.nodes.items[0].bounds);
+    const nodes = f.semantics.nodes.items;
+    try testing.expectEqual(b, nodes[0].bounds);
+    try testing.expectEqual(Rect{ .x = 50, .y = 20, .w = 50, .h = 20 }, nodes[0].shown.?);
+    try testing.expectEqual(null, nodes[1].shown);
     try f.end();
 }
