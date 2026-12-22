@@ -55,6 +55,10 @@ pub const Interaction = @import("core/input.zig").Interaction;
 /// (`Frame.dragSource`, `Frame.dropTarget`).
 pub const drag = @import("core/drag.zig");
 pub const layout = @import("core/layout.zig");
+/// Screens composed as chains on one node model: a generic `set`,
+/// messages to `App.update`, bindings to the app's fields, grid
+/// children placed automatically (#848).
+pub const builder = @import("builder/builder.zig");
 /// Actions: one command for menus, the palette, shortcuts and the
 /// desktop, heard once a frame (`action.dispatch`).
 pub const action = @import("core/action.zig");
@@ -491,6 +495,9 @@ test {
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
     _ = @import("render/golden.zig");
+    _ = @import("builder/grid.zig");
+    _ = @import("builder/builder.zig");
+    _ = @import("builder/screen.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");

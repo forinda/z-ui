@@ -38,6 +38,8 @@ const Interaction = @import("../core/input.zig").Interaction;
 const label = @import("label.zig");
 const common = @import("common.zig");
 const Color = @import("../render/color.zig").Color;
+const layout = @import("../core/layout.zig");
+const button = @import("button.zig");
 
 /// How a segmented control or toggle group is built.
 pub const Options = struct {
@@ -63,6 +65,15 @@ pub const ToggleOptions = struct {
     /// Shown, but takes no clicks, keys or focus.
     disabled: bool = false,
 };
+
+/// A segmented control's size for layout: equal segments, each as wide
+/// as the widest label needs as a button (`button.content`), a control
+/// high.
+pub fn content(f: *Ui.Frame, labels: []const []const u8) error{OutOfMemory}!layout.Content {
+    var widest: f32 = 0;
+    for (labels) |l| widest = @max(widest, (try button.content(f, l)).max_width);
+    return common.fixedContent(f, widest * @as(f32, @floatFromInt(labels.len)), common.controlHeight(f));
+}
 
 /// A segmented control across `rect` (pixels): one segment per label,
 /// equally wide. `current` is the chosen segment's index (pulled back
@@ -563,4 +574,17 @@ test "#499: a key and a click turning two toggles in one frame both show in what
     _ = try styleBar(&t, &on, &got);
     try testing.expect(got);
     try testing.expectEqual([3]bool{ true, true, false }, on);
+}
+
+test "#848: a segmented control's content: equal segments as wide as the widest label with padding, a control high" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 100, 1);
+    const labels = [_][]const u8{ "Day", "Week", "Month" };
+    var widest: f32 = 0;
+    for (labels) |l| widest = @max(widest, (try button.content(&f, l)).max_width);
+    const c = try content(&f, &labels);
+    try testing.expectEqual(3 * widest, c.max_width);
+    try testing.expectEqual(common.controlHeight(&f), c.height(c.ctx, c.max_width));
 }

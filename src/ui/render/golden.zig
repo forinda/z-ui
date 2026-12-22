@@ -62,6 +62,56 @@ pub fn expectMatchesFile(b: Bitmap, path: []const u8) !void {
     return checkFile(path, b, updating());
 }
 
+/// Checks `text` against the golden text file at `path` (a `.txt` path
+/// from where the tests run, its folders made), as `expectMatchesFile`
+/// checks an image: missing written and the test fails once, a mismatch
+/// writes `<name>.actual.txt` beside it, a match removes that,
+/// `ZUI_UPDATE_GOLDENS=1` writes it over. For a semantic tree
+/// (`semantics.write`) or anything else a frame says in text.
+pub fn expectTextMatchesFile(text: []const u8, path: []const u8) !void {
+    return checkText(path, text, updating());
+}
+
+fn checkText(path: []const u8, text: []const u8, update: bool) !void {
+    if (!std.mem.endsWith(u8, path, ".txt")) return error.NotText;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const dir_name = std.fs.path.dirname(path) orelse ".";
+    const base = std.fs.path.basename(path);
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(io, dir_name, .{});
+    defer dir.close(io);
+    const actual_path = try std.mem.concat(gpa, u8, &.{ base[0 .. base.len - ".txt".len], ".actual.txt" });
+    defer gpa.free(actual_path);
+    const golden = dir.readFileAlloc(io, base, gpa, .limited(max_text + 1)) catch |err| switch (err) {
+        error.FileNotFound => {
+            try dir.writeFile(io, .{ .sub_path = base, .data = text });
+            if (update) return;
+            log.warn("golden: wrote new {s}; look at it, then commit it", .{path});
+            return error.GoldenWritten;
+        },
+        else => return err,
+    };
+    defer gpa.free(golden);
+    if (!std.mem.eql(u8, golden, text)) {
+        if (update) {
+            try dir.writeFile(io, .{ .sub_path = base, .data = text });
+            try remove(dir, actual_path);
+            log.info("golden: updated {s}", .{path});
+            return;
+        }
+        try dir.writeFile(io, .{ .sub_path = actual_path, .data = text });
+        const at = std.mem.indexOfDiff(u8, golden, text) orelse 0;
+        const line = std.mem.count(u8, golden[0..@min(at, golden.len)], "\n") + 1;
+        log.warn("golden: {s} differs from line {}; the text is saved as {s}/{s}", .{ path, line, dir_name, actual_path });
+        log.warn("golden: to accept it, run the tests again with {s}=1", .{update_env});
+        return error.GoldenMismatch;
+    }
+    try remove(dir, actual_path);
+}
+
+/// The largest text golden read.
+pub const max_text = 1 << 20;
+
 /// The environment variable that turns a mismatch into an update.
 pub const update_env = "ZUI_UPDATE_GOLDENS";
 
@@ -297,4 +347,21 @@ test "an app's golden must be a .png path" {
     var px: [4]u32 = undefined;
     const b = solid(&px, 2, 2, 0xff336699);
     try testing.expectError(error.NotPng, checkFile("window.bmp", b, false));
+}
+
+test "a text golden: a missing one is written and fails once, a match passes, a change fails and writes the actual text" {
+    testing.log_level = .err; // its warnings are expected (#606)
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = tmpPath(&buf, tmp, "trees/hello.tree.txt");
+    try testing.expectError(error.GoldenWritten, checkText(path, "button \"Click me\"\n", false));
+    try checkText(path, "button \"Click me\"\n", false);
+    try testing.expectError(error.GoldenMismatch, checkText(path, "button \"Press\"\n", false));
+    const actual = try tmp.dir.readFileAlloc(testing.io, "trees/hello.tree.actual.txt", testing.allocator, .limited(1 << 10));
+    defer testing.allocator.free(actual);
+    try testing.expectEqualStrings("button \"Press\"\n", actual);
+    try checkText(path, "button \"Press\"\n", true); // updating writes it over
+    try checkText(path, "button \"Press\"\n", false);
+    try testing.expect(!exists(tmp.dir, "trees/hello.tree.actual.txt"));
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The smallest zui app: a window with a line of text and a button that
-//! counts its clicks, one under the other (`zui.layout`). The getting
+//! counts its clicks, one under the other (`zui.builder`). The getting
 //! started guide walks through it
 //! (https://zui.forinda.org/guide/getting-started).
 //!
@@ -13,47 +13,56 @@ const zui = @import("zui");
 /// zui logs every Wayland message at `debug`; keep the terminal quiet.
 pub const std_options: std.Options = .{ .log_level = .info };
 
-/// The app's state, kept across frames. zui is immediate mode: `build`
-/// draws the whole window from it every frame, and widgets report what
-/// happened to them (a button returns true on the frame it's pressed).
-/// Public so zui's benchmarks build its frames too.
+/// The app's state, kept across frames. zui is immediate mode: the
+/// screen is drawn from it every frame. Public so zui's benchmarks build
+/// its frames too.
 pub const App = struct {
     clicks: u32 = 0,
 
-    /// Draws a frame. Sizes are in pixels: the theme's are logical, so
-    /// they're multiplied by `f.scale` (2 on a HiDPI screen).
-    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
-        const w = zui.widgets;
-        f.title = "hello";
-        // zui draws only what's built: the window's background first.
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+    /// What the screen asks for: here, one thing.
+    pub const Msg = enum { clicked };
 
-        var buf: [64]u8 = undefined;
-        const text = switch (app.clicks) {
+    /// What `hello.zon`, the same screen as a file, leaves to code.
+    pub const Slot = enum { text };
+
+    /// Changes the state for a message, after the frame's widgets.
+    pub fn update(app: *App, msg: Msg) void {
+        switch (msg) {
+            .clicked => app.clicks += 1,
+        }
+    }
+
+    /// The window: a column padded from its edges, the text (a title in
+    /// the theme's type scale: bold, larger), then the button, each as
+    /// big as its content. Sizes are logical pixels; spacing a theme
+    /// step.
+    fn screen(app: *const App, ui: *Ui) void {
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+            text(app, ui),
+            ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
+        });
+    }
+
+    /// The text, counting the clicks.
+    fn text(app: *const App, ui: *Ui) Ui.Node {
+        const words = switch (app.clicks) {
             0 => "Hello from zui.",
             1 => "Clicked once.",
-            else => try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks}),
+            else => ui.fmt("Clicked {d} times.", .{app.clicks}),
         };
+        return ui.label(words).set(.role, .title).node();
+    }
 
-        // A column, padded from the window's edges: the text, then the
-        // button, each as big as its content (`labelContent`,
-        // `buttonContent`). `solve` places them in `f.client`: the
-        // window less its title bar, when zui draws one.
-        const pad = f.theme.spacing.xl * f.scale;
-        var l: zui.layout.Layout = .init(f.arena);
-        const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
-        // The text is a title in the theme's type scale (bold, larger).
-        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{ .role = .title }) });
-        const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
-        l.solve(f.client);
-
-        // Then each widget is drawn at its node's rect. `@src()` gives
-        // the button a stable identity across frames, so zui can tell
-        // it's the one pressed (and keep its hover, focus).
-        try w.label(f, l.rect(label), text, .{ .role = .title });
-        if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
+    /// Draws a frame: lays the screen out in the window (less its title
+    /// bar, when zui draws one), builds its widgets, then sends
+    /// `update` what was clicked.
+    pub fn build(app: *App, f: *zui.Ui.Frame) !void {
+        f.title = "hello";
+        try zui.builder.render(f, app, screen);
     }
 };
+
+const Ui = zui.builder.Ui(App);
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -132,5 +141,60 @@ test "hello: the text over the button, padded from the window's edges, on the th
         // Every pixel drawn: the window's corner is the background.
         const bg = zui.Theme.dark.colors.background;
         try testing.expectEqual(@as(u32, 0xff000000) | @as(u32, bg.r) << 16 | @as(u32, bg.g) << 8 | bg.b, w.bitmap().pixels[0]);
+    }
+}
+
+/// The last frame's semantic tree as text, for a golden.
+fn tree(ui: *const zui.Ui) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try zui.semantics.write(ui.semantics, &out.writer);
+    return out.toOwnedSlice();
+}
+
+test "hello: its window and tree as they were drawn, at 1x and 2x (the builder's bar, #848)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .clicks = 3 };
+    for ([_]f32{ 1, 2 }, [_][]const u8{ "hello", "hello_2x" }) |scale, name| {
+        var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, App.build);
+        var path: [64]u8 = undefined;
+        try zui.testing.golden.expectMatchesFile(w.bitmap(), try std.fmt.bufPrint(&path, "examples/testdata/golden/{s}.png", .{name}));
+        const t = try tree(&ui);
+        defer gpa.free(t);
+        try zui.testing.golden.expectTextMatchesFile(t, try std.fmt.bufPrint(&path, "examples/testdata/{s}.tree.txt", .{name}));
+    }
+}
+
+test "hello: hello.zon, its screen as a file, draws its window and tree as the chain does (#850)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
+    var app: App = .{ .clicks = 3 };
+    const build = struct {
+        fn build(a: *App, f: *zui.Ui.Frame) !void {
+            f.title = "hello";
+            try zui.builder.show(f, a, @import("hello.zon"), .{ .text = App.text });
+        }
+    }.build;
+    for ([_]f32{ 1, 2 }, [_][]const u8{ "hello", "hello_2x" }) |scale, name| {
+        var w: zui.headless.Window = try .open(gpa, @intFromFloat(400 * scale), @intFromFloat(200 * scale), scale);
+        defer w.close();
+        try ui.run(testing.io, &w, &app, build);
+        var path: [64]u8 = undefined;
+        try zui.testing.golden.expectMatchesFile(w.bitmap(), try std.fmt.bufPrint(&path, "examples/testdata/golden/{s}.png", .{name}));
+        const t = try tree(&ui);
+        defer gpa.free(t);
+        try zui.testing.golden.expectTextMatchesFile(t, try std.fmt.bufPrint(&path, "examples/testdata/{s}.tree.txt", .{name}));
+        var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{});
     }
 }

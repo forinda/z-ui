@@ -1,0 +1,10 @@
+label "Tasks" @12,12 58x25
+text_input "What needs doing?" = "Call the bank" @12,49 372x25
+button "Add" @388,49 80x25
+checkbox "Buy milk" @12,86 456x25
+checkbox "Write docs" [checked] @12,115 456x25
+checkbox "Water the plants" @12,144 456x25
+checkbox "Fix the bike" @12,173 456x25
+checkbox "Book the train" @12,202 456x25
+checkbox "Read a chapter" @12,231 456x25
+status "1 of 7 done" @0,296 480x24
