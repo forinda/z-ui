@@ -109,7 +109,37 @@ pub const Padding = struct {
 };
 
 /// The kinds of node.
-pub const Kind = enum { row, column, grid, label, button, icon_button, checkbox, @"switch", segmented, text_field, dialog, tabs, custom };
+pub const Kind = enum {
+    row,
+    column,
+    grid,
+    label,
+    button,
+    icon_button,
+    checkbox,
+    @"switch",
+    segmented,
+    text_field,
+    dialog,
+    tabs,
+    custom,
+    // #862: simple controls.
+    radio_group,
+    toggle_button,
+    toggle_group,
+    slider,
+    number_field,
+    search_field,
+    progress,
+    progress_ring,
+    spinner,
+    icon,
+    separator,
+    rich_label,
+    shortcut_label,
+    time_label,
+    image,
+};
 
 /// What every node has: its size, its key among its siblings (in place
 /// of its position, so it keeps its state when they're reordered), and
@@ -156,6 +186,38 @@ pub const Grid = struct {
 /// A checkbox's or switch's value when it isn't bound to a field.
 pub const Checked = struct { checked: bool = false };
 
+/// A badge over a button's end (`widgets.badge`): a count, a word, a dot.
+pub const Badged = struct { badge: ?w.Badge = null };
+
+/// A radio group's own: what it chooses, its radios side by side.
+pub const RadioGroup = struct {
+    style: Ui_.Style = .{},
+    label: []const u8 = "",
+    disabled: bool = false,
+    horizontal: bool = false,
+};
+
+/// A slider's range.
+pub const Range = struct { min: f32 = 0, max: f32 = 100 };
+
+/// A progress bar's fraction, 0 to 1; null: of unknown length.
+pub const Fraction = struct { value: ?f32 = null };
+
+/// A progress ring's fraction, 0 to 1.
+pub const RingFraction = struct { value: f32 = 0 };
+
+/// A rich label's spans (`widgets.RichLabelSpan`).
+pub const Spans = struct { spans: []const w.RichSpan = &.{} };
+
+/// A shortcut label's shortcuts.
+pub const Shortcuts = struct { shortcuts: []const @import("../core/action.zig").Shortcut = &.{} };
+
+/// When a time label's time is.
+pub const At = struct { at: @import("../time/zone.zig").Instant = .{ .ns = 0 } };
+
+/// An image's pixels.
+pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
+
 /// Options fields the builder sets itself, or whose results no message
 /// carries yet (a tab strip's closes and moves).
 // ponytail: tabs neither close nor move: `tabBar`'s results as messages
@@ -172,13 +234,28 @@ pub fn Props(comptime k: Kind) type {
         .column => Merge(&.{ Common, Container, Flex }),
         .grid => Merge(&.{ Common, Container, Grid }),
         .label => Merge(&.{ Common, w.LabelOptions }),
-        .button, .icon_button => Merge(&.{ Common, w.ButtonOptions }),
+        .button, .icon_button => Merge(&.{ Common, w.ButtonOptions, Badged }),
         .checkbox, .@"switch" => Merge(&.{ Common, w.CheckOptions, Checked }),
         .segmented => Merge(&.{ Common, w.SegmentedOptions }),
         .text_field => Merge(&.{ Common, w.TextInputOptions }),
         .dialog => Merge(&.{ Common, Container, w.DialogOptions }),
         .tabs => Merge(&.{ Common, w.TabsOptions }),
         .custom => Common,
+        .radio_group => Merge(&.{ Common, RadioGroup }),
+        .toggle_button => Merge(&.{ Common, w.ToggleOptions, Checked, Badged }),
+        .toggle_group => Merge(&.{ Common, w.SegmentedOptions }),
+        .slider => Merge(&.{ Common, w.SliderOptions, Range }),
+        .number_field => Merge(&.{ Common, w.NumberOptions }),
+        .search_field => Merge(&.{ Common, w.SearchFieldOptions }),
+        .progress => Merge(&.{ Common, w.ProgressOptions, Fraction }),
+        .progress_ring => Merge(&.{ Common, w.ProgressOptions, RingFraction }),
+        .spinner => Merge(&.{ Common, w.ProgressOptions }),
+        .icon => Merge(&.{ Common, w.IconOptions }),
+        .separator => Merge(&.{ Common, w.SeparatorOptions }),
+        .rich_label => Merge(&.{ Common, w.RichLabelOptions, Spans }),
+        .shortcut_label => Merge(&.{ Common, w.ShortcutLabelOptions, Shortcuts }),
+        .time_label => Merge(&.{ Common, w.TimeLabelOptions, At }),
+        .image => Merge(&.{ Common, w.ImageOptions, Picture }),
     };
 }
 
@@ -208,8 +285,9 @@ fn Merge(comptime parts: []const type) type {
 pub fn Event(comptime k: Kind) type {
     return switch (k) {
         .button, .icon_button => enum { click },
-        .checkbox, .@"switch", .segmented, .tabs => enum { change },
-        .text_field => enum { change, submit },
+        .checkbox, .@"switch", .segmented, .tabs, .radio_group, .toggle_button, .toggle_group, .slider, .number_field => enum { change },
+        .text_field, .search_field => enum { change, submit },
+        .rich_label => enum { link },
         .dialog => enum { close },
         else => enum {},
     };
@@ -247,6 +325,10 @@ pub fn Ui(comptime App: type) type {
             flag: ?*bool = null,
             index: ?*usize = null,
             list: ?*std.ArrayList(u8) = null,
+            /// A slider's, a number field's, a toggle group's bindings.
+            real: ?*f32 = null,
+            number: ?*f64 = null,
+            flags: ?[]bool = null,
             msgs: [2]?Msg = .{ null, null },
             kids: std.ArrayList(*Any) = .empty,
             custom: ?Custom = null,
@@ -477,6 +559,133 @@ pub fn Ui(comptime App: type) type {
             return n;
         }
 
+        /// Radio buttons, one per label, the chosen one's index in the
+        /// app's `usize` field `bind`: one Tab stop, the arrows choose.
+        pub fn radioGroup(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.radio_group) {
+            const n = Of(.radio_group).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.index = ui.ptr(usize, "radio group", bind);
+            return n;
+        }
+
+        /// A button that stays in while the app's `bool` field `bind`
+        /// is true, or shows `.checked` when null.
+        pub fn toggleButton(ui: *Self, text: []const u8, comptime bind: ?Field) Of(.toggle_button) {
+            const n = Of(.toggle_button).make(ui);
+            n.any.text = text;
+            if (bind) |b| n.any.flag = ui.ptr(bool, "toggle button", b);
+            return n;
+        }
+
+        /// Toggle buttons, one per label, each on or off in the app's
+        /// field `bind`: an array or slice of `bool` as long as `labels`.
+        pub fn toggleGroup(ui: *Self, labels: []const []const u8, comptime bind: Field) Of(.toggle_group) {
+            const T = @FieldType(App, @tagName(bind));
+            const ok = switch (@typeInfo(T)) {
+                .array => |a| a.child == bool,
+                .pointer => |pt| pt.size == .slice and pt.child == bool and !pt.attrs.@"const",
+                else => false,
+            };
+            if (!ok) @compileError("builder: a toggle group binds an array or slice of bool; " ++ @tagName(bind) ++ " is " ++ @typeName(T));
+            const n = Of(.toggle_group).make(ui);
+            n.any.labels = ui.kept(labels);
+            n.any.flags = if (@typeInfo(T) == .array) &@field(ui.app, @tagName(bind)) else @field(ui.app, @tagName(bind));
+            return n;
+        }
+
+        /// A slider named `text` setting the app's `f32` field `bind`
+        /// between `.min` and `.max` (0 and 100).
+        pub fn slider(ui: *Self, text: []const u8, comptime bind: Field) Of(.slider) {
+            const n = Of(.slider).make(ui);
+            n.any.text = text;
+            n.any.real = ui.ptr(f32, "slider", bind);
+            return n;
+        }
+
+        /// A number field named `label_` editing the app's `f64` field `bind`.
+        pub fn numberField(ui: *Self, label_: []const u8, comptime bind: Field) Of(.number_field) {
+            const n = Of(.number_field).make(ui);
+            n.any.number = ui.ptr(f64, "number field", bind);
+            Of(.number_field).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A search field editing the app's `std.ArrayList(u8)` field
+        /// `bind` (grown with `App.gpa`): `change` a moment after the last
+        /// edit, `submit` on Enter.
+        pub fn searchField(ui: *Self, label_: []const u8, comptime bind: Field) Of(.search_field) {
+            if (!@hasField(App, "gpa")) @compileError("builder: a search field needs App.gpa, the allocator its text grows with");
+            const n = Of(.search_field).make(ui);
+            n.any.list = ui.ptr(std.ArrayList(u8), "search field", bind);
+            Of(.search_field).propsOf(n.any).label = label_;
+            return n;
+        }
+
+        /// A progress bar filled to `value` (0 to 1); null: of unknown
+        /// length. `.label` says what is in progress.
+        pub fn progress(ui: *Self, value: ?f32) Of(.progress) {
+            const n = Of(.progress).make(ui);
+            Of(.progress).propsOf(n.any).value = value;
+            return n;
+        }
+
+        /// A ring filled clockwise to `value` (0 to 1).
+        pub fn progressRing(ui: *Self, value: f32) Of(.progress_ring) {
+            const n = Of(.progress_ring).make(ui);
+            Of(.progress_ring).propsOf(n.any).value = value;
+            return n;
+        }
+
+        /// A spinner: work of unknown length.
+        pub fn spinner(ui: *Self) Of(.spinner) {
+            return Of(.spinner).make(ui);
+        }
+
+        /// An icon (`zui.icons.lucide.folder`, or the app's), 16 logical
+        /// pixels unless `.size`; presentational unless `.label`.
+        pub fn icon(ui: *Self, what: Icon) Of(.icon) {
+            const n = Of(.icon).make(ui);
+            n.any.icon = what;
+            return n;
+        }
+
+        /// A line between things: across its parent unless sized
+        /// (`.axis = .vertical` for one between a row's children).
+        pub fn separator(ui: *Self) Of(.separator) {
+            return Of(.separator).make(ui);
+        }
+
+        /// Wrapped text with `.spans` (bold, italic, colour, links). A
+        /// link opens with the desktop's default app (`Frame.openUri`),
+        /// or sends `.on(.link, msg)` instead.
+        pub fn richLabel(ui: *Self, text: []const u8) Of(.rich_label) {
+            const n = Of(.rich_label).make(ui);
+            n.any.text = text;
+            return n;
+        }
+
+        /// Shortcuts as key caps (`widgets.shortcutLabel`).
+        pub fn shortcutLabel(ui: *Self, shortcuts: []const @import("../core/action.zig").Shortcut) Of(.shortcut_label) {
+            const n = Of(.shortcut_label).make(ui);
+            Of(.shortcut_label).propsOf(n.any).shortcuts = ui.kept(shortcuts);
+            return n;
+        }
+
+        /// When `at` was, in words ("5 min. ago"), redrawn as it changes.
+        pub fn timeLabel(ui: *Self, at: @import("../time/zone.zig").Instant) Of(.time_label) {
+            const n = Of(.time_label).make(ui);
+            Of(.time_label).propsOf(n.any).at = at;
+            return n;
+        }
+
+        /// An image of `pixels` (borrowed until `render` returns), its
+        /// pixel size unless sized.
+        pub fn image(ui: *Self, pixels: w.Pixels) Of(.image) {
+            const n = Of(.image).make(ui);
+            Of(.image).propsOf(n.any).pixels = pixels;
+            return n;
+        }
+
         /// `draw(ctx, f, rect)` at the node's rect (0 × 0 unless sized);
         /// `ctx` is copied.
         pub fn custom(ui: *Self, ctx: anytype, comptime draw: fn (@TypeOf(ctx), *Frame, Rect) anyerror!void) Of(.custom) {
@@ -563,6 +772,47 @@ pub fn Ui(comptime App: type) type {
                         // ponytail: a field's fit width is fixed; size it with `width`.
                         .text_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .custom => {},
+                        .radio_group => {
+                            var wide: f32 = 0;
+                            var sum: f32 = 0;
+                            const gap = @round(f.theme.spacing.md * s);
+                            for (a.labels) |t| {
+                                const c = (try w.checkContent(f, t, .checkbox)).max_width;
+                                wide = @max(wide, c);
+                                sum += c + gap;
+                            }
+                            const n: f32 = @floatFromInt(a.labels.len);
+                            st.content = if (p.horizontal)
+                                try w.fixedContent(f, @max(0, sum - gap), ch)
+                            else
+                                try w.fixedContent(f, wide, n * ch);
+                        },
+                        .toggle_button => st.content = try w.buttonContent(f, a.text),
+                        .toggle_group => st.content = try w.segmentedContent(f, a.labels),
+                        // ponytail: fit widths fixed, as a text field's; size them with `width`.
+                        .slider, .search_field => st.content = try w.fixedContent(f, @round(200 * s), ch),
+                        .number_field => st.content = try w.fixedContent(f, @round(120 * s), ch),
+                        .progress => st.content = try w.fixedContent(f, @round(200 * s), @round(8 * s)),
+                        .progress_ring, .spinner => st.content = try w.fixedContent(f, ch, ch),
+                        .icon => {
+                            const side = @round((p.size orelse 16) * s);
+                            st.content = try w.fixedContent(f, side, side);
+                        },
+                        .separator => {
+                            const t = @max(1, @round(p.thickness * s));
+                            // Across its parent unless sized.
+                            if (p.axis == .horizontal) {
+                                if (p.width.kind == .fit) st.width = .grow;
+                                st.content = try w.fixedContent(f, 0, t);
+                            } else {
+                                if (p.height.kind == .fit) st.height = .grow;
+                                st.content = try w.fixedContent(f, t, 0);
+                            }
+                        },
+                        .rich_label => st.content = try w.richLabelContent(f, a.text, p.spans, optsOf(w.RichLabelOptions, p, 0)),
+                        .shortcut_label => st.content = try w.shortcutLabelContent(f, p.shortcuts),
+                        .time_label => st.content = try w.timeLabelContent(f, p.at, optsOf(w.TimeLabelOptions, p, 0)),
+                        .image => st.content = try w.fixedContent(f, @round(@as(f32, @floatFromInt(p.pixels.width)) * s), @round(@as(f32, @floatFromInt(p.pixels.height)) * s)),
                     }
                     a.node = try l.node(parent, st);
                     if (k == .tabs) {
@@ -643,6 +893,7 @@ pub fn Ui(comptime App: type) type {
                             const clicked = if (k == .button) try w.button(f, src, r, a.text, o) else try w.iconButton(f, src, r, a.icon.?, a.text, o);
                             // An icon alone: its name as a tooltip too.
                             if (k == .icon_button) try w.tooltip(f, @src(), r, a.text, .{ .key = a.path, .widget = f.id(src, a.path) });
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{});
                             if (clicked) try ui.send(a.msgs[0], eventAt(f, from, .activate));
                         },
                         .checkbox, .@"switch" => {
@@ -691,6 +942,78 @@ pub fn Ui(comptime App: type) type {
                             defer f.popId();
                             try c.draw(c.ctx, f, r);
                         },
+                        .radio_group => {
+                            const gid = f.id(@src(), a.path);
+                            const from = f.semantics.nodes.items.len;
+                            try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = p.label, .orientation = if (p.horizontal) .horizontal else .vertical });
+                            const ch = w.controlHeight(f);
+                            const gap = @round(f.theme.spacing.md * f.scale);
+                            var x = r.x;
+                            var changed = false;
+                            for (a.labels, 0..) |t, i| {
+                                const cw = (try w.checkContent(f, t, .checkbox)).max_width;
+                                const at: Rect = if (p.horizontal) .{ .x = x, .y = r.y, .w = cw, .h = ch } else .{ .x = r.x, .y = r.y + @as(f32, @floatFromInt(i)) * ch, .w = r.w, .h = ch };
+                                x += cw + gap;
+                                if (try w.radio(f, @src(), at, t, a.index.?, i, .{ .key = a.path +% i, .style = p.style, .disabled = p.disabled })) changed = true;
+                            }
+                            f.endFocusGroup();
+                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                        },
+                        .toggle_button => {
+                            const src = @src();
+                            if (a.flag == null and a.msgs[0] == null) return error.UnboundCheck;
+                            var v = if (a.flag) |b| b.* else p.checked;
+                            const from = f.semantics.nodes.items.len;
+                            const changed = try w.toggleButton(f, src, r, a.text, &v, optsOf(w.ToggleOptions, p, a.path));
+                            if (a.flag) |b| b.* = v;
+                            if (p.badge) |b| _ = try w.badge(f, badgeRect(f, r), b, .{ .on_accent = v });
+                            if (changed) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .toggle_group => {
+                            if (a.flags.?.len != a.labels.len) return error.TogglesWithoutValues;
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.toggleGroup(f, @src(), r, a.labels, a.flags.?, optsOf(w.SegmentedOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .slider => {
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.slider(f, @src(), r, a.text, a.real.?, p.min, p.max, optsOf(w.SliderOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .number_field => {
+                            const from = f.semantics.nodes.items.len;
+                            if (try w.numberField(f, @src(), r, a.number.?, optsOf(w.NumberOptions, p, a.path)))
+                                try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .search_field => if (comptime @hasField(App, "gpa")) {
+                            const from = f.semantics.nodes.items.len;
+                            const res = try w.searchField(f, @src(), r, ui.app.gpa, a.list.?, optsOf(w.SearchFieldOptions, p, a.path));
+                            if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .edit));
+                            if (res.submitted) try ui.send(a.msgs[1], eventAt(f, from, .submit));
+                        },
+                        .progress => try w.progress(f, r, p.value, optsOf(w.ProgressOptions, p, 0)),
+                        .progress_ring => try w.progressRing(f, r, p.value, optsOf(w.ProgressOptions, p, 0)),
+                        .spinner => try w.spinner(f, r, optsOf(w.ProgressOptions, p, 0)),
+                        .icon => try w.icon(f, r, a.icon.?, optsOf(w.IconOptions, p, 0)),
+                        .separator => try w.separator(f, r, optsOf(w.SeparatorOptions, p, 0)),
+                        .rich_label => {
+                            const from = f.semantics.nodes.items.len;
+                            const res = try w.richLabel(f, @src(), r, a.text, p.spans, optsOf(w.RichLabelOptions, p, a.path));
+                            if (res.activated.len > 0) {
+                                if (a.msgs[0] != null) {
+                                    try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                                } else for (res.activated) |i| if (i < p.spans.len) if (p.spans[i].link) |uri| {
+                                    // Not opened (no portal, not a web link): nothing to do but say so.
+                                    _ = f.openUri(uri) catch |err| switch (err) {
+                                        error.OutOfMemory => return err,
+                                        else => std.log.scoped(.core).info("builder: a link didn't open: {t}", .{err}),
+                                    };
+                                };
+                            }
+                        },
+                        .shortcut_label => try w.shortcutLabel(f, r, p.shortcuts, optsOf(w.ShortcutLabelOptions, p, 0)),
+                        .time_label => try w.timeLabel(f, @src(), r, p.at, optsOf(w.TimeLabelOptions, p, a.path)),
+                        .image => if (p.pixels.pixels.len > 0) try w.image(f, r, p.pixels, optsOf(w.ImageOptions, p, a.path)),
                     }
                 },
             }
@@ -817,16 +1140,16 @@ fn optsOf(comptime O: type, p: anytype, key: u64) O {
     return o;
 }
 
-/// The frame's event behind something a widget did: the first key,
-/// text or paste sent to one of the nodes it described (from node
-/// `from` on: a segmented control's segments, a strip's tabs), else
-/// the frame's last left release (a click; one a frame, #534), else
-/// after them all.
 /// What kind of event a widget's message comes from: a button's or
 /// check's activation, a choice moved by keys, a text field's edit or
-/// its Enter.
-const Act = enum { activate, choose, edit, submit };
+/// its Enter, any key (a slider's, a number field's).
+const Act = enum { activate, choose, edit, submit, any };
 
+/// The frame's event behind something a widget did: the first key,
+/// text or paste sent to one of the nodes it described (from node
+/// `from` on: a segmented control's segments, a strip's tabs) that
+/// could have done it (`acts`), else the frame's last left release (a
+/// click; one a frame, #534), else after them all.
 fn eventAt(f: *const Frame, from: usize, act: Act) usize {
     if (f.targets.len == f.events.len) for (f.events, f.targets, 0..) |e, t, k| {
         if (t == .none or !acts(e, act)) continue;
@@ -843,16 +1166,21 @@ fn eventAt(f: *const Frame, from: usize, act: Act) usize {
 /// message of `act`: a key going down that does that, or text.
 fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
     return switch (e) {
-        .key => |key| key.pressed and switch (key.sym) {
+        .key => |key| key.pressed and (act == .any or switch (key.sym) {
             .enter => act != .edit,
             .space => act == .activate or act == .choose,
-            .left, .right, .up, .down, .home, .end => act == .choose,
+            .left, .right, .up, .down, .home, .end, .page_up, .page_down => act == .choose,
             .tab, .escape => false,
             else => act == .edit,
-        },
-        .text, .paste => act == .edit,
+        }),
+        .text, .paste => act == .edit or act == .any,
         else => false,
     };
+}
+
+/// Where a badge goes over a button: inside its end by a small step.
+fn badgeRect(f: *const Frame, r: Rect) Rect {
+    return .{ .x = r.x, .y = r.y, .w = r.w - @round(f.theme.spacing.sm * f.scale), .h = r.h };
 }
 
 fn escapeAt(f: *const Frame) usize {
@@ -1442,4 +1770,160 @@ test "builder: an icon button has a tooltip of its name" {
     defer app.deinit();
     var f = try edgeFrame(&t, &app);
     try testing.expectEqualStrings("Settings", (nodeOf(&f, .button, "Settings") orelse return error.NoNode).description);
+}
+
+/// #862: the simple controls, each bound or sending a message.
+const Controls = struct {
+    gpa: std.mem.Allocator,
+    size: usize = 0,
+    bold: bool = false,
+    marks: [2]bool = .{ false, false },
+    volume: f32 = 50,
+    count: f64 = 3,
+    query: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(Msg) = .empty,
+    pixels: [4]u32 = @splat(0xff336699),
+
+    pub const Msg = enum { size, bold, marks, volume, count, query, find, link };
+    pub fn update(app: *Controls, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Controls) void {
+        app.query.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(app: *const Controls, ui: *Ui(Controls)) void {
+        _ = ui.root().set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
+            ui.radioGroup(&.{ "Small", "Large" }, .size).set(.label, "Size").on(.change, .size),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.toggleButton("Bold", .bold).set(.badge, .{ .count = 3 }).on(.change, .bold),
+                ui.toggleGroup(&.{ "Left", "Right" }, .marks).set(.label, "Marks").on(.change, .marks),
+                ui.icon(@import("../icons/lucide.zig").folder).set(.label, "Folder"),
+            }),
+            ui.slider("Volume", .volume).set(.min, 0).set(.max, 100).on(.change, .volume),
+            ui.numberField("Count", .count).on(.change, .count),
+            ui.searchField("Find", .query).on(.change, .query).on(.submit, .find),
+            ui.separator(),
+            ui.row().set(.gap, .sm).mount(.{
+                ui.progress(0.5).set(.label, "Copying"),
+                ui.progressRing(0.25).set(.label, "Upload"),
+                ui.spinner().set(.label, "Loading"),
+                ui.image(.{ .pixels = &app.pixels, .width = 2, .height = 2 }).set(.label, "Swatch"),
+            }),
+            ui.richLabel("Read the docs.").set(.spans, &.{.{ .start = 9, .end = 13, .link = "https://zui.forinda.org/" }}).on(.link, .link),
+            ui.shortcutLabel(&.{.{ .key = .s, .mods = .{ .ctrl = true } }}),
+        });
+    }
+    fn build(app: *Controls, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runControls(t: *t_ui.TestUi, app: *Controls, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 520, 520, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Controls.build);
+}
+
+test "builder #862: every simple control is built at its rect and described" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Controls = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runControls(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    const Role = @import("../core/semantics.zig").Role;
+    for ([_]struct { Role, []const u8 }{
+        .{ .radio_group, "Size" },    .{ .radio, "Small" },         .{ .radio, "Large" },
+        .{ .toggle_button, "Bold" },  .{ .toolbar, "Marks" },       .{ .toggle_button, "Left" },
+        .{ .image, "Folder" },        .{ .slider, "Volume" },       .{ .spinbutton, "Count" },
+        .{ .search_input, "Find" },   .{ .progressbar, "Copying" }, .{ .progressbar, "Upload" },
+        .{ .progressbar, "Loading" }, .{ .image, "Swatch" },        .{ .link, "docs" },
+    }) |want| {
+        const n = nodeIn(nodes, want[0], want[1]) catch |err| {
+            std.debug.print("missing {t} {s}\n", .{ want[0], want[1] });
+            return err;
+        };
+        try testing.expect(n.bounds.w > 0 and n.bounds.h > 0);
+    }
+    // The radios one above the other, inside their group.
+    const small = try nodeIn(nodes, .radio, "Small");
+    const large = try nodeIn(nodes, .radio, "Large");
+    try testing.expect(large.bounds.y >= small.bounds.y + small.bounds.h);
+    try testing.expectEqual(0, app.log.items.len);
+}
+
+test "builder #862: bound controls write the app's fields, their messages in event order" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Controls = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runControls(&t, &app, Nothing{});
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .radio, "Large") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(1, app.size);
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .toggle_button, "Bold") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.bold);
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .toggle_button, "Right") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualSlices(bool, &.{ false, true }, &app.marks);
+    // A key on the focused slider, then Enter in the search field after
+    // typing: three messages in the order of their keys.
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .slider, "Volume") catch unreachable).bounds);
+        }
+    }{});
+    const before = app.log.items.len;
+    const v = app.volume;
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, _: anytype) void {
+            press(win, .right);
+        }
+    }{});
+    try testing.expect(app.volume > v);
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .search_input, "Find") catch unreachable).bounds);
+            win.inject(.{ .text = .init("zig") });
+            press(win, .enter);
+        }
+    }{});
+    try testing.expectEqualStrings("zig", app.query.items);
+    const got = app.log.items[before..];
+    try testing.expectEqual(Controls.Msg.volume, got[got.len - 3 + 0 ..][0]);
+    try testing.expectEqualSlices(Controls.Msg, &.{ .query, .find }, got[got.len - 2 ..]);
+    try testing.expectEqualSlices(Controls.Msg, &.{ .size, .bold, .marks }, app.log.items[0..3]);
+}
+
+test "builder #862: a rich label's link sends its message, a badge reads with its button" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Controls = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runControls(&t, &app, Nothing{});
+    try testing.expect(std.mem.indexOf(u8, (try nodeIn(t.ui.semantics, .toggle_button, "Bold")).description, "3") != null);
+    try runControls(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .link, "docs") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualSlices(Controls.Msg, &.{.link}, app.log.items);
 }

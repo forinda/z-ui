@@ -44,10 +44,14 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("bad_bind_type")) _ = ui.checkbox("x", .count);
     if (comptime is("mount_non_node")) _ = ui.row().mount(.{3});
     if (comptime is("leaf_mount")) _ = ui.label("x").mount(.{});
+    if (comptime is("slider_bind_type")) _ = ui.slider("x", .count);
+    if (comptime is("toggle_group_bind_type")) _ = ui.toggleGroup(&.{"x"}, .count);
+    if (comptime is("radio_no_bind")) _ = ui.radioGroup(&.{"x"}, .on);
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
     if (comptime is("no_gpa")) _ = ui.textField("x", .text);
+    if (comptime is("search_no_gpa")) _ = ui.searchField("x", .text);
 }
 
 test {
