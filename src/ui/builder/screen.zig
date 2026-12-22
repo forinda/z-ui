@@ -624,7 +624,7 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
         return e;
     };
     var count: usize = 0;
-    try walk(App, l.screen, 1, 0, &count);
+    try walk(App, l.screen, 1, 0, 1, &count);
     return l;
 }
 
@@ -665,10 +665,12 @@ fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
     }
 }
 
-/// Counts `n`'s nodes into `count` and checks its depth.
-fn walk(comptime App: type, n: Screen(App), depth: usize, rooms: usize, count: *usize) LoadError!void {
+/// Counts `n`'s nodes into `count`, each by its `weight`: what laying
+/// it out costs. A container laying out its own children measures them
+/// again at each level above, so its children weigh twice what it does.
+fn walk(comptime App: type, n: Screen(App), depth: usize, rooms: usize, weight: usize, count: *usize) LoadError!void {
     if (depth > max_depth or rooms > max_rooms) return error.TooDeep;
-    count.* += 1;
+    count.* += weight;
     if (count.* > max_nodes) return error.TooManyNodes;
     switch (n) {
         .slot => if (comptime SlotOf(App) == void) return error.Malformed,
@@ -676,16 +678,14 @@ fn walk(comptime App: type, n: Screen(App), depth: usize, rooms: usize, count: *
             const F = @TypeOf(fp);
             if (@hasField(F, "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
             // What a frame lays out or builds once each: in the budget.
-            if (@hasField(F, "columns")) count.* += fp.columns.len + fp.rows.len;
-            if (@hasField(F, "labels")) count.* += fp.labels.len;
+            if (@hasField(F, "columns")) count.* += weight * (fp.columns.len + fp.rows.len);
+            if (@hasField(F, "labels")) count.* += weight * fp.labels.len;
             if (count.* > max_nodes) return error.TooManyNodes;
             inline for (@typeInfo(F).@"struct".field_names) |name| {
                 if (comptime !std.mem.eql(u8, name, "children")) if (!known(@field(fp, name), comptime std.mem.eql(u8, name, "max"))) return error.Malformed;
             }
-            // A container laying out its own children measures them
-            // again at each level above: their nesting bounded apart.
-            const inner = rooms + @intFromBool(comptime ownRoom(@field(Kind, @tagName(tag))));
-            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, inner, count);
+            const room = comptime ownRoom(@field(Kind, @tagName(tag)));
+            if (@hasField(F, "children")) for (fp.children) |c| try walk(App, c, depth + 1, rooms + @intFromBool(room), if (room) 2 * weight else weight, count);
         },
     }
 }
@@ -1102,4 +1102,14 @@ test "#867 review: sizes past max_magnitude, infinities but a max, and container
             l.deinit();
         }
     }
+}
+
+test "#867 review: nodes inside containers that lay out their own weigh twice per level, so wide nesting can't pass the budget" {
+    // 8 panels deep, then 32 labels: 32 × 2^8 = 8192 past max_nodes.
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (0..8) |_| try w.writeAll(".{ .panel = .{ .children = .{ ");
+    for (0..32) |_| try w.writeAll(".{ .label = .{ .text = \"x\" } }, ");
+    for (0..8) |_| try w.writeAll(" } } }");
+    try testing.expectError(error.TooManyNodes, load(More, testing.allocator, w.buffered(), null));
 }
