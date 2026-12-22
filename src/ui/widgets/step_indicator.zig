@@ -121,24 +121,24 @@ pub fn stepIndicator(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         if (p.error_count > 0) {
             try icon.icon(f, circle, lucide.circle_alert, .{ .color = c.invalid });
         } else if (p.done or p.current) {
-            try f.add(.{ .rect = .{ .bounds = circle, .color = c.accent, .radius = .all(d / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = circle, .color = c.accent, .radius = .all(d / 2) } });
             if (p.done)
                 try icon.icon(f, circle, lucide.check, .{ .size = 16, .weight = 1.25, .color = c.on_accent })
             else
                 try label.draw(f, circle, number, .{ .@"align" = .center, .color = c.on_accent });
         } else {
-            try f.add(.{ .border = .{ .bounds = circle, .color = c.border, .width = line_w, .radius = .all(d / 2) } });
+            try f.draw(.{ .border = .{ .bounds = circle, .color = c.border, .width = line_w, .radius = .all(d / 2) } });
             try label.draw(f, circle, number, .{ .@"align" = .center });
         }
         try label.draw(f, title, p.title, .{ .color = if (p.error_count > 0) c.invalid else c.text });
         if (p.current) {
             const uy = @round(cy + size * 0.75);
-            try f.add(.{ .line = .{ .from = .{ .x = tx, .y = uy }, .to = .{ .x = tx + tw, .y = uy }, .width = @round(2 * s), .color = c.accent } });
+            try f.draw(.{ .line = .{ .from = .{ .x = tx, .y = uy }, .to = .{ .x = tx + tw, .y = uy }, .width = @round(2 * s), .color = c.accent } });
         }
         if (k + 1 < list.len) {
             const from = tx + tw + gap;
             const to = seg.x + seg.w - gap;
-            if (to > from) try f.add(.{ .line = .{ .from = .{ .x = from, .y = @round(cy) }, .to = .{ .x = to, .y = @round(cy) }, .width = line_w, .color = if (p.done) c.accent else c.border } });
+            if (to > from) try f.draw(.{ .line = .{ .from = .{ .x = from, .y = @round(cy) }, .to = .{ .x = to, .y = @round(cy) }, .width = line_w, .color = if (p.done) c.accent else c.border } });
         }
     }
     return went;

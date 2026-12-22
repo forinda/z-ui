@@ -409,8 +409,8 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
         if (i.focused) try common.focusRing(f, rect, radius);
     }
     if (f.faces.len == 0) return;
@@ -438,11 +438,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const glyphs_h = @ceil(m.ascent + m.descent);
     const top = @round(rect.y + (rect.h - glyphs_h) / 2);
     const baseline = top + @round(m.ascent);
-    try f.add(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - kept - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
+    try f.draw(.{ .push_clip = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - kept - 2 * edge), .h = @max(0, rect.h - 2 * edge) } });
     if (pre.len == 0 and caret_in != anchor_in) {
         for (try hit.selection(f.arena, r, shown, anchor_in, caret_in)) |sp| {
             const color = if (i.focused) c.selection else c.selection_unfocused;
-            try f.add(.{ .rect = .{ .bounds = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = glyphs_h }, .color = color } });
         }
     }
     if (shown.len == 0) {
@@ -454,11 +454,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
         const a = ox + hit.caretX(r, shown, caret_in);
         const b = ox + hit.caretX(r, shown, caret_in + pre.len);
         const y = baseline + @round(2 * f.scale) + edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
+        try f.draw(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
-    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.add(.{ .rect = .{ .bounds = caret, .color = c.caret } });
-    try f.add(.pop_clip);
+    if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
+    try f.draw(.pop_clip);
     if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
 

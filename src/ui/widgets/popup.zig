@@ -195,10 +195,10 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     st.fading = (try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)))).began;
     // A soft shadow and a quiet edge a step off the surface, as GTK's
     // and Chromium's popovers; high contrast keeps the strong border.
-    try f.add(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
-    try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
@@ -300,11 +300,11 @@ const Scene = struct {
         const pop = try beginPopup(f, @src(), &s.open, anchor, 80, 50, .{ .label = "Menu" });
         s.inner = if (pop) |p| p.rect else null;
         if (pop) |p| {
-            try f.add(.{ .rect = .{ .bounds = r(0, 0, 1, 1), .color = .hex(0x123456) } });
+            try f.draw(.{ .rect = .{ .bounds = r(0, 0, 1, 1), .color = .hex(0x123456) } });
             try p.end();
         }
         s.under_clicked = (try f.interact(f.id(@src(), 0), under, .{ .click = true })).clicked;
-        try f.add(.{ .rect = .{ .bounds = under, .color = .hex(0x654321) } });
+        try f.draw(.{ .rect = .{ .bounds = under, .color = .hex(0x654321) } });
         try f.end();
     }
 

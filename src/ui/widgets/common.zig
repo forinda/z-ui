@@ -106,7 +106,7 @@ pub fn toggled(f: *const Ui.Frame, id: Id, i: Interaction) bool {
 pub fn focusRing(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void {
     const w = @round(2 * f.scale);
     const r: Rect = .{ .x = rect.x - w, .y = rect.y - w, .w = rect.w + 2 * w, .h = rect.h + 2 * w };
-    try f.add(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
+    try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
 }
 
 /// The height of a one-line control (button, text field): a line of body
@@ -167,7 +167,7 @@ pub fn appear(f: *Ui.Frame, key: Id) error{OutOfMemory}!f32 {
 pub fn beginFade(f: *Ui.Frame, area: Rect, t: f32) error{OutOfMemory}!Fade {
     if (t >= 1) return .{ .f = f, .began = false };
     const k = if (t > 0) t else 0;
-    try f.add(.{ .push_group = .{ .bounds = area, .opacity = @intFromFloat(@round(255 * k)) } });
+    try f.draw(.{ .push_group = .{ .bounds = area, .opacity = @intFromFloat(@round(255 * k)) } });
     return .{ .f = f, .began = true };
 }
 
@@ -179,7 +179,7 @@ pub const Fade = struct {
 
     /// Ends the fade.
     pub fn end(d: Fade) error{OutOfMemory}!void {
-        if (d.began) try d.f.add(.pop_group);
+        if (d.began) try d.f.draw(.pop_group);
     }
 };
 
@@ -208,7 +208,7 @@ pub fn chevron(f: *Ui.Frame, cx: f32, cy: f32, t: f32, color: Color) error{OutOf
     // Past half way drawn from the other end: as a list drew its open
     // chevron, pixel for pixel.
     if (q > 0.5) std.mem.swap(@TypeOf(p[0]), &p[0], &p[2]);
-    for (0..2) |k| try f.add(.{ .line = .{ .from = p[k], .to = p[k + 1], .width = width, .color = color } });
+    for (0..2) |k| try f.draw(.{ .line = .{ .from = p[k], .to = p[k + 1], .width = width, .color = color } });
 }
 
 /// The letters of `text` that `query` matches (`fuzzy.positions`), in

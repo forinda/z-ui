@@ -234,7 +234,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     for (items, 0..) |it, k| {
         if (it.separator) {
             const ly = @round(y + sep_h / 2) + 0.5;
-            try f.add(.{ .line = .{ .from = .{ .x = in.x, .y = ly }, .to = .{ .x = in.x + in.w, .y = ly }, .width = @max(1, @round(s)), .color = c.border } });
+            try f.draw(.{ .line = .{ .from = .{ .x = in.x, .y = ly }, .to = .{ .x = in.x + in.w, .y = ly }, .width = @max(1, @round(s)), .color = c.border } });
             try f.describe(.{ .role = .separator, .bounds = .{ .x = in.x, .y = y, .w = in.w, .h = sep_h } });
             y += sep_h;
             continue;
@@ -256,7 +256,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
             } else res.chosen = k;
         }
         const lit = st.highlight == k and !it.disabled;
-        if (lit) try f.add(.{ .rect = .{ .bounds = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
+        if (lit) try f.draw(.{ .rect = .{ .bounds = row, .color = c.accent, .radius = .all(f.theme.radii.sm * s) } });
         const fg: Color = if (it.disabled) c.text_muted else if (lit) c.on_accent else c.text;
         if (it.checked orelse false) try checkMark(f, .{ .x = row.x, .y = row.y, .w = check_w, .h = row_h }, fg);
         const text: Rect = .{ .x = row.x + check_w, .y = row.y, .w = @max(0, row.w - check_w - gap), .h = row_h };
@@ -431,8 +431,8 @@ fn checkMark(f: *Ui.Frame, box: Rect, color: Color) !void {
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
     const lw = @max(1, @round(1.5 * f.scale));
-    try f.add(.{ .line = .{ .from = .{ .x = cx - 1.5 * u, .y = cy }, .to = .{ .x = cx - 0.5 * u, .y = cy + u }, .width = lw, .color = color } });
-    try f.add(.{ .line = .{ .from = .{ .x = cx - 0.5 * u, .y = cy + u }, .to = .{ .x = cx + 1.5 * u, .y = cy - u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - 1.5 * u, .y = cy }, .to = .{ .x = cx - 0.5 * u, .y = cy + u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - 0.5 * u, .y = cy + u }, .to = .{ .x = cx + 1.5 * u, .y = cy - u }, .width = lw, .color = color } });
 }
 
 /// A chevron pointing right, centered in `box`: the item opens a submenu.
@@ -441,8 +441,8 @@ fn chevron(f: *Ui.Frame, box: Rect, color: Color) !void {
     const cx = @round(box.x + box.w / 2 - u / 4);
     const cy = @round(box.y + box.h / 2);
     const lw = @max(1, @round(1.5 * f.scale));
-    try f.add(.{ .line = .{ .from = .{ .x = cx - u / 2, .y = cy - u }, .to = .{ .x = cx + u / 2, .y = cy }, .width = lw, .color = color } });
-    try f.add(.{ .line = .{ .from = .{ .x = cx + u / 2, .y = cy }, .to = .{ .x = cx - u / 2, .y = cy + u }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx - u / 2, .y = cy - u }, .to = .{ .x = cx + u / 2, .y = cy }, .width = lw, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = cx + u / 2, .y = cy }, .to = .{ .x = cx - u / 2, .y = cy + u }, .width = lw, .color = color } });
 }
 
 const ContextState = struct {
@@ -545,7 +545,7 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const c = f.theme.colors;
     const s = f.scale;
     const radius = f.theme.radii.md * s;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = try common.hoverFill(f, id, i), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.md * s);
     const arrow = @round(4 * s);
@@ -554,8 +554,8 @@ pub fn dropdown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const ax = rect.x + rect.w - pad - arrow;
     const ay = @round(rect.y + rect.h / 2 - arrow / 2);
     const lw = @max(1, @round(1.5 * s));
-    try f.add(.{ .line = .{ .from = .{ .x = ax - arrow, .y = ay }, .to = .{ .x = ax, .y = ay + arrow }, .width = lw, .color = c.text } });
-    try f.add(.{ .line = .{ .from = .{ .x = ax, .y = ay + arrow }, .to = .{ .x = ax + arrow, .y = ay }, .width = lw, .color = c.text } });
+    try f.draw(.{ .line = .{ .from = .{ .x = ax - arrow, .y = ay }, .to = .{ .x = ax, .y = ay + arrow }, .width = lw, .color = c.text } });
+    try f.draw(.{ .line = .{ .from = .{ .x = ax, .y = ay + arrow }, .to = .{ .x = ax + arrow, .y = ay }, .width = lw, .color = c.text } });
 
     const chosen = try optionsMenu(f, id, rect, &st.open, options, selected.*, opts.label) orelse return false;
     const changed = chosen != selected.*;
@@ -708,7 +708,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         const keyed = st.keyed == k and st.open == null;
         const lit = st.open == k or i.hovered or keyed;
         const radius = f.theme.radii.md * s;
-        if (lit) try f.add(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
+        if (lit) try f.draw(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
         if (keyed) try common.focusRing(f, t.*, radius);
         try label.draw(f, t.*, mk.text, .{ .@"align" = .center });
         if (underline) if (mk.key != null) {
@@ -717,7 +717,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             const ux = @round(t.x + (t.w - tw) / 2 + measure.width(f.faces, mk.text[0..mk.at], text_px));
             const uw = @max(1, @round(measure.width(f.faces, mk.text[mk.at..@min(end, mk.text.len)], text_px)));
             const uy = @round(t.y + t.h / 2 + text_px * 0.55) + 0.5;
-            try f.add(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
+            try f.draw(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
         };
     }
     f.endNode();

@@ -159,7 +159,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             try p.draw(paper, f);
             text = try p.text(f.arena);
             if (opts.find.len > 0) result.matches += try mark(f, p, paper, opts.find);
-        } else try f.add(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+        } else try f.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
         try f.describe(.{ .role = .group, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper });
     }
     try s.end(f);
@@ -258,7 +258,7 @@ fn mark(f: *Ui.Frame, p: *const pdf.Page, paper: Rect, find: []const u8) error{O
             const b = t.apply(.{ .x = x1, .y = sp.y + 0.85 * sp.size });
             const r: Rect = .{ .x = @min(a.x, b.x), .y = @min(a.y, b.y), .w = @abs(b.x - a.x), .h = @abs(b.y - a.y) };
             if (!(r.w > 0 and r.h > 0) or !std.math.isFinite(r.x + r.y + r.w + r.h)) continue;
-            try f.add(.{ .rect = .{ .bounds = r, .color = color } });
+            try f.draw(.{ .rect = .{ .bounds = r, .color = color } });
             count += 1;
         }
     }

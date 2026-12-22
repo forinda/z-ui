@@ -1583,8 +1583,8 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .bounds = rect, .color = if (ed.opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = if (ed.opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, rect, radius);
     if (f.faces.len == 0) return;
 
@@ -1627,7 +1627,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const oy = inner.y - @as(f32, @floatCast(st.scroll.y));
 
     const clip: Rect = .{ .x = rect.x + edge, .y = rect.y + edge, .w = @max(0, rect.w - 2 * edge), .h = @max(0, rect.h - 2 * edge) };
-    try f.add(.{ .push_clip = clip });
+    try f.draw(.{ .push_clip = clip });
     // No selection, and only the main caret, shows while an input method
     // composes.
     const ms: []const Mark = if (pre.len == 0) try ed.marks() else &.{};
@@ -1645,17 +1645,17 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         // Span backgrounds (search hits) under the selection, as editors
         // draw them.
         for (here_flats) |fl| if (fl.background) |bg| for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
-            try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
         };
         for (sels.items) |sel| if (sel[0] <= ln.end and sel[1] > ln.start) {
             const a = @max(sel[0], ln.start) - ln.start;
             const b = @min(sel[1], ln.end) - ln.start;
             if (a < b) for (try hit.selection(f.arena, ln.run, line_text, a, b)) |sp| {
-                try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
             };
             // The newline selected too: a sliver past the line's end.
             if (!ln.soft and sel[1] > ln.end and ln.end < shown.len) {
-                try f.add(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
             }
         };
         const colored = try colorsIn(f.arena, here_flats, ln.start, ln.end, base, sels.items);
@@ -1670,7 +1670,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             var pill = l.pillOf(f, ln);
             pill.x += ox;
             pill.y += oy;
-            try f.add(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
             try icon.icon(f, pill, lucide.ellipsis, .{ .size = pill.h / f.scale, .color = c.text_muted });
             if (i.hovered) if (f.pointer) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
                 f.cursor = .pointer;
@@ -1686,16 +1686,16 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         const a = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min(st.caret -| ln.start, ln.end - ln.start));
         const b = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min((st.caret + pre.len) -| ln.start, ln.end - ln.start));
         const y = oy + cy32 + l.baseline + @round(2 * f.scale) + edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
+        try f.draw(.{ .line = .{ .from = .{ .x = a, .y = y }, .to = .{ .x = b, .y = y }, .width = edge, .color = c.text } });
     }
     if (i.focused and st.blink.shown(f, ed.anySelected())) {
-        try f.add(.{ .rect = .{ .bounds = caret, .color = c.caret } });
+        try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
         };
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     ed.result.visible = try visibleOf(f.arena, l, oy, clip, .{ .at = st.caret, .n = pre.len }, cp.k);
     ed.result.visible.scroll_y = st.scroll.y;
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
@@ -1768,7 +1768,7 @@ pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, basel
         .none => {},
         .straight => {
             const y = baseline + u.top + t / 2;
-            try f.add(.{ .line = .{ .from = .{ .x = x0, .y = y }, .to = .{ .x = x1, .y = y }, .width = t, .color = color } });
+            try f.draw(.{ .line = .{ .from = .{ .x = x0, .y = y }, .to = .{ .x = x1, .y = y }, .width = t, .color = color } });
         },
         .wavy => {
             const mid = @min(baseline + u.top + t / 2, bottom - 1.5 * t);
@@ -1782,7 +1782,7 @@ pub fn drawUnderline(f: *Ui.Frame, kind: Underline.Kind, x0: f32, x1: f32, basel
                 try b.quadTo(.{ .x = (x + to) / 2, .y = if (up) mid - 2 * t else mid + 2 * t }, .{ .x = to, .y = mid });
                 x = to;
             }
-            try f.add(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = t } } });
+            try f.draw(.{ .path = .{ .segments = b.segments.items, .paint = .{ .solid = color }, .stroke = .{ .width = t } } });
         },
     }
 }

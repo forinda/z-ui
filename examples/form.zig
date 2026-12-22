@@ -162,7 +162,7 @@ pub const App = struct {
         const gap = @round(f.theme.spacing.sm * s);
         const h = w.controlHeight(f);
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         // The labels go beside the fields, in the grid's first column
         // (`label_rect`, set once it's laid out).

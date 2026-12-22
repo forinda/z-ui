@@ -79,7 +79,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     const line_h = @ceil(m.height);
     const total = line_h * @as(f32, @floatFromInt(lines.len));
     const clip = total > rect.h;
-    if (clip) try f.add(.{ .push_clip = rect });
+    if (clip) try f.draw(.{ .push_clip = rect });
     var top = if (clip) rect.y else rect.y + (rect.h - total) / 2;
     // The glyphs' box in the line, with half the line gap above it.
     const baseline_in_line = (line_h - m.ascent - m.descent) / 2 + m.ascent;
@@ -118,7 +118,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
         }
         top += line_h;
     }
-    if (clip) try f.add(.pop_clip);
+    if (clip) try f.draw(.pop_clip);
 }
 
 /// A label's size for layout: its widths (whole pixels, rounded up), and

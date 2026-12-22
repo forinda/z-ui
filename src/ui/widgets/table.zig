@@ -135,7 +135,7 @@ pub const Table = struct {
 
     fn closeCell(t: *Table) error{OutOfMemory}!void {
         if (!t.in_cell) return;
-        try t.f.add(.pop_clip);
+        try t.f.draw(.pop_clip);
         t.f.endNode();
         t.in_cell = false;
     }
@@ -157,8 +157,8 @@ pub const Table = struct {
         const c = f.theme.colors;
         const h = t.header;
         if (h.h <= 0) return;
-        try f.add(.{ .push_clip = h });
-        try f.add(.{ .rect = .{ .bounds = h, .color = c.surface } });
+        try f.draw(.{ .push_clip = h });
+        try f.draw(.{ .rect = .{ .bounds = h, .color = c.surface } });
         const pad = @round(f.theme.spacing.md * f.scale);
         const line = @max(1, @round(f.scale));
         for (t.columns, t.places, 0..) |col, p, k| {
@@ -169,10 +169,10 @@ pub const Table = struct {
             try label.draw(f, text, col.label, .{ .color = if (sorted) c.text else c.text_muted });
             if (sorted) try sortArrow(f, x + p.w - pad - arrow_w / 2, h.y + h.h / 2, t.sort.?.descending);
             const hot = edgeHot(f, t.id, k);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = x + p.w - line, .y = h.y + if (hot) 0 else @round(h.h / 4), .w = line, .h = if (hot) h.h else h.h - 2 * @round(h.h / 4) }, .color = if (hot) c.accent else c.border } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = x + p.w - line, .y = h.y + if (hot) 0 else @round(h.h / 4), .w = line, .h = if (hot) h.h else h.h - 2 * @round(h.h / 4) }, .color = if (hot) c.accent else c.border } });
         }
-        try f.add(.{ .rect = .{ .bounds = .{ .x = h.x, .y = h.y + h.h - line, .w = h.w, .h = line }, .color = c.border } });
-        try f.add(.pop_clip);
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = h.x, .y = h.y + h.h - line, .w = h.w, .h = line }, .color = c.border } });
+        try f.draw(.pop_clip);
     }
 };
 
@@ -193,7 +193,7 @@ pub const Row = struct {
         const p = if (k < t.places.len) t.places[k] else Place{ .x = 0, .w = 0 };
         const whole: Rect = .{ .x = t.list.rect.x + p.x - t.scroll_x, .y = r.rect.y, .w = p.w, .h = r.rect.h };
         try f.beginNode(.{ .role = .gridcell, .bounds = whole });
-        try f.add(.{ .push_clip = whole });
+        try f.draw(.{ .push_clip = whole });
         t.in_cell = true;
         const pad = @round(f.theme.spacing.md * f.scale);
         return .{ .x = whole.x + pad, .y = whole.y, .w = @max(0, whole.w - 2 * pad), .h = whole.h };
@@ -363,7 +363,7 @@ fn sortArrow(f: *Ui.Frame, cx: f32, cy: f32, descending: bool) error{OutOfMemory
     const width = @max(1, @round(1.5 * f.scale));
     const dir: f32 = if (descending) 1 else -1;
     const ends: [3][2]f32 = .{ .{ cx - d, cy - dir * d / 2 }, .{ cx, cy + dir * d / 2 }, .{ cx + d, cy - dir * d / 2 } };
-    for (0..2) |k| try f.add(.{ .line = .{
+    for (0..2) |k| try f.draw(.{ .line = .{
         .from = .{ .x = ends[k][0], .y = ends[k][1] },
         .to = .{ .x = ends[k + 1][0], .y = ends[k + 1][1] },
         .width = width,

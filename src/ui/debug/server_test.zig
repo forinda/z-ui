@@ -42,7 +42,7 @@ const App = struct {
             .scroll => app.scrolls += 1,
             else => {},
         };
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000 | @as(u24, app.tick)) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000 | @as(u24, app.tick)) } });
     }
 };
 
@@ -390,7 +390,7 @@ const TwoApp = struct {
         const id = f.id(@src(), 0);
         try f.describe(.{ .id = id, .role = .button, .label = if (k == 0) "One" else "Two", .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 } });
         if ((try f.interact(id, .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .click = true })).clicked) app.clicks[k] += 1;
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x112233) } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x112233) } });
     }
 };
 

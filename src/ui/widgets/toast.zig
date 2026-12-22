@@ -166,9 +166,9 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             error.StateTypeMismatch => unreachable, // a key of its own
         };
         const fading = try common.beginFade(f, common.grow(box, 1.5 * blur + 1), shown);
-        try f.add(.{ .shadow = .{ .bounds = box, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
-        try f.add(.{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = box, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+        try f.draw(.{ .shadow = .{ .bounds = box, .color = .hexa(0x00000060), .blur = blur, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = box, .color = c.surface, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = box, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         try f.describe(.{ .role = .status, .label = e.text(), .bounds = box });
         const text_box: Rect = .{ .x = box.x + pad, .y = box.y, .w = @max(0, box.w - 2 * pad - (if (act_w > 0) act_w + gap else 0)), .h = box.h };
         try label.draw(f, text_box, e.text(), .{});

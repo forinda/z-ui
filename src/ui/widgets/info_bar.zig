@@ -240,9 +240,9 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const tint = opts.severity.color(f.theme);
     const radius = f.theme.radii.md * s;
     const sliding = shown < full;
-    if (sliding) try f.add(.{ .push_clip = visible });
-    try f.add(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = bar, .color = tint, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    if (sliding) try f.draw(.{ .push_clip = visible });
+    try f.draw(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = bar, .color = tint, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = opts.severity.role(), .label = message, .bounds = visible });
     const icon_rect: Rect = .{ .x = bar.x + g.pad, .y = @round(row_y + (row_h - g.icon) / 2), .w = g.icon, .h = g.icon };
     try icon.icon(f, icon_rect, opts.severity.iconOf(), .{ .size = icon_size, .weight = icon_weight, .color = tint, .label = opts.severity.name() });
@@ -258,12 +258,12 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (opts.closable) {
         try f.describe(.{ .id = close_id, .role = .button, .label = "Close", .bounds = close_rect });
         const hot = try common.transition(f, .of(close_id, @src(), 0), close_i.hovered or close_i.active);
-        if (hot > 0) try f.add(.{ .rect = .{ .bounds = close_rect, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
+        if (hot > 0) try f.draw(.{ .rect = .{ .bounds = close_rect, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
         if (close_i.focused) try common.focusRing(f, close_rect, radius);
         try icon.icon(f, close_rect, lucide.x, .{ .size = icon_size, .weight = icon_weight, .color = c.text });
     }
     f.endNode();
-    if (sliding) try f.add(.pop_clip);
+    if (sliding) try f.draw(.pop_clip);
     return .{ .pressed = pressed.items, .closed = closed, .links = if (live) r.activated else &.{}, .height = shown, .id = id };
 }
 
@@ -709,7 +709,7 @@ test "golden: info bars of each severity, dark and light, and high contrast" {
         t.ui.theme = themes[k];
         const sc: f32 = if (k == 3) 2 else 1; // HiDPI: icons and edges stay sharp
         var f = try t.frame(420 * sc, 230 * sc, sc);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 420 * sc, .h = 230 * sc }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 420 * sc, .h = 230 * sc }, .color = f.theme.colors.background } });
         var y: f32 = 8 * sc;
         const messages = [_][]const u8{ "Opened read-only.", "The file changed on disk.", "Couldn't save: the disk is full.", "Reload the file?" };
         inline for (.{ .info, .warning, .@"error", .question }, 0..) |sev, n| {

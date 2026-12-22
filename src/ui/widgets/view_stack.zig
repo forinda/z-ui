@@ -123,7 +123,7 @@ pub const ViewStack = struct {
             switch (s.opts.transition) {
                 .crossfade => if (s.from != null) {
                     const in: u8 = @intFromFloat(@round(255 * std.math.clamp(s.t, 0, 1)));
-                    try f.add(.{ .push_group = .{ .bounds = s.rect, .opacity = if (leaving) 255 - in else in } });
+                    try f.draw(.{ .push_group = .{ .bounds = s.rect, .opacity = if (leaving) 255 - in else in } });
                     faded = true;
                 },
                 .slide_left => if (s.from != null) {
@@ -156,7 +156,7 @@ pub const ViewStack = struct {
         s.open = null;
         const f = s.f;
         if (o.inert) |was| f.endInert(was);
-        if (o.faded) try f.add(.pop_group);
+        if (o.faded) try f.draw(.pop_group);
         if (o.leaving) {
             // Drawn, and nothing more: no nodes, no Tab, and a block
             // over it (the new page, built next, goes over the block).
@@ -235,14 +235,14 @@ pub fn beginViewStack(f: *Ui.Frame, id: Id, rect: Rect, pages: []const Page, sho
     }
     s.from = find(pages, st.from);
     if (s.from == null) s.t = 1;
-    if (s.from != null and s.opts.transition != .crossfade) try f.add(.{ .push_clip = rect });
+    if (s.from != null and s.opts.transition != .crossfade) try f.draw(.{ .push_clip = rect });
     return s;
 }
 
 /// Ends the stack `beginViewStack` started, after its pages.
 fn endViewStack(f: *Ui.Frame, s: *ViewStack) error{OutOfMemory}!void {
     try s.close();
-    if (s.from != null and s.opts.transition != .crossfade) try f.add(.pop_clip);
+    if (s.from != null and s.opts.transition != .crossfade) try f.draw(.pop_clip);
 }
 
 /// How a switcher shows the pages.

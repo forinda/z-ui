@@ -51,10 +51,10 @@ pub fn titleBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     const id = f.id(src, opts.key);
     try f.pushId(id);
     defer f.popId();
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
     const lw = @max(1, @round(f.scale));
     const y = rect.y + rect.h - lw / 2;
-    try f.add(.{ .line = .{ .from = .{ .x = rect.x, .y = y }, .to = .{ .x = rect.x + rect.w, .y = y }, .width = lw, .color = c.border } });
+    try f.draw(.{ .line = .{ .from = .{ .x = rect.x, .y = y }, .to = .{ .x = rect.x + rect.w, .y = y }, .width = lw, .color = c.border } });
     try dragArea(f, @src(), rect, .{});
     const used = @max(try windowControlsStart(f, @src(), rect, .{}), try windowControls(f, @src(), rect, .{}));
     // Centered in the bar, kept clear of the controls on both sides.
@@ -251,7 +251,7 @@ fn control(f: *Ui.Frame, id: @import("../core/id.zig").Id, box: Rect, c: Control
     const colors = f.theme.colors;
     const d = @round(box.h * 0.75);
     const back: Rect = .{ .x = box.x + (box.w - d) / 2, .y = box.y + (box.h - d) / 2, .w = d, .h = d };
-    try f.add(.{ .rect = .{ .bounds = back, .color = try common.hoverFill(f, id, i), .radius = .all(d / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = back, .color = try common.hoverFill(f, id, i), .radius = .all(d / 2) } });
     const lw = @max(1, @round(f.scale));
     const h = @round(4 * f.scale);
     const cx = @round(box.x + box.w / 2);
@@ -259,10 +259,10 @@ fn control(f: *Ui.Frame, id: @import("../core/id.zig").Id, box: Rect, c: Control
     const fg = colors.text;
     switch (c) {
         .minimize => try line(f, cx - h, cy + h / 2, cx + h, cy + h / 2, lw, fg),
-        .maximize => try f.add(.{ .border = .{ .bounds = .{ .x = cx - h, .y = cy - h, .w = 2 * h, .h = 2 * h }, .color = fg, .width = lw } }),
+        .maximize => try f.draw(.{ .border = .{ .bounds = .{ .x = cx - h, .y = cy - h, .w = 2 * h, .h = 2 * h }, .color = fg, .width = lw } }),
         .restore => {
             const o = @round(2 * f.scale);
-            try f.add(.{ .border = .{ .bounds = .{ .x = cx - h, .y = cy - h + o, .w = 2 * h - o, .h = 2 * h - o }, .color = fg, .width = lw } });
+            try f.draw(.{ .border = .{ .bounds = .{ .x = cx - h, .y = cy - h + o, .w = 2 * h - o, .h = 2 * h - o }, .color = fg, .width = lw } });
             try line(f, cx - h + o, cy - h + lw / 2, cx + h, cy - h + lw / 2, lw, fg);
             try line(f, cx + h - lw / 2, cy - h, cx + h - lw / 2, cy + h - o, lw, fg);
         },
@@ -275,7 +275,7 @@ fn control(f: *Ui.Frame, id: @import("../core/id.zig").Id, box: Rect, c: Control
 }
 
 fn line(f: *Ui.Frame, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: @import("../render/color.zig").Color) error{OutOfMemory}!void {
-    try f.add(.{ .line = .{ .from = .{ .x = x0, .y = y0 }, .to = .{ .x = x1, .y = y1 }, .width = width, .color = color } });
+    try f.draw(.{ .line = .{ .from = .{ .x = x0, .y = y0 }, .to = .{ .x = x1, .y = y1 }, .width = width, .color = color } });
 }
 
 /// Borders along the window's edges that resize it, each with its

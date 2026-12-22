@@ -742,7 +742,7 @@ pub const LayoutView = struct {
     fn strip(v: *LayoutView, s: u8, r: Rect) !Rect {
         const f = v.f;
         const node = &v.l.nodes[s];
-        try f.add(.{ .rect = .{ .bounds = r, .color = f.theme.colors.surface } });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = f.theme.colors.surface } });
         const h = @min(@import("common.zig").controlHeight(f), r.h);
         const n = node.n_tabs;
         const labels = try f.arena.alloc([]const u8, n);
@@ -979,8 +979,8 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     };
     const c = f.theme.colors;
     try f.pushLayer(.popup);
-    try f.add(.{ .rect = .{ .bounds = shown, .color = c.accent.fade(0.25) } });
-    try f.add(.{ .border = .{ .bounds = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
+    try f.draw(.{ .rect = .{ .bounds = shown, .color = c.accent.fade(0.25) } });
+    try f.draw(.{ .border = .{ .bounds = shown, .color = c.accent, .width = @max(1, @round(2 * f.scale)) } });
     try f.popLayer();
 }
 

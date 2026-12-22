@@ -413,7 +413,7 @@ pub const Group = struct {
                 f.list.commands.items[k].rect.radius.bottom_left = radius;
                 f.list.commands.items[k].rect.radius.bottom_right = radius;
             }
-            try f.add(.{ .border = .{ .bounds = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
+            try f.draw(.{ .border = .{ .bounds = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
         }
         f.semantics.nodes.items[g.node].bounds.h = g.y - g.rect.y;
         f.popId();
@@ -443,10 +443,10 @@ pub const Group = struct {
             if (hover > 0) {
                 const r = f.theme.radii.lg * s;
                 g.last_fill = f.list.commands.items.len;
-                try f.add(.{ .rect = .{ .bounds = rect, .color = c.control_hover.fade(hover), .radius = if (first) .{ .top_left = r, .top_right = r } else .{} } });
+                try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control_hover.fade(hover), .radius = if (first) .{ .top_left = r, .top_right = r } else .{} } });
             }
         }
-        if (!first) try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = edge(f) }, .color = c.border } });
+        if (!first) try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = edge(f) }, .color = c.border } });
         if (i.focused) {
             const w = @round(2 * s);
             try common.focusRing(f, .{ .x = rect.x + 2 * w, .y = rect.y + 2 * w, .w = @max(0, rect.w - 4 * w), .h = @max(0, rect.h - 4 * w) }, f.theme.radii.md * s);
@@ -607,7 +607,7 @@ pub fn beginPreferencesGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocat
     const top = rect.y + title_h + desc_h + gap;
     // The box goes under the rows; its size is known at `end`.
     const box = f.list.commands.items.len;
-    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = top, .w = 0, .h = 0 }, .color = c.surface } });
     try f.pushId(id);
     return .{ .f = f, .id = id, .rect = rect, .top = top, .y = top, .node = node, .box = box };
 }

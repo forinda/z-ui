@@ -396,7 +396,7 @@ fn Drawing(comptime Doc: type) type {
         what: *const Doc,
         pub fn build(app: *@This(), f: *zui.Ui.Frame) !void {
             // A background first: each render starts over, not on the last.
-            try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 255, .g = 255, .b = 255 } } });
             try app.what.draw(.{ .x = 0, .y = 0, .w = f.width, .h = f.height }, f);
         }
     };
@@ -450,7 +450,7 @@ const Grid = struct {
         const cell_w = @round(px * 0.6);
         const cell_h = @ceil(zui.text.lineMetrics(&g.regular, px).height);
         const ascent = @round(zui.text.lineMetrics(&g.regular, px).ascent);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 24, .g = 24, .b = 24 } } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .{ .r = 24, .g = 24, .b = 24 } } });
         const cols: usize = @intFromFloat(@floor(f.width / cell_w));
         const rows: usize = @intFromFloat(@floor(f.height / cell_h));
         for (0..rows) |r| {
@@ -461,10 +461,10 @@ const Grid = struct {
                 const w: f32 = if (wide) 2 * cell_w else cell_w;
                 const x = @as(f32, @floatFromInt(c)) * cell_w;
                 const y = @as(f32, @floatFromInt(r)) * cell_h;
-                if (h >> 40 & 3 == 0) try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = cell_h }, .color = color(h >> 13) } });
+                if (h >> 40 & 3 == 0) try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = cell_h }, .color = color(h >> 13) } });
                 const bold: usize = @intFromBool(h >> 42 & 7 == 0);
                 const i = if (wide) chars.len - 1 else (h >> 45) % (chars.len - box.len);
-                try f.add(.{ .glyph = .{ .font = g.ids[bold], .id = g.glyphs[bold][i], .size = px, .x = x, .y = y + ascent, .color = color(h >> 3) } });
+                try f.draw(.{ .glyph = .{ .font = g.ids[bold], .id = g.glyphs[bold][i], .size = px, .x = x, .y = y + ascent, .color = color(h >> 3) } });
                 if (wide) c += 1;
             }
         }
@@ -477,7 +477,7 @@ const Picture = struct {
     pub fn build(app: *Picture, f: *zui.Ui.Frame) !void {
         const w: f32 = @floatFromInt(app.img.width / 4);
         const h: f32 = @floatFromInt(app.img.height / 4);
-        try f.add(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = w, .h = h }, .pixel_width = app.img.width, .pixel_height = app.img.height, .pixels = app.img.pixels } });
+        try f.draw(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = w, .h = h }, .pixel_width = app.img.width, .pixel_height = app.img.height, .pixels = app.img.pixels } });
     }
 };
 

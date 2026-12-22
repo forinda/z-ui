@@ -118,7 +118,7 @@ pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemor
     var r: Reveal = .{ .f = f, .id = id };
     if (f.input) |in| r.regions_from = in.next.items.len;
     if (shown < content.h) {
-        try f.add(.{ .push_clip = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown } });
+        try f.draw(.{ .push_clip = .{ .x = content.x, .y = content.y, .w = content.w, .h = shown } });
         r.hidden = .{ .x = content.x, .y = content.y + shown, .w = content.w, .h = content.h - shown };
     }
     return .{ r, shown };
@@ -128,7 +128,7 @@ pub fn beginReveal(f: *Ui.Frame, id: Id, content: Rect, t: f32) error{OutOfMemor
 /// input, nor Tab.
 fn endReveal(f: *Ui.Frame, r: Reveal) error{OutOfMemory}!void {
     const h = r.hidden orelse return;
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     // Nor does Tab land on a control wholly in it; one shown again
     // is a stop again next frame.
     if (f.input) |in| for (in.next.items[@min(r.regions_from, in.next.items.len)..]) |*reg| {
@@ -165,7 +165,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, title: []const u8, open: *bool, conte
     if (hover > 0) {
         var fill = c.control_hover;
         fill.a = @intFromFloat(@round(@as(f32, @floatFromInt(fill.a)) * hover));
-        try f.add(.{ .rect = .{ .bounds = rect, .color = fill, .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = fill, .radius = .all(radius) } });
     }
     if (i.focused) try common.focusRing(f, rect, radius);
     const pad = @round(f.theme.spacing.sm * f.scale);
@@ -217,7 +217,7 @@ pub const Accordion = struct {
         const k = a.index;
         a.index += 1;
         const f = a.f;
-        if (k > 0) try f.add(.{ .rect = .{ .bounds = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = @max(1, @round(f.scale)) }, .color = f.theme.colors.border } });
+        if (k > 0) try f.draw(.{ .rect = .{ .bounds = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = @max(1, @round(f.scale)) }, .color = f.theme.colors.border } });
         var closed = false;
         const open = if (k < a.open.len) &a.open[k] else &closed;
         const header: Rect = .{ .x = a.rect.x, .y = a.y, .w = a.rect.w, .h = common.controlHeight(f) };

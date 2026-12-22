@@ -539,7 +539,7 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
             .bottom => room.y + room.h - shown_px - line,
         };
         const bar: Rect = if (horizontal) .{ .x = room.x, .y = at_now, .w = room.w, .h = line } else .{ .x = at_now, .y = room.y, .w = line, .h = room.h };
-        try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot) f.theme.colors.accent else f.theme.colors.border } });
+        try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot) f.theme.colors.accent else f.theme.colors.border } });
     }
 }
 
@@ -549,7 +549,7 @@ fn strip(v: *DockView, e: Edge, rect: Rect) !Rect {
     const f = v.f;
     const d = v.d;
     const a = d.areas.getPtr(e);
-    try f.add(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.surface } });
     const h = @min(common.controlHeight(f), rect.h);
     // The open panels of this area, in order.
     var ix: std.ArrayList(usize) = .empty;

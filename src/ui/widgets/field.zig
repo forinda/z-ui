@@ -263,7 +263,7 @@ fn endField(f: *Ui.Frame, fld: Field) error{OutOfMemory}!void {
     try label_mod.draw(f, fld.label_rect, text, .{ .color = if (disabled) c.text_muted else c.text });
     if (err != null and !own_invalid) {
         const w = @max(1, @round(s));
-        try f.add(.{ .border = .{ .bounds = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
+        try f.draw(.{ .border = .{ .bounds = fld.control, .color = c.invalid, .width = w, .radius = .all(f.theme.radii.md * s) } });
     }
     if (message_id == .none) return;
     const m = fld.message_rect;

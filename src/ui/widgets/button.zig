@@ -110,14 +110,14 @@ pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core
                 .normal => try common.hoverFill(f, id, i),
                 .primary => c.accent,
             };
-            try f.add(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
         },
         .outline, .flat => {
             const t = if (disabled) 0 else try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
-            if (t > 0) try f.add(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
+            if (t > 0) try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
             if (variant == .outline) {
                 const edge = if (disabled or kind == .normal) c.border else c.accent;
-                try f.add(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
+                try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
             }
         },
     }

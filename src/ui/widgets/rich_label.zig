@@ -476,7 +476,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
     const c = f.theme.colors;
     const total = l.line_h * @as(f32, @floatFromInt(l.lines.len));
     const clip = total > rect.h;
-    if (clip) try f.add(.{ .push_clip = rect });
+    if (clip) try f.draw(.{ .push_clip = rect });
     const lo = @min(st.caret, st.anchor);
     const hi = @max(st.caret, st.anchor);
     const sel_color = if (focused) c.selection else c.selection_unfocused;
@@ -491,7 +491,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
             for (try hit.selection(f.arena, ln.run, shown, a, b)) |sp| {
                 const r: Rect = .{ .x = rect.x + ln.x + sp.x0, .y = top, .w = sp.x1 - sp.x0, .h = l.line_h };
                 try selected.append(f.arena, r);
-                try f.add(.{ .rect = .{ .bounds = r, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = r, .color = sel_color } });
             }
         }
         const colored = try ranges(f.arena, clean, ln.start, ln.end, c.text, c.accent, lo, hi);
@@ -504,13 +504,13 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
             if (s.index == p.link) break s.span;
         } else continue;
         const y = p.rect.y + l.baseline + @round(2 * f.scale) - edge / 2;
-        try f.add(.{ .line = .{ .from = .{ .x = p.rect.x, .y = y }, .to = .{ .x = p.rect.x + p.rect.w, .y = y }, .width = edge, .color = span.color orelse c.accent } });
+        try f.draw(.{ .line = .{ .from = .{ .x = p.rect.x, .y = y }, .to = .{ .x = p.rect.x + p.rect.w, .y = y }, .width = edge, .color = span.color orelse c.accent } });
         // Selected, it is the text's color, as the glyphs over it.
         for (selected.items) |q| if (intersect(p.rect, q)) |o| {
-            try f.add(.{ .line = .{ .from = .{ .x = o.x, .y = y }, .to = .{ .x = o.x + o.w, .y = y }, .width = edge, .color = c.text } });
+            try f.draw(.{ .line = .{ .from = .{ .x = o.x, .y = y }, .to = .{ .x = o.x + o.w, .y = y }, .width = edge, .color = c.text } });
         };
     }
-    if (clip) try f.add(.pop_clip);
+    if (clip) try f.draw(.pop_clip);
     // The focused link outlined, every part of it; the label itself when
     // the keyboard brought focus to it (a click shows its selection).
     for (clean) |s| if (s.span.link != null and f.interaction(linkId(id, s.index)).focused) {

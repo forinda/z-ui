@@ -307,9 +307,9 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // Sliding, or going: nothing in it takes a click or Tab.
     const sliding = !find.revealed or shown < full;
     const regions_from = if (f.input) |in| in.next.items.len else 0;
-    if (sliding) try f.add(.{ .push_clip = visible });
-    try f.add(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = bar, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    if (sliding) try f.draw(.{ .push_clip = visible });
+    try f.draw(.{ .rect = .{ .bounds = bar, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = bar, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = .group, .label = "Find", .bounds = visible });
 
     // The find row, from the left: chevron, field (toggles at its end);
@@ -430,7 +430,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const invalid = find.query.items.len > 0 and (opts.problem.len > 0 or (opts.count.total == 0 and !opts.count.searching));
     if (invalid) {
         markInvalid(f, ids.field);
-        try f.add(.{ .border = .{ .bounds = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = field, .color = c.invalid, .width = edge, .radius = .all(radius) } });
     }
     if (fit.chevron) try tooltip.tooltip(f, @src(), chev_rect, "Toggle Replace", .{});
     if (fit.toggles) for (toggles, toggle_rects, 0..) |tg, r, k| try tooltip.tooltip(f, @src(), r, tg.tip, .{ .key = k });
@@ -443,7 +443,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     if (replacing and fit.replace_all) try tooltip.tooltip(f, @src(), all_rect, "Replace All (Ctrl+Alt+Enter)", .{});
     f.endNode();
     if (sliding) {
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
         // Nothing in it is a Tab stop, and a region over it takes the
         // clicks (input isn't clipped with drawing).
         if (f.input) |in| for (in.next.items[@min(regions_from, in.next.items.len)..]) |*reg| {
@@ -793,7 +793,7 @@ fn iconFace(f: *Ui.Frame, id: Id, r: Rect, i: Interaction, what: ?icons.Icon, di
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const hot = try common.transition(f, .of(id, @src(), 0), !disabled and (i.hovered or i.active));
-    if (hot > 0) try f.add(.{ .rect = .{ .bounds = r, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
+    if (hot > 0) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control_hover.fade(hot), .radius = .all(radius) } });
     if (i.focused) try common.focusRing(f, r, radius);
     if (what) |w| try icon.icon(f, r, w, .{ .size = icon_size, .weight = icon_weight, .color = if (disabled) c.text_muted else c.text });
 }
@@ -1860,7 +1860,7 @@ test "the whole word toggle's a and b don't run together at 16 px" {
     var fd: Find = .{ .revealed = true };
     defer fd.deinit(testing.allocator);
     var f = try t.frame(440, 60, 1);
-    try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 60 }, .color = f.theme.colors.background } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 60 }, .color = f.theme.colors.background } });
     _ = try findBar(&f, @src(), .{ .x = 8, .y = 8, .w = 424, .h = 0 }, testing.allocator, &fd, .{});
     var r: ?@TypeOf(f.semantics.nodes.items[0].bounds) = null;
     for (f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Match Whole Word")) {
@@ -1916,7 +1916,7 @@ test "golden: find bars: find only, find and replace, no results; dark, light an
         try finds[2].query.appendSlice(testing.allocator, "zz+");
         const counts = [_]Count{ .{ .current = 0, .total = 2 }, .{ .current = 4, .total = 12 }, .{} };
         var f = try t.frame(440, 190, 1);
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 190 }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 440, .h = 190 }, .color = f.theme.colors.background } });
         var y: f32 = 8;
         for (&finds, counts, 0..) |*fd, c, n| {
             const r = try findBar(&f, @src(), .{ .x = 8, .y = y, .w = 424, .h = 0 }, testing.allocator, fd, .{ .key = n, .count = c });

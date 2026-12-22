@@ -66,15 +66,15 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     // Its content's ids are its own: dialogs from one call in a loop.
     try f.pushId(id);
     // The backdrop: dims the window and keeps its clicks and its focus.
-    try f.add(.{ .rect = .{ .bounds = area, .color = .hexa(0x00000080) } });
+    try f.draw(.{ .rect = .{ .bounds = area, .color = .hexa(0x00000080) } });
     _ = try f.interact(id, area, .{ .block = true, .trap = true });
     const pw = @min(w, area.w);
     const ph = @min(h, area.h);
     const panel: Rect = .{ .x = @round(area.x + (area.w - pw) / 2), .y = @round(area.y + (area.h - ph) / 2), .w = pw, .h = ph };
     const radius = f.theme.radii.lg * s;
-    try f.add(.{ .shadow = .{ .bounds = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
-    try f.add(.{ .rect = .{ .bounds = panel, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    try f.draw(.{ .shadow = .{ .bounds = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = panel, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
     st.nodes_from = f.semantics.nodes.items.len;
     try f.beginNode(.{ .role = .dialog, .label = if (opts.title.len > 0) opts.title else opts.label, .bounds = panel });
     const pad = @round(f.theme.spacing.lg * s);

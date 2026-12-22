@@ -79,7 +79,7 @@ fn vector(f: *Ui.Frame, rect: Rect, ic: icons.Icon, opts: Options) error{OutOfMe
         if (sh.color == null) color.a = @intCast(@as(u16, tint.a) * sh.tint_alpha / 255);
         var stroke = sh.stroke;
         if (stroke) |*st| st.width *= opts.weight;
-        try f.add(.{ .path = .{ .segments = segments, .paint = .{ .solid = color }, .rule = sh.rule, .stroke = stroke, .transform = sh.transform.then(grid) } });
+        try f.draw(.{ .path = .{ .segments = segments, .paint = .{ .solid = color }, .rule = sh.rule, .stroke = stroke, .transform = sh.transform.then(grid) } });
     }
 }
 

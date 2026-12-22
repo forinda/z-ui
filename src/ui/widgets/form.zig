@@ -1470,8 +1470,8 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const row = rowHeight(f);
     const radius = f.theme.radii.md * s;
     const title = try std.fmt.allocPrint(f.arena, "{d} problem{s} to fix", .{ items.len, if (items.len == 1) "" else "s" });
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.invalid, .width = @max(1, @round(s)), .radius = .all(radius) } });
     try f.beginNode(.{ .id = id, .role = .alert, .label = title, .bounds = rect });
     defer f.endNode();
     const x = rect.x + pad + row + gap;
@@ -1497,7 +1497,7 @@ pub fn formErrors(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         // Underlined: a link isn't told by its color alone.
         const tw = if (f.faces.len > 0) @min(w, measure.width(f.faces, it.text, size)) else 0;
         const ly = @round(r.y + r.h / 2 + size * 0.55);
-        try f.add(.{ .line = .{ .from = .{ .x = x, .y = ly }, .to = .{ .x = x + tw, .y = ly }, .width = @max(1, @round(s)), .color = c.accent } });
+        try f.draw(.{ .line = .{ .from = .{ .x = x, .y = ly }, .to = .{ .x = x + tw, .y = ly }, .width = @max(1, @round(s)), .color = c.accent } });
         if (i.focused) try common.focusRing(f, r, f.theme.radii.sm * s);
         if (common.activated(f, link, i)) f.focus(it.control);
     }

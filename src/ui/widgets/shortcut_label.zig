@@ -89,8 +89,8 @@ fn cap(f: *Ui.Frame, key: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
         const c = f.theme.colors;
         const r: Rect = .{ .x = a.x + x, .y = a.y, .w = w, .h = m.cap_h };
         const radius = f.theme.radii.md * f.scale;
-        try f.add(.{ .rect = .{ .bounds = r, .color = c.control, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = c.control, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = r, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
         try label.draw(f, r, key, .{ .size = f.theme.text_sizes.caption, .@"align" = .center, .color = if (a.muted) c.text_muted else c.text });
     }
     return w;

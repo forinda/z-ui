@@ -112,7 +112,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The arrow: a menu button; a line parts it from the main part.
     const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant }, opts.disabled);
     const line = @max(1, @round(f.scale));
-    try f.add(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
     try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
     // The menu under the whole button; the focus comes back on the part
     // that opened it.

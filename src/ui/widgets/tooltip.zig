@@ -238,7 +238,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
+    try f.draw(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
         try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center });
     } else {
@@ -649,9 +649,9 @@ const Picture = struct {
     fn build(t: *t_ui.TestUi, now: i64) !Ui.Frame {
         t.ui.clock_ms = now;
         var f = try t.frame(400, 300, 1);
-        if (clipped) try f.add(.{ .push_clip = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
+        if (clipped) try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
         try tooltip(&f, @src(), target, "A picture", .{});
-        if (clipped) try f.add(.pop_clip);
+        if (clipped) try f.draw(.pop_clip);
         if (cover) {
             var open = true;
             if (try popup.beginPopup(&f, @src(), &open, .{ .x = 50, .y = 20, .w = 10, .h = 10 }, 120, 80, .{})) |pop| try pop.end();
@@ -1254,9 +1254,9 @@ test "review of #607: a picture's tooltip stays hoverable when only part of the 
             tt.ui.clock_ms = now;
             var f = try tt.frame(400, 300, 1);
             // Only the picture's left quarter shows; its centre is clipped away.
-            try f.add(.{ .push_clip = .{ .x = 50, .y = 50, .w = 20, .h = 30 } });
+            try f.draw(.{ .push_clip = .{ .x = 50, .y = 50, .w = 20, .h = 30 } });
             try tooltip(&f, @src(), target, "A picture", .{});
-            try f.add(.pop_clip);
+            try f.draw(.pop_clip);
             try f.end();
             return f;
         }

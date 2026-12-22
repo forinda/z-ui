@@ -104,7 +104,7 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
         .{ .x = start + a, .y = rect.y, .w = line, .h = rect.h }
     else
         .{ .x = rect.x, .y = start + a, .w = rect.w, .h = line };
-    try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot) c.accent else c.dividerColor() } });
+    try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot) c.accent else c.dividerColor() } });
     const b = total - a;
     return if (row) .{
         .{ .x = rect.x, .y = rect.y, .w = a, .h = rect.h },
@@ -269,7 +269,7 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             .bounds = handle,
         });
         const bar: Rect = if (row) .{ .x = at, .y = rect.y, .w = line, .h = rect.h } else .{ .x = rect.x, .y = at, .w = rect.w, .h = line };
-        try f.add(.{ .rect = .{ .bounds = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
+        try f.draw(.{ .rect = .{ .bounds = bar, .color = if (hot[k]) f.theme.colors.accent else f.theme.colors.dividerColor() } });
         at += line;
     }
     return out;
@@ -422,8 +422,8 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
@@ -445,14 +445,14 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
     };
     try f.describe(.{ .role = .status, .label = all.items, .bounds = rect });
     const c = f.theme.colors;
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = @max(1, @round(f.scale)) }, .color = c.border } });
     if (f.faces.len == 0) return;
     const size = f.theme.text_sizes.caption * f.scale;
     const pad = @round(f.theme.spacing.md * f.scale);
     const gap = @round(f.theme.spacing.lg * f.scale);
     const opts: label.Options = .{ .size = f.theme.text_sizes.caption, .color = c.text_muted };
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .push_clip = rect });
     // The end's items first (the cursor's place matters more than the
     // branch); the start's get the room left, the last one cut short.
     var x = rect.x + rect.w - pad;
@@ -473,7 +473,7 @@ pub fn statusBar(f: *Ui.Frame, rect: Rect, left: []const []const u8, right: []co
         try label.draw(f, .{ .x = x, .y = rect.y, .w = w, .h = rect.h }, item, opts);
         x += w + gap;
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
 }
 
 const testing = std.testing;

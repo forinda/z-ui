@@ -75,10 +75,10 @@ pub fn image(f: *Ui.Frame, rect: Rect, px: Pixels, opts: Options) error{OutOfMem
     };
     const cmd: DrawList.Command = .{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = opts.filter } };
     if (opts.fit == .cover) {
-        try f.add(.{ .push_clip = rect });
-        try f.add(cmd);
-        try f.add(.pop_clip);
-    } else try f.add(cmd);
+        try f.draw(.{ .push_clip = rect });
+        try f.draw(cmd);
+        try f.draw(.pop_clip);
+    } else try f.draw(cmd);
 }
 
 const testing = std.testing;

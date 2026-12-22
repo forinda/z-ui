@@ -102,11 +102,11 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const track: Rect = .{ .x = rect.x, .y = @round(rect.y + (rect.h - th) / 2), .w = rect.w, .h = th };
     const t = if (hi > lo) (v - lo) / (hi - lo) else 0;
     const cx = x0 + t * travel;
-    try f.add(.{ .rect = .{ .bounds = track, .color = c.control, .radius = .all(th / 2) } });
-    try f.add(.{ .rect = .{ .bounds = .{ .x = track.x, .y = track.y, .w = cx - track.x, .h = th }, .color = if (opts.disabled) c.border else c.accent, .radius = .all(th / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = track, .color = c.control, .radius = .all(th / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = .{ .x = track.x, .y = track.y, .w = cx - track.x, .h = th }, .color = if (opts.disabled) c.border else c.accent, .radius = .all(th / 2) } });
     const thumb: Rect = .{ .x = cx - r, .y = @round(rect.y + rect.h / 2 - r), .w = 2 * r, .h = 2 * r };
     const thumb_color = if (opts.disabled) c.text_muted else if (i.active or i.hovered) c.text else c.accent;
-    try f.add(.{ .rect = .{ .bounds = thumb, .color = thumb_color, .radius = .all(r) } });
+    try f.draw(.{ .rect = .{ .bounds = thumb, .color = thumb_color, .radius = .all(r) } });
     if (i.focused) try common.focusRing(f, thumb, r);
     return changed;
 }

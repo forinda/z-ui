@@ -155,23 +155,23 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 
     const to: Rect = .{ .x = mid_x - st.cx * z, .y = mid_y - st.cy * z, .w = iw * z, .h = ih * z };
     const grid = z >= opts.grid_from;
-    try f.add(.{ .push_clip = rect });
-    try f.add(.{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
+    try f.draw(.{ .push_clip = rect });
+    try f.draw(.{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
     if (grid) {
         // A line between each two pixels in view.
         const line = f.theme.colors.border.fade(0.6);
         const across = linesIn(rect.x - to.x, rect.w, z, px.width);
         for (across[0]..across[1]) |k| {
             const x: f32 = @floatCast(@as(f64, to.x) + @as(f64, @floatFromInt(k)) * z);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(x), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(x), .y = @max(rect.y, to.y), .w = 1, .h = @min(rect.y + rect.h, to.y + to.h) - @max(rect.y, to.y) }, .color = line } });
         }
         const down = linesIn(rect.y - to.y, rect.h, z, px.height);
         for (down[0]..down[1]) |k| {
             const y: f32 = @floatCast(@as(f64, to.y) + @as(f64, @floatFromInt(k)) * z);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @max(rect.x, to.x), .y = @round(y), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @max(rect.x, to.x), .y = @round(y), .w = @min(rect.x + rect.w, to.x + to.w) - @max(rect.x, to.x), .h = 1 }, .color = line } });
         }
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     if (i.focused) try common.focusRing(f, rect, 0);
     const percent: u32 = @intFromFloat(@min(1e6, @round(z * 100)));
     try f.describe(.{ .id = id, .role = .image, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect });

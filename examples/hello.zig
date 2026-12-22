@@ -26,7 +26,7 @@ pub const App = struct {
         const w = zui.widgets;
         f.title = "hello";
         // zui draws only what's built: the window's background first.
-        try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 
         var buf: [64]u8 = undefined;
         const text = switch (app.clicks) {
@@ -37,7 +37,7 @@ pub const App = struct {
 
         // A column, padded from the window's edges: the text, then the
         // button, each as big as its content (`labelContent`,
-        // `buttonContent`). `solve` places them in `f.content`: the
+        // `buttonContent`). `solve` places them in `f.client`: the
         // window less its title bar, when zui draws one.
         const pad = f.theme.spacing.xl * f.scale;
         var l: zui.layout.Layout = .init(f.arena);

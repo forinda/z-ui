@@ -56,10 +56,10 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     // The fill and tick fade in over the outline (`common.transition`):
     // settled, one or the other.
     const t = try common.transition(f, .of(id, @src(), 0), checked.*);
-    if (t < 1) try f.add(.{ .border = .{ .bounds = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
+    if (t < 1) try f.draw(.{ .border = .{ .bounds = box, .color = c.border, .width = edge(f), .radius = .all(radius) } });
     if (t > 0) {
         const fill = if (opts.disabled) c.border else c.accent;
-        try f.add(.{ .rect = .{ .bounds = box, .color = fill.fade(t), .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = box, .color = fill.fade(t), .radius = .all(radius) } });
         // A tick: down to a point left of center, then up to the right.
         const s = box.w;
         const w = @max(1.5, 2 * f.scale);
@@ -68,8 +68,8 @@ pub fn checkbox(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             .{ .x = box.x + s * 0.43, .y = box.y + s * 0.70 },
             .{ .x = box.x + s * 0.76, .y = box.y + s * 0.32 },
         };
-        try f.add(.{ .line = .{ .from = p[0], .to = p[1], .width = w, .color = c.on_accent.fade(t) } });
-        try f.add(.{ .line = .{ .from = p[1], .to = p[2], .width = w, .color = c.on_accent.fade(t) } });
+        try f.draw(.{ .line = .{ .from = p[0], .to = p[1], .width = w, .color = c.on_accent.fade(t) } });
+        try f.draw(.{ .line = .{ .from = p[1], .to = p[2], .width = w, .color = c.on_accent.fade(t) } });
     }
     if (i.focused) try common.focusRing(f, box, radius);
     try text_after(f, rect, box, text, opts);
@@ -121,11 +121,11 @@ pub fn radio(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     const mark = if (opts.disabled) c.border else c.accent;
     // The ring takes the accent and the dot fades in (`common.transition`).
     const t = try common.transition(f, .of(id, @src(), 0), chosen);
-    try f.add(.{ .border = .{ .bounds = circle, .color = c.border.mix(mark, t), .width = edge(f), .radius = .all(circle.w / 2) } });
+    try f.draw(.{ .border = .{ .bounds = circle, .color = c.border.mix(mark, t), .width = edge(f), .radius = .all(circle.w / 2) } });
     if (t > 0) {
         const inset = @round(circle.w * 0.25);
         const dot: Rect = .{ .x = circle.x + inset, .y = circle.y + inset, .w = circle.w - 2 * inset, .h = circle.h - 2 * inset };
-        try f.add(.{ .rect = .{ .bounds = dot, .color = mark.fade(t), .radius = .all(dot.w / 2) } });
+        try f.draw(.{ .rect = .{ .bounds = dot, .color = mark.fade(t), .radius = .all(dot.w / 2) } });
     }
     if (i.focused) try common.focusRing(f, circle, circle.w / 2);
     try text_after(f, rect, circle, text, opts);
@@ -147,13 +147,13 @@ pub fn switchFace(f: *Ui.Frame, id: @import("../core/id.zig").Id, track: Rect, o
     const t = try common.transition(f, .of(id, @src(), 0), on);
     const off_color = if (!disabled and hovered) c.control_hover else c.control;
     const track_color = if (disabled) c.control else off_color.mix(c.accent, t);
-    try f.add(.{ .rect = .{ .bounds = track, .color = track_color, .radius = .all(track.h / 2) } });
-    if (t < 1) try f.add(.{ .border = .{ .bounds = track, .color = c.border.fade(1 - t), .width = edge(f), .radius = .all(track.h / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = track, .color = track_color, .radius = .all(track.h / 2) } });
+    if (t < 1) try f.draw(.{ .border = .{ .bounds = track, .color = c.border.fade(1 - t), .width = edge(f), .radius = .all(track.h / 2) } });
     const pad = @max(2, @round(2 * f.scale));
     const d = track.h - 2 * pad;
     const knob: Rect = .{ .x = track.x + pad + (track.w - 2 * pad - d) * t, .y = track.y + pad, .w = d, .h = d };
     const knob_color = if (disabled) c.text_muted else c.text.mix(c.on_accent, t);
-    try f.add(.{ .rect = .{ .bounds = knob, .color = knob_color, .radius = .all(d / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = knob, .color = knob_color, .radius = .all(d / 2) } });
 }
 
 fn route(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, opts: Options) error{OutOfMemory}!Interaction {

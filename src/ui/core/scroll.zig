@@ -164,8 +164,8 @@ pub const Scroll = struct {
         const on_thumb = if (f.pointer) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false;
         const hot = i.active or (i.hovered and on_thumb);
         const radius = @min(bar.thumb.w, bar.thumb.h) / 2;
-        if (style.track.a != 0) try f.add(.{ .rect = .{ .bounds = bar.track, .color = style.track } });
-        try f.add(.{ .rect = .{ .bounds = bar.thumb, .color = if (hot) style.thumb_hot else style.thumb, .radius = .all(radius) } });
+        if (style.track.a != 0) try f.draw(.{ .rect = .{ .bounds = bar.track, .color = style.track } });
+        try f.draw(.{ .rect = .{ .bounds = bar.thumb, .color = if (hot) style.thumb_hot else style.thumb, .radius = .all(radius) } });
     }
 
     /// Registers the view as `id`'s scroll region (`b.hit`), applies
@@ -210,13 +210,13 @@ pub const Scroll = struct {
     /// Starts drawing the content: clips to `viewport`.
     pub fn begin(s: *const Scroll, f: *Ui.Frame, viewport: Rect) error{OutOfMemory}!void {
         _ = s;
-        try f.add(.{ .push_clip = viewport });
+        try f.draw(.{ .push_clip = viewport });
     }
 
     /// Ends the content started by `begin`.
     pub fn end(s: *const Scroll, f: *Ui.Frame) error{OutOfMemory}!void {
         _ = s;
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
     }
 };
 

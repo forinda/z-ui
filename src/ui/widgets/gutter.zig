@@ -227,8 +227,8 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const size = f.theme.text_sizes.body * f.scale;
     var clicks: std.ArrayList(Click) = .empty;
 
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.surface } });
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
+    try f.draw(.{ .push_clip = rect });
     // A row band per line: its number, and the margin around it.
     for (lines.lines) |ln| {
         const band: Rect = .{ .x = rect.x, .y = ln.y, .w = rect.w, .h = lines.row_h * @as(f32, @floatFromInt(ln.rows)) };
@@ -284,9 +284,9 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
                     // A wedge on the line's top edge, pointing into the
                     // text: lines were taken out above it.
                     const half = @round(2 * cols.bar_w);
-                    try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y - half / 2, .w = 2 * cols.bar_w, .h = half }, .color = color, .radius = .all(half / 2) } });
+                    try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y - half / 2, .w = 2 * cols.bar_w, .h = half }, .color = color, .radius = .all(half / 2) } });
                     hot.h = lines.row_h;
-                } else try f.add(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
+                } else try f.draw(.{ .rect = .{ .bounds = .{ .x = x, .y = ln.y, .w = cols.bar_w, .h = h }, .color = color } });
             },
             .fold => |folded| {
                 hot = .{ .x = rect.x + cols.fold_x, .y = ln.y, .w = cols.fold_w, .h = lines.row_h };
@@ -314,7 +314,7 @@ pub fn gutter(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         };
     }
     if (group) f.endFocusGroup();
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
 
     // In the order of the events that made them: a marker's click comes
     // under its line's band, so a band's click is its own only when no

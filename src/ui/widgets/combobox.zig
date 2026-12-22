@@ -247,19 +247,19 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         for (p.items, widths) |item, *w| w.* = chipWidth(f, item.items);
         const g = try chipLayout(f, rect.w, widths);
         field_rect = .{ .x = rect.x + g.field.x, .y = rect.y + g.field.y, .w = g.field.w, .h = g.field.h };
-        try f.add(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.add(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
+        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         // A press on the box, between the chips, is the field's.
         const box_id: Id = .of(id, @src(), 0);
         const box = if (opts.disabled) Interaction{} else try f.interact(box_id, rect, .{ .click = true });
         if (box.pressed) b.field_pressed = true;
-        try f.add(.{ .push_clip = rect });
+        try f.draw(.{ .push_clip = rect });
         var remove: ?usize = null;
         for (p.items, g.chips, 0..) |item, cr, k| {
             const chip: Rect = .{ .x = rect.x + cr.x, .y = rect.y + cr.y, .w = cr.w, .h = cr.h };
             if (try drawChip(f, id, chip, item.items, k, opts.disabled)) remove = k;
         }
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
         // Applied in event order with the keys below: the chip clicked
         // by its text, so one Backspace already took does nothing.
         if (remove) |k| b.chip_click = .{ .at = releaseAt(f), .text = try f.arena.dupe(u8, p.items[k].items) };
@@ -579,14 +579,14 @@ fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, dis
     const pad = @round(f.theme.spacing.md * s);
     const gap = @round(f.theme.spacing.sm * s);
     const size = chipIcon(f);
-    try f.add(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = .all(rect.h / 2) } });
+    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = .all(rect.h / 2) } });
     const x_rect: Rect = .{ .x = rect.x + rect.w - gap - size, .y = @round(rect.y + (rect.h - size) / 2), .w = size, .h = size };
     try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text_sizes.caption });
     const x_id: Id = .of(owner, @src(), k);
     const i = if (disabled) Interaction{} else try f.interact(x_id, x_rect, .{ .click = true });
     try f.describe(.{ .id = if (disabled) .none else x_id, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Remove {s}", .{text}), .bounds = x_rect, .disabled = disabled });
     const hot = try common.transition(f, .of(x_id, @src(), 0), i.hovered or i.active);
-    if (hot > 0) try f.add(.{ .rect = .{ .bounds = x_rect, .color = c.control_hover.fade(hot), .radius = .all(size / 2) } });
+    if (hot > 0) try f.draw(.{ .rect = .{ .bounds = x_rect, .color = c.control_hover.fade(hot), .radius = .all(size / 2) } });
     try icon.icon(f, x_rect, lucide.x, .{ .size = 12, .color = c.text });
     return i.clicked;
 }

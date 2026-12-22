@@ -187,7 +187,7 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
 fn separator(f: *Ui.Frame, slot: Rect) !void {
     const x = @round(slot.x + slot.w / 2) + 0.5;
     const d = @round(slot.h / 4);
-    try f.add(.{ .line = .{ .from = .{ .x = x, .y = slot.y + d }, .to = .{ .x = x, .y = slot.y + slot.h - d }, .width = @max(1, @round(f.scale)), .color = f.theme.colors.border } });
+    try f.draw(.{ .line = .{ .from = .{ .x = x, .y = slot.y + d }, .to = .{ .x = x, .y = slot.y + slot.h - d }, .width = @max(1, @round(f.scale)), .color = f.theme.colors.border } });
     try f.describe(.{ .role = .separator, .bounds = slot });
 }
 

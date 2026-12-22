@@ -313,7 +313,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     try f.beginNode(.{ .id = id, .role = .tab_list, .label = opts.label, .bounds = rect });
     const rects = try f.arena.alloc(Rect, n);
     for (rects, 0..) |*r, k| r.* = .{ .x = rect.x + xs[k] - off, .y = rect.y, .w = xs[k + 1] - xs[k], .h = rect.h };
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .push_clip = rect });
     for (labels, rects, 0..) |text, r, k| {
         const chosen = k == sel;
         const tid = tabId(f, k);
@@ -330,7 +330,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
-        if (hovered and !chosen) try f.add(.{ .rect = .{ .bounds = r, .color = c.control } });
+        if (hovered and !chosen) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control } });
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
             try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
@@ -343,9 +343,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (mod and !(opts.closable and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
-            try f.add(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
         } else if (opts.closable and (chosen or hovered)) {
-            if (ci.hovered or ci.active) try f.add(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
             try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
         }
         if (chosen) {
@@ -354,7 +354,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             // resizes or scrolls takes it along at once.
             const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
-            try f.add(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
                 try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
@@ -363,9 +363,9 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     }
     if (gap) |g| {
         const w = @max(2, @round(2 * s));
-        try f.add(.{ .rect = .{ .bounds = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = rect.x + xs[g] - off - w / 2, .y = rect.y, .w = w, .h = rect.h }, .color = c.accent } });
     }
-    try f.add(.pop_clip);
+    try f.draw(.pop_clip);
     f.endNode();
     // The whole frame built: the choice and the scroll take.
     st.offset = target;

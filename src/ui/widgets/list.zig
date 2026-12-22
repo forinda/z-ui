@@ -199,9 +199,9 @@ pub const List = struct {
         const selected = k >= l.low and k <= l.high;
         const c = f.theme.colors;
         if (selected) {
-            try f.add(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
         } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            try f.add(.{ .rect = .{ .bounds = rect, .color = c.control } });
+            try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control } });
         };
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
@@ -229,14 +229,14 @@ pub const List = struct {
         if (l.gap) |g| {
             const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
             const thick = @max(2, @round(2 * f.scale));
-            try f.add(.{ .rect = .{ .bounds = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = l.rect.x, .y = @round(y - thick / 2), .w = l.rect.w, .h = thick }, .color = f.theme.colors.accent } });
         }
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
             const in = @round(2 * f.scale);
             try common.focusRing(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale);
         }
-        try f.add(.pop_clip);
+        try f.draw(.pop_clip);
         f.endNode();
         try l.scroll.bars(f, l.scroll_id, l.bounds, f.theme.scrollbar());
         (try f.state(Scroll, l.scroll_id)).* = l.scroll;
@@ -387,7 +387,7 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const in_view: usize = @intFromFloat(@ceil((rect.h + @max(0, offset)) / row_h));
     const last = first + @min(in_view, count - first);
     try f.beginNode(.{ .id = id, .role = if (opts.grid) .grid else if (opts.tree) .tree else .list, .label = opts.label, .bounds = whole });
-    try f.add(.{ .push_clip = rect });
+    try f.draw(.{ .push_clip = rect });
     return .{
         .f = f,
         .id = id,
