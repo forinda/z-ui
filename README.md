@@ -93,45 +93,46 @@ pub fn build(b: *std.Build) void {
 }
 ```
 
-`src/main.zig`: a widget is a function, and a frame is built from your state each time something changes; zui keeps
-what widgets need between frames by stable ids (`@src()`).
+`src/main.zig`: the screen is a tree of nodes built from your state each frame (`zui.builder`); events send
+messages to `update`, and zui lays the tree out for you.
 
 ```zig
 const std = @import("std");
 const zui = @import("zui");
 
-/// The app's state. zui is immediate mode: `build` draws the window from
-/// it every frame, and widgets say what happened to them.
 const App = struct {
     clicks: u32 = 0,
 
+    pub const Msg = enum { clicked };
+
+    pub fn update(app: *App, msg: Msg) void {
+        switch (msg) {
+            .clicked => app.clicks += 1,
+        }
+    }
+
+    /// A column padded from the window's edges: the text, then the button.
+    fn screen(app: *const App, ui: *Ui) void {
+        const words = if (app.clicks == 0) "Hello from zui." else ui.fmt("Clicked {d} times.", .{app.clicks});
+        _ = ui.root().set(.padding, .all(.xl)).set(.gap, .xl).mount(.{
+            ui.label(words).set(.role, .title),
+            ui.button("Click me").set(.kind, .primary).on(.click, .clicked),
+        });
+    }
+
     fn build(app: *App, f: *zui.Ui.Frame) !void {
-        const w = zui.widgets;
-        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
-
-        var buf: [64]u8 = undefined;
-        const text = if (app.clicks == 0) "Hello from zui." else try std.fmt.bufPrint(&buf, "Clicked {d} times.", .{app.clicks});
-
-        // A column: the text, then the button, each as big as its content.
-        const pad = f.theme.spacing.xl * f.scale;
-        var l: zui.layout.Layout = .init(f.arena);
-        const column = try l.node(.none, .{ .dir = .column, .padding = .all(pad), .gap = pad });
-        const label = try l.node(column, .{ .content = try w.labelContent(f, text, .{}) });
-        const button = try l.node(column, .{ .content = try w.buttonContent(f, "Click me") });
-        l.solve(f.client);
-
-        try w.label(f, l.rect(label), text, .{});
-        if (try w.button(f, @src(), l.rect(button), "Click me", .{ .kind = .primary })) app.clicks += 1;
+        try zui.builder.render(f, app, screen);
     }
 };
+
+const Ui = zui.builder.Ui(App);
 
 pub fn main(init: std.process.Init) !void {
     var ui = zui.Ui.init(init.gpa);
     defer ui.deinit();
     // Widgets draw text in zui's bundled sans (Inter).
-    var sans = try zui.Font.parse(zui.fonts.sans);
-    var faces = [_]zui.text.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
-    ui.faces = &faces;
+    var sans: zui.fonts.Sans = undefined;
+    try sans.init(&ui);
 
     var window = try zui.Window.openFromEnv(init.gpa, init.environ_map, "hello", null);
     defer window.close();
