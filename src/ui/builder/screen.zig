@@ -376,7 +376,7 @@ pub fn Loaded(comptime App: type) type {
     };
 }
 
-pub const LoadError = error{ TooLarge, TooDeep, TooManyNodes, ParseZon, OutOfMemory };
+pub const LoadError = error{ TooLarge, TooDeep, TooManyNodes, Malformed, ParseZon, OutOfMemory };
 
 /// What was wrong with a file `load` refused as `ParseZon`, and where:
 /// `format` writes `path:line:column: error: ...` for each. `deinit`
@@ -399,23 +399,25 @@ pub const Problem = struct {
 /// Reads a screen file's `bytes` (untrusted) for `App`: kinds, props,
 /// messages, bindings and slots checked as the compiler checks an
 /// imported one. A malformed file is `ParseZon`, with `problem` (when
-/// given) saying what and where; past `max_bytes` `TooLarge`, nested
-/// past `max_depth` `TooDeep`, past `max_nodes` `TooManyNodes`.
+/// given) saying what and where; anything ZON doesn't have (brackets,
+/// operators, keywords) `Malformed`; past `max_bytes`, or a grid of
+/// more than `layout.max_tracks` tracks a side, `TooLarge`; nested past
+/// `max_depth` `TooDeep`, past `max_nodes` `TooManyNodes`.
 pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, problem: ?*Problem) LoadError!Loaded(App) {
     @setEvalBranchQuota(100_000); // std.zon's checks of the screen's type
     if (bytes.len > max_bytes) return error.TooLarge;
-    // Zig's parser recurses into brackets and prefix operators: bounded
-    // before it runs. A node is three brackets deep.
-    if (!shallow(bytes, 3 * max_depth + 3)) return error.TooDeep;
     var l: Loaded(App) = .{ .arena = .init(gpa), .screen = undefined };
     var kept = false;
     errdefer if (!kept) l.arena.deinit();
     const a = l.arena.allocator();
+    const source = try a.dupeSentinel(u8, bytes, 0);
+    // A node is three braces deep.
+    try shallow(source, 3 * max_depth + 3);
     var diag: std.zon.parse.Diagnostics = undefined;
     l.screen = std.zon.parse.fromSlice(Screen(App), .{
         .gpa = gpa,
         .arena = a,
-        .source = try a.dupeSentinel(u8, bytes, 0),
+        .source = source,
         .diagnostics = &diag,
     }) catch |e| {
         // The errors live in the arena: it goes to the problem.
@@ -430,37 +432,30 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
     return l;
 }
 
-/// Whether `src`'s brackets nest at most `limit` deep and no two prefix
-/// operators come together (ZON has one `-` at most), outside strings,
-/// characters and comments.
-fn shallow(src: []const u8, limit: usize) bool {
+/// Whether `src` holds only ZON's tokens (by `std.zig.Tokenizer`, the
+/// lexer Zig's parser reads), braces nested at most `limit` deep and a
+/// `-` only before a number: what the parser recurses on, bounded
+/// before it runs.
+fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
+    var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
-    var prefix = false;
-    var i: usize = 0;
-    while (i < src.len) : (i += 1) {
-        const c = src[i];
-        switch (c) {
-            '"', '\'' => {
-                i += 1;
-                while (i < src.len and src[i] != c and src[i] != '\n') : (i += 1) {
-                    if (src[i] == '\\') i += 1;
-                }
-            },
-            '/', '\\' => if (i + 1 < src.len and src[i + 1] == c) {
-                while (i < src.len and src[i] != '\n') i += 1;
-            },
-            '{', '(', '[' => {
+    var minus = false;
+    while (true) {
+        const t = tokens.next();
+        if (minus and t.tag != .number_literal and !(t.tag == .identifier and std.mem.eql(u8, src[t.loc.start..t.loc.end], "inf"))) return error.Malformed;
+        minus = false;
+        switch (t.tag) {
+            .eof => return,
+            .l_brace => {
                 depth += 1;
-                if (depth > limit) return false;
+                if (depth > limit) return error.TooDeep;
             },
-            '}', ')', ']' => depth -|= 1,
-            else => {},
+            .r_brace => depth -|= 1,
+            .minus => minus = true,
+            .period, .equal, .comma, .identifier, .string_literal, .multiline_string_literal_line, .char_literal, .number_literal, .doc_comment, .container_doc_comment => {},
+            else => return error.Malformed,
         }
-        const op = c == '-' or c == '!' or c == '~' or c == '&' or c == '*';
-        if (op and prefix) return false;
-        if (op) prefix = true else if (c != ' ' and c != '\t' and c != '\n' and c != '\r') prefix = false;
     }
-    return true;
 }
 
 /// Counts `n`'s nodes into `count` and checks its depth.
@@ -470,7 +465,10 @@ fn walk(comptime App: type, n: Screen(App), depth: usize, count: *usize) LoadErr
     if (count.* > max_nodes) return error.TooManyNodes;
     switch (n) {
         .slot => {},
-        inline else => |fp| if (@hasField(@TypeOf(fp), "children")) for (fp.children) |c| try walk(App, c, depth + 1, count),
+        inline else => |fp| {
+            if (@hasField(@TypeOf(fp), "columns") and (fp.columns.len > layout.max_tracks or fp.rows.len > layout.max_tracks)) return error.TooLarge;
+            if (@hasField(@TypeOf(fp), "children")) for (fp.children) |c| try walk(App, c, depth + 1, count);
+        },
     }
 }
 
@@ -594,11 +592,25 @@ test "#850: load refuses a file too large, too deep, with too many nodes, or nam
     // Brackets alone, never a node, nested far past what any file needs.
     const runs = try testing.allocator.alloc(u8, 100_001);
     defer testing.allocator.free(runs);
-    @memset(runs, '[');
+    @memset(runs, '{');
     try testing.expectError(error.TooDeep, load(All, testing.allocator, runs, null));
-    @memset(runs, '-');
-    runs[runs.len - 1] = '1';
-    try testing.expectError(error.TooDeep, load(All, testing.allocator, runs, null));
+    // What ZON doesn't have, which Zig's parser recurses on: refused
+    // before it runs.
+    for ([_][]const u8{ "[", "(", "-", "!", "~", "&", "*", "?", "try ", "if(a)", "[]" }) |unit| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        while (text.items.len < 100_000) try text.appendSlice(testing.allocator, unit);
+        try text.append(testing.allocator, '1');
+        try testing.expectError(error.Malformed, load(All, testing.allocator, text.items, null));
+    }
+    // A string's backslash doesn't hide a brace from the count.
+    try testing.expectError(error.Malformed, load(All, testing.allocator, ".{ .label = .{ .text = \"\\\n\" ++ [[[", null));
+    var tracks: std.ArrayList(u8) = .empty;
+    defer tracks.deinit(testing.allocator);
+    try tracks.appendSlice(testing.allocator, ".{ .grid = .{ .columns = .{ ");
+    for (0..layout.max_tracks + 1) |_| try tracks.appendSlice(testing.allocator, ".fit, ");
+    try tracks.appendSlice(testing.allocator, "}, .children = .{} } }");
+    try testing.expectError(error.TooLarge, load(All, testing.allocator, tracks.items, null));
     // Past `max_nodes`, flat.
     var many: std.ArrayList(u8) = .empty;
     defer many.deinit(testing.allocator);

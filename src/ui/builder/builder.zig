@@ -541,7 +541,7 @@ pub fn Ui(comptime App: type) type {
                                     break :blk .{ .column = kp.column, .row = kp.row, .column_span = kp.column_span, .row_span = kp.row_span };
                                 },
                             });
-                            const cols: u32 = @intCast(@max(1, p.columns.len));
+                            const cols: u32 = @intCast(std.math.clamp(p.columns.len, 1, layout.max_tracks));
                             const got = try placement.autoPlace(f.arena, cols, @intCast(@min(p.rows.len, layout.max_tracks)), wants.items);
                             placed = got.cells;
                             st.grid = .{
