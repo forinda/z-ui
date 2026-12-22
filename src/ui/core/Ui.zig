@@ -833,6 +833,9 @@ pub const Frame = struct {
     /// The clips pushed (`push_clip`) and not yet popped, each cut to the
     /// ones before it in its layer: what's drawn now is cut to the last.
     clips: std.ArrayList(DrawList.Rect) = .empty,
+    /// #831: where input goes is cut to (`pushInputClip`, a scroll
+    /// view's viewport), each cut to the ones before it in its layer.
+    input_clips: std.ArrayList(InputClip) = .empty,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -1212,6 +1215,43 @@ pub const Frame = struct {
             else => {},
         }
     }
+
+    /// From here until `popInputClip`, widgets take the pointer only
+    /// inside `r` (and the input clips around it): a scroll view's
+    /// viewport, so what's scrolled under a fixed header or out of sight
+    /// takes no click. Semantic bounds are cut to it too. Keys and Tab
+    /// still reach a widget scrolled out (a scroll view brings the
+    /// focused one into view).
+    ///
+    /// The cut is made at `popInputClip`, so a widget between them still
+    /// sees its own whole region (a scroll view bringing the focused
+    /// control into view reads it).
+    pub fn pushInputClip(f: *Frame, r: DrawList.Rect) error{OutOfMemory}!void {
+        try f.input_clips.append(f.arena, .{
+            .rect = r,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .nodes_from = f.semantics.nodes.items.len,
+        });
+    }
+
+    /// Ends what `pushInputClip` began: the regions added since cut to
+    /// it (wholly outside: empty, a Tab stop still, no pointer), and the
+    /// semantic nodes half inside it cut to their shown part (wholly
+    /// outside, they keep their place: `clipped`).
+    pub fn popInputClip(f: *Frame) void {
+        const from = if (f.open_layers.items.len > 0) f.open_layers.items[f.open_layers.items.len - 1].input_clips_from else 0;
+        if (f.input_clips.items.len <= from) return;
+        const c = f.input_clips.pop().?;
+        if (f.input) |in| for (in.next.items[@min(c.regions_from, in.next.items.len)..]) |*r| {
+            r.rect = cut(c.rect, r.rect);
+        };
+        for (f.semantics.nodes.items[@min(c.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
+            if (overlaps(c.rect, n.bounds)) n.bounds = cut(c.rect, n.bounds);
+        }
+    }
+
+    /// A `pushInputClip` not popped yet.
+    pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize };
 
     /// What's drawn now is cut to; null when nothing is (a layer starts
     /// unclipped).
@@ -1722,6 +1762,7 @@ pub const Frame = struct {
             .outer = f.list,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
             .clips_from = f.clips.items.len,
+            .input_clips_from = f.input_clips.items.len,
         });
         f.list = .{};
     }
@@ -1733,6 +1774,7 @@ pub const Frame = struct {
         layer.list = f.list;
         f.list = open.outer;
         f.clips.shrinkRetainingCapacity(open.clips_from);
+        f.input_clips.shrinkRetainingCapacity(open.input_clips_from);
         if (f.input) |in| {
             layer.regions = try f.arena.dupe(routing.Region, in.next.items[open.regions_from..]);
             in.next.shrinkRetainingCapacity(open.regions_from);
@@ -3587,6 +3629,7 @@ const OpenLayer = struct {
     outer: DrawList,
     regions_from: usize,
     clips_from: usize,
+    input_clips_from: usize,
 };
 
 /// The part of `b` inside `a` (empty, at `b`'s corner, when none is).
