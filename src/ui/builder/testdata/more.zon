@@ -1,0 +1,26 @@
+// Kinds #867 added to files, an icon by name and a style, the same
+// nodes as `More.chain` in screen.zig's tests.
+.{ .column = .{ .padding = .md, .gap = .sm, .children = .{
+    .{ .row = .{ .gap = .sm, .children = .{
+        .{ .icon_button = .{ .icon = .save, .text = "Save" } },
+        .{ .icon = .{ .icon = .save } },
+        .{ .toggle_button = .{ .text = "Bold", .bind = .on } },
+    } } },
+    .{ .slider = .{ .text = "Volume", .bind = .vol } },
+    .{ .radio_group = .{ .labels = .{ "Small", "Large" }, .bind = .page } },
+    .{ .progress = .{ .value = 0.5 } },
+    .{ .separator = .{} },
+    .{ .field = .{ .text = "Name", .children = .{
+        .{ .text_field = .{ .label = "Name", .bind = .name } },
+    } } },
+    .{ .panel = .{ .title = "Box", .style = .{ .radius = 13 }, .children = .{
+        .{ .label = .{ .text = "Inside" } },
+    } } },
+    .{ .expander = .{ .title = "More", .bind = .opened, .children = .{
+        .{ .label = .{ .text = "Hidden" } },
+    } } },
+    .{ .preferences_group = .{ .title = "General", .children = .{
+        .{ .switch_row = .{ .text = "Sync", .bind = .on } },
+        .{ .spin_row = .{ .text = "Count", .bind = .num } },
+    } } },
+} } }
