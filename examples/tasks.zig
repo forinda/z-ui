@@ -368,6 +368,9 @@ pub const App = struct {
     new_after_save: bool = false,
 
     toasts: zui.widgets.Toasts = .{},
+    /// Where the drawer drew this frame (window pixels): the toasts
+    /// stay left of it.
+    drawer_at: ?Rect = null,
     /// The issue last deleted, for Undo, and its toast.
     deleted: ?Issue = null,
     undo_toast: u32 = 0,
@@ -586,10 +589,14 @@ pub const App = struct {
             if (new_now and !app.save_now) try app.startNew(f);
             app.new_after_save = new_now and app.save_now;
         }
+        app.drawer_at = null;
         try zui.builder.render(f, app, screen);
         if (app.new_after_save and app.editing == .none) try app.startNew(f);
         if (app.problem != null and !app.problem_shown) app.problem = null;
-        if (app.has_profile) if (try zui.widgets.toasts(f, @src(), &app.toasts)) |id| if (id == app.undo_toast) try app.undoDelete();
+        // Clear of an open drawer, its buttons with it.
+        var area = f.client;
+        if (app.drawer_at) |d| area.w = @max(0, d.x - area.x);
+        if (app.has_profile) if (try zui.widgets.toastsIn(f, @src(), &app.toasts, area)) |id| if (id == app.undo_toast) try app.undoDelete();
     }
 
     /// The form's drawer, in logical pixels.
@@ -660,6 +667,7 @@ pub const App = struct {
         // Laid out at its full width from its left edge, cut to what has
         // slid in.
         const pad = @round(f.theme.spacing.xl * f.scale);
+        app.drawer_at = r;
         try f.draw(.{ .push_clip = .{ .x = r.x, .y = r.y - pad, .w = r.w + pad, .h = r.h + 2 * pad } });
         try app.issueForm(f, .{ .x = r.x, .y = r.y, .w = @round(drawer_w * f.scale), .h = r.h }, app.save_now);
         try f.draw(.pop_clip);
@@ -1500,25 +1508,20 @@ test "tasks: a title too short is refused; an issue edited keeps its number and 
     try testing.expect(h.app.editing == .issue and h.app.editing.issue == 1);
     {
         // The row clicked is selected and focused: its text still reads.
-        // The second save's toast covers the drawer's corner, the date
-        // button with it, for its few seconds; Escape takes it away.
-        // ponytail: toasts sit over the window's corner whatever is
-        // there; placing them clear of an open drawer would need a rect
-        // for `toasts`.
+        // The second save's toast stays left of the drawer (`toastsIn`).
         var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
         defer audit.deinit();
-        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .hidden_focus, .label = "Choose Date" }} });
+        try audit.expectAccessible(.{});
     }
     try h.fill(.{ .role = .text_input, .label = "Title" }, "ab");
     try h.press(.s, .{ .ctrl = true });
     try testing.expect(h.has(.{ .role = .alert, .label = "At least 3 characters." }));
     try testing.expectEqualStrings("Write the tutorial", h.app.store.issues.items[0].title);
     {
-        // The drawer open, an error showing: still accessible (the
-        // toast over the date button as above).
+        // The drawer open, an error showing: still accessible.
         var audit = try zui.testing.audit(testing.allocator, .fromUi(&h.ui, h.w.?.bitmap()));
         defer audit.deinit();
-        try audit.expectAccessible(.{ .exempt = &.{.{ .rule = .hidden_focus, .label = "Choose Date" }} });
+        try audit.expectAccessible(.{});
     }
 
     // The next day: edited, it keeps its number and when it was made.

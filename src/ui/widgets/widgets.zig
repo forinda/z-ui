@@ -148,6 +148,7 @@ pub const textInputSelectAll = text_input_mod.selectAll;
 pub const numberField = number_mod.numberField;
 pub const NumberOptions = number_mod.Options;
 pub const toasts = toast_mod.toasts;
+pub const toastsIn = toast_mod.toastsIn;
 pub const Toasts = toast_mod.Toasts;
 pub const ToastOptions = toast_mod.ShowOptions;
 
