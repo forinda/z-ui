@@ -77,8 +77,13 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     const n = space.components();
     const row = (@as(u64, w) * n * bpc + 7) / 8;
     // A PNG predictor adds a tag byte to each row. A scan's coded data
-    // can be bigger than its samples: held to the page's budget.
-    const limit: usize = if (try endsInScan(file, s)) file.page_left else @intCast((row + 1) * h + 64);
+    // can be bigger than its samples, never past a byte a pixel and a
+    // line's EOL and padding (fax's worst, single-pixel runs, is under
+    // 5 bits a pixel), plus `scan_slack`.
+    const limit: usize = if (try endsInScan(file, s))
+        @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h + 4 * @as(u64, h) + scan_slack))
+    else
+        @intCast((row + 1) * h + 64);
     const decoded = file.decode(a, s, limit) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -571,6 +576,9 @@ test "JBIG2 images: the page from the globals, the region from the image; symbol
     try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode", t.out.items)}, red));
 }
 
+/// Bytes a scan's coded data may have past a byte a pixel (`decode`).
+const scan_slack = 4096;
+
 test "a scan under another filter may inflate past its samples' size: coded data can be bigger" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -591,6 +599,28 @@ test "a scan under another filter may inflate past its samples' size: coded data
     const k, const w = .{ 0xff000000, 0xffffffff };
     const img = (try testImage(&arena, &.{try imageStream(a, "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/FlateDecode /CCITTFaxDecode] /DecodeParms [null << /K 0 /Columns 8 >>]", z.items)}, red)).?;
     try testing.expectEqualSlices(u32, &.{ k, w, w, k, k, w, w, k, w, k, k, w, w, k, k, w }, img.pixels);
+}
+
+test "a scan's coded data is held to about a byte a pixel: a stream inflating past it isn't drawn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_][]const u8{ "#..##..#", ".##..##." };
+    for ([_]usize{ scan_slack, scan_slack + 64 }) |fill| {
+        var fax: std.ArrayList(u8) = .empty;
+        try fax.appendNTimes(a, 0, fill);
+        try fax.appendSlice(a, try test_ccitt.encode(a, &rows, .{ .k = 0, .eol = true }));
+        const len: u16 = @intCast(fax.items.len);
+        var z: std.ArrayList(u8) = .empty;
+        try z.appendSlice(a, &.{ 0x78, 0x01, 1, @truncate(len), @intCast(len >> 8), @truncate(~len), @intCast(~len >> 8) });
+        try z.appendSlice(a, fax.items);
+        var adler: [4]u8 = undefined;
+        std.mem.writeInt(u32, &adler, std.hash.Adler32.hash(fax.items), .big);
+        try z.appendSlice(a, &adler);
+        const img = try testImage(&arena, &.{try imageStream(a, "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/FlateDecode /CCITTFaxDecode] /DecodeParms [null << /K 0 /Columns 8 >>]", z.items)}, red);
+        // 8 × 2 + 4 × 2 + scan_slack: the first fits, the second not.
+        try testing.expectEqual(fill == scan_slack, img != null);
+    }
 }
 
 test "JBIG2 globals are held to a small fixed size, whatever the page's budget" {
