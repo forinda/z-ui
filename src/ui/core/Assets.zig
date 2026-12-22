@@ -67,6 +67,8 @@ group: Io.Group = .init,
 kept: usize = 0,
 /// The last frame that asked (`get`).
 serial: u64 = 0,
+/// The id the last media landed was given (`Media.id`).
+last_id: u64 = 0,
 
 const Source = union(enum) {
     /// The app's: outlives the asset.
@@ -386,7 +388,9 @@ fn land(a: *Assets, j: *Job) void {
         return a.dropJob(j);
     }
     a.dropMedia(e);
+    a.last_id += 1;
     e.media = m;
+    e.media.?.id = a.last_id;
     e.failed = null;
     e.cost = cost;
     e.stamp = j.stamp;

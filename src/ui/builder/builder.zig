@@ -2151,7 +2151,11 @@ pub fn Ui(comptime App: type) type {
                                     // A document's caches are the frame thread's: shared
                                     // media, read (and cached into) here only.
                                     const d: *@TypeOf(doc.*) = @constCast(doc);
-                                    if (view.*) |*v| if (v.doc != d) {
+                                    // A reload lands in the same place: told by its id, not its address.
+                                    const made = try f.state(struct { id: u64 = 0 }, f.id(@src(), a.path));
+                                    const stale = made.id != m.id;
+                                    made.id = m.id;
+                                    if (view.*) |*v| if (v.doc != d or stale) {
                                         const zoom = v.zoom;
                                         v.deinit();
                                         view.* = w.PdfView.init(ui.app.gpa, d);
@@ -2608,7 +2612,9 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
                                 error.OutOfMemory => return err,
                                 else => break :draw,
                             };
-                            defer pg.deinit();
+                            // Never freed here: the draw list borrows its paths
+                            // until the frame is rendered; the frame's arena
+                            // holds it.
                             try pg.draw(to, f);
                         },
                         else => unreachable,
@@ -4141,4 +4147,63 @@ test "builder #882: pictures, an image view and a PDF view drawn, dark and light
         defer a.deinit();
         try a.expectAccessible(.{});
     }
+}
+
+test "builder #882 review: a file's PDF reloaded in place (same address) makes the view's state again" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "r.pdf", .data = Pictures.fixtures.pdf });
+    var buf: [256]u8 = undefined;
+    try Pictures.add(&t.ui.assets);
+    try t.ui.assets.addFile("report", try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/r.pdf", .{tmp.sub_path}));
+    t.ui.assets.recheck_ms = 0;
+    var app: Pictures = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    {
+        var f = try t.frame(480, 320, 1);
+        try render(&f, &app, Pictures.screen);
+        try f.end();
+    }
+    const doc = app.doc.?.doc;
+    app.doc.?.max_kept = 3; // a mark: a view made again has the default
+    // The same bytes written again: a new mtime, so a reload, landing in
+    // the same entry (the same address) as the first.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "r.pdf", .data = Pictures.fixtures.pdf ++ "\n" });
+    for (0..2) |_| {
+        var f = try t.frame(480, 320, 1);
+        try render(&f, &app, Pictures.screen);
+        try f.end();
+    }
+    try testing.expectEqual(doc, app.doc.?.doc); // same address...
+    try testing.expectEqual(16, app.doc.?.max_kept); // ...yet made again
+}
+
+test "builder #882 review: a PDF picture's page lives as long as the frame drawing it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    t.ui.theme = .dark;
+    try Pictures.add(&t.ui.assets);
+    var app: Pictures = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    {
+        var f0 = try t.frame(360, 200, 1);
+        try render(&f0, &app, Pictures.screen);
+        try f0.end();
+    }
+    var f = try t.frame(360, 200, 1);
+    try render(&f, &app, Pictures.screen);
+    // The frame's arena used again after the widgets: what they drew
+    // must still be there. (Not red before the fix: this arena happened
+    // not to reuse what the page freed; the guard stays.)
+    for (0..64) |_| @memset(try f.arena.alloc(u8, 4096), 0xAA);
+    try f.end();
+    const b = try t.render(&f);
+    defer testing.allocator.free(b.pixels);
+    try @import("../render/golden.zig").expectMatches(b, "builder_pictures_dark");
 }

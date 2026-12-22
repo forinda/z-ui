@@ -73,6 +73,11 @@ pub const Media = struct {
     /// The format it was read as.
     kind: Kind,
     value: Value,
+    /// Which load this is (`zui.Assets` numbers each it lands, from 1;
+    /// 0 for media loaded otherwise): a reload into the same place has
+    /// another, so what was made for the last (a PDF view's pages) can
+    /// tell.
+    id: u64 = 0,
 
     pub const Value = union(enum) {
         /// A still picture.
