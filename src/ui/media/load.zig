@@ -42,11 +42,15 @@ pub const Error = error{
 
 /// How much `load` takes on: one budget for every decoder.
 pub const Options = struct {
-    /// The most pixels an image, an animation's canvas or all its frames
-    /// together may have.
+    /// The most pixels an image or an animation's canvas may have; an
+    /// animation's frames and working copies together twice that (each
+    /// 4 bytes).
     max_pixels: u64 = 1 << 26,
-    /// The most bytes taken in, and the most a PDF keeps decoded.
+    /// The most bytes taken in.
     max_bytes: u64 = 256 << 20,
+    /// The most a PDF keeps decoded: its cross-references, object
+    /// streams and fonts (`pdf.File.Options.max_kept`).
+    max_kept: u64 = 256 << 20,
     /// An ICO or CUR's entry nearest this size (pixels); 0: the largest.
     icon_size: u32 = 0,
     /// A PDF keeps the caller's bytes, which must then outlive the
@@ -111,14 +115,18 @@ pub fn sniff(bytes: []const u8) ?Kind {
     if (starts(u8, bytes, "BM")) return .bmp;
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
-    if (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) return .pdf;
     if (svgRoot(bytes)) return .svg;
+    // Last: the loosest match (readers allow junk before the header).
+    if (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) return .pdf;
     return null;
 }
 
 /// Whether the first element is `<svg`: past a byte order mark, white
 /// space, an XML declaration, processing instructions, comments and a
-/// doctype (its internal subset's brackets matched), within 4 KiB.
+/// doctype (its internal subset's brackets matched), within 4 KiB; the
+/// root named `svg` or `prefix:svg` (SVG 2 §5.1).
+// ponytail: brackets and `>` inside a doctype's quoted literals, and a
+// prolog past 4 KiB, read as no SVG (never as another format).
 fn svgRoot(bytes: []const u8) bool {
     const head = bytes[0..@min(bytes.len, 4096)];
     var i: usize = if (std.mem.startsWith(u8, head, "\xEF\xBB\xBF")) 3 else 0;
@@ -141,9 +149,12 @@ fn svgRoot(bytes: []const u8) bool {
             if (k >= rest.len) return false;
             i += k + 1;
         } else {
-            if (!std.mem.startsWith(u8, rest, "<svg") or rest.len == 4) return false;
-            const after = rest[4];
-            return std.ascii.isWhitespace(after) or after == '>' or after == '/';
+            if (rest.len < 2 or rest[0] != '<') return false;
+            var end: usize = 1;
+            while (end < rest.len and !(std.ascii.isWhitespace(rest[end]) or rest[end] == '>' or rest[end] == '/')) end += 1;
+            if (end == rest.len) return false; // the name not ended
+            const name = rest[1..end];
+            return std.mem.eql(u8, name, "svg") or (std.mem.endsWith(u8, name, ":svg") and name.len > 4);
         }
     }
 }
@@ -179,7 +190,7 @@ fn stillOrAnimated(gpa: std.mem.Allocator, a: Animation) Media.Value {
 fn openPdf(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
     const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
     errdefer if (!opts.borrow) gpa.free(kept);
-    var doc = pdf.Document.open(gpa, kept, .{ .file = .{ .max_kept = @intCast(@min(opts.max_bytes, std.math.maxInt(usize))) } }) catch |e| return switch (e) {
+    var doc = pdf.Document.open(gpa, kept, .{ .file = .{ .max_kept = @intCast(@min(opts.max_kept, std.math.maxInt(usize))) } }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.Encrypted, error.Unsupported => error.Unsupported,
@@ -341,9 +352,11 @@ fn loadAndFree(gpa: std.mem.Allocator, bytes: []const u8) !void {
     m.deinit(gpa);
 }
 
-// One test a format: run one after another in one test, a format's
-// counted run differed from its failing ones (checkAllAllocationFailures'
-// NondeterministicMemoryUsage), though each alone holds.
+// One test a format: `checkAllAllocationFailures` counts allocations,
+// not resizes, and the test allocator grows a block in place only while
+// its bucket has room, so arena-backed decoders (SVG, PDF) make more or
+// fewer allocations depending on what came before them in the same test
+// (NondeterministicMemoryUsage). Each test starts the allocator afresh.
 test "#879: out of memory at every allocation leaks nothing: PNG" {
     try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.png_file)});
 }
@@ -361,4 +374,30 @@ test "#879: out of memory at every allocation leaks nothing: SVG" {
 }
 test "#879: out of memory at every allocation leaks nothing: PDF" {
     try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.pdf_file)});
+}
+
+test "#879 review: an SVG naming %PDF- early is an SVG; a prefixed svg root too" {
+    try testing.expectEqual(Kind.svg, sniff("<!-- exported from %PDF-1.4 --><svg/>").?);
+    try testing.expectEqual(Kind.svg, sniff("<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"/>").?);
+    try testing.expectEqual(@as(?Kind, null), sniff("<s:svgs/>"));
+}
+
+test "#879 review: a PDF's decoded budget is its own, not max_bytes" {
+    // Taken in at its own size, it still decodes with the default kept.
+    var m = try load(testing.allocator, fixtures.pdf_file, .{ .max_bytes = fixtures.pdf_file.len });
+    defer m.deinit(testing.allocator);
+    try testing.expect(m.value.document.file.kept_left > 1 << 20);
+    var small = try load(testing.allocator, fixtures.pdf_file, .{ .max_kept = 12345 });
+    defer small.deinit(testing.allocator);
+    try testing.expect(small.value.document.file.kept_left <= 12345);
+}
+
+test "#879: out of memory at every allocation leaks nothing: JPEG" {
+    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.jpeg_file)});
+}
+test "#879: out of memory at every allocation leaks nothing: BMP" {
+    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.bmp_file)});
+}
+test "#879: out of memory at every allocation leaks nothing: an animated WebP" {
+    try testing.checkAllAllocationFailures(testing.allocator, loadAndFree, .{@as([]const u8, fixtures.webp_anim)});
 }
