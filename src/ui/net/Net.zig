@@ -1595,6 +1595,7 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         }
     }.of;
     while (written < limit) {
+        const before = written;
         written += reader.stream(sink, .limited64(limit - written)) catch |err| switch (err) {
             error.EndOfStream => {
                 ended = true;
@@ -1605,6 +1606,9 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         };
         // A stream's bytes go on as they come, not when a buffer fills.
         if (pipe != null) try sink.flush();
+        // Ended (a cancel, a deadline): stop here, whatever the reader does.
+        if (job.stop.isSet()) return error.Cancelled;
+        if (written == before) continue; // nothing read: no progress to show
         job.step();
         if (job.save) |*sv| sv.received.store(base + written, .release);
     }
@@ -1651,14 +1655,24 @@ const Pipe = struct {
         return .{ .job = job, .writer = .{ .vtable = &vtable, .buffer = buffer } };
     }
 
-    /// Pushes what is buffered; `data` is then buffered by the caller.
+    /// Pushes what is buffered, then all of `data` (its last slice
+    /// `splat` times): returns `data`'s bytes, so a write bigger than
+    /// the buffer is taken whole, never asked again.
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        _ = data;
-        _ = splat;
         const p: *Pipe = @alignCast(@fieldParentPtr("writer", w));
         p.push(w.buffered()) catch return error.WriteFailed;
         w.end = 0;
-        return 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            p.push(d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            p.push(last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
     }
 
     /// Into `pending` as room allows, waiting (cancelably) for a frame
@@ -3695,4 +3709,30 @@ test "stream: two at once, a stream and a whole body: each stream's bytes in ord
     try testing.expectEqualStrings("aaaaaaa", got_a.items);
     try testing.expectEqualStrings("bbbbb", got_b.items);
     for (answers.items) |f| if (f.id == whole) try testing.expectEqualStrings("w", (try f.result).body);
+}
+
+test "review: a stream's body far past the pipe's buffer, sent with its head in one write, comes whole: identity, chunked, gzip" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const gpa = testing.allocator;
+    var data: [64 * 1024]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    var gz_buf: [70 * 1024]u8 = undefined;
+    const gz = gzipStored(&gz_buf, &data);
+    for (0..3) |kind| {
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(gpa);
+        switch (kind) {
+            0 => try resp.print(gpa, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ data.len, &data }),
+            1 => try resp.print(gpa, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ data.len, &data }),
+            else => try resp.print(gpa, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ gz.len, gz }),
+        }
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = 16 * 1024, .frame_bytes = 5000 } }, 0);
+        _ = try t.answer(resp.items);
+        var s: Streamed = .{};
+        try waitChunks(&t, &s, data.len);
+        try testing.expectEqualSlices(u8, &data, s.data.items);
+        _ = try (try t.one()).result;
+    }
 }
