@@ -321,6 +321,7 @@ pub const ViewStackPage = view_stack_mod.Page;
 pub const ViewStackTransition = view_stack_mod.Transition;
 pub const viewStackPageId = view_stack_mod.pageId;
 pub const viewSwitcher = view_stack_mod.viewSwitcher;
+pub const SwitcherKind = view_stack_mod.SwitcherKind;
 pub const ViewSwitcherOptions = view_stack_mod.SwitcherOptions;
 /// Pages pushed and popped with a back button (`navigation.zig`, #678).
 pub const Navigation = navigation_mod.Navigation;

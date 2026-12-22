@@ -48,6 +48,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const Icon = @import("../icons/icons.zig").Icon;
 const Color = @import("../render/color.zig").Color;
+const Scroll = @import("../core/scroll.zig").Scroll;
 const PlainDate = @import("../time/calendar.zig").PlainDate;
 const PlainTime = @import("../time/calendar.zig").PlainTime;
 
@@ -164,6 +165,21 @@ pub const Kind = enum {
     color_button,
     color_picker,
     text_area,
+    // #864: containers that lay out their children in a room of their own.
+    scroll,
+    panel,
+    split,
+    expander,
+    view_stack,
+    info_bar,
+    status_bar,
+    preferences_group,
+    action_row,
+    switch_row,
+    combo_row,
+    entry_row,
+    spin_row,
+    button_row,
 };
 
 /// What every node has: its size, its key among its siblings (in place
@@ -259,6 +275,32 @@ pub const FormControl = enum { auto, password, text_area, @"switch" };
 /// A dropdown's, a combobox's options.
 pub const Options = struct { options: []const []const u8 = &.{} };
 
+/// A split's: which way, and the first pane's share.
+pub const SplitProps = struct { dir: layout.Dir = .row };
+
+/// An expander's content height when the node isn't sized: its
+/// content's fit height, measured each frame.
+pub const ExpanderProps = struct {};
+
+/// A view stack's: how its pages change, and the switcher over them.
+pub const ViewStackProps = struct {
+    transition: w.ViewStackTransition = .crossfade,
+    /// The pages' titles over them, or none: the app's own switcher.
+    switcher: ?w.SwitcherKind = .tabs,
+};
+
+/// A status bar's texts.
+pub const StatusBarProps = struct {
+    left: []const []const u8 = &.{},
+    right: []const []const u8 = &.{},
+};
+
+/// A preferences group's description.
+pub const GroupProps = struct { description: []const u8 = "" };
+
+/// A spin row's range.
+pub const SpinProps = struct { spin: w.SpinRange = .{} };
+
 /// An image's pixels.
 pub const Picture = struct { pixels: w.Pixels = .{ .pixels = &.{}, .width = 0, .height = 0 } };
 
@@ -308,6 +350,16 @@ pub fn Props(comptime k: Kind) type {
         .time_field => Merge(&.{ Common, w.TimeOptions }),
         .color_button, .color_picker => Merge(&.{ Common, w.ColorPickerOptions }),
         .text_area => Merge(&.{ Common, w.TextAreaOptions }),
+        .scroll => Merge(&.{ Common, Container, Flex }),
+        .panel => Merge(&.{ Common, Container, Flex, w.PanelOptions }),
+        .split => Merge(&.{ Common, w.SplitOptions, SplitProps }),
+        .expander => Merge(&.{ Common, ExpanderProps }),
+        .view_stack => Merge(&.{ Common, ViewStackProps }),
+        .info_bar => Merge(&.{ Common, w.InfoBarOptions }),
+        .status_bar => Merge(&.{ Common, StatusBarProps }),
+        .preferences_group => Merge(&.{ Common, GroupProps }),
+        .action_row, .switch_row, .combo_row, .entry_row, .button_row => Merge(&.{ Common, w.PreferenceRowOptions }),
+        .spin_row => Merge(&.{ Common, w.PreferenceRowOptions, SpinProps }),
     };
 }
 
@@ -340,6 +392,9 @@ pub fn Event(comptime k: Kind) type {
         .checkbox, .@"switch", .segmented, .tabs, .radio_group, .toggle_button, .toggle_group, .slider, .number_field => enum { change },
         .text_field, .search_field, .text_area => enum { change, submit },
         .form_field, .combobox, .multi_select, .dropdown, .date_field, .time_field, .calendar, .color_button, .color_picker => enum { change },
+        .split, .expander, .view_stack, .switch_row, .combo_row, .entry_row, .spin_row => enum { change },
+        .info_bar => enum { close },
+        .action_row, .button_row => enum { click },
         .rich_label => enum { link },
         .dialog => enum { close },
         else => enum {},
@@ -478,9 +533,90 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
+        /// Containers whose children are laid out in a room the widget
+        /// gives (a pane, a scrolled column, a page) when it's built.
+        fn ownRoom(k: Kind) bool {
+            return switch (k) {
+                .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
+                else => false,
+            };
+        }
+
+        /// `kids` (all of `a`'s unless given) laid out in a column at
+        /// `r` as `a` lays out its children: at `r`'s height, or at their
+        /// fit height (`fit_h`), or as wide as they fit (`fit_w`).
+        fn room(ui: *Self, a: *Any, kids: []const *Any, r: Rect, fit_w: bool, fit_h: bool) anyerror!struct { layout.Layout, layout.Node } {
+            const f = ui.f;
+            var l: layout.Layout = .init(f.arena);
+            l.direction = f.direction;
+            var st: layout.Style = .{
+                .dir = .column,
+                .cross_align = .stretch,
+                .width = if (fit_w) .fit else .fixed(r.w),
+                .height = if (fit_h) .fit else .fixed(r.h),
+            };
+            switch (a.kind) {
+                inline else => |k| if (comptime @hasField(Props(k), "padding")) {
+                    const p = Of(k).propsOf(a);
+                    st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
+                    st.gap = p.gap.of(f);
+                    if (comptime @hasField(Props(k), "main_align")) {
+                        st.main_align = p.main_align;
+                        st.cross_align = p.cross_align;
+                    }
+                },
+            }
+            const top = try l.node(.none, st);
+            var count = std.EnumArray(Kind, usize).initFill(0);
+            for (a.kids.items) |kid| {
+                const n = count.get(kid.kind);
+                count.set(kid.kind, n + 1);
+                if (std.mem.indexOfScalar(*Any, kids, kid) == null) continue;
+                try ui.place(&l, kid, top, childPath(a.path, keyOf(kid), kid.kind, n), .{});
+            }
+            l.solve(r);
+            return .{ l, top };
+        }
+
+        /// `kids` built in a room at `r`; their height.
+        fn buildRoom(ui: *Self, a: *Any, kids: []const *Any, r: Rect, fit_h: bool) anyerror!f32 {
+            const l, const top = try ui.room(a, kids, r, false, fit_h);
+            for (kids) |kid| try ui.build(&l, kid);
+            return l.rect(top).h;
+        }
+
+        const Measure = struct { ui: *Self, a: *Any, extra: f32 };
+
+        /// `a`'s children's size in a column, `extra` added above them:
+        /// what an own-room container takes when not sized.
+        fn measured(ui: *Self, a: *Any, extra: f32) anyerror!layout.Content {
+            const m = try ui.f.arena.create(Measure);
+            m.* = .{ .ui = ui, .a = a, .extra = extra };
+            const shown = shownKids(a);
+            const l, const top = try ui.room(a, shown, .{ .x = 0, .y = 0, .w = 1e6, .h = 1e6 }, true, true);
+            return .{ .ctx = m, .max_width = l.rect(top).w, .min_width = 0, .height = struct {
+                fn height(ctx: *const anyopaque, width: f32) f32 {
+                    const mm: *const Measure = @ptrCast(@alignCast(ctx));
+                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = width, .h = 1e6 }, false, true) catch return mm.extra;
+                    return mm.extra + ll.rect(t).h;
+                }
+            }.height };
+        }
+
+        /// The children an own-room container shows: a view stack's
+        /// page, a closed expander's none.
+        fn shownKids(a: *Any) []const *Any {
+            const kids = a.kids.items;
+            return switch (a.kind) {
+                .view_stack => if (kids.len == 0) kids else kids[@min(a.index.?.*, kids.len - 1)..][0..1],
+                .expander => if (a.flag.?.*) kids else kids[0..0],
+                else => kids,
+            };
+        }
+
         fn isContainer(k: Kind) bool {
             return switch (k) {
-                .row, .column, .grid, .dialog, .tabs, .field => true,
+                .row, .column, .grid, .dialog, .tabs, .field, .scroll, .panel, .split, .expander, .view_stack, .preferences_group => true,
                 else => false,
             };
         }
@@ -872,6 +1008,122 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
+        /// Children in a column that scrolls (the wheel, a bar) when
+        /// taller than the node: size the node (`.height`).
+        pub fn scroll(ui: *Self) Of(.scroll) {
+            return Of(.scroll).make(ui);
+        }
+
+        /// Children in a column on a raised surface, `title` above them
+        /// (empty for none).
+        pub fn panel(ui: *Self, title: []const u8) Of(.panel) {
+            const n = Of(.panel).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// Two children side by side (`.dir = .column`: one above the
+        /// other) and a divider between them, the first's share of the
+        /// room in the app's `f32` field `bind` (0 to 1).
+        pub fn split(ui: *Self, comptime bind: Field) Of(.split) {
+            const n = Of(.split).make(ui);
+            n.any.real = ui.ptr(f32, "split", bind);
+            return n;
+        }
+
+        /// A header button titled `title` over its child, shown while
+        /// the app's `bool` field `open` is true.
+        pub fn expander(ui: *Self, title: []const u8, comptime open: Field) Of(.expander) {
+            const n = Of(.expander).make(ui);
+            n.any.text = title;
+            n.any.flag = ui.ptr(bool, "expander", open);
+            return n;
+        }
+
+        /// Pages taking turns in one place, a child per title: the
+        /// shown one's index in the app's `usize` field `bind`, its
+        /// titles as tabs over it (`.switcher`).
+        pub fn viewStack(ui: *Self, titles: []const []const u8, comptime bind: Field) Of(.view_stack) {
+            const n = Of(.view_stack).make(ui);
+            n.any.labels = ui.kept(titles);
+            n.any.index = ui.ptr(usize, "view stack", bind);
+            return n;
+        }
+
+        /// A message over content (`.severity`, `.actions`, fired as
+        /// actions), shown while the app's `bool` field `revealed` is
+        /// true; its close button sets it false (`.on(.close, msg)`).
+        pub fn infoBar(ui: *Self, message: []const u8, comptime revealed: Field) Of(.info_bar) {
+            const n = Of(.info_bar).make(ui);
+            n.any.text = message;
+            n.any.flag = ui.ptr(bool, "info bar", revealed);
+            return n;
+        }
+
+        /// A window's status line: `.left` and `.right` texts.
+        pub fn statusBar(ui: *Self) Of(.status_bar) {
+            const n = Of(.status_bar).make(ui);
+            Of(.status_bar).propsOf(n.any).height = .{ .kind = .fixed, .value = 24 };
+            Of(.status_bar).propsOf(n.any).width = .grow;
+            return n;
+        }
+
+        /// A titled box of preference rows (its children: `actionRow`,
+        /// `switchRow`, `comboRow`, `entryRow`, `spinRow`, `buttonRow`).
+        pub fn preferencesGroup(ui: *Self, title: []const u8) Of(.preferences_group) {
+            const n = Of(.preferences_group).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// A row that's a button (`.subtitle`, `.value`, `.icon`); `.on(.click, msg)`.
+        pub fn actionRow(ui: *Self, title: []const u8) Of(.action_row) {
+            const n = Of(.action_row).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
+        /// A row that's a switch, the app's `bool` field `bind`.
+        pub fn switchRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.switch_row) {
+            const n = Of(.switch_row).make(ui);
+            n.any.text = title;
+            n.any.flag = ui.ptr(bool, "switch row", bind);
+            return n;
+        }
+
+        /// A row choosing one of `options`, the app's `usize` field `bind`.
+        pub fn comboRow(ui: *Self, title: []const u8, options: []const []const u8, comptime bind: Field) Of(.combo_row) {
+            const n = Of(.combo_row).make(ui);
+            n.any.text = title;
+            n.any.labels = ui.kept(options);
+            n.any.index = ui.ptr(usize, "combo row", bind);
+            return n;
+        }
+
+        /// A row with a text field, the app's `std.ArrayList(u8)` field `bind`.
+        pub fn entryRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.entry_row) {
+            if (!@hasField(App, "gpa")) @compileError("builder: an entry row needs App.gpa, the allocator its text grows with");
+            const n = Of(.entry_row).make(ui);
+            n.any.text = title;
+            n.any.list = ui.ptr(std.ArrayList(u8), "entry row", bind);
+            return n;
+        }
+
+        /// A row with a number field, the app's `f64` field `bind` (`.spin`: its range).
+        pub fn spinRow(ui: *Self, title: []const u8, comptime bind: Field) Of(.spin_row) {
+            const n = Of(.spin_row).make(ui);
+            n.any.text = title;
+            n.any.number = ui.ptr(f64, "spin row", bind);
+            return n;
+        }
+
+        /// A row that's a centred button; `.on(.click, msg)`.
+        pub fn buttonRow(ui: *Self, title: []const u8) Of(.button_row) {
+            const n = Of(.button_row).make(ui);
+            n.any.text = title;
+            return n;
+        }
+
         /// A combobox: a text field editing the app's `std.ArrayList(u8)`
         /// field `bind` over a list of `options` filtered as one types.
         pub fn combobox(ui: *Self, label_: []const u8, options: []const []const u8, comptime bind: Field) Of(.combobox) {
@@ -1003,7 +1255,7 @@ pub fn Ui(comptime App: type) type {
                     st.cell.cross_align = p.cell_cross_align;
                     const ch = w.controlHeight(f);
                     var placed: ?[]layout.Cell = null;
-                    if (comptime isContainer(k) and k != .tabs and k != .field) {
+                    if (comptime isContainer(k) and k != .tabs and k != .field and !ownRoom(k)) {
                         st.padding = .{ .left = p.padding.left.of(f), .top = p.padding.top.of(f), .right = p.padding.right.of(f), .bottom = p.padding.bottom.of(f) };
                         st.gap = p.gap.of(f);
                     }
@@ -1024,6 +1276,24 @@ pub fn Ui(comptime App: type) type {
                             st.padding = .{ .top = m.top, .bottom = m.bottom };
                         },
                         .form_field => st.content = try a.form_content.?(ui, a),
+                        .scroll, .panel => st.content = try ui.measured(a, 0),
+                        .split => {
+                            if (a.kids.items.len != 2) return error.SplitWithoutTwoPanes;
+                            if (p.width.kind == .fit) st.width = .grow;
+                            if (p.height.kind == .fit) st.height = .grow;
+                        },
+                        .expander => {
+                            if (a.kids.items.len != 1) return error.ExpanderWithoutOneChild;
+                            st.content = try ui.measured(a, ch);
+                        },
+                        .view_stack => {
+                            if (a.labels.len != a.kids.items.len) return error.PagesWithoutTitles;
+                            st.content = try ui.measured(a, if (p.switcher != null) ch else 0);
+                        },
+                        .info_bar => st.content = try w.infoBarContent(f, comptime infoSrc(), a.text, a.flag.?.*, optsOf(w.InfoBarOptions, p, a.path)),
+                        .status_bar => {},
+                        .preferences_group => st.content = try w.preferencesGroupContent(f, a.text, p.description, a.kids.items.len),
+                        .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
                         .combobox => st.content = try w.fixedContent(f, @round(200 * s), ch),
                         .multi_select => st.content = try w.multiSelectContent(f, @as(*std.ArrayList(std.ArrayList(u8)), @ptrCast(@alignCast(a.bound.?))).items),
                         .dropdown => st.content = try w.fixedContent(f, @round(200 * s), ch),
@@ -1103,6 +1373,8 @@ pub fn Ui(comptime App: type) type {
                         .image => st.content = try w.fixedContent(f, @round(@as(f32, @floatFromInt(p.pixels.width)) * s), @round(@as(f32, @floatFromInt(p.pixels.height)) * s)),
                     }
                     a.node = try l.node(parent, st);
+                    // Laid out in their own room when built.
+                    if (comptime ownRoom(k)) return;
                     if (k == .tabs) {
                         a.strip = try l.node(a.node, .{ .width = .grow, .height = .fixed(ch) });
                         if (a.kids.items.len == 0) return;
@@ -1142,6 +1414,30 @@ pub fn Ui(comptime App: type) type {
             return switch (a.kind) {
                 inline else => |k| Of(k).propsOf(a).key,
             };
+        }
+
+        /// A preferences group's row.
+        fn buildRow(ui: *Self, g: anytype, a: *Any) !void {
+            const f = ui.f;
+            const from = f.semantics.nodes.items.len;
+            switch (a.kind) {
+                inline .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => |k| {
+                    const p = Of(k).propsOf(a);
+                    const o = optsOf(w.PreferenceRowOptions, p, a.path);
+                    const src = @src();
+                    const act: Act, const did = switch (k) {
+                        .action_row => .{ .activate, try g.actionRow(src, a.text, o) },
+                        .button_row => .{ .activate, try g.buttonRow(src, a.text, o) },
+                        .switch_row => .{ .activate, try g.switchRow(src, a.text, a.flag.?, o) },
+                        .combo_row => .{ .any, try g.comboRow(src, a.text, a.labels, a.index.?, o) },
+                        .entry_row => .{ .edit, if (comptime @hasField(App, "gpa")) (try g.entryRow(src, a.text, ui.app.gpa, a.list.?, o)).changed else false },
+                        .spin_row => .{ .any, try g.spinRow(src, a.text, a.number.?, p.spin, o) },
+                        else => unreachable,
+                    };
+                    if (did) try ui.send(a.msgs[0], eventAt(f, from, act));
+                },
+                else => return error.NotARow,
+            }
         }
 
         /// Builds `a`'s widget at its rect, then what's under it.
@@ -1208,9 +1504,9 @@ pub fn Ui(comptime App: type) type {
                         },
                         .tabs => {
                             const src = @src();
-                            const panel = f.id(src, a.path ^ 1);
+                            const panel_id = f.id(src, a.path ^ 1);
                             var o = optsOf(w.TabsOptions, p, a.path);
-                            if (a.kids.items.len > 0) o.panel = panel; // only a panel that's built
+                            if (a.kids.items.len > 0) o.panel = panel_id; // only a panel that's built
                             const from = f.semantics.nodes.items.len;
                             if (try w.tabs(f, src, l.rect(a.strip), a.labels, a.index.?, o))
                                 try ui.send(a.msgs[0], eventAt(f, from, .choose));
@@ -1220,7 +1516,7 @@ pub fn Ui(comptime App: type) type {
                                 if (kid.node != .none) break kid;
                             } else return;
                             const shown = @min(a.index.?.*, a.labels.len -| 1);
-                            try f.beginNode(.{ .id = panel, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
+                            try f.beginNode(.{ .id = panel_id, .role = .tab_panel, .label = if (shown < a.labels.len) a.labels[shown] else "", .bounds = l.rect(page.node) });
                             defer f.endNode();
                             try ui.build(l, page);
                         },
@@ -1311,6 +1607,92 @@ pub fn Ui(comptime App: type) type {
                             try fld.end();
                         },
                         .form_field => try a.form.?(ui, a, r),
+                        .scroll => {
+                            const bar = @round(8 * f.scale);
+                            const sid = f.id(@src(), a.path);
+                            const sc = try f.state(Scroll, sid);
+                            const content_h = try f.state(f32, .of(sid, @src(), 0));
+                            const bounds: Scroll.Bounds = .{ .hit = r, .view = r, .content_w = r.w, .content_h = content_h.*, .step = 3 * w.controlHeight(f), .bar = bar };
+                            try sc.update(f, sid, bounds);
+                            const regions = if (f.input) |inp| inp.next.items.len else 0;
+                            try sc.begin(f, r);
+                            content_h.* = try ui.buildRoom(a, a.kids.items, .{ .x = r.x, .y = r.y - @as(f32, @floatCast(sc.y)), .w = @max(0, r.w - bar), .h = 0 }, true);
+                            try sc.end(f);
+                            // What's scrolled out takes no pointer: input isn't clipped with drawing.
+                            if (f.input) |inp| for (inp.next.items[@min(regions, inp.next.items.len)..]) |*reg| {
+                                reg.rect = cutTo(reg.rect, r);
+                            };
+                            try sc.bars(f, sid, bounds, f.theme.scrollbar());
+                        },
+                        .panel => {
+                            var o = optsOf(w.PanelOptions, p, 0);
+                            o.title = a.text;
+                            const v = try w.beginPanel(f, r, o);
+                            _ = try ui.buildRoom(a, a.kids.items, v.rect, false);
+                            v.end();
+                        },
+                        .split => {
+                            const from = f.semantics.nodes.items.len;
+                            const was = a.real.?.*;
+                            const panes = try w.split(f, @src(), r, p.dir, a.real.?, optsOf(w.SplitOptions, p, a.path));
+                            for (a.kids.items, panes) |kid, pane| _ = try ui.buildRoom(a, &.{kid}, pane, false);
+                            if (a.real.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .any));
+                        },
+                        .expander => {
+                            const ch = w.controlHeight(f);
+                            const was = a.flag.?.*;
+                            const from = f.semantics.nodes.items.len;
+                            // Its content's height at its width, open or not: it slides open to it.
+                            const l2, const t2 = try ui.room(a, a.kids.items, .{ .x = 0, .y = 0, .w = r.w, .h = 1e6 }, false, true);
+                            const e = try w.beginExpander(f, @src(), r, a.text, a.flag.?, .{ .key = a.path, .content_height = l2.rect(t2).h });
+                            if (e.content) |c| _ = try ui.buildRoom(a, a.kids.items, .{ .x = c.x, .y = c.y, .w = c.w, .h = @max(c.h, r.h - ch) }, true);
+                            try e.end();
+                            if (a.flag.?.* != was) try ui.send(a.msgs[0], eventAt(f, from, .activate));
+                        },
+                        .view_stack => {
+                            const src = @src();
+                            const id = f.id(src, a.path);
+                            const pages = try f.arena.alloc(w.ViewStackPage, a.labels.len);
+                            for (pages, a.labels, 0..) |*pg, t, i| pg.* = .{ .name = try std.fmt.allocPrint(f.arena, "{d}", .{i}), .title = t };
+                            const at = @min(a.index.?.*, pages.len -| 1);
+                            var rest = r;
+                            const from = f.semantics.nodes.items.len;
+                            if (p.switcher) |kind| if (pages.len > 0) {
+                                const ch = w.controlHeight(f);
+                                var shown: []const u8 = pages[at].name;
+                                if (try w.viewSwitcher(f, src, .{ .x = r.x, .y = r.y, .w = r.w, .h = ch }, pages, &shown, .{ .kind = kind, .stack = id })) {
+                                    for (pages, 0..) |pg, i| if (std.mem.eql(u8, pg.name, shown)) {
+                                        a.index.?.* = i;
+                                    };
+                                    try ui.send(a.msgs[0], eventAt(f, from, .choose));
+                                }
+                                rest = .{ .x = r.x, .y = r.y + ch, .w = r.w, .h = @max(0, r.h - ch) };
+                            };
+                            if (pages.len == 0) return;
+                            var vs = try w.beginViewStack(f, id, rest, pages, pages[@min(a.index.?.*, pages.len - 1)].name, .{ .transition = p.transition });
+                            while (try vs.next()) |b| {
+                                const i = std.fmt.parseInt(usize, b.name, 10) catch continue;
+                                _ = try ui.buildRoom(a, a.kids.items[i..][0..1], b.rect, false);
+                            }
+                            try vs.end();
+                        },
+                        .info_bar => {
+                            const res = try w.infoBar(f, comptime infoSrc(), r, a.text, a.flag.?, optsOf(w.InfoBarOptions, p, a.path));
+                            if (res.closed) try ui.send(a.msgs[0], escapeAt(f));
+                        },
+                        .status_bar => try w.statusBar(f, r, p.left, p.right),
+                        .preferences_group => {
+                            var g = try w.beginPreferencesGroup(f, @src(), r, a.text, p.description, .{ .key = a.path });
+                            var count = std.EnumArray(Kind, usize).initFill(0);
+                            for (a.kids.items) |kid| {
+                                const n = count.get(kid.kind);
+                                count.set(kid.kind, n + 1);
+                                kid.path = childPath(a.path, keyOf(kid), kid.kind, n);
+                                try ui.buildRow(&g, kid);
+                            }
+                            _ = try g.end();
+                        },
+                        .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => return error.RowOutsideGroup,
                         .combobox => if (comptime @hasField(App, "gpa")) {
                             const from = f.semantics.nodes.items.len;
                             if ((try w.combobox(f, @src(), r, ui.app.gpa, a.list.?, a.labels, optsOf(w.ComboboxOptions, p, a.path))).changed)
@@ -1521,6 +1903,19 @@ fn acts(e: @import("../platform/event.zig").Event, act: Act) bool {
         .text, .paste => act == .edit or act == .any,
         else => false,
     };
+}
+
+fn infoSrc() std.builtin.SourceLocation {
+    return @src();
+}
+
+/// `r` cut to `clip` (empty where they don't meet).
+fn cutTo(r: Rect, clip: Rect) Rect {
+    const x0 = @max(r.x, clip.x);
+    const y0 = @max(r.y, clip.y);
+    const x1 = @min(r.x + r.w, clip.x + clip.w);
+    const y1 = @min(r.y + r.h, clip.y + clip.h);
+    return .{ .x = x0, .y = y0, .w = @max(0, x1 - x0), .h = @max(0, y1 - y0) };
 }
 
 /// Where a badge goes over a button: inside its end by a small step.
@@ -2420,4 +2815,142 @@ test "builder #863: a text area edits its field with undo through the app's hist
         }
     }{});
     try testing.expectEqualStrings("", app.notes.items);
+}
+
+/// #864: containers laying out their children in a room of their own.
+const Rooms = struct {
+    gpa: std.mem.Allocator,
+    share: f32 = 0.5,
+    more: bool = false,
+    page: usize = 0,
+    notice: bool = true,
+    dark: bool = false,
+    name: std.ArrayList(u8) = .empty,
+    log: std.ArrayList(Msg) = .empty,
+
+    pub const Msg = enum { more, page, dark, closed, reset };
+    pub fn update(app: *Rooms, msg: Msg) !void {
+        try app.log.append(app.gpa, msg);
+    }
+    fn deinit(app: *Rooms) void {
+        app.name.deinit(app.gpa);
+        app.log.deinit(app.gpa);
+    }
+    fn screen(_: *const Rooms, ui: *Ui(Rooms)) void {
+        var many = ui.scroll().set(.height, .fixed(120)).set(.width, .fixed(200)).set(.gap, .sm);
+        for (0..12) |i| _ = many.mount(.{ui.button(ui.fmt("Item {d}", .{i})).set(.key, i)});
+        _ = ui.root().set(.padding, .all(.md)).set(.gap, .sm).mount(.{
+            ui.infoBar("Saved", .notice).on(.close, .closed),
+            ui.split(.share).set(.height, .fixed(140)).set(.label, "Sides").mount(.{
+                many,
+                ui.panel("Detail").set(.padding, .all(.sm)).mount(.{ui.label("Right side")}),
+            }),
+            ui.expander("More", .more).set(.width, .fixed(300)).on(.change, .more).mount(.{ui.label("Hidden text")}),
+            ui.viewStack(&.{ "One", "Two" }, .page).set(.width, .fixed(300)).set(.height, .fixed(80)).on(.change, .page).mount(.{
+                ui.label("First page"),
+                ui.label("Second page"),
+            }),
+            ui.preferencesGroup("Look").set(.width, .fixed(400)).mount(.{
+                ui.switchRow("Dark", .dark).on(.change, .dark),
+                ui.entryRow("Name", .name),
+                ui.buttonRow("Reset").on(.click, .reset),
+            }),
+            ui.statusBar().set(.left, &.{"Ready"}),
+        });
+    }
+    fn build(app: *Rooms, f: *Frame) !void {
+        try render(f, app, screen);
+    }
+};
+
+fn runRooms(t: *t_ui.TestUi, app: *Rooms, inject: anytype) !void {
+    var win: Headless = try .open(testing.allocator, 520, 900, 1);
+    defer win.close();
+    inject.put(&win, t.ui.semantics);
+    try t.ui.run(testing.io, &win, app, Rooms.build);
+}
+
+test "builder #864: containers lay their children out in their own room" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRooms(&t, &app, Nothing{});
+    const nodes = t.ui.semantics;
+    // The split's two panes side by side.
+    const item = try nodeIn(nodes, .button, "Item 0");
+    const right = try nodeIn(nodes, .label, "Right side");
+    try testing.expect(right.bounds.x > item.bounds.x + item.bounds.w);
+    try testing.expect((try nodeIn(nodes, .separator, "Sides")).bounds.h > 0);
+    // The scroll: later items clipped, and a scrollbar.
+    try testing.expect((try nodeIn(nodes, .button, "Item 11")).state.clipped);
+    try testing.expect(!item.state.clipped);
+    // A closed expander builds no content; the shown page only.
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Hidden text"));
+    _ = try nodeIn(nodes, .label, "First page");
+    try testing.expectError(error.NoNode, nodeIn(nodes, .label, "Second page"));
+    _ = try nodeIn(nodes, .tab, "Two");
+    _ = try nodeIn(nodes, .@"switch", "Dark");
+    _ = try nodeIn(nodes, .text_input, "Name");
+    _ = try nodeIn(nodes, .button, "Reset");
+}
+
+test "builder #864: containers' bindings and messages" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runRooms(&t, &app, Nothing{});
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "More") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.more);
+    try runRooms(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "Hidden text");
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .tab, "Two") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqual(1, app.page);
+    try runRooms(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "Second page");
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .@"switch", "Dark") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(app.dark);
+    try runRooms(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Close") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expect(!app.notice);
+    try testing.expectEqualSlices(Rooms.Msg, &.{ .more, .page, .dark, .closed }, app.log.items);
+}
+
+test "builder #864: a row outside a preferences group is an error" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Lone = struct {
+        fn screen(_: *const Rooms, ui: *Ui(Rooms)) void {
+            _ = ui.root().mount(.{ui.buttonRow("Stray")});
+        }
+        fn build(app: *Rooms, f: *Frame) !void {
+            try render(f, app, screen);
+        }
+    };
+    var app: Rooms = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    var win: Headless = try .open(testing.allocator, 200, 200, 1);
+    defer win.close();
+    try testing.expectError(error.RowOutsideGroup, t.ui.run(testing.io, &win, &app, Lone.build));
 }
