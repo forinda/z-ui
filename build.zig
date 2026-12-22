@@ -219,6 +219,28 @@ pub fn build(b: *std.Build) void {
     // A filtered run is about some tests; the size check isn't one.
     if (test_filters.len == 0) test_step.dependOn(&check_size.step);
 
+    // #888: an app with no fonts set draws in the bundled sans; with
+    // `bundled_sans` off, nothing (warned once), the fonts not in it.
+    const check_fonts = b.addRunArtifact(b.addExecutable(.{ .name = "check-fonts", .root_module = b.createModule(.{
+        .root_source_file = b.path("test/fonts/check.zig"),
+        .target = b.graph.host,
+    }) }));
+    for ([_]bool{ true, false }) |with| {
+        const opts = b.addOptions();
+        opts.addOption(bool, "sans", with);
+        const exe = b.addExecutable(.{ .name = if (with) "fonts-with" else "fonts-without", .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fonts/app.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .imports = &.{ .{ .name = "zui", .module = zuiModule(b, target, .ReleaseSmall) }, .{ .name = "options", .module = opts.createModule() } },
+        }) });
+        const run_app = b.addRunArtifact(exe);
+        check_fonts.step.dependOn(&run_app.step);
+        check_fonts.addArtifactArg(exe);
+    }
+    if (test_filters.len == 0) test_step.dependOn(&check_fonts.step);
+
     const gen_icons_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_icons.zig"),
         .target = target,
