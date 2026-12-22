@@ -97,7 +97,9 @@ pub fn busy(w: *const Waker) bool {
 /// Waits until no job is under way (a headless window's stepped clock:
 /// what started lands in its turn). Loop thread.
 pub fn settle(w: *Waker, io: std.Io) void {
-    while (w.busy()) io.sleep(.fromMilliseconds(1), .awake) catch return;
+    // Not given up on a cancel: `run` waits here for jobs using its Io.
+    // A cancelled sleep returns at once: yield then, not spin.
+    while (w.busy()) io.sleep(.fromMilliseconds(1), .awake) catch std.Thread.yield() catch {};
 }
 
 const testing = std.testing;

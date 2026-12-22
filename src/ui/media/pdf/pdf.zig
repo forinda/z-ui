@@ -110,7 +110,15 @@ pub const Document = struct {
         mutex: std.Io.Mutex = .init,
         group: std.Io.Group = .init,
         io: ?std.Io = null,
+        /// Set by `deinit`: tasks stop taking more work (`stopping`).
+        stop: std.atomic.Value(bool) = .init(false),
     };
+
+    /// Whether `deinit` has begun: a task stops taking more work, so the
+    /// free waits for one page at most.
+    pub fn stopping(d: *const Document) bool {
+        return d.sync.stop.load(.acquire);
+    }
 
     /// Opens the document in `bytes`.
     pub fn open(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
@@ -133,6 +141,7 @@ pub const Document = struct {
     /// Frees the document (and the pages' fonts, which it keeps).
     /// Waits for its tasks first (`spawn`).
     pub fn deinit(d: *Document) void {
+        d.sync.stop.store(true, .release);
         if (d.sync.io) |io| d.sync.group.await(io) catch {};
         if (d.owned) |b| d.gpa.free(b);
         d.arena.deinit();
@@ -144,7 +153,8 @@ pub const Document = struct {
     /// readers on several threads take turns.
     /// Every task on the same `io`.
     pub fn spawn(d: *Document, io: std.Io, comptime func: anytype, args: anytype) error{ConcurrencyUnavailable}!void {
-        d.sync.io = io;
+        // Set once, before any task reads it (`page`).
+        if (d.sync.io == null) d.sync.io = io;
         try d.sync.group.concurrent(io, func, args);
     }
 
@@ -881,6 +891,23 @@ test "#741: pages of one document read on several tasks at once give what one re
     p.deinit();
     while (done.load(.acquire) < outs.len) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
     for (outs) |o| try testing.expectEqual([2]u8{ 3, 1 }, o);
+}
+
+test "#741: a document freed stops its tasks taking more work" {
+    const T = struct {
+        fn run(d: *Document, seen: *std.atomic.Value(u32)) void {
+            while (!d.stopping()) testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            _ = seen.fetchAdd(1, .release);
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var doc = try helloDoc(arena.allocator());
+    var seen: std.atomic.Value(u32) = .init(0);
+    try doc.spawn(testing.io, T.run, .{ &doc, &seen });
+    try testing.expect(!doc.stopping());
+    doc.deinit(); // returns: the task saw it stop
+    try testing.expectEqual(1, seen.load(.acquire));
 }
 
 test "#741: deinit waits for a read in flight" {

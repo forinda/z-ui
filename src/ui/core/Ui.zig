@@ -2889,7 +2889,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     if (run_assets) ui.assets.io = io;
     ui.assets.waker = &ui.waker;
     ui.running_io = io;
-    defer ui.running_io = null;
+    defer {
+        // Widgets' jobs use this Io and the waker: done before it goes.
+        ui.waker.settle(io);
+        ui.running_io = null;
+    }
     defer {
         if (run_sign_in) ui.sign_in.release(&ui.net); // its requests through `net`: first
         if (run_net) ui.net.release();

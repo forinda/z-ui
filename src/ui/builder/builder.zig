@@ -2153,6 +2153,9 @@ pub fn Ui(comptime App: type) type {
                                     const view: *?w.PdfView = @ptrCast(@alignCast(a.bound.?));
                                     // Shared media: its pages read here or on `run`'s Io,
                                     // in turn (the document's lock, #741).
+                                    // ponytail: a reload makes the view again, so its pages
+                                    // show blank (a spinner each) until read anew; keeping the
+                                    // old ones drawn until then needs two documents at once.
                                     const d: *@TypeOf(doc.*) = @constCast(doc);
                                     // A reload lands in the same place: told by its id,
                                     // kept with the view (so views sharing a binding agree).
