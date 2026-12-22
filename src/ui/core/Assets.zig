@@ -99,6 +99,8 @@ const Job = struct {
     /// The file's bytes read: what an SVG or PDF from it costs at least.
     read_len: usize = 0,
     done: bool = false,
+    /// Set with `done`: what `remove` waits on.
+    finished: Io.Event = .unset,
 };
 
 pub fn init(gpa: std.mem.Allocator) Assets {
@@ -108,7 +110,10 @@ pub fn init(gpa: std.mem.Allocator) Assets {
 /// Waits for jobs in flight, then frees every asset.
 pub fn deinit(a: *Assets) void {
     a.release();
-    for (a.jobs.items) |j| a.dropJob(j);
+    for (a.jobs.items) |j| {
+        if (j.entry) |e| e.job = null; // its entry is freed next
+        a.dropJob(j);
+    }
     a.jobs.deinit(a.gpa);
     for (a.entries.values()) |e| a.freeEntry(e);
     a.entries.deinit(a.gpa);
@@ -174,16 +179,11 @@ fn dropMedia(a: *Assets, e: *Entry) void {
     e.cost = 0;
 }
 
+/// Waits until `j` is done, cancelation or not: the bytes it reads may
+/// go once this returns.
 fn waitFor(a: *Assets, j: *Job) void {
-    const io = a.io orelse return;
-    while (true) {
-        {
-            a.mutex.lockUncancelable(io);
-            defer a.mutex.unlock(io);
-            if (j.done) return;
-        }
-        io.sleep(.fromMilliseconds(1), .awake) catch return;
-    }
+    const io = a.io orelse return; // none: decoded already, as asked
+    j.finished.waitUncancelable(io);
 }
 
 /// A job's asset is gone: its answer, when it lands, is freed.
@@ -296,6 +296,7 @@ fn work(a: *Assets, j: *Job) void {
     defer if (a.io) |io| a.mutex.unlock(io);
     j.result = result;
     j.done = true;
+    if (a.io) |io| j.finished.set(io);
 }
 
 /// Takes the jobs that landed into their assets, keeping within the
@@ -609,4 +610,18 @@ test "#880 review: removing an asset whose bytes are loading waits for the load,
     testing.allocator.free(bytes);
     a.settle();
     _ = a.poll();
+}
+
+test "#880 review: deinit with loads landed on io and never polled frees each once" {
+    var a: Assets = .init(testing.allocator);
+    a.io = testing.io;
+    try a.addBytes("pic", png_bytes);
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("pic.png", png_bytes);
+    try a.addFile("file", sc.path("pic.png"));
+    try testing.expectEqual(.loading, a.get("pic", 1, 0));
+    try testing.expectEqual(.loading, a.get("file", 1, 0));
+    a.settle();
+    a.deinit();
 }
