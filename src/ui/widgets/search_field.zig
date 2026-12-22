@@ -138,7 +138,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
             st.due = null;
         } else {
             const left: u32 = @intCast(due - f.time_ms);
-            f.redraw_in = @min(f.redraw_in orelse left, left);
+            f.redrawIn(left);
         }
     }
     return res;

@@ -78,7 +78,7 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             if (st.start == null or f.time_ms < st.last) st.start = f.time_ms;
             st.last = f.time_ms;
             const at = anim.at(@intCast(f.time_ms - st.start.?));
-            if (at.next_ms) |left| f.redraw_in = @min(f.redraw_in orelse left, left);
+            if (at.next_ms) |left| f.redrawIn(left);
             if (anim.frames.len == 0) break :px .{ .pixels = &.{}, .width = 0, .height = 0 };
             break :px .{ .pixels = anim.frames[at.index].pixels, .width = anim.width, .height = anim.height };
         },

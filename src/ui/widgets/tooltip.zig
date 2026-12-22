@@ -8,7 +8,7 @@
 //! move onto it, and persistent). The widget's semantic node is described by the text, so a
 //! screen reader reads it with the widget, and, while it shows, by the
 //! tooltip's node (`described_by`). The wait asks the frame loop
-//! for a frame when it's over (`Frame.redraw_in`), so an idle window
+//! for a frame when it's over (`Frame.redrawIn`), so an idle window
 //! stays idle. Where the window has popups of its own
 //! (`Frame.popup_native`) it goes on one, with no grab, placed by the
 //! system below the widget and free to pass the window's edge. Text
@@ -196,7 +196,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const waited = f.time_ms - since;
     if (waited < opts.delay_ms) {
         const left: u32 = @intCast(opts.delay_ms - waited);
-        f.redraw_in = @min(f.redraw_in orelse left, left);
+        f.redrawIn(left);
         return;
     }
     // No text yet: the app is told, once, to look it up.

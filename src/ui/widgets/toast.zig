@@ -6,7 +6,7 @@
 //! keeps them in a `Toasts` and draws them once a frame, last. A toast
 //! is a `status` node: a screen reader announces it without moving
 //! the focus. The wait for the next one to go asks the frame loop for a
-//! frame then (`Frame.redraw_in`).
+//! frame then (`Frame.redrawIn`).
 //!
 //! WAI-ARIA status role: https://www.w3.org/TR/wai-aria-1.2/#status
 
@@ -120,7 +120,7 @@ pub fn toasts(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, list: *Toa
             continue;
         }
         const left: u32 = @intCast(@min(until - f.time_ms, std.math.maxInt(u32)));
-        f.redraw_in = @min(f.redraw_in orelse left, left);
+        f.redrawIn(left);
         k += 1;
     }
     if (list.len > 0 and !f.escape_taken) for (f.events) |e| if (e == .key and e.key.pressed and e.key.sym == .escape) {

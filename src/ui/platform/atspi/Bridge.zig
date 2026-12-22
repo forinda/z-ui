@@ -4654,7 +4654,7 @@ test "#561: Ui.run sends another window's changes from its paths" {
             if (f.window_id != .main) {
                 app.frames += 1;
                 label = if (app.frames < 3) "Saved" else "Unsaved";
-                if (app.frames < 4) f.redraw_in = 10;
+                if (app.frames < 4) f.redrawIn(10);
             }
             try f.describe(.{ .id = @fromBackingInt(0x5), .role = .label, .label = label, .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
         }

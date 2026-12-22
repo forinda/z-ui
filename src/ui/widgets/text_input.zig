@@ -34,7 +34,7 @@
 //! The caret blinks at the desktop's pace (`System.caret_blink`,
 //! `caret_blink_ms`), shown at once on input, and holds still after
 //! `blink_timeout_ms` idle, when blinking is off, the window isn't
-//! focused or text is selected: frames come by `Frame.redraw_in`, none
+//! focused or text is selected: frames come by `Frame.redrawIn`, none
 //! once it holds still.
 //!
 //! `Options.password` hides the text as GTK's password entry does: a

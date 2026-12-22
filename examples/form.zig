@@ -114,7 +114,7 @@ pub const App = struct {
         app.asked += 1;
         app.asking = app.asked;
         app.answer_at = f.time_ms + 600;
-        f.redraw_in = @min(f.redraw_in orelse 600, 600);
+        f.redrawIn(600);
         app.question_len = @min(name.len, app.question.len);
         @memcpy(app.question[0..app.question_len], name[0..app.question_len]);
         return app.asking;
@@ -124,7 +124,7 @@ pub const App = struct {
     fn hearServer(app: *App, f: *zui.Ui.Frame) !void {
         if (app.asking == 0) return;
         if (f.time_ms < app.answer_at) {
-            f.redraw_in = @intCast(app.answer_at - f.time_ms);
+            f.redrawIn(@intCast(app.answer_at - f.time_ms));
             return;
         }
         const name = app.question[0..app.question_len];

@@ -307,7 +307,7 @@ pub const CaretBlink = struct {
         const elapsed = @max(0, f.time_ms - from);
         if (elapsed >= blink_timeout_ms) return true;
         const next: u32 = @intCast(@min(half - @mod(elapsed, half), blink_timeout_ms - elapsed));
-        f.redraw_in = @min(f.redraw_in orelse next, next);
+        f.redrawIn(next);
         return @mod(@divTrunc(elapsed, half), 2) == 0;
     }
 };

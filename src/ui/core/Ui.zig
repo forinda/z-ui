@@ -773,7 +773,7 @@ const Loop = struct {
     built_hidden: bool = false,
     focused: bool = true,
     window_frame: WindowFrame = .{},
-    /// When a frame asked to be built next (`Frame.redraw_in`).
+    /// When a frame asked to be built next (`Frame.redrawIn`).
     deadline: ?i64 = null,
     /// When on the wall clock a frame asked to be built (`Frame.redrawAt`),
     /// in ns since 1970.
@@ -881,8 +881,7 @@ pub const Frame = struct {
     /// compositor's frame callback says one can be shown (vsync), not at
     /// once.
     redraw: bool = false,
-    /// Set by the app to get a frame this many milliseconds from now
-    /// (a tooltip's delay, a caret's blink); the soonest asked wins.
+    /// Set by `redrawIn`: a frame this many milliseconds from now.
     redraw_in: ?u32 = null,
     /// Set by `redrawAt`: a frame at this wall-clock time.
     redraw_at: ?time.Instant = null,
@@ -2088,8 +2087,16 @@ pub const Frame = struct {
         return f.local_zone;
     }
 
+    /// Asks a frame `delay` milliseconds from now on the frame clock (a
+    /// tooltip's delay, a caret's blink); the soonest asked wins, 0 a
+    /// frame at once. For a time on the wall clock (midnight), which a
+    /// suspend mustn't put off, use `redrawAt`.
+    pub fn redrawIn(f: *Frame, delay: u32) void {
+        f.redraw_in = @min(f.redraw_in orelse delay, delay);
+    }
+
     /// Asks a frame at `at` on the wall clock (midnight, when a
-    /// relative time next changes): unlike `redraw_in`, it comes at
+    /// relative time next changes): unlike `redrawIn`, it comes at
     /// that time however long the machine slept, and at once when the
     /// clock is set while it waits (`zone_changed`), with no wakeups in
     /// between. The soonest asked wins; a time not after now is a frame
@@ -2982,7 +2989,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             const now = clockMs(io, window);
             var timeout: ?i32 = null;
-            // The soonest frame a window asked for (`Frame.redraw_in`);
+            // The soonest frame a window asked for (`Frame.redrawIn`);
             // at once for one that can draw and wasn't drawn (another's
             // input changed it, or it just opened).
             // A closed main window's are nobody's (#563).
@@ -3498,7 +3505,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         });
         loop.dirty = f.redraw or ui.pending.len > 0; // events held back: another frame
         if (f.redraw_in) |later| loop.deadline = @min(loop.deadline orelse std.math.maxInt(i64), ui.clock_ms +| later);
-        // A zoom the frame set: another frame, at once (as `redraw_in` 0:
+        // A zoom the frame set: another frame, at once (as `redrawIn(0)`:
         // a frame that showed nothing new has no frame callback coming).
         if (ui.zoomNow() != f.zoom) loop.deadline = ui.clock_ms;
         if (f.redraw_at) |at| loop.wall_deadline = @min(loop.wall_deadline orelse std.math.maxInt(i96), at.ns);
@@ -5858,7 +5865,7 @@ test "kept awake while frames ask: Inhibit after the first, its Request closed a
                     var reason: [16]u8 = undefined; // the app's own buffer, gone after
                     try f.keepAwake(.{ .idle = true }, try std.fmt.bufPrint(&reason, "Playing {d}", .{1}));
                     try f.keepAwake(.{ .sleep = true }, "Downloading"); // joined; the first reason
-                    f.redraw_in = 100;
+                    f.redrawIn(100);
                 },
                 2 => { // not asked: released once the portal answers
                     var call = try test_bus.waitMessage(app.bus);
@@ -5919,7 +5926,7 @@ test "review of #548: another window's frame not asking leaves the main window's
             app.frames[k] += 1;
             // The main window exports; the other (settings) never asks.
             if (k == 0) try f.keepAwake(.{ .idle = true }, "Exporting");
-            f.redraw_in = 100;
+            f.redrawIn(100);
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -6015,7 +6022,7 @@ test "the tray: registered after the first frame asking, a click and a menu choi
                 // A shortcut in the same frame as the tray's: both heard.
                 app.win.pressKey(.{ .code = 24, .sym = .q, .mods = .{ .ctrl = true }, .pressed = true }, "");
             }
-            if (app.fired < 2) f.redraw_in = 50;
+            if (app.fired < 2) f.redrawIn(50);
         }
     };
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
@@ -7016,7 +7023,7 @@ test "a frame can ask for another later: built then, not before, with the time" 
         fn build(app: *@This(), f: *Frame) !void {
             if (app.n < app.times.len) app.times[app.n] = f.time_ms;
             app.n += 1;
-            if (app.n == 1) f.redraw_in = 500;
+            if (app.n == 1) f.redrawIn(500);
         }
     };
     var app: App = .{};
@@ -7560,7 +7567,7 @@ test "animate under run: frames come while it moves, then the window idles" {
             const v = try f.animate(f.id(@src(), 0), if (app.frames > 1) 100 else 0, .eased(200, .ease_in_out));
             if (v != app.last) app.last_ms = f.time_ms;
             app.last = v;
-            if (app.frames == 1) f.redraw_in = 10;
+            if (app.frames == 1) f.redrawIn(10);
             // Something visible, so each frame is shown and paced.
             try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = v / 25, .h = 4 }, .color = .hex(0xffffff) } });
         }
@@ -8057,7 +8064,7 @@ test "review of #719: a frame the main window asked for before it closed doesn't
     const App = struct {
         fn build(_: *@This(), f: *Frame) !void {
             if (f.window_id != .main) return;
-            f.redraw_in = 500; // a frame asked for, still to come
+            f.redrawIn(500); // a frame asked for, still to come
             if (f.timers.len > 0) f.closeWindow(); // closed before it
         }
     };
@@ -8377,7 +8384,7 @@ test "#572: Frame.today follows the headless window's wall clock in the local zo
             }
             app.zone_id = f.zone().id();
             // A frame every 20 minutes.
-            f.redraw_in = 20 * 60 * 1000;
+            f.redrawIn(20 * 60 * 1000);
             try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });
         }
     };
@@ -8613,7 +8620,7 @@ test "#594: the wall clock set while a frame waits on it: the next frame is buil
                 app.n += 1;
             }
             f.redrawAt(f.nextLocalMidnight());
-            if (app.n == 1) f.redraw_in = 100;
+            if (app.n == 1) f.redrawIn(100);
             // Set back an hour (the user fixing the time) once the timer
             // is armed: set before, a timerfd hears nothing.
             if (app.n == 2) app.w.setWall(testUtcNs(.{ .year = 2026, .month = 12, .day = 9 }, 11, 0));
@@ -8644,7 +8651,7 @@ test "review of #589: a zone loaded by the app while frames wait on the wall clo
                 app.n += 1;
             }
             f.redrawAt(f.nextLocalMidnight());
-            if (app.n == 1) f.redraw_in = 100;
+            if (app.n == 1) f.redrawIn(100);
             if (app.n == 2) {
                 var env: std.process.Environ.Map = .init(testing.allocator);
                 defer env.deinit();
@@ -9152,7 +9159,7 @@ const ZoomApp = struct {
             app.n += 1;
         }
         if (app.set_to) |z| {
-            if (app.n < 3) f.redraw_in = 10;
+            if (app.n < 3) f.redrawIn(10);
             if (app.n == 3) app.ui.zoom = z;
         }
         const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40 * f.scale, .h = 20 * f.scale };
@@ -9213,7 +9220,7 @@ const ZoomTwo = struct {
         if (f.window_id == .main) app.main_scale = f.scale else app.other_scale = f.scale;
         if (f.window_id == .main) if (app.ui) |ui| {
             app.main_frames += 1;
-            if (app.main_frames < 3) f.redraw_in = 10;
+            if (app.main_frames < 3) f.redrawIn(10);
             if (app.main_frames == 3) ui.zoom = 2;
         };
         try f.add(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .color = Color.hex(0xffffff) } });

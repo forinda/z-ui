@@ -521,7 +521,7 @@ pub fn Form(comptime T: type) type {
                 log.info("form: the check of {s} couldn't start: {t}", .{ r.pattern, e });
                 st.* = .{ .seen = st.seen, .changed_ms = st.changed_ms, .result = .failed, .result_hash = h };
                 // A frame to show it (the field may be drawn already).
-                f.redraw_in = @min(f.redraw_in orelse 1, 1);
+                f.redrawIn(1);
                 return;
             };
             st.armed = false;
@@ -529,7 +529,7 @@ pub fn Form(comptime T: type) type {
             st.flight_hash = h;
             st.result = .none;
             // A frame to show it waiting (`Bound.pending`, busy).
-            f.redraw_in = @min(f.redraw_in orelse 1, 1);
+            f.redrawIn(1);
         }
 
         /// Starts rule `k`'s check unless it's refused by its rules,
@@ -616,7 +616,7 @@ pub fn Form(comptime T: type) type {
                 // The frame's input may be on its way to the step's
                 // fields, built after this: move on the next frame.
                 form.advance_due = true;
-                f.redraw_in = 0;
+                f.redrawIn(0);
                 return true;
             }
             form.waiting_step = null;
@@ -999,7 +999,7 @@ pub fn Form(comptime T: type) type {
                     } else {
                         st.armed = true;
                         const left: u32 = @intCast(@min(due - f.time_ms, check_delay_ms));
-                        f.redraw_in = @min(f.redraw_in orelse left, left);
+                        f.redrawIn(left);
                     }
                 }
                 if (form.asyncPending(k)) f.setBusy(control);
@@ -1223,7 +1223,7 @@ pub fn Form(comptime T: type) type {
                 if (form.waiting_step) |w| if (form.current == w) {
                     form.waiting_step = null;
                     form.advance(w);
-                    f.redraw_in = 0; // a frame built from the new step
+                    f.redrawIn(0); // a frame built from the new step
                 };
             }
             form.settle();
