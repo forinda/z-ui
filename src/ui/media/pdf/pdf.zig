@@ -518,6 +518,7 @@ pub const Page = struct {
                     .up = linear(screen, sp.up),
                     .size = sp.size,
                     .carets = if (sp.carets.len == sp.text.len + 1) sp.carets else &.{},
+                    .ends = if (sp.ends.len == sp.text.len and sp.carets.len == sp.text.len + 1) sp.ends else &.{},
                 });
                 try out.appendSlice(a, sp.text);
                 right = s.right;
@@ -562,6 +563,9 @@ pub const TextLayout = struct {
         /// (`len + 1`); empty when not known (then spread evenly over
         /// nothing: no box, and hits at its start).
         carets: []const f32,
+        /// Where each byte's glyph ends along `dir` (`len`; empty when
+        /// not known: then a box runs from caret to caret).
+        ends: []const f32 = &.{},
 
         fn caret(pc: Piece, k: usize) f32 {
             return if (pc.carets.len == pc.len + 1) pc.carets[k] else 0;
@@ -624,17 +628,17 @@ pub const TextLayout = struct {
             const s = @max(from, pc.start);
             const e = @min(to, pc.start + pc.len);
             if (s >= e) continue;
-            // Every caret between: a TJ may move the pen back and forth.
+            // Every glyph's start and end: a TJ may move the pen back and
+            // forth, a mirrored matrix draw leftward. Without its ends,
+            // every caret to the next.
             var ua = pc.caret(s - pc.start);
             var ub = ua;
-            for (s - pc.start..e - pc.start + 1) |k| {
-                const c = pc.caret(k);
-                ua = @min(ua, c);
-                ub = @max(ub, c);
-                // A letter before a step back ends past the next caret.
-                // ponytail: its width unknown there, the em's 0.6 taken
-                // (the audit's glyph box); exact needs each glyph's end.
-                if (k < e - pc.start and pc.caret(k + 1) < c) ub = @max(ub, c + 0.6 * pc.size);
+            const known = pc.ends.len == pc.len;
+            for (s - pc.start..e - pc.start + @intFromBool(!known)) |k| {
+                for ([2]f32{ pc.caret(k), if (known) pc.ends[k] else pc.caret(k) }) |c| {
+                    ua = @min(ua, c);
+                    ub = @max(ub, c);
+                }
             }
             var x0 = std.math.inf(f32);
             var y0 = std.math.inf(f32);
@@ -1450,14 +1454,38 @@ test "#920 review: a hit on sheared text measures its line across the glyphs' sl
     try testing.expectEqual(1, l.hit(.{ .x = 56, .y = 50 }).?);
 }
 
+test "#920 review: a box ends where its glyphs do: a wide one before a step back, a mirrored one leftward" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // B, 7 wide (past 0.6 em), then a step back: AB's box reaches 13.
+    var d = try layoutPage(a, "", "BT /F1 10 Tf 20 50 Td [(AB) 2000 (A)] TJ ET");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const l = try p.layout(a);
+    const o = l.pieces[0].origin.x;
+    const b = (try l.boxes(a, 0, 2))[0];
+    try testing.expectApproxEqAbs(o, b.x, 0.01);
+    try testing.expectApproxEqAbs(13, b.w, 0.01);
+    // Mirrored by -100 Tz: A drawn from its caret leftward, 6 wide.
+    var e = try layoutPage(a, "", "BT /F1 10 Tf -100 Tz 50 50 Td (AB) Tj ET");
+    defer e.deinit();
+    var q = try e.page(testing.allocator, 0);
+    defer q.deinit();
+    const m = try q.layout(a);
+    const c = (try m.boxes(a, 0, 1))[0];
+    try testing.expectApproxEqAbs(6, c.w, 0.01);
+}
+
 test "#920 review: a box covers a run whose carets go back and forth, its letters drawn past both ends" {
     // `[(AB) -1000 (C) 2000 (D)]`: C drawn at 23, D back at 9.
     const pieces = [_]TextLayout.Piece{
-        .{ .start = 0, .len = 5, .origin = .{ .x = 0, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 6, 13, 23, 9, 16 } },
+        .{ .start = 0, .len = 5, .origin = .{ .x = 0, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 6, 13, 23, 9, 16 }, .ends = &.{ 6, 13, 23, 30, 16 } },
     };
     const l: TextLayout = .{ .text = "AB CD", .pieces = &pieces };
     const b = try l.boxes(testing.allocator, 0, 5);
     defer testing.allocator.free(b);
     try testing.expectEqual(1, b.len);
-    try testing.expect(b[0].x <= 0 and b[0].x + b[0].w >= 29);
+    try testing.expect(b[0].x <= 0 and b[0].x + b[0].w >= 30);
 }

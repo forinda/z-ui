@@ -80,6 +80,10 @@ pub const Span = struct {
     /// advance split across its bytes (a ligature's letters), a TJ gap's
     /// space over the gap (#904).
     carets: []const f32 = &.{0},
+    /// Where each byte's glyph ends along the baseline (`text.len` of
+    /// them): its caret plus its advance, either way (a mirrored text
+    /// matrix draws leftward), and a TJ gap's space where the gap ends.
+    ends: []const f32 = &.{},
     /// The baseline's direction in page space (a unit vector).
     dir: Point = .{ .x = 1, .y = 0 },
     /// Which way the glyphs go up in page space (a unit vector): a
@@ -714,7 +718,7 @@ const Interp = struct {
         return text.len + more <= 1 << 16 and it.text_used + text.len + more <= it.limits.max_text;
     }
 
-    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8), starts: *std.ArrayList(Point), kept: *Kept) IErr!void {
+    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8), starts: *std.ArrayList(Point), ends: *std.ArrayList(Point), kept: *Kept) IErr!void {
         const ts = it.gs.text;
         const f = ts.font orelse return;
         var i: usize = 0;
@@ -786,11 +790,14 @@ const Interp = struct {
             var chars: usize = 0;
             for (got) |c| chars += @intFromBool(c & 0xc0 != 0x80);
             try starts.ensureUnusedCapacity(it.a, got.len);
+            try ends.ensureUnusedCapacity(it.a, got.len);
             var nth: usize = 0;
             for (got) |c| {
                 if (c & 0xc0 != 0x80 and starts.items.len > before_starts) nth += 1;
                 const t: f32 = @as(f32, @floatFromInt(nth)) / @as(f32, @floatFromInt(@max(chars, 1)));
+                const t1: f32 = @as(f32, @floatFromInt(nth + 1)) / @as(f32, @floatFromInt(@max(chars, 1)));
                 starts.appendAssumeCapacity(.{ .x = p0.x + (p1.x - p0.x) * t, .y = p0.y + (p1.y - p0.y) * t });
+                ends.appendAssumeCapacity(.{ .x = p0.x + (p1.x - p0.x) * t1, .y = p0.y + (p1.y - p0.y) * t1 });
             }
         }
     }
@@ -842,9 +849,10 @@ const Interp = struct {
         const up = Point{ .x = m.c * ts.size, .y = m.d * ts.size };
         var text: std.ArrayList(u8) = .empty;
         var starts: std.ArrayList(Point) = .empty;
+        var ends: std.ArrayList(Point) = .empty;
         var kept: Kept = .{ .end = it.pen() };
         for (strings) |o| switch (o) {
-            .string => |s| try it.show(s, &text, &starts, &kept),
+            .string => |s| try it.show(s, &text, &starts, &ends, &kept),
             .integer, .real => {
                 const v: f32 = @floatCast(o.number().?);
                 if (!std.math.isFinite(v)) continue;
@@ -855,6 +863,7 @@ const Interp = struct {
                     if (it.fits(text.items, 1)) {
                         try text.append(it.a, ' ');
                         try starts.append(it.a, p0);
+                        try ends.append(it.a, it.pen());
                     } else kept.cut = true;
                 }
                 if (!kept.cut) kept.end = it.pen();
@@ -874,6 +883,8 @@ const Interp = struct {
         const carets = try it.a.alloc(f32, starts.items.len + 1);
         for (carets[0..starts.items.len], starts.items) |*c, q| c.* = (q.x - start.x) * dir.x + (q.y - start.y) * dir.y;
         carets[starts.items.len] = (end.x - start.x) * dir.x + (end.y - start.y) * dir.y;
+        const glyph_ends = try it.a.alloc(f32, ends.items.len);
+        for (glyph_ends, ends.items) |*c, q| c.* = (q.x - start.x) * dir.x + (q.y - start.y) * dir.y;
         try it.out.spans.append(it.a, .{
             .text = text.items,
             .x = start.x,
@@ -881,6 +892,7 @@ const Interp = struct {
             .size = @sqrt(up.x * up.x + up.y * up.y),
             .width = @sqrt((all_end.x - start.x) * (all_end.x - start.x) + (all_end.y - start.y) * (all_end.y - start.y)),
             .carets = carets,
+            .ends = glyph_ends,
             .dir = dir,
             .up = upOf(up, dir),
         });
