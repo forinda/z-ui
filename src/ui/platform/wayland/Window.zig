@@ -6801,6 +6801,7 @@ test "#807: a panel: its role asked as it is, before its commit; its configure a
         .output = "DP-1",
         .namespace = "panel",
     });
+    try settle(&w); // the ack, sent as its configure was handled
     try testing.expect(o.layer_surface != 0 and o.toplevel == 0);
     const at = f.find(0, f.layer_shell_id, 0) orelse return error.TestExpectedRole;
     var r = try f.logged(at, f.layer_shell_id, 0);
