@@ -112,6 +112,10 @@ const Decoder = struct {
     /// stripes.
     striped: bool = false,
     default_pixel: u1 = 0,
+    /// The page's combination operator, and whether regions' own
+    /// override it (7.4.8.5, flags bits 3-4 and 6).
+    page_op: u8 = 0,
+    op_overridden: bool = false,
     ended: bool = false,
 
     fn charge(d: *Decoder, bytes: usize) Error!void {
@@ -168,6 +172,8 @@ const Decoder = struct {
         const flags = try r.int(u8);
         if (w > d.width or (h > d.height and h != 0xffffffff)) return error.TooLarge;
         d.default_pixel = @intCast(flags >> 2 & 1);
+        d.page_op = flags >> 3 & 3;
+        d.op_overridden = flags & 0x40 != 0;
         d.striped = h == 0xffffffff;
         const stride = (@as(usize, w) + 7) / 8;
         d.page = .{ .w = w, .h = 0, .stride = stride, .data = &.{} };
@@ -242,7 +248,7 @@ const Decoder = struct {
             decodeGeneric(&region, coded, cx, template, tpgdon, at);
         }
         if (d.striped) try d.grow(@intCast(@min(@as(u64, y) + h, max_side + 1)));
-        combine(d.page.?, region, x, y, op);
+        combine(d.page.?, region, x, y, if (d.op_overridden) op else d.page_op);
     }
 };
 
@@ -672,6 +678,22 @@ test "regions combine onto the page, clipped, over its default pixel; the page i
     try sb.region(.{ .rows = &.{".##."}, .op = 4 });
     try sb.endOfStripe(2);
     try testing.expectEqualSlices(u8, &.{ 0x9f, 0x0f, 0x0f, 0xff }, try decodeTest(a, "", sb.out.items, 4, 4));
+}
+
+test "#920 review: without the page's override, regions combine by the page's own operator" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Default black, XOR, not overridden: a black region asking OR goes white.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.pageWith(8, 1, 0x04 | 2 << 3);
+    try s.region(.{ .rows = &.{"####...."}, .op = 0 });
+    try testing.expectEqualSlices(u8, &.{0xf0}, try decodeTest(a, "", s.out.items, 8, 1));
+    // Overridden: the region's OR.
+    var o: test_jbig2.Stream = .{ .gpa = a };
+    try o.pageWith(8, 1, 0x04 | 2 << 3 | 0x40);
+    try o.region(.{ .rows = &.{"####...."}, .op = 0 });
+    try testing.expectEqualSlices(u8, &.{0x00}, try decodeTest(a, "", o.out.items, 8, 1));
 }
 
 test "symbol coding and refinement are Unsupported; nonsense is Malformed" {

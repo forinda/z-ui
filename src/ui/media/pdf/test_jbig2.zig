@@ -196,11 +196,17 @@ pub const Stream = struct {
 
     /// A page information segment; `height` 0xFFFFFFFF for a striped
     /// page; `default_pixel` the page's colour before its regions.
+    /// Regions' own operators override the page's (its flags' bit 6).
     pub fn page(s: *Stream, width: u32, height: u32, default_pixel: u1) !void {
+        return s.pageWith(width, height, @as(u8, default_pixel) << 2 | 0x40);
+    }
+
+    /// A page information segment with its flags as given (7.4.8.5).
+    pub fn pageWith(s: *Stream, width: u32, height: u32, flags: u8) !void {
         var d: [19]u8 = @splat(0);
         std.mem.writeInt(u32, d[0..4], width, .big);
         std.mem.writeInt(u32, d[4..8], height, .big);
-        d[16] = @as(u8, default_pixel) << 2;
+        d[16] = flags;
         if (height == 0xffffffff) d[17] = 0x80; // striped
         try s.segment(48, &d, null);
     }
