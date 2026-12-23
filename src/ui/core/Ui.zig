@@ -1969,9 +1969,12 @@ pub const Frame = struct {
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
         };
         f.layers.clearRetainingCapacity();
-        // An image a screen reader may focus: one whose widget takes it.
+        // An image a screen reader may focus: one whose widget takes it,
+        // above a modal's trap (beneath, the next frame drops its focus).
         if (f.input) |in| for (f.semantics.nodes.items) |*n| if (n.role == .image and n.id != .none) {
-            for (in.next.items) |r| if (r.id == n.id and r.sense.focus) {
+            var start = in.next.items.len;
+            while (start > 0 and !in.next.items[start - 1].sense.trap) start -= 1;
+            for (in.next.items[start..]) |r| if (r.id == n.id and r.sense.focus) {
                 n.state.takes_focus = true;
                 break;
             };
@@ -10220,6 +10223,26 @@ test "#920 review: an image node is marked taking the focus only where its widge
     try f.describe(.{ .id = shown, .role = .image, .label = "Logo", .bounds = r });
     _ = try f.interact(viewer, .{ .x = 50, .y = 0, .w = 40, .h = 40 }, .{ .focus = true });
     try f.describe(.{ .id = viewer, .role = .image, .label = "Photo", .bounds = .{ .x = 50, .y = 0, .w = 40, .h = 40 } });
+    try f.end();
+    const nodes = f.semantics.nodes.items;
+    try testing.expect(!nodes[nodes.len - 2].state.takes_focus);
+    try testing.expect(nodes[nodes.len - 1].state.takes_focus);
+}
+
+test "#920 review: an image under a modal's trap doesn't take the focus; one above it does" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(100, 100, 1);
+    const under = f.id(@src(), 0);
+    const trap = f.id(@src(), 0);
+    const over = f.id(@src(), 0);
+    _ = try f.interact(under, .{ .x = 0, .y = 0, .w = 40, .h = 40 }, .{ .focus = true });
+    try f.describe(.{ .id = under, .role = .image, .label = "Behind", .bounds = .{ .x = 0, .y = 0, .w = 40, .h = 40 } });
+    _ = try f.interact(trap, .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .{ .trap = true, .block = true });
+    _ = try f.interact(over, .{ .x = 50, .y = 0, .w = 40, .h = 40 }, .{ .focus = true });
+    try f.describe(.{ .id = over, .role = .image, .label = "In the dialog", .bounds = .{ .x = 50, .y = 0, .w = 40, .h = 40 } });
     try f.end();
     const nodes = f.semantics.nodes.items;
     try testing.expect(!nodes[nodes.len - 2].state.takes_focus);
