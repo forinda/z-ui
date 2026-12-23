@@ -6515,6 +6515,9 @@ test "#804: a frame opens a WebSocket: open and messages in later frames' socket
                         try app.heard.appendSlice(testing.allocator, e.data);
                         try f.sendSocket(app.id, .text, "back");
                         f.closeSocket(app.id, 1000, "bye");
+                        // Read by the server now, while the writer runs:
+                        // `run`'s end stops it, sent or not.
+                        try expectSentBack(app.conn.?);
                     },
                     else => {},
                 }
@@ -6546,7 +6549,10 @@ test "#804: a frame opens a WebSocket: open and messages in later frames' socket
     defer TestServer.done(c);
     try testing.expect(app.opened);
     try testing.expectEqualStrings("hi", app.heard.items);
-    // What the frame sent: its text, then its close.
+}
+
+/// What #804's frame sent, as the server reads it: its text, then its close.
+fn expectSentBack(c: *@import("../net/test_server.zig").Conn) !void {
     const r = &c.reader.interface;
     const h1 = try r.takeArray(2);
     try testing.expectEqual(0x81, h1[0]);
