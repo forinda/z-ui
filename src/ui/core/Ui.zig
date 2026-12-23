@@ -154,6 +154,10 @@ const Net = @import("../net/Net.zig");
 pub const Fetched = Net.Fetched;
 /// A streamed body's next bytes (`Frame.chunks`, `FetchRequest.stream`).
 pub const Chunk = Net.Chunk;
+/// What happened to a listen (`Frame.listen`, `Frame.server_events`).
+pub const ServerEvent = Net.ServerEvent;
+/// What `Frame.listen` asks.
+pub const Listen = Net.Listen;
 /// What `Frame.fetch` asks.
 pub const FetchRequest = Net.Request;
 /// A download answered (`Frame.downloaded`): its id and where the file
@@ -1022,6 +1026,10 @@ pub const Frame = struct {
     /// comes in `fetched` in the frame of its last chunk or a later one,
     /// with an empty body.
     chunks: []const Chunk = &.{},
+    /// Server-Sent Events of the frame's listens (`listen`) since the
+    /// last frame, oldest first: opened, each event, lost and
+    /// reconnecting, closed; in the frame's arena.
+    server_events: []const ServerEvent = &.{},
     /// Downloads (`download`) answered since the last frame, oldest
     /// first, each id once; in the frame's arena.
     downloaded: []const Downloaded = &.{},
@@ -1528,6 +1536,22 @@ pub const Frame = struct {
     /// one whose file is already in place.
     pub fn cancel(f: *Frame, request_id: u32) void {
         if (f.net) |n| n.cancel(request_id);
+    }
+
+    /// Listens to Server-Sent Events at `opts.url` off the frame thread
+    /// and returns its id at once: what comes is in later frames'
+    /// `server_events`. Lost connections are made again with the last
+    /// event ID, after the server's reconnection time (failures backing
+    /// off), until the server closes it or `unlisten`. As `fetch`, `Ui.gpa`
+    /// must be thread-safe.
+    pub fn listen(f: *Frame, opts: Listen) Net.FetchError!u32 {
+        const n = f.net orelse return error.NoIo;
+        return n.listen(opts, f.time_ms);
+    }
+
+    /// Ends listen `listen_id`: none of its events after this frame.
+    pub fn unlisten(f: *Frame, listen_id: u32) void {
+        if (f.net) |n| n.unlisten(listen_id);
     }
 
     /// Opens the file at `path` in the app the user picked for its type;
@@ -2596,7 +2620,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
     return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
-        f.fetched.len > 0 or f.chunks.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
+        f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
 /// Whether `events` hold input widgets act on (presses, keys, text,
@@ -4094,6 +4118,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Requests answered too.
     // Chunks first: a stream's answer waits for its last one.
     const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
+    const server_events: []const ServerEvent = if (ui.hold_events or !is_main) &.{} else try ui.net.takeEvents(arena, ui.clock_ms);
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
     const downloading = try ui.net.progress(arena);
@@ -4192,6 +4217,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .desktop = if (ui.desktop) |*d| d else null,
         .fetched = fetched,
         .chunks = chunks,
+        .server_events = server_events,
         .downloaded = downloaded,
         .downloading = downloading,
         .net = &ui.net,
@@ -6055,6 +6081,65 @@ test "a streamed request from a frame: its bytes in the next frames' chunks, a f
     try testing.expectEqual(201, app.status);
     try testing.expectEqual(3, app.chunk_frames);
     try testing.expectEqual(3, app.answered_after.?);
+}
+
+test "#803: a frame listens to Server-Sent Events: opened and each event in later frames' server_events, none after unlisten" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const App = struct {
+        server: *TestServer,
+        ui: *Ui,
+        frames: usize = 0,
+        id: u32 = 0,
+        opened: bool = false,
+        data: std.ArrayList(u8) = .empty,
+        after_unlisten: usize = 0,
+        stopped: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            if (app.stopped) app.after_unlisten += f.server_events.len;
+            for (f.server_events) |e| {
+                try testing.expectEqual(app.id, e.id);
+                switch (e.kind) {
+                    .open => app.opened = true,
+                    .message => |m| try app.data.appendSlice(testing.allocator, m.data),
+                    else => {},
+                }
+            }
+            if (app.data.items.len == 2 and !app.stopped) {
+                f.unlisten(app.id);
+                app.stopped = true;
+            }
+            if (app.frames != 1) return;
+            var buf: [64]u8 = undefined;
+            app.id = try f.listen(.{ .url = app.server.url(&buf, "/events") });
+            const c = try app.server.accept();
+            _ = try c.readRequest();
+            try c.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: a\n\ndata: b\n\n");
+            // Left open: the listen ends it. Heard by the loop's wake.
+            var tries: usize = 0;
+            while (!app.ui.net.answered()) : (tries += 1) {
+                if (tries > 5000) return error.TestTimedOut;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            TestServer.done(c);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server, .ui = &ui };
+    defer app.data.deinit(testing.allocator);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expect(app.opened);
+    try testing.expectEqualStrings("ab", app.data.items);
+    try testing.expect(app.stopped);
+    try testing.expectEqual(0, app.after_unlisten);
 }
 
 test "a request to a server that never answers times out on the headless clock" {

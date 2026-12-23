@@ -391,6 +391,7 @@ test {
     _ = @import("core/wake.zig");
     _ = @import("core/touch.zig");
     _ = @import("net/Net.zig");
+    _ = @import("net/sse.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
     _ = @import("net/test_server.zig");
