@@ -25,12 +25,18 @@ const Rect = DrawList.Rect;
 const Store = @import("../core/store.zig").Store;
 const image = @import("image.zig");
 const common = @import("common.zig");
+const svg = @import("../media/svg.zig");
 
 /// What an image view shows.
 pub const Source = union(enum) {
     still: image.Pixels,
     animated: *const image.Animation,
+    /// An SVG (#884): drawn at every zoom from its paths, sharp; its
+    /// size in its own units, a pixel each.
+    vector: Vector,
 };
+
+pub const Vector = struct { doc: *const svg.Document, w: f32, h: f32 };
 
 /// How an image view is built.
 pub const Options = struct {
@@ -73,6 +79,7 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const i = try f.interact(id, rect, .{ .click = true, .scroll = true, .focus = true });
     const st = try f.state(State, id);
     const px: image.Pixels = switch (what) {
+        .vector => .{ .pixels = &.{}, .width = 0, .height = 0 },
         .still => |p| p,
         .animated => |anim| px: {
             if (st.start == null or f.time_ms < st.last) st.start = f.time_ms;
@@ -83,13 +90,14 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             break :px .{ .pixels = anim.frames[at.index].pixels, .width = anim.width, .height = anim.height };
         },
     };
-    const empty = px.width == 0 or px.height == 0 or px.pixels.len / px.width < px.height or !(rect.w > 0 and rect.h > 0);
+    const vector = if (what == .vector) what.vector else null;
+    const empty = if (vector) |v| !(v.w > 0 and v.h > 0 and std.math.isFinite(v.w + v.h)) or !(rect.w > 0 and rect.h > 0) else px.width == 0 or px.height == 0 or px.pixels.len / px.width < px.height or !(rect.w > 0 and rect.h > 0);
     if (empty) {
         try f.describe(.{ .id = id, .role = .image, .label = opts.label, .bounds = rect });
         return .{};
     }
-    const iw: f32 = @floatFromInt(px.width);
-    const ih: f32 = @floatFromInt(px.height);
+    const iw: f32 = if (vector) |v| v.w else @floatFromInt(px.width);
+    const ih: f32 = if (vector) |v| v.h else @floatFromInt(px.height);
     const fit = @min(1, @min(rect.w / iw, rect.h / ih));
     const most = @max(fit, opts.max_zoom);
     if (st.zoom == 0) {
@@ -154,9 +162,9 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     st.cy = keep(st.cy, ih, rect.h / z);
 
     const to: Rect = .{ .x = mid_x - st.cx * z, .y = mid_y - st.cy * z, .w = iw * z, .h = ih * z };
-    const grid = z >= opts.grid_from;
+    const grid = vector == null and z >= opts.grid_from;
     try f.draw(.{ .push_clip = rect });
-    try f.draw(.{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
+    if (vector) |v| try v.doc.draw(to, f) else try f.draw(.{ .image = .{ .bounds = to, .pixel_width = px.width, .pixel_height = px.height, .pixels = px.pixels, .filter = if (grid) .nearest else .linear } });
     if (grid) {
         // A line between each two pixels in view.
         const line = f.theme.colors.border.fade(0.6);

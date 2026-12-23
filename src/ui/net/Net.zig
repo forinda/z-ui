@@ -27,6 +27,12 @@
 //! - One way to cancel: the id `fetch` returned (`cancel`). A cancelled
 //!   request is answered `error.Cancelled`, body and all.
 //!
+//! Streamed bodies (`Request.stream`) come as they arrive: their bytes
+//! in frames' `Chunk`s (`takeChunks`), the head first, at most
+//! `Stream.frame_bytes` a frame; reading pauses while
+//! `Stream.unread_bytes` wait to be taken, so a fast server never
+//! fills memory; the answer comes after the last chunk.
+//!
 //! Downloads (`Frame.download`) are requests whose body goes to a file:
 //! written to `path.part`, synced, checked against a SHA-256 when given
 //! and renamed to `path`; progress read by the frame (`progress`); a
@@ -43,6 +49,9 @@
 // ponytail: no retries. An opt-in for idempotent requests (GET, HEAD,
 // PUT, DELETE) after a network error, honouring `Retry-After`, if apps
 // keep writing their own (E36, #515).
+// ponytail: a stream's unread bytes are one buffer, shifted down on
+// each take (at most `unread_bytes` moved a frame). A ring buffer if
+// big buffers show in frame times.
 // ponytail: the app's `Ui.gpa` is used from worker threads: it must be
 // thread-safe (std's DebugAllocator and smp_allocator are). A locked
 // allocator of our own if an app's isn't.
@@ -151,6 +160,41 @@ pub const Request = struct {
     body: ?[]const u8 = null,
     timeouts: Timeouts = .{},
     limits: Limits = .{},
+    /// Read the body as it comes (`Stream`): its bytes in frames'
+    /// `Chunk`s (`takeChunks`, `Frame.chunks`), the answer after the
+    /// last of them with an empty body. Null: the body whole, in the
+    /// answer. An endless stream (events, a feed) wants
+    /// `.limits.body_bytes` and `.timeouts.total_ms` off: `maxInt(u64)`
+    /// and null; `idle_ms` still ends one gone quiet.
+    stream: ?Stream = null,
+};
+
+/// How a streamed body (`Request.stream`) is handed to frames.
+pub const Stream = struct {
+    /// Bytes read and not yet taken by a frame, past which reading
+    /// pauses (backpressure: the server waits, TCP's window fills);
+    /// a frame taking them lets it go on. Paused is never idle: the
+    /// idle timeout waits too. Kept from `fetch` on, so at least 1 and
+    /// at most `max_unread_bytes`.
+    unread_bytes: u32 = 256 * 1024,
+    /// The most bytes of this stream one frame's chunk holds; the rest
+    /// in the next frames. At least 1.
+    frame_bytes: u32 = 64 * 1024,
+};
+
+/// The most `Stream.unread_bytes` may be.
+pub const max_unread_bytes = 16 * 1024 * 1024;
+
+/// Bytes of a streamed body (`Request.stream`), in the frame's arena
+/// (`Frame.chunks`): oldest first, each stream's in order.
+pub const Chunk = struct {
+    /// What `fetch` returned.
+    id: u32,
+    /// The stream's first chunk only: its status, headers and URL as
+    /// they came, before any byte of the body (`body` empty).
+    head: ?Response = null,
+    /// The body's next bytes, decompressed; empty in a head alone.
+    data: []const u8 = "",
 };
 
 /// An answer: any HTTP status, 404 and 500 included (`ok` for 2xx).
@@ -219,7 +263,8 @@ pub const FetchError = error{
     /// A header name that isn't a token, a value with CR, LF or NUL, or
     /// one zui sends itself.
     InvalidHeader,
-    /// A body with a method that takes none.
+    /// A body with a method that takes none; a `Stream` whose sizes are
+    /// 0, or `unread_bytes` past `max_unread_bytes`.
     InvalidRequest,
     /// `max_requests` already in flight or unheard.
     TooManyRequests,
@@ -404,6 +449,21 @@ const Job = struct {
     save: ?Save = null,
     /// zui's own (`fetchOwn`): answered only through `takeOwn`.
     own: bool = false,
+    /// A streamed body's (`Request.stream`); null for a whole one.
+    stream: ?Stream = null,
+    /// A stream's bytes read and not yet taken: `unread` of them at the
+    /// start of `pending` (`Stream.unread_bytes` long, made by `fetch`).
+    /// Under `net.mutex`.
+    pending: []u8 = &.{},
+    unread: usize = 0,
+    /// The head is in `resp_*` and `final_url` (`head_ready`), and
+    /// handed to a frame (`head_sent`). Under `net.mutex`.
+    head_ready: bool = false,
+    head_sent: bool = false,
+    /// Set when a frame takes bytes: a paused stream reads on.
+    room: Io.Event = .unset,
+    /// Waiting for `room`: never idle.
+    paused: std.atomic.Value(bool) = .init(false),
 
     fn destroy(job: *Job) void {
         const gpa = job.net.gpa;
@@ -419,6 +479,7 @@ const Job = struct {
         job.resp_text.deinit(gpa);
         job.resp_body.deinit(gpa);
         job.final_url.deinit(gpa);
+        gpa.free(job.pending);
         gpa.destroy(job);
     }
 
@@ -560,6 +621,9 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
     }
     if (own_save) |*sv| sv.key = try pathKey(gpa, io, sv.path);
     errdefer if (own_save) |sv| gpa.free(sv.key);
+    // A stream's room to read into: the work never allocates for it.
+    const pending: []u8 = if (request.stream) |st| try gpa.alloc(u8, st.unread_bytes) else &.{};
+    errdefer gpa.free(pending);
     const job = try gpa.create(Job);
     errdefer gpa.destroy(job);
     job.* = .{
@@ -576,6 +640,8 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
         .since_ms = now_ms,
         .save = own_save,
         .own = own,
+        .stream = request.stream,
+        .pending = pending,
     };
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
@@ -655,6 +721,8 @@ pub fn poll(net: *Net, now_ms: i64) ?i64 {
             j.seen_connected = c;
             j.since_ms = now_ms;
         }
+        // Waiting for a frame to take its bytes isn't the server's quiet.
+        if (j.paused.load(.acquire)) j.since_ms = now_ms;
         const due = deadlineOf(j) orelse continue;
         if (now_ms >= due) {
             j.timed_out.store(true, .release);
@@ -731,7 +799,14 @@ pub fn answered(net: *Net) bool {
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     for (net.done.items) |j| if (!j.own) return true;
+    for (net.jobs.items) |j| if (hasChunk(j)) return true;
     return false;
+}
+
+/// Whether a stream has bytes or its head for `takeChunks`: its answer
+/// waits for them. Under the lock.
+fn hasChunk(j: *const Job) bool {
+    return j.stream != null and !j.cancelled.load(.acquire) and ((j.head_ready and !j.head_sent) or j.unread > 0);
 }
 
 /// Whether requests are in flight.
@@ -753,15 +828,53 @@ pub fn take(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]const Fetc
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     var n: usize = 0;
-    for (net.done.items) |j| n += @intFromBool(j.save == null and !j.own);
+    for (net.done.items) |j| n += @intFromBool(j.save == null and !j.own and !hasChunk(j));
     const out = try arena.alloc(Fetched, n);
     var i: usize = 0;
-    for (net.done.items) |j| if (j.save == null and !j.own) {
+    for (net.done.items) |j| if (j.save == null and !j.own and !hasChunk(j)) {
         try answerOf(arena, j, &out[i]);
         i += 1;
     };
     net.dropDone(false);
     return out;
+}
+
+/// Streamed bodies' bytes since the last call (`Request.stream`),
+/// oldest first, each stream's at most `Stream.frame_bytes`, copied
+/// into `arena`; each byte taken once. Taking them lets a paused
+/// stream read on. A stream's answer (`take`) waits until its last
+/// chunk is taken: call this first. On out of memory none is taken.
+pub fn takeChunks(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]const Chunk {
+    const io = net.io orelse return &.{};
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    const lists = [_][]const *Job{ net.done.items, net.jobs.items };
+    var n: usize = 0;
+    for (lists) |list| for (list) |j| {
+        n += @intFromBool(hasChunk(j));
+    };
+    if (n == 0) return &.{};
+    const out = try arena.alloc(Chunk, n);
+    var i: usize = 0;
+    for (lists) |list| for (list) |j| if (hasChunk(j)) {
+        const head: ?Response = if (j.head_sent) null else try responseOf(arena, j, "");
+        out[i] = .{ .id = j.id, .head = head, .data = try arena.dupe(u8, j.pending[0..chunkLen(j)]) };
+        i += 1;
+    };
+    // All copied: now taken.
+    for (lists) |list| for (list) |j| if (hasChunk(j)) {
+        const len = chunkLen(j);
+        std.mem.copyForwards(u8, j.pending[0 .. j.unread - len], j.pending[len..j.unread]);
+        j.unread -= len;
+        j.head_sent = true;
+        j.room.set(io);
+    };
+    return out;
+}
+
+/// How much of a stream's unread bytes a frame takes.
+fn chunkLen(j: *const Job) usize {
+    return @min(j.unread, j.stream.?.frame_bytes);
 }
 
 /// The downloads answered since the last call, oldest first, into
@@ -793,7 +906,7 @@ pub fn takeDownloads(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]c
 fn dropDone(net: *Net, downloads: bool) void {
     var keep: usize = 0;
     for (net.done.items) |j| {
-        if ((j.save != null) == downloads and !j.own) {
+        if ((j.save != null) == downloads and !j.own and !hasChunk(j)) {
             j.destroy();
         } else {
             net.done.items[keep] = j;
@@ -813,13 +926,18 @@ fn answerOf(arena: std.mem.Allocator, j: *const Job, to: *Fetched) error{OutOfMe
         to.result = err;
         return;
     };
+    to.result = try responseOf(arena, j, j.resp_body.items);
+}
+
+/// The job's status, headers and URL with `body`, copied into `arena`.
+fn responseOf(arena: std.mem.Allocator, j: *const Job, body: []const u8) error{OutOfMemory}!Response {
     const headers = try arena.alloc(Header, j.resp_headers.items.len);
     const text = try arena.dupe(u8, j.resp_text.items);
     for (headers, j.resp_headers.items) |*h, at| h.* = .{ .name = text[at.name[0]..at.name[1]], .value = text[at.value[0]..at.value[1]] };
-    to.result = .{
+    return .{
         .status = j.status,
         .headers = headers,
-        .body = try arena.dupe(u8, j.resp_body.items),
+        .body = try arena.dupe(u8, body),
         .url = try arena.dupe(u8, j.final_url.items),
     };
 }
@@ -846,6 +964,7 @@ fn check(request: Request, download_: bool) FetchError!void {
             if (std.ascii.eqlIgnoreCase(h.name, own)) return error.InvalidHeader;
     }
     if (request.body != null and !request.method.requestHasBody()) return error.InvalidRequest;
+    if (request.stream) |st| if (st.unread_bytes == 0 or st.frame_bytes == 0 or st.unread_bytes > max_unread_bytes) return error.InvalidRequest;
 }
 
 fn isWeb(scheme: []const u8) bool {
@@ -1357,8 +1476,24 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         }
         try job.final_url.appendSlice(gpa, url.items);
         if (job.save) |*sv| return writeFile(job, sv, &req, head.parsed, head.status);
+        if (job.stream != null) {
+            // The head goes to a frame now, before the body's bytes.
+            net.mutex.lockUncancelable(net.io.?);
+            job.head_ready = true;
+            net.mutex.unlock(net.io.?);
+            if (net.waker) |w| w.wake();
+        }
         if (method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304) {
             req.reader.state = .ready; // no body: nothing to drain
+            return;
+        }
+        if (job.stream != null) {
+            var pipe_buf: [4096]u8 = undefined;
+            var pipe: Pipe = .init(job, &pipe_buf);
+            _ = readBody(job, &req, head.parsed, &pipe.writer, 0, job.limits.body_bytes, true) catch |err| switch (err) {
+                error.WriteFailed => return error.Cancelled, // interrupted while paused
+                else => |e| return e,
+            };
             return;
         }
         var out: Io.Writer.Allocating = .fromArrayList(gpa, &job.resp_body);
@@ -1449,6 +1584,7 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
     else if (head.content_length) |n| .{ .length = n } else .until_close);
     var decompress: http.Decompress = undefined;
     const reader = decompress.init(&transfer.interface, window, encoding);
+    const pipe: ?*Pipe = if (sink.vtable == &Pipe.vtable) @alignCast(@fieldParentPtr("writer", sink)) else null;
     var written: u64 = 0;
     var ended = false;
     const failed = struct {
@@ -1459,6 +1595,7 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         }
     }.of;
     while (written < limit) {
+        const before = written;
         written += reader.stream(sink, .limited64(limit - written)) catch |err| switch (err) {
             error.EndOfStream => {
                 ended = true;
@@ -1467,6 +1604,11 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
             error.WriteFailed => return error.WriteFailed,
             error.ReadFailed => return failed(&transfer, &decompress, req),
         };
+        // A stream's bytes go on as they come, not when a buffer fills.
+        if (pipe != null) try sink.flush();
+        // Ended (a cancel, a deadline): stop here, whatever the reader does.
+        if (job.stop.isSet()) return error.Cancelled;
+        if (written == before) continue; // nothing read: no progress to show
         job.step();
         if (job.save) |*sv| sv.received.store(base + written, .release);
     }
@@ -1483,15 +1625,89 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
     var extra: [1]u8 = undefined;
     const n = transfer.interface.readSliceShort(&extra) catch return failed(&transfer, &decompress, req);
     if (n > 0) return error.BadResponse;
-    const out: *Io.Writer.Allocating = @fieldParentPtr("writer", sink);
-    const body = out.written();
+    // A stream's checks summed as it passed; a whole body's at once.
+    const crc, const adler, const count = if (pipe) |p| .{ p.crc.final(), p.adler.adler, p.count } else sums: {
+        const out: *Io.Writer.Allocating = @fieldParentPtr("writer", sink);
+        const body = out.written();
+        break :sums .{ std.hash.Crc32.hash(body), std.hash.Adler32.hash(body), body.len };
+    };
     switch (decompress.flate.container_metadata) {
-        .gzip => |g| if (g.crc != std.hash.Crc32.hash(body) or g.count != @as(u32, @truncate(body.len))) return error.BadResponse,
-        .zlib => |z| if (z.adler != std.hash.Adler32.hash(body)) return error.BadResponse,
+        .gzip => |g| if (g.crc != crc or g.count != @as(u32, @truncate(count))) return error.BadResponse,
+        .zlib => |z| if (z.adler != adler) return error.BadResponse,
         .raw => {},
     }
     return written;
 }
+
+/// A streamed body's sink (`Request.stream`): what `readBody` writes
+/// goes to its job's `pending` for frames to take, waiting while it is
+/// full (backpressure), the gzip and zlib checks summed on the way.
+const Pipe = struct {
+    job: *Job,
+    writer: Io.Writer,
+    crc: std.hash.Crc32 = .init(),
+    adler: std.hash.Adler32 = .{},
+    count: u64 = 0,
+
+    const vtable: Io.Writer.VTable = .{ .drain = drain };
+
+    fn init(job: *Job, buffer: []u8) Pipe {
+        return .{ .job = job, .writer = .{ .vtable = &vtable, .buffer = buffer } };
+    }
+
+    /// Pushes what is buffered, then all of `data` (its last slice
+    /// `splat` times): returns `data`'s bytes, so a write bigger than
+    /// the buffer is taken whole, never asked again.
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const p: *Pipe = @alignCast(@fieldParentPtr("writer", w));
+        p.push(w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            p.push(d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            p.push(last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+
+    /// Into `pending` as room allows, waiting (cancelably) for a frame
+    /// to take some when there is none.
+    fn push(p: *Pipe, bytes: []const u8) Io.Cancelable!void {
+        const job = p.job;
+        const net = job.net;
+        const io = net.io.?;
+        var rest = bytes;
+        while (rest.len > 0) {
+            net.mutex.lockUncancelable(io);
+            const room = job.pending.len - job.unread;
+            if (room == 0) {
+                // Reset under the lock a taker sets it under: never missed.
+                job.room.reset();
+                job.paused.store(true, .release);
+                net.mutex.unlock(io);
+                try job.room.wait(io);
+                job.paused.store(false, .release);
+                continue;
+            }
+            const n = @min(room, rest.len);
+            @memcpy(job.pending[job.unread..][0..n], rest[0..n]);
+            const first = job.unread == 0;
+            job.unread += n;
+            net.mutex.unlock(io);
+            p.crc.update(rest[0..n]);
+            p.adler.update(rest[0..n]);
+            p.count += n;
+            rest = rest[n..];
+            job.step();
+            if (first) if (net.waker) |w| w.wake();
+        }
+    }
+};
 
 /// A response body's framing (RFC 9112 §6.3, §7.1): a length, chunks,
 /// or until the connection closes; read as an `Io.Reader` of the body's
@@ -2452,6 +2668,31 @@ test "review: release ends the requests and lets go of the Io and the client" {
 
 // Downloads (#517).
 
+/// Test-only: an allocator failing (`failing`) only on `thread`, the
+/// test's own: a request's start fails, its work never does.
+const ThreadFailing = struct {
+    thread: std.Thread.Id,
+    failing: std.testing.FailingAllocator,
+
+    fn allocator(st: *@This()) std.mem.Allocator {
+        return .{ .ptr = st, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const st: *@This() = @ptrCast(@alignCast(ctx));
+        if (std.Thread.getCurrentId() == st.thread) return st.failing.allocator().rawAlloc(len, a, ra);
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return testing.allocator.rawResize(m, a, n, ra);
+    }
+    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        return testing.allocator.rawRemap(m, a, n, ra);
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};
+
 const DownloadCase = struct {
     t: TestCase,
     tmp: testing.TmpDir,
@@ -2884,29 +3125,7 @@ test "download: out of memory starting one leaks nothing" {
     // Failures only in what this thread allocates (the start), the
     // allocator installed until the work is done: the work never meets
     // it failing, nor outlives it.
-    const Starting = struct {
-        thread: std.Thread.Id,
-        failing: std.testing.FailingAllocator,
-
-        fn allocator(st: *@This()) std.mem.Allocator {
-            return .{ .ptr = st, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-        }
-        fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-            const st: *@This() = @ptrCast(@alignCast(ctx));
-            if (std.Thread.getCurrentId() == st.thread) return st.failing.allocator().rawAlloc(len, a, ra);
-            return testing.allocator.rawAlloc(len, a, ra);
-        }
-        fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
-            return testing.allocator.rawResize(m, a, n, ra);
-        }
-        fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
-            return testing.allocator.rawRemap(m, a, n, ra);
-        }
-        fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
-            testing.allocator.rawFree(m, a, ra);
-        }
-    };
-    var starting: Starting = .{ .thread = std.Thread.getCurrentId(), .failing = undefined };
+    var starting: ThreadFailing = .{ .thread = std.Thread.getCurrentId(), .failing = undefined };
     d.t.net.gpa = starting.allocator();
     defer d.t.net.gpa = testing.allocator;
     var i: usize = 0;
@@ -3182,4 +3401,338 @@ test "own requests are answered only to takeOwn; an app's answered with them sti
     try testing.expectEqualStrings("secret", (try got.?.result).body);
     try testing.expectEqual(null, try t.net.takeOwn(own, a)); // once
     try testing.expect(!t.net.busy());
+}
+
+/// A stream's bytes as a test takes them (`waitChunks`).
+const Streamed = struct {
+    head: ?Response = null,
+    data: std.ArrayList(u8) = .empty,
+    /// The most data one chunk held.
+    widest: usize = 0,
+};
+
+/// Takes chunks (real time, at most 5 s) until the head and `want`
+/// bytes came, each stream's head before its bytes.
+fn waitChunks(t: *TestCase, s: *Streamed, want: usize) !void {
+    const arena = t.arena.allocator();
+    for (0..5000) |_| {
+        for (try t.net.takeChunks(arena)) |c| {
+            if (c.head) |h| {
+                try testing.expect(s.head == null);
+                try testing.expectEqualStrings("", h.body);
+                s.head = h;
+            }
+            try testing.expect(s.head != null);
+            try s.data.appendSlice(arena, c.data);
+            s.widest = @max(s.widest, c.data.len);
+        }
+        if (s.head != null and s.data.items.len >= want) return;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "stream: a chunked body comes as it arrives, its head first, then the answer without a body" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{} }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-A: b\r\n\r\n3\r\nabc\r\n");
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 3);
+    try testing.expectEqualStrings("abc", s.data.items);
+    try testing.expectEqual(200, s.head.?.status);
+    try testing.expectEqualStrings("b", s.head.?.header("x-a").?);
+    try testing.expectEqualStrings(t.url(&buf, "/"), s.head.?.url);
+    try testing.expect(!t.net.answered()); // all taken, the rest not sent
+    try c.send("4\r\ndefg\r\n0\r\n\r\n");
+    try waitChunks(&t, &s, 7);
+    const got = try t.one();
+    try testing.expectEqual(id, got.id);
+    const r = try got.result;
+    try testing.expectEqual(200, r.status);
+    try testing.expectEqualStrings("", r.body);
+    try testing.expectEqualStrings("abcdefg", s.data.items);
+}
+
+test "stream: a body to the close comes as it arrives" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{} }, 0);
+    const c = try t.server.accept();
+    var open_ = true;
+    defer if (open_) TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\n\r\none");
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 3);
+    try c.send("two");
+    try waitChunks(&t, &s, 6);
+    TestServer.done(c);
+    open_ = false;
+    _ = try (try t.one()).result;
+    try testing.expectEqualStrings("onetwo", s.data.items);
+}
+
+/// A gzip member of two stored blocks, `a` then `b`: the bytes, and
+/// where the second block starts. `crc` off by one when `bad`.
+fn gzipTwo(out: []u8, a: []const u8, b: []const u8, bad: bool) struct { []const u8, usize } {
+    var w: Io.Writer = .fixed(out);
+    w.writeAll(&.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff }) catch unreachable;
+    var second: usize = 0;
+    for ([_][]const u8{ a, b }, 0..) |part, i| {
+        if (i == 1) second = w.end;
+        w.writeByte(@intCast(i)) catch unreachable; // the second is the last
+        w.writeInt(u16, @intCast(part.len), .little) catch unreachable;
+        w.writeInt(u16, ~@as(u16, @intCast(part.len)), .little) catch unreachable;
+        w.writeAll(part) catch unreachable;
+    }
+    var crc: std.hash.Crc32 = .init();
+    crc.update(a);
+    crc.update(b);
+    w.writeInt(u32, crc.final() +% @intFromBool(bad), .little) catch unreachable;
+    w.writeInt(u32, @intCast(a.len + b.len), .little) catch unreachable;
+    return .{ w.buffered(), second };
+}
+
+test "stream: gzip decompressed as it comes; its check over every chunk" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_]bool{ false, true }) |bad| {
+        var gz: [128]u8 = undefined;
+        const body, const second = gzipTwo(&gz, "hello ", "world", bad);
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{} }, 0);
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        var resp: [256]u8 = undefined;
+        try c.send(try std.fmt.bufPrint(&resp, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body[0..second] }));
+        var s: Streamed = .{};
+        try waitChunks(&t, &s, 6);
+        try testing.expectEqualStrings("hello ", s.data.items);
+        try c.send(body[second..]);
+        try waitChunks(&t, &s, 11);
+        try testing.expectEqualStrings("hello world", s.data.items);
+        const got = (try t.one()).result;
+        if (bad) try testing.expectError(error.BadResponse, got) else _ = try got;
+    }
+}
+
+test "stream: a slow sender's bytes come one by one, each restarting the idle timeout" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{}, .timeouts = .{ .idle_ms = 100, .total_ms = null } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+    var s: Streamed = .{};
+    var now: i64 = 0;
+    for ("slow!", 1..) |byte, n| {
+        try c.send(&.{byte});
+        try waitChunks(&t, &s, n);
+        if (n == 5) break; // the last: done
+        try waitQuiet(&t.net);
+        now += 80;
+        _ = t.net.poll(now);
+    }
+    try testing.expectEqualStrings("slow!", s.data.items);
+    _ = try (try t.one()).result;
+}
+
+/// Waits (real time, at most 5 s) until the first request's reading is
+/// paused by backpressure.
+fn waitPaused(net: *Net) !void {
+    for (0..5000) |_| {
+        {
+            net.mutex.lockUncancelable(testing.io);
+            defer net.mutex.unlock(testing.io);
+            if (net.jobs.items[0].paused.load(.acquire)) return;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "stream: reading pauses at unread_bytes, paused is never idle, and a frame takes at most frame_bytes" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = 8, .frame_bytes = 5 }, .timeouts = .{ .idle_ms = 1000, .total_ms = null } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    const all = "abcdefghijklmnopqrst";
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" ++ all);
+    try waitPaused(&t.net);
+    {
+        t.net.mutex.lockUncancelable(testing.io);
+        defer t.net.mutex.unlock(testing.io);
+        try testing.expectEqual(8, t.net.jobs.items[0].unread);
+    }
+    _ = t.net.poll(5000);
+    _ = t.net.poll(10_000);
+    try testing.expect(!t.net.jobs.items[0].timed_out.load(.acquire));
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 20);
+    try testing.expectEqualStrings(all, s.data.items);
+    try testing.expectEqual(5, s.widest);
+    _ = try (try t.one()).result;
+}
+
+test "stream: a cancel ends it, paused or not: no more chunks, answered cancelled" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_]u32{ 1024, 4 }) |unread| {
+        const id = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = unread } }, 0);
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nabcdefgh");
+        if (unread == 4) try waitPaused(&t.net) else {
+            var s: Streamed = .{};
+            try waitChunks(&t, &s, 8);
+        }
+        t.net.cancel(id);
+        const got = try t.one();
+        try testing.expectEqual(id, got.id);
+        try testing.expectError(error.Cancelled, got.result);
+        try testing.expectEqual(0, (try t.net.takeChunks(t.arena.allocator())).len);
+    }
+}
+
+test "stream: a head with no body is a chunk of its own, then the answer" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .method = .HEAD, .stream = .{} }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n");
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 0);
+    try testing.expectEqual(0, s.data.items.len);
+    _ = try (try t.one()).result;
+}
+
+test "stream: sizes of nothing, or unread past the most, are refused" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    for ([_]Stream{ .{ .unread_bytes = 0 }, .{ .frame_bytes = 0 }, .{ .unread_bytes = max_unread_bytes + 1 } }) |st|
+        try testing.expectError(error.InvalidRequest, t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = st }, 0));
+}
+
+test "stream: chunks taken without memory stay for the next take; a cut-short stream's error comes after its bytes" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{} }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhal");
+    while (true) {
+        {
+            t.net.mutex.lockUncancelable(testing.io);
+            defer t.net.mutex.unlock(testing.io);
+            if (t.net.done.items.len == 1) break;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    // Its bytes not taken: no answer yet.
+    try testing.expectEqual(0, (try t.net.take(t.arena.allocator())).len);
+    for (0..4) |i| {
+        var failing: std.testing.FailingAllocator = .init(t.arena.allocator(), .{ .fail_index = i });
+        _ = t.net.takeChunks(failing.allocator()) catch continue;
+        return error.TestUnexpectedResult; // took them with too little memory
+    }
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 3);
+    try testing.expectEqualStrings("hal", s.data.items);
+    try testing.expectError(error.Network, (try t.one()).result);
+}
+
+test "stream: out of memory starting one leaks nothing" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0); // the client, made with the allocator it keeps
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    _ = try (try t.one()).result;
+    var starting: ThreadFailing = .{ .thread = std.Thread.getCurrentId(), .failing = undefined };
+    t.net.gpa = starting.allocator();
+    defer t.net.gpa = testing.allocator;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        starting.failing = .init(testing.allocator, .{ .fail_index = i });
+        if (t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{} }, 0)) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(i > 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 2);
+    _ = try (try t.one()).result;
+}
+
+test "stream: two at once, a stream and a whole body: each stream's bytes in order under its id" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const a = try t.net.fetch(.{ .url = t.url(&buf, "/a"), .stream = .{ .frame_bytes = 3 } }, 0);
+    const b = try t.net.fetch(.{ .url = t.url(&buf, "/b"), .stream = .{ .frame_bytes = 2 } }, 0);
+    const whole = try t.net.fetch(.{ .url = t.url(&buf, "/w") }, 0);
+    for (0..3) |_| {
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        const head = try c.readRequest();
+        const body = if (std.mem.startsWith(u8, head, "GET /a ")) "aaaaaaa" else if (std.mem.startsWith(u8, head, "GET /b ")) "bbbbb" else "w";
+        var resp: [128]u8 = undefined;
+        try c.send(try std.fmt.bufPrint(&resp, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    }
+    const arena = t.arena.allocator();
+    var got_a: std.ArrayList(u8) = .empty;
+    var got_b: std.ArrayList(u8) = .empty;
+    var answers: std.ArrayList(Fetched) = .empty;
+    for (0..5000) |_| {
+        for (try t.net.takeChunks(arena)) |c| {
+            try testing.expect(c.id == a or c.id == b);
+            for (answers.items) |f| try testing.expect(f.id != c.id); // never after its answer
+            try (if (c.id == a) &got_a else &got_b).appendSlice(arena, c.data);
+        }
+        try answers.appendSlice(arena, try t.net.take(arena));
+        if (answers.items.len == 3) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try testing.expectEqualStrings("aaaaaaa", got_a.items);
+    try testing.expectEqualStrings("bbbbb", got_b.items);
+    for (answers.items) |f| if (f.id == whole) try testing.expectEqualStrings("w", (try f.result).body);
+}
+
+test "review: a stream's body far past the pipe's buffer, sent with its head in one write, comes whole: identity, chunked, gzip" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const gpa = testing.allocator;
+    var data: [64 * 1024]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 8));
+    var gz_buf: [70 * 1024]u8 = undefined;
+    const gz = gzipStored(&gz_buf, &data);
+    for (0..3) |kind| {
+        var resp: std.ArrayList(u8) = .empty;
+        defer resp.deinit(gpa);
+        switch (kind) {
+            0 => try resp.print(gpa, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ data.len, &data }),
+            1 => try resp.print(gpa, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n", .{ data.len, &data }),
+            else => try resp.print(gpa, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ gz.len, gz }),
+        }
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = 16 * 1024, .frame_bytes = 5000 } }, 0);
+        _ = try t.answer(resp.items);
+        var s: Streamed = .{};
+        try waitChunks(&t, &s, data.len);
+        try testing.expectEqualSlices(u8, &data, s.data.items);
+        _ = try (try t.one()).result;
+    }
 }
