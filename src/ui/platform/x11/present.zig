@@ -82,29 +82,25 @@ pub const Shm = struct {
     /// have read the memory, and the next frame goes whole.
     pub const completion_ms = 500;
 
-    /// MIT-SHM 1.2 or later (ShmAttachFd), asked at startup; null (and
-    /// an info log) without it, when either question is answered with an
-    /// error, or for opcode and event numbers no extension has.
+    /// MIT-SHM 1.2 or later (ShmAttachFd), its version asked at startup
+    /// of `ext` (`Connection.queryExtensions`' answer); null (and an info
+    /// log) without it, when its version is answered with an error, or for
+    /// event numbers no extension has.
     // ponytail: no SysV segments (ShmAttach) for servers before 1.2 (2013):
     // they get strips.
-    pub fn query(c: *Connection, deadline: i64) Connection.Error!?Shm {
+    pub fn query(c: *Connection, ext: ?Connection.Extension, deadline: i64) Connection.Error!?Shm {
         var buf: [32]u8 = undefined;
-        var w = wire.Writer.begin(&buf, 98, 0); // QueryExtension
-        w.card16(7);
-        w.skip(2);
-        w.bytes("MIT-SHM");
-        const ext = try answer(c, try c.send(try w.finish(c.setup.maximum_request_length), &.{}), deadline) orelse return null;
-        if (ext[8] == 0) {
+        const e = ext orelse {
             log.info("the X server has no MIT-SHM: frames go in PutImage strips", .{});
             return null;
-        }
-        // Extensions' opcodes are 128..255, their events after the core's
-        // (2..63) and below the synthetic bit.
-        if (ext[9] < 128 or ext[10] < 64 or ext[10] > 127) {
-            log.info("the X server's MIT-SHM numbers aren't an extension's ({d}, {d}): frames go in PutImage strips", .{ ext[9], ext[10] });
+        };
+        // Extensions' events come after the core's (2..63) and below the
+        // synthetic bit.
+        if (e.first_event < 64 or e.first_event > 127) {
+            log.info("the X server's MIT-SHM numbers aren't an extension's ({d}, {d}): frames go in PutImage strips", .{ e.major, e.first_event });
             return null;
         }
-        const s: Shm = .{ .major = ext[9], .first_event = ext[10] };
+        const s: Shm = .{ .major = e.major, .first_event = e.first_event };
         var v = wire.Writer.begin(&buf, s.major, 0); // ShmQueryVersion
         const version = try answer(c, try c.send(try v.finish(c.setup.maximum_request_length), &.{}), deadline) orelse return null;
         const major = std.mem.readInt(u16, version[8..10], .little);

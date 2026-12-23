@@ -545,6 +545,43 @@ pub fn awaitReply(c: *Connection, seq: u64, deadline: i64) Error![]const u8 {
     }
 }
 
+/// An extension as QueryExtension answered: its major opcode, first
+/// event and first error.
+pub const Extension = struct { major: u8, first_event: u8, first_error: u8 };
+
+/// Asks (at startup only) whether the server has each of `names`: every
+/// QueryExtension sent, then the answers read, one round trip for all.
+/// Null for one it lacks, answers with an error, or gives a major opcode
+/// no extension has (they're 128..255).
+pub fn queryExtensions(c: *Connection, comptime names: []const []const u8, deadline: i64) Error![names.len]?Extension {
+    var seqs: [names.len]u64 = undefined;
+    for (names, &seqs) |name, *s| {
+        var buf: [32]u8 = undefined;
+        var w = wire.Writer.begin(&buf, 98, 0); // QueryExtension
+        w.card16(@intCast(name.len));
+        w.skip(2);
+        w.bytes(name);
+        s.* = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
+    }
+    var out: [names.len]?Extension = @splat(null);
+    for (names, seqs, &out) |name, s, *o| {
+        const r = c.awaitReply(s, deadline) catch |e| switch (e) {
+            error.RequestFailed => {
+                log.info("the X server answered QueryExtension {s} with error {d}", .{ name, c.last_error });
+                continue;
+            },
+            else => |x| return x,
+        };
+        if (r[8] == 0) continue;
+        if (r[9] < 128) {
+            log.info("the X server's {s} has opcode {d}, no extension's: not used", .{ name, r[9] });
+            continue;
+        }
+        o.* = .{ .major = r[9], .first_event = r[10], .first_error = r[11] };
+    }
+    return out;
+}
+
 /// `next` from the read buffer alone.
 fn nextRead(c: *Connection) Error!?Message {
     const kept = c.queue_len;

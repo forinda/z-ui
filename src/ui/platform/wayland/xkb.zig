@@ -60,7 +60,8 @@ pub const Keymap = struct {
     super: u8,
     num_lock: u8,
 
-    const KeyDef = struct {
+    /// One key: its keysyms per group and level, and each group's type.
+    pub const KeyDef = struct {
         groups: u8 = 0,
         widths: [max_groups]u8 = @splat(0),
         syms: [max_groups][max_levels]key.Sym = @splat(@splat(.{})),
@@ -70,12 +71,17 @@ pub const Keymap = struct {
         /// Index into `types`; `shift_only` when the keymap lacks the type.
         types: [max_groups]u16 = @splat(shift_only),
     };
-    const shift_only = std.math.maxInt(u16);
+    /// The type of a key group whose type the keymap lacks: Shift picks
+    /// level 2.
+    pub const shift_only = std.math.maxInt(u16);
 
     /// A key type: the real modifiers it looks at, and the level each
     /// combination of them picks (level 1, index 0, for the rest).
-    const Type = struct { mask: u8, maps: []const Map };
-    const Map = struct { mask: u8, level: u8, preserve: u8 = 0 };
+    pub const Type = struct { mask: u8, maps: []const Map };
+    /// One of a type's combinations: the modifiers (of the type's mask)
+    /// held, the level (0-based) they pick, the modifiers it leaves
+    /// unconsumed.
+    pub const Map = struct { mask: u8, level: u8, preserve: u8 = 0 };
 
     /// Parses XKB keymap text. Malformed text is `error.InvalidKeymap`,
     /// never a crash; free the result with `deinit`.
@@ -201,6 +207,33 @@ const virtual_keysyms = [_]struct { name: []const u8, keysyms: []const u32 }{
     .{ .name = "ScrollLock", .keysyms = &.{0xff14} },
 };
 
+/// One `modifier_map` entry: a real modifier (its bit number) and the key
+/// it is mapped to, by keycode or, when null, by keysym.
+pub const ModMapEntry = struct { real: u3, keycode: ?u32 = null, keysym: u32 = 0 };
+
+/// The real modifiers virtual modifier `name` (NumLock, Alt, Super,
+/// LevelThree...) stands for: those the modifier map puts on a key
+/// (`keys`, by keycode) or keysym that sets it; 0 for a name zui doesn't
+/// know or nothing maps. As xkb_compat's interpretations bind them for
+/// standard layouts; X11's keymaps (`x11/xkb.zig`) bind them this way too.
+pub fn bindModifiers(keys: []const Keymap.KeyDef, modmap: []const ModMapEntry, name: []const u8) u8 {
+    const wanted = for (virtual_keysyms) |vk| {
+        if (std.mem.eql(u8, vk.name, name)) break vk.keysyms;
+    } else return 0;
+    var mask: u8 = 0;
+    for (modmap) |e| {
+        const bit = @as(u8, 1) << e.real;
+        if (e.keycode) |c| {
+            if (c >= keys.len) continue;
+            const k = &keys[c];
+            for (0..k.groups) |g| for (k.syms[g][0..k.widths[g]]) |sym| {
+                if (std.mem.indexOfScalar(u32, wanted, sym.keysym) != null) mask |= bit;
+            };
+        } else if (std.mem.indexOfScalar(u32, wanted, e.keysym) != null) mask |= bit;
+    }
+    return mask;
+}
+
 /// A set of modifiers as written: bits 0-7 real, 8 and up the virtual
 /// modifiers in `Parser.vmods`.
 const ModSet = u32;
@@ -270,7 +303,6 @@ const Parser = struct {
     const RawType = struct { name: []const u8, mods: ModSet = 0, maps: std.ArrayList(RawMap) = .empty, preserves: std.ArrayList(RawPreserve) = .empty };
     const RawPreserve = struct { set: ModSet, keep: ModSet };
     const RawMap = struct { set: ModSet, level: u8 };
-    const ModMapEntry = struct { real: u3, keycode: ?u32 = null, keysym: u32 = 0 };
 
     fn deinit(p: *Parser) void {
         p.gpa.free(p.explicit);
@@ -737,20 +769,7 @@ const Parser = struct {
     fn finish(p: *Parser) Error!Keymap {
         // Each virtual modifier is the real modifiers its keys are mapped to.
         var vmask: [max_vmods]u8 = @splat(0);
-        for (p.vmods.items, 0..) |name, v| {
-            const wanted = for (virtual_keysyms) |vk| {
-                if (std.mem.eql(u8, vk.name, name)) break vk.keysyms;
-            } else continue;
-            for (p.modmap.items) |e| {
-                const bit = @as(u8, 1) << e.real;
-                if (e.keycode) |c| {
-                    const k = &p.keys[c];
-                    for (0..k.groups) |g| for (k.syms[g][0..k.widths[g]]) |sym| {
-                        if (std.mem.indexOfScalar(u32, wanted, sym.keysym) != null) vmask[v] |= bit;
-                    };
-                } else if (std.mem.indexOfScalar(u32, wanted, e.keysym) != null) vmask[v] |= bit;
-            }
-        }
+        for (p.vmods.items, 0..) |name, v| vmask[v] = bindModifiers(p.keys, p.modmap.items, name);
         const real = struct {
             /// The real modifiers a set stands for (an unbound virtual
             /// modifier adds none).
@@ -952,6 +971,18 @@ test "modifier bits become named modifiers through the keymap" {
     try testing.expectEqual(key.Mods{ .super = true }, km.modsOf(mod4));
     try testing.expectEqual(key.Mods{ .caps_lock = true, .num_lock = true }, km.modsOf(lock | mod2));
     try testing.expectEqual(key.Mods{}, km.modsOf(mod5)); // AltGr: a level, not a modifier here
+}
+
+test "bindModifiers: a virtual modifier is the real ones its keys or keysyms are mapped to" {
+    var keys: [300]Keymap.KeyDef = @splat(.{});
+    keys[64].groups = 1;
+    keys[64].widths[0] = 1;
+    keys[64].syms[0][0] = .{ .keysym = 0xffe9 }; // Alt_L
+    const map = [_]ModMapEntry{ .{ .real = 3, .keycode = 64 }, .{ .real = 6, .keysym = 0xffeb }, .{ .real = 4, .keycode = 999 } };
+    try testing.expectEqual(1 << 3, bindModifiers(&keys, &map, "Alt"));
+    try testing.expectEqual(1 << 6, bindModifiers(&keys, &map, "Super"));
+    try testing.expectEqual(0, bindModifiers(&keys, &map, "NumLock"));
+    try testing.expectEqual(0, bindModifiers(&keys, &map, "Nonsense"));
 }
 
 test "malformed keymaps are errors, never crashes" {

@@ -132,6 +132,12 @@ pub fn keysym(name: []const u8) ?Sym {
     return null;
 }
 
+/// Keysym value `v` with the code point it types (0 for none): what an
+/// X server's keymap (XKB GetMap) gives, as numbers.
+pub fn symOf(v: u32) Sym {
+    return .{ .keysym = v, .cp = codepoint(v) };
+}
+
 /// Keysyms from here on are Unicode code points plus this.
 const unicode_keysyms = 0x1000000;
 

@@ -7,7 +7,11 @@
 //! does, logs each (`Request`), and answers what a window's startup
 //! waits for: InternAtom, QueryExtension, MIT-SHM's QueryVersion
 //! (https://www.x.org/releases/X11R7.7/doc/xextproto/shm.html), and
-//! ShmAttachFd/ShmPutImage with an error or a completion event as told.
+//! ShmAttachFd/ShmPutImage with an error or a completion event as told;
+//! XKEYBOARD (UseExtension, PerClientFlags, GetControls, GetMap: the
+//! "us,ru" keymap of `xkb.testMap`), XInputExtension (XIQueryVersion,
+//! XIQueryDevice: `xinput.testDevices`) and RENDER (QueryVersion,
+//! QueryPictFormats), each offered or not as told.
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -17,11 +21,20 @@ const std = @import("std");
 const linux = std.os.linux;
 const testing = std.testing;
 const wire = @import("wire.zig");
+const xkb = @import("xkb.zig");
+const xinput = @import("xinput.zig");
+const cursor = @import("cursor.zig");
 
 /// MIT-SHM's numbers here.
 pub const shm_major = 130;
 pub const shm_first_event = 65;
 pub const shm_first_error = 128;
+/// XKEYBOARD's, XInputExtension's and RENDER's.
+pub const xkb_major = 135;
+pub const xkb_first_event = 85;
+pub const xi_major = 131;
+pub const render_major = 139;
+pub const render_first_error = 142;
 
 /// How the fake answers.
 pub const Options = struct {
@@ -43,6 +56,26 @@ pub const Options = struct {
     shm_announced: [2]u8 = .{ shm_major, shm_first_event },
     /// ShmPutImage never answered with its completion.
     no_completion: bool = false,
+    /// XKEYBOARD offered; PerClientFlags granting detectable autorepeat;
+    /// the repeat delay and interval GetControls says (ms).
+    xkb: bool = true,
+    detectable: bool = true,
+    repeat_delay: u16 = 400,
+    repeat_interval: u16 = 40,
+    /// GetMaps from this one (counted from 0) answered with a reply that
+    /// lies about its types.
+    maps_broken_from: usize = std.math.maxInt(usize),
+    /// The first GetMaps answered with an error.
+    maps_refused: usize = 0,
+    /// XInputExtension offered, at 2.`xi_minor`.
+    xi: bool = true,
+    xi_minor: u16 = 2,
+    /// RENDER offered, at 0.`render_minor`, with ARGB32 or not; its
+    /// CreateCursor answered with an error.
+    render: bool = true,
+    render_minor: u32 = 11,
+    argb: bool = true,
+    cursor_fails: bool = false,
 };
 
 /// A request as it came (its first `Request.kept` bytes).
@@ -97,6 +130,8 @@ pub const Fake = struct {
     flusher: ?*@import("Connection.zig") = null,
     /// `startAt`'s listener, closed once it accepted.
     listener: linux.fd_t = -1,
+    /// GetMaps answered so far.
+    maps: usize = 0,
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -410,11 +445,84 @@ pub const Fake = struct {
             },
             98 => { // QueryExtension
                 const n = std.mem.readInt(u16, req[4..6], .little);
-                const ours = f.opts.shm and std.mem.eql(u8, req[8..][0..n], "MIT-SHM");
+                const name = req[8..][0..n];
+                const ours = f.opts.shm and std.mem.eql(u8, name, "MIT-SHM");
                 if (ours and f.opts.shm_query_fails == .extension) return f.writeError(2, seq16, 0);
                 out[8] = @intFromBool(ours);
                 if (ours) out[9..12].* = .{ f.opts.shm_announced[0], f.opts.shm_announced[1], shm_first_error };
+                for ([_]struct { []const u8, bool, [3]u8 }{
+                    .{ "XKEYBOARD", f.opts.xkb, .{ xkb_major, xkb_first_event, 137 } },
+                    .{ "XInputExtension", f.opts.xi, .{ xi_major, 66, 129 } },
+                    .{ "RENDER", f.opts.render, .{ render_major, 0, render_first_error } },
+                }) |e| if (e[1] and std.mem.eql(u8, name, e[0])) {
+                    out[8] = 1;
+                    out[9..12].* = e[2];
+                };
                 f.write(&out);
+            },
+            xkb_major => switch (req[1]) {
+                xkb.op.use_extension => {
+                    out[1] = 1;
+                    std.mem.writeInt(u16, out[8..10], 1, .little);
+                    f.write(&out);
+                },
+                xkb.op.per_client_flags => {
+                    out[8] = 1; // supported
+                    out[12] = @intFromBool(f.opts.detectable);
+                    f.write(&out);
+                },
+                xkb.op.get_controls => {
+                    var b: [92]u8 = undefined;
+                    f.write(xkb.testControls(&b, seq16, f.opts.repeat_delay, f.opts.repeat_interval, &.{ xkb.test_keys.shift, xkb.test_keys.control }));
+                },
+                xkb.op.get_map => {
+                    if (f.maps < f.opts.maps_refused) {
+                        f.maps += 1;
+                        var e: [32]u8 = @splat(0);
+                        e[1] = 17; // BadImplementation
+                        std.mem.writeInt(u16, e[2..4], seq16, .little);
+                        std.mem.writeInt(u16, e[8..10], xkb.op.get_map, .little);
+                        e[10] = xkb_major;
+                        return f.write(&e);
+                    }
+                    var b: [4096]u8 = undefined;
+                    const map = xkb.testMap(&b, seq16);
+                    if (f.maps >= f.opts.maps_broken_from) b[15] = 3; // nTypes under totalTypes
+                    f.maps += 1;
+                    f.write(map);
+                },
+                else => {},
+            },
+            xi_major => switch (req[1]) {
+                xinput.op.query_version => {
+                    std.mem.writeInt(u16, out[8..10], 2, .little);
+                    std.mem.writeInt(u16, out[10..12], f.opts.xi_minor, .little);
+                    f.write(&out);
+                },
+                xinput.op.query_device => {
+                    var b: [1024]u8 = undefined;
+                    f.write(xinput.testDevices(&b, seq16));
+                },
+                else => {},
+            },
+            render_major => switch (req[1]) {
+                cursor.op.query_version => {
+                    std.mem.writeInt(u32, out[12..16], f.opts.render_minor, .little);
+                    f.write(&out);
+                },
+                cursor.op.query_pict_formats => {
+                    var b: [256]u8 = undefined;
+                    f.write(cursor.testFormats(&b, seq16, f.opts.argb));
+                },
+                cursor.op.create_cursor => if (f.opts.cursor_fails) {
+                    var e: [32]u8 = @splat(0);
+                    e[1] = render_first_error + 1; // BadPicture
+                    std.mem.writeInt(u16, e[2..4], seq16, .little);
+                    std.mem.writeInt(u16, e[8..10], cursor.op.create_cursor, .little);
+                    e[10] = render_major;
+                    f.write(&e);
+                },
+                else => {},
             },
             shm_major => switch (req[1]) {
                 0 => { // QueryVersion

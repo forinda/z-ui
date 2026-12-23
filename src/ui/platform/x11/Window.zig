@@ -24,18 +24,44 @@
 //! (`canDraw`), and while the server may still read shared memory (a
 //! ShmPutImage's completion not in) nothing draws into it.
 //!
+//! Input (#790): keys as core KeyPress and KeyRelease, named and typed
+//! through the server's keymap, read with XKEYBOARD's GetMap into
+//! Wayland's `xkb.Keymap` (`xkb.zig`) and handed to Wayland's `Keyboard`
+//! (dead keys, Compose); the modifiers and group from each key's state
+//! and XKB's StateNotify; held keys repeated by zui (detectable
+//! autorepeat: the server's own repeats, presses of a key already down,
+//! are dropped) at GetControls' delay and rate; focus from FocusIn and
+//! FocusOut (`activated`). The pointer through XInput 2 (`xinput.zig`):
+//! buttons, motion, crossings and smooth scrolling of the master
+//! pointer; without XI2, core pointer events. Cursors from the Xcursor
+//! theme through RENDER (`cursor.zig`). The keymap, the controls and the
+//! device list are asked again when the server says they changed
+//! (MapNotify, NewKeyboardNotify, ControlsNotify, HierarchyChanged),
+//! their replies taken in `dispatch` by sequence number (`pending`),
+//! never waited for; one of each on its way, asked once more if it
+//! changed meanwhile. Events another client sends (SendEvent's bit) are
+//! never taken for keys, focus, the pointer or the keymap.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! input, focus (`activated`) and cursors (#790); the scale (Xft.dpi),
+//! touch, pens and gestures (#930); the scale (Xft.dpi), Xresources'
+//! cursor theme and size,
 //! maximize, fullscreen and the other window requests, zui's own frame
 //! (Motif hints), _NET_WM_SYNC_REQUEST and `activate` (#791); the
 //! clipboard (#792); popups (#793); input methods (#794); TCP displays
 //! (#928); several windows (`openWindow`, #929); `exportHandle` (portal
-//! dialogs get no parent). `wait` is Wayland's, less its keys and
-//! clipboard: one poll loop for both when they share more.
+//! dialogs get no parent). `wait` is Wayland's, less its clipboard: one
+//! poll loop for both when they share more. No keysyms without XKEYBOARD
+//! (keys come by code alone, as Wayland's without a keymap); keycodes
+//! are taken as evdev's plus 8 (Xorg's evdev and libinput drivers,
+//! Xwayland); one master pointer and keyboard; without detectable
+//! autorepeat the server's repeats come as presses; `input_time` is the
+//! latest press's, not a release's; Wayland's `Keyboard` logs (Compose)
+//! under `.wayland`; cursors made are kept until `close` or a new theme;
+//! no core cursor-font fallback without RENDER.
 //!
 //! Linux only (raw syscalls via std.os.linux).
 
@@ -52,6 +78,11 @@ const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const wall_timer = @import("../wall_timer.zig");
+const xkb = @import("xkb.zig");
+const xinput = @import("xinput.zig");
+const cursor_ = @import("cursor.zig");
+const xcursor = @import("../wayland/xcursor.zig");
+const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -97,8 +128,45 @@ owed: bool = false,
 next_frame_ms: i64 = 0,
 /// The window was destroyed: it draws no more.
 gone: bool = false,
-/// The cursor asked for; shown once input comes (#790).
+/// The cursor asked for (`setCursor`), the one set on the window (null:
+/// none yet), and those made, a shape each, kept to `close`.
 cursor: Cursor = .default,
+cursor_shown: ?Cursor = null,
+cursors: std.EnumArray(Cursor, CursorSlot) = .initFill(.untried),
+/// Where the cursor theme is (`setCursorEnv`; its strings in
+/// `cursor_env_mem`, ours); null: no themed cursors.
+cursor_env: ?xcursor.Env = null,
+cursor_env_mem: []u8 = &.{},
+/// Keymap, modifiers, repeat, dead keys and Compose.
+keys: Keyboard,
+/// Whether the window has the keyboard focus (FocusIn, no FocusOut
+/// since).
+activated: bool = false,
+/// The server's time (ms) of the latest key or button press.
+input_time: u32 = 0,
+/// Keycodes down: a press of one already down is the server's repeat.
+down: std.StaticBitSet(256) = .empty,
+/// XKEYBOARD (after UseExtension), XInputExtension (2.0 or later) and
+/// RENDER (0.5 or later) as the server has them.
+xkb_ext: ?Connection.Extension = null,
+xi: ?Connection.Extension = null,
+render: ?cursor_.Render = null,
+/// Detectable autorepeat granted (PerClientFlags): zui repeats held
+/// keys; else the server's repeats come as presses.
+detectable: bool = false,
+/// The repeat controls (GetControls), applied to each keymap.
+controls: ?xkb.Controls = null,
+/// Replies on their way, by sequence number, and those to ask again
+/// once they land.
+pending: [max_pending]Pending = undefined,
+pending_len: usize = 0,
+again: std.EnumSet(Ask) = .empty,
+/// XI2's devices (their scroll valuators) and smooth scrolling.
+devices: xinput.Devices = .{},
+scroller: xinput.Scroller = .{},
+/// The pointer's last position pushed (a motion that only scrolls
+/// pushes none).
+pointer_at: ?Event.Point = null,
 /// The app's limits (WM_NORMAL_HINTS), and the size `setSize` asked
 /// before the window mapped (0: none).
 limits: WindowFrame.Limits = .{},
@@ -154,6 +222,13 @@ pub const frame_ms = 16;
 /// Part of a buffer, in pixels.
 pub const Area = present_.Area;
 
+/// What the window asks the server after startup, its reply taken in
+/// `dispatch`.
+const Ask = enum { flags, controls, map, devices, formats };
+const Pending = struct { seq: u64, ask: Ask };
+const max_pending = @typeInfo(Ask).@"enum".field_names.len;
+const CursorSlot = union(enum) { untried, missing, xid: u32 };
+
 /// A buffer to draw the next frame into: ARGB8888, one u32 a pixel,
 /// rows `stride` pixels apart.
 pub const Buffer = struct {
@@ -195,6 +270,14 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
     const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
     var w = try open(gpa, conn, title);
     errdefer w.close();
+    try w.setCursorEnv(.{
+        .theme = env.get("XCURSOR_THEME"),
+        .size = env.get("XCURSOR_SIZE"),
+        .path = env.get("XCURSOR_PATH"),
+        .home = env.get("HOME"),
+        .xdg_data_home = env.get("XDG_DATA_HOME"),
+        .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
+    });
     w.zone_env = .init(gpa);
     for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
@@ -202,14 +285,22 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
 
 /// Creates a window on `conn` (which it takes: closed by `close`, or
 /// here on error), unmapped until the first `present`. Waits (within
-/// `Connection.setup_timeout_ms`) for the atoms and MIT-SHM's version.
+/// `Connection.setup_timeout_ms`) for the extensions, the atoms and the
+/// extensions' versions; the keymap, the repeat controls, the devices
+/// and the cursor formats come later (`dispatch`). Without XKEYBOARD,
+/// XInput 2 or RENDER it opens all the same (logged at info).
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
     const s = conn.setup.screen;
-    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth };
+    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa) };
     errdefer w.conn.close();
+    errdefer w.keys.deinit();
     const deadline = Connection.now() + Connection.setup_timeout_ms;
+    const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER" }, deadline);
     w.atoms = try atom_names.intern(&w.conn, deadline);
-    w.shm = try present_.Shm.query(&w.conn, deadline);
+    w.shm = try present_.Shm.query(&w.conn, exts[0], deadline);
+    try w.versions(exts[1..4].*, deadline);
+    // Held keys repeat once the server grants detectable autorepeat.
+    w.keys.repeatInfo(0, w.keys.delay);
     const names = w.atoms;
     w.scratch = try gpa.alloc(u8, w.conn.maxRequest());
     errdefer gpa.free(w.scratch);
@@ -230,7 +321,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     cw.values(&.{
         .{ 0x1, 0 }, // background-pixmap None: nothing cleared before a frame
         .{ 0x10, 1 }, // bit-gravity NorthWest: a resize keeps what's there
-        .{ 0x800, ExposureMask | StructureNotifyMask },
+        .{ 0x800, ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | @as(u32, if (w.xi == null) core_pointer else 0) },
     }, false);
     _ = try wc.send(try cw.finish(wc.setup.maximum_request_length), &.{});
     var gc = wire.Writer.begin(&buf, 55, 0); // CreateGC
@@ -251,6 +342,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     }
     try w.normalHints();
     try w.setTitle(title);
+    try w.selectInput();
     w.pushSize();
     // What came while waiting at startup.
     _ = try w.drain(Connection.max_queued);
@@ -258,7 +350,151 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     return w;
 }
 
+/// Asks each extension's versions (UseExtension for XKEYBOARD), one
+/// round trip for all; each an info log and null when the server lacks
+/// it, refuses it, or has one too old.
+fn versions(w: *Window, exts: [3]?Connection.Extension, deadline: i64) Error!void {
+    const c = &w.conn;
+    var seqs: [3]u64 = @splat(0);
+    var b8: [8]u8 = undefined;
+    var b12: [12]u8 = undefined;
+    if (exts[0]) |e| seqs[0] = try c.send(xkb.useExtension(&b8, e.major), &.{});
+    if (exts[1]) |e| seqs[1] = try c.send(xinput.queryVersion(&b8, e.major), &.{});
+    if (exts[2]) |e| seqs[2] = try c.send(cursor_.Render.queryVersion(&b12, e.major), &.{});
+    if (exts[0] == null) log.info("the X server has no XKEYBOARD: keys come without names or text", .{});
+    if (exts[1] == null) log.info("the X server has no XInputExtension: core pointer events, no smooth scrolling", .{});
+    if (exts[2] == null) log.info("the X server has no RENDER: the window manager's cursor stays", .{});
+    for (exts, seqs, 0..) |ext, seq, i| {
+        const e = ext orelse continue;
+        const r = c.awaitReply(seq, deadline) catch |err| switch (err) {
+            error.RequestFailed => {
+                log.info("the X server refused extension {d}'s version (error {d})", .{ e.major, c.last_error });
+                continue;
+            },
+            else => |x| return x,
+        };
+        switch (i) {
+            0 => if (r[1] != 0 and e.first_event >= 64 and e.first_event <= 127) {
+                w.xkb_ext = e;
+            } else log.info("the X server's XKEYBOARD won't speak 1.0: keys come without names or text", .{}),
+            1 => if (xinput.versionOf(r)) |v| if (v[0] >= 2) {
+                w.xi = e;
+            } else log.info("the X server's XInput is {d}.{d}, before XI2: core pointer events", .{ v[0], v[1] }),
+            else => w.render = cursor_.Render.ofVersion(e, r),
+        }
+    }
+}
+
+/// Selects the extensions' events and asks what comes after startup:
+/// detectable autorepeat, the repeat controls, the keymap, the devices,
+/// the cursor formats.
+fn selectInput(w: *Window) Error!void {
+    const c = &w.conn;
+    if (w.xkb_ext) |x| {
+        try w.ask(.flags);
+        var b: [32]u8 = undefined;
+        _ = try c.send(xkb.selectEvents(&b, x.major), &.{});
+        try w.ask(.controls);
+        try w.ask(.map);
+    }
+    if (w.xi) |x| {
+        var b: [20]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, w.window), &.{});
+        _ = try c.send(xinput.selectRoot(&b, x.major, w.root), &.{});
+        try w.ask(.devices);
+    }
+    if (w.render != null) try w.ask(.formats);
+}
+
+/// Sends `a`'s request, unless one is on its way: then it's asked again
+/// once that one lands.
+fn ask(w: *Window, a: Ask) Error!void {
+    for (w.pending[0..w.pending_len]) |q| if (q.ask == a) {
+        w.again.insert(a);
+        return;
+    };
+    var buf: [28]u8 = undefined;
+    const req = switch (a) {
+        .flags => xkb.perClientFlags(&buf, w.xkb_ext.?.major),
+        .controls => xkb.getControls(buf[0..8], w.xkb_ext.?.major),
+        .map => xkb.getMap(&buf, w.xkb_ext.?.major),
+        .devices => xinput.queryDevice(buf[0..8], w.xi.?.major),
+        .formats => cursor_.Render.queryFormats(buf[0..4], w.render.?.major),
+    };
+    const seq = try w.conn.send(req, &.{});
+    w.pending[w.pending_len] = .{ .seq = seq, .ask = a };
+    w.pending_len += 1;
+}
+
+/// The ask `seq` answers, taken off `pending`.
+fn answered(w: *Window, seq: u64) ?Ask {
+    for (w.pending[0..w.pending_len], 0..) |q, i| if (q.seq == seq) {
+        w.pending[i] = w.pending[w.pending_len - 1];
+        w.pending_len -= 1;
+        return q.ask;
+    };
+    return null;
+}
+
+/// Takes the reply (or error: `bytes` null) to `a`, then asks again if
+/// it changed meanwhile.
+fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
+    if (bytes) |b| switch (a) {
+        .flags => {
+            w.detectable = xkb.detectable(b);
+            if (!w.detectable) log.info("the X server won't detect autorepeat: its own repeats come as presses", .{});
+            w.applyRepeat();
+        },
+        .controls => {
+            w.controls = xkb.parseControls(b) catch {
+                log.info("the X server's keyboard controls didn't read: repeat as before", .{});
+                return w.askAgain(a);
+            };
+            w.applyRepeat();
+        },
+        .map => {
+            if (xkb.parseMap(w.gpa, b)) |km| {
+                var m = km;
+                if (w.controls) |*ctl| xkb.applyRepeats(&m, ctl);
+                w.keys.useKeymap(m);
+            } else |e| log.warn("the X server's keymap didn't read ({t}): {s}", .{ e, if (w.keys.keymap == null) "keys come without names or text" else "keeping the last one" });
+        },
+        .devices => {
+            w.devices = xinput.parseDevices(b) catch blk: {
+                log.info("the X server's input devices didn't read: no smooth scrolling", .{});
+                break :blk .{};
+            };
+            w.scroller.reset();
+        },
+        .formats => {
+            w.render.?.takeFormats(b);
+            try w.applyCursor();
+        },
+    } else log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
+    try w.askAgain(a);
+}
+
+fn askAgain(w: *Window, a: Ask) Error!void {
+    if (!w.again.contains(a)) return;
+    w.again.remove(a);
+    try w.ask(a);
+}
+
+/// The keyboard's repeat as the server says: its controls' delay and rate
+/// (and per-key bits) when it detects autorepeat, else none (its own).
+fn applyRepeat(w: *Window) void {
+    const ctl = w.controls orelse return w.keys.repeatInfo(if (w.detectable) 25 else 0, w.keys.delay);
+    w.keys.repeatInfo(if (w.detectable) ctl.rate() else 0, ctl.delay);
+    if (w.keys.keymap) |*km| xkb.applyRepeats(km, &ctl);
+}
+
 /// The X event masks a window selects (X protocol § Events).
+const KeyPressMask = 1 << 0;
+const KeyReleaseMask = 1 << 1;
+const FocusChangeMask = 1 << 21;
+/// Buttons, crossings and motion: selected only without XI2 (whose
+/// events take their place).
+const core_pointer = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6;
 const ExposureMask = 1 << 15;
 const StructureNotifyMask = 1 << 17;
 const SubstructureNotifyMask = 1 << 19;
@@ -269,6 +505,8 @@ pub fn close(w: *Window) void {
     if (!w.gone) w.destroy() catch {};
     w.memory.free();
     w.gpa.free(w.scratch);
+    w.gpa.free(w.cursor_env_mem);
+    w.keys.deinit();
     if (w.zone_env) |*m| m.deinit();
     w.wall.deinit();
     w.conn.close();
@@ -284,6 +522,20 @@ fn destroy(w: *Window) Error!void {
     var dw = wire.Writer.begin(&buf, 4, 0); // DestroyWindow
     dw.card32(w.window);
     _ = try wc.send(try dw.finish(wc.setup.maximum_request_length), &.{});
+    try w.freeCursors();
+}
+
+/// FreeCursor for each cursor made; their slots tried anew.
+fn freeCursors(w: *Window) Error!void {
+    for (&w.cursors.values) |*slot| {
+        if (slot.* == .xid) {
+            var buf: [8]u8 = undefined;
+            var fc = wire.Writer.begin(&buf, 95, 0); // FreeCursor
+            fc.card32(slot.xid);
+            _ = try w.conn.send(try fc.finish(w.conn.setup.maximum_request_length), &.{});
+        }
+        slot.* = .untried;
+    }
 }
 
 /// Replaces property `property` of the window with `data` of `type` in
@@ -391,11 +643,64 @@ fn normalHints(w: *Window) Error!void {
     try w.changeProperty(p.wm_normal_hints, p.wm_size_hints, 32, std.mem.sliceAsBytes(&h));
 }
 
-/// Keeps the cursor asked for.
-// ponytail: shown with input (#790: cursors through RENDER or the
-// cursor font); until then the window manager's.
+/// Shows `c` over the window: the theme's image (`setCursorEnv`) made a
+/// cursor through RENDER, once per shape; with no image for it (or no
+/// RENDER) the window manager's.
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
     w.cursor = c;
+    try w.applyCursor();
+}
+
+/// Says where the cursor theme is (`openFromEnv` passes the
+/// environment's); the strings are copied, the cursors made before freed.
+pub fn setCursorEnv(w: *Window, env: xcursor.Env) Error!void {
+    const copy = try xcursor.dupeEnv(w.gpa, env);
+    w.gpa.free(w.cursor_env_mem);
+    w.cursor_env_mem = copy.mem;
+    w.cursor_env = copy.env;
+    try w.freeCursors();
+    w.cursor_shown = null;
+    try w.applyCursor();
+}
+
+/// Says which environment variables pick the Compose file, as Wayland's
+/// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
+/// must outlive the window.
+pub fn setComposeEnv(w: *Window, env: @import("../wayland/compose.zig").Env) void {
+    w.keys.compose_env = env;
+}
+
+/// Sets the wanted cursor on the window once RENDER's formats are in;
+/// an image the out buffer has no room for now waits for the next call.
+fn applyCursor(w: *Window) Error!void {
+    if (w.cursor_shown == w.cursor or w.gone) return;
+    const r = if (w.render) |*x| x else return;
+    if (!r.ready()) return;
+    const slot = w.cursors.getPtr(w.cursor);
+    if (slot.* == .untried) {
+        // A cursor is cosmetic: failing to load one keeps the window
+        // manager's, it never stops the window.
+        const env = w.cursor_env orelse return;
+        var loaded = (xcursor.load(w.gpa, env, w.cursor, xcursor.size(env)) catch null) orelse {
+            log.info("no themed cursor for {t}: the window manager's stays", .{w.cursor});
+            slot.* = .missing;
+            return w.defineCursor(0);
+        };
+        defer loaded.deinit(w.gpa);
+        if (!w.conn.fits(loaded.pixels.len + 256)) return;
+        slot.* = if (try r.make(&w.conn, w.scratch, w.root, &loaded)) |id| .{ .xid = id } else .missing;
+    }
+    try w.defineCursor(if (slot.* == .xid) slot.xid else 0);
+}
+
+/// ChangeWindowAttributes' cursor: `xid`, or 0 for the parent's.
+fn defineCursor(w: *Window, xid: u32) Error!void {
+    var buf: [16]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 2, 0); // ChangeWindowAttributes
+    r.card32(w.window);
+    r.values(&.{.{ 0x4000, xid }}, false);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+    w.cursor_shown = w.cursor;
 }
 
 /// Puts `e` in the window's queue as if the server had sent it.
@@ -537,6 +842,10 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         const soon: i32 = @intCast(@min(left, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     }
+    if (w.keys.timeout(t)) |ms| {
+        const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    }
     // Messages read last turn and not handled yet: no waiting.
     if (w.conn.ready()) timeout = 0;
     while (true) {
@@ -557,7 +866,8 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     }
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
-    return readable or woken;
+    const repeated = w.keys.tick(&w.events, Connection.now());
+    return readable or woken or repeated;
 }
 
 /// Reads what the server sent, without blocking, and handles it: at
@@ -578,9 +888,11 @@ fn drain(w: *Window, most: usize) Error!usize {
     while (n < most) : (n += 1) {
         const m = try w.conn.next() orelse break;
         switch (m.kind) {
-            .event => if (m.bytes.len == 32) try w.handleEvent(m.bytes[0..32]),
-            .err => try w.handleError(m.bytes),
-            .reply => {}, // nothing waits for one after startup
+            .event => if (m.bytes[0] == wire.generic_event) {
+                try w.handleGeneric(m.bytes);
+            } else if (m.bytes.len == 32) try w.handleEvent(m.bytes[0..32]),
+            .err => try w.handleError(m.bytes, m.seq),
+            .reply => if (w.answered(m.seq)) |a| try w.take(a, m.bytes),
         }
     }
     return n;
@@ -610,6 +922,9 @@ fn card16(b: *const [32]u8, at: usize) u16 {
 
 fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
     if (w.shm) |*s| if (s.event(b)) return;
+    // XKB's events from the server only (another client's has the top
+    // bit, and so no extension's number).
+    if (w.xkb_ext) |x| if (b[0] == x.first_event) return w.xkbEvent(b);
     // The window's own structure only from the server (another client's
     // SendEvent sets the top bit); ClientMessages are always sent ones.
     switch (b[0]) {
@@ -631,6 +946,134 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (what == w.atoms.wm_delete_window) w.push(.close);
             if (what == w.atoms.net_wm_ping) try w.pong(b);
         },
+        2, 3 => if (card32(b, 12) == w.window) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
+        // FocusIn, FocusOut: a child's, or the pointer's window's under
+        // PointerRoot focus (NotifyPointer), isn't the window's.
+        9, 10 => if (card32(b, 4) == w.window and b[1] != notify_inferior and b[1] != notify_pointer) w.focus(b[0] == 9),
+        4, 5, 6, 7, 8 => if (w.xi == null and card32(b, 12) == w.window) w.corePointer(b),
+        else => {},
+    }
+}
+
+/// A crossing or focus change's detail for a child window's, and a focus
+/// change's for the window the pointer is in while focus follows it.
+const notify_inferior = 2;
+const notify_pointer = 5;
+
+/// A key from the server: the modifiers and group its state says, then
+/// the key through the keymap. A press of a key already down is the
+/// server's repeat, dropped while zui repeats; keycodes under 8 aren't
+/// keys.
+fn keyEvent(w: *Window, b: *const [32]u8, pressed: bool) void {
+    const code = b[1];
+    if (code < 8) return;
+    const state = card16(b, 28);
+    w.keys.modifiers(state & 0xff, 0, 0, (state >> 13) & 3);
+    if (pressed) {
+        w.input_time = card32(b, 4);
+        if (w.down.isSet(code) and w.detectable) return;
+        w.down.set(code);
+    } else w.down.unset(code);
+    w.pushSize();
+    w.keys.key(&w.events, code - 8, pressed, Connection.now());
+}
+
+/// The keyboard focus coming or going: an enter or leave when it changes.
+fn focus(w: *Window, in: bool) void {
+    if (in == w.activated) return;
+    w.activated = in;
+    w.pushSize();
+    if (in) w.keys.enter(&w.events) else {
+        w.keys.leave(&w.events);
+        w.down = .empty;
+    }
+}
+
+/// XKB's events: the keymap or controls asked again, the modifiers and
+/// group taken.
+fn xkbEvent(w: *Window, b: *const [32]u8) Error!void {
+    switch (@as(xkb.Kind, @fromBackingInt(@intCast(b[1])))) {
+        .new_keyboard, .map => try w.ask(.map),
+        .controls => try w.ask(.controls),
+        .state => {
+            const st = xkb.stateOf(b);
+            w.keys.modifiers(st.mods, 0, 0, st.group);
+        },
+        _ => {},
+    }
+}
+
+/// A button, motion or crossing without XI2 (core events: X protocol
+/// § Events, ButtonPress).
+fn corePointer(w: *Window, b: *const [32]u8) void {
+    const x: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 24))));
+    const y: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 26))));
+    const mods = w.keys.modsOf(@truncate(card16(b, 28)));
+    switch (b[0]) {
+        4, 5 => w.button(b[1], b[0] == 4, x, y, card32(b, 4), mods),
+        6 => w.motion(x, y),
+        7 => if (b[1] != notify_inferior) w.enter(x, y),
+        else => if (b[1] != notify_inferior) w.leave(),
+    }
+}
+
+fn button(w: *Window, detail: u32, pressed: bool, x: f32, y: f32, time: u32, mods: @import("../key.zig").Mods) void {
+    switch (xinput.press(detail)) {
+        .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
+        .button => |which| {
+            if (pressed) w.input_time = time;
+            w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = x, .y = y, .time = time, .mods = mods } });
+        },
+    }
+}
+
+fn motion(w: *Window, x: f32, y: f32) void {
+    const at: Event.Point = .{ .x = x, .y = y };
+    if (w.pointer_at != null and std.meta.eql(w.pointer_at.?, at)) return;
+    w.pointer_at = at;
+    w.push(.{ .pointer_motion = at });
+}
+
+fn enter(w: *Window, x: f32, y: f32) void {
+    w.scroller.reset();
+    w.pointer_at = .{ .x = x, .y = y };
+    w.push(.{ .pointer_enter = .{ .x = x, .y = y } });
+}
+
+fn leave(w: *Window) void {
+    w.pointer_at = null;
+    w.push(.pointer_leave);
+}
+
+/// An XI2 event (a GenericEvent of XInputExtension's, from the server):
+/// the master pointer's buttons, motion with smooth scrolling, crossings;
+/// a device change or a new hierarchy asks the devices again.
+fn handleGeneric(w: *Window, b: []const u8) Error!void {
+    const x = w.xi orelse return;
+    if (b.len < 32 or b[1] != x.major) return;
+    switch (xinput.evtypeOf(b) orelse return) {
+        xinput.ev.button_press, xinput.ev.button_release, xinput.ev.motion => {
+            const d = xinput.deviceEvent(b) orelse return;
+            if (d.event != w.window) return;
+            if (d.evtype == xinput.ev.motion) {
+                w.motion(d.x, d.y);
+                if (w.scroller.scroll(w.devices.find(d.sourceid), &d)) |sc| w.push(.{ .scroll = sc });
+                return;
+            }
+            // Wheels the server also sends as scroll valuators.
+            if (d.flags & xinput.pointer_emulated != 0) return;
+            w.button(d.detail, d.evtype == xinput.ev.button_press, d.x, d.y, d.time, w.keys.modsOf(d.mods));
+        },
+        xinput.ev.enter, xinput.ev.leave => {
+            const c = xinput.crossingEvent(b) orelse return;
+            if (c.event != w.window or c.detail == notify_inferior) return;
+            if (c.evtype == xinput.ev.enter) w.enter(c.x, c.y) else w.leave();
+        },
+        xinput.ev.device_changed => {
+            w.scroller.reset();
+            if (b[20] == 2) try w.ask(.devices); // XIDeviceChange: its classes changed
+        },
+        xinput.ev.hierarchy => try w.ask(.devices),
         else => {},
     }
 }
@@ -649,7 +1092,13 @@ fn pong(w: *Window, b: *const [32]u8) Error!void {
     _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
 }
 
-fn handleError(w: *Window, b: []const u8) Error!void {
+fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
+    if (w.answered(seq)) |a| return w.take(a, null);
+    if (w.render) |*r| if (r.failed(b)) {
+        // Cursors made may not be: the window manager's again.
+        if (!w.gone) try w.defineCursor(0);
+        return;
+    };
     if (w.shm) |*s| {
         const was = s.broken;
         if (s.failed(b)) {
@@ -673,7 +1122,19 @@ const Fake = test_server.Fake;
 /// A window on the fake server (test-only).
 fn openOn(f: *Fake) !Window {
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
-    return open(testing.allocator, c, "Hello");
+    var w = try open(testing.allocator, c, "Hello");
+    errdefer w.close();
+    try settle(&w);
+    return w;
+}
+
+/// Waits for the replies the window asked for after startup.
+fn settle(w: *Window) !void {
+    for (0..200) |_| {
+        if (w.pending_len == 0) return;
+        _ = try w.wait(10);
+    }
+    return error.Timeout;
 }
 
 /// The string data of a ChangeProperty request.
@@ -708,7 +1169,7 @@ test "x11: open creates the window with ICCCM and EWMH properties, and maps it o
     try testing.expectEqual(w.window, cw.card32(4));
     try testing.expectEqual(0x100, cw.card32(8)); // the root
     try testing.expectEqual(0x811, cw.card32(28)); // back-pixmap, bit gravity, event mask
-    try testing.expectEqual(ExposureMask | StructureNotifyMask, cw.card32(40));
+    try testing.expectEqual(ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask, cw.card32(40));
     try testing.expectEqual(0, f.count(8, null)); // not mapped
     try testing.expectEqualStrings("Hello", propertyData(f, p.wm_name, &pb));
     try testing.expectEqualStrings("Hello", propertyData(f, f.atom("_NET_WM_NAME"), &pb));
@@ -1302,4 +1763,615 @@ test "x11: openFromEnv reaches the server in its socket dir with the host's cook
     try testing.expectEqualStrings("0123456789abcdef", f.cookie());
     try testing.expectEqualStrings("UTC", w.zoneEnv().?.get("TZ").?);
     try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
+}
+
+/// A core KeyPress or KeyRelease for `w` (test-only).
+fn keyEvent_(w: *const Window, pressed: bool, keycode: u8, state: u16, time: u32) [32]u8 {
+    var b = ev(if (pressed) 2 else 3, &.{ .{ 4, time }, .{ 12, w.window } });
+    b[1] = keycode;
+    std.mem.writeInt(u16, b[28..30], state, .little);
+    return b;
+}
+
+/// Sends `bytes`, then waits until the window has taken `n` events
+/// (test-only).
+fn sendWait(f: *Fake, w: *Window, bytes: []const u8) !void {
+    f.send(bytes);
+    _ = try w.wait(1000);
+}
+
+/// The events the window has, in a list (test-only).
+fn takeAll(w: *Window, buf: []Event) []Event {
+    var n: usize = 0;
+    while (w.nextEvent()) |e| {
+        if (e == .resize) continue;
+        if (n < buf.len) buf[n] = e;
+        n += 1;
+    }
+    return buf[0..@min(n, buf.len)];
+}
+
+/// The text typed among `events`, joined (test-only).
+fn typedText(events: []const Event, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (events) |e| if (e == .text) {
+        @memcpy(buf[n..][0..e.text.len], e.text.bytes[0..e.text.len]);
+        n += e.text.len;
+    };
+    return buf[0..n];
+}
+
+const tk = xkb.test_keys;
+
+test "x11: open asks XKB, XI2 and RENDER, the keymap and devices after startup, never waiting" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try f.waitSeq(w.conn.sent);
+    for ([_][2]u8{
+        .{ test_server.xkb_major, xkb.op.use_extension },
+        .{ test_server.xkb_major, xkb.op.per_client_flags },
+        .{ test_server.xkb_major, xkb.op.select_events },
+        .{ test_server.xkb_major, xkb.op.get_controls },
+        .{ test_server.xkb_major, xkb.op.get_map },
+        .{ test_server.xi_major, xinput.op.query_version },
+        .{ test_server.xi_major, xinput.op.query_device },
+        .{ test_server.render_major, cursor_.op.query_version },
+        .{ test_server.render_major, cursor_.op.query_pict_formats },
+    }) |r| try testing.expectEqual(1, f.count(r[0], r[1]));
+    try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.select_events)); // the window and the root
+    try testing.expect(w.keys.keymap != null);
+    try testing.expect(w.detectable);
+    try testing.expectEqual(0x31, w.render.?.format);
+    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(400, w.keys.delay);
+    try testing.expectEqual(25, w.keys.rate);
+}
+
+test "x11: keys: named and typed by the server's keymap, Shift and the group from the state; synthetic and keycodes under 8 dropped" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var evs: [32]Event = undefined;
+    var tb: [64]u8 = undefined;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 1, 12)); // Shift
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 1, 13));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.q, 1 << 13, 14)); // the second group
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.q, 1 << 13, 15));
+    var fake_key = keyEvent_(&w, true, tk.e, 0, 16);
+    fake_key[0] |= 0x80; // another client's
+    try sendWait(f, &w, &fake_key);
+    try sendWait(f, &w, &keyEvent_(&w, true, 3, 0, 17));
+    const got = takeAll(&w, &evs);
+    try testing.expectEqualStrings("aAй", typedText(got, &tb));
+    try testing.expectEqual(@import("../key.zig").Key.a, got[0].key.sym);
+    try testing.expectEqual(tk.a - 8, got[0].key.code);
+    try testing.expectEqual(14, w.input_time);
+    var keys_seen: usize = 0;
+    for (got) |e| keys_seen += @intFromBool(e == .key);
+    try testing.expectEqual(6, keys_seen);
+}
+
+test "x11: a held key repeats at the server's rate; the server's own repeats dropped; without detectable autorepeat they pass" {
+    {
+        const f = try Fake.start(.{ .shm = false, .repeat_delay = 30, .repeat_interval = 10 });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 2)); // the server's repeat
+        const t0 = Connection.now();
+        var repeats: usize = 0;
+        var presses: usize = 0;
+        while (repeats < 2 and Connection.now() - t0 < 2000) {
+            _ = try w.wait(100);
+            while (w.nextEvent()) |e| if (e == .key) {
+                if (e.key.repeat) repeats += 1 else presses += 1;
+            };
+        }
+        try testing.expectEqual(2, repeats);
+        try testing.expectEqual(1, presses);
+        try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 3));
+        try testing.expectEqual(null, w.keys.timeout(Connection.now()));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .detectable = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 2));
+        var evs: [8]Event = undefined;
+        var tb: [8]u8 = undefined;
+        try testing.expectEqualStrings("aa", typedText(takeAll(&w, &evs), &tb));
+        try testing.expectEqual(null, w.keys.timeout(Connection.now()));
+    }
+}
+
+/// An XKB event of `kind` (test-only).
+fn xkbEvent_(kind: u8, mods: u8, group: u8) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = test_server.xkb_first_event;
+    b[1] = kind;
+    b[9] = mods;
+    b[13] = group;
+    return b;
+}
+
+test "x11: XKB's StateNotify sets the modifiers and group; another client's is ignored" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fake_state = xkbEvent_(2, 1, 1);
+    fake_state[0] |= 0x80;
+    try sendWait(f, &w, &fake_state);
+    try testing.expect(!w.keys.currentMods().shift);
+    try sendWait(f, &w, &xkbEvent_(2, 4, 1)); // Control, the second group
+    try testing.expect(w.keys.currentMods().ctrl);
+    try testing.expectEqual(1, w.keys.group);
+}
+
+/// A FocusIn or FocusOut (test-only).
+fn focusEvent_(w: *const Window, in: bool, detail: u8) [32]u8 {
+    var b = ev(if (in) 9 else 10, &.{.{ 4, w.window }});
+    b[1] = detail;
+    return b;
+}
+
+test "x11: focus: FocusIn and FocusOut once each; a child's, or another client's, changes nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var evs: [8]Event = undefined;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try testing.expect(w.activated);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+    try sendWait(f, &w, &focusEvent_(&w, false, notify_inferior));
+    try sendWait(f, &w, &focusEvent_(&w, false, notify_pointer));
+    try testing.expect(w.activated);
+    var other = focusEvent_(&w, false, 3);
+    other[0] |= 0x80;
+    try sendWait(f, &w, &other);
+    try testing.expect(w.activated);
+    try sendWait(f, &w, &focusEvent_(&w, false, 3));
+    try testing.expect(!w.activated);
+    try testing.expect(!w.down.isSet(tk.a)); // pressed again after: a press, not a repeat
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(Event.keyboard_enter, got[0]);
+    try testing.expectEqual(Event.keyboard_leave, got[got.len - 1]);
+    var focus_events: usize = 0;
+    for (got) |e| focus_events += @intFromBool(e == .keyboard_enter or e == .keyboard_leave);
+    try testing.expectEqual(2, focus_events);
+}
+
+test "x11: the keymap asked again when it changes: one on its way, asked once more; one that doesn't read keeps the last" {
+    const f = try Fake.start(.{ .shm = false, .maps_broken_from = 1 });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const km = w.keys.keymap.?.keys.ptr;
+    // Three changes in one read: one GetMap on its way, one more after it.
+    var three: [96]u8 = undefined;
+    @memcpy(three[0..32], &xkbEvent_(1, 0, 0)); // MapNotify
+    @memcpy(three[32..64], &xkbEvent_(0, 0, 0)); // NewKeyboardNotify
+    @memcpy(three[64..96], &xkbEvent_(1, 0, 0));
+    f.send(&three);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(3, f.count(test_server.xkb_major, xkb.op.get_map)); // startup's, two more
+    try testing.expectEqual(0, w.again.count());
+    try testing.expectEqual(km, w.keys.keymap.?.keys.ptr); // the broken ones didn't replace it
+    try sendWait(f, &w, &xkbEvent_(3, 0, 0)); // ControlsNotify
+    try settle(&w);
+    try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_controls));
+    var evs: [4]Event = undefined;
+    var tb: [8]u8 = undefined;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: without XKEYBOARD the window opens, keys come by code alone" {
+    const f = try Fake.start(.{ .shm = false, .xkb = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.xkb_ext);
+    try testing.expectEqual(0, f.count(test_server.xkb_major, null));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 1, 1));
+    var evs: [4]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(Event.Key{ .code = tk.a - 8, .mods = .{ .shift = true }, .pressed = true }, got[0].key);
+    // Its events' number is no extension's then: never taken for XKB's.
+    try sendWait(f, &w, &xkbEvent_(2, 4, 1));
+    try testing.expect(!w.keys.currentMods().ctrl);
+}
+
+test "x11: Compose sequences from the Compose file, through zui.Window's setComposeEnv" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Compose", .data = "<Multi_key> <a> <e> : \"æ\"\n" });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/Compose", .{tmp.sub_path});
+    var sw: @import("../system_window.zig").Window = .{ .x11 = try openOn(f) };
+    defer sw.close();
+    const w = &sw.x11;
+    f.flusher = &w.conn;
+    sw.setComposeEnv(.{ .xcomposefile = path });
+    for ([_]u8{ tk.compose, tk.a, tk.e }) |c| {
+        try sendWait(f, w, &keyEvent_(w, true, c, 0, 1));
+        try sendWait(f, w, &keyEvent_(w, false, c, 0, 2));
+    }
+    var evs: [16]Event = undefined;
+    var tb: [16]u8 = undefined;
+    try testing.expectEqualStrings("æ", typedText(takeAll(w, &evs), &tb));
+}
+
+const TestPointer = xinput.TestPointer;
+
+/// An XI2 event for `w` (test-only).
+fn sendXi(f: *Fake, w: *Window, tp: TestPointer) !void {
+    var q = tp;
+    if (q.window == 0) q.window = w.window;
+    var b: [512]u8 = undefined;
+    try sendWait(f, w, xinput.testPointer(&b, test_server.xi_major, q));
+}
+
+test "x11: XI2's pointer: crossings, motion in fractions, buttons with the modifiers held; others' windows and emulated wheels passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0));
+    try sendXi(f, &w, .{ .x = 10.5, .y = 20.25 });
+    for ([_]u32{ 1, 3, 2, 8, 9 }, 0..) |b_, i| {
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = b_, .x = 10.5, .y = 20.25, .mods = 4, .time = @intCast(100 + i) });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = b_, .x = 10.5, .y = 20.25, .time = 200 });
+    }
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 4, .flags = xinput.pointer_emulated });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window + 1 });
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, notify_inferior));
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, 0));
+    var evs: [32]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(13, got.len);
+    try testing.expectEqual(Event.Point{ .x = 1, .y = 2 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 10.5, .y = 20.25 }, got[1].pointer_motion);
+    for ([_]Event.MouseButton{ .left, .right, .middle, .back, .forward }, 0..) |which, i| {
+        const down = got[2 + 2 * i].pointer_button;
+        try testing.expectEqual(which, down.button);
+        try testing.expect(down.pressed and down.mods.ctrl);
+        try testing.expectEqual(10.5, down.x);
+        try testing.expect(!got[3 + 2 * i].pointer_button.pressed);
+    }
+    try testing.expectEqual(Event.pointer_leave, got[12]);
+    try testing.expectEqual(104, w.input_time); // presses only
+}
+
+test "x11: XI2 smooth scrolling: a wheel's valuator in notches, a touchpad's in pixels; the first after entering sets the baseline" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 0, 0, 0));
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 10 }} });
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 12 }} });
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 100 }} });
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 75 }} });
+    // A device change (another device's classes): a new baseline.
+    var dc: [128]u8 = @splat(0);
+    dc[0] = wire.generic_event;
+    dc[1] = test_server.xi_major;
+    std.mem.writeInt(u16, dc[8..10], xinput.ev.device_changed, .little);
+    try sendWait(f, &w, &dc);
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 50 }} });
+    var evs: [16]Event = undefined;
+    var scrolls: [4]Event.Scroll = undefined;
+    var n: usize = 0;
+    for (takeAll(&w, &evs)) |e| if (e == .scroll) {
+        scrolls[n] = e.scroll;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = 30, .steps_y = 2, .source = .wheel }, scrolls[0]);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = -7.5, .source = .finger }, scrolls[1]);
+}
+
+test "x11: XI2 events that lie about their lengths, or come from another extension, are nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [512]u8 = undefined;
+    const good = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window, .valuators = &.{.{ 2, 1 }} });
+    var bad: [512]u8 = undefined;
+    // Masks longer than the event, the wrong major, cut short (its
+    // length field says so too).
+    for ([_]struct { at: usize, v: u8 }{ .{ .at = 48, .v = 0xff }, .{ .at = 50, .v = 0xff }, .{ .at = 1, .v = 77 }, .{ .at = 84, .v = 0xff } }) |m| {
+        @memcpy(bad[0..good.len], good);
+        bad[m.at] = m.v;
+        try sendWait(f, &w, bad[0..good.len]);
+    }
+    @memcpy(bad[0..good.len], good);
+    std.mem.writeInt(u32, bad[4..8], 0, .little);
+    try sendWait(f, &w, bad[0..32]);
+    var evs: [8]Event = undefined;
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try sendWait(f, &w, good);
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+}
+
+test "x11: a new device hierarchy asks the devices again" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var h: [64]u8 = @splat(0);
+    h[0] = wire.generic_event;
+    h[1] = test_server.xi_major;
+    std.mem.writeInt(u16, h[8..10], xinput.ev.hierarchy, .little);
+    var other = h;
+    other[0] |= 0x80;
+    try sendWait(f, &w, &other);
+    try sendWait(f, &w, &h);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.query_device));
+    try testing.expectEqual(4, w.devices.len);
+}
+
+/// A core pointer event (test-only).
+fn coreButton(w: *const Window, code: u8, detail: u8, x: i16, y: i16, state: u16) [32]u8 {
+    var b = ev(code, &.{ .{ 4, 50 }, .{ 12, w.window } });
+    b[1] = detail;
+    std.mem.writeInt(i16, b[24..26], x, .little);
+    std.mem.writeInt(i16, b[26..28], y, .little);
+    std.mem.writeInt(u16, b[28..30], state, .little);
+    return b;
+}
+
+test "x11: without XI2 the core pointer events: buttons, the wheel's buttons as notches, motion, crossings" {
+    const f = try Fake.start(.{ .shm = false, .xi_minor = 0, .xi = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const cw = f.nth(1, null, 0).?;
+    try testing.expectEqual(core_pointer, cw.card32(40) & core_pointer);
+    try sendWait(f, &w, &coreButton(&w, 7, 0, 3, 4, 0));
+    try sendWait(f, &w, &coreButton(&w, 6, 0, 5, -6, 0));
+    try sendWait(f, &w, &coreButton(&w, 4, 3, 5, 6, 1));
+    try sendWait(f, &w, &coreButton(&w, 4, 5, 5, 6, 0));
+    try sendWait(f, &w, &coreButton(&w, 5, 5, 5, 6, 0)); // a notch's release: nothing
+    try sendWait(f, &w, &coreButton(&w, 8, 0, 0, 0, 0));
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(5, got.len);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 5, .y = -6 }, got[1].pointer_motion);
+    try testing.expectEqual(Event.MouseButton.right, got[2].pointer_button.button);
+    try testing.expect(got[2].pointer_button.mods.shift);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel }, got[3].scroll);
+    try testing.expectEqual(Event.pointer_leave, got[4]);
+}
+
+test "x11: a key and a button in one read keep their order" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [512]u8 = undefined;
+    var both: [512]u8 = undefined;
+    @memcpy(both[0..32], &keyEvent_(&w, true, tk.a, 0, 1));
+    const xi = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window });
+    @memcpy(both[32..][0..xi.len], xi);
+    @memcpy(both[32 + xi.len ..][0..32], &keyEvent_(&w, false, tk.a, 0, 2));
+    try sendWait(f, &w, both[0 .. 64 + xi.len]);
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(4, got.len);
+    try testing.expect(got[0] == .key and got[0].key.pressed);
+    try testing.expect(got[1] == .text);
+    try testing.expect(got[2] == .pointer_button);
+    try testing.expect(got[3] == .key and !got[3].key.pressed);
+}
+
+test "x11: cursors from the theme through RENDER, made once a shape; none in the theme, or RENDER's refusal, the window manager's" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{.{ .size = 24, .w = 4, .h = 3, .xhot = 3, .yhot = 1, .fill = 0xff102030 }});
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setCursorEnv(.{ .theme = "t", .path = path });
+    try w.setCursor(.text);
+    try w.setCursor(.default); // not in the theme: the parent's
+    try w.setCursor(.text);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
+    const cc = f.nth(test_server.render_major, cursor_.op.create_cursor, 0).?;
+    try testing.expectEqual([2]u16{ 3, 1 }, [2]u16{ cc.card16(12), cc.card16(14) }); // the hotspot
+    try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.free_picture));
+    try testing.expectEqual(1, f.count(54, null)); // FreePixmap
+    try testing.expectEqual(1, f.count(60, null)); // FreeGC
+    const pm = f.nth(53, null, 0).?;
+    try testing.expectEqual(32, pm.bytes[1]);
+    // The default first (not in the theme), then text, default, text.
+    var cursors: [4]u32 = undefined;
+    for (&cursors, 0..) |*c, i| c.* = f.nth(2, null, @intCast(i)).?.card32(12);
+    try testing.expectEqual([4]u32{ 0, cc.card32(4), 0, cc.card32(4) }, cursors);
+    try testing.expectEqual(4, f.count(2, null));
+    // Another theme: the cursors made freed, the window's own again.
+    try w.setCursorEnv(.{ .theme = "none", .path = "/nonexistent" });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(95, null)); // FreeCursor
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11: RENDER refusing a cursor leaves the window manager's; without RENDER, or before 0.5, none is made" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{.{ .size = 24, .w = 2, .h = 2 }});
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    for ([_]test_server.Options{
+        .{ .shm = false, .cursor_fails = true },
+        .{ .shm = false, .render = false },
+        .{ .shm = false, .render_minor = 4 },
+        .{ .shm = false, .argb = false },
+    }, 0..) |o, i| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(.{ .theme = "t", .path = path });
+        try w.setCursor(.text);
+        _ = try w.wait(100);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(@as(usize, @intFromBool(i == 0)), f.count(test_server.render_major, cursor_.op.create_cursor));
+        if (i == 0) {
+            try testing.expect(w.render.?.broken);
+            try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+            try w.setCursor(.default);
+            try w.setCursor(.text);
+            try f.waitSeq(w.conn.sent);
+            try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
+        } else try testing.expectEqual(0, f.count(2, null));
+    }
+}
+
+test "x11: out of memory at any allocation: open fails cleanly, or the keymap is left out until it changes" {
+    var i: usize = 0;
+    while (i < 500) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        var w = open(failing.allocator(), c, "t") catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        defer w.close();
+        f.flusher = &w.conn;
+        try settle(&w);
+        if (!failing.has_induced_failure) break;
+        // What went missing comes back when the server says it changed.
+        failing.fail_index = std.math.maxInt(usize);
+        try sendWait(f, &w, &xkbEvent_(1, 0, 0));
+        try settle(&w);
+        try testing.expect(w.keys.keymap != null);
+    } else return error.TestUnexpectedResult;
+}
+
+/// What an app sees of a key event (test-only): headless and X11 alike.
+const Seen = struct { kind: std.meta.Tag(Event), pressed: bool = false, repeat: bool = false, sym: @import("../key.zig").Key = .unknown, text: u8 = 0 };
+
+fn seen(e: Event) ?Seen {
+    return switch (e) {
+        .key => |x| .{ .kind = .key, .pressed = x.pressed, .repeat = x.repeat, .sym = x.sym },
+        .text => |t| .{ .kind = .text, .text = t.bytes[0] },
+        else => null,
+    };
+}
+
+test "x11: a key pressed, held and let go reaches the app as on a headless window" {
+    var want: [16]Seen = undefined;
+    var n_want: usize = 0;
+    {
+        var h = try @import("../headless/Window.zig").open(testing.allocator, 4, 4, 1);
+        defer h.close();
+        h.repeat_delay = 30;
+        h.repeat_rate = 100;
+        h.pressKey(.{ .sym = .a, .code = tk.a - 8, .pressed = true }, "a");
+        var repeats: usize = 0;
+        while (repeats < 2) {
+            h.advance(10);
+            _ = try h.wait(null);
+            while (h.nextEvent()) |e| if (seen(e)) |s| {
+                want[n_want] = s;
+                n_want += 1;
+                repeats += @intFromBool(s.repeat and s.kind == .key);
+            };
+        }
+        h.releaseKey();
+        while (h.nextEvent()) |e| if (seen(e)) |s| {
+            want[n_want] = s;
+            n_want += 1;
+        };
+    }
+    var got: [16]Seen = undefined;
+    var n_got: usize = 0;
+    {
+        const f = try Fake.start(.{ .shm = false, .repeat_delay = 30, .repeat_interval = 10 });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        var repeats: usize = 0;
+        const t0 = Connection.now();
+        while (repeats < 2 and Connection.now() - t0 < 2000) {
+            _ = try w.wait(100);
+            while (w.nextEvent()) |e| if (seen(e)) |s| {
+                got[n_got] = s;
+                n_got += 1;
+                repeats += @intFromBool(s.repeat and s.kind == .key);
+            };
+        }
+        try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 2));
+        while (w.nextEvent()) |e| if (seen(e)) |s| {
+            got[n_got] = s;
+            n_got += 1;
+        };
+    }
+    try testing.expectEqualSlices(Seen, want[0..n_want], got[0..n_got]);
+}
+
+test "x11: a keymap the server refuses: keys come by code, then the next change asks again" {
+    const f = try Fake.start(.{ .shm = false, .maps_refused = 1 });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.keys.keymap);
+    try sendWait(f, &w, &xkbEvent_(1, 0, 0));
+    try settle(&w);
+    try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_map));
+    try testing.expect(w.keys.keymap != null);
 }

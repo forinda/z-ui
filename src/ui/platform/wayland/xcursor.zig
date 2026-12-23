@@ -155,6 +155,25 @@ pub const Env = struct {
     xdg_data_dirs: ?[]const u8 = null,
 };
 
+/// `env` with its strings copied into one allocation, `mem` (the
+/// caller's to free), for a window to keep.
+pub fn dupeEnv(gpa: std.mem.Allocator, env: Env) error{OutOfMemory}!struct { env: Env, mem: []u8 } {
+    const fields = .{ "theme", "size", "path", "home", "xdg_data_home", "xdg_data_dirs" };
+    var len: usize = 0;
+    inline for (fields) |name| if (@field(env, name)) |v| {
+        len += v.len;
+    };
+    const mem = try gpa.alloc(u8, len);
+    var copy: Env = .{};
+    var at: usize = 0;
+    inline for (fields) |name| if (@field(env, name)) |v| {
+        @memcpy(mem[at..][0..v.len], v);
+        @field(copy, name) = mem[at..][0..v.len];
+        at += v.len;
+    };
+    return .{ .env = copy, .mem = mem };
+}
+
 /// The cursor size `env` asks for, at scale 1: 1 to 512 pixels, else 24.
 pub fn size(env: Env) u32 {
     const s = nonEmpty(env.size) orelse return 24;
@@ -291,10 +310,11 @@ fn plain(theme: []const u8) bool {
 
 const testing = std.testing;
 
-const TestImage = struct { size: u32, w: u32, h: u32, xhot: u32 = 0, yhot: u32 = 0, fill: u32 = 0xff000000 };
+pub const TestImage = struct { size: u32, w: u32, h: u32, xhot: u32 = 0, yhot: u32 = 0, fill: u32 = 0xff000000 };
 
-/// An XCursor file holding `images`, in a buffer the caller frees.
-fn testFile(images: []const TestImage) ![]u8 {
+/// An XCursor file holding `images`, in a buffer the caller frees
+/// (test-only; X11's cursor tests too).
+pub fn testFile(images: []const TestImage) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(testing.allocator);
     const a = testing.allocator;

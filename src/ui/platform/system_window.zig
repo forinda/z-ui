@@ -12,8 +12,8 @@
 //! once, so each backend's own methods are what it sees). What apps call
 //! on their window themselves is forwarded here, to the backend that has
 //! it: `close`, `setAppId`, `setTitle`, `setSize`, `setLimits`,
-//! `request`, `activate`, `setComposeEnv` (X11 lacks the last three
-//! until #790 and #791: nothing happens). Code reaching for a backend's
+//! `request`, `activate`, `setComposeEnv` (X11 lacks `request` and
+//! `activate` until #791: nothing happens). Code reaching for a backend's
 //! own fields or methods switches on the union (`.wayland`, `.x11`).
 //!
 //! Linux only: elsewhere `zui.Window` is another type (root.zig).
@@ -314,4 +314,58 @@ test "x11: Ui.run draws on the X server through zui.Window and ends at WM_DELETE
     const shared = std.os.linux.mmap(null, 4, .{ .READ = true }, .{ .TYPE = .SHARED }, f.shm_fd, 0);
     defer _ = std.os.linux.munmap(@ptrFromInt(shared), 4);
     try testing.expectEqual(0xff336699, @as(*const u32, @ptrFromInt(shared)).*);
+}
+
+test "x11: Ui.run hears the X server's keys and focus through zui.Window" {
+    const Fake = @import("x11/test_server.zig").Fake;
+    const Connection = @import("x11/Connection.zig");
+    const Ui = @import("../core/Ui.zig");
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    f.flusher = &w.x11.conn;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        window: u32,
+        frames: u32 = 0,
+        typed: bool = false,
+        focused: bool = false,
+        unfocused_first: bool = false,
+        fn x(app: *@This(), code: u8, detail: u8, at: usize) void {
+            var b: [32]u8 = @splat(0);
+            b[0] = code;
+            b[1] = detail;
+            std.mem.writeInt(u32, b[at..][0..4], app.window, .little);
+            app.fake.send(&b);
+        }
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            app.frames += 1;
+            for (fr.events) |e| if (e == .text and e.text.len == 1 and e.text.bytes[0] == 'a') {
+                app.typed = true;
+            };
+            if (app.frames == 1) {
+                app.unfocused_first = !fr.focused;
+                app.x(9, 3, 4); // FocusIn
+                app.x(2, 38, 12); // the a key, down
+                app.x(3, 38, 12); // and up
+            } else if (app.typed and !app.focused) {
+                app.focused = fr.focused;
+                var del: [32]u8 = @splat(0);
+                del[0] = 33;
+                del[1] = 32;
+                std.mem.writeInt(u32, del[4..8], app.window, .little);
+                std.mem.writeInt(u32, del[8..12], app.fake.atom("WM_PROTOCOLS"), .little);
+                std.mem.writeInt(u32, del[12..16], app.fake.atom("WM_DELETE_WINDOW"), .little);
+                app.fake.send(&del);
+            }
+        }
+    };
+    var app: App = .{ .fake = f, .window = w.x11.window };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.typed);
+    try testing.expect(app.unfocused_first and app.focused);
 }

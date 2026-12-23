@@ -409,6 +409,8 @@ test {
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/x11/wire.zig");
     _ = @import("platform/x11/auth.zig");
+    _ = @import("platform/x11/xkb.zig");
+    _ = @import("platform/x11/xinput.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");
@@ -513,6 +515,7 @@ test {
         _ = @import("platform/x11/Connection.zig");
         _ = @import("platform/x11/atoms.zig");
         _ = @import("platform/x11/present.zig");
+        _ = @import("platform/x11/cursor.zig");
         _ = @import("platform/x11/Window.zig");
         _ = @import("platform/system_window.zig");
         _ = @import("platform/x11/test_server.zig");

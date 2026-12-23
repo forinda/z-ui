@@ -1651,23 +1651,10 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
 /// strings are copied. Images already loaded are dropped.
 pub fn setCursorEnv(self: *Window, env: xcursor.Env) error{OutOfMemory}!void {
     const w = self.root(); // one pointer, one cursor
-    const gpa = w.keys.gpa;
-    const fields = .{ "theme", "size", "path", "home", "xdg_data_home", "xdg_data_dirs" };
-    var len: usize = 0;
-    inline for (fields) |name| if (@field(env, name)) |v| {
-        len += v.len;
-    };
-    const mem = try gpa.alloc(u8, len);
-    var copy: xcursor.Env = .{};
-    var at: usize = 0;
-    inline for (fields) |name| if (@field(env, name)) |v| {
-        @memcpy(mem[at..][0..v.len], v);
-        @field(copy, name) = mem[at..][0..v.len];
-        at += v.len;
-    };
-    gpa.free(w.cursor_env_mem);
-    w.cursor_env_mem = mem;
-    w.cursor_env = copy;
+    const copy = try xcursor.dupeEnv(w.keys.gpa, env);
+    w.keys.gpa.free(w.cursor_env_mem);
+    w.cursor_env_mem = copy.mem;
+    w.cursor_env = copy.env;
     w.dropCursorImages();
     w.cursor_sent = 0;
 }
