@@ -6,7 +6,11 @@
 //! Ctrl+0 fits again, and Page Up/Down, Home and End move through it.
 //! Only the pages in view are read (`zui.media.pdf`'s `page`) and drawn,
 //! and the last `max_kept` read are kept, so a long document costs what
-//! a few pages do. `Options.find` marks every place a text shows on the
+//! a few pages do. Under `run` (`Frame.io`) they're read off the frame's
+//! thread, by a task in the document's group: a page not in yet is a
+//! blank sheet, its node busy, and the loop is woken as each comes in.
+//! Its allocator is then used from that task too: it must be safe from
+//! any thread (the app's gpa is). `Options.find` marks every place a text shows on the
 //! pages in view.
 //!
 //!     var view: zui.widgets.PdfView = .init(gpa, &doc);
@@ -18,11 +22,10 @@
 //! the width) for the app to set from its own buttons.
 //!
 //! Spec: https://developer.gnome.org/hig/patterns/containers/document-views.html
-// ponytail: pages are read on the frame's thread, as they come into view
-// (a big page holds the frame up once); text can't be selected; find
-// marks the pages in view, not the whole document, and doesn't step
-// through matches. All three need pages read off the frame's thread
-// (`Ui.wake`) and a text layout per page with each glyph's place: #741.
+// ponytail: text can't be selected (#904); find marks the pages in
+// view, not the whole document, and doesn't step through matches (#905).
+// A read that ran out of memory is tried again in the next frame built
+// for another reason.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -32,6 +35,8 @@ const Store = @import("../core/store.zig").Store;
 const pdf = @import("../media/pdf/pdf.zig");
 const Scroll = @import("../core/scroll.zig").Scroll;
 const common = @import("common.zig");
+const Waker = @import("../core/wake.zig");
+const progress = @import("progress.zig");
 
 /// A PDF view's document, the pages it read and its zoom: the app's,
 /// kept across frames.
@@ -43,16 +48,24 @@ pub const PdfView = struct {
     /// The most pages kept read.
     max_kept: usize = 16,
     kept: std.AutoHashMapUnmanaged(usize, Kept) = .empty,
+    held: std.atomic.Value(bool) = .init(false),
     /// What it was made for, when the caller tells (`zui.builder`: the
     /// media's `Media.id`): a document reloaded at the same address has
     /// another.
     source: u64 = 0,
+    /// Pages read, on whatever thread (tests).
+    pages_read: u64 = 0,
+    /// Off the frame's thread (`Frame.io`): what its reader shares with
+    /// the frames; made with the first frame given an Io.
+    shared: ?*Shared = null,
 
     const Kept = struct {
         /// Null: it couldn't be read.
         page: ?pdf.Page,
         /// The frame that last drew it.
         used: u64,
+
+        const Landed = struct { k: usize, page: ?pdf.Page };
     };
 
     pub fn init(gpa: std.mem.Allocator, doc: *pdf.Document) PdfView {
@@ -67,13 +80,156 @@ pub const PdfView = struct {
         return false;
     }
 
-    /// Frees the pages read.
+    /// Frees the pages read, once its reader stopped.
     pub fn deinit(v: *PdfView) void {
+        if (v.shared) |sh| {
+            sh.lock();
+            sh.wanted_len = 0; // the reader stops after the page it's on
+            sh.unlock();
+            // Never given up on (a cancel): the reader still holds `sh`;
+            // read under the lock, which it lets go last (`stop`).
+            while (true) {
+                sh.lock();
+                const r = sh.reading.load(.acquire);
+                sh.unlock();
+                if (!r) break;
+                sh.io.sleep(.fromMilliseconds(1), .awake) catch std.Thread.yield() catch {};
+            }
+            for (sh.landed.items) |*l| if (l.page) |*p| p.deinit();
+            sh.landed.deinit(v.gpa);
+            v.gpa.destroy(sh);
+        }
         var it = v.kept.valueIterator();
         while (it.next()) |k| if (k.page) |*p| p.deinit();
         v.kept.deinit(v.gpa);
     }
+
+    /// Tests: the reader waits before each page until `releaseReads`.
+    pub fn holdReads(v: *PdfView) void {
+        v.held.store(true, .release);
+    }
+
+    pub fn releaseReads(v: *PdfView) void {
+        v.held.store(false, .release);
+    }
 };
+
+/// What a view's reader (a task in its document's group) and its frames
+/// share, under `mutex`.
+const Shared = struct {
+    mutex: std.Io.Mutex = .init,
+    io: std.Io,
+    waker: *Waker,
+    /// The pages the last frame showed and didn't have, in order; the
+    /// reader takes the first. A page gone from view before its turn is
+    /// never read.
+    wanted: [max_wanted]usize = undefined,
+    wanted_len: usize = 0,
+    /// The page being read.
+    reading_page: ?usize = null,
+    /// Pages read, for the next frame to keep.
+    landed: std.ArrayList(PdfView.Kept.Landed) = .empty,
+    reading: std.atomic.Value(bool) = .init(false),
+
+    const max_wanted = 64;
+
+    fn lock(sh: *Shared) void {
+        sh.mutex.lockUncancelable(sh.io);
+    }
+    fn unlock(sh: *Shared) void {
+        sh.mutex.unlock(sh.io);
+    }
+};
+
+/// The reader: the wanted pages, one at a time, until none is left or
+/// memory runs out (then the next frame built asks again).
+fn reader(v: *PdfView, sh: *Shared) void {
+    var landed_any = false;
+    const waker = sh.waker;
+    while (true) {
+        while (v.held.load(.acquire)) sh.io.sleep(.fromMilliseconds(1), .awake) catch std.Thread.yield() catch {};
+        sh.lock();
+        if (sh.wanted_len == 0 or v.doc.stopping()) return stop(sh, waker, landed_any);
+        const k = sh.wanted[0];
+        std.mem.copyForwards(usize, sh.wanted[0 .. sh.wanted_len - 1], sh.wanted[1..sh.wanted_len]);
+        sh.wanted_len -= 1;
+        sh.reading_page = k;
+        // Room for it before it's read: a page read is never dropped.
+        sh.landed.ensureUnusedCapacity(v.gpa, 1) catch return stop(sh, waker, landed_any);
+        sh.unlock();
+        const page: ?pdf.Page = v.doc.page(v.gpa, k) catch |e| switch (e) {
+            error.OutOfMemory => {
+                sh.lock();
+                return stop(sh, waker, landed_any);
+            },
+            else => null,
+        };
+        sh.lock();
+        sh.landed.appendAssumeCapacity(.{ .k = k, .page = page });
+        sh.reading_page = null;
+        sh.unlock();
+        landed_any = true;
+        waker.wake(); // each as it comes
+    }
+}
+
+/// The reader stops, `sh` locked: decided under the lock a frame hands
+/// pages over under (one it doesn't see stopping starts another), and
+/// `deinit` reads `reading` under it too, so `sh` outlives the unlock.
+fn stop(sh: *Shared, waker: *Waker, landed_any: bool) void {
+    sh.reading_page = null;
+    sh.reading.store(false, .release);
+    sh.unlock();
+    waker.done(landed_any);
+}
+
+/// With `f.io`: the pages read since the last frame kept; the ones in
+/// view it lacks (`want`) handed to the reader, which starts if it isn't
+/// going. Null `f.io`: nothing (pages are read as drawn).
+fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize) error{OutOfMemory}!bool {
+    const io = f.io orelse return false;
+    const waker = f.waker orelse return false;
+    const sh = view.shared orelse blk: {
+        const sh = try view.gpa.create(Shared);
+        sh.* = .{ .io = io, .waker = waker };
+        view.shared = sh;
+        break :blk sh;
+    };
+    // Another run's Io and waker, once the last reader stopped: under the
+    // lock (taken through this frame's Io), which `stop` lets go last.
+    sh.mutex.lockUncancelable(io);
+    if (!sh.reading.load(.acquire)) {
+        sh.io = io;
+        sh.waker = waker;
+    }
+    defer sh.unlock();
+    try view.kept.ensureUnusedCapacity(view.gpa, @intCast(sh.landed.items.len));
+    for (sh.landed.items) |l| {
+        view.pages_read += 1;
+        const got = view.kept.getOrPutAssumeCapacity(l.k);
+        if (got.found_existing) if (got.value_ptr.page) |*p| p.deinit();
+        got.value_ptr.* = .{ .page = l.page, .used = f.serial };
+    }
+    sh.landed.clearRetainingCapacity();
+    sh.wanted_len = 0;
+    for (want) |k| {
+        if (sh.wanted_len == Shared.max_wanted) break;
+        if (view.kept.contains(k) or sh.reading_page == k) continue;
+        sh.wanted[sh.wanted_len] = k;
+        sh.wanted_len += 1;
+    }
+    if (sh.wanted_len == 0 or sh.reading.load(.acquire)) return true;
+    sh.reading.store(true, .release);
+    waker.begin();
+    view.doc.spawn(io, reader, .{ view, sh }) catch {
+        // No thread: read here, as without an Io.
+        sh.reading.store(false, .release);
+        waker.done(false);
+        sh.wanted_len = 0;
+        return false;
+    };
+    return true;
+}
 
 /// How a PDF view is built.
 pub const Options = struct {
@@ -93,6 +249,9 @@ pub const Result = struct {
     page: usize = 0,
     /// Places `find` shows on the pages in view.
     matches: usize = 0,
+    /// Pages in view still being read (off the frame's thread): `matches`
+    /// may grow (a find bar's `Count.searching`).
+    pending: usize = 0,
 };
 
 /// A PDF view over `rect` (pixels): `view`'s pages one under another on
@@ -156,6 +315,8 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try s.begin(f, rect);
     var result: Result = .{ .zoom = z, .page = current(view, s.y + rect.h / 2, z, gap) };
     const inner: f32 = @floatCast(@max(rect.w - 2 * gap - bar, widest * z));
+    // The pages in view, and their paper.
+    var shown: std.ArrayList(struct { k: usize, paper: Rect }) = .empty;
     var y: f64 = gap;
     for (0..n) |k| {
         const size = view.doc.pageSize(k);
@@ -164,15 +325,37 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         defer y += h + gap;
         const top: f32 = @floatCast(y - s.y);
         if (top >= rect.h or top + h <= 0) continue;
-        const paper: Rect = .{ .x = @round(rect.x - @as(f32, @floatCast(s.x)) + gap + (inner - w) / 2), .y = @round(rect.y + top), .w = w, .h = h };
-        const page = try pageOf(view, f.serial, k);
+        try shown.append(f.arena, .{ .k = k, .paper = .{ .x = @round(rect.x - @as(f32, @floatCast(s.x)) + gap + (inner - w) / 2), .y = @round(rect.y + top), .w = w, .h = h } });
+    }
+    const want = try f.arena.alloc(usize, shown.items.len);
+    for (shown.items, want) |sp, *k| k.* = sp.k;
+    const off_thread = try exchange(view, f, want);
+    for (shown.items) |sp| {
+        const k = sp.k;
+        const paper = sp.paper;
+        // Off the frame's thread a page not in yet is a blank sheet.
+        var waiting = false;
+        const page = if (!off_thread) try pageOf(view, f.serial, k) else if (view.kept.getPtr(k)) |kp| blk: {
+            kp.used = f.serial;
+            break :blk if (kp.page) |*p| p else null;
+        } else blk: {
+            waiting = true;
+            break :blk null;
+        };
         var text: []const u8 = "";
         if (page) |p| {
             try p.draw(paper, f);
             text = try p.text(f.arena);
             if (opts.find.len > 0) result.matches += try mark(f, p, paper, opts.find);
         } else try f.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
-        try f.describe(.{ .role = .group, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper });
+        try f.beginNode(.{ .role = .group, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper, .busy = waiting });
+        if (waiting) {
+            // Coming: a spinner on its sheet, so it isn't taken for empty.
+            result.pending += 1;
+            const d = @min(@round(24 * f.scale), @min(paper.w, paper.h));
+            try progress.spinner(f, .{ .x = @round(paper.x + (paper.w - d) / 2), .y = @round(paper.y + (paper.h - d) / 2), .w = d, .h = d }, .{ .label = "Loading" });
+        }
+        f.endNode();
     }
     try s.end(f);
     try s.bars(f, scroll_id, bounds, f.theme.scrollbar());
@@ -220,6 +403,7 @@ fn current(view: *const PdfView, at: f64, z: f32, gap: f32) usize {
 fn pageOf(view: *PdfView, serial: u64, k: usize) error{OutOfMemory}!?*const pdf.Page {
     const got = try view.kept.getOrPut(view.gpa, k);
     if (!got.found_existing) {
+        view.pages_read += 1;
         got.value_ptr.* = .{ .page = view.doc.page(view.gpa, k) catch |e| switch (e) {
             error.OutOfMemory => {
                 view.kept.removeByPtr(got.key_ptr);
@@ -311,6 +495,9 @@ const Fixture = struct {
     f: Ui.Frame = undefined,
     last: Result = .{},
     opts: Options = .{ .label = "Report" },
+    /// Frames given an Io, as `run`'s are: pages read off the frame's
+    /// thread.
+    io: bool = false,
 
     fn init(x: *Fixture) !void {
         x.* = .{};
@@ -331,6 +518,10 @@ const Fixture = struct {
     /// its gaps and the scrollbar).
     fn frame(x: *Fixture) !void {
         x.f = try x.t.frame(300, 200, 1);
+        if (x.io) {
+            x.f.io = testing.io;
+            x.f.waker = &x.t.ui.waker;
+        }
         x.last = try pdfView(&x.f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &x.view, x.opts);
         try x.f.end();
     }
@@ -503,4 +694,131 @@ test "#240: pages drawn this frame are kept past max_kept; the page in a gap at 
     t_ui.key(&x.t.ui, .down);
     try x.frame();
     try testing.expectEqual(1, x.last.page);
+}
+
+fn busyPages(f: *const Ui.Frame) usize {
+    var n: usize = 0;
+    for (f.semantics.nodes.items) |node| if (node.role == .group and node.state.busy) {
+        n += 1;
+    };
+    return n;
+}
+
+test "#741: with an Io, pages are read off the frame's thread: a blank, busy sheet until they're in" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    x.io = true;
+    try x.frame();
+    try testing.expectEqual(0, x.view.pages_read); // none on the frame's thread
+    try testing.expectEqual(2, (try x.papers()).len); // blank sheets
+    try testing.expectEqual(2, busyPages(&x.f));
+    try testing.expectEqual(2, x.last.pending); // matches may grow
+    var spinners: usize = 0;
+    for (x.f.semantics.nodes.items) |node| if (node.role == .progressbar and std.mem.eql(u8, node.label, "Loading")) {
+        spinners += 1;
+    };
+    try testing.expectEqual(2, spinners); // not taken for empty pages
+    x.t.ui.waker.settle(testing.io);
+    try testing.expect(x.t.ui.waker.take()); // woken: they're in
+    try x.frame();
+    try testing.expectEqual(2, x.view.pages_read);
+    try testing.expectEqual(0, busyPages(&x.f));
+    try testing.expectEqual(0, x.last.pending);
+    var text = false;
+    for (x.f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Page 1 of 3")) {
+        text = std.mem.eql(u8, n.value, "Hello World");
+    };
+    try testing.expect(text);
+}
+
+test "#741: a page that leaves view before its read starts isn't read" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    x.io = true;
+    x.view.holdReads(); // the reader waits until let go
+    try x.frame(); // the first two pages wanted
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 75 } });
+    x.t.ui.addEvent(.{ .scroll = .{ .x = 0, .y = 400, .steps_y = 0 } });
+    try x.frame(); // the last two
+    x.view.releaseReads();
+    x.t.ui.waker.settle(testing.io);
+    try x.frame();
+    try testing.expect(x.view.kept.get(2) != null);
+    try testing.expect(x.view.kept.get(0) == null); // scrolled past before its turn
+    try testing.expectEqual(2, x.view.pages_read);
+}
+
+test "#741: the view freed with a read in flight waits for it, nothing leaked" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    x.io = true;
+    x.view.holdReads();
+    try x.frame();
+    x.view.releaseReads();
+    // `deinit` (in the fixture's) waits for the reader.
+}
+
+test "#741: out of memory off the frame's thread: nothing kept half, no frame asked, read again later" {
+    const bytes = try threePages();
+    defer testing.allocator.free(bytes);
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var doc = try pdf.Document.open(testing.allocator, bytes, .{});
+    defer doc.deinit();
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        // Used from the reader too: thread-safe, as the view asks.
+        var locked: @import("../render/software.zig").Locked = .{ .child = fa.allocator() };
+        var view: PdfView = .init(locked.allocator(), &doc);
+        defer view.deinit();
+        var res: anyerror!void = {};
+        for (0..3) |_| {
+            var f = try t.frame(300, 200, 1);
+            f.io = testing.io;
+            f.waker = &t.ui.waker;
+            if (pdfView(&f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &view, .{})) |_| {} else |err| res = err;
+            try f.end();
+            t.ui.waker.settle(testing.io);
+        }
+        if (res) |_| {} else |err| try testing.expectEqual(error.OutOfMemory, err);
+        if (!fa.has_induced_failure) break;
+    }
+    try testing.expect(i > 5);
+}
+
+test "#741: under run, pages read off the frame's thread land in a later frame on their own" {
+    const bytes = try threePages();
+    defer testing.allocator.free(bytes);
+    var doc = try pdf.Document.open(testing.allocator, bytes, .{});
+    defer doc.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: @import("../platform/headless/Window.zig") = try .open(testing.allocator, 300, 200, 1);
+    defer w.close();
+    const App = struct {
+        view: PdfView,
+        busy_first: usize = 0,
+        busy_last: usize = 0,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            _ = try pdfView(f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &app.view, .{});
+            app.frames += 1;
+            if (app.frames == 1) app.busy_first = busyPages(f);
+            app.busy_last = busyPages(f);
+        }
+    };
+    var app: App = .{ .view = .init(testing.allocator, &doc) };
+    defer app.view.deinit();
+    ui.reduced_motion = true;
+    // No time given: only the reader's wake asks for the frame they show in.
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(2, app.busy_first);
+    try testing.expectEqual(0, app.busy_last);
+    try testing.expectEqual(2, app.view.pages_read);
+    try testing.expect(!ui.waker.busy()); // run returned with none on its Io
 }
