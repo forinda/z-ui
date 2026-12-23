@@ -47,6 +47,8 @@ pub fn Live(comptime App: type) type {
         /// The bar shows a failure still going on (not one fixed since):
         /// the same again leaves a Close in place.
         failing: bool = false,
+        /// The last look couldn't read the file.
+        unreadable: bool = false,
         /// Times the file was read (a change seen, or the first look).
         reads: u32 = 0,
         stamp: ?Stamp = null,
@@ -106,7 +108,9 @@ pub fn Live(comptime App: type) type {
                     else => try l.failed("{s}: {s}", .{ l.path, reasonOf(err) }),
                 }
             } else {
-                try l.failed("{s}: can't be read", .{l.path});
+                // Still unreadable, its bar shown: a Close keeps it closed.
+                if (!(l.failing and l.unreadable)) try l.failed("{s}: can't be read", .{l.path});
+                l.unreadable = true;
                 // Read again next look: it may be readable then without
                 // its size or mtime changing (permissions, out of fds).
                 l.stamp = null;
@@ -114,6 +118,7 @@ pub fn Live(comptime App: type) type {
                 return;
             }
             l.stamp = st;
+            l.unreadable = false;
             l.reads += 1;
         }
 
@@ -143,12 +148,6 @@ pub fn Live(comptime App: type) type {
             const more = std.mem.count(u8, body[first.len..], ": error: ");
             const shown = if (more == 0) try l.gpa.dupe(u8, first) else try std.fmt.allocPrint(l.gpa, "{s} (and {d} more)", .{ first, more });
             if (more > 0) log.info("{s}", .{body});
-            // The same failure again (a file still unreadable, looked at
-            // once more): a Close keeps it closed.
-            if (l.failing) if (l.problem) |p| if (std.mem.eql(u8, p, shown)) {
-                l.gpa.free(shown);
-                return;
-            };
             if (l.problem) |p| l.gpa.free(p);
             l.problem = shown;
             l.failing = true;
@@ -704,16 +703,23 @@ test "#920 review: an error too long for half the window is cut to it, its Close
     try r.f.end();
 }
 
-test "#920 review: a Close stays while the same failure is read again; a new one shows" {
+test "#920 review: a Close stays while the file is still unreadable, looked at again" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var sc: Scratch = .init();
     defer sc.tmp.cleanup();
     try sc.write("main.zon", one);
-    var live: Live(Note) = try .init(testing.allocator, sc.path("main.zon"));
+    const path = sc.path("main.zon");
+    var zpath: [256]u8 = @splat(0);
+    @memcpy(zpath[0..path.len], path);
+    const z: [*:0]const u8 = @ptrCast(&zpath);
+    var live: Live(Note) = try .init(testing.allocator, path);
     defer live.deinit();
-    try live.fail("{s}: can't be read", .{"x"});
+    _ = std.os.linux.chmod(z, 0);
+    defer _ = std.os.linux.chmod(z, 0o644);
+    try live.check(0);
+    if (!live.revealed) return error.SkipZigTest; // root reads it anyway
     live.revealed = false; // closed
-    try live.fail("{s}: can't be read", .{"x"});
-    try testing.expect(!live.revealed);
-    try live.fail("{s}: other", .{"x"});
-    try testing.expect(live.revealed);
+    try live.check(1000);
+    try testing.expectEqual(2, live.reads); // read again...
+    try testing.expect(!live.revealed); // ...its bar left closed
 }
