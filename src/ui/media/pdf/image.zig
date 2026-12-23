@@ -94,6 +94,8 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     var codec = decoded.image;
     if (codec) |img| if (isScan(img.name)) {
         if (bpc != 1 or n != 1) return null;
+        // Coded data straight from the file isn't held by `decode`.
+        if (data.len > limit) return null;
         data = try scan(file, a, img, data, w, h) orelse return null;
         codec = null;
     } else if (!std.mem.eql(u8, img.name, "DCTDecode")) return null;
@@ -619,6 +621,20 @@ test "a scan's coded data is held to about a byte a pixel: a stream inflating pa
         try z.appendSlice(a, &adler);
         const img = try testImage(&arena, &.{try imageStream(a, "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/FlateDecode /CCITTFaxDecode] /DecodeParms [null << /K 0 /Columns 8 >>]", z.items)}, red);
         // 8 × 2 + 4 × 2 + scan_slack: the first fits, the second not.
+        try testing.expectEqual(fill == scan_slack, img != null);
+    }
+}
+
+test "#920 review: a scan's coded data straight in the file is held to the same size as one under another filter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = [_][]const u8{ "#..##..#", ".##..##." };
+    for ([_]usize{ scan_slack, scan_slack + 64 }) |fill| {
+        var fax: std.ArrayList(u8) = .empty;
+        try fax.appendNTimes(a, 0, fill);
+        try fax.appendSlice(a, try test_ccitt.encode(a, &rows, .{ .k = 0, .eol = true }));
+        const img = try testImage(&arena, &.{try imageStream(a, "/Width 8 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K 0 /Columns 8 >>", fax.items)}, red);
         try testing.expectEqual(fill == scan_slack, img != null);
     }
 }

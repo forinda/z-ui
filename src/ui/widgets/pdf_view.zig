@@ -67,7 +67,8 @@ pub const PdfView = struct {
     count_key: u64 = 0,
     /// The current match (`step`): its page and byte in that page's text.
     current_match: ?Match = null,
-    pending_step: ?Direction = null,
+    steps: [max_steps]Direction = undefined,
+    steps_len: usize = 0,
     /// The current match still to scroll into view (its page not read).
     reveal: bool = false,
     /// No reader could start (another run's Io, no threads): texts are
@@ -151,19 +152,26 @@ pub const PdfView = struct {
         const kp = v.kept.getPtr(sel.page) orelse return null;
         const page = if (kp.page) |*p| p else return null;
         const l = try page.layout(a);
+        defer a.free(l.pieces);
+        defer a.free(l.text);
         const lo = @min(sel.anchor, sel.caret, l.text.len);
         const hi = @min(@max(sel.anchor, sel.caret), l.text.len);
-        return l.text[lo..hi];
+        return try a.dupe(u8, l.text[lo..hi]);
     }
 
     /// Steps to the next or previous match of the view's find, wrapping,
     /// and scrolls it into view: done by the next `pdfView` built, with
     /// that frame's query.
+    /// Several in a frame are taken in order; past `max_steps` dropped.
     pub fn step(v: *PdfView, dir: Direction) void {
-        v.pending_step = dir;
+        if (v.steps_len == v.steps.len) return;
+        v.steps[v.steps_len] = dir;
+        v.steps_len += 1;
     }
 
     pub const Direction = enum { next, previous };
+
+    pub const max_steps = 16;
 
     /// Tests: the reader waits before each page until `releaseReads`.
     pub fn holdReads(v: *PdfView) void {
@@ -269,6 +277,7 @@ fn reader(v: *PdfView, sh: *Shared) void {
 /// `deinit` reads `reading` under it too, so `sh` outlives the unlock.
 fn stop(sh: *Shared, waker: *Waker, landed_any: bool) void {
     sh.reading_page = null;
+    sh.scanning_page = null;
     sh.reading.store(false, .release);
     sh.unlock();
     waker.done(landed_any);
@@ -302,6 +311,8 @@ fn exchange(view: *PdfView, f: *Ui.Frame, want: []const usize, scan: bool) error
         got.value_ptr.* = .{ .page = l.page, .used = f.serial };
     }
     sh.landed.clearRetainingCapacity();
+    // Texts in after this frame counted: another frame counts them.
+    if (sh.texts_landed.items.len > 0) f.redrawIn(0);
     for (sh.texts_landed.items) |l| {
         if (l.k < view.texts.len and view.texts[l.k] == null) view.texts[l.k] = l.text else view.gpa.free(l.text);
     }
@@ -447,6 +458,9 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     for (shown.items, want) |sp, *k| k.* = sp.k;
     const off_thread = try exchange(view, f, want, opts.find.len > 0);
     const pages = try f.arena.alloc(Shown, shown.items.len);
+    // Room for every page shown: `pageOf` doesn't grow the map, so the
+    // pointers taken stay where the pages are.
+    if (!off_thread) try view.kept.ensureUnusedCapacity(view.gpa, @intCast(shown.items.len));
     for (shown.items, pages) |sp, *pg| {
         // Off the frame's thread a page not in yet is a blank sheet.
         var waiting = false;
@@ -789,7 +803,7 @@ fn countIn(text: []const u8, opts: Options) u32 {
 fn findIn(f: *Ui.Frame, view: *PdfView, opts: Options, rect: Rect, s: *Scroll, z: f32, gap: f32) error{OutOfMemory}!find_bar.Count {
     if (opts.find.len == 0) {
         view.current_match = null;
-        view.pending_step = null;
+        view.steps_len = 0;
         view.reveal = false;
         // The texts go with the find.
         for (view.texts) |t| if (t) |x| view.gpa.free(x);
@@ -858,14 +872,14 @@ fn findIn(f: *Ui.Frame, view: *PdfView, opts: Options, rect: Rect, s: *Scroll, z
         count.total += c.*.?;
     }
     count.total = @min(count.total, max_matches);
-    if (view.pending_step) |dir| {
-        view.pending_step = null;
+    for (view.steps[0..view.steps_len]) |dir| {
         const start: PdfView.Match = view.current_match orelse .{ .page = current(view, s.y + rect.h / 2, z, gap), .at = 0 };
         if (stepFrom(view, opts, start, dir, view.current_match != null)) |m| {
             view.current_match = m;
             view.reveal = true;
         }
     }
+    view.steps_len = 0;
     // Into view: its line a third of the way down; its page's top till
     // that page is read, then its line.
     if (view.reveal) if (view.current_match) |m| {
@@ -955,6 +969,23 @@ fn threePages() ![]u8 {
         try stream(a.allocator(), "BT /F1 10 Tf 20 50 Td (Hello World) Tj ET"),
         try stream(a.allocator(), "BT /F1 10 Tf 20 50 Td (Page two) Tj ET"),
     } });
+}
+
+/// `n` short pages, each with a line of text: many in view at once.
+fn shortPages(n: usize) ![]u8 {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    const al = a.allocator();
+    var objs: std.ArrayList([]const u8) = .empty;
+    var kids: std.ArrayList(u8) = .empty;
+    for (0..n) |i| try kids.print(al, "{d} 0 R ", .{4 + i});
+    try objs.append(al, "<< /Type /Catalog /Pages 2 0 R >>");
+    try objs.append(al, try std.fmt.allocPrint(al, "<< /Type /Pages /Kids [{s}] /Count {d} /MediaBox [0 0 200 4] /Resources << /Font << /F1 3 0 R >> >> >>", .{ kids.items, n }));
+    try objs.append(al, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (0..n) |i| try objs.append(al, try std.fmt.allocPrint(al, "<< /Type /Page /Parent 2 0 R /Contents {d} 0 R >>", .{4 + n + i}));
+    const body = "BT /F1 3 Tf 2 1 Td (x) Tj ET";
+    for (0..n) |_| try objs.append(al, try std.fmt.allocPrint(al, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ body.len, body }));
+    return test_pdf.build(testing.allocator, .{ .objects = objs.items });
 }
 
 const Fixture = struct {
@@ -1091,6 +1122,55 @@ test "#904: a drag selects a page's text, Ctrl+C in the same frame copies it; of
     releaseAt(&x.t.ui, 20, line_y, 5100);
     try x.frame();
     try testing.expectEqualStrings("Hello World", try selected(&x));
+}
+
+test "#920 review: two steps in one frame go two matches on, in order" {
+    var x: Fixture = undefined;
+    try x.initWith(try findPages());
+    defer x.deinit();
+    x.opts.find = "hello";
+    try x.frame();
+    x.view.step(.next);
+    try x.frame();
+    const first = x.view.current_match.?;
+    x.view.step(.next);
+    x.view.step(.next);
+    try x.frame();
+    const third = x.view.current_match.?;
+    x.view.step(.previous);
+    x.view.step(.previous);
+    try x.frame();
+    try testing.expectEqual(first, x.view.current_match.?);
+    try testing.expect(!std.meta.eql(first, third));
+    x.view.step(.next);
+    try x.frame();
+    try testing.expect(!std.meta.eql(third, x.view.current_match.?)); // one on from the first
+}
+
+test "#920 review: the selected text is the caller's own, freed with its allocator" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 1100);
+    try x.frame();
+    const t = (try x.view.selectedText(testing.allocator)).?;
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("Hello World", t);
+}
+
+test "#920 review: many pages read in one frame draw from where they're kept, not where they were before the map grew" {
+    var x: Fixture = undefined;
+    try x.initWith(try shortPages(14));
+    defer x.deinit();
+    try x.frame();
+    var papers: usize = 0;
+    for (x.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, @import("../render/color.zig").Color{ .r = 255, .g = 255, .b = 255 })) {
+        papers += 1;
+    };
+    try testing.expect(x.view.kept.count() >= 10);
+    try testing.expectEqual(x.view.kept.count(), papers);
 }
 
 test "#920 review: the same text selected again after the selection was cleared is offered as the primary selection again" {
