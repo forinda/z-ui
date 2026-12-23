@@ -67,6 +67,10 @@ pub const Options = struct {
     /// tile or the codestream's own records took is given back once
     /// they're freed (`decodeRaw` takes its caller's budget).
     max_bytes: usize = 1 << 30,
+    /// Whether the `colr` box is read. Off where the caller names the
+    /// colour space itself (a PDF's `/ColorSpace`, ISO 32000-1 Table
+    /// 89): its colours are left `unknown`, a CMYK one not refused.
+    read_colour: bool = true,
 };
 
 /// The most bytes a JP2 header box may have.
@@ -196,7 +200,7 @@ fn decodeRawIn(a: std.mem.Allocator, backing: std.mem.Allocator, bytes: []const 
         };
     };
     if (refund) budget.* = before - kept;
-    try describe(a, &raw, boxes.header, budget);
+    try describe(a, &raw, boxes.header, opts.read_colour, budget);
     return raw;
 }
 
@@ -372,7 +376,7 @@ fn brandOk(body: []const u8) bool {
 
 /// Fills in `raw`'s palette, channels, opacity and colour from the
 /// header box's `colr`, `pclr`, `cmap` and `cdef` (I.5.3).
-fn describe(a: std.mem.Allocator, raw: *Raw, header: ?[]const u8, budget: *usize) Error!void {
+fn describe(a: std.mem.Allocator, raw: *Raw, header: ?[]const u8, read_colour: bool, budget: *usize) Error!void {
     var cmap: ?[]const u8 = null;
     var cdef: ?[]const u8 = null;
     if (header) |h| {
@@ -380,6 +384,7 @@ fn describe(a: std.mem.Allocator, raw: *Raw, header: ?[]const u8, budget: *usize
         while (try r.next()) |box| {
             const k = &box.kind;
             if (std.mem.eql(u8, k, "colr") and raw.colour == .unknown) {
+                if (!read_colour) continue;
                 raw.colour = try colourOf(box.body);
             } else if (std.mem.eql(u8, k, "pclr") and raw.palette == null) {
                 raw.palette = try readPalette(a, box.body, budget);
@@ -814,8 +819,8 @@ fn codestreamOf(file: []const u8) []const u8 {
 
 /// A JP2 file: signature, `brand`, a header of `header` boxes, then
 /// the codestream in a box written as `big` asks: 0 its plain length,
-/// 1 an XL length, 2 a length of 0 (to the end).
-fn jp2(a: std.mem.Allocator, cs: []const u8, header: []const []const u8, brand: *const [4]u8, big: u2) ![]u8 {
+/// 1 an XL length, 2 a length of 0 (to the end). Test-only.
+pub fn jp2(a: std.mem.Allocator, cs: []const u8, header: []const []const u8, brand: *const [4]u8, big: u2) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, jp2_signature);
     try out.appendSlice(a, "\x00\x00\x00\x14ftyp");
@@ -840,8 +845,8 @@ fn jp2(a: std.mem.Allocator, cs: []const u8, header: []const []const u8, brand: 
     return out.items;
 }
 
-/// A header box of `kind` holding `body`.
-fn testBox(a: std.mem.Allocator, kind: *const [4]u8, body: []const u8) ![]u8 {
+/// A header box of `kind` holding `body` (test-only, as `jp2`).
+pub fn testBox(a: std.mem.Allocator, kind: *const [4]u8, body: []const u8) ![]u8 {
     const out = try a.alloc(u8, 8 + body.len);
     std.mem.writeInt(u32, out[0..4], @intCast(out.len), .big);
     @memcpy(out[4..8], kind);
@@ -1054,6 +1059,10 @@ test "#800 review: CMYK, named or by its profile, is Unsupported, its K never op
     const prof = test_icc.build(&pbuf, "CMYK", &.{});
     const by_icc = try testBox(a, "colr", try std.mem.concat(a, u8, &.{ "\x02\x00\x00", prof }));
     try testing.expectError(error.Unsupported, decode(testing.allocator, try jp2(a, cs, &.{by_icc}, "jp2 ", 0), .{}));
+    // #922 review: a caller naming its own space (a PDF's) skips `colr`.
+    var budget: usize = 1 << 24;
+    const raw = try decodeRaw(a, try jp2(a, cs, &.{by_icc}, "jp2 ", 0), .{ .read_colour = false }, &budget);
+    try testing.expect(raw.colour == .unknown);
 }
 
 test "#800 review: a palette column deeper than 16 bits is Unsupported" {

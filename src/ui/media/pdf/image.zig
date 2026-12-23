@@ -211,7 +211,7 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
     };
     const own = @min(jpeg2000.imageArea(decoded.data) orelse 0, opts.max_pixels);
     if (decoded.data.len > limitOf(file.page_left, @max(@as(u64, w) * h, own))) return null;
-    var raw = jpeg2000.decodeRaw(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4) }, &file.page_left) catch |e| switch (e) {
+    var raw = jpeg2000.decodeRaw(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4), .read_colour = space == null }, &file.page_left) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -240,13 +240,12 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
         pixels = img.pixels;
     }
     // ponytail: SMaskInData 2's colours are taken as blended over black
-    // (kept, held to the opacity), not unblended from the Matte; and a
-    // channel `cdef` calls premultiplied (type 2) is read as SMaskInData
-    // says, 1 premultiplying it again. Reading each by its own kind is
-    // the upgrade.
+    // (kept, held to the opacity), not unblended from the Matte. A
+    // channel `cdef` calls premultiplied (type 2) is kept so under 1 too,
+    // as the decoder keeps it.
     if (opacity) |o| if (in_data != 0) for (pixels, 0..) |*p, i| {
         const al: u32 = jpeg2000.to8(raw.value(o, @intCast(i % raw.width), @intCast(i / raw.width)), raw.bitsOf(o));
-        p.* = if (in_data == 1)
+        p.* = if (in_data == 1 and o.kind != .premultiplied)
             Bitmap.pack(.{ .r = @truncate(p.* >> 16), .g = @truncate(p.* >> 8), .b = @truncate(p.*), .a = @intCast(al) })
         else
             al << 24 | @min(p.* >> 16 & 0xff, al) << 16 | @min(p.* >> 8 & 0xff, al) << 8 | @min(p.* & 0xff, al);
@@ -407,23 +406,23 @@ fn argb(c: Color, a: u32) u32 {
 }
 
 /// Scales `mask` over the image (nearest sample) and multiplies its
-/// alpha in. `stencil`: the mask's own alpha; else its low byte (gray).
+/// alpha into the premultiplied pixels, every channel by it alone.
+/// `stencil`: the mask's own alpha; else its low byte (gray).
 fn applyAlpha(pixels: []u32, w: u32, h: u32, mask: Image, stencil: bool) void {
     for (0..h) |y| for (0..w) |x| {
         const mx = x * mask.width / w;
         const my = y * mask.height / h;
         const m = mask.pixels[my * mask.width + mx];
         const alpha: u32 = if (stencil) m >> 24 else m & 0xff;
-        const p = pixels[y * w + x];
-        pixels[y * w + x] = premultiply(p, alpha * (p >> 24) / 255);
+        pixels[y * w + x] = scaled(pixels[y * w + x], alpha);
     };
 }
 
-fn premultiply(p: u32, a: u32) u32 {
-    const r = (p >> 16 & 0xff) * a / 255;
-    const g = (p >> 8 & 0xff) * a / 255;
-    const b = (p & 0xff) * a / 255;
-    return a << 24 | r << 16 | g << 8 | b;
+/// Each of `p`'s four bytes times `a` / 255.
+fn scaled(p: u32, a: u32) u32 {
+    var out: u32 = 0;
+    for ([_]u5{ 0, 8, 16, 24 }) |sh| out |= (p >> sh & 0xff) * a / 255 << sh;
+    return out;
 }
 
 /// Pixels whose raw components all fall in the key ranges are cut out.
@@ -956,6 +955,44 @@ test "#800 review: in a DeviceCMYK image the fourth component is K, never the SM
     const file = @embedFile("../testdata/jpeg2000/rgba.j2k");
     const img = (try testImage(&arena, &.{try jpxStream(a, file, 40, 32, "/ColorSpace /DeviceCMYK /SMaskInData 1")}, red)).?;
     for (img.pixels) |p| try testing.expectEqual(0xff, p >> 24);
+}
+
+test "#922 review: a stencil Mask over SMaskInData 1 multiplies by the mask alone: an opaque one changes nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = (try testImage(&arena, &.{try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 1")}, red)).?;
+    const all = [_][]const u8{
+        try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 1 /Mask 3 0 R"),
+        try imageStream(a, "/Width 1 /Height 1 /ImageMask true", "\x00"),
+    };
+    const masked = (try testImage(&arena, &all, red)).?;
+    try testing.expectEqualSlices(u32, one.pixels, masked.pixels);
+}
+
+test "#922 review: a PDF ColorSpace overrides the file's CMYK colr, which alone isn't drawn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cs = @embedFile("../testdata/jpeg2000/rgba.j2k");
+    const cmyk = try jpeg2000.jp2(a, cs, &.{try jpeg2000.testBox(a, "colr", "\x01\x00\x00\x00\x00\x00\x0c")}, "jp2 ", 0);
+    const want = (try testImage(&arena, &.{try jpxStream(a, cs, 40, 32, "/ColorSpace /DeviceCMYK")}, red)).?;
+    const got = (try testImage(&arena, &.{try jpxStream(a, cmyk, 40, 32, "/ColorSpace /DeviceCMYK")}, red)).?;
+    try testing.expectEqualSlices(u32, want.pixels, got.pixels);
+    try testing.expectEqual(null, try testImage(&arena, &.{try jpxStream(a, cmyk, 40, 32, "")}, red));
+}
+
+test "#922 review: cdef's premultiplied opacity under SMaskInData 1 keeps its colours as stored, as the decoder does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cs = @embedFile("../testdata/jpeg2000/rgba.j2k");
+    const srgb = try jpeg2000.testBox(a, "colr", "\x01\x00\x00\x00\x00\x00\x10");
+    const cdef = try jpeg2000.testBox(a, "cdef", "\x00\x04" ++ "\x00\x00\x00\x00\x00\x01" ++ "\x00\x01\x00\x00\x00\x02" ++ "\x00\x02\x00\x00\x00\x03" ++ "\x00\x03\x00\x02\x00\x00");
+    const file = try jpeg2000.jp2(a, cs, &.{ srgb, cdef }, "jp2 ", 0);
+    const want = try jpeg2000.decode(a, file, .{});
+    const got = (try testImage(&arena, &.{try jpxStream(a, file, 40, 32, "/SMaskInData 1")}, red)).?;
+    try testing.expectEqualSlices(u32, want.pixels, got.pixels);
 }
 
 test "#800 review: a JPX image bigger than its dictionary says may take the bytes its own size needs" {
