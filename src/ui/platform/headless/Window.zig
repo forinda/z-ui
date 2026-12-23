@@ -163,6 +163,18 @@ layer_namespace: [WindowFrame.Layer.max_namespace]u8 = undefined,
 layer_output: [WindowFrame.Layer.max_output]u8 = undefined,
 /// The compositor ended it (`endLayer`): nothing drawn after.
 gone: bool = false,
+/// Session locks (#808), the first window's: offered; refused (as a
+/// compositor's finished at once); outputs, a lock surface each; where
+/// the lock is.
+session_lock: bool = true,
+lock_refuse: bool = false,
+/// Answer a lock later (`answerLock`), as a compositor's locked event
+/// coming in a turn of its own.
+lock_later: bool = false,
+lock_outputs: u8 = 1,
+lock_state: WindowFrame.LockState = .none,
+/// This window is a lock surface (`openLockSurface`).
+lock_surface: bool = false,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -402,8 +414,60 @@ pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupport
 /// The compositor ends a layer surface (its output gone, as `closed`):
 /// a close event, nothing drawn after.
 pub fn endLayer(w: *Window) void {
+    if (w.gone) return;
     w.gone = true;
     w.events.push(.close);
+}
+
+/// Whether the session can be locked (`session_lock`).
+pub fn canLock(w: *const Window) bool {
+    return w.root().session_lock;
+}
+
+pub fn lockState(w: *const Window) WindowFrame.LockState {
+    return w.root().lock_state;
+}
+
+/// Locks at once, as a compositor answering `locked` straight away, or
+/// not with `lock_refuse`.
+pub fn lock(self: *Window) (Error || error{Unsupported})!void {
+    const w = self.root();
+    if (!w.session_lock) return error.Unsupported;
+    if (w.lock_state != .none) return;
+    w.lock_state = if (w.lock_refuse) .none else if (w.lock_later) .locking else .locked;
+}
+
+/// The compositor's locked, for a lock asked with `lock_later`.
+pub fn answerLock(self: *Window) void {
+    const w = self.root();
+    if (w.lock_state == .locking) w.lock_state = .locked;
+}
+
+pub fn unlock(self: *Window) Error!void {
+    self.root().finishLock();
+}
+
+/// The lock ends (`unlock`, or a compositor's finished): its surfaces
+/// end.
+pub fn finishLock(self: *Window) void {
+    const w = self.root();
+    w.lock_state = .none;
+    for (w.others.items) |o| if (o.lock_surface) o.endLayer();
+}
+
+/// A lock surface for the next of `lock_outputs` without one, the first
+/// window's size; null when each has one, or no lock.
+pub fn openLockSurface(self: *Window) Error!?*Window {
+    const w = self.root();
+    if (w.lock_state == .none) return null;
+    var n: usize = 0;
+    for (w.others.items) |o| n += @intFromBool(o.lock_surface and !o.gone);
+    if (n >= w.lock_outputs) return null;
+    const o = try w.openWindow("", w.width, w.height);
+    o.lock_surface = true;
+    o.offers_decorations = true;
+    o.activated = false;
+    return o;
 }
 
 fn keep(buf: []u8, s: []const u8) usize {

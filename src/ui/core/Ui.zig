@@ -627,6 +627,10 @@ pub const Windows = struct {
     main_gone: bool = false,
     /// `Frame.raiseWindow(.main)` asked: raised after this turn's frames.
     raise_main: bool = false,
+    /// A frame asked to lock the session (true) or end the lock (false),
+    /// done on `run`'s next turn; where the lock is as of that turn.
+    lock_ask: ?bool = null,
+    lock_state: platform_frame.LockState = .none,
 
     /// Most windows open or asked for at once, besides the main one.
     pub const max = 16;
@@ -638,7 +642,9 @@ pub const Windows = struct {
     /// `build`, `Frame.window_id` saying which. `TooManyWindows` past
     /// `max`. The title is copied (cut at `max_title`).
     pub fn openWindow(ws: *Windows, opts: WindowOptions) error{ OutOfMemory, TooManyWindows }!WindowId {
-        if (ws.queued.items.len + ws.open.items.len >= max) return error.TooManyWindows;
+        var open: usize = 0;
+        for (ws.open.items) |x| open += @intFromBool(!x.lock); // lock surfaces apart
+        if (ws.queued.items.len + open >= max) return error.TooManyWindows;
         try ws.queued.ensureUnusedCapacity(ws.gpa, 1);
         var o = opts;
         o.title = try ws.gpa.dupe(u8, opts.title[0..@min(opts.title.len, max_title)]);
@@ -697,7 +703,8 @@ pub const Windows = struct {
             _ = ws.queued.orderedRemove(i);
             return;
         };
-        for (ws.open.items) |x| if (x.id == id) {
+        // A lock surface isn't the app's to close: `unlockSession` ends it.
+        for (ws.open.items) |x| if (x.id == id and !x.lock) {
             x.close_now = true;
         };
     }
@@ -761,6 +768,8 @@ const Other = struct {
     /// whether modal to it: while open, the parent takes no input.
     parent: ?WindowId = null,
     modal: bool = false,
+    /// A lock surface (#808), one an output while the session is locked.
+    lock: bool = false,
 };
 
 /// What each window has of its own: the fields of `Ui` by these names,
@@ -1038,8 +1047,10 @@ pub const Frame = struct {
     foreign_read: *const fn (*const anyopaque, std.mem.Allocator) error{OutOfMemory}![]const platform_frame.ForeignWindow = undefined,
     foreign_list: ?[]const platform_frame.ForeignWindow = null,
     foreign_activatable: bool = false,
-    /// Whether layer surfaces open here (`canLayer`).
+    /// Whether layer surfaces open here (`canLayer`), and session locks
+    /// (`canLock`).
     layer_capable: bool = false,
+    lock_capable: bool = false,
     /// This frame asked for them, and which to focus after it.
     foreign_asked: bool = false,
     foreign_activate: ?platform_frame.ForeignWindow.Id = null,
@@ -1222,6 +1233,48 @@ pub const Frame = struct {
     /// layer surfaces; GNOME doesn't.
     pub fn canLayer(f: *const Frame) bool {
         return f.layer_capable;
+    }
+
+    /// Whether the session can be locked here (#808): sway, Hyprland,
+    /// niri, KWin and COSMIC let a client lock it; GNOME doesn't.
+    pub fn canLock(f: *const Frame) bool {
+        return f.lock_capable;
+    }
+
+    /// Asks to lock the session (#808), done after this frame: then the
+    /// compositor shows only the app's lock surfaces, a window on every
+    /// output that `run` opens and builds with the app's `build`
+    /// (`isLockSurface` says which frames are theirs), until a frame
+    /// calls `unlockSession`. `lockState` follows it; where the system
+    /// can't lock (`canLock`) it stays `none`, logged. A lock outlives
+    /// the app: one that quits locked leaves the session locked.
+    pub fn lockSession(f: *Frame) void {
+        const ws = f.windows orelse return;
+        ws.lock_ask = true;
+        f.redrawIn(0);
+    }
+
+    /// Ends the session lock (#808) after this frame: unlocked, its lock
+    /// surfaces closed.
+    pub fn unlockSession(f: *Frame) void {
+        const ws = f.windows orelse return;
+        ws.lock_ask = false;
+        f.redrawIn(0);
+    }
+
+    /// Where the session lock is: `locking` asked, `locked` once the
+    /// compositor shows only the app's lock surfaces.
+    pub fn lockState(f: *const Frame) platform_frame.LockState {
+        const ws = f.windows orelse return .none;
+        return ws.lock_state;
+    }
+
+    /// Whether this frame's window is a lock surface: what the app draws
+    /// there is all a locked session shows.
+    pub fn isLockSurface(f: *const Frame) bool {
+        const ws = f.windows orelse return false;
+        const x = ws.find(f.window_id) orelse return false;
+        return x.lock;
     }
 
     /// Asks for another window of the app (a settings window, a second
@@ -2628,6 +2681,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
     if (@hasDecl(@TypeOf(window.*), "canLayer")) f.layer_capable = window.canLayer();
+    if (@hasDecl(@TypeOf(window.*), "canLock")) f.lock_capable = window.canLock();
     if (@hasDecl(@TypeOf(window.*), "canListForeign")) if (window.canListForeign()) {
         const W = @TypeOf(window.*);
         f.foreign_window = window;
@@ -3233,6 +3287,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (!ui.retireMain(window)) return;
         }
         try ui.openQueued(window);
+        if (try ui.syncLock(window)) ui.markAll(&main);
         // A stepped clock (headless) waits for widgets' jobs (a PDF
         // view's pages): what started lands in this turn.
         if (!@hasField(W, "wake_fd")) ui.waker.settle(io);
@@ -3552,6 +3607,54 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         };
         ws.open.appendAssumeCapacity(x);
     }
+}
+
+/// Does what frames asked of the session lock (`Frame.lockSession`,
+/// `unlockSession`) and opens the lock surfaces a lock needs, one an
+/// output, as windows of their own (`Other.lock`). Whether the lock's
+/// state changed: every window is built again.
+fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
+    const W = @TypeOf(window.*);
+    if (!@hasDecl(W, "lock")) return false;
+    const ws = &ui.windows;
+    const was = ws.lock_state;
+    if (ws.lock_ask) |want| {
+        ws.lock_ask = null;
+        const done = if (want) window.lock() else window.unlock();
+        done catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.info("the session lock: {t}", .{err});
+        };
+    }
+    ws.lock_state = window.lockState();
+    while (ws.lock_state != .none) {
+        try ws.open.ensureUnusedCapacity(ws.gpa, 1);
+        const x = try ws.gpa.create(Other);
+        errdefer ws.gpa.destroy(x);
+        const opened = window.openLockSurface() catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            log.warn("a lock surface failed to open: {t}", .{err});
+            ws.gpa.destroy(x);
+            break;
+        };
+        const w = opened orelse {
+            ws.gpa.destroy(x);
+            break;
+        };
+        errdefer w.close();
+        const S = struct {
+            fn close(p: *anyopaque) void {
+                const pw: *W = @ptrCast(@alignCast(p));
+                pw.close();
+            }
+        };
+        const id: WindowId = @fromBackingInt(@intCast(ws.next));
+        ws.next += 1;
+        x.* = .{ .id = id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) }, .lock = true };
+        x.loop.window_frame = windowFrameOf(w);
+        ws.open.appendAssumeCapacity(x);
+    }
+    return ws.lock_state != was;
 }
 
 /// Asks a window just opened for the decorations `title_bar` wants
@@ -8910,6 +9013,121 @@ test "#807: the compositor ending a layer surface closes that window alone" {
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     try testing.expect(!ui.windows.isOpen(osd));
     try testing.expect(ui.windows.isOpen(.main));
+}
+
+const LockApp = struct {
+    ask: ?bool = null,
+    state: LockState = .none,
+    lock_frames: u32 = 0,
+    lock_ids: [4]WindowId = undefined,
+    lock_len: usize = 0,
+    close_tried: bool = false,
+
+    const LockState = platform_frame.LockState;
+
+    fn build(app: *LockApp, f: *Frame) anyerror!void {
+        if (f.isLockSurface()) {
+            app.lock_frames += 1;
+            for (app.lock_ids[0..app.lock_len]) |x| if (x == f.window_id) return;
+            app.lock_ids[app.lock_len] = f.window_id;
+            app.lock_len += 1;
+            return;
+        }
+        if (f.window_id != .main) return;
+        app.state = f.lockState();
+        if (app.ask) |want| {
+            if (want) f.lockSession() else f.unlockSession();
+            app.ask = null;
+        }
+        if (app.close_tried) f.closeWindowOf(app.lock_ids[0]);
+    }
+};
+
+test "#808: a frame locks the session: a lock surface an output, built by the app; unlocked, they close; the app can't close one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 2;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: LockApp = .{ .ask = true };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(2, app.lock_len);
+    try testing.expect(app.lock_frames >= 2);
+    const first = ui.platformWindow(Headless, app.lock_ids[0]).?;
+    try testing.expectEqual(8, first.width);
+    // The app trying to close one: it stays.
+    app.close_tried = true;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expect(ui.windows.isOpen(app.lock_ids[0]));
+    app.close_tried = false;
+    app.ask = false;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, app.state);
+    try testing.expect(!ui.windows.isOpen(app.lock_ids[0]));
+    try testing.expect(!ui.windows.isOpen(app.lock_ids[1]));
+    try testing.expect(ui.windows.isOpen(.main));
+}
+
+test "#808: where the session can't be locked, or the compositor ends the lock, the state is none and no surface stays" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.session_lock = false;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: LockApp = .{ .ask = true };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, app.state);
+    try testing.expectEqual(0, app.lock_len);
+    // Offered, locked, then ended by the compositor.
+    w.session_lock = true;
+    app.ask = true;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(1, app.lock_len);
+    w.finishLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, app.state);
+    try testing.expect(!ui.windows.isOpen(app.lock_ids[0]));
+    // Refused: none, no surface.
+    w.lock_refuse = true;
+    app.ask = true;
+    app.lock_len = 0;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, app.state);
+    try testing.expectEqual(0, app.lock_len);
+}
+
+test "#808: the compositor's locked coming in a turn of its own: the app's frames see it" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_later = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: LockApp = .{ .ask = true };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locking, app.state);
+    w.answerLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locked, app.state);
 }
 
 test "#686: a window opened with a parent is its dialog, modal when asked" {

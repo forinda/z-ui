@@ -347,6 +347,9 @@ pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
 /// `WindowOptions.layer`), with its stack, keyboard and margins.
 pub const Layer = @import("platform/frame.zig").Layer;
 
+/// Where a session lock is (#808, `Frame.lockState`).
+pub const LockState = @import("platform/frame.zig").LockState;
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;

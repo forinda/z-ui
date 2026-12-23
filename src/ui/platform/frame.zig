@@ -233,6 +233,10 @@ pub const Layer = struct {
     }
 };
 
+/// Where a session lock is (#808, ext-session-lock-v1): none, asked,
+/// or held (the compositor shows only the app's lock surfaces).
+pub const LockState = enum { none, locking, locked };
+
 comptime {
     // Edges are layer-shell's anchor bits as they stand.
     std.debug.assert(@as(u4, @bitCast(Edges{ .top = true })) == 1);
