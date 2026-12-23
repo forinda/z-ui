@@ -1061,6 +1061,8 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
             _ = net.waiting.swapRemove(w);
             j.outcome = error.Timeout;
             net.done.appendAssumeCapacity(j); // room made by fetch
+            // No task left to wake the loop for its answer.
+            if (net.waker) |wk| wk.wake();
             continue;
         }
         net.jobs.ensureUnusedCapacity(net.gpa, 1) catch {
@@ -2639,6 +2641,25 @@ test "#920 review: the whole request's time runs across its tries: a wait past i
     const got = try t.one();
     try testing.expectEqual(id, got.id);
     try testing.expectError(error.Timeout, got.result);
+}
+
+test "#920 review: a wait to try again timing out in poll wakes the loop for its answer" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    t.net.waker = &waker;
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    _ = try t.net.fetch(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 1000 }, .timeouts = .{ .total_ms = 100 } }, 0);
+    try waitRetrying(&t.net, 1);
+    _ = waker.take(); // the refusal's
+    _ = t.net.poll(100);
+    try testing.expect(waker.take());
+    try testing.expectError(error.Timeout, (try t.one()).result);
 }
 
 test "#805: a request waiting to be tried again is cancelled by release, and freed by deinit" {
