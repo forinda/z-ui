@@ -7202,6 +7202,7 @@ test "#810: ext's list: a window listed at its done, changed at the next, gone a
     // finished: the list destroyed, a second watch binds nothing.
     try f.server.request(list, 1, .{});
     try settle(&w);
+    try settle(&w); // the destroy, sent while handling, may land after the first sync
     const destroyed = f.find(0, list, 1) orelse return error.TestExpectedDestroy;
     try f.server.request(list, 1, .{}); // again: nothing more sent
     try settle(&w);
