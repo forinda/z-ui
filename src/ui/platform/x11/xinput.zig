@@ -36,6 +36,7 @@ const Event = @import("../event.zig").Event;
 /// XI2's minor opcodes zui sends.
 pub const op = struct {
     pub const select_events = 46;
+    pub const ungrab_device = 52;
     pub const query_version = 47;
     pub const query_device = 48;
 };
@@ -82,6 +83,16 @@ pub fn versionOf(reply: []const u8) ?[2]u16 {
 /// crossings and device changes.
 pub fn selectWindow(buf: *[20]u8, major: u8, window: u32) []const u8 {
     return select(buf, major, window, 1, 1 << ev.device_changed | 1 << ev.button_press | 1 << ev.button_release | 1 << ev.motion | 1 << ev.enter | 1 << ev.leave);
+}
+
+/// XIUngrabDevice of `device` at `time`: a button press's implicit grab
+/// let go before the window manager takes the pointer (a move).
+pub fn ungrabDevice(buf: *[12]u8, major: u8, device: u16, time: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.ungrab_device);
+    w.card32(time);
+    w.card16(device);
+    w.skip(2);
+    return w.finish(3) catch unreachable;
 }
 
 /// XISelectEvents on the root for every device's hierarchy changes.
@@ -207,6 +218,9 @@ pub const Pointer = struct {
     detail: u32,
     /// The window it's for.
     event: u32,
+    /// Where on the root window, and on the event's window.
+    root_x: f32 = 0,
+    root_y: f32 = 0,
     x: f32,
     y: f32,
     flags: u32,
@@ -247,6 +261,8 @@ pub fn deviceEvent(b: []const u8) ?Pointer {
         .time = std.mem.readInt(u32, b[12..16], .little),
         .detail = std.mem.readInt(u32, b[16..20], .little),
         .event = std.mem.readInt(u32, b[24..28], .little),
+        .root_x = fp1616(b[32..36]),
+        .root_y = fp1616(b[36..40]),
         .x = fp1616(b[40..44]),
         .y = fp1616(b[44..48]),
         .sourceid = std.mem.readInt(u16, b[52..54], .little),
@@ -409,6 +425,8 @@ pub const TestPointer = struct {
     y: f32 = 0,
     flags: u32 = 0,
     mods: u8 = 0,
+    /// Where on the root, when not where on the window.
+    root: ?[2]f32 = null,
     /// Valuators set (number, value).
     valuators: []const struct { u16, f64 } = &.{},
 };
@@ -427,8 +445,9 @@ pub fn testPointer(buf: []u8, major: u8, p: TestPointer) []const u8 {
     w.card32(0); // root
     w.card32(p.window);
     w.card32(0); // child
-    w.card32(@bitCast(@as(i32, @intFromFloat(p.x * 65536))));
-    w.card32(@bitCast(@as(i32, @intFromFloat(p.y * 65536))));
+    const root = p.root orelse .{ p.x, p.y };
+    w.card32(@bitCast(@as(i32, @intFromFloat(root[0] * 65536))));
+    w.card32(@bitCast(@as(i32, @intFromFloat(root[1] * 65536))));
     w.card32(@bitCast(@as(i32, @intFromFloat(p.x * 65536))));
     w.card32(@bitCast(@as(i32, @intFromFloat(p.y * 65536))));
     w.card16(1); // buttons

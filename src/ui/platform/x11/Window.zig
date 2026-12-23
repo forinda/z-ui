@@ -21,7 +21,9 @@
 //! last), Expose puts the last frame back, DestroyNotify ends it.
 //!
 //! An X server has no frame callbacks: frames are paced at `frame_ms`
-//! (`canDraw`), and while the server may still read shared memory (a
+//! (`canDraw`): the fastest active monitor's rate RandR 1.3 lists
+//! (https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/randrproto.txt),
+//! asked again on its notifies, else 16 ms; and while the server may still read shared memory (a
 //! ShmPutImage's completion not in) nothing draws into it.
 //!
 //! Input (#790): keys as core KeyPress and KeyRelease, named and typed
@@ -42,18 +44,35 @@
 //! changed meanwhile. Events another client sends (SendEvent's bit) are
 //! never taken for keys, focus, the pointer or the keymap.
 //!
+//! The scale and the window manager (#791): the scale is `Xft.dpi` in
+//! the root's RESOURCE_MANAGER (`resources.zig`, read at `open` and on
+//! its PropertyNotify), one for the window; sizes the app asks for and
+//! `restore_*` are logical, the window, frames and hints pixels. With an
+//! EWMH window manager (https://specifications.freedesktop.org/wm-spec/latest/)
+//! `request` maximizes and fullscreens through _NET_WM_STATE, minimizes
+//! through ICCCM's WM_CHANGE_STATE, moves and resizes through
+//! _NET_WM_MOVERESIZE from the press held, opens the window menu through
+//! _GTK_SHOW_WINDOW_MENU (`ewmh.zig`); `state` and `capabilities` follow
+//! the window's _NET_WM_STATE and _NET_WM_ALLOWED_ACTIONS once mapped;
+//! `activate` and `raise` send _NET_ACTIVE_WINDOW; `setDecorations`
+//! (.client) takes the frame away with _MOTIF_WM_HINTS, as GTK.
+//! Without a window manager the requests do nothing.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); the scale (Xft.dpi), Xresources'
-//! cursor theme and size,
-//! maximize, fullscreen and the other window requests, zui's own frame
-//! (Motif hints), _NET_WM_SYNC_REQUEST and `activate` (#791); the
-//! clipboard (#792); popups (#793); input methods (#794); TCP displays
-//! (#928); several windows (`openWindow`, #929); `exportHandle` (portal
-//! dialogs get no parent). `wait` is Wayland's, less its clipboard: one
+//! touch, pens and gestures (#930); the clipboard (#792); popups
+//! (#793); input methods (#794); TCP displays (#928); several windows
+//! (`openWindow`, #929); startup notification (#931). Of #791's: one
+//! scale per window, not per monitor, from exact `Xft.dpi` only (no
+//! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
+//! window's pixels; the cursor's resources read once; frames paced to
+//! the fastest monitor, no vsync and no _NET_WM_SYNC_REQUEST; no tiled
+//! state, no _NET_WM_FULLSCREEN_MONITORS, no _NET_WM_USER_TIME, no
+//! _GTK_FRAME_EXTENTS; _NET_SUPPORTED read once at `open`; a minimize
+//! before mapping dropped. `wait` is Wayland's, less its clipboard: one
 //! poll loop for both when they share more. No keysyms without XKEYBOARD
 //! (keys come by code alone, as Wayland's without a keymap); keycodes
 //! are taken as evdev's plus 8 (Xorg's evdev and libinput drivers,
@@ -82,6 +101,9 @@ const xkb = @import("xkb.zig");
 const xinput = @import("xinput.zig");
 const cursor_ = @import("cursor.zig");
 const xcursor = @import("../wayland/xcursor.zig");
+const randr = @import("randr.zig");
+const ewmh = @import("ewmh.zig");
+const resources = @import("resources.zig");
 const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
 const log = std.log.scoped(.x11);
 
@@ -106,6 +128,17 @@ restore_width: i32 = default_width,
 restore_height: i32 = default_height,
 /// The window frame's state (`WindowState.of`): never maximized yet.
 state: WindowFrame.State = .{},
+/// The scale in 1/120ths (`Xft.dpi`, `resources.scaleOf`): the window's
+/// sizes in pixels are its logical sizes times it.
+scale120: u32 = 120,
+/// Who draws the title bar: the window manager's frame (`.server`)
+/// unless `setDecorations(.client)` took it away.
+decorations: WindowFrame.Decorations = .server,
+/// What the window manager supports and allows (none without one).
+capabilities: WindowFrame.Capabilities = .{},
+/// A frame's time (ms): the fastest monitor's refresh (RandR), else
+/// `default_frame_ms`.
+frame_ms: i64 = default_frame_ms,
 events: event.Queue = .{},
 /// The size last pushed as a `resize` event.
 reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
@@ -179,6 +212,34 @@ asked_width: i32 = 0,
 asked_height: i32 = 0,
 /// Error codes logged once each.
 logged: std.StaticBitSet(256) = .empty,
+/// What the window manager supports (_NET_SUPPORTED's atoms, read at
+/// `open`) and allows the window (_NET_WM_ALLOWED_ACTIONS', null until
+/// it says); whether it moves and resizes windows for clients
+/// (_NET_WM_MOVERESIZE).
+supported: [max_supported * 4]u8 = undefined,
+supported_len: usize = 0,
+allowed: [max_allowed * 4]u8 = undefined,
+allowed_len: ?usize = null,
+moveresize: bool = false,
+/// RESOURCE_MANAGER as last read (`resources.zig`).
+res: resources.Resources = .{},
+/// _MOTIF_WM_HINTS set (`setDecorations(.client)`).
+motif: bool = false,
+/// The state asked for before the window maps (its _NET_WM_STATE).
+want_maximized: bool = false,
+want_fullscreen: bool = false,
+/// The button press held: where a move, a resize or the window menu
+/// starts (null once released).
+press: ?Press = null,
+/// RANDR (1.3 or later), what it listed, the CRTC asked and the fastest
+/// rate so far (mHz).
+randr_ext: ?Connection.Extension = null,
+rr: randr.Resources = .{},
+rr_at: usize = 0,
+rr_best: u32 = 0,
+rr_logged: bool = false,
+/// `exportHandle`'s text: the XID in hex.
+handle_buf: [8]u8 = undefined,
 /// `openFromEnv`'s copy of the zone and locale environment.
 zone_env: ?std.process.Environ.Map = null,
 /// The wall-clock timer (`setWallTimer`).
@@ -218,18 +279,28 @@ pub const max_reads = 8;
 pub const max_messages = 256;
 /// How many of the app's fds `app_fds` holds (`Sources.max_polled`).
 pub const max_app_fds = 80;
-/// A frame's time: X has no frame callbacks.
-// ponytail: 60 frames a second whatever the screen; the Present
-// extension's CompleteNotify, or RandR's refresh rate, paces to the
-// display (#791).
-pub const frame_ms = 16;
+/// A frame's time without RandR: X has no frame callbacks.
+pub const default_frame_ms = 16;
+/// What `exportHandle`'s handle is for a portal's parent window.
+pub const handle_kind = "x11";
 
 /// Part of a buffer, in pixels.
 pub const Area = present_.Area;
 
+/// The most atoms read of _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS and
+/// _NET_WM_STATE.
+pub const max_supported = 1024;
+pub const max_allowed = 64;
+pub const max_states = 64;
+
 /// What the window asks the server after startup, its reply taken in
-/// `dispatch`.
-const Ask = enum { flags, controls, map, devices, formats };
+/// `dispatch`: XKB's flags, controls and keymap, XI2's devices, RENDER's
+/// formats, RESOURCE_MANAGER, the window's _NET_WM_STATE and
+/// _NET_WM_ALLOWED_ACTIONS, RandR's resources and each CRTC in turn
+/// (one ask: the resources wait while a CRTC is asked).
+const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc };
+/// A button press held (pixels in the window and on the root).
+const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
 const Pending = struct { seq: u64, ask: Ask };
 const max_pending = @typeInfo(Ask).@"enum".field_names.len;
 /// How many times a keymap that ran out of memory is asked again.
@@ -242,7 +313,7 @@ pub const Buffer = struct {
     pixels: []u32,
     width: i32,
     height: i32,
-    /// Always 1 (#791: Xft.dpi).
+    /// The window's scale (`Xft.dpi`).
     scale: f32,
     stride: usize,
     /// One buffer: the last frame drawn is in it.
@@ -302,11 +373,30 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const deadline = Connection.now() + Connection.setup_timeout_ms;
-    const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER" }, deadline);
+    const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER", "RANDR" }, deadline);
     w.atoms = try atom_names.intern(&w.conn, deadline);
     w.shm = try present_.Shm.query(&w.conn, exts[0], deadline);
-    try w.versions(exts[1..4].*, deadline);
-    w.wm = try w.takeWm(try w.askWm(), deadline);
+    try w.versions(exts[1..5].*, deadline);
+    // The window manager, what it supports and the resources: asked at
+    // once, then each answer taken.
+    var b24: [24]u8 = undefined;
+    const wm_seq = try w.askWm();
+    const supported_seq = try w.conn.send(wire.getProperty(&b24, w.root, w.atoms.net_supported, p.atom, max_supported), &.{});
+    const res_seq = try w.conn.send(wire.getProperty(&b24, w.root, p.resource_manager, p.string, resources.max_bytes / 4), &.{});
+    w.wm = try w.takeWm(wm_seq, deadline);
+    if (try w.startupReply(supported_seq, deadline)) |r| {
+        // The server's length, not ours: whole atoms, no more than fit.
+        const v = atomsIn(r);
+        const n = @min(v.len / 4 * 4, w.supported.len);
+        @memcpy(w.supported[0..n], v[0..n]);
+        w.supported_len = n;
+    }
+    w.moveresize = w.wm and ewmh.has(w.supported[0..w.supported_len], w.atoms.net_wm_moveresize);
+    w.capabilities = ewmh.capabilitiesOf(w.wm, w.supported[0..w.supported_len], null, w.atoms);
+    if (try w.startupReply(res_seq, deadline)) |r| w.readResources(r);
+    w.scale120 = resources.scaleOf(w.res.dpi);
+    w.width = w.toPixels(default_width);
+    w.height = w.toPixels(default_height);
     // Held keys repeat once the server grants detectable autorepeat.
     w.keys.repeatInfo(0, w.keys.delay);
     const names = w.atoms;
@@ -321,15 +411,15 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     cw.card32(w.root);
     cw.int16(0);
     cw.int16(0);
-    cw.card16(default_width);
-    cw.card16(default_height);
+    cw.card16(@intCast(w.width));
+    cw.card16(@intCast(w.height));
     cw.card16(0); // border width
     cw.card16(1); // InputOutput
     cw.card32(0); // visual CopyFromParent: the root's
     cw.values(&.{
         .{ 0x1, 0 }, // background-pixmap None: nothing cleared before a frame
         .{ 0x10, 1 }, // bit-gravity NorthWest: a resize keeps what's there
-        .{ 0x800, ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | @as(u32, if (w.xi == null) core_pointer else 0) },
+        .{ 0x800, ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | PropertyChangeMask | @as(u32, if (w.xi == null) core_pointer else 0) },
     }, false);
     _ = try wc.send(try cw.finish(wc.setup.maximum_request_length), &.{});
     var gc = wire.Writer.begin(&buf, 55, 0); // CreateGC
@@ -371,6 +461,29 @@ fn askWm(w: *Window) Error!u64 {
     return w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
 }
 
+/// A reply asked at startup, null when the server answered with an
+/// error.
+fn startupReply(w: *Window, seq: u64, deadline: i64) Error!?[]const u8 {
+    return w.conn.awaitReply(seq, deadline) catch |e| switch (e) {
+        error.RequestFailed => null,
+        else => |x| x,
+    };
+}
+
+/// A GetProperty reply's atoms: the value when it is ATOM in 32-bit
+/// items (another client may have set anything), else none.
+fn atomsIn(reply: []const u8) []const u8 {
+    const v = wire.propertyValue(reply) catch return "";
+    return if (v.type == p.atom and v.format == 32) v.value else "";
+}
+
+/// RESOURCE_MANAGER's reply read: STRING in bytes, else nothing set.
+fn readResources(w: *Window, reply: []const u8) void {
+    const v = wire.propertyValue(reply) catch return;
+    const text = if (v.type == p.string and v.format == 8) v.value else "";
+    w.res = resources.parse(text, v.bytes_after > 0);
+}
+
 /// GetProperty's answer: a window named, else none (an error too).
 // ponytail: read once at open; a window manager started later isn't
 // seen, nor is the named window checked for the property in turn.
@@ -385,17 +498,19 @@ fn takeWm(w: *Window, seq: u64, deadline: i64) Error!bool {
 /// Asks each extension's versions (UseExtension for XKEYBOARD), one
 /// round trip for all; each an info log and null when the server lacks
 /// it, refuses it, or has one too old.
-fn versions(w: *Window, exts: [3]?Connection.Extension, deadline: i64) Error!void {
+fn versions(w: *Window, exts: [4]?Connection.Extension, deadline: i64) Error!void {
     const c = &w.conn;
-    var seqs: [3]u64 = @splat(0);
+    var seqs: [4]u64 = @splat(0);
     var b8: [8]u8 = undefined;
     var b12: [12]u8 = undefined;
     if (exts[0]) |e| seqs[0] = try c.send(xkb.useExtension(&b8, e.major), &.{});
     if (exts[1]) |e| seqs[1] = try c.send(xinput.queryVersion(&b8, e.major), &.{});
     if (exts[2]) |e| seqs[2] = try c.send(cursor_.Render.queryVersion(&b12, e.major), &.{});
+    if (exts[3]) |e| seqs[3] = try c.send(randr.queryVersion(&b12, e.major), &.{});
     if (exts[0] == null) log.info("the X server has no XKEYBOARD: keys come without names or text", .{});
     if (exts[1] == null) log.info("the X server has no XInputExtension: core pointer events, no smooth scrolling", .{});
     if (exts[2] == null) log.info("the X server has no RENDER: the window manager's cursor stays", .{});
+    if (exts[3] == null) log.info("the X server has no RANDR: frames every {d} ms", .{default_frame_ms});
     for (exts, seqs, 0..) |ext, seq, i| {
         const e = ext orelse continue;
         const r = c.awaitReply(seq, deadline) catch |err| switch (err) {
@@ -412,7 +527,10 @@ fn versions(w: *Window, exts: [3]?Connection.Extension, deadline: i64) Error!voi
             1 => if (xinput.versionOf(r)) |v| if (v[0] >= 2) {
                 w.xi = e;
             } else log.info("the X server's XInput is {d}.{d}, before XI2: core pointer events", .{ v[0], v[1] }),
-            else => w.render = cursor_.Render.ofVersion(e, r),
+            2 => w.render = cursor_.Render.ofVersion(e, r),
+            else => if (randr.versionOk(r) and e.first_event >= 64 and e.first_event <= 126) {
+                w.randr_ext = e;
+            } else log.info("the X server's RANDR is before 1.3: frames every {d} ms", .{default_frame_ms}),
         }
     }
 }
@@ -436,12 +554,23 @@ fn selectInput(w: *Window) Error!void {
         try w.ask(.devices);
     }
     if (w.render != null) try w.ask(.formats);
+    // RESOURCE_MANAGER's changes (xrdb), and the monitors'.
+    var b16: [16]u8 = undefined;
+    var cr = wire.Writer.begin(&b16, 2, 0); // ChangeWindowAttributes
+    cr.card32(w.root);
+    cr.values(&.{.{ 0x800, PropertyChangeMask }}, false);
+    _ = try c.send(try cr.finish(c.setup.maximum_request_length), &.{});
+    if (w.randr_ext) |x| {
+        var b12: [12]u8 = undefined;
+        _ = try c.send(randr.selectInput(&b12, x.major, w.root), &.{});
+        try w.ask(.screen);
+    }
 }
 
 /// Sends `a`'s request, unless one is on its way: then it's asked again
 /// once that one lands.
 fn ask(w: *Window, a: Ask) Error!void {
-    for (w.pending[0..w.pending_len]) |q| if (q.ask == a) {
+    for (w.pending[0..w.pending_len]) |q| if (q.ask == a or (a == .screen and q.ask == .crtc)) {
         w.again.insert(a);
         return;
     };
@@ -452,10 +581,21 @@ fn ask(w: *Window, a: Ask) Error!void {
         .map => xkb.getMap(&buf, w.xkb_ext.?.major),
         .devices => xinput.queryDevice(buf[0..8], w.xi.?.major),
         .formats => cursor_.Render.queryFormats(buf[0..4], w.render.?.major),
+        .resources => wire.getProperty(buf[0..24], w.root, p.resource_manager, p.string, resources.max_bytes / 4),
+        .net_state => wire.getProperty(buf[0..24], w.window, w.atoms.net_wm_state, p.atom, max_states),
+        .allowed => wire.getProperty(buf[0..24], w.window, w.atoms.net_wm_allowed_actions, p.atom, max_allowed),
+        .screen => randr.getScreenResourcesCurrent(buf[0..8], w.randr_ext.?.major, w.root),
+        .crtc => randr.getCrtcInfo(buf[0..12], w.randr_ext.?.major, w.rr.crtcs[w.rr_at], w.rr.config_timestamp),
     };
     const seq = try w.conn.send(req, &.{});
     w.pending[w.pending_len] = .{ .seq = seq, .ask = a };
     w.pending_len += 1;
+}
+
+/// Whether `a` is on its way.
+fn asking(w: *const Window, a: Ask) bool {
+    for (w.pending[0..w.pending_len]) |q| if (q.ask == a) return true;
+    return false;
 }
 
 /// The ask `seq` answers, taken off `pending`.
@@ -471,6 +611,7 @@ fn answered(w: *Window, seq: u64) ?Ask {
 /// Takes the reply (or error: `bytes` null) to `a`, then asks again if
 /// it changed meanwhile.
 fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
+    if (a == .crtc) return w.takeCrtc(bytes);
     if (bytes) |b| switch (a) {
         .flags => {
             w.detectable = xkb.detectable(b);
@@ -507,8 +648,98 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             w.render.?.takeFormats(b);
             try w.applyCursor();
         },
-    } else log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
+        .resources => {
+            w.readResources(b);
+            try w.rescale(resources.scaleOf(w.res.dpi));
+        },
+        .net_state => {
+            const st = ewmh.stateOf(atomsIn(b), w.atoms);
+            w.state.maximized = st.maximized;
+            w.state.fullscreen = st.fullscreen;
+        },
+        .allowed => {
+            const v = wire.propertyValue(b) catch wire.Property{ .type = 0, .format = 0, .value = "", .bytes_after = 0 };
+            if (v.type == p.atom and v.format == 32) {
+                const n = @min(v.value.len / 4 * 4, w.allowed.len);
+                @memcpy(w.allowed[0..n], v.value[0..n]);
+                w.allowed_len = n;
+            } else w.allowed_len = null;
+            w.capabilities = ewmh.capabilitiesOf(w.wm, w.supported[0..w.supported_len], if (w.allowed_len) |n| w.allowed[0..n] else null, w.atoms);
+        },
+        .screen => if (randr.parseResources(b)) |r| {
+            w.rr = r;
+            w.rr_at = 0;
+            w.rr_best = 0;
+            if (r.crtcs_len == 0) w.pace() else try w.ask(.crtc);
+        } else |_| {
+            log.info("the X server's RandR resources didn't read", .{});
+            w.rr_best = 0;
+            w.pace();
+        },
+        .crtc => unreachable,
+    } else {
+        log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
+        if (a == .screen) {
+            w.rr_best = 0;
+            w.pace();
+        }
+    }
     try w.askAgain(a);
+}
+
+/// A CRTC's mode taken (or its error passed over); the next CRTC asked,
+/// or after the last the frame time set and the resources asked again
+/// if they changed meanwhile.
+fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
+    if (bytes) |b| if (randr.crtcMode(b)) |mode| if (mode != 0) {
+        w.rr_best = @max(w.rr_best, w.rr.rateOf(mode));
+    };
+    w.rr_at += 1;
+    if (w.rr_at < w.rr.crtcs_len) return w.ask(.crtc);
+    w.pace();
+    try w.askAgain(.screen);
+}
+
+/// The frame time from the fastest monitor's rate (`rr_best`), else
+/// `default_frame_ms` (logged once).
+fn pace(w: *Window) void {
+    w.frame_ms = randr.frameMs(w.rr_best) orelse blk: {
+        if (!w.rr_logged) log.info("RandR names no monitor's refresh rate: frames every {d} ms", .{default_frame_ms});
+        w.rr_logged = true;
+        break :blk default_frame_ms;
+    };
+}
+
+/// A new scale (RESOURCE_MANAGER changed): the window keeps its pixels,
+/// so its logical size changes; the hints in pixels again, a `resize`,
+/// and the pointer where it is in the new logical pixels.
+fn rescale(w: *Window, scale120: u32) Error!void {
+    if (scale120 == w.scale120) return;
+    w.scale120 = scale120;
+    if (w.floating()) {
+        w.restore_width = w.toLogical(w.width);
+        w.restore_height = w.toLogical(w.height);
+    }
+    try w.normalHints();
+    w.pushSize();
+    if (w.pointer_at) |at| w.events.push(.{ .pointer_motion = at });
+}
+
+/// Neither maximized nor fullscreen.
+fn floating(w: *const Window) bool {
+    return !w.state.maximized and !w.state.fullscreen;
+}
+
+/// A logical size in pixels at the scale, rounded, 1 to `max_pixels`.
+fn toPixels(w: *const Window, logical_side: i32) i32 {
+    const v = @divFloor(@as(i64, logical_side) * w.scale120 + 60, 120);
+    return @intCast(std.math.clamp(v, 1, max_pixels));
+}
+
+/// Pixels as a logical size, rounded, at least 1.
+fn toLogical(w: *const Window, side: i32) i32 {
+    const v = @divFloor(@as(i64, side) * 120 + w.scale120 / 2, w.scale120);
+    return @intCast(std.math.clamp(v, 1, max_pixels));
 }
 
 fn askAgain(w: *Window, a: Ask) Error!void {
@@ -528,6 +759,7 @@ fn applyRepeat(w: *Window) void {
 /// The X event masks a window selects (X protocol § Events).
 const KeyPressMask = 1 << 0;
 const KeyReleaseMask = 1 << 1;
+const PropertyChangeMask = 1 << 22;
 const FocusChangeMask = 1 << 21;
 /// Buttons, crossings and motion: selected only without XI2 (whose
 /// events take their place).
@@ -628,13 +860,16 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
     try w.changeProperty(p.wm_class, p.string, 8, class);
 }
 
-/// Asks for a size in pixels (clamped to 1..`max_pixels`): before the
+/// Asks for a size in logical pixels (clamped to 1..`max_pixels`, then
+/// times the scale): before the
 /// window maps, the size it maps at (WM_NORMAL_HINTS' user size);
 /// after, a ConfigureWindow the window manager may grant (its
 /// ConfigureNotify says).
 pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
-    const cw = std.math.clamp(width, 1, max_pixels);
-    const ch = std.math.clamp(height, 1, max_pixels);
+    const lw = std.math.clamp(width, 1, max_pixels);
+    const lh = std.math.clamp(height, 1, max_pixels);
+    const cw = w.toPixels(lw);
+    const ch = w.toPixels(lh);
     var buf: [20]u8 = undefined;
     var r = wire.Writer.begin(&buf, 12, 0); // ConfigureWindow
     r.card32(w.window);
@@ -645,20 +880,21 @@ pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
     w.asked_height = ch;
     w.width = cw;
     w.height = ch;
-    w.restore_width = cw;
-    w.restore_height = ch;
+    w.restore_width = lw;
+    w.restore_height = lh;
     try w.normalHints();
     w.pushSize();
 }
 
-/// The smallest and largest size the window may take (WM_NORMAL_HINTS'
-/// minimum and maximum; 0 none).
+/// The smallest and largest size the window may take, logical
+/// (WM_NORMAL_HINTS' minimum and maximum in pixels; 0 none).
 pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
     w.limits = limits.sane();
     try w.normalHints();
 }
 
-/// WM_NORMAL_HINTS (ICCCM § 4.1.2.3) from `limits` and the size asked.
+/// WM_NORMAL_HINTS (ICCCM § 4.1.2.3) from `limits` and the size asked,
+/// in pixels at the scale.
 fn normalHints(w: *Window) Error!void {
     var h: [18]u32 = @splat(0);
     if (w.asked_width > 0) {
@@ -669,13 +905,13 @@ fn normalHints(w: *Window) Error!void {
     const l = w.limits;
     if (l.min_width > 0 or l.min_height > 0) {
         h[0] |= 16; // PMinSize
-        h[5] = @intCast(l.min_width);
-        h[6] = @intCast(l.min_height);
+        h[5] = @intCast(if (l.min_width > 0) w.toPixels(l.min_width) else 0);
+        h[6] = @intCast(if (l.min_height > 0) w.toPixels(l.min_height) else 0);
     }
     if (l.max_width > 0 or l.max_height > 0) {
         h[0] |= 32; // PMaxSize
-        h[7] = @intCast(if (l.max_width > 0) l.max_width else max_pixels);
-        h[8] = @intCast(if (l.max_height > 0) l.max_height else max_pixels);
+        h[7] = @intCast(if (l.max_width > 0) w.toPixels(l.max_width) else max_pixels);
+        h[8] = @intCast(if (l.max_height > 0) w.toPixels(l.max_height) else max_pixels);
     }
     try w.changeProperty(p.wm_normal_hints, p.wm_size_hints, 32, std.mem.sliceAsBytes(&h));
 }
@@ -689,8 +925,20 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
 }
 
 /// Says where the cursor theme is (`openFromEnv` passes the
-/// environment's); the strings are copied, the cursors made before freed.
-pub fn setCursorEnv(w: *Window, env: xcursor.Env) Error!void {
+/// environment's); no theme or size given: Xcursor.theme and
+/// Xcursor.size from the resources, else 24 at the window's scale. The
+/// strings are copied, the cursors made before freed.
+// ponytail: the resources' cursor theme and size as they were here; a
+// later xrdb isn't followed.
+pub fn setCursorEnv(w: *Window, given: xcursor.Env) Error!void {
+    // The environment's theme and size, else the resources' (Xcursor.*),
+    // else 24 at the window's scale.
+    var env = given;
+    var size_buf: [12]u8 = undefined;
+    if (env.theme == null or env.theme.?.len == 0) env.theme = w.res.cursorTheme();
+    if (env.size == null or env.size.?.len == 0) {
+        env.size = std.fmt.bufPrint(&size_buf, "{d}", .{w.res.cursor_size orelse 24 * w.scale120 / 120}) catch unreachable;
+    }
     const copy = try xcursor.dupeEnv(w.gpa, env);
     w.gpa.free(w.cursor_env_mem);
     w.cursor_env_mem = copy.mem;
@@ -740,6 +988,133 @@ fn defineCursor(w: *Window, xid: u32) Error!void {
     w.cursor_shown = w.cursor;
 }
 
+/// Says who draws the title bar and borders: `.client` takes the
+/// window manager's frame away (_MOTIF_WM_HINTS with no decorations, as
+/// GTK's client-side decorations do), `.server` puts it back (the hint
+/// deleted, if set). `decorations` says which; without a window manager
+/// no frame shows either way.
+// ponytail: no _GTK_FRAME_EXTENTS (the shadow zui's frame draws isn't
+// told to the window manager, which snaps and tiles to the window's
+// edge).
+pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
+    switch (d) {
+        .client => {
+            try w.changeProperty(w.atoms.motif_wm_hints, w.atoms.motif_wm_hints, 32, std.mem.sliceAsBytes(&ewmh.motif_no_decorations));
+            w.motif = true;
+        },
+        .server => if (w.motif) {
+            var buf: [12]u8 = undefined;
+            var r = wire.Writer.begin(&buf, 19, 0); // DeleteProperty
+            r.card32(w.window);
+            r.card32(w.atoms.motif_wm_hints);
+            _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+            w.motif = false;
+        },
+    }
+    w.decorations = d;
+}
+
+/// Asks the window manager for what the window's title bar or borders
+/// were used for (EWMH, `ewmh.zig`): maximize and fullscreen through
+/// _NET_WM_STATE (before the window maps, the state it maps with),
+/// minimize through WM_CHANGE_STATE, move and resize from the button
+/// press held (_NET_WM_MOVERESIZE, the press's grab let go first; the
+/// pointer then leaves, the window manager has it), the window menu at
+/// a point (_GTK_SHOW_WINDOW_MENU). `close` queues a `close` event.
+/// Without a window manager, or what it supports, the rest do nothing.
+// ponytail: a minimize before the window maps is dropped (WM_HINTS'
+// initial state would do).
+pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
+    if (r == .close) return w.push(.close);
+    if (!w.wm or w.gone) return;
+    const a = &w.atoms;
+    switch (r) {
+        .maximize, .unmaximize, .fullscreen, .unfullscreen => {
+            const on = r == .maximize or r == .fullscreen;
+            const maximize = r == .maximize or r == .unmaximize;
+            if (!w.mapped) {
+                if (maximize) w.want_maximized = on else w.want_fullscreen = on;
+                var list: [3]u32 = undefined;
+                const atoms = ewmh.stateAtoms(&list, w.want_maximized, w.want_fullscreen, w.atoms);
+                return w.changeProperty(a.net_wm_state, p.atom, 32, std.mem.sliceAsBytes(atoms));
+            }
+            const first = if (maximize) a.net_wm_state_maximized_vert else a.net_wm_state_fullscreen;
+            const second = if (maximize) a.net_wm_state_maximized_horz else 0;
+            try w.message(a.net_wm_state, .{ if (on) ewmh.add else ewmh.remove, first, second, ewmh.from_app, 0 });
+        },
+        .minimize => if (w.mapped) try w.message(a.wm_change_state, .{ ewmh.iconic, 0, 0, 0, 0 }),
+        .move, .resize => {
+            if (!w.moveresize) return;
+            const dir = ewmh.direction(r) orelse return;
+            const held = w.press orelse return;
+            try w.ungrab(held);
+            try w.message(a.net_wm_moveresize, .{ coord(held.root_x), coord(held.root_y), dir, held.button, ewmh.from_app });
+            w.press = null;
+            w.leave();
+        },
+        .window_menu => |at| {
+            if (!w.capabilities.window_menu) return;
+            const held = w.press orelse return;
+            try w.ungrab(held);
+            try w.message(a.gtk_show_window_menu, .{ held.device orelse 0, coord(held.root_x + (at.x - held.x)), coord(held.root_y + (at.y - held.y)), 0, 0 });
+            w.press = null;
+            w.leave();
+        },
+        .close => unreachable,
+    }
+}
+
+/// A position for a client message: whole pixels, NaN 0.
+fn coord(v: f32) u32 {
+    if (std.math.isNan(v)) return 0;
+    const n: i32 = @intFromFloat(std.math.clamp(@round(v), -32768, 32767));
+    return @bitCast(n);
+}
+
+/// A ClientMessage about the window to the root (the window manager).
+fn message(w: *Window, @"type": u32, data: [5]u32) Error!void {
+    var buf: [44]u8 = undefined;
+    _ = try w.conn.send(ewmh.clientMessage(&buf, w.root, w.window, @"type", data), &.{});
+}
+
+/// Lets go of the implicit grab a held press made (XI2's, or the
+/// core's), so the window manager can take the pointer.
+fn ungrab(w: *Window, held: Press) Error!void {
+    var buf: [12]u8 = undefined;
+    if (held.device) |dev| if (w.xi) |x| {
+        _ = try w.conn.send(xinput.ungrabDevice(&buf, x.major, dev, held.time), &.{});
+        return;
+    };
+    var r = wire.Writer.begin(&buf, 27, 0); // UngrabPointer
+    r.card32(held.time);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+/// Asks the window manager to bring the window to the front and focus
+/// it (_NET_ACTIVE_WINDOW) at the time in `token` (a launcher's startup
+/// id, `..._TIME<n>`), else the latest input's. The window manager
+/// decides; nothing before the window maps or without one.
+pub fn activate(w: *Window, token: []const u8) Error!void {
+    try w.activeWindow(ewmh.timeOfToken(token) orelse w.input_time);
+}
+
+/// `activate` at the latest input's time (#564: another window of the
+/// app asked).
+pub fn raise(w: *Window) Error!void {
+    try w.activeWindow(w.input_time);
+}
+
+fn activeWindow(w: *Window, time: u32) Error!void {
+    if (!w.wm or !w.mapped or w.gone) return;
+    try w.message(w.atoms.net_active_window, .{ ewmh.from_app, time, 0, 0, 0 });
+}
+
+/// The window's handle for other clients: its XID in hex, what a portal
+/// dialog takes as its parent (`x11:<xid>`, `handle_kind`).
+pub fn exportHandle(w: *Window) Error!?[]const u8 {
+    return std.fmt.bufPrint(&w.handle_buf, "{x}", .{w.window}) catch unreachable;
+}
+
 /// Puts `e` in the window's queue as if the server had sent it.
 pub fn inject(w: *Window, e: Event) void {
     w.events.push(e);
@@ -774,7 +1149,7 @@ pub fn frame(w: *Window) Error!Buffer {
         .pixels = w.pixels(),
         .width = w.memory_width,
         .height = w.memory_height,
-        .scale = 1,
+        .scale = w.scale(),
         .stride = @intCast(w.memory_width),
     };
 }
@@ -810,7 +1185,7 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
     w.owed = false;
     for (areas) |a| if (!try w.put(a)) break;
     w.drawn = true;
-    w.next_frame_ms = t + frame_ms;
+    w.next_frame_ms = t + w.frame_ms;
 }
 
 /// Puts area `a` of the frame in memory in the window, clipped to it.
@@ -842,7 +1217,7 @@ pub fn needsCommit(w: *const Window) bool {
 /// later.
 pub fn requestFrame(w: *Window) Error!void {
     const t = Connection.now();
-    if (w.next_frame_ms <= t) w.next_frame_ms = t + frame_ms;
+    if (w.next_frame_ms <= t) w.next_frame_ms = t + w.frame_ms;
 }
 
 /// Whether a frame may be drawn now: its time has come, the last one's
@@ -937,10 +1312,15 @@ fn drain(w: *Window, most: usize) Error!usize {
 
 /// A `resize` event when the size changed since the last one.
 fn pushSize(w: *Window) void {
-    const size: Event.Size = .{ .width = w.width, .height = w.height, .scale = 1 };
+    const size: Event.Size = .{ .width = w.width, .height = w.height, .scale = w.scale() };
     if (std.meta.eql(size, w.reported_size)) return;
     w.reported_size = size;
     w.events.push(.{ .resize = size });
+}
+
+/// The scale as a factor.
+pub fn scale(w: *const Window) f32 {
+    return @as(f32, @floatFromInt(w.scale120)) / 120;
 }
 
 /// `e` after the size it came after.
@@ -962,6 +1342,8 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
     // XKB's events from the server only (another client's has the top
     // bit, and so no extension's number).
     if (w.xkb_ext) |x| if (b[0] == x.first_event) return w.xkbEvent(b);
+    // RandR's screen or CRTC changes, from the server: the rates again.
+    if (w.randr_ext) |x| if (b[0] == x.first_event + randr.screen_change_notify or b[0] == x.first_event + randr.notify) return w.ask(.screen);
     // The window's own structure only from the server (another client's
     // SendEvent sets the top bit); ClientMessages are always sent ones.
     switch (b[0]) {
@@ -971,8 +1353,13 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         22 => if (card32(b, 8) == w.window) { // ConfigureNotify
             w.width = std.math.clamp(card16(b, 20), 1, max_pixels);
             w.height = std.math.clamp(card16(b, 22), 1, max_pixels);
-            w.restore_width = w.width;
-            w.restore_height = w.height;
+            // The size it comes back to: a floating one's, not one the
+            // window manager gives as it maximizes (its state on its
+            // way: the configure came first).
+            if (w.floating() and !w.asking(.net_state)) {
+                w.restore_width = w.toLogical(w.width);
+                w.restore_height = w.toLogical(w.height);
+            }
         },
         17 => if (card32(b, 8) == w.window and !w.gone) { // DestroyNotify
             w.gone = true;
@@ -983,6 +1370,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (what == w.atoms.wm_delete_window) w.push(.close);
             if (what == w.atoms.net_wm_ping) try w.pong(b);
         },
+        28 => try w.propertyNotify(b), // PropertyNotify
         2, 3 => if (card32(b, 12) == w.window) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
         // the keyboard is grabbed; the pointer's window's under
@@ -992,6 +1380,18 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         4, 5, 6, 7, 8 => if (w.xi == null and card32(b, 12) == w.window) w.corePointer(b),
         else => {},
     }
+}
+
+/// A property changed (from the server: another client's SendEvent
+/// isn't heard): the resources on the root; the window's state and
+/// allowed actions once it maps (before, its _NET_WM_STATE is ours).
+fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
+    const window = card32(b, 4);
+    const atom = card32(b, 8);
+    if (window == w.root and atom == p.resource_manager) return w.ask(.resources);
+    if (window != w.window or !w.mapped) return;
+    if (atom == w.atoms.net_wm_state) return w.ask(.net_state);
+    if (atom == w.atoms.net_wm_allowed_actions) return w.ask(.allowed);
 }
 
 /// A crossing or focus change's detail for a child window's, and a focus
@@ -1057,19 +1457,26 @@ fn corePointer(w: *Window, b: *const [32]u8) void {
     const y: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 26))));
     const mods = w.keys.modsOf(@truncate(card16(b, 28)));
     switch (b[0]) {
-        4, 5 => w.button(b[1], b[0] == 4, x, y, card32(b, 4), mods),
+        4, 5 => w.button(b[1], b[0] == 4, .{ .x = x, .y = y, .root_x = @floatFromInt(@as(i16, @bitCast(card16(b, 20)))), .root_y = @floatFromInt(@as(i16, @bitCast(card16(b, 22)))), .button = b[1], .time = card32(b, 4), .device = null }, mods),
         6 => w.motion(x, y),
         7 => if (b[1] != notify_inferior and b[30] == notify_normal) w.enter(x, y),
         else => if (b[1] != notify_inferior and b[30] == notify_normal) w.leave(),
     }
 }
 
-fn button(w: *Window, detail: u32, pressed: bool, x: f32, y: f32, time: u32, mods: @import("../key.zig").Mods) void {
+/// A button: a wheel's notch, or a button pressed or released (the
+/// press kept while held, `at`, for a move or the window menu).
+fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../key.zig").Mods) void {
     switch (xinput.press(detail)) {
         .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
         .button => |which| {
-            if (pressed) w.input_time = time;
-            w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = x, .y = y, .time = time, .mods = mods } });
+            if (pressed) {
+                w.input_time = at.time;
+                w.press = at;
+            } else if (w.press) |held| if (held.button == detail) {
+                w.press = null;
+            };
+            w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = at.x, .y = at.y, .time = at.time, .mods = mods } });
         },
     }
 }
@@ -1110,7 +1517,7 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             // Wheels the server also sends as scroll valuators; other
             // emulated buttons (a touchscreen's taps) are clicks, as GTK.
             if (d.flags & xinput.pointer_emulated != 0 and d.detail >= 4 and d.detail <= 7) return;
-            w.button(d.detail, d.evtype == xinput.ev.button_press, d.x, d.y, d.time, w.keys.modsOf(d.mods));
+            w.button(d.detail, d.evtype == xinput.ev.button_press, .{ .x = d.x, .y = d.y, .root_x = d.root_x, .root_y = d.root_y, .button = d.detail, .time = d.time, .device = d.deviceid }, w.keys.modsOf(d.mods));
         },
         xinput.ev.enter, xinput.ev.leave => {
             const c = xinput.crossingEvent(b) orelse return;
@@ -1219,7 +1626,10 @@ test "x11: open creates the window with ICCCM and EWMH properties, and maps it o
     try testing.expectEqual(w.window, cw.card32(4));
     try testing.expectEqual(0x100, cw.card32(8)); // the root
     try testing.expectEqual(0x811, cw.card32(28)); // back-pixmap, bit gravity, event mask
-    try testing.expectEqual(ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask, cw.card32(40));
+    try testing.expectEqual(ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | PropertyChangeMask, cw.card32(40));
+    // The root's property changes heard (RESOURCE_MANAGER).
+    const root_attrs = f.nth(2, null, 0).?;
+    try testing.expectEqual([3]u32{ 0x100, 0x800, PropertyChangeMask }, [3]u32{ root_attrs.card32(4), root_attrs.card32(8), root_attrs.card32(12) });
     try testing.expectEqual(0, f.count(8, null)); // not mapped
     try testing.expectEqualStrings("Hello", propertyData(f, p.wm_name, &pb));
     try testing.expectEqualStrings("Hello", propertyData(f, f.atom("_NET_WM_NAME"), &pb));
@@ -2279,9 +2689,10 @@ test "x11: cursors from the theme through RENDER, made once a shape; none in the
     try testing.expectEqual(32, pm.bytes[1]);
     // The default first (not in the theme), then text, default, text.
     var cursors: [4]u32 = undefined;
-    for (&cursors, 0..) |*c, i| c.* = f.nth(2, null, @intCast(i)).?.card32(12);
+    // The first ChangeWindowAttributes is the root's (its property changes).
+    for (&cursors, 0..) |*c, i| c.* = f.nth(2, null, @intCast(i + 1)).?.card32(12);
     try testing.expectEqual([4]u32{ 0, cc.card32(4), 0, cc.card32(4) }, cursors);
-    try testing.expectEqual(4, f.count(2, null));
+    try testing.expectEqual(5, f.count(2, null));
     // Another theme: the cursors made freed, the window's own again.
     try w.setCursorEnv(.{ .theme = "none", .path = "/nonexistent" });
     try f.waitSeq(w.conn.sent);
@@ -2321,7 +2732,7 @@ test "x11: RENDER refusing a cursor leaves the window manager's; without RENDER,
             try w.setCursor(.text);
             try f.waitSeq(w.conn.sent);
             try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
-        } else try testing.expectEqual(0, f.count(2, null));
+        } else try testing.expectEqual(1, f.count(2, null)); // the root's alone
     }
 }
 
@@ -2700,4 +3111,577 @@ test "x11: core keys, buttons and crossings for another window are passed over" 
     }
     var evs: [4]Event = undefined;
     try testing.expectEqual(0, takeAll(&w, &evs).len);
+}
+
+/// The EWMH hints a window manager supports in the tests (#791).
+const all_supported: []const []const u8 = &.{ "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW", "_GTK_SHOW_WINDOW_MENU" };
+
+/// A ClientMessage SendEvent's type and data (test-only).
+const Sent = struct { dest: u32, mask: u32, window: u32, type: u32, data: [5]u32 };
+
+fn sentOf(r: test_server.Request) Sent {
+    var d: [5]u32 = undefined;
+    for (&d, 0..) |*x, i| x.* = r.card32(24 + 4 * i);
+    return .{ .dest = r.card32(4), .mask = r.card32(8), .window = r.card32(16), .type = r.card32(20), .data = d };
+}
+
+/// The ClientMessages of `type` the window sent (test-only).
+fn sentOfType(f: *Fake, @"type": u32, out: []Sent) []Sent {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| if (r.opcode == 25 and r.bytes[12] == 33 and r.card32(20) == @"type" and n < out.len) {
+        out[n] = sentOf(r);
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// GetProperty requests for `atom` (test-only).
+fn getPropertyCount(f: *Fake, atom: u32) usize {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| n += @intFromBool(r.opcode == 20 and r.card32(8) == atom);
+    return n;
+}
+
+fn atomList(comptime n: usize, atoms: [n]u32) [n * 4]u8 {
+    return @bitCast(atoms);
+}
+
+/// The 4-byte words of a ChangeProperty's data (test-only).
+fn words(data: []const u8, out: []u32) []u32 {
+    const n = @min(data.len / 4, out.len);
+    for (out[0..n], 0..) |*x, i| x.* = std.mem.readInt(u32, data[4 * i ..][0..4], .little);
+    return out[0..n];
+}
+
+test "x11: Xft.dpi 192 opens at scale 2: the window, its hints and frames in pixels, sizes asked in logical ones" {
+    const f = try Fake.start(.{ .shm = false, .resources = "Xft.antialias: 1\nXft.dpi:\t192\n" });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(240, w.scale120);
+    const cw = f.nth(1, null, 0).?;
+    try testing.expectEqual([2]u16{ 1600, 1200 }, [2]u16{ cw.card16(16), cw.card16(18) });
+    try testing.expectEqual(Event{ .resize = .{ .width = 1600, .height = 1200, .scale = 2 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ default_width, default_height }, [2]i32{ w.restore_width, w.restore_height });
+    const px = try w.frame();
+    try testing.expectEqual([3]f32{ 1600, 1200, 2 }, [3]f32{ @floatFromInt(px.width), @floatFromInt(px.height), px.scale });
+    try w.setLimits(.{ .min_width = 200, .min_height = 100 });
+    try w.setSize(640, 480);
+    try testing.expectEqual(Event{ .resize = .{ .width = 1280, .height = 960, .scale = 2 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ 640, 480 }, [2]i32{ w.restore_width, w.restore_height });
+    try f.waitCount(12, null, 1);
+    const cfg = f.nth(12, null, -1).?;
+    try testing.expectEqual([2]u32{ 1280, 960 }, [2]u32{ cfg.card32(12), cfg.card32(16) });
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [18]u32 = undefined;
+    const hints = words(propertyData(f, p.wm_normal_hints, &pb), &hw);
+    try testing.expectEqual([4]u32{ 1280, 960, 400, 200 }, [4]u32{ hints[3], hints[4], hints[5], hints[6] });
+    // Configures are pixels; the size come back to is logical.
+    try sendWait(f, &w, &configure(w.window, 1000, 701));
+    try testing.expectEqual([2]i32{ 500, 351 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: Xft.dpi changed at run time: the scale follows, the window keeps its pixels, the pointer is where it was" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setLimits(.{ .min_width = 100, .min_height = 100 });
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 10, 20, 0));
+    while (w.nextEvent()) |_| {}
+    // Another client's PropertyNotify: nothing asked.
+    const asked = getPropertyCount(f, p.resource_manager);
+    var fake_notify = test_server.propertyNotify(w.root, p.resource_manager, false);
+    fake_notify[0] |= 0x80;
+    try sendWait(f, &w, &fake_notify);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(asked, getPropertyCount(f, p.resource_manager));
+    // One on another window isn't the root's.
+    try sendWait(f, &w, &test_server.propertyNotify(w.window, p.resource_manager, false));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(asked, getPropertyCount(f, p.resource_manager));
+    f.setProperty(w.root, p.resource_manager, p.string, 8, "Xft.dpi: 144\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(180, w.scale120);
+    try testing.expectEqual(Event{ .resize = .{ .width = 800, .height = 600, .scale = 1.5 } }, w.nextEvent().?);
+    try testing.expectEqual(Event{ .pointer_motion = .{ .x = 10, .y = 20 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ 533, 400 }, [2]i32{ w.restore_width, w.restore_height });
+    try f.waitSeq(w.conn.sent);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [18]u32 = undefined;
+    const hints = words(propertyData(f, p.wm_normal_hints, &pb), &hw);
+    try testing.expectEqual([2]u32{ 150, 150 }, [2]u32{ hints[5], hints[6] });
+    // A property of another type: no dpi, scale 1.
+    f.setProperty(w.root, p.resource_manager, p.cardinal, 8, "Xft.dpi: 192\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+}
+
+test "x11: a RESOURCE_MANAGER that isn't STRING is no resources, even from a server sending it whatever was asked" {
+    const f = try Fake.start(.{ .shm = false, .ignore_type = true });
+    defer f.stop();
+    f.setProperty(0x100, p.resource_manager, p.cardinal, 8, "Xft.dpi: 192\n", false);
+    var w = try openOn(f);
+    defer w.close();
+    try testing.expectEqual(120, w.scale120);
+}
+
+test "x11: the cursor's size and theme: the environment's, else Xcursor's resources, else 24 at the scale" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{ .{ .size = 24, .w = 4, .h = 4 }, .{ .size = 48, .w = 8, .h = 8 } });
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    for ([_]struct { []const u8, xcursor.Env, u16 }{
+        .{ "Xcursor.size: 48\nXcursor.theme: t\n", .{ .path = path }, 8 },
+        .{ "Xft.dpi: 192\n", .{ .theme = "t", .path = path }, 8 },
+        .{ "Xcursor.size: 48\nXcursor.theme: none\n", .{ .theme = "t", .size = "24", .path = path }, 4 },
+        .{ "", .{ .theme = "t", .path = path }, 4 },
+    }) |c| {
+        const f = try Fake.start(.{ .shm = false, .resources = c[0] });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(c[1]);
+        try w.setCursor(.text);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(c[2], f.nth(53, null, -1).?.card16(12));
+    }
+}
+
+test "x11: setDecorations: the client's takes the window manager's frame away (Motif hints), the server's puts it back" {
+    const f = try Fake.start(.{ .shm = false, .wm = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(.server, w.decorations);
+    try w.setDecorations(.server); // nothing set: nothing to delete
+    try w.setDecorations(.client);
+    try testing.expectEqual(.client, w.decorations);
+    try f.waitSeq(w.conn.sent);
+    const motif = f.atom("_MOTIF_WM_HINTS");
+    const r = findProperty(f, motif).?;
+    try testing.expectEqual(motif, r.card32(12)); // its type
+    try testing.expectEqual(32, r.bytes[16]);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [5]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 2, 0, 0, 0, 0 }, words(propertyData(f, motif, &pb), &hw));
+    try testing.expectEqual(0, f.count(19, null));
+    try w.setDecorations(.server);
+    try w.setDecorations(.server);
+    try testing.expectEqual(.server, w.decorations);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(19, null)); // DeleteProperty, once
+    try testing.expectEqual(motif, f.nth(19, null, 0).?.card32(8));
+}
+
+test "x11: requests: before mapping the state it maps with, after it messages to the window manager; none without one" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        const st = f.atom("_NET_WM_STATE");
+        const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+        const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+        const full = f.atom("_NET_WM_STATE_FULLSCREEN");
+        var pb: [test_server.Request.kept]u8 = undefined;
+        var aw: [4]u32 = undefined;
+        try w.request(.maximize);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualSlices(u32, &.{ vert, horz }, words(propertyData(f, st, &pb), &aw));
+        try testing.expectEqual(p.atom, findProperty(f, st).?.card32(12));
+        try w.request(.fullscreen);
+        try w.request(.unmaximize);
+        try w.request(.minimize); // not before mapping
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualSlices(u32, &.{full}, words(propertyData(f, st, &pb), &aw));
+        try testing.expectEqual(0, f.count(25, null));
+        try w.present(try w.frame(), null);
+        try w.request(.maximize);
+        try w.request(.unfullscreen);
+        try w.request(.minimize);
+        try w.request(.close);
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const states = sentOfType(f, st, &out);
+        try testing.expectEqual(2, states.len);
+        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = st, .data = .{ 1, vert, horz, 1, 0 } }, states[0]);
+        try testing.expectEqual([5]u32{ 0, full, 0, 1, 0 }, states[1].data);
+        const change = sentOfType(f, f.atom("WM_CHANGE_STATE"), &out);
+        try testing.expectEqual(1, change.len);
+        try testing.expectEqual(3, change[0].data[0]); // IconicState
+        var evs: [4]Event = undefined;
+        try testing.expectEqualSlices(Event, &.{.close}, takeAll(&w, &evs));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.request(.maximize);
+        try w.present(try w.frame(), null);
+        try w.request(.fullscreen);
+        try w.request(.minimize);
+        try w.request(.move);
+        try w.request(.close);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(findProperty(f, f.atom("_NET_WM_STATE")) == null);
+        try testing.expectEqual(0, f.count(25, null));
+        var evs: [4]Event = undefined;
+        try testing.expectEqualSlices(Event, &.{.close}, takeAll(&w, &evs));
+    }
+}
+
+test "x11: a _NET_SUPPORTED longer than asked for is cut to max_supported atoms, never past the buffer" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported, .supported_overlong = max_supported + 600 });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    try testing.expectEqual(max_supported * 4, w.supported_len);
+    // The first ones kept: what the window manager supports still reads.
+    try testing.expect(w.moveresize and w.capabilities.maximize);
+    try testing.expectEqual(0xf00000 + max_supported - 1, std.mem.readInt(u32, w.supported[w.supported.len - 4 ..][0..4], .little));
+}
+
+test "x11: the state the window manager sets: maximized both ways, fullscreen; another type, a cut atom or another client's notify is no state" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+    const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    const full = f.atom("_NET_WM_STATE_FULLSCREEN");
+    // Before it maps, our own property is no state.
+    try w.request(.maximize);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), false);
+    try sendWait(f, &w, &test_server.propertyNotify(w.window, st, false));
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try w.present(try w.frame(), null);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{ .maximized = true }, w.state);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, full }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{ .fullscreen = true }, w.state);
+    // Hostile: another type, a format of 8, a cut atom.
+    f.setProperty(w.window, st, p.string, 32, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    f.setProperty(w.window, st, p.atom, 8, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+    // Another client's PropertyNotify asks nothing.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{full}), false);
+    const before = getPropertyCount(f, st);
+    var fake_notify = test_server.propertyNotify(w.window, st, false);
+    fake_notify[0] |= 0x80;
+    try sendWait(f, &w, &fake_notify);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before, getPropertyCount(f, st));
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+}
+
+test "x11: a state change and a configure in one read: the maximized size isn't the size come back to; two changes ask twice" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    const st = f.atom("_NET_WM_STATE");
+    const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+    const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 1000, 700)));
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try testing.expectEqual([2]i32{ 1000, 700 }, [2]i32{ w.width, w.height });
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // A configure while maximized isn't one either.
+    try sendWait(f, &w, &configure(w.window, 1000, 690));
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Back to floating; then the user's own size is.
+    f.setProperty(w.window, st, p.atom, 32, "", false);
+    const before = getPropertyCount(f, st);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ test_server.propertyNotify(w.window, st, false)));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before + 2, getPropertyCount(f, st)); // one, then one more
+    try testing.expect(!w.state.maximized);
+    try sendWait(f, &w, &configure(w.window, 700, 500));
+    try testing.expectEqual([2]i32{ 700, 500 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: capabilities: none without a window manager; what it supports, narrowed by what it allows" {
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(WindowFrame.Capabilities{ .window_menu = false, .maximize = false, .fullscreen = false, .minimize = false }, w.capabilities);
+    }
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{ "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_GTK_SHOW_WINDOW_MENU" } });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false }, w.capabilities);
+    try w.present(try w.frame(), null);
+    const allowed = f.atom("_NET_WM_ALLOWED_ACTIONS");
+    f.setProperty(w.window, allowed, p.atom, 32, &atomList(1, .{f.atom("_NET_WM_ACTION_FULLSCREEN")}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false, .minimize = false }, w.capabilities);
+    f.setProperty(w.window, allowed, p.string, 8, "garbage", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false }, w.capabilities);
+}
+
+/// A core button event with its root position (test-only).
+fn coreButtonAt(w: *const Window, code: u8, detail: u8, x: i16, y: i16, rx: i16, ry: i16, time: u32) [32]u8 {
+    var b = coreButton(w, code, detail, x, y, 0);
+    std.mem.writeInt(u32, b[4..8], time, .little);
+    std.mem.writeInt(i16, b[20..22], rx, .little);
+    std.mem.writeInt(i16, b[22..24], ry, .little);
+    return b;
+}
+
+test "x11: move and resize from a held press: the grab let go (XI2's or the core's), _NET_WM_MOVERESIZE at the press, the pointer gone" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.request(.move); // no press: nothing
+        // A press let go: none held, nothing either.
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 1, .y = 1, .time = 40, .device = 3 });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 1, .y = 1, .time = 41, .device = 3 });
+        try w.request(.move);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .root = .{ 110, 220 }, .time = 50, .device = 3 });
+        while (w.nextEvent()) |_| {}
+        try w.request(.move);
+        try f.waitSeq(w.conn.sent);
+        const ug = f.nth(test_server.xi_major, 52, 0).?;
+        try testing.expectEqual([2]u32{ 50, 3 }, [2]u32{ ug.card32(4), ug.card16(8) });
+        var out: [4]Sent = undefined;
+        const moves = sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out);
+        try testing.expectEqual(1, moves.len);
+        try testing.expectEqual([5]u32{ 110, 220, 8, 1, 1 }, moves[0].data);
+        try testing.expect(ug.seq < f.nth(25, null, -1).?.seq);
+        try testing.expectEqual(Event.pointer_leave, w.nextEvent().?);
+        // Released: no more.
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 10, .y = 20 });
+        try w.request(.{ .resize = .{ .right = true } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(1, sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out).len);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported, .xi = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendWait(f, &w, &coreButtonAt(&w, 4, 1, 5, 6, 305, 406, 60));
+        try w.request(.{ .resize = .{ .bottom = true, .right = true } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(60, f.nth(27, null, 0).?.card32(4)); // UngrabPointer
+        var out: [4]Sent = undefined;
+        try testing.expectEqual([5]u32{ 305, 406, 4, 1, 1 }, sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out)[0].data);
+    }
+    {
+        // A window manager without _NET_WM_MOVERESIZE: nothing.
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1 });
+        try w.request(.move);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+        try testing.expectEqual(0, f.count(test_server.xi_major, 52));
+    }
+}
+
+test "x11: the window menu: _GTK_SHOW_WINDOW_MENU at the point on the root, from a held press; not without one or without support" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3, .x = 5, .y = 6, .root = .{ 105, 206 }, .device = 2 });
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const menus = sentOfType(f, f.atom("_GTK_SHOW_WINDOW_MENU"), &out);
+        try testing.expectEqual(1, menus.len);
+        try testing.expectEqual([5]u32{ 2, 107, 208, 0, 0 }, menus[0].data);
+        try testing.expectEqual(1, f.count(test_server.xi_major, 52));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3 });
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+    }
+}
+
+test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the last input's; nothing before mapping or without a window manager" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.activate("x_TIME5");
+        try w.raise();
+        try w.present(try w.frame(), null);
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 77));
+        try w.raise();
+        try w.activate("gnome-shell-1-box-app-0_TIME123");
+        try w.activate("no time");
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+        try testing.expectEqual(3, got.len);
+        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = f.atom("_NET_ACTIVE_WINDOW"), .data = .{ 1, 77, 0, 0, 0 } }, got[0]);
+        try testing.expectEqual(123, got[1].data[1]);
+        try testing.expectEqual(77, got[2].data[1]);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.raise();
+        try w.activate("x_TIME5");
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+    }
+}
+
+test "x11: exportHandle: the window's XID in hex, for a portal's x11: parent" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{x}", .{w.window}), (try w.exportHandle()).?);
+    try testing.expectEqualStrings("x11", handle_kind);
+}
+
+test "x11: frames paced to the fastest monitor RandR lists; without RandR 1.3, or its CRTCs refused, 16 ms; a change asks again" {
+    const modes: []const [5]u32 = &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x51, 356_400_000, 2200, 1125, 0 } };
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(16, w.frame_ms);
+        try testing.expectEqual(1, f.count(test_server.randr_major, randr.op.select_input));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .crtcs = &.{ 0x41, 0x42, 0x43 }, .crtc_modes = &.{ 0x51, 0x50, 0 }, .modes = modes });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expectEqual(6, w.frame_ms);
+        try testing.expectEqual(3, f.count(test_server.randr_major, randr.op.get_crtc_info));
+        // The fast monitor off: asked again on RandR's notify (not on
+        // another client's), back to 60 Hz.
+        f.acquire();
+        f.opts.crtc_modes = &.{ 0x50, 0, 0 };
+        f.release();
+        var fake_change: [32]u8 = @splat(0);
+        fake_change[0] = test_server.randr_first_event | 0x80;
+        try sendWait(f, &w, &fake_change);
+        fake_change[0] = (test_server.randr_first_event + 1) | 0x80; // RRNotify
+        try sendWait(f, &w, &fake_change);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(1, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+        var change: [32]u8 = @splat(0);
+        change[0] = test_server.randr_first_event + 1; // RRNotify
+        try sendWait(f, &w, &change);
+        try settle(&w);
+        try testing.expectEqual(16, w.frame_ms);
+        // Two in one read: one asked, one more after it.
+        f.acquire();
+        f.opts.crtc_modes = &.{ 0x51, 0, 0 };
+        f.release();
+        try sendWait(f, &w, &(change ++ change));
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(4, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+        try testing.expectEqual(6, w.frame_ms);
+    }
+    for ([_]test_server.Options{
+        .{ .shm = false, .randr = false },
+        .{ .shm = false, .randr_minor = 2, .modes = modes, .crtc_modes = &.{0x51} },
+        .{ .shm = false, .crtc_fails = true, .modes = modes, .crtc_modes = &.{0x51} },
+        .{ .shm = false, .crtcs = &.{}, .crtc_modes = &.{} },
+    }, 0..) |o, i| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(default_frame_ms, w.frame_ms);
+        if (i < 2) try testing.expectEqual(0, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+    }
+}
+
+test "x11: out of memory anywhere while opening at a scale, with a window manager and RandR, leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const f = try Fake.start(.{ .wm = true, .supported = all_supported, .resources = "Xft.dpi: 192\nXcursor.size: 30\n" });
+            defer f.stop();
+            const c = try Connection.open(gpa, f.takeClient(), null, 0, 1000);
+            var w = try open(gpa, c, "t");
+            defer w.close();
+            try w.setDecorations(.client);
+            _ = try w.frame();
+        }
+    }.run, .{});
 }

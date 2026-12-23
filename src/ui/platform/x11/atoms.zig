@@ -6,7 +6,10 @@
 //! (https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html,
 //! § 4.1.2.7 WM_PROTOCOLS) and EWMH's
 //! (https://specifications.freedesktop.org/wm-spec/latest/: _NET_WM_NAME,
-//! _NET_WM_PID, _NET_WM_PING, _NET_WM_WINDOW_TYPE). The predefined atoms
+//! _NET_WM_PID, _NET_WM_PING, _NET_WM_WINDOW_TYPE; #791: _NET_WM_STATE,
+//! _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS, _NET_WM_MOVERESIZE,
+//! _NET_ACTIVE_WINDOW), Motif's _MOTIF_WM_HINTS and GTK's
+//! _GTK_SHOW_WINDOW_MENU. The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -27,6 +30,8 @@ pub const predefined = struct {
     pub const wm_normal_hints = 40;
     pub const wm_size_hints = 41;
     pub const wm_class = 67;
+    pub const resource_manager = 23;
+    pub const window = 33;
 };
 
 /// The interned atoms, by their field names; `names` holds their X names.
@@ -40,18 +45,37 @@ pub const Atoms = struct {
     net_wm_window_type: u32,
     net_wm_window_type_normal: u32,
     net_supporting_wm_check: u32,
+    // #791: the window frame's state and requests.
+    net_supported: u32,
+    net_wm_state: u32,
+    net_wm_state_maximized_vert: u32,
+    net_wm_state_maximized_horz: u32,
+    net_wm_state_fullscreen: u32,
+    net_wm_allowed_actions: u32,
+    net_wm_action_maximize_horz: u32,
+    net_wm_action_maximize_vert: u32,
+    net_wm_action_fullscreen: u32,
+    net_wm_action_minimize: u32,
+    net_wm_moveresize: u32,
+    net_active_window: u32,
+    wm_change_state: u32,
+    motif_wm_hints: u32,
+    gtk_show_window_menu: u32,
 };
 
 /// Each field's atom name.
 pub const names = blk: {
+    @setEvalBranchQuota(10_000);
     const fields = @typeInfo(Atoms).@"struct".field_names;
     var out: [fields.len][]const u8 = undefined;
     for (fields, &out) |f, *o| {
         var up: [f.len]u8 = undefined;
         for (&up, f) |*d, c| d.* = std.ascii.toUpper(c);
         const n = up;
-        // net_wm_x → _NET_WM_X; the others as they are.
-        o.* = if (std.mem.startsWith(u8, f, "net_")) "_" ++ &n else &n;
+        // net_wm_x → _NET_WM_X (motif_, gtk_ the same); the others as
+        // they are.
+        const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_");
+        o.* = if (private) "_" ++ &n else &n;
     }
     break :blk out;
 };
@@ -87,6 +111,14 @@ test "x11: atom names are ICCCM's and EWMH's" {
     try testing.expectEqualStrings("_NET_WM_PING", names[2]);
     try testing.expectEqualStrings("UTF8_STRING", names[4]);
     try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", names[7]);
+    const want = .{
+        .{ "net_wm_state_maximized_vert", "_NET_WM_STATE_MAXIMIZED_VERT" },
+        .{ "wm_change_state", "WM_CHANGE_STATE" },
+        .{ "motif_wm_hints", "_MOTIF_WM_HINTS" },
+        .{ "gtk_show_window_menu", "_GTK_SHOW_WINDOW_MENU" },
+        .{ "net_active_window", "_NET_ACTIVE_WINDOW" },
+    };
+    inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
 }
 
 test "x11: atoms are interned in one round trip; None is Malformed" {
@@ -99,7 +131,7 @@ test "x11: atoms are interned in one round trip; None is Malformed" {
         try testing.expectEqualStrings("WM_DELETE_WINDOW", f.atomName(a.wm_delete_window));
         try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", f.atomName(a.net_wm_window_type_normal));
         // One InternAtom each, numbered in order.
-        var reqs: [16]@import("test_server.zig").Request = undefined;
+        var reqs: [64]@import("test_server.zig").Request = undefined;
         const got = f.requests(&reqs);
         try testing.expectEqual(names.len, got.len);
         for (got, 1..) |r, i| try testing.expectEqual(i, r.seq);

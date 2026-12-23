@@ -331,6 +331,50 @@ pub fn widen(sent: u64, low: u16) u64 {
     return if (back > sent) 0 else sent - back;
 }
 
+/// GetProperty of `property` on `window` (delete false, from the
+/// start), of `type` (0: any), at most `max_units` 4-byte units.
+pub fn getProperty(buf: *[24]u8, window: u32, property: u32, @"type": u32, max_units: u32) []const u8 {
+    var w = Writer.begin(buf, 20, 0);
+    w.card32(window);
+    w.card32(property);
+    w.card32(@"type");
+    w.card32(0); // long-offset
+    w.card32(max_units);
+    return w.finish(6) catch unreachable;
+}
+
+/// A GetProperty reply's value: its type, format (0 when the property
+/// isn't there, or 8, 16, 32), the bytes of what came and how many more
+/// there are.
+pub const Property = struct {
+    type: u32,
+    format: u8,
+    value: []const u8,
+    bytes_after: u32,
+};
+
+/// Reads a GetProperty reply; `Malformed` when its format is none of
+/// GetProperty's or its value doesn't fit the reply.
+pub fn propertyValue(reply: []const u8) error{Malformed}!Property {
+    if (reply.len < 32) return error.Malformed;
+    const format = reply[1];
+    const unit: u64 = switch (format) {
+        0 => 0,
+        8 => 1,
+        16 => 2,
+        32 => 4,
+        else => return error.Malformed,
+    };
+    const n = unit * std.mem.readInt(u32, reply[16..20], .little);
+    if (n > reply.len - 32) return error.Malformed;
+    return .{
+        .type = std.mem.readInt(u32, reply[8..12], .little),
+        .format = format,
+        .value = reply[32..][0..@intCast(n)],
+        .bytes_after = std.mem.readInt(u32, reply[12..16], .little),
+    };
+}
+
 const testing = std.testing;
 
 test "x11: requests pad to 4 and carry their length in units" {
@@ -581,4 +625,54 @@ test "x11: sequence numbers widen past 16 bits" {
     try testing.expectEqual(65_536, widen(70_000, 0));
     // A number from before the first request: 0, not a wrap below it.
     try testing.expectEqual(0, widen(2, 9));
+}
+
+/// A GetProperty reply (test-only).
+pub fn testProperty(buf: []u8, seq: u16, @"type": u32, format: u8, value: []const u8, bytes_after: u32) []const u8 {
+    const n = 32 + pad4(value.len);
+    @memset(buf[0..n], 0);
+    buf[0] = 1;
+    buf[1] = format;
+    std.mem.writeInt(u16, buf[2..4], seq, .little);
+    std.mem.writeInt(u32, buf[4..8], @intCast((n - 32) / 4), .little);
+    std.mem.writeInt(u32, buf[8..12], @"type", .little);
+    std.mem.writeInt(u32, buf[12..16], bytes_after, .little);
+    std.mem.writeInt(u32, buf[16..20], @intCast(if (format == 0) 0 else value.len / (format / 8)), .little);
+    @memcpy(buf[32..][0..value.len], value);
+    return buf[0..n];
+}
+
+test "x11: GetProperty asked and its value read, every length checked" {
+    var b: [24]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 20, 0, 6, 0, 0, 1, 0, 0, 23, 0, 0, 0, 31, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0 }, getProperty(&b, 0x100, 23, 31, 16384));
+    var buf: [128]u8 = undefined;
+    const p = try propertyValue(testProperty(&buf, 1, 31, 8, "Xft.dpi: 96\n", 3));
+    try testing.expectEqual(31, p.type);
+    try testing.expectEqual(8, p.format);
+    try testing.expectEqualStrings("Xft.dpi: 96\n", p.value);
+    try testing.expectEqual(3, p.bytes_after);
+    const atoms = try propertyValue(testProperty(&buf, 1, 4, 32, &.{ 1, 0, 0, 0, 2, 0, 0, 0 }, 0));
+    try testing.expectEqual(8, atoms.value.len);
+    // None there: format 0, nothing.
+    const shorts = try propertyValue(testProperty(&buf, 1, 6, 16, &.{ 1, 0, 2, 0, 3, 0 }, 0));
+    try testing.expectEqual(6, shorts.value.len); // three 16-bit items
+    const none = try propertyValue(testProperty(&buf, 1, 0, 0, "", 0));
+    try testing.expectEqual(0, none.value.len);
+    // A count past the bytes, an unknown format, a short reply.
+    const good = testProperty(&buf, 1, 4, 32, &.{ 1, 0, 0, 0 }, 0);
+    var bad: [64]u8 = undefined;
+    @memcpy(bad[0..good.len], good);
+    std.mem.writeInt(u32, bad[16..20], 2, .little);
+    try testing.expectError(error.Malformed, propertyValue(bad[0..good.len]));
+    std.mem.writeInt(u32, bad[16..20], 0x4000_0000, .little); // 32-bit items overflowing a 32-bit count
+    try testing.expectError(error.Malformed, propertyValue(bad[0..good.len]));
+    @memcpy(bad[0..good.len], good);
+    bad[1] = 24;
+    try testing.expectError(error.Malformed, propertyValue(bad[0..good.len]));
+    try testing.expectError(error.Malformed, propertyValue(good[0..31]));
+    for (0..good.len) |i| for ([_]u8{ 0xff, 0x80, 0x01 }) |x| {
+        @memcpy(bad[0..good.len], good);
+        bad[i] ^= x;
+        if (propertyValue(bad[0..good.len])) |q| try testing.expect(q.value.len <= good.len - 32) else |_| {}
+    };
 }

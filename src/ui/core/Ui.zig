@@ -2702,8 +2702,10 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     // Portal dialogs this frame asks for open over its window
     // (xdg-foreign); none where the window can't say.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
-        const handle = if (@hasDecl(@TypeOf(window.*), "exportHandle")) window.exportHandle() catch null else null;
-        d.setParent(handle);
+        const W = @TypeOf(window.*);
+        const handle = if (@hasDecl(W, "exportHandle")) window.exportHandle() catch null else null;
+        // An X11 window's is its XID (`x11:`), Wayland's xdg-foreign's.
+        d.setParentIn(if (@hasDecl(W, "handle_kind")) W.handle_kind else "wayland", handle);
     };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
@@ -6134,6 +6136,36 @@ test "#685: portal dialogs from a window's frames name that window as their pare
     defer w2.close();
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(0, d.parent_len);
+}
+
+test "#791: portal dialogs from an X11 window name it x11:<xid>" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Fake = @import("../platform/x11/test_server.zig").Fake;
+    const X11 = @import("../platform/x11/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try X11.open(testing.allocator, try @import("../platform/x11/Connection.zig").open(testing.allocator, f.takeClient(), null, 0, 1000), "t");
+    defer w.close();
+    f.flusher = &w.conn;
+    const App = struct {
+        fn build(_: *@This(), fr: *Frame) !void {
+            fr.closeWindow();
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    var want: [16]u8 = undefined;
+    const d = &ui.desktop.?;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "x11:{x}", .{w.window}), d.parent_buf[0..d.parent_len]);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {

@@ -411,6 +411,9 @@ test {
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
     _ = @import("platform/x11/xinput.zig");
+    _ = @import("platform/x11/resources.zig");
+    _ = @import("platform/x11/randr.zig");
+    _ = @import("platform/x11/ewmh.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");

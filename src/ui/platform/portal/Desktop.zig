@@ -84,8 +84,8 @@ const log = std.log.scoped(.portal);
 const Desktop = @This();
 
 gpa: std.mem.Allocator,
-/// The parent window portal calls name (`setParent`): `wayland:<handle>`,
-/// or empty for none.
+/// The parent window portal calls name (`setParent`, `setParentIn`):
+/// `wayland:<handle>` or `x11:<xid>`, or empty for none.
 parent_buf: [8 + 255]u8 = undefined,
 parent_len: usize = 0,
 conn: Connection,
@@ -463,15 +463,23 @@ pub fn openDirectory(d: *Desktop, path: []const u8) OpenError!u32 {
 /// for none (an empty parent: the dialog a window of its own). `Ui.run`
 /// sets it to the handle of the window each frame is built for.
 pub fn setParent(d: *Desktop, handle: ?[]const u8) void {
-    const prefix = "wayland:";
+    d.setParentIn("wayland", handle);
+}
+
+/// `setParent` for a window of another kind (`kind`: the handle's
+/// prefix, the portal spec's "Parent window identifiers"): `x11` with
+/// an X11 window's XID in hex (`x11/Window.exportHandle`), `wayland`
+/// as `setParent`. A handle that doesn't fit: none.
+pub fn setParentIn(d: *Desktop, kind: []const u8, handle: ?[]const u8) void {
     const h = handle orelse "";
-    if (h.len == 0 or prefix.len + h.len > d.parent_buf.len) {
+    if (h.len == 0 or kind.len + 1 + h.len > d.parent_buf.len) {
         d.parent_len = 0;
         return;
     }
-    @memcpy(d.parent_buf[0..prefix.len], prefix);
-    @memcpy(d.parent_buf[prefix.len..][0..h.len], h);
-    d.parent_len = prefix.len + h.len;
+    @memcpy(d.parent_buf[0..kind.len], kind);
+    d.parent_buf[kind.len] = ':';
+    @memcpy(d.parent_buf[kind.len + 1 ..][0..h.len], h);
+    d.parent_len = kind.len + 1 + h.len;
 }
 
 /// What `setParent` set: the parent window portal calls send.
@@ -2782,6 +2790,27 @@ test "#685: with a parent set, file dialogs, color picks and opens name it as wa
     defer m5.deinit(testing.allocator);
     r = m5.message.reader();
     try testing.expectEqualStrings("", try r.string());
+}
+
+test "#791: an X11 window's handle names the parent as x11:<xid>" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    p.desktop.setParentIn("x11", "4a00001");
+    _ = try p.desktop.pickColor();
+    try p.takeRequestMatch();
+    var m = try takeCall(&p, object_path, screenshot.interface, "PickColor");
+    defer m.deinit(testing.allocator);
+    var r = m.message.reader();
+    try testing.expectEqualStrings("x11:4a00001", try r.string());
+    p.desktop.setParentIn("wayland", "abc");
+    try testing.expectEqualStrings("wayland:abc", p.desktop.parentWindow());
+    const long: [300]u8 = @splat('x');
+    p.desktop.setParentIn("x11", &long);
+    try testing.expectEqualStrings("", p.desktop.parentWindow());
+    p.desktop.setParentIn("x11", null);
+    try testing.expectEqualStrings("", p.desktop.parentWindow());
 }
 
 test "#569: PickColor on the Screenshot portal; the Response's color is what was picked" {

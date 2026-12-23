@@ -24,6 +24,7 @@ const wire = @import("wire.zig");
 const xkb = @import("xkb.zig");
 const xinput = @import("xinput.zig");
 const cursor = @import("cursor.zig");
+const randr = @import("randr.zig");
 
 /// MIT-SHM's numbers here.
 pub const shm_major = 130;
@@ -35,6 +36,9 @@ pub const xkb_first_event = 85;
 pub const xi_major = 131;
 pub const render_major = 139;
 pub const render_first_error = 142;
+/// RANDR's.
+pub const randr_major = 140;
+pub const randr_first_event = 89;
 
 /// How the fake answers.
 pub const Options = struct {
@@ -91,6 +95,37 @@ pub const Options = struct {
     unanswered: bool = false,
     /// An EWMH window manager: the root's _NET_SUPPORTING_WM_CHECK set.
     wm: bool = false,
+    /// The root's _NET_SUPPORTED: these atoms (those the client
+    /// interned), with `wm`.
+    supported: []const []const u8 = &.{},
+    /// Hostile: _NET_SUPPORTED answered with this many atoms (`supported`
+    /// first, then made-up ones), whatever the request's length asked.
+    supported_overlong: usize = 0,
+    /// Hostile: GetProperty answers with the value whatever type was
+    /// asked for.
+    ignore_type: bool = false,
+    /// The root's RESOURCE_MANAGER (none when empty).
+    resources: []const u8 = "",
+    /// RANDR offered, at 1.`randr_minor`; GetScreenResourcesCurrent's
+    /// CRTCs, the mode each shows (0: off) and the modes (id, dot clock,
+    /// h total, v total, flags); GetCrtcInfo answered with an error.
+    randr: bool = true,
+    randr_minor: u32 = 6,
+    crtcs: []const u32 = &.{0x41},
+    crtc_modes: []const u32 = &.{0x50},
+    modes: []const [5]u32 = &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }},
+    crtc_fails: bool = false,
+};
+
+/// A property the test set on a window (`setProperty`).
+pub const Prop = struct {
+    pub const max = 4096;
+    window: u32 = 0,
+    atom: u32 = 0,
+    type: u32 = 0,
+    format: u8 = 0,
+    len: usize = 0,
+    data: [max]u8 = undefined,
 };
 
 /// A request as it came (its first `Request.kept` bytes).
@@ -147,6 +182,8 @@ pub const Fake = struct {
     listener: linux.fd_t = -1,
     /// GetMaps answered so far.
     maps: usize = 0,
+    /// Properties set by the test, answered by GetProperty.
+    props: [16]Prop = @splat(.{}),
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -215,10 +252,10 @@ pub const Fake = struct {
         testing.allocator.destroy(f);
     }
 
-    fn acquire(f: *Fake) void {
+    pub fn acquire(f: *Fake) void {
         while (f.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
     }
-    fn release(f: *Fake) void {
+    pub fn release(f: *Fake) void {
         f.lock.store(false, .release);
     }
 
@@ -236,6 +273,20 @@ pub const Fake = struct {
             if (linux.errno(rc) != .SUCCESS) return;
             done += rc;
         }
+    }
+
+    /// Sets property `atom` of `window` to `data` (`format`-bit items of
+    /// `type`), as another client would; `notify`: a PropertyNotify
+    /// follows, as the server sends.
+    pub fn setProperty(f: *Fake, window: u32, name: u32, @"type": u32, format: u8, data: []const u8, notify: bool) void {
+        f.acquire();
+        defer f.release();
+        const slot = for (&f.props) |*q| {
+            if (q.atom == 0 or (q.window == window and q.atom == name)) break q;
+        } else unreachable;
+        slot.* = .{ .window = window, .atom = name, .type = @"type", .format = format, .len = data.len };
+        @memcpy(slot.data[0..data.len], data);
+        if (notify) f.write(&propertyNotify(window, name, false));
     }
 
     /// Hangs up on the client.
@@ -458,23 +509,7 @@ pub const Fake = struct {
                 std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else @intCast(0x100 + i), .little);
                 f.write(&out);
             },
-            20 => { // GetProperty: only the root's _NET_SUPPORTING_WM_CHECK is set
-                const name = "_NET_SUPPORTING_WM_CHECK";
-                const which = std.mem.readInt(u32, req[8..12], .little);
-                const named = which >= 0x100 and which - 0x100 < f.atoms and std.mem.eql(u8, f.atom_names[which - 0x100][0..f.atom_lens[which - 0x100]], name);
-                if (f.opts.wm and named) {
-                    var r: [36]u8 = @splat(0);
-                    r[0] = 1;
-                    r[1] = 32;
-                    std.mem.writeInt(u16, r[2..4], seq16, .little);
-                    std.mem.writeInt(u32, r[4..8], 1, .little);
-                    std.mem.writeInt(u32, r[8..12], 33, .little); // WINDOW
-                    std.mem.writeInt(u32, r[16..20], 1, .little);
-                    std.mem.writeInt(u32, r[32..36], 0x999, .little);
-                    return f.write(&r);
-                }
-                f.write(&out); // none: format 0
-            },
+            20 => f.getProperty(req, seq16), // GetProperty
             53 => if (f.opts.pixmap_fails and req[1] == 32) { // CreatePixmap
                 var e: [32]u8 = @splat(0);
                 e[1] = 2; // BadValue
@@ -493,6 +528,7 @@ pub const Fake = struct {
                     .{ "XKEYBOARD", f.opts.xkb, .{ xkb_major, f.opts.xkb_event, 137 } },
                     .{ "XInputExtension", f.opts.xi, .{ xi_major, 66, 129 } },
                     .{ "RENDER", f.opts.render, .{ render_major, 0, render_first_error } },
+                    .{ "RANDR", f.opts.randr, .{ randr_major, randr_first_event, 147 } },
                 }) |e| if (e[1] and std.mem.eql(u8, name, e[0])) {
                     out[8] = 1;
                     out[9..12].* = e[2];
@@ -568,6 +604,28 @@ pub const Fake = struct {
                 },
                 else => {},
             },
+            randr_major => switch (req[1]) {
+                randr.op.query_version => {
+                    std.mem.writeInt(u32, out[8..12], 1, .little);
+                    std.mem.writeInt(u32, out[12..16], f.opts.randr_minor, .little);
+                    f.write(&out);
+                },
+                randr.op.get_screen_resources_current => {
+                    var b: [16384]u8 = undefined;
+                    f.write(randr.testResources(&b, seq16, f.opts.crtcs, f.opts.modes));
+                },
+                randr.op.get_crtc_info => {
+                    if (f.opts.crtc_fails) return f.extError(seq16, randr_major, randr.op.get_crtc_info);
+                    const crtc = std.mem.readInt(u32, req[4..8], .little);
+                    var mode: u32 = 0;
+                    for (f.opts.crtcs, 0..) |c, i| if (c == crtc and i < f.opts.crtc_modes.len) {
+                        mode = f.opts.crtc_modes[i];
+                    };
+                    var b: [32]u8 = undefined;
+                    f.write(randr.testCrtc(&b, seq16, mode));
+                },
+                else => {},
+            },
             shm_major => switch (req[1]) {
                 0 => { // QueryVersion
                     if (f.opts.shm_query_fails == .version) return f.writeError(1, seq16, 0);
@@ -606,6 +664,66 @@ pub const Fake = struct {
         }
     }
 
+    /// GetProperty: the root's _NET_SUPPORTING_WM_CHECK (with `wm`),
+    /// _NET_SUPPORTED and RESOURCE_MANAGER, then what the test set.
+    fn getProperty(f: *Fake, req: []const u8, seq16: u16) void {
+        const window = std.mem.readInt(u32, req[4..8], .little);
+        const which = std.mem.readInt(u32, req[8..12], .little);
+        const want_type = std.mem.readInt(u32, req[12..16], .little);
+        const units = std.mem.readInt(u32, req[20..24], .little);
+        var value: []const u8 = "";
+        var @"type": u32 = 0;
+        var format: u8 = 0;
+        var atoms: [2048]u32 = undefined;
+        if (f.isAtom(which, "_NET_SUPPORTING_WM_CHECK") and f.opts.wm) {
+            atoms[0] = 0x999;
+            value = std.mem.sliceAsBytes(atoms[0..1]);
+            @"type" = 33;
+            format = 32;
+        } else if (f.isAtom(which, "_NET_SUPPORTED") and f.opts.wm and f.opts.supported.len > 0) {
+            var n: usize = 0;
+            for (f.opts.supported) |name| for (0..f.atoms) |i| if (std.mem.eql(u8, f.atom_names[i][0..f.atom_lens[i]], name)) {
+                atoms[n] = @intCast(0x100 + i);
+                n += 1;
+            };
+            while (n < f.opts.supported_overlong) : (n += 1) atoms[n] = @intCast(0xf00000 + n);
+            value = std.mem.sliceAsBytes(atoms[0..n]);
+            @"type" = 4;
+            format = 32;
+        } else if (which == 23 and f.opts.resources.len > 0) {
+            value = f.opts.resources;
+            @"type" = 31;
+            format = 8;
+        }
+        for (&f.props) |*q| if (q.atom == which and q.window == window) {
+            value = q.data[0..q.len];
+            @"type" = q.type;
+            format = q.format;
+        };
+        var head: [32]u8 = @splat(0);
+        head[0] = 1;
+        std.mem.writeInt(u16, head[2..4], seq16, .little);
+        if (format == 0) return f.write(&head);
+        head[1] = format;
+        std.mem.writeInt(u32, head[8..12], @"type", .little);
+        if (want_type != 0 and want_type != @"type" and !f.opts.ignore_type) {
+            std.mem.writeInt(u32, head[12..16], @intCast(value.len), .little);
+            return f.write(&head);
+        }
+        // A hostile server answers with more than it was asked for.
+        const n = if (f.opts.supported_overlong > 0 and f.isAtom(which, "_NET_SUPPORTED")) value.len else @min(value.len, @as(usize, units) * 4);
+        std.mem.writeInt(u32, head[4..8], @intCast(wire.pad4(n) / 4), .little);
+        std.mem.writeInt(u32, head[12..16], @intCast(value.len - n), .little);
+        std.mem.writeInt(u32, head[16..20], @intCast(n / (format / 8)), .little);
+        f.write(&head);
+        f.write(value[0..n]);
+        f.write((&[_]u8{ 0, 0, 0 })[0 .. wire.pad4(n) - n]);
+    }
+
+    fn isAtom(f: *Fake, a: u32, name: []const u8) bool {
+        return a >= 0x100 and a - 0x100 < f.atoms and std.mem.eql(u8, f.atom_names[a - 0x100][0..f.atom_lens[a - 0x100]], name);
+    }
+
     /// BadImplementation for an extension's request.
     fn extError(f: *Fake, seq16: u16, major: u8, minor: u16) void {
         var e: [32]u8 = @splat(0);
@@ -625,3 +743,14 @@ pub const Fake = struct {
         f.write(&e);
     }
 };
+
+/// A PropertyNotify of `atom` on `window` (test-only), NewValue or
+/// Deleted.
+pub fn propertyNotify(window: u32, atom: u32, deleted: bool) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = 28;
+    std.mem.writeInt(u32, b[4..8], window, .little);
+    std.mem.writeInt(u32, b[8..12], atom, .little);
+    b[16] = @intFromBool(deleted);
+    return b;
+}

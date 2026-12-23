@@ -12,8 +12,7 @@
 //! once, so each backend's own methods are what it sees). What apps call
 //! on their window themselves is forwarded here, to the backend that has
 //! it: `close`, `setAppId`, `setTitle`, `setSize`, `setLimits`,
-//! `request`, `activate`, `setComposeEnv` (X11 lacks `request` and
-//! `activate` until #791: nothing happens). Code reaching for a backend's
+//! `request`, `activate`, `setComposeEnv`. Code reaching for a backend's
 //! own fields or methods switches on the union (`.wayland`, `.x11`).
 //!
 //! Linux only: elsewhere `zui.Window` is another type (root.zig).
@@ -260,7 +259,7 @@ test "x11: the union forwards what apps call, and WindowState reads through it" 
     try w.setAppId("org.example.T");
     try w.setTitle("Two");
     try w.setLimits(.{ .min_width = 10 });
-    try w.activate("token"); // X11: nothing yet
+    try w.activate("token"); // no window manager: nothing
     try w.request(.maximize);
     w.setComposeEnv(.{});
     try WindowState.apply(.{ .width = 300, .height = 200, .maximized = true }, &w);
@@ -368,4 +367,105 @@ test "x11: Ui.run hears the X server's keys and focus through zui.Window" {
     try ui.run(testing.io, &w, &app, App.build);
     try testing.expect(app.typed);
     try testing.expect(app.unfocused_first and app.focused);
+}
+
+test "x11: Ui.run with the app's title bar: the window manager's frame gone, a drag on the bar a move the window manager does" {
+    const T = @import("x11/test_server.zig");
+    const xinput = @import("x11/xinput.zig");
+    const Connection = @import("x11/Connection.zig");
+    const Ui = @import("../core/Ui.zig");
+    const widgets = @import("../widgets/window.zig");
+    const f = try T.Fake.start(.{ .shm = false, .wm = true, .supported = &.{ "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_MOVERESIZE", "_GTK_SHOW_WINDOW_MENU" } });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    f.flusher = &w.x11.conn;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.title_bar = .app;
+    const App = struct {
+        fake: *T.Fake,
+        window: u32,
+        frames: u32 = 0,
+        client: bool = false,
+        can_maximize: bool = false,
+        closing: bool = false,
+        fn pointer(app: *@This(), tp: xinput.TestPointer) void {
+            var q = tp;
+            q.window = app.window;
+            var b: [512]u8 = undefined;
+            app.fake.send(xinput.testPointer(&b, T.xi_major, q));
+        }
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            app.frames += 1;
+            try widgets.dragArea(fr, @src(), .{ .x = 0, .y = 0, .w = fr.width, .h = 40 }, .{});
+            // The frame hearing the drag asks for the move after it's
+            // built; the close then comes in a later read.
+            for (fr.events) |e| if (e == .pointer_motion and e.pointer_motion.x == 130 and !app.closing) {
+                app.closing = true;
+                var del: [32]u8 = @splat(0);
+                del[0] = 33;
+                del[1] = 32;
+                std.mem.writeInt(u32, del[4..8], app.window, .little);
+                std.mem.writeInt(u32, del[8..12], app.fake.atom("WM_PROTOCOLS"), .little);
+                std.mem.writeInt(u32, del[12..16], app.fake.atom("WM_DELETE_WINDOW"), .little);
+                app.fake.send(&del);
+            };
+            if (app.frames != 1) return;
+            app.client = fr.window.decorations == .client;
+            app.can_maximize = fr.window.capabilities.maximize;
+            var b: [128]u8 = undefined;
+            app.fake.send(xinput.testCrossing(&b, T.xi_major, xinput.ev.enter, app.window, 100, 15, 0));
+            app.pointer(.{ .evtype = xinput.ev.button_press, .detail = 1, .x = 100, .y = 15, .root = .{ 300, 215 }, .time = 9, .device = 2 });
+            app.pointer(.{ .evtype = xinput.ev.motion, .x = 130, .y = 15, .root = .{ 330, 215 }, .device = 2 });
+        }
+    };
+    var app: App = .{ .fake = f, .window = w.x11.window };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.client and app.can_maximize);
+    try f.waitSeq(w.x11.conn.sent);
+    const motif = f.atom("_MOTIF_WM_HINTS");
+    var reqs: [1024]T.Request = undefined;
+    var hints: ?T.Request = null;
+    var moves: usize = 0;
+    var move_at: [2]u32 = .{ 0, 0 };
+    for (f.requests(&reqs)) |r| {
+        if (r.opcode == 18 and r.card32(8) == motif) hints = r;
+        if (r.opcode == 25 and r.card32(20) == f.atom("_NET_WM_MOVERESIZE")) {
+            moves += 1;
+            move_at = .{ r.card32(24), r.card32(28) };
+        }
+    }
+    try testing.expect(hints != null);
+    try testing.expectEqual(motif, hints.?.card32(12));
+    try testing.expectEqual(1, moves);
+    try testing.expectEqual([2]u32{ 300, 215 }, move_at);
+    try testing.expectEqual(1, f.count(T.xi_major, 52)); // the press's grab let go
+}
+
+test "x11: WindowState through zui.Window at scale 2 with a window manager: the logical size, maximized as it maps" {
+    const T = @import("x11/test_server.zig");
+    const Connection = @import("x11/Connection.zig");
+    const WindowState = @import("../core/WindowState.zig");
+    const f = try T.Fake.start(.{ .shm = false, .wm = true, .resources = "Xft.dpi: 192\n", .supported = &.{ "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ" } });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    f.flusher = &w.x11.conn;
+    try WindowState.apply(.{ .width = 300, .height = 200, .maximized = true }, &w);
+    try testing.expectEqual(WindowState{ .width = 300, .height = 200, .maximized = false }, WindowState.of(&w));
+    try f.waitSeq(w.x11.conn.sent);
+    const cfg = f.nth(12, null, -1).?;
+    try testing.expectEqual([2]u32{ 600, 400 }, [2]u32{ cfg.card32(12), cfg.card32(16) });
+    var reqs: [1024]T.Request = undefined;
+    var state: ?T.Request = null;
+    for (f.requests(&reqs)) |r| if (r.opcode == 18 and r.card32(8) == f.atom("_NET_WM_STATE")) {
+        state = r;
+    };
+    try testing.expectEqual(2, state.?.card32(20)); // two atoms
+    const data = state.?.bytes[24..];
+    try testing.expectEqual(f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), std.mem.readInt(u32, data[0..4], .little));
+    try testing.expectEqual(f.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), std.mem.readInt(u32, data[4..8], .little));
 }
