@@ -168,13 +168,15 @@ pub fn Live(comptime App: type) type {
                 if (err == error.OutOfMemory or appError(App, err)) return err;
                 // Loaded but not drawable: the last good one back.
                 try l.fail("{s}: {s}", .{ l.path, @errorName(err) });
+                // (`builder.render` finds these before building any widget.)
                 const bad = l.loaded;
                 l.loaded = l.old;
                 l.old = bad;
-                f.redrawIn(0);
+                if (l.loaded) |good| try file.show(f, app, good.screen, slots);
             } else try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
             f.client = client;
-            if (l.problem != null) _ = try info_bar.infoBar(f, here, .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h }, message, &l.revealed, bar);
+            // Read again: a screen that didn't draw replaced the text.
+            if (l.problem) |now| _ = try info_bar.infoBar(f, here, .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h }, now, &l.revealed, bar);
         }
     };
 }
@@ -531,4 +533,35 @@ test "#725 review: closed, the bar stays hidden until the next problem; with mot
         if (bar) |b| try testing.expect(field.? >= b and field.? <= b + 8 + 0.5);
         try r.f.end();
     }
+}
+
+test "#725 security review: a second failure that loads but doesn't draw shows its text (the first's freed), and one inside an open panel leaves the frame whole" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon", one);
+    var live: Live(Note) = try .init(testing.allocator, sc.path("main.zon"));
+    defer live.deinit();
+    live.recheck_ms = 100;
+    var r: Run = .{};
+    try r.t.init();
+    defer r.t.deinit();
+    defer r.app.deinit();
+    try r.frame(&live, 0);
+    try r.f.end();
+    // A first failure, shown.
+    try sc.write("main.zon", broken);
+    for ([_]i64{ 100, 150 }) |ms| {
+        try r.frame(&live, ms);
+        try r.f.end();
+    }
+    // Then one that loads, but a checkbox in a panel has nothing bound.
+    try sc.write("main.zon",
+        \\.{ .panel = .{ .title = "P", .children = .{ .{ .checkbox = .{ .text = "Unbound" } } } } }
+    );
+    // Read at once (a failure shown already): it draws as the swap's frame.
+    try r.frame(&live, 300);
+    const why = r.alert() orelse return error.TestExpectedAlert;
+    try testing.expect(std.mem.indexOf(u8, why, "UnboundCheck") != null);
+    try testing.expect(r.has("First"));
+    try r.f.end();
 }
