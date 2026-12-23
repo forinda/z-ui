@@ -91,7 +91,8 @@ pub const Action = struct {
 
 /// The actions triggered this frame, as indices into `actions`, in the
 /// order they came: shortcuts pressed, then what surfaces fired
-/// (`Frame.fire`), then tray menu entries chosen (`Frame.tray_events`),
+/// (`Frame.fire`), then tray menu entries chosen (`Frame.tray_events`), system-wide
+/// shortcuts pressed (`Frame.global_shortcuts`),
 /// then the desktop's activations naming one. Disabled
 /// actions and unknown names are left out. Call it once a frame, after
 /// the widgets are built (a text field focused this frame keeps its
@@ -109,7 +110,8 @@ pub fn dispatch(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]cons
 }
 
 /// An action heard: its index, and the frame event behind it (a
-/// shortcut's key; null for what fired, the tray, an activation).
+/// shortcut's key; null for what fired, the tray, a system-wide
+/// shortcut, an activation).
 pub const Heard = struct { action: usize, event: ?usize };
 
 /// `dispatch`, each action with the event behind it: for a caller
@@ -120,6 +122,7 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     const events = if (f.dispatched) &.{} else f.events;
     const activations = if (f.dispatched) &.{} else f.activations;
     const tray = if (f.dispatched) &.{} else f.tray_events;
+    const global = if (f.dispatched) &.{} else f.global_shortcuts;
     for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key)) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
             try out.append(f.arena, .{ .action = k, .event = n });
@@ -127,6 +130,7 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     };
     for (f.fired.items) |name| if (named(actions, name)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     for (tray) |*e| if (e.* == .chosen) if (named(actions, e.chosen.action())) |k| try out.append(f.arena, .{ .action = k, .event = null });
+    for (global) |name| if (named(actions, name)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     f.fired.clearRetainingCapacity();
     f.dispatched = true;
@@ -431,6 +435,18 @@ test "the desktop's activation of an action by name runs it, unless disabled" {
     };
     const acts = testActions(false);
     try testing.expectEqualSlices(usize, &.{find}, try dispatch(&f, &acts));
+    try f.end();
+}
+
+test "#809: a system-wide shortcut pressed runs its action by name, once a frame, unless disabled" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    f.global_shortcuts = &.{ "find", "save", "nope" };
+    const acts = testActions(false);
+    try testing.expectEqualSlices(usize, &.{find}, try dispatch(&f, &acts));
+    try testing.expectEqual(0, (try dispatch(&f, &acts)).len);
     try f.end();
 }
 

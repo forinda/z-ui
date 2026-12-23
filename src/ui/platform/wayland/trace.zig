@@ -73,6 +73,16 @@ pub const Interface = enum {
     zwp_tablet_v2,
     zwp_tablet_tool_v2,
     zwp_tablet_pad_v2,
+    ext_foreign_toplevel_list_v1,
+    ext_foreign_toplevel_handle_v1,
+    zwlr_foreign_toplevel_manager_v1,
+    zwlr_foreign_toplevel_handle_v1,
+    wl_output,
+    zwlr_layer_shell_v1,
+    zwlr_layer_surface_v1,
+    ext_session_lock_manager_v1,
+    ext_session_lock_v1,
+    ext_session_lock_surface_v1,
 };
 
 /// One request or event: its name and argument signature.
@@ -149,6 +159,24 @@ pub fn requests(i: Interface) []const Message {
         .zwp_tablet_seat_v2, .zwp_tablet_v2 => comptime &.{m("destroy", "")},
         .zwp_tablet_tool_v2 => comptime &.{ m("set_cursor", "uoii"), m("destroy", "") },
         .zwp_tablet_pad_v2 => comptime &.{ m("set_feedback", "usu"), m("destroy", "") },
+        .ext_foreign_toplevel_list_v1 => comptime &.{ m("stop", ""), m("destroy", "") },
+        .ext_foreign_toplevel_handle_v1 => comptime &.{m("destroy", "")},
+        .zwlr_foreign_toplevel_manager_v1 => comptime &.{m("stop", "")},
+        .wl_output => comptime &.{m("release", "")},
+        .zwlr_layer_shell_v1 => comptime &.{ m("get_layer_surface", "noous"), m("destroy", "") },
+        .zwlr_layer_surface_v1 => comptime &.{
+            m("set_size", "uu"),                  m("set_anchor", "u"),         m("set_exclusive_zone", "i"), m("set_margin", "iiii"),
+            m("set_keyboard_interactivity", "u"), m("get_popup", "o"),          m("ack_configure", "u"),      m("destroy", ""),
+            m("set_layer", "u"),                  m("set_exclusive_edge", "u"),
+        },
+        .ext_session_lock_manager_v1 => comptime &.{ m("destroy", ""), m("lock", "n") },
+        .ext_session_lock_v1 => comptime &.{ m("destroy", ""), m("get_lock_surface", "noo"), m("unlock_and_destroy", "") },
+        .ext_session_lock_surface_v1 => comptime &.{ m("destroy", ""), m("ack_configure", "u") },
+        .zwlr_foreign_toplevel_handle_v1 => comptime &.{
+            m("set_maximized", ""),   m("unset_maximized", ""),  m("set_minimized", ""),      m("unset_minimized", ""),
+            m("activate", "o"),       m("close", ""),            m("set_rectangle", "oiiii"), m("destroy", ""),
+            m("set_fullscreen", "o"), m("unset_fullscreen", ""),
+        },
         .zwp_text_input_v3 => comptime &.{
             m("destroy", ""),                  m("enable", ""),                 m("disable", ""),
             m("set_surrounding_text", "sii"),  m("set_text_change_cause", "u"), m("set_content_type", "uu"),
@@ -184,6 +212,19 @@ pub fn events(i: Interface) []const Message {
             m("down", "u"),     m("up", ""),                m("motion", "ff"),            m("pressure", "u"),
             m("distance", "u"), m("tilt", "ff"),            m("rotation", "f"),           m("slider", "i"),
             m("wheel", "fi"),   m("button", "uuu"),         m("frame", "u"),
+        },
+        .ext_foreign_toplevel_list_v1, .zwlr_foreign_toplevel_manager_v1 => comptime &.{ m("toplevel", "n"), m("finished", "") },
+        .wl_output => comptime &.{
+            m("geometry", "iiiiissi"), m("mode", "uiii"), m("done", ""), m("scale", "i"), m("name", "s"), m("description", "s"),
+        },
+        .zwlr_layer_shell_v1, .ext_session_lock_manager_v1 => comptime &.{},
+        .zwlr_layer_surface_v1 => comptime &.{ m("configure", "uuu"), m("closed", "") },
+        .ext_session_lock_v1 => comptime &.{ m("locked", ""), m("finished", "") },
+        .ext_session_lock_surface_v1 => comptime &.{m("configure", "uuu")},
+        .ext_foreign_toplevel_handle_v1 => comptime &.{ m("closed", ""), m("done", ""), m("title", "s"), m("app_id", "s"), m("identifier", "s") },
+        .zwlr_foreign_toplevel_handle_v1 => comptime &.{
+            m("title", "s"), m("app_id", "s"), m("output_enter", "o"), m("output_leave", "o"),
+            m("state", "a"), m("done", ""),    m("closed", ""),        m("parent", "o"),
         },
         .zwp_tablet_pad_v2 => comptime &.{
             m("group", "n"),    m("path", "s"),    m("buttons", "u"), m("done", ""),

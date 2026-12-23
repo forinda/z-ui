@@ -85,6 +85,24 @@ pub const Mods = packed struct(u8) {
     _: u2 = 0,
 };
 
+/// Key names as shortcuts show them (`Shortcut.format`) whose keysym
+/// name, which GTK accelerators use, differs. The rest (digits, F1–F24,
+/// Tab, Home, Left...) are their own.
+pub const shortcut_keysyms = [_][2][]const u8{
+    .{ "Esc", "Escape" },      .{ "Enter", "Return" },        .{ "Backspace", "BackSpace" },
+    .{ "Page Up", "Page_Up" }, .{ "Page Down", "Page_Down" }, .{ "Space", "space" },
+    .{ "+", "plus" },          .{ "-", "minus" },             .{ "=", "equal" },
+    .{ "[", "bracketleft" },   .{ "]", "bracketright" },      .{ "\\", "backslash" },
+    .{ ";", "semicolon" },     .{ "'", "apostrophe" },        .{ "`", "grave" },
+    .{ ",", "comma" },         .{ ".", "period" },            .{ "/", "slash" },
+    .{ "Num +", "KP_Add" },    .{ "Num -", "KP_Subtract" },   .{ "Num *", "KP_Multiply" },
+    .{ "Num /", "KP_Divide" }, .{ "Num .", "KP_Decimal" },    .{ "Num Enter", "KP_Enter" },
+    .{ "Num =", "KP_Equal" },  .{ "Num 0", "KP_0" },          .{ "Num 1", "KP_1" },
+    .{ "Num 2", "KP_2" },      .{ "Num 3", "KP_3" },          .{ "Num 4", "KP_4" },
+    .{ "Num 5", "KP_5" },      .{ "Num 6", "KP_6" },          .{ "Num 7", "KP_7" },
+    .{ "Num 8", "KP_8" },      .{ "Num 9", "KP_9" },
+};
+
 /// What a keysym name stands for: its value and Unicode code point. Keys
 /// that type nothing (Shift_L) have 0; Return, Tab, BackSpace, Escape and
 /// Delete have their control characters, which text events leave out.

@@ -241,6 +241,9 @@ pub const media = struct {
     /// PDF documents: pages drawn as vector paths at any zoom, and their
     /// text (`pdf.Document.open`, `page`, `Page.draw`, `Page.text`).
     pub const pdf = @import("media/pdf/pdf.zig");
+    /// JPEG 2000: JP2 files and raw codestreams (`jpeg2000.decode`;
+    /// `decodeRaw` for the components as coded).
+    pub const jpeg2000 = @import("media/jpeg2000/jpeg2000.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -339,6 +342,17 @@ pub const WindowState = @import("core/WindowState.zig");
 /// (`Window.setLimits`).
 pub const WindowLimits = @import("platform/frame.zig").Limits;
 
+/// Another app's window, as the compositor lists it for docks and task
+/// bars (`Frame.foreignWindows`).
+pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
+
+/// A layer surface's options (#807: a panel, dock or on-screen display;
+/// `WindowOptions.layer`), with its stack, keyboard and margins.
+pub const Layer = @import("platform/frame.zig").Layer;
+
+/// Where a session lock is (#808, `Frame.lockState`).
+pub const LockState = @import("platform/frame.zig").LockState;
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
@@ -392,6 +406,8 @@ test {
     _ = @import("core/touch.zig");
     _ = @import("net/Net.zig");
     _ = @import("net/sse.zig");
+    _ = @import("net/websocket.zig");
+    _ = @import("net/sockets.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
     _ = @import("net/test_server.zig");
@@ -436,6 +452,12 @@ test {
     _ = @import("media/pdf/image.zig");
     _ = @import("media/pdf/content.zig");
     _ = @import("media/pdf/pdf.zig");
+    _ = @import("media/mq.zig");
+    _ = @import("media/jpeg2000/jpeg2000.zig");
+    _ = @import("media/jpeg2000/codestream.zig");
+    _ = @import("media/jpeg2000/tier2.zig");
+    _ = @import("media/jpeg2000/tier1.zig");
+    _ = @import("media/jpeg2000/dwt.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");
@@ -470,6 +492,8 @@ test {
         _ = @import("debug/mcp_test.zig");
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
+        _ = @import("platform/wayland/foreign.zig");
+        _ = @import("platform/wayland/outputs.zig");
         _ = @import("platform/wayland/Window.zig");
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
@@ -478,6 +502,7 @@ test {
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
+        _ = @import("platform/portal/GlobalShortcuts.zig");
         _ = @import("platform/portal/SecretService.zig");
     }
     _ = @import("render/color.zig");

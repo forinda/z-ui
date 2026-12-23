@@ -142,6 +142,39 @@ retired: bool = false,
 /// Times `raise` was called (#564): what a Wayland window would ask of
 /// the compositor.
 raises: u32 = 0,
+/// Other clients' windows as a compositor would list them (#810): null
+/// when it lists none (GNOME); set by `setForeign`. The first window's.
+foreign: ?[]const WindowFrame.ForeignWindow = null,
+/// Whether listed windows can be focused (wlr's manager): false is
+/// ext's list alone.
+foreign_activatable: bool = true,
+/// Times `watchForeign` was called, `setForeign` changed the list, and
+/// the window last asked to be focused.
+foreign_watched: u32 = 0,
+foreign_changes: u32 = 0,
+foreign_activated: ?WindowFrame.ForeignWindow.Id = null,
+/// Whether it makes layer surfaces (#807), as wlroots and KWin do; the
+/// first window's.
+layer_shell: bool = true,
+/// What `openLayer` asked for, if this window is a layer surface: its
+/// strings cut into `layer_namespace` and `layer_output`.
+layer: ?WindowFrame.Layer = null,
+layer_namespace: [WindowFrame.Layer.max_namespace]u8 = undefined,
+layer_output: [WindowFrame.Layer.max_output]u8 = undefined,
+/// The compositor ended it (`endLayer`): nothing drawn after.
+gone: bool = false,
+/// Session locks (#808), the first window's: offered; refused (as a
+/// compositor's finished at once); outputs, a lock surface each; where
+/// the lock is.
+session_lock: bool = true,
+lock_refuse: bool = false,
+/// Answer a lock later (`answerLock`), as a compositor's locked event
+/// coming in a turn of its own.
+lock_later: bool = false,
+lock_outputs: u8 = 1,
+lock_state: WindowFrame.LockState = .none,
+/// This window is a lock surface (`openLockSurface`).
+lock_surface: bool = false,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -352,7 +385,96 @@ pub fn releaseKey(w: *Window) void {
 
 /// False while the last present's frame callback is pending.
 pub fn canDraw(w: *const Window) bool {
-    return w.frame_due == null;
+    return w.frame_due == null and !w.gone;
+}
+
+/// Whether layer surfaces can be made (`layer_shell`).
+pub fn canLayer(w: *const Window) bool {
+    return w.root().layer_shell;
+}
+
+/// Opens a layer surface (#807) as a Wayland window's `openLayer` does:
+/// a side of 0 the first window's; its options kept in `layer`.
+pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer, Closed })!*Window {
+    const first = w.root();
+    if (!first.layer_shell) return error.Unsupported;
+    try opts.check();
+    const o = try w.openWindow(opts.title, if (opts.width > 0) opts.width else first.logicalSide(first.width), if (opts.height > 0) opts.height else first.logicalSide(first.height));
+    var l = opts;
+    l.title = "";
+    l.namespace = o.layer_namespace[0..keep(&o.layer_namespace, opts.namespace)];
+    l.output = if (opts.output) |out| o.layer_output[0..keep(&o.layer_output, out)] else null;
+    o.layer = l;
+    o.offers_decorations = true;
+    // Focus is the compositor's to give, as on Wayland: none promised.
+    o.activated = false;
+    return o;
+}
+
+/// The compositor ends a layer surface (its output gone, as `closed`):
+/// a close event, nothing drawn after.
+pub fn endLayer(w: *Window) void {
+    if (w.gone) return;
+    w.gone = true;
+    w.events.push(.close);
+}
+
+/// Whether the session can be locked (`session_lock`).
+pub fn canLock(w: *const Window) bool {
+    return w.root().session_lock;
+}
+
+pub fn lockState(w: *const Window) WindowFrame.LockState {
+    return w.root().lock_state;
+}
+
+/// Locks at once, as a compositor answering `locked` straight away, or
+/// not with `lock_refuse`.
+pub fn lock(self: *Window) (Error || error{Unsupported})!void {
+    const w = self.root();
+    if (!w.session_lock) return error.Unsupported;
+    if (w.lock_state != .none) return;
+    w.lock_state = if (w.lock_refuse) .none else if (w.lock_later) .locking else .locked;
+}
+
+/// The compositor's locked, for a lock asked with `lock_later`.
+pub fn answerLock(self: *Window) void {
+    const w = self.root();
+    if (w.lock_state == .locking) w.lock_state = .locked;
+}
+
+pub fn unlock(self: *Window) Error!void {
+    self.root().finishLock();
+}
+
+/// The lock ends (`unlock`, or a compositor's finished): its surfaces
+/// end.
+pub fn finishLock(self: *Window) void {
+    const w = self.root();
+    w.lock_state = .none;
+    for (w.others.items) |o| if (o.lock_surface) o.endLayer();
+}
+
+/// A lock surface for the next of `lock_outputs` without one, the first
+/// window's size; null when each has one, or no lock.
+pub fn openLockSurface(self: *Window) Error!?*Window {
+    const w = self.root();
+    if (w.lock_state == .none) return null;
+    var n: usize = 0;
+    for (w.others.items) |o| n += @intFromBool(o.lock_surface and !o.gone);
+    if (n >= w.lock_outputs) return null;
+    const o = try w.openWindow("", w.logicalSide(w.width), w.logicalSide(w.height));
+    o.lock_surface = true;
+    o.offers_decorations = true;
+    o.activated = false;
+    return o;
+}
+
+fn keep(buf: []u8, s: []const u8) usize {
+    var n = @min(s.len, buf.len);
+    while (n > 0 and n < s.len and s[n] & 0xc0 == 0x80) n -= 1;
+    @memcpy(buf[0..n], s[0..n]);
+    return n;
 }
 
 /// Closes the first window's own window while others stay open (#563):
@@ -475,6 +597,56 @@ pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return w.zone_env;
 }
 
+/// Sets the windows a compositor lists (borrowed), or none (null): a
+/// change a frame shows.
+pub fn setForeign(w: *Window, list: ?[]const WindowFrame.ForeignWindow) void {
+    const first = w.root();
+    first.foreign = list;
+    first.foreign_changes +%= 1;
+}
+
+/// As a Wayland window's: whether there is a list, whether its windows
+/// can be focused.
+pub fn canListForeign(w: *const Window) bool {
+    return w.root().foreign != null;
+}
+
+pub fn canActivateForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign != null and first.foreign_activatable;
+}
+
+/// Counts the watch (`foreign_watched`), as a Wayland window binds the
+/// list; the list then comes, as a compositor sends it (a change).
+pub fn watchForeign(w: *Window) Error!void {
+    const first = w.root();
+    first.foreign_watched += 1;
+    if (first.foreign != null) first.foreign_changes +%= 1;
+}
+
+/// The windows listed, copied into `arena`; none when unwatched.
+pub fn foreignWindows(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const WindowFrame.ForeignWindow {
+    const first = w.root();
+    if (first.foreign_watched == 0) return &.{};
+    return arena.dupe(WindowFrame.ForeignWindow, first.foreign orelse &.{});
+}
+
+pub fn foreignChanges(w: *const Window) u32 {
+    return w.root().foreign_changes;
+}
+
+/// Records the window asked to be focused (`foreign_activated`): false
+/// when it can't be (`canActivateForeign`, or `id` not listed).
+pub fn activateForeign(w: *Window, id: WindowFrame.ForeignWindow.Id) Error!bool {
+    const first = w.root();
+    if (!w.canActivateForeign()) return false;
+    for (first.foreign.?) |x| if (x.id == id) {
+        first.foreign_activated = id;
+        return true;
+    };
+    return false;
+}
+
 /// Records a raise (`raises`), as a Wayland window would ask the
 /// compositor to bring it to the front.
 pub fn raise(w: *Window) Error!void {
@@ -546,6 +718,11 @@ fn toRestoreSize(w: *Window) Error!void {
     try w.resize(pixelSide(w.restore_width, w.scale), pixelSide(w.restore_height, w.scale), w.scale);
     // Not the size rounded through pixels and the limits: the app's.
     w.restore_width, w.restore_height = saved;
+}
+
+/// A side in pixels as logical px, at this window's scale.
+fn logicalSide(w: *const Window, pixels: i32) i32 {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(pixels)) / w.scale));
 }
 
 fn pixelSide(logical: i32, scale: f32) i32 {
@@ -833,6 +1010,21 @@ test "resizing clears the pixels and says so; sizes are clamped" {
     for (f.pixels) |p| try testing.expectEqual(0, p);
     try w.resize(3, 2, std.math.nan(f32)); // NaN scale: 1
     try testing.expectEqual(1, w.reported_size.scale);
+}
+
+test "#807/#808: a stretched layer surface and a lock surface are the first window's size at its scale, not twice it" {
+    var w: Window = try .open(testing.allocator, 400, 300, 2);
+    defer w.close();
+    try testing.expectEqual(400, w.width);
+    const l = try w.openLayer(.{ .anchor = .{ .left = true, .right = true, .top = true, .bottom = true } });
+    defer l.close();
+    try testing.expectEqual(400, l.width);
+    try testing.expectEqual(300, l.height);
+    try w.lock();
+    const k = (try w.openLockSurface()).?;
+    defer k.close();
+    try testing.expectEqual(400, k.width);
+    try testing.expectEqual(300, k.height);
 }
 
 test "a window opened from another: its own size, title and events, on the first one's clock" {

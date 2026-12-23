@@ -71,6 +71,8 @@ pub const SignIn = @import("SignIn.zig");
 pub const oauth = @import("oauth.zig");
 /// Server-Sent Events' wire format (`listen`).
 pub const sse = @import("sse.zig");
+pub const sockets = @import("sockets.zig");
+pub const websocket = @import("websocket.zig");
 
 /// Thread-safe: requests allocate from their tasks.
 gpa: std.mem.Allocator,
@@ -94,8 +96,10 @@ sources: std.ArrayList(*Source) = .empty,
 /// Requests waiting to be tried again (`Request.retry`): no task runs
 /// for them; `poll` starts one when their wait is over.
 waiting: std.ArrayList(*Job) = .empty,
-/// Every request's watchdog task.
+/// Every request's watchdog task, and every socket's.
 group: Io.Group = .init,
+/// WebSockets (`sockets.zig`, `Frame.socket`).
+web_sockets: std.ArrayList(*sockets.Socket) = .empty,
 next_id: u32 = 1,
 /// When `progressed` last said so, on the frame clock.
 reported_ms: i64 = std.math.minInt(i32),
@@ -524,6 +528,7 @@ pub fn init(gpa: std.mem.Allocator) Net {
 /// everything, answers not heard included.
 pub fn deinit(net: *Net) void {
     net.release();
+    sockets.deinit(net);
     for (net.sources.items) |src| src.destroy(net.gpa);
     net.sources.deinit(net.gpa);
     for (net.jobs.items) |j| j.destroy();
@@ -554,6 +559,7 @@ pub fn release(net: *Net) void {
         }
         net.waiting.clearRetainingCapacity();
     }
+    sockets.release(net);
     net.group.await(io) catch {};
     if (net.client) |*c| c.deinit();
     net.client = null;
@@ -1028,11 +1034,11 @@ fn cancels(j: *Job) bool {
 /// Returns when the next deadline is, if any: call again then. While
 /// downloads run, that is at most `progress_ms` away (`progressed`).
 pub fn poll(net: *Net, now_ms: i64) ?i64 {
-    const sources = net.pollSources(now_ms);
-    const jobs = net.pollJobs(now_ms);
-    if (sources == null) return jobs;
-    if (jobs == null) return sources;
-    return @min(sources.?, jobs.?);
+    var next: ?i64 = null;
+    for ([_]?i64{ net.pollSources(now_ms), net.pollJobs(now_ms), sockets.poll(net, now_ms) }) |d| {
+        if (d) |at| next = if (next) |n| @min(n, at) else at;
+    }
+    return next;
 }
 
 fn pollJobs(net: *Net, now_ms: i64) ?i64 {
@@ -1158,6 +1164,9 @@ fn ending(net: *Net) bool {
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     for (net.jobs.items) |j| if (j.stop.isSet()) return true;
+    // Sockets stopped (a deadline, a close while connecting) and not yet
+    // ended: their `closed` is on its way. Open ones aren't waited for.
+    for (net.web_sockets.items) |sk| if (sk.stop.isSet() and sk.state != .ended) return true;
     return false;
 }
 
@@ -1169,6 +1178,7 @@ pub fn answered(net: *Net) bool {
     defer net.mutex.unlock(io);
     for (net.done.items) |j| if (!j.own) return true;
     for (net.jobs.items) |j| if (hasChunk(j)) return true;
+    if (sockets.answeredLocked(net)) return true;
     // A listen's bytes or its connection's end (`takeEvents`).
     for (net.sources.items) |src| if (src.state == .connected) {
         const id = src.state.connected.job;
@@ -1194,7 +1204,9 @@ pub fn busy(net: *Net) bool {
     const io = net.io orelse return false;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
-    return net.jobs.items.len > 0 or net.waiting.items.len > 0;
+    if (net.jobs.items.len > 0 or net.waiting.items.len > 0) return true;
+    for (net.web_sockets.items) |sk| if (sk.state != .ended) return true;
+    return false;
 }
 
 /// The answers since the last call, oldest first, copied into `arena`
@@ -1405,7 +1417,7 @@ fn isWeb(scheme: []const u8) bool {
 }
 
 /// RFC 9110 §5.6.2's tchar.
-fn isTokenChar(c: u8) bool {
+pub fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
 }
 
@@ -2363,7 +2375,8 @@ fn readError(req: *http.Client.Request) Error {
     return error.Network;
 }
 
-fn connectError(err: http.Client.RequestError) Error {
+/// A connection's failure as `Error` (sockets.zig's too).
+pub fn connectError(err: http.Client.RequestError) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TlsInitializationFailed, error.CertificateBundleLoadFailure => error.Tls,
@@ -2372,12 +2385,12 @@ fn connectError(err: http.Client.RequestError) Error {
     };
 }
 
-fn isHttps(uri: std.Uri) bool {
+pub fn isHttps(uri: std.Uri) bool {
     return std.ascii.eqlIgnoreCase(uri.scheme, "https");
 }
 
 /// Whether the client has read the system's certificates.
-fn caLoaded(client: *http.Client, io: Io) bool {
+pub fn caLoaded(client: *http.Client, io: Io) bool {
     if (http.Client.disable_tls) return true;
     client.ca_bundle_lock.lockSharedUncancelable(io);
     defer client.ca_bundle_lock.unlockShared(io);

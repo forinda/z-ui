@@ -50,6 +50,9 @@ const data_device = @import("clipboard.zig");
 const formats = @import("../formats.zig");
 const Clipboard = data_device.Clipboard;
 const TextInput = @import("text_input.zig").TextInput;
+const Foreign = @import("foreign.zig").Foreign;
+const Outputs = @import("outputs.zig").Outputs;
+const ForeignWindow = @import("../frame.zig").ForeignWindow;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
@@ -72,6 +75,8 @@ pub const shm_version = 1;
 /// wl_seat (and wl_pointer) version: 5 groups events into frames, 8 adds
 /// high-resolution wheel steps (axis_value120).
 pub const seat_version = 8;
+/// zwlr_layer_shell_v1's version bound: 4 has `on_demand` keyboards.
+pub const layer_shell_version = 4;
 
 // ponytail: opcodes written by hand for the handful of messages we use.
 // Generate them from the protocol XML once the list gets long.
@@ -145,6 +150,26 @@ const op = struct {
     const display_error = 0; // event
     const registry_bind = 0;
     const registry_global = 0; // event
+    const registry_global_remove = 1; // event
+    const layer_shell_get_layer_surface = 0;
+    const layer_surface_set_size = 0;
+    const layer_surface_set_anchor = 1;
+    const layer_surface_set_exclusive_zone = 2;
+    const layer_surface_set_margin = 3;
+    const layer_surface_set_keyboard_interactivity = 4;
+    const layer_surface_ack_configure = 6;
+    const layer_surface_destroy = 7;
+    const layer_surface_configure = 0; // event
+    const layer_surface_closed = 1; // event
+    const lock_manager_lock = 1;
+    const lock_destroy = 0;
+    const lock_get_lock_surface = 1;
+    const lock_unlock_and_destroy = 2;
+    const lock_locked = 0; // event
+    const lock_finished = 1; // event
+    const lock_surface_destroy = 0;
+    const lock_surface_ack_configure = 1;
+    const lock_surface_configure = 0; // event
     const callback_done = 0; // event
     const compositor_create_surface = 0;
     const surface_destroy = 0;
@@ -348,6 +373,13 @@ clipboard: Clipboard,
 primary: Clipboard,
 /// Input methods (`setTextInput`; text and preedit events).
 text_input: TextInput = .{},
+/// Other clients' windows (`watchForeign`, foreign.zig); the first
+/// window's.
+foreign: Foreign = .{},
+/// The window-list globals, kept unbound until a frame asks
+/// (`watchForeign`): wlr's manager, else ext's list.
+foreign_manager: ?Global = null,
+foreign_list: ?Global = null,
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
@@ -429,6 +461,33 @@ others: std.ArrayList(*Window) = .empty,
 orphaned: bool = false,
 /// The first window's own toplevel closed while others stay (`retire`).
 retired: bool = false,
+/// The compositor's outputs (outputs.zig), the first window's: bound
+/// once layer shell is offered.
+outputs: Outputs = .{},
+/// zwlr_layer_shell_v1 (#807), the first window's, and its version.
+layer_shell: u32 = 0,
+layer_shell_bound: u32 = 0,
+/// This window's layer surface, if it is one (`openLayer`).
+layer_surface: u32 = 0,
+/// The compositor ended this surface for good (a layer surface's
+/// `closed`): a `close` event queued, nothing drawn after.
+gone: bool = false,
+/// ext_session_lock_manager_v1 (#808), the session's lock and what it
+/// is at: the first window's.
+lock_manager: u32 = 0,
+session_lock: u32 = 0,
+lock_state: WindowFrame.LockState = .none,
+/// `unlock` asked while locking: `destroy` is refused once the
+/// compositor sent `locked`, which may be on its way, so the lock waits
+/// for its answer (`locked`: unlocked; `finished`: destroyed).
+lock_withdrawn: bool = false,
+/// An unlock sent and not yet known to have reached the compositor:
+/// `close` syncs first, or the session may stay locked.
+unlock_unsynced: bool = false,
+/// This window's ext_session_lock_surface_v1, if it is one
+/// (`openLockSurface`), and the output it covers.
+lock_surface: u32 = 0,
+lock_output: u32 = 0,
 /// The xdg_activation_token_v1 `raise` waits on, 0 for none.
 raise_token: u32 = 0,
 /// Of the first window: the window the pointer is over, the one with
@@ -709,6 +768,20 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
     if (globals.exporter) |g| w.exporter = try w.bind(g, "zxdg_exporter_v2", 1);
     if (globals.wm_dialog) |g| w.wm_dialog = try w.bind(g, "xdg_wm_dialog_v1", 1);
+    if (globals.layer_shell) |g| {
+        w.layer_shell = try w.bind(g, "zwlr_layer_shell_v1", layer_shell_version);
+        w.layer_shell_bound = @min(g.version, layer_shell_version);
+    }
+    // Outputs only for what is placed on one: their names in by a
+    // roundtrip.
+    if (globals.lock_manager) |g| w.lock_manager = try w.bind(g, "ext_session_lock_manager_v1", 1);
+    if (w.layer_shell != 0 or w.lock_manager != 0) {
+        try w.outputs.bindAll(c, w.registry);
+        try w.roundtrip(&globals);
+    }
+    // Not bound until a frame asks: the list sends every window's title.
+    w.foreign_manager = globals.foreign_manager;
+    w.foreign_list = globals.foreign_list;
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -726,14 +799,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
 fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Error!void {
     const c = w.link();
     // A wl_surface becomes a window by getting the xdg_toplevel role.
-    w.surface = try c.newObject(.wl_surface);
-    try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
-    if (w.fractional_manager != 0) {
-        w.fractional = try c.newObject(.wp_fractional_scale_v1);
-        try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
-        w.viewport = try c.newObject(.wp_viewport);
-        try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
-    }
+    try w.createSurface();
     w.xdg_surface = try c.newObject(.xdg_surface);
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
     w.toplevel = try c.newObject(.xdg_toplevel);
@@ -762,6 +828,46 @@ fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Err
     try c.request(w.surface, op.surface_commit, .{});
 }
 
+/// The window's wl_surface, with its fractional scale and viewport.
+fn createSurface(w: *Window) Error!void {
+    const c = w.link();
+    w.surface = try c.newObject(.wl_surface);
+    try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
+    if (w.fractional_manager != 0) {
+        w.fractional = try c.newObject(.wp_fractional_scale_v1);
+        try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
+        w.viewport = try c.newObject(.wp_viewport);
+        try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
+    }
+}
+
+/// Gives the window's surface the layer role (#807) as `opts` says and
+/// commits it: the compositor answers with a configure.
+fn createLayer(w: *Window, opts: WindowFrame.Layer) Error!void {
+    const c = w.link();
+    const first = w.root();
+    try w.createSurface();
+    var ns: [WindowFrame.Layer.max_namespace]u8 = undefined;
+    const ns_len = @import("foreign.zig").keep(&ns, opts.namespace);
+    const output: u32 = if (opts.output) |name| first.outputs.find(name) orelse blk: {
+        log.info("layer surface: no output named that: the compositor's choice", .{});
+        break :blk 0;
+    } else 0;
+    w.layer_surface = try c.newObject(.zwlr_layer_surface_v1);
+    try c.request(first.layer_shell, op.layer_shell_get_layer_surface, .{ w.layer_surface, w.surface, output, @backingInt(opts.layer), ns[0..ns_len] });
+    try c.request(w.layer_surface, op.layer_surface_set_size, .{ @as(u32, @intCast(opts.width)), @as(u32, @intCast(opts.height)) });
+    try c.request(w.layer_surface, op.layer_surface_set_anchor, .{@as(u32, @as(u4, @bitCast(opts.anchor)))});
+    try c.request(w.layer_surface, op.layer_surface_set_exclusive_zone, .{opts.exclusive_zone});
+    try c.request(w.layer_surface, op.layer_surface_set_margin, .{ opts.margin.top, opts.margin.right, opts.margin.bottom, opts.margin.left });
+    var keyboard = opts.keyboard;
+    if (keyboard == .on_demand and first.layer_shell_bound < 4) {
+        log.info("layer shell v{d}: no on-demand keyboard, none", .{first.layer_shell_bound});
+        keyboard = .none;
+    }
+    try c.request(w.layer_surface, op.layer_surface_set_keyboard_interactivity, .{@backingInt(keyboard)});
+    try c.request(w.surface, op.surface_commit, .{});
+}
+
 /// Destroys the window's surface and what is on it: its buffers, its
 /// role. The connection and the seat stay.
 fn destroyToplevel(w: *Window) void {
@@ -778,7 +884,14 @@ fn destroyToplevel(w: *Window) void {
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
+    // After `closed` too: the protocol asks for it.
+    // Role objects before their wl_surface (defunct_role_object).
+    if (w.layer_surface != 0) c.request(w.layer_surface, op.layer_surface_destroy, .{}) catch {};
+    if (w.lock_surface != 0) c.request(w.lock_surface, op.lock_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
+    w.layer_surface = 0;
+    w.lock_surface = 0;
+    w.lock_output = 0;
     w.xdg_popup = 0;
     w.viewport = 0;
     w.fractional = 0;
@@ -803,6 +916,137 @@ fn destroyToplevel(w: *Window) void {
 /// first window's.
 pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Error!*Window {
     const w = self.root();
+    const o = try w.newOther(width, height);
+    errdefer o.close();
+    try o.createToplevel(title, null);
+    while (!o.configured) try w.dispatch();
+    return o;
+}
+
+/// Whether the compositor makes layer surfaces (#807): wlroots
+/// compositors, KWin, COSMIC; not GNOME.
+pub fn canLayer(w: *const Window) bool {
+    return w.root().layer_shell != 0;
+}
+
+/// Opens a layer surface (#807: a panel, dock, launcher or on-screen
+/// display) on this window's connection, as `opts` says, `opts.width` ×
+/// `opts.height` logical px (a side of 0 the compositor's, between its
+/// anchors). Returns once configured, as `openWindow`; its input
+/// through the first window's seat; `activated` while it has the
+/// keyboard. The compositor's `closed` makes it `gone`, with a `close`
+/// event; `close` destroys it then. `Closed` when the compositor closes
+/// it before showing it (no output on). `Unsupported` without the protocol (logged at info),
+/// `InvalidLayer` as `Layer.check` says.
+pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer, Closed })!*Window {
+    const w = self.root();
+    if (w.layer_shell == 0) {
+        log.info("no zwlr_layer_shell_v1: no layer surfaces", .{});
+        return error.Unsupported;
+    }
+    try opts.check();
+    const o = try w.newOther(if (opts.width > 0) opts.width else w.width, if (opts.height > 0) opts.height else w.height);
+    errdefer o.close();
+    o.decorations = .server;
+    try o.createLayer(opts);
+    // Closed before any configure (no output to show it on): no wait.
+    while (!o.configured and !o.gone) try w.dispatch();
+    if (o.gone) return error.Closed;
+    return o;
+}
+
+/// Whether the session can be locked (#808: ext-session-lock-v1;
+/// sway, Hyprland, niri, KWin, COSMIC; not GNOME).
+pub fn canLock(w: *const Window) bool {
+    return w.root().lock_manager != 0;
+}
+
+/// Where the session lock is: asked, `locked` once the compositor says
+/// so, `none` again after `unlock` or when it ended it (`finished`).
+pub fn lockState(w: *const Window) WindowFrame.LockState {
+    const first = w.root();
+    return if (first.lock_withdrawn) .none else first.lock_state;
+}
+
+/// Asks the compositor to lock the session (#808): the app then shows a
+/// lock surface on every output (`openLockSurface`) until it `unlock`s.
+/// Nothing while a lock is asked or held. `Unsupported` without the
+/// protocol. The lock outlives the app: one that quits leaves the
+/// session locked, as the protocol means it to.
+pub fn lock(self: *Window) (Error || error{Unsupported})!void {
+    const w = self.root();
+    if (w.lock_manager == 0) return error.Unsupported;
+    if (w.session_lock != 0) {
+        w.lock_withdrawn = false; // asked again before the answer: kept
+        return;
+    }
+    const c = w.link();
+    const id = try c.newObject(.ext_session_lock_v1);
+    try c.request(w.lock_manager, op.lock_manager_lock, .{id});
+    w.session_lock = id;
+    w.lock_state = .locking;
+}
+
+/// Ends the lock: unlocked if the compositor locked it, else the ask
+/// withdrawn. Its lock surfaces end (`gone`, a `close` event each).
+pub fn unlock(self: *Window) Error!void {
+    const w = self.root();
+    if (w.session_lock == 0) return;
+    if (w.lock_state != .locked) {
+        w.lock_withdrawn = true;
+        for (w.others.items) |o| if (o.lock_surface != 0) o.endSurface();
+        return;
+    }
+    try w.link().request(w.session_lock, op.lock_unlock_and_destroy, .{});
+    w.unlock_unsynced = true;
+    w.endLock();
+}
+
+/// The lock object gone: its surfaces end.
+fn endLock(w: *Window) void {
+    w.session_lock = 0;
+    w.lock_withdrawn = false;
+    w.lock_state = .none;
+    for (w.others.items) |o| if (o.lock_surface != 0) o.endSurface();
+}
+
+/// The compositor ended this surface: a `close` event, nothing drawn.
+fn endSurface(w: *Window) void {
+    if (w.gone) return;
+    w.gone = true;
+    w.events.push(.close);
+}
+
+/// Makes the lock surface of the next output that has none while a lock
+/// is asked or held, as the protocol asks of a locking client; it draws
+/// once its configure comes (at that output's size). Null when every
+/// output has one, or no lock. Its input comes through the first window's seat.
+pub fn openLockSurface(self: *Window) Error!?*Window {
+    const w = self.root();
+    if (w.session_lock == 0 or w.lock_withdrawn) return null;
+    const out = for (w.outputs.slice()) |o| {
+        if (o.id != 0 and !w.hasLockSurface(o.id)) break o.id;
+    } else return null;
+    const o = try w.newOther(w.width, w.height);
+    errdefer o.close();
+    o.decorations = .server;
+    try o.createSurface();
+    const c = w.link();
+    o.lock_surface = try c.newObject(.ext_session_lock_surface_v1);
+    o.lock_output = out;
+    try c.request(w.session_lock, op.lock_get_lock_surface, .{ o.lock_surface, o.surface, out });
+    return o; // not waited for: its configure comes through `wait`
+}
+
+fn hasLockSurface(w: *const Window, out: u32) bool {
+    // An ended one too, until it's destroyed: never two on an output.
+    for (w.others.items) |o| if (o.lock_surface != 0 and o.lock_output == out) return true;
+    return false;
+}
+
+/// Another window on the first one's connection, its surface still to
+/// be made.
+fn newOther(w: *Window, width: i32, height: i32) Error!*Window {
     const gpa = w.keys.gpa;
     try w.others.ensureUnusedCapacity(gpa, 1);
     const o = try gpa.create(Window);
@@ -827,9 +1071,6 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
         .restore_height = std.math.clamp(height, 1, max_pixels),
     };
     w.others.appendAssumeCapacity(o);
-    errdefer o.close();
-    try o.createToplevel(title, null);
-    while (!o.configured) try w.dispatch();
     return o;
 }
 
@@ -868,7 +1109,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
-    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
+    for ([_]u32{ w.lock_surface, w.layer_surface, w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
         if (id == obj) return true;
     }
     return false;
@@ -924,6 +1165,12 @@ pub fn close(w: *Window) void {
         gpa.destroy(w);
         return;
     }
+    // An unlock just sent must reach the compositor before we hang up
+    // (ext-session-lock-v1's unlock_and_destroy): a sync answered says
+    // so. First, while every window is whole: events are read meanwhile.
+    // Bounded: a compositor that never answers doesn't hold us.
+    if (w.lock_withdrawn) w.answerWithdrawn();
+    if (w.unlock_unsynced) w.syncBeforeExit();
     // Every popup first, the newest first (a submenu before its menu,
     // a toplevel's before it): closing one takes it out of `others`.
     var i = w.others.items.len;
@@ -936,12 +1183,14 @@ pub fn close(w: *Window) void {
         o.orphaned = true;
     }
     w.others.deinit(w.keys.gpa);
+    w.others = .empty;
     const c = w.link();
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
     w.primary.deinit(c);
     w.text_input.deinit(c, w.keys.gpa);
+    w.foreign.deinit(w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_buffer != 0) c.request(w.cursor_buffer, op.buffer_destroy, .{}) catch {};
     if (w.cursor_surface != 0) c.request(w.cursor_surface, op.surface_destroy, .{}) catch {};
@@ -1198,6 +1447,8 @@ pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
 /// need one are dropped.
 pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
     const c = w.link();
+    if (w.lock_surface != 0) return; // not the app's to close: `unlock` ends it
+    if (w.toplevel == 0 and r != .close) return; // a layer surface, or retired
     switch (r) {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
@@ -1226,6 +1477,7 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
 /// (`setSize`, a configure of 0) is kept within them too.
 pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
     w.limits = limits.sane();
+    if (w.toplevel == 0) return w.pickSize();
     try w.link().request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
     try w.link().request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
     w.pickSize();
@@ -1259,6 +1511,7 @@ fn pickSize(w: *Window) void {
 pub fn setTitle(w: *Window, title: []const u8) Error!void {
     var n = @min(title.len, max_title);
     while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
+    if (w.toplevel == 0) return; // a layer surface, or retired
     try w.link().request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
 }
 
@@ -1270,6 +1523,51 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     if (w.activation == 0) return;
     try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
+}
+
+/// Whether the compositor lists other clients' windows (#810): wlr's
+/// foreign toplevel manager or ext's list. GNOME offers neither.
+pub fn canListForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign_manager != null or first.foreign_list != null;
+}
+
+/// Whether listed windows can be focused (`activateForeign`): wlr's
+/// manager and a seat.
+pub fn canActivateForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign_manager != null and first.seat != 0;
+}
+
+/// Starts the window list (#810): binds wlr's manager where offered,
+/// else ext's list; again, nothing. No roundtrip: windows come as the
+/// compositor sends them (`foreignChanges`).
+// ponytail: once watched, the list isn't stopped when frames stop asking.
+pub fn watchForeign(w: *Window) Error!void {
+    const first = w.root();
+    if (first.foreign.kind != .none) return;
+    if (first.foreign_manager) |g| {
+        first.foreign.watch(.wlr, try first.bind(g, "zwlr_foreign_toplevel_manager_v1", 3));
+    } else if (first.foreign_list) |g| {
+        first.foreign.watch(.ext, try first.bind(g, "ext_foreign_toplevel_list_v1", 1));
+    }
+}
+
+/// The windows the compositor lists (`watchForeign`), in `arena`.
+pub fn foreignWindows(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const ForeignWindow {
+    return w.root().foreign.list(arena);
+}
+
+/// Counts changes to the window list: a frame shows each.
+pub fn foreignChanges(w: *const Window) u32 {
+    return w.root().foreign.changes;
+}
+
+/// Asks the compositor to focus listed window `id` (wlr's activate, with
+/// our seat): false when it can't (ext's list only, no seat, not listed).
+pub fn activateForeign(w: *Window, id: ForeignWindow.Id) Error!bool {
+    const first = w.root();
+    return first.foreign.activate(w.link(), id, first.seat);
 }
 
 /// Asks the compositor to bring this window to the front (#564): a
@@ -1344,6 +1642,7 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
     const first = w.root();
     @memcpy(first.app_id_buf[0..id.len], id);
     first.app_id_len = id.len;
+    if (w.toplevel == 0) return;
     try w.link().request(w.toplevel, op.toplevel_set_app_id, .{id});
 }
 
@@ -1871,6 +2170,8 @@ fn seatKeyboard(w: *Window, has: bool) Error!void {
         w.keyboard = 0;
         w.flushKeyboardLeave();
         if (w.keyboard_focus) w.keys.leave(&w.focusWindow().events);
+        // A layer or lock surface is active only while it has the keys.
+        if (w.keyboard_focus and (w.focusWindow().layer_surface != 0 or w.focusWindow().lock_surface != 0)) w.focusWindow().activated = false;
         w.keyboard_focus = false;
         w.keyboard_on = null;
     }
@@ -1894,6 +2195,8 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const surface = try r.uint();
             w.keyboard_on = (w.windowOf(surface) orelse w).inputWindow();
             w.keyboard_focus = true;
+            // A layer surface has no configure states: the keyboard is it.
+            if (w.keyboard_on.?.layer_surface != 0 or w.keyboard_on.?.lock_surface != 0) w.keyboard_on.?.activated = true;
             if (w.keyboard_leaving == w.keyboard_on and w.keyboard_left != surface) {
                 w.keyboard_leaving = null; // back to the window it left: nothing to tell
                 return;
@@ -1908,6 +2211,7 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             // to the same window (its popup) comes first.
             w.flushKeyboardLeave();
             w.keyboard_leaving = w.focusWindow();
+            if (w.focusWindow().layer_surface != 0 or w.focusWindow().lock_surface != 0) w.focusWindow().activated = false;
             _ = try r.uint(); // serial
             w.keyboard_left = try r.uint();
             w.keyboard_focus = false;
@@ -2134,7 +2438,8 @@ fn noteSize(w: *Window) void {
 /// of the last `present` has fired. Drawing earlier wastes work on frames
 /// nobody sees.
 pub fn canDraw(w: *const Window) bool {
-    return w.frame_callback == 0;
+    // A lock surface draws nothing before its first configure is acked.
+    return w.frame_callback == 0 and !w.gone and (w.lock_surface == 0 or w.configured);
 }
 
 /// Waits up to `timeout_ms` (null = forever) for compositor events and
@@ -2245,7 +2550,7 @@ pub fn needsCommit(w: *const Window) bool {
 /// animating app is still paced by the display. `canDraw` is false until
 /// the callback fires.
 pub fn requestFrame(w: *Window) Error!void {
-    if (w.frame_callback != 0 or w.retired) return;
+    if (w.frame_callback != 0 or w.retired or w.gone) return;
     try w.askFrame();
     try w.link().request(w.surface, op.surface_commit, .{});
 }
@@ -2335,6 +2640,10 @@ const Globals = struct {
     activation: ?Global = null,
     exporter: ?Global = null,
     wm_dialog: ?Global = null,
+    foreign_list: ?Global = null,
+    foreign_manager: ?Global = null,
+    layer_shell: ?Global = null,
+    lock_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -2343,6 +2652,42 @@ fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u3
     const id = if (std.meta.stringToEnum(trace.Interface, interface)) |i| try w.link().newObject(i) else try w.link().newId();
     try w.link().request(w.registry, op.registry_bind, .{ g.name, interface, @min(g.version, max_version), id });
     return id;
+}
+
+/// A sync and its answer, waiting `exit_sync_ms` at most, events read
+/// meanwhile dropped: the app is going.
+fn syncBeforeExit(w: *Window) void {
+    w.unlock_unsynced = false;
+    w.sync_callback = w.link().newObject(.wl_callback) catch return;
+    w.link().request(display_id, op.display_sync, .{w.sync_callback}) catch return;
+    const deadline = now() + exit_sync_ms;
+    while (w.sync_callback != 0) if (!w.exitStep(deadline)) return;
+}
+
+/// At exit: waits for the compositor alone (not the app's fds or wakes,
+/// which could end the wait early or spin it) until `deadline`, then
+/// handles what came, events dropped. False once the time's up or the
+/// connection failed.
+fn exitStep(w: *Window, deadline: i64) bool {
+    const left = deadline - now();
+    if (left <= 0) return false;
+    var fds = [1]linux.pollfd{.{ .fd = w.link().fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, @intCast(left));
+    if (linux.errno(rc) == .INTR) return true;
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+    w.dispatch() catch return false;
+    while (w.nextEvent()) |_| {}
+    return true;
+}
+
+const exit_sync_ms = 500;
+
+/// A lock withdrawn and not yet answered when the app goes: waits
+/// `exit_sync_ms` at most for its `locked` (unlocked then) or `finished`,
+/// so an app that unlocked and quit doesn't leave the session locked.
+fn answerWithdrawn(w: *Window) void {
+    const deadline = now() + exit_sync_ms;
+    while (w.session_lock != 0) if (!w.exitStep(deadline)) return;
 }
 
 /// Sends wl_display.sync and handles events until its callback fires:
@@ -2395,6 +2740,25 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
         if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) globals.exporter = g;
         if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) globals.wm_dialog = g;
+        if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) globals.foreign_list = g;
+        if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) globals.foreign_manager = g;
+        if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) globals.layer_shell = g;
+        if (std.mem.eql(u8, interface, "ext_session_lock_manager_v1")) globals.lock_manager = g;
+        if (std.mem.eql(u8, interface, "wl_output")) try w.root().outputs.add(w.link(), w.registry, name, version);
+    } else if (obj == w.registry and opcode == op.registry_global_remove) {
+        // A lock surface's output gone: so is the surface.
+        if (try w.root().outputs.remove(w.link(), try r.uint())) |out| if (out != 0) {
+            for (w.root().others.items) |o| if (o.lock_surface != 0 and o.lock_output == out) o.endSurface();
+        };
+    } else if (obj == w.session_lock and obj != 0 and opcode == op.lock_locked) {
+        w.lock_state = .locked;
+        if (w.lock_withdrawn) try w.unlock();
+    } else if (obj == w.session_lock and obj != 0 and opcode == op.lock_finished) {
+        // Refused, or ended by the compositor: the lock object goes, by
+        // the request its state allows.
+        log.info("the session lock ended ({t})", .{w.lock_state});
+        try w.link().request(obj, if (w.lock_state == .locked) op.lock_unlock_and_destroy else op.lock_destroy, .{});
+        w.endLock();
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -2406,6 +2770,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // a clipboard object's event: handled
     } else if (try w.primary.handle(w.link(), obj, opcode, &r, &w.focusWindow().events, 1, now())) {
         // the primary selection's: handled
+    } else if (try w.root().outputs.handle(obj, opcode, &r)) {
+        // an output's name (outputs.zig)
+    } else if (try w.root().foreign.handle(w.link(), w.keys.gpa, obj, opcode, &r)) {
+        // a window listed, changed or gone (foreign.zig)
     } else if (try w.text_input.handle(w.link(), w.keys.gpa, obj, opcode, &r, &w.focusWindow().events)) {
         // the input method's: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
@@ -2531,6 +2899,32 @@ fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void 
             op.capability_minimize => w.capabilities.minimize = true,
             else => {},
         };
+    } else if (obj == w.layer_surface and obj != 0 and opcode == op.layer_surface_configure) {
+        const serial = try r.uint();
+        // 0 is the app's to pick: the size asked. Nonsense kept sane.
+        w.pending_width = @intCast(@min(try r.uint(), max_pixels));
+        w.pending_height = @intCast(@min(try r.uint(), max_pixels));
+        if (w.pending_width > 0) w.width = w.pending_width;
+        if (w.pending_height > 0) w.height = w.pending_height;
+        w.pickSize();
+        try w.link().request(w.layer_surface, op.layer_surface_ack_configure, .{serial});
+        w.configure_uncommitted = true;
+        w.configured = true;
+        w.noteSize(); // the first resize event, now that it's configured
+    } else if (obj == w.layer_surface and obj != 0 and opcode == op.layer_surface_closed) {
+        // Ended by the compositor (its output gone): nothing more on it.
+        w.endSurface();
+    } else if (obj == w.lock_surface and obj != 0 and opcode == op.lock_surface_configure) {
+        const serial = try r.uint();
+        // The size it must be drawn at; nonsense kept sane.
+        w.pending_width = @intCast(std.math.clamp(try r.uint(), 1, max_pixels));
+        w.pending_height = @intCast(std.math.clamp(try r.uint(), 1, max_pixels));
+        w.width = w.pending_width;
+        w.height = w.pending_height;
+        try w.link().request(w.lock_surface, op.lock_surface_ack_configure, .{serial});
+        w.configure_uncommitted = true;
+        w.configured = true;
+        w.noteSize();
     } else if (obj == w.decoration and obj != 0 and opcode == op.decoration_configure) {
         // Applied with the xdg_surface.configure that follows.
         w.pending_decorations = if (try r.uint() == op.decoration_server_side) .server else .client;
@@ -2617,6 +3011,9 @@ fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
 /// (`syncPopups`): the compositor has xdg_wm_base v3 (reposition) and
 /// a seat. Otherwise popups stay in the window.
 pub fn canPopup(w: *const Window) bool {
+    // ponytail: a layer surface's popups stay in it (no
+    // zwlr_layer_surface_v1.get_popup yet).
+    if (w.layer_surface != 0 or w.lock_surface != 0) return false;
     const first = w.root();
     return first.wm_base_bound >= 3 and first.seat != 0;
 }
@@ -2939,6 +3336,32 @@ const Fake = struct {
     exports: u32 = 0,
     /// The handle sent instead of "fake-handle-N".
     handle_text: ?[]const u8 = null,
+    /// Advertise ext_foreign_toplevel_list_v1 and
+    /// zwlr_foreign_toplevel_manager_v1 (v3); the ids the client bound.
+    foreign_list: bool = false,
+    foreign_manager: bool = false,
+    /// zwlr_layer_shell_v1's version advertised; 0 none.
+    layer_shell: u32 = 0,
+    layer_shell_id: u32 = 0,
+    /// What a layer surface's first configure says (0 the app's).
+    layer_size: [2]u32 = .{ 0, 0 },
+    /// Answer a layer surface's first commit with closed, no configure.
+    layer_close_first: bool = false,
+    /// ext_session_lock_manager_v1 offered; a lock refused (finished at
+    /// once, never locked); the size lock surfaces are configured at.
+    session_lock: bool = false,
+    lock_refuse: bool = false,
+    lock_manager_id: u32 = 0,
+    lock_id: u32 = 0,
+    lock_size: [2]u32 = .{ 1920, 1080 },
+    /// A second output (global 22, "HDMI-1"), and its bound id.
+    output2: bool = false,
+    output2_id: u32 = 0,
+    /// The name the wl_output (global 2) is given; null sends none.
+    output_name: ?[]const u8 = "DP-1",
+    output_id: u32 = 0,
+    foreign_list_id: u32 = 0,
+    foreign_manager_id: u32 = 0,
     /// Advertise xdg_wm_dialog_v1.
     wm_dialog: bool = false,
     wm_dialog_id: u32 = 0,
@@ -3005,6 +3428,11 @@ const Fake = struct {
         over: u32 = 0,
         /// Where the compositor put it: x, y, width, height.
         place: [4]i32 = @splat(0),
+        /// Its zwlr_layer_surface_v1, if it is one.
+        layer: u32 = 0,
+        /// Its ext_session_lock_surface_v1 and output, if it is one.
+        lock: u32 = 0,
+        lock_output: u32 = 0,
     };
 
     const Positioner = struct {
@@ -3104,6 +3532,11 @@ const Fake = struct {
                 if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
                 if (f.exporter) try f.server.request(registry, 0, .{ @as(u32, 14), "zxdg_exporter_v2", 1 });
                 if (f.wm_dialog) try f.server.request(registry, 0, .{ @as(u32, 15), "xdg_wm_dialog_v1", 1 });
+                if (f.foreign_list) try f.server.request(registry, 0, .{ @as(u32, 18), "ext_foreign_toplevel_list_v1", 1 });
+                if (f.foreign_manager) try f.server.request(registry, 0, .{ @as(u32, 19), "zwlr_foreign_toplevel_manager_v1", 3 });
+                if (f.layer_shell != 0) try f.server.request(registry, 0, .{ @as(u32, 20), "zwlr_layer_shell_v1", f.layer_shell });
+                if (f.session_lock) try f.server.request(registry, 0, .{ @as(u32, 21), "ext_session_lock_manager_v1", @as(u32, 1) });
+                if (f.output2) try f.server.request(registry, 0, .{ @as(u32, 22), "wl_output", @as(u32, 4) });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
@@ -3114,7 +3547,7 @@ const Fake = struct {
             } else if (obj == 1 and opcode == 0) { // sync
                 try f.server.request(try r.uint(), 0, .{@as(u32, 0)});
             } else if (obj == 2 and opcode == 0) { // registry.bind(name, interface, version, id)
-                _ = try r.uint();
+                const global = try r.uint();
                 const interface = (try r.string()).?;
                 _ = try r.uint();
                 const id = try r.uint();
@@ -3129,7 +3562,19 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
                 if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) f.exporter_id = id;
                 if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) f.wm_dialog_id = id;
+                if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) @atomicStore(u32, &f.foreign_list_id, id, .release);
+                if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) @atomicStore(u32, &f.foreign_manager_id, id, .release);
                 if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) f.tablet_manager = id;
+                if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) f.layer_shell_id = id;
+                if (std.mem.eql(u8, interface, "ext_session_lock_manager_v1")) f.lock_manager_id = id;
+                if (std.mem.eql(u8, interface, "wl_output") and global == 22) {
+                    f.output2_id = id;
+                    try f.server.request(id, 4, .{"HDMI-1"}); // name
+                } else if (std.mem.eql(u8, interface, "wl_output")) {
+                    f.output_id = id;
+                    if (f.output_name) |name_| try f.server.request(id, 4, .{name_}); // name
+                    try f.server.request(id, 2, .{}); // done
+                }
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
@@ -3166,9 +3611,30 @@ const Fake = struct {
                 f.toplevel = try r.uint();
             } else if (opcode == 1 and f.other(obj, .xdg_surface) != null) { // another's get_toplevel
                 f.other(obj, .xdg_surface).?.toplevel = try r.uint();
+            } else if (obj == f.lock_manager_id and obj != 0 and opcode == 1) { // lock(id)
+                f.lock_id = try r.uint();
+                try f.server.request(f.lock_id, if (f.lock_refuse) 1 else 0, .{}); // finished, or locked
+            } else if (obj == f.lock_id and obj != 0 and opcode == 1) { // get_lock_surface(id, surface, output)
+                const id = try r.uint();
+                const surface = try r.uint();
+                f.others[f.others_len] = .{ .xdg_surface = 0, .surface = surface, .lock = id, .lock_output = try r.uint(), .configured = true };
+                f.others_len += 1;
+                try f.server.request(id, 0, .{ @as(u32, 80), f.lock_size[0], f.lock_size[1] }); // configure
+            } else if (obj == f.layer_shell_id and obj != 0 and opcode == 0) { // get_layer_surface(id, surface, output, layer, namespace)
+                const id = try r.uint();
+                f.others[f.others_len] = .{ .xdg_surface = 0, .surface = try r.uint(), .layer = id };
+                f.others_len += 1;
             } else if (opcode == 6 and f.other(obj, .surface) != null and !f.other(obj, .surface).?.configured) { // another's first commit
                 const o = f.other(obj, .surface).?;
                 o.configured = true;
+                if (o.layer != 0) {
+                    if (f.layer_close_first) {
+                        try f.server.request(o.layer, 1, .{}); // closed
+                        continue;
+                    }
+                    try f.server.request(o.layer, 0, .{ @as(u32, 70), f.layer_size[0], f.layer_size[1] }); // configure
+                    continue;
+                }
                 if (o.popup != 0) {
                     try f.configurePopup(o);
                     continue;
@@ -6290,6 +6756,611 @@ fn waitPlaced(w: *Window, key: u64) !Place {
         _ = try w.wait(20);
     }
     return error.TestNotPlaced;
+}
+
+/// Test helper: the window list watched, and the id the fake saw it
+/// bound with (`id`: the fake's field).
+fn watchedForeign(w: *Window, id: *const u32) !u32 {
+    try w.watchForeign();
+    var tries: usize = 0;
+    while (@atomicLoad(u32, id, .acquire) == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(id.* != 0);
+    return id.*;
+}
+
+/// Test helper: the windows listed now, in `arena`.
+fn listed(w: *Window, arena: std.mem.Allocator) ![]const ForeignWindow {
+    try settle(w);
+    return w.foreignWindows(arena);
+}
+
+test "#807: without layer shell, no layer surface and no output bound" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!w.canLayer());
+    try testing.expectError(error.Unsupported, w.openLayer(.{ .width = 10, .height = 10 }));
+    try settle(&w);
+    try testing.expectEqual(0, f.output_id);
+    w.close();
+    f.join();
+}
+
+test "#807: a panel: its role asked as it is, before its commit; its configure acked; keys make it activated" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .layer_size = .{ 1280, 0 } };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try testing.expect(w.canLayer());
+    try testing.expectError(error.InvalidLayer, w.openLayer(.{ .height = 30 })); // no anchors across
+    const o = try w.openLayer(.{
+        .layer = .top,
+        .anchor = .{ .top = true, .left = true, .right = true },
+        .height = 30,
+        .exclusive_zone = 30,
+        .margin = .{ .top = 1, .right = 2, .bottom = 3, .left = 4 },
+        .keyboard = .on_demand,
+        .output = "DP-1",
+        .namespace = "panel",
+    });
+    try settle(&w); // the ack, sent as its configure was handled
+    try testing.expectEqual(1280, o.reported_size.width); // its size told
+    try testing.expect(o.layer_surface != 0 and o.toplevel == 0);
+    const at = f.find(0, f.layer_shell_id, 0) orelse return error.TestExpectedRole;
+    var r = try f.logged(at, f.layer_shell_id, 0);
+    try testing.expectEqual(o.layer_surface, try r.uint());
+    try testing.expectEqual(o.surface, try r.uint());
+    try testing.expectEqual(f.output_id, try r.uint());
+    try testing.expectEqual(2, try r.uint()); // top
+    try testing.expectEqualStrings("panel", (try r.string()).?);
+    const ls = o.layer_surface;
+    r = try f.logged(f.find(at, ls, 0).?, ls, 0);
+    try testing.expectEqual(0, try r.uint());
+    try testing.expectEqual(30, try r.uint());
+    r = try f.logged(f.find(at, ls, 1).?, ls, 1);
+    try testing.expectEqual(13, try r.uint()); // top | left | right
+    r = try f.logged(f.find(at, ls, 2).?, ls, 2);
+    try testing.expectEqual(30, try r.int());
+    r = try f.logged(f.find(at, ls, 3).?, ls, 3);
+    for ([_]i32{ 1, 2, 3, 4 }) |m| try testing.expectEqual(m, try r.int());
+    r = try f.logged(f.find(at, ls, 4).?, ls, 4);
+    try testing.expectEqual(2, try r.uint()); // on demand
+    const commit = f.find(at, o.surface, 6) orelse return error.TestExpectedCommit;
+    for (0..5) |op_| try testing.expect(f.find(at, ls, @intCast(op_)).? < commit);
+    // Configured: 1280 from the compositor, 30 its own.
+    r = try f.logged(f.find(commit, ls, 6) orelse return error.TestExpectedAck, ls, 6);
+    try testing.expectEqual(70, try r.uint());
+    try testing.expectEqual(1280, o.width);
+    try testing.expectEqual(30, o.height);
+    // The keyboard on it: activated; gone elsewhere: not.
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, w.keyboard, o.surface);
+    try settle(&w);
+    try testing.expect(o.activated);
+    try f.server.request(w.keyboard, 2, .{ @as(u32, 9), o.surface }); // leave
+    try settle(&w);
+    try testing.expect(!o.activated);
+    // Window requests have no toplevel to go to: nothing sent.
+    const before = f.log_len;
+    try o.request(.maximize);
+    try o.setTitle("x");
+    try o.setLimits(.{ .min_width = 10 });
+    try settle(&w);
+    try testing.expectEqual(null, f.find(before, 0, 9));
+    try testing.expect(!o.canPopup());
+    o.close();
+    try settle(&w);
+    try testing.expect(f.find(commit, ls, 7) != null); // destroyed
+    w.close();
+    f.join();
+}
+
+test "#807: the compositor's closed: gone, a close event, nothing drawn, then destroyed as the protocol says" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    // v3: on demand isn't there, none is asked; an output not found: none.
+    const o = try w.openLayer(.{ .width = 200, .height = 50, .keyboard = .on_demand, .output = "HDMI-9" });
+    const ls = o.layer_surface;
+    var r = try f.logged(f.find(0, ls, 4).?, ls, 4);
+    try testing.expectEqual(0, try r.uint());
+    r = try f.logged(f.find(0, f.layer_shell_id, 0).?, f.layer_shell_id, 0);
+    _ = try r.uint();
+    _ = try r.uint();
+    try testing.expectEqual(0, try r.uint());
+    try testing.expectEqual(200, o.width); // 0 in the configure: its own
+    try testing.expectEqual(50, o.height);
+    try testing.expect(o.canDraw());
+    while (o.nextEvent()) |_| {}
+    try f.server.request(ls, 1, .{}); // closed
+    try settle(&w);
+    try testing.expect(o.gone and !o.canDraw());
+    try testing.expect(o.nextEvent().? == .close);
+    o.close();
+    try settle(&w);
+    const destroyed = f.find(0, ls, 7) orelse return error.TestExpectedDestroy; // as closed asks
+    try testing.expectEqual(null, f.find(destroyed + 1, ls, 7));
+    w.close();
+    f.join();
+}
+
+test "#807: review: closed before any configure: the open fails, nothing waits; no frame asked of a closed surface" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4, .layer_close_first = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try testing.expectError(error.Closed, w.openLayer(.{ .width = 10, .height = 10 }));
+    // A closed one once configured: no frame callback asked of it.
+    f.layer_close_first = false;
+    const o = try w.openLayer(.{ .width = 10, .height = 10 });
+    try f.server.request(o.layer_surface, 1, .{}); // closed
+    try settle(&w);
+    const before = f.log_len;
+    try o.requestFrame();
+    try settle(&w);
+    try testing.expectEqual(null, f.find(before, o.surface, 3));
+    o.close();
+    w.close();
+    f.join();
+}
+
+test "#807: outputs by name; one removed is released and no longer found; hostile names cut" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    const first_output = f.output_id;
+    try testing.expectEqual(first_output, w.outputs.find("DP-1").?);
+    try testing.expectEqual(null, w.outputs.find(""));
+    const reg = w.registry;
+    // A second output announced later: bound at once; a name past the cap cut.
+    try f.server.request(reg, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try settle(&w);
+    const second = w.outputs.items[1].id;
+    try testing.expect(second != 0);
+    const long_buf: [100]u8 = @splat('A');
+    const long: []const u8 = &long_buf;
+    try f.server.request(second, 4, .{long});
+    try f.server.request(second, 4, .{"\xff\xfe"}); // not UTF-8: no name
+    try settle(&w);
+    try testing.expectEqual(0, w.outputs.items[1].name().len);
+    try f.server.request(second, 4, .{long});
+    try settle(&w);
+    try testing.expectEqual(@import("outputs.zig").max_name, w.outputs.items[1].name().len);
+    try f.server.request(reg, 1, .{@as(u32, 2)}); // global_remove: DP-1
+    try settle(&w);
+    try settle(&w); // the release, sent while the first was answered
+    try testing.expectEqual(null, w.outputs.find("DP-1"));
+    try testing.expect(f.find(0, first_output, 0) != null); // released
+    try testing.expectEqual(1, w.outputs.len);
+    // Version 0 isn't a version: not bound.
+    try f.server.request(reg, 0, .{ @as(u32, 35), "wl_output", @as(u32, 0) });
+    try settle(&w);
+    try testing.expectEqual(1, w.outputs.len);
+    // Past max_outputs: ignored.
+    for (0..@import("outputs.zig").max_outputs + 2) |i| try f.server.request(reg, 0, .{ @as(u32, @intCast(40 + i)), "wl_output", @as(u32, 2) });
+    try settle(&w);
+    try testing.expectEqual(@import("outputs.zig").max_outputs, w.outputs.len);
+    w.close();
+    f.join();
+}
+
+test "#808: without a lock manager, no lock" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!w.canLock());
+    try testing.expectError(error.Unsupported, w.lock());
+    try testing.expectEqual(null, try w.openLockSurface());
+    try w.unlock(); // nothing to end
+    w.close();
+    f.join();
+}
+
+test "#808: a lock: a surface for each output at its size, keys there; unlocked, the surfaces end after the unlock" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .session_lock = true, .output2 = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try testing.expect(w.canLock());
+    try testing.expectEqual(null, try w.openLockSurface()); // no lock asked
+    try w.lock();
+    try testing.expectEqual(.locking, w.lockState());
+    try w.lock(); // asked once
+    try settle(&w);
+    try testing.expectEqual(1, countLogged(&f, f.lock_manager_id, 1));
+    try testing.expectEqual(.locked, w.lockState());
+    const a = (try w.openLockSurface()).?;
+    const b = (try w.openLockSurface()).?;
+    try testing.expectEqual(null, try w.openLockSurface()); // one an output
+    try testing.expect(!a.configured); // not waited for
+    try testing.expect(!a.canDraw()); // nothing committed before its configure
+    try settle(&w);
+    try testing.expect(a.canDraw());
+    try testing.expectEqual(1920, a.reported_size.width); // its size told, a resize event
+    try testing.expect(a.nextEvent().? == .resize);
+    try testing.expect(a.lock_output != b.lock_output);
+    try testing.expect(a.lock_output == f.output_id or a.lock_output == f.output2_id);
+    try testing.expect(b.lock_output == f.output_id or b.lock_output == f.output2_id);
+    try testing.expectEqual(1920, a.width);
+    try testing.expectEqual(1080, a.height);
+    var r = try f.logged(f.find(0, a.lock_surface, 1) orelse return error.TestExpectedAck, a.lock_surface, 1);
+    try testing.expectEqual(80, try r.uint());
+    try testing.expectEqual(null, f.find(0, a.surface, 6)); // nothing committed before a frame
+    try testing.expect(!a.canPopup());
+    // The keyboard on a lock surface: activated.
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, w.keyboard, a.surface);
+    try settle(&w);
+    try testing.expect(a.activated);
+    // The seat loses its keyboard: no longer active.
+    try f.server.request(w.seat, 0, .{@as(u32, 1)}); // capabilities: pointer only
+    try settle(&w);
+    try testing.expect(!a.activated);
+    while (a.nextEvent()) |_| {}
+    try w.unlock();
+    try testing.expectEqual(.none, w.lockState());
+    try testing.expect(a.gone and b.gone);
+    try testing.expect(a.nextEvent().? == .close);
+    // The app can't close a lock surface itself.
+    try a.request(.close);
+    try testing.expectEqual(null, a.nextEvent());
+    const surface_a = a.lock_surface;
+    const wl_surface_a = a.surface;
+    a.close();
+    b.close();
+    try settle(&w);
+    const at = f.find(0, f.lock_id, 2) orelse return error.TestExpectedUnlock;
+    const role_gone = f.find(0, surface_a, 0) orelse return error.TestExpectedDestroy;
+    try testing.expect(role_gone > at); // destroyed after
+    // The role object before its wl_surface (defunct_role_object).
+    try testing.expect((f.find(0, wl_surface_a, 0) orelse return error.TestExpectedDestroy) > role_gone);
+    try testing.expectEqual(null, f.find(0, f.lock_id, 0)); // never destroy once locked
+    w.close();
+    f.join();
+}
+
+test "#808: quitting right after unlocking syncs first, so the unlock reaches the compositor" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    try settle(&w);
+    try w.unlock();
+    const at = f.log_len;
+    w.close();
+    f.join();
+    const unlocked = f.find(0, f.lock_id, 2) orelse return error.TestExpectedUnlock;
+    try testing.expect((f.find(@max(at, unlocked), 1, 0) orelse return error.TestExpectedSync) > unlocked);
+}
+
+test "#808: refused (finished at once): destroyed, not unlocked; asked again after, it locks" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true, .lock_refuse = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    const first = w.session_lock;
+    try settle(&w);
+    try settle(&w); // what finished made us send
+    try testing.expectEqual(.none, w.lockState());
+    try testing.expect(f.find(0, first, 0) != null); // destroy
+    try testing.expectEqual(null, f.find(0, first, 2));
+    try testing.expectEqual(null, try w.openLockSurface());
+    // Withdrawn before the refusal was read: destroyed once, as finished
+    // asks; never unlocked.
+    try w.lock();
+    const second = w.session_lock;
+    try w.unlock();
+    try testing.expectEqual(.none, w.lockState());
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(1, countLogged(&f, second, 0));
+    try testing.expectEqual(0, countLogged(&f, second, 2));
+    f.lock_refuse = false;
+    try w.lock();
+    try settle(&w);
+    try testing.expectEqual(.locked, w.lockState());
+    w.close();
+    f.join();
+}
+
+test "#808: withdrawn before locked: its locked answered with unlock_and_destroy, never destroy; finished once locked: unlock_and_destroy, surfaces end; an output gone ends its surface" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true, .output2 = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    const asked = w.session_lock;
+    try w.unlock(); // before its locked was read: it may be on its way
+    try testing.expectEqual(.none, w.lockState());
+    try testing.expectEqual(null, try w.openLockSurface());
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(null, f.find(0, asked, 0)); // invalid_destroy once locked was sent
+    try testing.expect(f.find(0, asked, 2) != null);
+    try testing.expectEqual(.none, w.lockState());
+    try w.lock();
+    try settle(&w);
+    const a = (try w.openLockSurface()).?;
+    const b = (try w.openLockSurface()).?;
+    try settle(&w);
+    // The output under one goes: that surface ends, the other stays.
+    const gone_one = if (a.lock_output == f.output2_id) a else b;
+    const kept = if (gone_one == a) b else a;
+    try f.server.request(w.registry, 1, .{@as(u32, 22)}); // global_remove HDMI-1
+    try settle(&w);
+    try testing.expect(gone_one.gone and !kept.gone);
+    try testing.expectEqual(null, try w.openLockSurface());
+    const lock_obj = w.session_lock;
+    try f.server.request(lock_obj, 1, .{}); // finished, while locked
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(f.find(0, lock_obj, 2) != null);
+    try testing.expectEqual(.none, w.lockState());
+    try testing.expect(kept.gone);
+    a.close();
+    b.close();
+    w.close();
+    f.join();
+}
+
+test "#808: withdrawn and the app gone before the answer: the locked that comes is still answered" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    const asked = w.session_lock;
+    try w.unlock();
+    w.close();
+    f.join();
+    try testing.expect(f.find(0, asked, 2) != null);
+}
+
+test "#808: withdrawn, then asked again before the answer: the lock is kept" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    try w.unlock();
+    try w.lock();
+    try testing.expectEqual(.locking, w.lockState());
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.locked, w.lockState());
+    try testing.expectEqual(0, countLogged(&f, f.lock_id, 2));
+    try testing.expectEqual(1, countLogged(&f, f.lock_manager_id, 1));
+    w.close();
+    f.join();
+}
+
+/// How many requests to (object, opcode) the fake has seen.
+fn countLogged(f: *Fake, object: u32, opcode: u16) usize {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (f.find(at, object, opcode)) |i| : (at = i + 1) n += 1;
+    return n;
+}
+
+test "#810: without a window list, nothing is bound and nothing can be focused" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!w.canListForeign());
+    try w.watchForeign();
+    try testing.expectEqual(.none, w.foreign.kind);
+    try testing.expect(!try w.activateForeign(@fromBackingInt(@intCast(1))));
+    w.close();
+    f.join();
+}
+
+test "#810: ext's list: a window listed at its done, changed at the next, gone at closed (destroyed)" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try settle(&w);
+    try testing.expect(w.canListForeign());
+    try testing.expect(!w.canActivateForeign());
+    try testing.expectEqual(0, f.foreign_list_id); // not bound until asked
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try watchedForeign(&w, &f.foreign_list_id);
+    const h: u32 = 0xff000010;
+    try f.server.request(list, 0, .{h}); // toplevel
+    try f.server.request(h, 2, .{"Editor"}); // title
+    try f.server.request(h, 3, .{"org.example.Edit"}); // app_id
+    try f.server.request(h, 4, .{"abc"}); // identifier
+    try testing.expectEqual(0, (try listed(&w, arena.allocator())).len); // no done yet
+    const before = w.foreignChanges();
+    try f.server.request(h, 1, .{}); // done
+    var got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("Editor", got[0].title);
+    try testing.expectEqualStrings("org.example.Edit", got[0].app_id);
+    try testing.expect(w.foreignChanges() != before);
+    try f.server.request(h, 2, .{"Editor — notes"});
+    try testing.expectEqualStrings("Editor", (try listed(&w, arena.allocator()))[0].title);
+    try f.server.request(h, 1, .{});
+    got = try listed(&w, arena.allocator());
+    try testing.expectEqualStrings("Editor — notes", got[0].title);
+    try testing.expect(!try w.activateForeign(got[0].id)); // ext: no activation
+    try f.server.request(h, 0, .{}); // closed
+    try testing.expectEqual(0, (try listed(&w, arena.allocator())).len);
+    try testing.expect(f.find(0, h, 0) != null); // destroy
+    // finished: the list destroyed, a second watch binds nothing.
+    try f.server.request(list, 1, .{});
+    try settle(&w);
+    try settle(&w); // the destroy, sent while handling, may land after the first sync
+    const destroyed = f.find(0, list, 1) orelse return error.TestExpectedDestroy;
+    try f.server.request(list, 1, .{}); // again: nothing more sent
+    try settle(&w);
+    try testing.expectEqual(null, f.find(destroyed + 1, list, 1));
+    try w.watchForeign();
+    try testing.expectEqual(list, w.foreign.id);
+    w.close();
+    f.join();
+}
+
+test "#810: wlr's manager preferred: state, two windows' events interleaved, activation with the seat" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_list = true, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try settle(&w);
+    try testing.expect(w.canActivateForeign());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    try testing.expectEqual(0, f.foreign_list_id); // ext's not bound too
+    const a: u32 = 0xff000020;
+    const b: u32 = 0xff000021;
+    try f.server.request(manager, 0, .{a});
+    try f.server.request(manager, 0, .{b});
+    try f.server.request(a, 0, .{"A"});
+    try f.server.request(b, 0, .{"B"});
+    const st = [_]u32{ 2, 1, 99 };
+    try f.server.request(a, 4, .{Connection.Array{ .bytes = std.mem.sliceAsBytes(&st) }}); // state
+    try f.server.request(a, 5, .{}); // a's done only
+    var got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("A", got[0].title);
+    try testing.expectEqual(ForeignWindow.Flags{ .activated = true, .minimized = true }, got[0].state);
+    try f.server.request(b, 5, .{});
+    got = try listed(&w, arena.allocator());
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqualStrings("B", got[1].title);
+    try testing.expect(try w.activateForeign(got[1].id));
+    try settle(&w);
+    const i = f.find(0, b, 4) orelse return error.TestExpectedActivate;
+    var rd = try f.logged(i, b, 4);
+    try testing.expectEqual(f.seat, try rd.uint());
+    // Closed: no longer focusable; finished: nothing sent (the
+    // compositor destroys the manager).
+    try f.server.request(b, 6, .{});
+    try settle(&w);
+    try testing.expect(!try w.activateForeign(got[1].id));
+    const n = f.log_len;
+    try f.server.request(manager, 1, .{});
+    try settle(&w);
+    try testing.expectEqual(null, f.find(n, manager, 0));
+    try testing.expectEqual(null, f.find(n, manager, 1));
+    w.close();
+    f.join();
+}
+
+test "#810: hostile strings and arrays: cut on a character, not UTF-8 empty, a ragged state array's tail ignored; unknown handles ignored" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    const h: u32 = 0xff000030;
+    try f.server.request(0xff0000ff, 5, .{}); // a done for no handle
+    try f.server.request(manager, 0, .{@as(u32, 0)}); // not the compositor's ids
+    try f.server.request(manager, 0, .{w.surface});
+    try f.server.request(manager, 0, .{h});
+    try f.server.request(manager, 0, .{h}); // twice
+    var long: [ForeignWindow.max_title + 1]u8 = @splat('a');
+    long[ForeignWindow.max_title - 1] = 0xc3; // é split by the cut
+    long[ForeignWindow.max_title] = 0xa9;
+    try f.server.request(h, 0, .{@as([]const u8, &long)});
+    try f.server.request(h, 1, .{"bad\xff"});
+    const ragged = [_]u8{ 3, 0, 0, 0, 2, 0 };
+    try f.server.request(h, 4, .{Connection.Array{ .bytes = &ragged }});
+    try f.server.request(h, 5, .{});
+    const got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(1, w.foreign.entries.items.len);
+    try testing.expectEqual(.wl_surface, w.link().objects.get(w.surface).?);
+    try testing.expectEqual(ForeignWindow.max_title - 1, got[0].title.len);
+    try testing.expectEqualStrings("", got[0].app_id);
+    try testing.expectEqual(ForeignWindow.Flags{ .fullscreen = true }, got[0].state);
+    w.close();
+    f.join();
+}
+
+test "#810: past max_listed, and closed before its first done: never listed, destroyed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try watchedForeign(&w, &f.foreign_list_id);
+    const early: u32 = 0xff000040;
+    try f.server.request(list, 0, .{early});
+    try f.server.request(early, 0, .{}); // closed, never done
+    for (0..ForeignWindow.max_listed + 1) |k| {
+        const h: u32 = 0xff001000 + @as(u32, @intCast(k));
+        try f.server.request(list, 0, .{h});
+        try f.server.request(h, 1, .{});
+        // Read as they come: a socket holds a few hundred small messages.
+        if (k % 32 == 31) try settle(&w);
+    }
+    try testing.expectEqual(ForeignWindow.max_listed, (try listed(&w, arena.allocator())).len);
+    try testing.expect(f.find(0, early, 0) != null);
+    const dropped: u32 = 0xff001000 + ForeignWindow.max_listed;
+    try testing.expect(f.find(0, dropped, 0) != null);
+    // Its events afterwards change nothing.
+    try f.server.request(dropped, 2, .{"late"});
+    try f.server.request(dropped, 1, .{});
+    try testing.expectEqual(ForeignWindow.max_listed, (try listed(&w, arena.allocator())).len);
+    w.close();
+    f.join();
+}
+
+test "#810: wlr's manager without a seat: windows listed, none focusable" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(!w.canActivateForeign());
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    try f.server.request(manager, 0, .{@as(u32, 0xff000060)});
+    try f.server.request(@as(u32, 0xff000060), 5, .{});
+    const got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    const n = f.log_len;
+    try testing.expect(!try w.activateForeign(got[0].id));
+    try settle(&w);
+    try testing.expectEqual(null, f.find(n, 0xff000060, 4));
+    w.close();
+    f.join();
+}
+
+test "#810: another window of the app sees the first's list" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const o = try w.openWindow("second", 30, 20);
+    const list = try watchedForeign(o, &f.foreign_list_id);
+    try f.server.request(list, 0, .{@as(u32, 0xff000050)});
+    try f.server.request(@as(u32, 0xff000050), 1, .{});
+    try settle(&w);
+    try testing.expectEqual(1, (try o.foreignWindows(arena.allocator())).len);
+    try testing.expect(o.canListForeign());
+    o.close();
+    w.close();
+    f.join();
 }
 
 /// Waits until the fake compositor has handled every request sent.

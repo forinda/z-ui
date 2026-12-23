@@ -13,6 +13,7 @@
 //! window's edge if need be (xdg_popup with an xdg_positioner):
 //! https://wayland.app/protocols/xdg-shell#xdg_popup
 
+const std = @import("std");
 const Event = @import("event.zig").Event;
 /// A rectangle in pixels (the draw list's).
 pub const Rect = @import("../render/DrawList.zig").Rect;
@@ -182,8 +183,82 @@ pub const Limits = struct {
     }
 };
 
+/// Which stack a layer surface goes in (wlr-layer-shell's `layer`),
+/// bottom to top.
+pub const LayerKind = enum(u32) { background = 0, bottom = 1, top = 2, overlay = 3 };
+
+/// Whether a layer surface takes the keyboard
+/// (`keyboard_interactivity`): never, all of it while shown (a
+/// launcher), or when clicked like a window (v4).
+pub const KeyboardInteractivity = enum(u32) { none = 0, exclusive = 1, on_demand = 2 };
+
+/// Distance from each anchored edge, in logical px.
+pub const Margins = struct { top: i32 = 0, right: i32 = 0, bottom: i32 = 0, left: i32 = 0 };
+
+/// A layer-shell surface (#807: `Ui.openLayer`): a panel, dock,
+/// launcher or on-screen display, stuck to edges of an output.
+pub const Layer = struct {
+    /// Its name for screen readers; layer surfaces have no title bar.
+    title: []const u8 = "",
+    layer: LayerKind = .top,
+    /// The edges it sticks to (their bits are layer-shell's anchor bits).
+    anchor: Edges = .none,
+    /// In logical px; 0 stretches it between the two anchors across
+    /// that axis, which must both be set.
+    width: i32 = 0,
+    height: i32 = 0,
+    /// Room kept for it on its anchored edge (a panel's height); 0: none,
+    /// -1: put over everything, others' zones too.
+    exclusive_zone: i32 = 0,
+    margin: Margins = .{},
+    keyboard: KeyboardInteractivity = .none,
+    /// The output's connector name ("DP-1"); null, or one not found:
+    /// the compositor's choice.
+    output: ?[]const u8 = null,
+    /// What it is ("panel", "osd"), for the compositor's rules; cut at
+    /// `max_namespace` bytes on a character.
+    namespace: []const u8 = "",
+
+    pub const max_namespace = 64;
+    pub const max_output = 64;
+
+    /// `InvalidLayer`: a side of 0 without both its anchors, a negative
+    /// one or one past `max_side`, a zone below -1 (the compositor would
+    /// end the connection).
+    pub fn check(l: Layer) error{InvalidLayer}!void {
+        if (l.width < 0 or l.height < 0 or l.width > max_side or l.height > max_side) return error.InvalidLayer;
+        if (l.exclusive_zone < -1) return error.InvalidLayer;
+        if (l.width == 0 and !(l.anchor.left and l.anchor.right)) return error.InvalidLayer;
+        if (l.height == 0 and !(l.anchor.top and l.anchor.bottom)) return error.InvalidLayer;
+    }
+};
+
+/// Where a session lock is (#808, ext-session-lock-v1): none, asked,
+/// or held (the compositor shows only the app's lock surfaces).
+pub const LockState = enum { none, locking, locked };
+
+comptime {
+    // Edges are layer-shell's anchor bits as they stand.
+    std.debug.assert(@as(u4, @bitCast(Edges{ .top = true })) == 1);
+    std.debug.assert(@as(u4, @bitCast(Edges{ .bottom = true })) == 2);
+    std.debug.assert(@as(u4, @bitCast(Edges{ .left = true })) == 4);
+    std.debug.assert(@as(u4, @bitCast(Edges{ .right = true })) == 8);
+}
+
+test "#807: a layer's size needs its anchors across a side of 0, and no side is negative" {
+    try Layer.check(.{ .width = 300, .height = 40 });
+    try Layer.check(.{ .anchor = .{ .left = true, .right = true, .top = true }, .height = 32 });
+    try Layer.check(.{ .anchor = .{ .left = true, .right = true, .top = true, .bottom = true } });
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .anchor = .{ .left = true }, .height = 32 }));
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .width = 300, .anchor = .{ .top = true } }));
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .width = -1, .height = 4 }));
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .width = 4, .height = -4 }));
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .width = 4, .height = 4, .exclusive_zone = -2 }));
+    try Layer.check(.{ .width = 4, .height = 4, .exclusive_zone = -1 });
+    try std.testing.expectError(error.InvalidLayer, Layer.check(.{ .width = max_side + 1, .height = 4 }));
+}
+
 test "limits are made valid, and sizes kept within them" {
-    const std = @import("std");
     const l = (Limits{ .min_width = -5, .min_height = 200, .max_width = 1 << 20, .max_height = 100 }).sane();
     try std.testing.expectEqual(Limits{ .min_width = 0, .min_height = 200, .max_width = max_side, .max_height = 200 }, l);
     try std.testing.expect(l.fixedHeight());
@@ -196,10 +271,35 @@ test "limits are made valid, and sizes kept within them" {
 }
 
 test "edges have xdg_toplevel's resize_edge values" {
-    const std = @import("std");
     try std.testing.expectEqual(1, @as(u4, @bitCast(Edges{ .top = true })));
     try std.testing.expectEqual(2, @as(u4, @bitCast(Edges{ .bottom = true })));
     try std.testing.expectEqual(4, @as(u4, @bitCast(Edges{ .left = true })));
     try std.testing.expectEqual(10, @as(u4, @bitCast(Edges{ .bottom = true, .right = true })));
     try std.testing.expect(!Edges.none.any());
 }
+
+/// Another client's window, as the compositor lists it
+/// (ext-foreign-toplevel-list-v1, or wlr-foreign-toplevel-management-
+/// unstable-v1 where offered): what a dock or a task bar shows. The
+/// app's own windows are listed too (no protocol ties a listed window
+/// to ours: filter by the app id).
+pub const ForeignWindow = struct {
+    /// zui's number for it, never reused while the app runs (the
+    /// compositor's object ids are).
+    pub const Id = enum(u32) { _ };
+    /// What wlr-foreign-toplevel-management says; all false from
+    /// ext-foreign-toplevel-list.
+    pub const Flags = packed struct(u4) { activated: bool = false, maximized: bool = false, minimized: bool = false, fullscreen: bool = false };
+    id: Id,
+    /// UTF-8, at most `max_title` bytes (cut at a character); "" when the
+    /// compositor sent none, or text that isn't UTF-8.
+    title: []const u8 = "",
+    /// UTF-8, at most `max_app_id` bytes; "" likewise.
+    app_id: []const u8 = "",
+    state: Flags = .{},
+
+    pub const max_title = 256;
+    pub const max_app_id = 128;
+    /// The most windows listed; more are let go, logged once.
+    pub const max_listed = 256;
+};
