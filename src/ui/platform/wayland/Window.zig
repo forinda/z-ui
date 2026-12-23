@@ -6683,6 +6683,7 @@ test "#807: outputs by name; one removed is released and no longer found; hostil
     try testing.expectEqual(@import("outputs.zig").max_name, w.outputs.items[1].name().len);
     try f.server.request(reg, 1, .{@as(u32, 2)}); // global_remove: DP-1
     try settle(&w);
+    try settle(&w); // the release, sent while the first was answered
     try testing.expectEqual(null, w.outputs.find("DP-1"));
     try testing.expect(f.find(0, first_output, 0) != null); // released
     try testing.expectEqual(1, w.outputs.len);
