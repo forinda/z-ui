@@ -128,9 +128,11 @@ pub const ConnectError = error{ ConnectionRefused, AccessDenied, NameTooLong, Un
 
 /// Connects to display `number`'s socket in `dir` (`socket_dir`), a
 /// nonblocking socket: the abstract name `@<dir>/X<n>` first, as xcb on
-/// Linux, when root or this user listens there, then the file.
+/// Linux (tried once: full or failing, the file is next), then the file;
+/// either only when root or this user listens there (`SO_PEERCRED`), so
+/// the cookie never goes to another user's socket.
 /// `ConnectionRefused` when neither answers (no server there);
-/// `AccessDenied` for a socket the app may not open; `Timeout` when the
+/// `AccessDenied` for a socket the app may not open or another user's; `Timeout` when the
 /// server's queue stays full past `deadline` (`now`'s clock).
 pub fn connectIn(dir: []const u8, number: u32, deadline: i64) ConnectError!linux.fd_t {
     return connectAs(dir, number, deadline, linux.getuid());
@@ -143,14 +145,28 @@ fn connectAs(dir: []const u8, number: u32, deadline: i64, uid: u32) ConnectError
     if (name.len + 1 >= addr.path.len) return error.NameTooLong;
     // Abstract: a leading NUL, the address as long as the name.
     const abstract_len: u32 = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
-    if (try connectTo(&addr, abstract_len, deadline)) |fd| {
+    // Tried once: a full queue or a failure there gives way to the file,
+    // never ending the attempt nor spending its deadline.
+    const abstract = connectTo(&addr, abstract_len, now()) catch |e| blk: {
+        log.info("the abstract X socket @{s}: {s}, trying the file", .{ name, @errorName(e) });
+        break :blk null;
+    };
+    if (abstract) |fd| {
         if (peerIs(fd, uid)) return fd;
         _ = linux.close(fd);
         log.info("the abstract X socket @{s} isn't root's or ours: passed over", .{name});
     }
     std.mem.copyForwards(u8, addr.path[0..name.len], name);
     addr.path[name.len] = 0;
-    return try connectTo(&addr, @sizeOf(linux.sockaddr.un), deadline) orelse error.ConnectionRefused;
+    const fd = try connectTo(&addr, @sizeOf(linux.sockaddr.un), deadline) orelse return error.ConnectionRefused;
+    // /tmp/.X11-unix is sticky and open to all: a display nobody serves
+    // can be another user's socket, so the file is checked too.
+    // ponytail: a server under another uid (a container's) is refused; a
+    // trusted-uid list if that's ever wanted.
+    if (peerIs(fd, uid)) return fd;
+    _ = linux.close(fd);
+    log.info("the X socket {s} isn't root's or ours: not used", .{name});
+    return error.AccessDenied;
 }
 
 /// SO_PEERCRED's answer (`struct ucred`).
@@ -603,8 +619,8 @@ test "x11: connect tries the abstract socket, then the file; nothing there is re
     try testing.expectError(error.NameTooLong, connectIn(&long, 0, now() + 1000));
 }
 
-test "x11: an abstract socket that isn't root's or ours is passed over for the file" {
-    // A squatter: here our own socket, taken as another user's by
+test "x11: a socket that isn't root's or ours is never used, abstract or file" {
+    // A squatter: here our own sockets, taken as another user's by
     // trusting someone else.
     if (linux.getuid() == 0) return error.SkipZigTest; // root's peers are trusted
     var tmp = testing.tmpDir(.{});
@@ -615,14 +631,44 @@ test "x11: an abstract socket that isn't root's or ours is passed over for the f
     defer _ = linux.close(abs);
     const file = try listenAt(dir, 5, false);
     defer _ = linux.close(file);
-    const fd = try connectAs(dir, 5, now() + 1000, linux.getuid() +% 1);
+    try testing.expectError(error.AccessDenied, connectAs(dir, 5, now() + 1000, linux.getuid() +% 1));
+    // Trusted, the abstract one is taken.
+    const fd = try connectAs(dir, 5, now() + 1000, linux.getuid());
     defer _ = linux.close(fd);
+    var at_abs = [_]linux.pollfd{.{ .fd = abs, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(1, linux.poll(&at_abs, 1, 0));
+}
+
+test "x11: an abstract socket that fails or is full gives way to the file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const abs = try listenAt(dir, 7, true);
+    defer _ = linux.close(abs);
+    _ = linux.listen(abs, 0);
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    const name = try std.fmt.bufPrint(addr.path[1..], "{s}/X7", .{dir});
+    const len: u32 = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
+    var held: [8]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |h| {
+        _ = linux.close(h);
+    };
+    while (n < held.len) {
+        const h: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0));
+        held[n] = h;
+        n += 1;
+        if (linux.errno(linux.connect(h, &addr, len)) == .AGAIN) break;
+    }
+    const file = try listenAt(dir, 7, false);
+    defer _ = linux.close(file);
+    const t = now();
+    const fd = try connectIn(dir, 7, now() + 1000);
+    defer _ = linux.close(fd);
+    try testing.expect(now() - t < 500); // the full abstract queue not waited on
     var at_file = [_]linux.pollfd{.{ .fd = file, .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(1, linux.poll(&at_file, 1, 0));
-    // No file: refused, never the squatter.
-    var path_buf: [128]u8 = undefined;
-    _ = linux.unlink(try std.fmt.bufPrintSentinel(&path_buf, "{s}/X5", .{dir}, 0));
-    try testing.expectError(error.ConnectionRefused, connectAs(dir, 5, now() + 1000, linux.getuid() +% 1));
 }
 
 test "x11: a server whose queue stays full is a timeout, not a hang" {
