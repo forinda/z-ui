@@ -109,7 +109,8 @@ pub fn Live(comptime App: type) type {
                 }
             } else {
                 // Still unreadable, its bar shown: a Close keeps it closed.
-                if (!(l.failing and l.unreadable)) try l.failed("{s}: can't be read", .{l.path});
+                // One in doubt is confirmed whatever the last error was.
+                if (l.doubt or !(l.failing and l.unreadable)) try l.failed("{s}: can't be read", .{l.path});
                 l.unreadable = true;
                 // Read again next look: it may be readable then without
                 // its size or mtime changing (permissions, out of fds).
@@ -722,4 +723,31 @@ test "#920 review: a Close stays while the file is still unreadable, looked at a
     try live.check(1000);
     try testing.expectEqual(2, live.reads); // read again...
     try testing.expect(!live.revealed); // ...its bar left closed
+}
+
+test "#920 review: after a closed error, a file turned unreadable is still confirmed and shown" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon", one);
+    const path = sc.path("main.zon");
+    var zpath: [256]u8 = @splat(0);
+    @memcpy(zpath[0..path.len], path);
+    const z: [*:0]const u8 = @ptrCast(&zpath);
+    var live: Live(Note) = try .init(testing.allocator, path);
+    defer live.deinit();
+    try live.check(0);
+    try sc.write("main.zon", ".{ .column = 0x }");
+    try live.check(1000);
+    try live.check(2000);
+    try testing.expect(live.revealed); // the parse error, confirmed
+    live.revealed = false; // closed
+    try sc.write("main.zon", one ++ "\n\n");
+    _ = std.os.linux.chmod(z, 0);
+    defer _ = std.os.linux.chmod(z, 0o644);
+    try live.check(3000);
+    if (!live.unreadable) return error.SkipZigTest; // root reads it anyway
+    try live.check(4000);
+    try testing.expect(live.revealed and !live.doubt);
+    try testing.expect(std.mem.endsWith(u8, live.problem.?, "can't be read"));
 }
