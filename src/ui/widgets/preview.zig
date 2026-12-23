@@ -327,7 +327,7 @@ test "golden: a preview of a file it can't read, dark, light and high contrast; 
     inline for (.{ "preview_nothing_dark", "preview_nothing_light", "preview_nothing_high_contrast" }, 0..) |gname, k| {
         s.t.ui.theme = themes[k];
         var f = try s.t.frame(320, 200, 1);
-        _ = try preview(&f, @src(), .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .{ .failed = error.Unsupported }, &s.pv, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
+        _ = try preview(&f, @src(), .{ .x = 0, .y = 0, .w = 320, .h = 200 }, .{ .failed = .{ .err = error.Unsupported } }, &s.pv, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
         const bm = try s.t.render(&f);
         defer testing.allocator.free(bm.pixels);
         try @import("../render/golden.zig").expectMatches(bm, gname);
@@ -408,7 +408,7 @@ test "#884: a file it can't read: a quiet empty state with its type and size, on
     var s: Scene = undefined;
     try s.init();
     defer s.deinit();
-    try s.frame(.{ .failed = error.Unsupported }, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
+    try s.frame(.{ .failed = .{ .err = error.Unsupported } }, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
     try testing.expectEqual(.nothing, s.last.shown);
     const n = s.node("notes.zip").?;
     try testing.expectEqual(.image, n.role);
@@ -417,7 +417,7 @@ test "#884: a file it can't read: a quiet empty state with its type and size, on
     try testing.expectEqual(1, s.f.semantics.nodes.items.len);
     for (s.f.semantics.nodes.items) |x| try testing.expect(x.role != .dialog and x.role != .alert);
     t_ui.key(&s.t.ui, .tab);
-    try s.frame(.{ .failed = error.Unsupported }, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
+    try s.frame(.{ .failed = .{ .err = error.Unsupported } }, .{ .label = "notes.zip", .file_size = 12 * 1024, .file_type = "ZIP archive" });
     try testing.expect(s.node("notes.zip").?.state.focused);
     // Loading: busy, a spinner, the focus kept and ringed.
     try s.frame(.loading, .{ .label = "notes.zip" });
@@ -446,7 +446,7 @@ test "#884 review: the focus stays on the preview as it loads, changes size or k
     t_ui.key(&s.t.ui, .tab);
     try s.frame(.loading, .{ .label = "p" });
     try testing.expect(s.node("p").?.state.focused);
-    for ([_]Assets.Asset{ .{ .ready = &a }, .{ .ready = &a }, .{ .ready = &b }, .{ .failed = error.Unsupported }, .{ .ready = &a } }) |what| {
+    for ([_]Assets.Asset{ .{ .ready = &a }, .{ .ready = &a }, .{ .ready = &b }, .{ .failed = .{ .err = error.Unsupported } }, .{ .ready = &a } }) |what| {
         try s.frame(what, .{ .label = "p" });
         try s.frame(what, .{ .label = "p" });
         try testing.expect(s.node("p").?.state.focused);
@@ -459,7 +459,7 @@ test "#884 review: a short rect keeps the empty state inside it; no label: named
     defer s.deinit();
     s.f = try s.t.frame(320, 240, 1);
     const r: Rect = .{ .x = 0, .y = 100, .w = 320, .h = 40 };
-    _ = try preview(&s.f, @src(), r, .{ .failed = error.Unsupported }, &s.pv, .{ .file_type = "ZIP archive" });
+    _ = try preview(&s.f, @src(), r, .{ .failed = .{ .err = error.Unsupported } }, &s.pv, .{ .file_type = "ZIP archive" });
     var depth: i32 = 0;
     var clipped = false;
     for (s.f.list.commands.items) |c| switch (c) {
