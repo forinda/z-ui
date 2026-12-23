@@ -593,6 +593,12 @@ pub const WindowOptions = struct {
     /// Modal to `parent` (xdg-dialog-v1: GNOME attaches it and dims the
     /// parent); nothing without a parent or the protocol.
     modal: bool = false,
+    /// A layer surface instead (#807: a panel, dock, launcher or
+    /// on-screen display; `Frame.canLayer`): its edges, layer and size,
+    /// `width`/`height`, `limits`, `parent` and `modal` unused. Where the
+    /// system has none it doesn't open (`Frame.windowOpen` false). Its
+    /// strings are copied.
+    layer: ?platform_frame.Layer = null,
 };
 
 /// The app's windows besides the main one (`Ui.windows`): those asked
@@ -636,6 +642,15 @@ pub const Windows = struct {
         try ws.queued.ensureUnusedCapacity(ws.gpa, 1);
         var o = opts;
         o.title = try ws.gpa.dupe(u8, opts.title[0..@min(opts.title.len, max_title)]);
+        errdefer ws.gpa.free(o.title);
+        if (opts.layer) |l| {
+            var copy = l;
+            copy.namespace = try ws.gpa.dupe(u8, l.namespace[0..@min(l.namespace.len, platform_frame.Layer.max_namespace)]);
+            errdefer ws.gpa.free(copy.namespace);
+            copy.output = if (l.output) |out| try ws.gpa.dupe(u8, out[0..@min(out.len, platform_frame.Layer.max_output)]) else null;
+            copy.title = o.title;
+            o.layer = copy;
+        }
         const id: WindowId = @fromBackingInt(@intCast(ws.next));
         ws.next += 1;
         ws.queued.appendAssumeCapacity(.{ .id = id, .options = o });
@@ -678,7 +693,7 @@ pub const Windows = struct {
             return;
         }
         for (ws.queued.items, 0..) |q, i| if (q.id == id) {
-            ws.gpa.free(q.options.title);
+            freeQueued(ws.gpa, q);
             _ = ws.queued.orderedRemove(i);
             return;
         };
@@ -703,7 +718,7 @@ pub const Windows = struct {
     }
 
     fn deinit(ws: *Windows) void {
-        for (ws.queued.items) |q| ws.gpa.free(q.options.title);
+        for (ws.queued.items) |q| freeQueued(ws.gpa, q);
         ws.queued.deinit(ws.gpa);
         while (ws.open.items.len > 0) ws.closeAt(ws.open.items.len - 1);
         ws.open.deinit(ws.gpa);
@@ -712,6 +727,15 @@ pub const Windows = struct {
 
 /// A window asked for (`Windows.openWindow`).
 const Queued = struct { id: WindowId, options: WindowOptions, raise: bool = false };
+
+/// Frees what `Windows.openWindow` copied of a window's options.
+fn freeQueued(gpa: std.mem.Allocator, q: Queued) void {
+    gpa.free(q.options.title);
+    if (q.options.layer) |l| {
+        gpa.free(l.namespace);
+        if (l.output) |out| gpa.free(out);
+    }
+}
 
 /// One of the app's other windows, open: its platform window (of the
 /// type `run` drives, `kind`), its state and its turn of the loop.
@@ -1007,6 +1031,8 @@ pub const Frame = struct {
     foreign_read: *const fn (*const anyopaque, std.mem.Allocator) error{OutOfMemory}![]const platform_frame.ForeignWindow = undefined,
     foreign_list: ?[]const platform_frame.ForeignWindow = null,
     foreign_activatable: bool = false,
+    /// Whether layer surfaces open here (`canLayer`).
+    layer_capable: bool = false,
     /// This frame asked for them, and which to focus after it.
     foreign_asked: bool = false,
     foreign_activate: ?platform_frame.ForeignWindow.Id = null,
@@ -1183,6 +1209,13 @@ pub const Frame = struct {
     /// The app's windows (`Ui.windows`); null in frames built by hand
     /// without a `Ui`.
     windows: ?*Windows = null,
+
+    /// Whether a window asked for with `WindowOptions.layer` opens (#807):
+    /// wlroots compositors (sway, Hyprland, niri), KWin and COSMIC make
+    /// layer surfaces; GNOME doesn't.
+    pub fn canLayer(f: *const Frame) bool {
+        return f.layer_capable;
+    }
 
     /// Asks for another window of the app (a settings window, a second
     /// view): opened before the next turn's frames, its frames built by
@@ -2587,6 +2620,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    if (@hasDecl(@TypeOf(window.*), "canLayer")) f.layer_capable = window.canLayer();
     if (@hasDecl(@TypeOf(window.*), "canListForeign")) if (window.canListForeign()) {
         const W = @TypeOf(window.*);
         f.foreign_window = window;
@@ -3461,7 +3495,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
     const ws = &ui.windows;
     if (ws.queued.items.len == 0) return;
     defer {
-        for (ws.queued.items) |q| ws.gpa.free(q.options.title);
+        for (ws.queued.items) |q| freeQueued(ws.gpa, q);
         ws.queued.clearRetainingCapacity();
     }
     if (!@hasDecl(W, "openWindow")) {
@@ -3473,7 +3507,8 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         const x = try ws.gpa.create(Other);
         errdefer ws.gpa.destroy(x);
         const o = q.options;
-        const w = window.openWindow(o.title, o.width, o.height) catch |err| {
+        const opened = if (o.layer) |l| (if (@hasDecl(W, "openLayer")) window.openLayer(l) else error.Unsupported) else window.openWindow(o.title, o.width, o.height);
+        const w = opened catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             log.warn("a window failed to open: {t}", .{err});
             ws.gpa.destroy(x);
@@ -3490,7 +3525,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         x.state.window_zoom = o.zoom;
         errdefer x.state.deinit(ws.gpa);
         try x.state.title.appendSlice(ws.gpa, o.title);
-        setUp(ui, w, o.limits) catch |err| {
+        setUp(ui, w, if (o.layer != null) .{} else o.limits) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             log.warn("a window failed to open: {t}", .{err});
             x.state.deinit(ws.gpa);
@@ -3500,7 +3535,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
         };
         x.loop.window_frame = windowFrameOf(w);
         // A dialog of another window: the main one (`window`) or one open.
-        if (@hasDecl(W, "setDialog")) if (o.parent) |pid| {
+        if (@hasDecl(W, "setDialog")) if (o.layer == null) if (o.parent) |pid| {
             const parent: ?*W = if (pid == .main) window else if (ws.find(pid)) |px| (if (px.kind == kindOf(W)) @as(*W, @ptrCast(@alignCast(px.window))) else null) else null;
             if (parent) |pw| {
                 w.setDialog(pw, o.modal) catch |err| log.info("a window's parent not set: {t}", .{err});
@@ -8791,6 +8826,67 @@ test "#230: a second window: its own frames, buffer, title and input; a click th
     try testing.expectEqual(0xff000000, w.bitmap().get(1, 0));
     // Each window drew into its own buffer.
     try testing.expect(o.presented > 0 and w.presented > 0);
+}
+
+test "#807: a layer surface opens as asked, its strings copied; where none can be made it doesn't open" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    var name: [5]u8 = "panel".*;
+    const panel = try ui.openWindow(.{ .title = "Panel", .layer = .{
+        .anchor = .{ .top = true, .left = true, .right = true },
+        .height = 3,
+        .exclusive_zone = 3,
+        .namespace = &name,
+        .output = "DP-1",
+        .keyboard = .exclusive,
+    } });
+    name = "xxxxx".*; // copied when asked
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    const o = ui.platformWindow(Headless, panel).?;
+    const l = o.layer.?;
+    try testing.expectEqualStrings("panel", l.namespace);
+    try testing.expectEqualStrings("DP-1", l.output.?);
+    try testing.expectEqual(3, l.exclusive_zone);
+    try testing.expectEqual(8, o.width); // stretched across, as the first
+    try testing.expectEqual(3, o.height);
+    try testing.expect(app.frames[1] > 0);
+
+    // Where layer shell isn't (GNOME): not opened; nor one asked wrongly.
+    var g: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer g.close();
+    g.layer_shell = false;
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var app2: TwoWindows = .{};
+    const none = try ui2.openWindow(.{ .layer = .{ .width = 4, .height = 4 } });
+    const bad = try ui2.openWindow(.{ .layer = .{ .height = 4 } });
+    g.advance(1000);
+    try ui2.run(std.testing.io, &g, &app2, TwoWindows.build);
+    try testing.expect(!ui2.windows.isOpen(none));
+    try testing.expect(!ui2.windows.isOpen(bad));
+}
+
+test "#807: the compositor ending a layer surface closes that window alone" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const osd = try ui.openWindow(.{ .layer = .{ .layer = .overlay, .width = 4, .height = 2 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(ui.windows.isOpen(osd));
+    ui.platformWindow(Headless, osd).?.endLayer();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expect(!ui.windows.isOpen(osd));
+    try testing.expect(ui.windows.isOpen(.main));
 }
 
 test "#686: a window opened with a parent is its dialog, modal when asked" {

@@ -51,6 +51,7 @@ const formats = @import("../formats.zig");
 const Clipboard = data_device.Clipboard;
 const TextInput = @import("text_input.zig").TextInput;
 const Foreign = @import("foreign.zig").Foreign;
+const Outputs = @import("outputs.zig").Outputs;
 const ForeignWindow = @import("../frame.zig").ForeignWindow;
 const event = @import("../event.zig");
 const Event = event.Event;
@@ -74,6 +75,8 @@ pub const shm_version = 1;
 /// wl_seat (and wl_pointer) version: 5 groups events into frames, 8 adds
 /// high-resolution wheel steps (axis_value120).
 pub const seat_version = 8;
+/// zwlr_layer_shell_v1's version bound: 4 has `on_demand` keyboards.
+pub const layer_shell_version = 4;
 
 // ponytail: opcodes written by hand for the handful of messages we use.
 // Generate them from the protocol XML once the list gets long.
@@ -147,6 +150,17 @@ const op = struct {
     const display_error = 0; // event
     const registry_bind = 0;
     const registry_global = 0; // event
+    const registry_global_remove = 1; // event
+    const layer_shell_get_layer_surface = 0;
+    const layer_surface_set_size = 0;
+    const layer_surface_set_anchor = 1;
+    const layer_surface_set_exclusive_zone = 2;
+    const layer_surface_set_margin = 3;
+    const layer_surface_set_keyboard_interactivity = 4;
+    const layer_surface_ack_configure = 6;
+    const layer_surface_destroy = 7;
+    const layer_surface_configure = 0; // event
+    const layer_surface_closed = 1; // event
     const callback_done = 0; // event
     const compositor_create_surface = 0;
     const surface_destroy = 0;
@@ -438,6 +452,17 @@ others: std.ArrayList(*Window) = .empty,
 orphaned: bool = false,
 /// The first window's own toplevel closed while others stay (`retire`).
 retired: bool = false,
+/// The compositor's outputs (outputs.zig), the first window's: bound
+/// once layer shell is offered.
+outputs: Outputs = .{},
+/// zwlr_layer_shell_v1 (#807), the first window's, and its version.
+layer_shell: u32 = 0,
+layer_shell_bound: u32 = 0,
+/// This window's layer surface, if it is one (`openLayer`).
+layer_surface: u32 = 0,
+/// The compositor ended this surface for good (a layer surface's
+/// `closed`): a `close` event queued, nothing drawn after.
+gone: bool = false,
 /// The xdg_activation_token_v1 `raise` waits on, 0 for none.
 raise_token: u32 = 0,
 /// Of the first window: the window the pointer is over, the one with
@@ -718,6 +743,16 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
     if (globals.exporter) |g| w.exporter = try w.bind(g, "zxdg_exporter_v2", 1);
     if (globals.wm_dialog) |g| w.wm_dialog = try w.bind(g, "xdg_wm_dialog_v1", 1);
+    if (globals.layer_shell) |g| {
+        w.layer_shell = try w.bind(g, "zwlr_layer_shell_v1", layer_shell_version);
+        w.layer_shell_bound = @min(g.version, layer_shell_version);
+    }
+    // Outputs only for what is placed on one: their names in by a
+    // roundtrip.
+    if (w.layer_shell != 0) {
+        try w.outputs.bindAll(c, w.registry);
+        try w.roundtrip(&globals);
+    }
     // Not bound until a frame asks: the list sends every window's title.
     w.foreign_manager = globals.foreign_manager;
     w.foreign_list = globals.foreign_list;
@@ -738,14 +773,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
 fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Error!void {
     const c = w.link();
     // A wl_surface becomes a window by getting the xdg_toplevel role.
-    w.surface = try c.newObject(.wl_surface);
-    try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
-    if (w.fractional_manager != 0) {
-        w.fractional = try c.newObject(.wp_fractional_scale_v1);
-        try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
-        w.viewport = try c.newObject(.wp_viewport);
-        try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
-    }
+    try w.createSurface();
     w.xdg_surface = try c.newObject(.xdg_surface);
     try c.request(w.wm_base, op.wm_base_get_xdg_surface, .{ w.xdg_surface, w.surface });
     w.toplevel = try c.newObject(.xdg_toplevel);
@@ -774,6 +802,46 @@ fn createToplevel(w: *Window, title: []const u8, decoration_global: ?Global) Err
     try c.request(w.surface, op.surface_commit, .{});
 }
 
+/// The window's wl_surface, with its fractional scale and viewport.
+fn createSurface(w: *Window) Error!void {
+    const c = w.link();
+    w.surface = try c.newObject(.wl_surface);
+    try c.request(w.compositor, op.compositor_create_surface, .{w.surface});
+    if (w.fractional_manager != 0) {
+        w.fractional = try c.newObject(.wp_fractional_scale_v1);
+        try c.request(w.fractional_manager, op.fractional_manager_get_fractional_scale, .{ w.fractional, w.surface });
+        w.viewport = try c.newObject(.wp_viewport);
+        try c.request(w.viewporter, op.viewporter_get_viewport, .{ w.viewport, w.surface });
+    }
+}
+
+/// Gives the window's surface the layer role (#807) as `opts` says and
+/// commits it: the compositor answers with a configure.
+fn createLayer(w: *Window, opts: WindowFrame.Layer) Error!void {
+    const c = w.link();
+    const first = w.root();
+    try w.createSurface();
+    var ns: [WindowFrame.Layer.max_namespace]u8 = undefined;
+    const ns_len = @import("foreign.zig").keep(&ns, opts.namespace);
+    const output: u32 = if (opts.output) |name| first.outputs.find(name) orelse blk: {
+        log.info("layer surface: no output named that: the compositor's choice", .{});
+        break :blk 0;
+    } else 0;
+    w.layer_surface = try c.newObject(.zwlr_layer_surface_v1);
+    try c.request(first.layer_shell, op.layer_shell_get_layer_surface, .{ w.layer_surface, w.surface, output, @backingInt(opts.layer), ns[0..ns_len] });
+    try c.request(w.layer_surface, op.layer_surface_set_size, .{ @as(u32, @intCast(opts.width)), @as(u32, @intCast(opts.height)) });
+    try c.request(w.layer_surface, op.layer_surface_set_anchor, .{@as(u32, @as(u4, @bitCast(opts.anchor)))});
+    try c.request(w.layer_surface, op.layer_surface_set_exclusive_zone, .{opts.exclusive_zone});
+    try c.request(w.layer_surface, op.layer_surface_set_margin, .{ opts.margin.top, opts.margin.right, opts.margin.bottom, opts.margin.left });
+    var keyboard = opts.keyboard;
+    if (keyboard == .on_demand and first.layer_shell_bound < 4) {
+        log.info("layer shell v{d}: no on-demand keyboard, none", .{first.layer_shell_bound});
+        keyboard = .none;
+    }
+    try c.request(w.layer_surface, op.layer_surface_set_keyboard_interactivity, .{@backingInt(keyboard)});
+    try c.request(w.surface, op.surface_commit, .{});
+}
+
 /// Destroys the window's surface and what is on it: its buffers, its
 /// role. The connection and the seat stay.
 fn destroyToplevel(w: *Window) void {
@@ -790,7 +858,9 @@ fn destroyToplevel(w: *Window) void {
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
+    if (w.layer_surface != 0 and !w.gone) c.request(w.layer_surface, op.layer_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
+    w.layer_surface = 0;
     w.xdg_popup = 0;
     w.viewport = 0;
     w.fractional = 0;
@@ -815,6 +885,45 @@ fn destroyToplevel(w: *Window) void {
 /// first window's.
 pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Error!*Window {
     const w = self.root();
+    const o = try w.newOther(width, height);
+    errdefer o.close();
+    try o.createToplevel(title, null);
+    while (!o.configured) try w.dispatch();
+    return o;
+}
+
+/// Whether the compositor makes layer surfaces (#807): wlroots
+/// compositors, KWin, COSMIC; not GNOME.
+pub fn canLayer(w: *const Window) bool {
+    return w.root().layer_shell != 0;
+}
+
+/// Opens a layer surface (#807: a panel, dock, launcher or on-screen
+/// display) on this window's connection, as `opts` says, `opts.width` ×
+/// `opts.height` logical px (a side of 0 the compositor's, between its
+/// anchors). Returns once configured, as `openWindow`; its input
+/// through the first window's seat; `activated` while it has the
+/// keyboard. The compositor's `closed` makes it `gone`, with a `close`
+/// event. `Unsupported` without the protocol (logged at info),
+/// `InvalidLayer` as `Layer.check` says.
+pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer })!*Window {
+    const w = self.root();
+    if (w.layer_shell == 0) {
+        log.info("no zwlr_layer_shell_v1: no layer surfaces", .{});
+        return error.Unsupported;
+    }
+    try opts.check();
+    const o = try w.newOther(if (opts.width > 0) opts.width else w.width, if (opts.height > 0) opts.height else w.height);
+    errdefer o.close();
+    o.decorations = .server;
+    try o.createLayer(opts);
+    while (!o.configured) try w.dispatch();
+    return o;
+}
+
+/// Another window on the first one's connection, its surface still to
+/// be made.
+fn newOther(w: *Window, width: i32, height: i32) Error!*Window {
     const gpa = w.keys.gpa;
     try w.others.ensureUnusedCapacity(gpa, 1);
     const o = try gpa.create(Window);
@@ -839,9 +948,6 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
         .restore_height = std.math.clamp(height, 1, max_pixels),
     };
     w.others.appendAssumeCapacity(o);
-    errdefer o.close();
-    try o.createToplevel(title, null);
-    while (!o.configured) try w.dispatch();
     return o;
 }
 
@@ -880,7 +986,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
-    for ([_]u32{ w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
+    for ([_]u32{ w.layer_surface, w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
         if (id == obj) return true;
     }
     return false;
@@ -1211,6 +1317,7 @@ pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
 /// need one are dropped.
 pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
     const c = w.link();
+    if (w.toplevel == 0 and r != .close) return; // a layer surface, or retired
     switch (r) {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
@@ -1239,6 +1346,7 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
 /// (`setSize`, a configure of 0) is kept within them too.
 pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
     w.limits = limits.sane();
+    if (w.toplevel == 0) return w.pickSize();
     try w.link().request(w.toplevel, op.toplevel_set_min_size, .{ w.limits.min_width, w.limits.min_height });
     try w.link().request(w.toplevel, op.toplevel_set_max_size, .{ w.limits.max_width, w.limits.max_height });
     w.pickSize();
@@ -1272,6 +1380,7 @@ fn pickSize(w: *Window) void {
 pub fn setTitle(w: *Window, title: []const u8) Error!void {
     var n = @min(title.len, max_title);
     while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
+    if (w.toplevel == 0) return; // a layer surface, or retired
     try w.link().request(w.toplevel, op.toplevel_set_title, .{title[0..n]});
 }
 
@@ -1402,6 +1511,7 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
     const first = w.root();
     @memcpy(first.app_id_buf[0..id.len], id);
     first.app_id_len = id.len;
+    if (w.toplevel == 0) return;
     try w.link().request(w.toplevel, op.toplevel_set_app_id, .{id});
 }
 
@@ -1952,6 +2062,8 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const surface = try r.uint();
             w.keyboard_on = (w.windowOf(surface) orelse w).inputWindow();
             w.keyboard_focus = true;
+            // A layer surface has no configure states: the keyboard is it.
+            if (w.keyboard_on.?.layer_surface != 0) w.keyboard_on.?.activated = true;
             if (w.keyboard_leaving == w.keyboard_on and w.keyboard_left != surface) {
                 w.keyboard_leaving = null; // back to the window it left: nothing to tell
                 return;
@@ -1966,6 +2078,7 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             // to the same window (its popup) comes first.
             w.flushKeyboardLeave();
             w.keyboard_leaving = w.focusWindow();
+            if (w.focusWindow().layer_surface != 0) w.focusWindow().activated = false;
             _ = try r.uint(); // serial
             w.keyboard_left = try r.uint();
             w.keyboard_focus = false;
@@ -2192,7 +2305,7 @@ fn noteSize(w: *Window) void {
 /// of the last `present` has fired. Drawing earlier wastes work on frames
 /// nobody sees.
 pub fn canDraw(w: *const Window) bool {
-    return w.frame_callback == 0;
+    return w.frame_callback == 0 and !w.gone;
 }
 
 /// Waits up to `timeout_ms` (null = forever) for compositor events and
@@ -2395,6 +2508,7 @@ const Globals = struct {
     wm_dialog: ?Global = null,
     foreign_list: ?Global = null,
     foreign_manager: ?Global = null,
+    layer_shell: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -2457,6 +2571,10 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) globals.wm_dialog = g;
         if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) globals.foreign_list = g;
         if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) globals.foreign_manager = g;
+        if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) globals.layer_shell = g;
+        if (std.mem.eql(u8, interface, "wl_output")) try w.root().outputs.add(w.link(), w.registry, name, version);
+    } else if (obj == w.registry and opcode == op.registry_global_remove) {
+        _ = try w.root().outputs.remove(w.link(), try r.uint());
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -2468,6 +2586,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // a clipboard object's event: handled
     } else if (try w.primary.handle(w.link(), obj, opcode, &r, &w.focusWindow().events, 1, now())) {
         // the primary selection's: handled
+    } else if (try w.root().outputs.handle(obj, opcode, &r)) {
+        // an output's name (outputs.zig)
     } else if (try w.root().foreign.handle(w.link(), w.keys.gpa, obj, opcode, &r)) {
         // a window listed, changed or gone (foreign.zig)
     } else if (try w.text_input.handle(w.link(), w.keys.gpa, obj, opcode, &r, &w.focusWindow().events)) {
@@ -2595,6 +2715,21 @@ fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void 
             op.capability_minimize => w.capabilities.minimize = true,
             else => {},
         };
+    } else if (obj == w.layer_surface and obj != 0 and opcode == op.layer_surface_configure) {
+        const serial = try r.uint();
+        // 0 is the app's to pick: the size asked. Nonsense kept sane.
+        w.pending_width = @intCast(@min(try r.uint(), max_pixels));
+        w.pending_height = @intCast(@min(try r.uint(), max_pixels));
+        if (w.pending_width > 0) w.width = w.pending_width;
+        if (w.pending_height > 0) w.height = w.pending_height;
+        w.pickSize();
+        try w.link().request(w.layer_surface, op.layer_surface_ack_configure, .{serial});
+        w.configure_uncommitted = true;
+        w.configured = true;
+    } else if (obj == w.layer_surface and obj != 0 and opcode == op.layer_surface_closed) {
+        // Ended by the compositor (its output gone): nothing more on it.
+        w.gone = true;
+        w.events.push(.close);
     } else if (obj == w.decoration and obj != 0 and opcode == op.decoration_configure) {
         // Applied with the xdg_surface.configure that follows.
         w.pending_decorations = if (try r.uint() == op.decoration_server_side) .server else .client;
@@ -2681,6 +2816,9 @@ fn clipboardTarget(w: *Window, obj: u32, opcode: u16, r: wire.Reader) *Window {
 /// (`syncPopups`): the compositor has xdg_wm_base v3 (reposition) and
 /// a seat. Otherwise popups stay in the window.
 pub fn canPopup(w: *const Window) bool {
+    // ponytail: a layer surface's popups stay in it (no
+    // zwlr_layer_surface_v1.get_popup yet).
+    if (w.layer_surface != 0) return false;
     const first = w.root();
     return first.wm_base_bound >= 3 and first.seat != 0;
 }
@@ -3007,6 +3145,14 @@ const Fake = struct {
     /// zwlr_foreign_toplevel_manager_v1 (v3); the ids the client bound.
     foreign_list: bool = false,
     foreign_manager: bool = false,
+    /// zwlr_layer_shell_v1's version advertised; 0 none.
+    layer_shell: u32 = 0,
+    layer_shell_id: u32 = 0,
+    /// What a layer surface's first configure says (0 the app's).
+    layer_size: [2]u32 = .{ 0, 0 },
+    /// The name the wl_output (global 2) is given; null sends none.
+    output_name: ?[]const u8 = "DP-1",
+    output_id: u32 = 0,
     foreign_list_id: u32 = 0,
     foreign_manager_id: u32 = 0,
     /// Advertise xdg_wm_dialog_v1.
@@ -3075,6 +3221,8 @@ const Fake = struct {
         over: u32 = 0,
         /// Where the compositor put it: x, y, width, height.
         place: [4]i32 = @splat(0),
+        /// Its zwlr_layer_surface_v1, if it is one.
+        layer: u32 = 0,
     };
 
     const Positioner = struct {
@@ -3176,6 +3324,7 @@ const Fake = struct {
                 if (f.wm_dialog) try f.server.request(registry, 0, .{ @as(u32, 15), "xdg_wm_dialog_v1", 1 });
                 if (f.foreign_list) try f.server.request(registry, 0, .{ @as(u32, 18), "ext_foreign_toplevel_list_v1", 1 });
                 if (f.foreign_manager) try f.server.request(registry, 0, .{ @as(u32, 19), "zwlr_foreign_toplevel_manager_v1", 3 });
+                if (f.layer_shell != 0) try f.server.request(registry, 0, .{ @as(u32, 20), "zwlr_layer_shell_v1", f.layer_shell });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
@@ -3204,6 +3353,12 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) @atomicStore(u32, &f.foreign_list_id, id, .release);
                 if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) @atomicStore(u32, &f.foreign_manager_id, id, .release);
                 if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) f.tablet_manager = id;
+                if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) f.layer_shell_id = id;
+                if (std.mem.eql(u8, interface, "wl_output")) {
+                    f.output_id = id;
+                    if (f.output_name) |name_| try f.server.request(id, 4, .{name_}); // name
+                    try f.server.request(id, 2, .{}); // done
+                }
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
@@ -3240,9 +3395,17 @@ const Fake = struct {
                 f.toplevel = try r.uint();
             } else if (opcode == 1 and f.other(obj, .xdg_surface) != null) { // another's get_toplevel
                 f.other(obj, .xdg_surface).?.toplevel = try r.uint();
+            } else if (obj == f.layer_shell_id and obj != 0 and opcode == 0) { // get_layer_surface(id, surface, output, layer, namespace)
+                const id = try r.uint();
+                f.others[f.others_len] = .{ .xdg_surface = 0, .surface = try r.uint(), .layer = id };
+                f.others_len += 1;
             } else if (opcode == 6 and f.other(obj, .surface) != null and !f.other(obj, .surface).?.configured) { // another's first commit
                 const o = f.other(obj, .surface).?;
                 o.configured = true;
+                if (o.layer != 0) {
+                    try f.server.request(o.layer, 0, .{ @as(u32, 70), f.layer_size[0], f.layer_size[1] }); // configure
+                    continue;
+                }
                 if (o.popup != 0) {
                     try f.configurePopup(o);
                     continue;
@@ -6380,6 +6543,153 @@ fn watchedForeign(w: *Window, id: *const u32) !u32 {
 fn listed(w: *Window, arena: std.mem.Allocator) ![]const ForeignWindow {
     try settle(w);
     return w.foreignWindows(arena);
+}
+
+test "#807: without layer shell, no layer surface and no output bound" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!w.canLayer());
+    try testing.expectError(error.Unsupported, w.openLayer(.{ .width = 10, .height = 10 }));
+    try settle(&w);
+    try testing.expectEqual(0, f.output_id);
+    w.close();
+    f.join();
+}
+
+test "#807: a panel: its role asked as it is, before its commit; its configure acked; keys make it activated" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .layer_size = .{ 1280, 0 } };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try testing.expect(w.canLayer());
+    try testing.expectError(error.InvalidLayer, w.openLayer(.{ .height = 30 })); // no anchors across
+    const o = try w.openLayer(.{
+        .layer = .top,
+        .anchor = .{ .top = true, .left = true, .right = true },
+        .height = 30,
+        .exclusive_zone = 30,
+        .margin = .{ .top = 1, .right = 2, .bottom = 3, .left = 4 },
+        .keyboard = .on_demand,
+        .output = "DP-1",
+        .namespace = "panel",
+    });
+    try testing.expect(o.layer_surface != 0 and o.toplevel == 0);
+    const at = f.find(0, f.layer_shell_id, 0) orelse return error.TestExpectedRole;
+    var r = try f.logged(at, f.layer_shell_id, 0);
+    try testing.expectEqual(o.layer_surface, try r.uint());
+    try testing.expectEqual(o.surface, try r.uint());
+    try testing.expectEqual(f.output_id, try r.uint());
+    try testing.expectEqual(2, try r.uint()); // top
+    try testing.expectEqualStrings("panel", (try r.string()).?);
+    const ls = o.layer_surface;
+    r = try f.logged(f.find(at, ls, 0).?, ls, 0);
+    try testing.expectEqual(0, try r.uint());
+    try testing.expectEqual(30, try r.uint());
+    r = try f.logged(f.find(at, ls, 1).?, ls, 1);
+    try testing.expectEqual(13, try r.uint()); // top | left | right
+    r = try f.logged(f.find(at, ls, 2).?, ls, 2);
+    try testing.expectEqual(30, try r.int());
+    r = try f.logged(f.find(at, ls, 3).?, ls, 3);
+    for ([_]i32{ 1, 2, 3, 4 }) |m| try testing.expectEqual(m, try r.int());
+    r = try f.logged(f.find(at, ls, 4).?, ls, 4);
+    try testing.expectEqual(2, try r.uint()); // on demand
+    const commit = f.find(at, o.surface, 6) orelse return error.TestExpectedCommit;
+    for (0..5) |op_| try testing.expect(f.find(at, ls, @intCast(op_)).? < commit);
+    // Configured: 1280 from the compositor, 30 its own.
+    r = try f.logged(f.find(commit, ls, 6) orelse return error.TestExpectedAck, ls, 6);
+    try testing.expectEqual(70, try r.uint());
+    try testing.expectEqual(1280, o.width);
+    try testing.expectEqual(30, o.height);
+    // The keyboard on it: activated; gone elsewhere: not.
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, w.keyboard, o.surface);
+    try settle(&w);
+    try testing.expect(o.activated);
+    try f.server.request(w.keyboard, 2, .{ @as(u32, 9), o.surface }); // leave
+    try settle(&w);
+    try testing.expect(!o.activated);
+    // Window requests have no toplevel to go to: nothing sent.
+    const before = f.log_len;
+    try o.request(.maximize);
+    try o.setTitle("x");
+    try o.setLimits(.{ .min_width = 10 });
+    try settle(&w);
+    try testing.expectEqual(null, f.find(before, 0, 9));
+    try testing.expect(!o.canPopup());
+    o.close();
+    try settle(&w);
+    try testing.expect(f.find(commit, ls, 7) != null); // destroyed
+    w.close();
+    f.join();
+}
+
+test "#807: the compositor's closed: gone, a close event, nothing drawn, not destroyed twice" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    // v3: on demand isn't there, none is asked; an output not found: none.
+    const o = try w.openLayer(.{ .width = 200, .height = 50, .keyboard = .on_demand, .output = "HDMI-9" });
+    const ls = o.layer_surface;
+    var r = try f.logged(f.find(0, ls, 4).?, ls, 4);
+    try testing.expectEqual(0, try r.uint());
+    r = try f.logged(f.find(0, f.layer_shell_id, 0).?, f.layer_shell_id, 0);
+    _ = try r.uint();
+    _ = try r.uint();
+    try testing.expectEqual(0, try r.uint());
+    try testing.expectEqual(200, o.width); // 0 in the configure: its own
+    try testing.expectEqual(50, o.height);
+    try testing.expect(o.canDraw());
+    while (o.nextEvent()) |_| {}
+    try f.server.request(ls, 1, .{}); // closed
+    try settle(&w);
+    try testing.expect(o.gone and !o.canDraw());
+    try testing.expect(o.nextEvent().? == .close);
+    o.close();
+    try settle(&w);
+    try testing.expectEqual(null, f.find(0, ls, 7)); // the compositor's to end
+    w.close();
+    f.join();
+}
+
+test "#807: outputs by name; one removed is released and no longer found; hostile names cut" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    const first_output = f.output_id;
+    try testing.expectEqual(first_output, w.outputs.find("DP-1").?);
+    try testing.expectEqual(null, w.outputs.find(""));
+    const reg = w.registry;
+    // A second output announced later: bound at once; a name past the cap cut.
+    try f.server.request(reg, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try settle(&w);
+    const second = w.outputs.items[1].id;
+    try testing.expect(second != 0);
+    const long_buf: [100]u8 = @splat('A');
+    const long: []const u8 = &long_buf;
+    try f.server.request(second, 4, .{long});
+    try f.server.request(second, 4, .{"\xff\xfe"}); // not UTF-8: no name
+    try settle(&w);
+    try testing.expectEqual(0, w.outputs.items[1].name().len);
+    try f.server.request(second, 4, .{long});
+    try settle(&w);
+    try testing.expectEqual(@import("outputs.zig").max_name, w.outputs.items[1].name().len);
+    try f.server.request(reg, 1, .{@as(u32, 2)}); // global_remove: DP-1
+    try settle(&w);
+    try testing.expectEqual(null, w.outputs.find("DP-1"));
+    try testing.expect(f.find(0, first_output, 0) != null); // released
+    try testing.expectEqual(1, w.outputs.len);
+    // Past max_outputs: ignored.
+    for (0..@import("outputs.zig").max_outputs + 2) |i| try f.server.request(reg, 0, .{ @as(u32, @intCast(40 + i)), "wl_output", @as(u32, 2) });
+    try settle(&w);
+    try testing.expectEqual(@import("outputs.zig").max_outputs, w.outputs.len);
+    w.close();
+    f.join();
 }
 
 test "#810: without a window list, nothing is bound and nothing can be focused" {

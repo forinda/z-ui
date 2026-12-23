@@ -343,6 +343,10 @@ pub const WindowLimits = @import("platform/frame.zig").Limits;
 /// bars (`Frame.foreignWindows`).
 pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
 
+/// A layer surface's options (#807: a panel, dock or on-screen display;
+/// `WindowOptions.layer`), with its stack, keyboard and margins.
+pub const Layer = @import("platform/frame.zig").Layer;
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
@@ -477,6 +481,7 @@ test {
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/foreign.zig");
+        _ = @import("platform/wayland/outputs.zig");
         _ = @import("platform/wayland/Window.zig");
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");

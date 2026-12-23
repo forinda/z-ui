@@ -153,6 +153,16 @@ foreign_activatable: bool = true,
 foreign_watched: u32 = 0,
 foreign_changes: u32 = 0,
 foreign_activated: ?WindowFrame.ForeignWindow.Id = null,
+/// Whether it makes layer surfaces (#807), as wlroots and KWin do; the
+/// first window's.
+layer_shell: bool = true,
+/// What `openLayer` asked for, if this window is a layer surface: its
+/// strings cut into `layer_namespace` and `layer_output`.
+layer: ?WindowFrame.Layer = null,
+layer_namespace: [WindowFrame.Layer.max_namespace]u8 = undefined,
+layer_output: [WindowFrame.Layer.max_output]u8 = undefined,
+/// The compositor ended it (`endLayer`): nothing drawn after.
+gone: bool = false,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -363,7 +373,43 @@ pub fn releaseKey(w: *Window) void {
 
 /// False while the last present's frame callback is pending.
 pub fn canDraw(w: *const Window) bool {
-    return w.frame_due == null;
+    return w.frame_due == null and !w.gone;
+}
+
+/// Whether layer surfaces can be made (`layer_shell`).
+pub fn canLayer(w: *const Window) bool {
+    return w.root().layer_shell;
+}
+
+/// Opens a layer surface (#807) as a Wayland window's `openLayer` does:
+/// a side of 0 the first window's; its options kept in `layer`.
+pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer })!*Window {
+    const first = w.root();
+    if (!first.layer_shell) return error.Unsupported;
+    try opts.check();
+    const o = try w.openWindow(opts.title, if (opts.width > 0) opts.width else first.width, if (opts.height > 0) opts.height else first.height);
+    var l = opts;
+    l.title = "";
+    l.namespace = o.layer_namespace[0..keep(&o.layer_namespace, opts.namespace)];
+    l.output = if (opts.output) |out| o.layer_output[0..keep(&o.layer_output, out)] else null;
+    o.layer = l;
+    o.offers_decorations = true;
+    o.activated = opts.keyboard == .exclusive;
+    return o;
+}
+
+/// The compositor ends a layer surface (its output gone, as `closed`):
+/// a close event, nothing drawn after.
+pub fn endLayer(w: *Window) void {
+    w.gone = true;
+    w.events.push(.close);
+}
+
+fn keep(buf: []u8, s: []const u8) usize {
+    var n = @min(s.len, buf.len);
+    while (n > 0 and n < s.len and s[n] & 0xc0 == 0x80) n -= 1;
+    @memcpy(buf[0..n], s[0..n]);
+    return n;
 }
 
 /// Closes the first window's own window while others stay open (#563):

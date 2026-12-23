@@ -206,7 +206,7 @@ pub const Foreign = struct {
 
 /// `s` kept in `buf`: cut at a character when too long, nothing when it
 /// isn't UTF-8 or there's none. Its length.
-fn keep(buf: []u8, s: ?[]const u8) usize {
+pub fn keep(buf: []u8, s: ?[]const u8) usize {
     const text = s orelse return 0;
     var n = @min(text.len, buf.len);
     if (n < text.len) {
