@@ -461,7 +461,7 @@ fn colourOf(body: []const u8) Error!Colour {
 fn readPalette(a: std.mem.Allocator, body: []const u8, budget: *usize) Error!Palette {
     if (body.len < 3) return error.Malformed;
     const entries = std.mem.readInt(u16, body[0..2], .big);
-    const columns = body[2];
+    const columns: usize = body[2];
     if (entries == 0 or entries > max_palette or columns == 0 or body.len < 3 + @as(usize, columns)) return error.Malformed;
     try codestream.charge(budget, columns + @as(usize, entries) * columns * 4);
     const bits = try a.alloc(u5, columns);
@@ -482,7 +482,7 @@ fn readPalette(a: std.mem.Allocator, body: []const u8, budget: *usize) Error!Pal
         at += size;
         values[e * columns + col] = v & ((@as(u32, 1) << b) - 1);
     };
-    return .{ .entries = entries, .columns = columns, .bits = bits, .values = values };
+    return .{ .entries = entries, .columns = @intCast(columns), .bits = bits, .values = values };
 }
 
 /// Every tile decoded into components (allocated with `a`; per-tile

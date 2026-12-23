@@ -327,6 +327,12 @@ pub const Order = struct {
     slots: []Slot,
     layers: u16,
     progression: codestream.Progression,
+    /// RLCP's resolution groups: where each run of one resolution in the
+    /// sorted slots ends (at most 33), found once, so `at` is O(groups).
+    ends: [max_groups]u32 = undefined,
+    groups: u8 = 0,
+
+    const max_groups = 33;
 
     pub const Slot = struct { c: u16, r: u8, p: u32, x: u64, y: u64 };
 
@@ -344,7 +350,13 @@ pub const Order = struct {
         };
         const prog = tile.cod.progression;
         std.sort.pdq(Slot, slots, prog, less);
-        return .{ .slots = slots, .layers = tile.cod.layers, .progression = prog };
+        var o: Order = .{ .slots = slots, .layers = tile.cod.layers, .progression = prog };
+        if (prog == .rlcp) for (slots, 0..) |s, j| if (j + 1 == slots.len or slots[j + 1].r != s.r) {
+            if (o.groups == max_groups) return error.Malformed; // more resolutions than 32 levels give
+            o.ends[o.groups] = @intCast(j + 1);
+            o.groups += 1;
+        };
+        return o;
     }
 
     fn less(prog: codestream.Progression, a: Slot, b: Slot) bool {
@@ -371,9 +383,8 @@ pub const Order = struct {
                 // one, layer by layer.
                 var start: usize = 0;
                 var left = n;
-                while (start < per) {
-                    var end = start;
-                    while (end < per and o.slots[end].r == o.slots[start].r) end += 1;
+                for (o.ends[0..o.groups]) |end_| {
+                    const end: usize = end_;
                     const group = @as(u64, end - start) * o.layers;
                     if (left < group) {
                         const s = o.slots[start + @as(usize, @intCast(left % (end - start)))];

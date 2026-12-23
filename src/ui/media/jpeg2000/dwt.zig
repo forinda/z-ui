@@ -71,7 +71,7 @@ fn lineInverse(comptime T: type, data: []T, step: usize, n: u32, start: u32, lin
         buf[pad + n + i] = buf[pad + reflect(@as(i64, n) + @as(i64, @intCast(i)), period, n)];
     }
     // Index j in buf is position start + j - pad: even ones are low.
-    const parity: usize = (start + pad) & 1; // buf index of the first low is even when this is 0
+    const parity: usize = (@as(usize, start) + pad) & 1; // buf index of the first low is even when this is 0
     if (T == i32) {
         // F-5: even positions, then F-6: odd ones.
         liftInt(buf, parity, 1, n + 2 * pad - 1, -1);
