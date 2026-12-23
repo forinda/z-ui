@@ -72,7 +72,8 @@
 //! the fastest monitor, no vsync and no _NET_WM_SYNC_REQUEST; no tiled
 //! state, no _NET_WM_FULLSCREEN_MONITORS, no _NET_WM_USER_TIME, no
 //! _GTK_FRAME_EXTENTS; _NET_SUPPORTED read once at `open`; a minimize
-//! before mapping dropped. `wait` is Wayland's, less its clipboard: one
+//! before mapping dropped; an `activate` with no time in its token
+//! before any input sends time 0 (CurrentTime). `wait` is Wayland's, less its clipboard: one
 //! poll loop for both when they share more. No keysyms without XKEYBOARD
 //! (keys come by code alone, as Wayland's without a keymap); keycodes
 //! are taken as evdev's plus 8 (Xorg's evdev and libinput drivers,
@@ -228,6 +229,21 @@ motif: bool = false,
 /// The state asked for before the window maps (its _NET_WM_STATE).
 want_maximized: bool = false,
 want_fullscreen: bool = false,
+/// From MapWindow to the first state read after the window manager
+/// mapped it, the state asked for is taken as the state: its configure
+/// may come before its _NET_WM_STATE.
+assumed: bool = false,
+/// The server said the window is mapped (MapNotify, ReparentNotify):
+/// from then on its _NET_WM_STATE is the window manager's, not ours.
+wm_mapped: bool = false,
+/// The last configure's size while floating (pixels), taken as the size
+/// come back to when a state read on its way says floating.
+floating_size: ?[2]i32 = null,
+/// A move, resize or the window menu went to the window manager: its
+/// ungrab's Enter brings the pointer back (taken once, or a press).
+ungrab_enter: bool = false,
+/// An `activate` before mapping: the time sent once mapped.
+activate_at: ?u32 = null,
 /// The button press held: where a move, a resize or the window menu
 /// starts (null once released).
 press: ?Press = null,
@@ -656,6 +672,12 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             const st = ewmh.stateOf(atomsIn(b), w.atoms);
             w.state.maximized = st.maximized;
             w.state.fullscreen = st.fullscreen;
+            w.assumed = false;
+            // A resize that came while this was on its way.
+            if (w.floating()) if (w.floating_size) |size| {
+                w.restore_width = w.toLogical(size[0]);
+                w.restore_height = w.toLogical(size[1]);
+            };
         },
         .allowed => {
             const v = wire.propertyValue(b) catch wire.Property{ .type = 0, .format = 0, .value = "", .bytes_after = 0 };
@@ -727,6 +749,7 @@ fn rescale(w: *Window, scale120: u32) Error!void {
 
 /// Neither maximized nor fullscreen.
 fn floating(w: *const Window) bool {
+    if (w.assumed) return !w.want_maximized and !w.want_fullscreen;
     return !w.state.maximized and !w.state.fullscreen;
 }
 
@@ -1033,6 +1056,8 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
             const on = r == .maximize or r == .fullscreen;
             const maximize = r == .maximize or r == .unmaximize;
             if (!w.mapped) {
+                // Nothing the window manager can't do.
+                if (on and !(if (maximize) w.capabilities.maximize else w.capabilities.fullscreen)) return;
                 if (maximize) w.want_maximized = on else w.want_fullscreen = on;
                 var list: [3]u32 = undefined;
                 const atoms = ewmh.stateAtoms(&list, w.want_maximized, w.want_fullscreen, w.atoms);
@@ -1050,6 +1075,7 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
             try w.ungrab(held);
             try w.message(a.net_wm_moveresize, .{ coord(held.root_x), coord(held.root_y), dir, held.button, ewmh.from_app });
             w.press = null;
+            w.ungrab_enter = true;
             w.leave();
         },
         .window_menu => |at| {
@@ -1058,6 +1084,7 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
             try w.ungrab(held);
             try w.message(a.gtk_show_window_menu, .{ held.device orelse 0, coord(held.root_x + (at.x - held.x)), coord(held.root_y + (at.y - held.y)), 0, 0 });
             w.press = null;
+            w.ungrab_enter = true;
             w.leave();
         },
         .close => unreachable,
@@ -1093,9 +1120,18 @@ fn ungrab(w: *Window, held: Press) Error!void {
 /// Asks the window manager to bring the window to the front and focus
 /// it (_NET_ACTIVE_WINDOW) at the time in `token` (a launcher's startup
 /// id, `..._TIME<n>`), else the latest input's. The window manager
-/// decides; nothing before the window maps or without one.
+/// decides; before the window maps, sent once it does; nothing without
+/// one.
+// ponytail: with no time in the token and no input yet the time is 0
+// (CurrentTime), which focus-stealing prevention may refuse; a launcher's
+// DESKTOP_STARTUP_ID is #931.
 pub fn activate(w: *Window, token: []const u8) Error!void {
-    try w.activeWindow(ewmh.timeOfToken(token) orelse w.input_time);
+    const time = ewmh.timeOfToken(token) orelse w.input_time;
+    if (!w.mapped) {
+        if (w.wm) w.activate_at = time;
+        return;
+    }
+    try w.activeWindow(time);
 }
 
 /// `activate` at the latest input's time (#564: another window of the
@@ -1170,6 +1206,11 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
         r.card32(w.window);
         _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
         w.mapped = true;
+        w.assumed = true;
+        if (w.activate_at) |time| {
+            w.activate_at = null;
+            try w.activeWindow(time);
+        }
     }
     const t = Connection.now();
     if (w.shm) |*s| if (s.pending > 0 and !s.waiting(t)) {
@@ -1356,10 +1397,20 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             // The size it comes back to: a floating one's, not one the
             // window manager gives as it maximizes (its state on its
             // way: the configure came first).
-            if (w.floating() and !w.asking(.net_state)) {
-                w.restore_width = w.toLogical(w.width);
-                w.restore_height = w.toLogical(w.height);
+            // A state read on its way: kept until it says floating.
+            if (w.floating()) {
+                w.floating_size = .{ w.width, w.height };
+                if (!w.asking(.net_state)) {
+                    w.restore_width = w.toLogical(w.width);
+                    w.restore_height = w.toLogical(w.height);
+                }
             }
+        },
+        // MapNotify, ReparentNotify: mapped by the server (the window
+        // manager); its state read from then on.
+        19, 21 => if (card32(b, 8) == w.window and !w.wm_mapped and w.mapped) {
+            w.wm_mapped = true;
+            try w.ask(.net_state);
         },
         17 => if (card32(b, 8) == w.window and !w.gone) { // DestroyNotify
             w.gone = true;
@@ -1390,7 +1441,7 @@ fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
     const atom = card32(b, 8);
     if (window == w.root and atom == p.resource_manager) return w.ask(.resources);
     if (window != w.window or !w.mapped) return;
-    if (atom == w.atoms.net_wm_state) return w.ask(.net_state);
+    if (atom == w.atoms.net_wm_state) return if (w.wm_mapped) w.ask(.net_state);
     if (atom == w.atoms.net_wm_allowed_actions) return w.ask(.allowed);
 }
 
@@ -1401,6 +1452,7 @@ const notify_pointer = 5;
 /// A crossing or focus change's mode: not of a grab, and a focus change
 /// while the keyboard is grabbed.
 const notify_normal = 0;
+const notify_ungrab = 2;
 const notify_while_grabbed = 3;
 
 /// A key from the server: the modifiers and group its state says, then
@@ -1459,7 +1511,7 @@ fn corePointer(w: *Window, b: *const [32]u8) void {
     switch (b[0]) {
         4, 5 => w.button(b[1], b[0] == 4, .{ .x = x, .y = y, .root_x = @floatFromInt(@as(i16, @bitCast(card16(b, 20)))), .root_y = @floatFromInt(@as(i16, @bitCast(card16(b, 22)))), .button = b[1], .time = card32(b, 4), .device = null }, mods),
         6 => w.motion(x, y),
-        7 => if (b[1] != notify_inferior and b[30] == notify_normal) w.enter(x, y),
+        7 => if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.enter(x, y),
         else => if (b[1] != notify_inferior and b[30] == notify_normal) w.leave(),
     }
 }
@@ -1473,6 +1525,7 @@ fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../k
             if (pressed) {
                 w.input_time = at.time;
                 w.press = at;
+                w.ungrab_enter = false;
             } else if (w.press) |held| if (held.button == detail) {
                 w.press = null;
             };
@@ -1486,6 +1539,13 @@ fn motion(w: *Window, x: f32, y: f32) void {
     if (w.pointer_at != null and std.meta.eql(w.pointer_at.?, at)) return;
     w.pointer_at = at;
     w.push(.{ .pointer_motion = at });
+}
+
+/// Whether an ungrab's Enter is the pointer back after a move (once).
+fn takeUngrabEnter(w: *Window, ungrab_enter: bool) bool {
+    if (!ungrab_enter or !w.ungrab_enter) return false;
+    w.ungrab_enter = false;
+    return true;
 }
 
 fn enter(w: *Window, x: f32, y: f32) void {
@@ -1523,7 +1583,8 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             const c = xinput.crossingEvent(b) orelse return;
             // A grab's or ungrab's crossing (a window manager's
             // click-to-focus) isn't the pointer leaving, as Qt takes it.
-            if (c.event != w.window or c.detail == notify_inferior or c.mode != notify_normal) return;
+            if (c.event != w.window or c.detail == notify_inferior) return;
+            if (c.mode != notify_normal and !w.takeUngrabEnter(c.evtype == xinput.ev.enter and c.mode == notify_ungrab)) return;
             if (c.evtype == xinput.ev.enter) w.enter(c.x, c.y) else w.leave();
         },
         xinput.ev.device_changed => {
@@ -3375,6 +3436,10 @@ test "x11: the state the window manager sets: maximized both ways, fullscreen; a
     try settle(&w);
     try testing.expect(!w.state.maximized);
     try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // Mapped: the state read once, the window manager's now.
+    try testing.expectEqual(WindowFrame.State{ .maximized = true }, w.state);
     f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), true);
     _ = try w.wait(1000);
     try settle(&w);
@@ -3413,6 +3478,8 @@ test "x11: a state change and a configure in one read: the maximized size isn't 
     f.flusher = &w.conn;
     defer w.close();
     try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
     const st = f.atom("_NET_WM_STATE");
     const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
     const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
@@ -3565,7 +3632,7 @@ test "x11: the window menu: _GTK_SHOW_WINDOW_MENU at the point on the root, from
     }
 }
 
-test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the last input's; nothing before mapping or without a window manager" {
+test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the last input's; a raise before mapping nothing; none without a window manager" {
     {
         const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
         defer f.stop();
@@ -3582,10 +3649,11 @@ test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the 
         try f.waitSeq(w.conn.sent);
         var out: [4]Sent = undefined;
         const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
-        try testing.expectEqual(3, got.len);
-        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = f.atom("_NET_ACTIVE_WINDOW"), .data = .{ 1, 77, 0, 0, 0 } }, got[0]);
-        try testing.expectEqual(123, got[1].data[1]);
-        try testing.expectEqual(77, got[2].data[1]);
+        try testing.expectEqual(4, got.len);
+        try testing.expectEqual(5, got[0].data[1]); // the activate before mapping, as it maps
+        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = f.atom("_NET_ACTIVE_WINDOW"), .data = .{ 1, 77, 0, 0, 0 } }, got[1]);
+        try testing.expectEqual(123, got[2].data[1]);
+        try testing.expectEqual(77, got[3].data[1]);
     }
     {
         const f = try Fake.start(.{ .shm = false });
@@ -3684,4 +3752,171 @@ test "x11: out of memory anywhere while opening at a scale, with a window manage
             _ = try w.frame();
         }
     }.run, .{});
+}
+
+/// The server's MapNotify for `window` (test-only): the window manager
+/// mapped it.
+fn mapNotify(window: u32) [32]u8 {
+    return ev(19, &.{ .{ 4, window }, .{ 8, window } });
+}
+
+test "x11: mapped maximized, the window manager's configure before its state: not the size come back to" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.request(.maximize);
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &configure(w.window, 1000, 700));
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: our own _NET_WM_STATE's notify read after the window maps is no state; none written for what the window manager can't do" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        const st = f.atom("_NET_WM_STATE");
+        try w.request(.maximize);
+        f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+        try f.waitSeq(w.conn.sent);
+        try w.present(try w.frame(), null);
+        _ = try w.wait(200);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(!w.state.maximized);
+        try testing.expectEqual(0, getPropertyCount(f, st));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_GTK_SHOW_WINDOW_MENU"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.request(.maximize);
+        try w.request(.fullscreen);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(findProperty(f, f.atom("_NET_WM_STATE")) == null);
+    }
+}
+
+test "x11: after a move the window manager's ungrab crossing brings the pointer back" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    try w.request(.move);
+    while (w.nextEvent()) |_| {}
+    var b: [128]u8 = undefined;
+    // The ungrab's Leave isn't it.
+    var lb: [128]u8 = undefined;
+    const away = xinput.testCrossing(&lb, test_server.xi_major, xinput.ev.leave, w.window, 5, 6, 0);
+    lb[18] = 2; // NotifyUngrab
+    try sendWait(f, &w, away);
+    try testing.expectEqual(null, w.nextEvent());
+    const back = xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 0);
+    b[18] = 2; // NotifyUngrab
+    try sendWait(f, &w, back);
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 5, .y = 6 } }, w.nextEvent().?);
+    // Taken: the next one is a click-to-focus's again.
+    try sendWait(f, &w, back);
+    try testing.expectEqual(null, w.nextEvent());
+    // A move then a press (no move after all): the flag is gone.
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    try w.request(.move);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    while (w.nextEvent()) |_| {}
+    try sendWait(f, &w, back);
+    try testing.expectEqual(null, w.nextEvent());
+}
+
+test "x11: without XI2, after a move the core ungrab Enter brings the pointer back, a grab's doesn't" {
+    const f = try Fake.start(.{ .shm = false, .xi = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &coreButtonAt(&w, 4, 1, 5, 6, 305, 406, 60));
+    try w.request(.move);
+    while (w.nextEvent()) |_| {}
+    var grab = coreButton(&w, 7, 0, 3, 4, 0);
+    grab[30] = 1; // NotifyGrab
+    try sendWait(f, &w, &grab);
+    try testing.expectEqual(null, w.nextEvent());
+    var back = coreButton(&w, 7, 0, 3, 4, 0);
+    back[30] = 2; // NotifyUngrab
+    try sendWait(f, &w, &back);
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 3, .y = 4 } }, w.nextEvent().?);
+}
+
+test "x11: a resize landing while a state read is on its way is the size come back to once it says floating" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // A focus change's state, then the user's resize, in one read.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{f.atom("_NET_WM_STATE_FULLSCREEN") +% 0x1000}), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 700, 500)));
+    try settle(&w);
+    try testing.expectEqual([2]i32{ 700, 500 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: activate before mapping: _NET_ACTIVE_WINDOW at the token's time once mapped" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.activate("launcher_TIME42");
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    var out: [4]Sent = undefined;
+    const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(42, got[0].data[1]);
+    try testing.expect(f.nth(8, null, 0).?.seq < f.nth(25, null, -1).?.seq);
+    try w.present(try w.frame(), null); // once
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out).len);
+}
+
+test "x11: a rescale while maximized keeps the floating size come back to; RESOURCE_MANAGER deleted is scale 1" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try sendWait(f, &w, &configure(w.window, 1900, 1000));
+    f.setProperty(w.root, p.resource_manager, p.string, 8, "Xft.dpi: 192\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(240, w.scale120);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Deleted (xrdb -remove): no resources, scale 1.
+    f.setProperty(w.root, p.resource_manager, 0, 0, "", false);
+    try sendWait(f, &w, &test_server.propertyNotify(w.root, p.resource_manager, true));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
 }

@@ -276,7 +276,7 @@ test "x11: RandR's resources and CRTCs read; counts that lie are Malformed, past
     var c: [32]u8 = undefined;
     try testing.expectEqual(0x50, crtcMode(testCrtc(&c, 1, 0x50)).?);
     try testing.expectEqual(0, crtcMode(testCrtc(&c, 1, 0)).?);
-    c[1] = 2; // InvalidConfigTime
+    c[1] = 1; // InvalidConfigTime (2 is InvalidTime)
     try testing.expectEqual(null, crtcMode(&c));
     try testing.expectEqual(null, crtcMode(c[0..20]));
     // Every prefix with its length saying so: Malformed or less.
