@@ -185,9 +185,28 @@ pub const Document = struct {
         return shownOf(d.pages[i]).transformFor(rect);
     }
 
+    /// How a page is run (`pageWith`).
+    pub const PageOptions = struct {
+        /// Its text alone: nothing drawn, no image decoded (#905).
+        text_only: bool = false,
+    };
+
+    /// Page `i`'s text (`Page.text`), read with `text_only`; the caller
+    /// owns it (`gpa`).
+    pub fn textOf(d: *Document, gpa: std.mem.Allocator, i: usize) Error![]u8 {
+        var p = try d.pageWith(gpa, i, .{ .text_only = true });
+        defer p.deinit();
+        return p.text(gpa);
+    }
+
     /// Runs page `i`: what it draws and the text it shows, allocated with
     /// `gpa` (freed by `Page.deinit`).
     pub fn page(d: *Document, gpa: std.mem.Allocator, i: usize) Error!Page {
+        return d.pageWith(gpa, i, .{});
+    }
+
+    /// `page`, run as `how` says.
+    pub fn pageWith(d: *Document, gpa: std.mem.Allocator, i: usize, how: PageOptions) Error!Page {
         if (i >= d.pages.len) return error.NoSuchPage;
         if (d.sync.io) |io| d.sync.mutex.lockUncancelable(io);
         defer if (d.sync.io) |io| d.sync.mutex.unlock(io);
@@ -233,7 +252,9 @@ pub const Document = struct {
         }
         var out: content.Output = .{};
         const forms = try appearances(d.file, a, pg.dict);
-        try content.runWith(d.file, d.cache, a, pg.resources, single orelse data.items, forms, .identity, &out, d.opts.limits);
+        var limits = d.opts.limits;
+        limits.text_only = how.text_only;
+        try content.runWith(d.file, d.cache, a, pg.resources, single orelse data.items, forms, .identity, &out, limits);
         // Images turned to how they're shown, so drawing needn't.
         const screen = p.shown.screen();
         for (out.items.items) |*it| if (it.* == .image) {
@@ -799,6 +820,51 @@ test "#904: every prefix and byte flip of a page with text: its layout, hits and
             testing.allocator.free(b);
         }
     }
+}
+
+test "#905: a page's text alone: textOf gives Page.text, nothing drawn or decoded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im 6 0 R >> >> >>",
+        try contents(a, "q 10 0 0 10 0 0 cm /Im Do Q 0 0 5 5 re f BT /F1 10 Tf 20 50 Td (AB) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\nA\nendstream",
+    });
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expect(p.items.len >= 3);
+    const t = try d.textOf(testing.allocator, 0);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(try p.text(a), t);
+    var q = try d.pageWith(testing.allocator, 0, .{ .text_only = true });
+    defer q.deinit();
+    try testing.expectEqual(0, q.items.len);
+    try testing.expectError(error.NoSuchPage, d.textOf(testing.allocator, 1));
+}
+
+test "#905 review: text alone stops where the drawn run would: past max_items" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "0 0 5 5 re f 0 0 5 5 re f 0 0 5 5 re f BT /F1 10 Tf 20 50 Td (AB) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    d.opts.limits.max_items = 2;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try d.textOf(testing.allocator, 0);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(try p.text(a), t);
 }
 
 test "#904: on a page turned a quarter the text runs down it; hit and boxes follow" {
