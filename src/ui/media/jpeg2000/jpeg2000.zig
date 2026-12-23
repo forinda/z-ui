@@ -62,8 +62,10 @@ pub const Options = struct {
     /// many times the image's samples (all components); past it
     /// `TooLarge`. A file can't need more than 91 (3 Mb - 2 passes).
     max_work_per_sample: u32 = 128,
-    /// The most bytes `decode` allocates (`decodeRaw` takes its
-    /// caller's budget).
+    /// The most bytes `decode` holds at once, the pixels it returns
+    /// included: each allocation is charged before it's made, and what a
+    /// tile or the codestream's own records took is given back once
+    /// they're freed (`decodeRaw` takes its caller's budget).
     max_bytes: usize = 1 << 30,
 };
 
@@ -155,33 +157,64 @@ pub const Raw = struct {
 };
 
 /// Decodes a JP2 file or a raw codestream into components, allocating
-/// with `a` and charging every allocation to `budget` (bytes) before
-/// it's made. What it allocates besides the result is freed. Borrows
-/// `bytes` for `Colour.icc`.
+/// with `a` (an arena: `Raw` has no deinit, and an error leaves what was
+/// made in it) and charging every allocation to `budget` (bytes) before
+/// it's made. What it allocates besides the result is freed into `a`;
+/// a tile's memory, once freed, is given back to the budget and used
+/// again by the next. Borrows `bytes` for `Colour.icc`.
 pub fn decodeRaw(a: std.mem.Allocator, bytes: []const u8, opts: Options, budget: *usize) Error!Raw {
+    return decodeRawIn(a, a, bytes, opts, budget, false);
+}
+
+/// `decodeRaw` with its scratch memory from `backing`; `refund`: what
+/// the scratch held is given back to the budget once it's freed (only
+/// when `backing` takes the memory back, not an arena `a` lives in).
+fn decodeRawIn(a: std.mem.Allocator, backing: std.mem.Allocator, bytes: []const u8, opts: Options, budget: *usize, refund: bool) Error!Raw {
     var boxes: Boxes = .{};
     const cs_bytes = if (std.mem.startsWith(u8, bytes, jp2_signature)) blk: {
         boxes = try readFile(bytes);
         break :blk boxes.codestream orelse return error.Malformed;
     } else if (std.mem.startsWith(u8, bytes, codestream_signature)) bytes else return error.Malformed;
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const cs = try codestream.parse(scratch, cs_bytes, .{ .max_pixels = opts.max_pixels }, budget);
-    const comps = try decodeComponents(a, scratch, &cs, opts, budget);
-    var raw: Raw = .{
-        .width = cs.image.width(),
-        .height = cs.image.height(),
-        .x0 = cs.image.x0,
-        .y0 = cs.image.y0,
-        .components = comps,
-        .palette = null,
-        .colour_channels = &.{},
-        .opacity = null,
-        .colour = .unknown,
+    const before = budget.*;
+    var kept: usize = 0;
+    var raw: Raw = scratch: {
+        var arena: std.heap.ArenaAllocator = .init(backing);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const cs = try codestream.parse(scratch, cs_bytes, .{ .max_pixels = opts.max_pixels }, budget);
+        const comps = try decodeComponents(a, scratch, backing, &cs, opts, budget, &kept);
+        break :scratch .{
+            .width = cs.image.width(),
+            .height = cs.image.height(),
+            .x0 = cs.image.x0,
+            .y0 = cs.image.y0,
+            .components = comps,
+            .palette = null,
+            .colour_channels = &.{},
+            .opacity = null,
+            .colour = .unknown,
+        };
     };
+    if (refund) budget.* = before - kept;
     try describe(a, &raw, boxes.header, budget);
     return raw;
+}
+
+/// The image area its SIZ marker claims (width times height), read
+/// without decoding; null when `bytes` aren't a JP2 file or codestream
+/// whose SIZ can be read.
+pub fn imageArea(bytes: []const u8) ?u64 {
+    const cs = if (std.mem.startsWith(u8, bytes, jp2_signature))
+        ((readFile(bytes) catch return null).codestream orelse return null)
+    else
+        bytes;
+    if (!std.mem.startsWith(u8, cs, codestream_signature) or cs.len < 24) return null;
+    const x1 = std.mem.readInt(u32, cs[8..12], .big);
+    const y1 = std.mem.readInt(u32, cs[12..16], .big);
+    const x0 = std.mem.readInt(u32, cs[16..20], .big);
+    const y0 = std.mem.readInt(u32, cs[20..24], .big);
+    if (x1 <= x0 or y1 <= y0) return null;
+    return @as(u64, x1 - x0) * (y1 - y0);
 }
 
 /// Decodes a JP2 file or raw codestream into sRGB pixels: palette and
@@ -191,7 +224,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var budget = opts.max_bytes;
-    const raw = try decodeRaw(arena.allocator(), bytes, opts, &budget);
+    const raw = try decodeRawIn(arena.allocator(), gpa, bytes, opts, &budget, true);
+    try codestream.charge(&budget, @as(usize, raw.width) * raw.height * 4);
     return toPixels(gpa, &raw);
 }
 
@@ -447,12 +481,23 @@ fn colourOf(body: []const u8) Error!Colour {
                 16 => .srgb,
                 17 => .gray,
                 18 => .sycc,
+                // CMYK (I.5.3.3's EnumCS 12): its K isn't opacity.
+                // ponytail: CMYK left out; to RGB from the four, as PDF's
+                // DeviceCMYK, is the upgrade.
+                12 => error.Unsupported,
                 else => .unknown,
             };
         },
         2, 3 => {
             if (body.len - 3 > icc.max_profile) return .unknown;
-            return .{ .icc = body[3..] };
+            const p = body[3..];
+            // A profile of four channels or more (ICC.1 7.2.6's data
+            // colour space): CMYK, or 4CLR to FCLR.
+            if (p.len >= 20) {
+                const space = p[16..20];
+                if (std.mem.eql(u8, space, "CMYK") or (std.mem.eql(u8, space[1..], "CLR") and space[0] >= '4' and (space[0] <= '9' or (space[0] >= 'A' and space[0] <= 'F')))) return error.Unsupported;
+            }
+            return .{ .icc = p };
         },
         else => return .unknown,
     }
@@ -467,7 +512,7 @@ fn readPalette(a: std.mem.Allocator, body: []const u8, budget: *usize) Error!Pal
     const bits = try a.alloc(u5, columns);
     var row: usize = 0;
     for (bits, body[3..][0..columns]) |*b, v| {
-        if (v & 0x7f > 15) return error.Malformed;
+        if (v & 0x7f > 15) return error.Unsupported; // past 16 bits, as components
         b.* = @intCast((v & 0x7f) + 1);
         row += (@as(usize, b.*) + 7) / 8;
     }
@@ -485,10 +530,12 @@ fn readPalette(a: std.mem.Allocator, body: []const u8, budget: *usize) Error!Pal
     return .{ .entries = entries, .columns = @intCast(columns), .bits = bits, .values = values };
 }
 
-/// Every tile decoded into components (allocated with `a`; per-tile
-/// work with `scratch`, an arena).
-fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, cs: *const codestream.Codestream, opts: Options, budget: *usize) Error![]Component {
+/// Every tile decoded into components (allocated with `a`; the
+/// codestream's records in `scratch`, each tile's in an arena over
+/// `backing`).
+fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, backing: std.mem.Allocator, cs: *const codestream.Codestream, opts: Options, budget: *usize, kept: *usize) Error![]Component {
     try codestream.charge(budget, cs.components.len * @sizeOf(Component));
+    kept.* += cs.components.len * @sizeOf(Component);
     const comps = try a.alloc(Component, cs.components.len);
     var samples: u64 = 0;
     for (comps, cs.components) |*c, info| {
@@ -499,6 +546,7 @@ fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, cs: *const
         const n = @as(usize, w) * h;
         samples += n;
         try codestream.charge(budget, n * 2);
+        kept.* += n * 2;
         const s = try a.alloc(u16, n);
         // A tile that never came stays mid-gray, as zero coefficients.
         @memset(s, @as(u16, 1) << @intCast(info.bits - 1));
@@ -508,11 +556,16 @@ fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, cs: *const
     var header_work: u64 = work;
     try codestream.charge(budget, @sizeOf(tier1.Decoder));
     const t1 = try scratch.create(tier1.Decoder);
+    // One arena for every tile, its memory kept and used again: a
+    // tile's charges are given back once it's done.
+    var arena: std.heap.ArenaAllocator = .init(backing);
+    defer arena.deinit();
     for (cs.tiles) |*t| {
         if (!t.seen) continue;
-        var arena: std.heap.ArenaAllocator = .init(scratch);
-        defer arena.deinit();
+        const left = budget.*;
         try decodeTile(arena.allocator(), cs, t, comps, t1, budget, &work, &header_work);
+        budget.* = left;
+        _ = arena.reset(.retain_capacity);
     }
     return comps;
 }
@@ -664,6 +717,10 @@ const fixtures = struct {
     const pclr = @embedFile("../testdata/jpeg2000/pclr.jp2");
     const sycc = @embedFile("../testdata/jpeg2000/sycc.jp2");
 };
+
+const prog_rpcl = @embedFile("../testdata/jpeg2000/prog_rpcl.j2k");
+const prog_pcrl = @embedFile("../testdata/jpeg2000/prog_pcrl.j2k");
+const prog_cprl = @embedFile("../testdata/jpeg2000/prog_cprl.j2k");
 
 /// Decodes `file` and compares it with OpenJPEG's decode (a PNG),
 /// within `tolerance` per channel.
@@ -883,15 +940,24 @@ test "every prefix and byte flips: an error or an image, never a crash; a cut-sh
             if (decode(testing.allocator, file[0..n], small)) |img| img.deinit(testing.allocator) else |_| {}
         }
     }
+    // The tiled and precinct-ordered files: every prefix through their
+    // headers and first packets, then one in 29 (each decodes whole, so
+    // all of them take minutes in a debug build).
+    inline for (.{ fixtures.tiled, prog_rpcl, prog_pcrl, prog_cprl }) |file| {
+        var n: usize = 0;
+        while (n < file.len) : (n += if (n < 384) 1 else 29) {
+            if (decode(testing.allocator, file[0..n], small)) |img| img.deinit(testing.allocator) else |_| {}
+        }
+    }
     // Cut in the tile data: still an image.
     const cut = try decode(testing.allocator, fixtures.gray[0 .. fixtures.gray.len / 2], .{});
     cut.deinit(testing.allocator);
     var prng: std.Random.DefaultPrng = .init(800);
     const rand = prng.random();
-    inline for (.{ fixtures.rgb_lossy, fixtures.pal8, fixtures.sop_eph, @as([]const u8, @embedFile("../testdata/jpeg2000/styles_all.j2k")) }) |file| {
+    inline for (.{ fixtures.rgb_lossy, fixtures.pal8, fixtures.sop_eph, @as([]const u8, @embedFile("../testdata/jpeg2000/styles_all.j2k")), fixtures.tiled, prog_rpcl, prog_pcrl, prog_cprl }) |file| {
         const copy = try testing.allocator.dupe(u8, file);
         defer testing.allocator.free(copy);
-        for (0..1000) |_| {
+        for (0..if (file.len > 4096) 300 else 1000) |_| {
             @memcpy(copy, file);
             for (0..rand.intRangeAtMost(usize, 1, 4)) |_| copy[rand.uintLessThan(usize, copy.len)] ^= @as(u8, 1) << rand.int(u3);
             if (decode(testing.allocator, copy, small)) |img| img.deinit(testing.allocator) else |_| {}
@@ -934,18 +1000,57 @@ test "the budget is charged before memory is taken: a huge claimed image is refu
     defer arena.deinit();
     try testing.expectError(error.TooLarge, decodeRaw(arena.allocator(), out.items, .{}, &budget));
     try testing.expect(counting.allocated_bytes < 1 << 16);
-    // One byte short of what a decode takes: refused.
-    var enough: usize = 1 << 24;
-    const start = enough;
-    _ = try decodeRaw(arena.allocator(), fixtures.gray_r1, .{}, &enough);
-    var short = start - enough - 1;
+    // The least budget a decode takes (a tile's given back, so its peak,
+    // not its sum); a byte short of it refused, and what's left
+    // charged after it is at least the components it keeps.
+    var lo: usize = 0;
+    var hi: usize = 1 << 24;
+    while (lo + 1 < hi) {
+        const mid = (lo + hi) / 2;
+        var b = mid;
+        if (decodeRaw(arena.allocator(), fixtures.gray_r1, .{}, &b)) |_| hi = mid else |_| lo = mid;
+    }
+    var short = hi - 1;
     try testing.expectError(error.TooLarge, decodeRaw(arena.allocator(), fixtures.gray_r1, .{}, &short));
-    var exact = start - enough;
-    _ = try decodeRaw(arena.allocator(), fixtures.gray_r1, .{}, &exact);
+    var exact = hi;
+    const raw = try decodeRaw(arena.allocator(), fixtures.gray_r1, .{}, &exact);
+    try testing.expect(hi - exact >= raw.components[0].samples.len * 2);
 }
 
 test "tier-1 work past max_work_per_sample is TooLarge" {
     try testing.expectError(error.TooLarge, decode(testing.allocator, fixtures.gray, .{ .max_work_per_sample = 2 }));
     const img = try decode(testing.allocator, fixtures.gray, .{ .max_work_per_sample = 91 });
     img.deinit(testing.allocator);
+}
+
+test "#800 review: a tile's memory is given back once it's done: a tiled image whose tiles together pass the budget decodes" {
+    // tiled.j2k's nine tiles took 350,226 bytes charged one after
+    // another; at most one tile at a time, it needs 120,671.
+    const img = try decode(testing.allocator, fixtures.tiled, .{ .max_bytes = 200_000 });
+    img.deinit(testing.allocator);
+    try testing.expectError(error.TooLarge, decode(testing.allocator, fixtures.tiled, .{ .max_bytes = 100_000 }));
+}
+
+test "#800 review: CMYK, named or by its profile, is Unsupported, its K never opacity" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cs = fixtures.rgba_j2k; // four components
+    const cmyk = try testBox(a, "colr", "\x01\x00\x00\x00\x00\x00\x0c");
+    try testing.expectError(error.Unsupported, decode(testing.allocator, try jp2(a, cs, &.{cmyk}, "jp2 ", 0), .{}));
+    var pbuf: [256]u8 = undefined;
+    const prof = test_icc.build(&pbuf, "CMYK", &.{});
+    const by_icc = try testBox(a, "colr", try std.mem.concat(a, u8, &.{ "\x02\x00\x00", prof }));
+    try testing.expectError(error.Unsupported, decode(testing.allocator, try jp2(a, cs, &.{by_icc}, "jp2 ", 0), .{}));
+}
+
+test "#800 review: a palette column deeper than 16 bits is Unsupported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cs = codestreamOf(fixtures.rgb);
+    const srgb = try testBox(a, "colr", "\x01\x00\x00\x00\x00\x00\x10");
+    const pclr = try testBox(a, "pclr", "\x00\x01\x01\x10\x00\x00\x00");
+    const cmap = try testBox(a, "cmap", "\x00\x00\x01\x00");
+    try testing.expectError(error.Unsupported, decode(testing.allocator, try jp2(a, cs, &.{ srgb, pclr, cmap }, "jp2 ", 0), .{}));
 }

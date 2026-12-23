@@ -197,13 +197,20 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
     const space: ?colorspace.Space = if (alpha_only) null else if (d.get("ColorSpace")) |cs| try colorspace.parse(file, a, cs, resources) orelse return null else null;
     if (space != null and space.? == .pattern) return null;
     // Coded data straight from the file isn't held by `decode`: a
-    // lossless RGBA image's bytes may pass a byte a sample.
-    const limit: usize = @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h * 8 + scan_slack));
-    const decoded = file.decode(a, s, limit) catch |e| switch (e) {
+    // lossless RGBA image's bytes may pass a byte a sample, of the
+    // dictionary's size or the codestream's where that's larger (it's
+    // the one drawn), held to `max_pixels`.
+    const limitOf = struct {
+        fn f(page_left: usize, area: u64) usize {
+            return @intCast(@min(@as(u64, page_left), area *| 8 +| scan_slack));
+        }
+    }.f;
+    const decoded = file.decode(a, s, limitOf(file.page_left, @max(@as(u64, w) * h, opts.max_pixels))) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    if (decoded.data.len > limit) return null;
+    const own = @min(jpeg2000.imageArea(decoded.data) orelse 0, opts.max_pixels);
+    if (decoded.data.len > limitOf(file.page_left, @max(@as(u64, w) * h, own))) return null;
     var raw = jpeg2000.decodeRaw(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4) }, &file.page_left) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -218,7 +225,11 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
         return .{ .width = raw.width, .height = raw.height, .pixels = pixels };
     }
     const in_data: u2 = if (d.get("SMask") != null) 0 else @intFromFloat(std.math.clamp(try num(file, d, "SMaskInData") orelse 0, 0, 2));
-    const opacity = raw.opacity;
+    // A PDF space wider than the file's colours (DeviceCMYK over four
+    // components) takes the components themselves: the one the file
+    // would call opacity is a colour then.
+    const direct = space != null and space.? != .indexed and raw.colour_channels.len < space.?.components();
+    const opacity = if (raw.opacity) |o| (if (direct and o.column == null and o.component < space.?.components()) null else o) else null;
     raw.opacity = null;
     var pixels: []u32 = undefined;
     if (space) |sp| {
@@ -228,6 +239,11 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
         const img = jpeg2000.toPixels(a, &raw) catch return error.OutOfMemory;
         pixels = img.pixels;
     }
+    // ponytail: SMaskInData 2's colours are taken as blended over black
+    // (kept, held to the opacity), not unblended from the Matte; and a
+    // channel `cdef` calls premultiplied (type 2) is read as SMaskInData
+    // says, 1 premultiplying it again. Reading each by its own kind is
+    // the upgrade.
     if (opacity) |o| if (in_data != 0) for (pixels, 0..) |*p, i| {
         const al: u32 = jpeg2000.to8(raw.value(o, @intCast(i % raw.width), @intCast(i / raw.width)), raw.bitsOf(o));
         p.* = if (in_data == 1)
@@ -242,6 +258,8 @@ fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32,
 /// scaled to their full range (an Indexed space's 8-bit indexes as they
 /// are), read by `samples` with no Decode array. Null when the image has
 /// fewer channels than the space.
+/// ponytail: the values go to the PDF space as coded: a `colr` sYCC
+/// file isn't made RGB first (PDF names the space, not the file).
 fn jpxSamples(file: *File, a: std.mem.Allocator, raw: *const jpeg2000.Raw, space: colorspace.Space, pixels: []u32) File.Error!?void {
     const n = space.components();
     const indexed = space == .indexed;
@@ -929,4 +947,45 @@ test "#800: a JPX image is held to the page's budget" {
     var budget: usize = 1 << 24;
     _ = try jpeg2000.decodeRaw(a, jpx_rgb, .{}, &budget);
     try testing.expect(file.page_left <= budget - 64 * 48 * 4);
+}
+
+test "#800 review: in a DeviceCMYK image the fourth component is K, never the SMaskInData opacity" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = @embedFile("../testdata/jpeg2000/rgba.j2k");
+    const img = (try testImage(&arena, &.{try jpxStream(a, file, 40, 32, "/ColorSpace /DeviceCMYK /SMaskInData 1")}, red)).?;
+    for (img.pixels) |p| try testing.expectEqual(0xff, p >> 24);
+}
+
+test "#800 review: a JPX image bigger than its dictionary says may take the bytes its own size needs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 8,385 bytes of a 64 x 48 image, the dictionary saying 1 x 1.
+    const got = (try testImage(&arena, &.{try jpxStream(a, jpx_rgb, 1, 1, "")}, red)).?;
+    try testing.expectEqual(64, got.width);
+}
+
+test "#800 review: a JPX image past the page's budget is refused before its coefficients are allocated" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = [_][]const u8{ "<< /Type /Catalog /Pages 99 0 R >>", try jpxStream(a, jpx_rgb, 64, 48, "") };
+    var file = try File.open(a, try test_pdf.build(a, .{ .objects = &all }), .{});
+    const s = (try file.resolve(.{ .ref = .{ .num = 2, .gen = 0 } })).stream;
+    // What a decode that fits allocates (arena blocks and all).
+    var whole = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var page_ok: std.heap.ArenaAllocator = .init(whole.allocator());
+    defer page_ok.deinit();
+    file.beginPage(1 << 24);
+    _ = (try decode(&file, page_ok.allocator(), s, null, red, .{})).?;
+    // Room for the records, not for 3 x 64 x 48 coefficients of 4 bytes:
+    // refused having allocated a fraction of it.
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var page: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer page.deinit();
+    file.beginPage(30_000);
+    try testing.expectEqual(null, try decode(&file, page.allocator(), s, null, red, .{}));
+    try testing.expect(counting.allocated_bytes * 2 < whole.allocated_bytes);
 }

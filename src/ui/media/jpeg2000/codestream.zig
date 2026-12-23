@@ -265,17 +265,20 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, limits: Limits, budget: *u
                 h.* = .{};
                 tile.header = h;
             }
-            readMarker(&t, m, tile.header.?, c.components.len) catch |e| switch (e) {
-                error.Malformed => if (t.at >= bytes.len) return c else return e,
-                else => return e,
-            };
+            // A segment the bytes end inside: cut short, the tiles so
+            // far kept (markers 0xFF30 to 0xFF3F have no segment).
+            if (m < 0xff30 or m > 0xff3f) {
+                if (t.at + 2 > bytes.len) return c;
+                if (t.at + std.mem.readInt(u16, bytes[t.at..][0..2], .big) > bytes.len) return c;
+            }
+            try readMarker(&t, m, tile.header.?, c.components.len);
         }
         const end: usize = if (psot == 0) bytes.len else @min(bytes.len, at + @as(u64, psot));
         if (psot != 0 and at + @as(u64, psot) < t.at) return error.Malformed;
         var data = bytes[t.at..end];
         if (psot == 0 and data.len >= 2 and std.mem.eql(u8, data[data.len - 2 ..], "\xff\xd9")) data = data[0 .. data.len - 2];
-        try charge(budget, data.len);
-        try tile.data.appendSlice(a, data);
+        try reserve(u8, &tile.data, a, data.len, budget);
+        tile.data.appendSliceAssumeCapacity(data);
         tile.seen = true;
         if (psot == 0) break;
         at = end;
@@ -489,6 +492,17 @@ fn clampU32(v: u64) u32 {
 pub fn charge(budget: *usize, n: usize) Error!void {
     if (n > budget.*) return error.TooLarge;
     budget.* -= n;
+}
+
+/// Room in `list` for `extra` more items, its new capacity charged to
+/// `budget` whole before it's taken (a grown list's old block may stay
+/// in an arena).
+pub fn reserve(comptime T: type, list: *std.ArrayList(T), a: std.mem.Allocator, extra: usize, budget: *usize) Error!void {
+    const want = std.math.add(usize, list.items.len, extra) catch return error.TooLarge;
+    if (want <= list.capacity) return;
+    const cap = std.ArrayList(T).growCapacity(want);
+    try charge(budget, std.math.mul(usize, cap, @sizeOf(T)) catch return error.TooLarge);
+    try list.ensureTotalCapacityPrecise(a, cap);
 }
 
 /// Big-endian reads, every one checked.
@@ -720,6 +734,14 @@ test "tile-parts gather per tile in any order; Psot 0 runs to EOC; a cut-short s
     const cut = try parse(arena.allocator(), out.items[0 .. out.items.len - 8], .{}, &budget);
     try testing.expectEqualStrings("ab", cut.tiles[1].data.items);
     try testing.expectEqualStrings("cd", cut.tiles[0].data.items);
+    // Cut short inside a tile-part header's COD segment: the same.
+    var mid: std.ArrayList(u8) = .empty;
+    defer mid.deinit(testing.allocator);
+    try mid.appendSlice(testing.allocator, out.items[0 .. out.items.len - 2 - 16]); // the last tile-part gone
+    try mid.appendSlice(testing.allocator, &.{ 0xff, 0x90, 0, 10, 0, 1, 0, 0, 0, 0, 0, 0, 0xff, 0x52, 0, 12, 0, 0 });
+    const in_cod = try parse(arena.allocator(), mid.items, .{}, &budget);
+    try testing.expectEqualStrings("ab", in_cod.tiles[1].data.items);
+    try testing.expectEqualStrings("cd", in_cod.tiles[0].data.items);
     // Tile data is charged.
     var small: usize = 2000;
     _ = try parse(arena.allocator(), out.items, .{}, &small);
@@ -743,4 +765,21 @@ test "bands' areas at odd origins follow B-15" {
     const r1 = resolutionRect(tc, 2, 1);
     try testing.expectEqual(r1.width(), bandRect(tc, 2, .ll).width() + bandRect(tc, 2, .hl).width());
     try testing.expectEqual(r1.height(), bandRect(tc, 2, .ll).height() + bandRect(tc, 2, .lh).height());
+}
+
+test "#800 review: what a tile's data grows into is charged, not only its length" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try stream(&out, .{}, &.{ .{ 0xff52, cod_53 }, .{ 0xff5c, qcd_none } }, "");
+    out.shrinkRetainingCapacity(out.items.len - 16); // to the first SOT
+    for (0..40) |_| try out.appendSlice(testing.allocator, &.{ 0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 17, 0, 0, 0xff, 0x93, 1, 2, 3 });
+    try out.appendSlice(testing.allocator, "\xff\xd9");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var counting = std.testing.FailingAllocator.init(arena.allocator(), .{});
+    const start: usize = 1 << 20;
+    var budget = start;
+    const c = try parse(counting.allocator(), out.items, .{}, &budget);
+    try testing.expectEqual(120, c.tiles[0].data.items.len);
+    try testing.expect(counting.allocated_bytes <= start - budget);
 }

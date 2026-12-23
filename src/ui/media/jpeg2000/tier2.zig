@@ -404,8 +404,8 @@ pub const Order = struct {
 };
 
 /// Reads tile `tile`'s packets from `data` into its code-blocks, until
-/// the data or the packets run out. Each code-block a header looks at
-/// takes one from `work` (`TooLarge` past it); what code-blocks gain is
+/// the data or the packets run out. Each packet, and each code-block a
+/// header looks at, takes one from `work` (`TooLarge` past it); what code-blocks gain is
 /// charged to `budget`.
 pub fn readPackets(a: std.mem.Allocator, tile: *Tile, data: []const u8, budget: *usize, work: *u64) Error!void {
     const order: Order = try .init(a, tile, budget);
@@ -427,6 +427,10 @@ fn readPacket(a: std.mem.Allocator, tile: *Tile, id: PacketId, data: []const u8,
     const res = &tc.resolutions[id.r];
     const prec = &res.precincts[id.p];
     const style = tc.coding.style;
+    // A packet takes work even when empty, as every code-block it
+    // looks at does.
+    if (work.* == 0) return error.TooLarge;
+    work.* -= 1;
     var pos = start;
     if (tile.cod.sop and data.len - pos >= 6 and data[pos] == 0xff and data[pos + 1] == 0x91) pos += 6;
     var bits: Bits = .{ .data = data, .at = pos };
@@ -461,8 +465,8 @@ fn readPacket(a: std.mem.Allocator, tile: *Tile, id: PacketId, data: []const u8,
         blk.first_new = @intCast(if (room > 0) segs - 1 else segs);
         while (passes > 0) {
             if (room == 0) {
-                try charge(budget, @sizeOf(Segment));
-                try blk.segments.append(a, .{});
+                try codestream.reserve(Segment, &blk.segments, a, 1, budget);
+                blk.segments.appendAssumeCapacity(.{});
                 segs += 1;
                 room = segmentPasses(style, segs - 1);
             }
@@ -485,8 +489,8 @@ fn readPacket(a: std.mem.Allocator, tile: *Tile, id: PacketId, data: []const u8,
     for (prec.bands[0..res.bands.len]) |*pb| for (pb.blocks) |*blk| {
         for (blk.segments.items[blk.first_new..][0..blk.new]) |*seg| {
             const take = @min(seg.new_len, data.len - pos);
-            try charge(budget, take);
-            try blk.data.appendSlice(a, data[pos..][0..take]);
+            try codestream.reserve(u8, &blk.data, a, take, budget);
+            blk.data.appendSliceAssumeCapacity(data[pos..][0..take]);
             seg.len += @intCast(take);
             pos += take;
         }
@@ -612,7 +616,7 @@ test "packet headers: inclusion, zero bit-planes, passes, Lblock and a length pe
             try testing.expectEqual(passes, seen);
             for (blk.data.items, 0..) |b, i| try testing.expectEqual(@as(u8, @truncate(i * 7 + blk.rect.x0)), b);
         }
-        try testing.expectEqual(992, work);
+        try testing.expectEqual(990, work); // 2 packets, 4 blocks in each
     }
 }
 
@@ -656,6 +660,48 @@ test "a header claiming more passes than the bit-planes allow is Malformed; work
     const fine = try test_jpeg2000.packets(a, &.{.{ .layer = 0, .zero_planes = 1, .passes = .{ 4, 0 }, .lengths = .{ 1, 0 } }}, 1, 1, 0, 1);
     var none: u64 = 0;
     try testing.expectError(error.TooLarge, readPackets(a, &ok, fine, &budget, &none));
+}
+
+test "every packet takes work, an empty one too: a run of empty packets over 1x1 precincts ends TooLarge" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try test_jpeg2000.orderStream(a, .rlcp);
+    c.main.cod.?.layers = 50;
+    c.main.cod.?.coding.levels = 0;
+    c.main.cod.?.coding.precincts = @splat(0);
+    c.main.coc[1] = null;
+    c.components = c.components[0..1];
+    var budget: usize = 1 << 26;
+    var tile = try build(a, &c, &c.tiles[0], &budget);
+    // 32 x 20 precincts of one sample, 50 layers: 32,000 empty packets.
+    try testing.expectEqual(32 * 20, tile.components[0].resolutions[0].precincts.len);
+    const data = try a.alloc(u8, 32 * 20 * 50);
+    @memset(data, 0);
+    var work: u64 = 1000;
+    try testing.expectError(error.TooLarge, readPackets(a, &tile, data, &budget, &work));
+    var enough: u64 = 32 * 20 * 50;
+    try readPackets(a, &tile, data, &budget, &enough);
+}
+
+test "#800 review: what a code-block's data and segments grow into is charged" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var counting = std.testing.FailingAllocator.init(arena.allocator(), .{});
+    const a = counting.allocator();
+    // Termall: a segment a pass, each layer's bytes added to the last.
+    const style = codestream.Style.termall;
+    const blocks = [_]test_jpeg2000.PacketBlock{.{ .layer = 0, .zero_planes = 1, .passes = .{ 3, 4 }, .lengths = .{ 7, 9 } }};
+    const data = try test_jpeg2000.packets(arena.allocator(), &blocks, 1, 1, style, 2);
+    var budget: usize = 1 << 20;
+    var tile = try test_jpeg2000.oneBandTile(arena.allocator(), 1, 1, style, 2, 8, &budget);
+    const start = budget;
+    var work: u64 = 1000;
+    try readPackets(a, &tile, data, &budget, &work);
+    const blk = tile.components[0].resolutions[0].precincts[0].bands[0].blocks[0];
+    try testing.expectEqual(7, blk.segments.items.len);
+    try testing.expectEqual(16, blk.data.items.len);
+    try testing.expect(counting.allocated_bytes <= start - budget);
 }
 
 test "packet order: the sorted precincts give the spec's grid walk in all five progressions" {

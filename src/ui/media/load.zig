@@ -233,9 +233,17 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .webp => stillOrAnimated(gpa, try webp.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
-        .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
+}
+
+/// What a JPEG 2000 decode may hold at once for images of at most
+/// `max_pixels`: four components' samples and a tile's coefficients,
+/// the pixels, and room for small images' fixed records (the tier-1
+/// state, packet records).
+fn jpeg2000Bytes(max_pixels: u64) usize {
+    return @intCast(@min(max_pixels *| 40 +| (1 << 20), std.math.maxInt(usize)));
 }
 
 /// The id the next load gets (`Media.id`): loads run on any thread.
@@ -499,6 +507,22 @@ test "#800: a JP2 file and a raw codestream are JPEG 2000, read by its decoder; 
     try testing.expectError(error.TooLarge, load(gpa, fixtures.jp2_file, .{ .max_pixels = 4 }));
     inline for (.{ "image/jp2", "image/jpx", "image/j2k" }) |m| try testing.expect(contains(&mimes, m));
     inline for (.{ "*.jp2", "*.j2k", "*.j2c", "*.jpx", "*.jpf", "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF" }) |g| try testing.expect(contains(&globs, g));
+}
+
+test "#800 review: a JPEG 2000 file's memory is held to what its pixels need, not the decoder's 1 GiB" {
+    // 256 x 256 in precincts of one sample: over 100 MiB of packet
+    // records for 65,536 pixels.
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try out.appendSlice(testing.allocator, "\xff\x4f\xff\x51\x00\x29\x00\x00");
+    for ([_]u32{ 256, 256, 0, 0, 256, 256, 0, 0 }) |v| try out.appendSlice(testing.allocator, &std.mem.toBytes(std.mem.nativeToBig(u32, v)));
+    try out.appendSlice(testing.allocator, "\x00\x01\x07\x01\x01");
+    try out.appendSlice(testing.allocator, "\xff\x52\x00\x0d\x01\x00\x00\x01\x00\x00\x04\x04\x00\x01\x00");
+    try out.appendSlice(testing.allocator, "\xff\x5c\x00\x04\x40\x40");
+    try out.appendSlice(testing.allocator, "\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x0f\x00\x01\xff\x93\x00\xff\xd9");
+    var counting = std.testing.FailingAllocator.init(testing.allocator, .{});
+    try testing.expectError(error.TooLarge, load(counting.allocator(), out.items, .{ .max_pixels = 256 * 256 }));
+    try testing.expect(counting.allocated_bytes < 8 << 20);
 }
 
 fn contains(list: []const []const u8, item: []const u8) bool {
