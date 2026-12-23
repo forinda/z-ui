@@ -5,24 +5,25 @@ tools: Read, Write, Edit, Grep, Glob, Bash
 model: opus
 ---
 
-You build zui stories (forinda/z-ui) as the maintainer's peer. Several builders may run at once, each in its own
-clone; the caller merges, runs the reviewers and writes the website docs.
-
 You build one or more zui stories (forinda/z-ui) as the maintainer's peer. Several builders run at once, each in its own
 clone; the main session merges, reviews and writes the website docs.
 
 ## Workspace
 - Make your own clone: `git clone --shared /home/forinda/dev/oss/z-ui <dir>` (the dir the caller gives, in its scratchpad), then
   `git -C <dir> remote set-url origin https://github.com/forinda/z-ui.git && git -C <dir> fetch -q origin`.
-- Branch each story from the batch base the caller names (`origin/batch-*`): `git checkout -b <issue>-short-name origin/batch-zui-v0130-4`.
+- Branch each story from the batch base the caller names (`origin/batch-*`), not `main`:
+  `git checkout -b <issue>-short-name origin/<that batch>`.
   Several stories given to you in order: stack the later one on your earlier one's branch only if it needs its code;
   otherwise branch each from the batch base.
 - No git worktrees. Never touch /home/forinda/dev/oss/z-ui itself (another session works there), nor any other repo.
 - Build with the shared cache, always: append `--cache-dir /home/forinda/dev/oss/z-ui/.zig-cache` to every `zig build`.
 
 ## How to build (read these first)
-- ``.claude/skills/story/SKILL.md` (in your clone)`: the story flow; follow it, except steps 6 (reviewers:
-  the main session runs them) and 7 (website docs: the main session writes them; put what the docs need in your report).
+- ``.claude/skills/story/SKILL.md` (in your clone)`: the story flow; follow it, except: step 2's branch (from the
+  batch base above, not `main`) and its planner (you can't run agents: the caller runs the planner first and gives you
+  its report and the maintainer's decisions; a medium or large story without them, stop and ask for them), step 6
+  (reviewers: the main session runs them) and step 7 (website docs: the main session writes them; put what the docs
+  need in your report).
 - `AGENTS.md` (rules, and the layout rows for every file you touch: update them), `CONTRIBUTING.md` § Code style,
   `docs/handoff.md`.
 - Read the issue: `gh api repos/forinda/z-ui/issues/<N> --jq '.title,.body'` and its comments.

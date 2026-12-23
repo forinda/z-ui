@@ -147,18 +147,24 @@ test "#741: begin and done count background jobs; settle returns once the last i
     w.begin();
     w.begin();
     try testing.expect(w.busy());
+    // The job waits for the check below: no schedule makes it wake first.
+    var go: std.atomic.Value(bool) = .init(false);
     const Job = struct {
-        fn run(wk: *Waker, io: std.Io) void {
-            io.sleep(.fromMilliseconds(20), .awake) catch {};
+        fn run(wk: *Waker, io: std.Io, start: *std.atomic.Value(bool)) void {
+            while (!start.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch {};
             wk.done(true);
         }
     };
     var g: std.Io.Group = .init;
-    try g.concurrent(testing.io, Job.run, .{ &w, testing.io });
+    try g.concurrent(testing.io, Job.run, .{ &w, testing.io, &go });
+    defer {
+        go.store(true, .release); // released and awaited, the checks failing or not
+        g.await(testing.io) catch {};
+    }
     w.done(false); // ran out of memory: no wake
     try testing.expect(!w.take());
+    go.store(true, .release);
     w.settle(testing.io);
     try testing.expect(!w.busy());
     try testing.expect(w.take());
-    g.await(testing.io) catch {};
 }
