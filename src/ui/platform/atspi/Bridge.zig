@@ -95,6 +95,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("../dbus/Connection.zig");
 const wire = @import("../dbus/wire.zig");
+const keys = @import("../key.zig");
 const semantics = @import("../../core/semantics.zig");
 const Id = @import("../../core/id.zig").Id;
 const roles = @import("roles.zig");
@@ -2055,33 +2056,15 @@ fn keyBinding(shortcut: []const u8, buf: *[max_binding]u8) []const u8 {
         };
         break;
     }
-    // A letter key is its lower case keysym name; others by `keysym_names`.
+    // A letter key is its lower case keysym name; others by `keys.shortcut_keysyms`.
     const key = if (rest.len == 1 and std.ascii.isAlphabetic(rest[0]))
         &[1]u8{std.ascii.toLower(rest[0])}
-    else for (keysym_names) |k| {
+    else for (keys.shortcut_keysyms) |k| {
         if (std.mem.eql(u8, rest, k[0])) break k[1];
     } else rest;
     w.writeAll(key) catch return "";
     return w.buffered();
 }
-
-/// Key names as shortcuts show them (`Shortcut.format`) whose keysym
-/// name, which GTK accelerators use, differs. The rest (digits, F1–F24,
-/// Tab, Home, Left...) are their own.
-const keysym_names = [_][2][]const u8{
-    .{ "Esc", "Escape" },      .{ "Enter", "Return" },        .{ "Backspace", "BackSpace" },
-    .{ "Page Up", "Page_Up" }, .{ "Page Down", "Page_Down" }, .{ "Space", "space" },
-    .{ "+", "plus" },          .{ "-", "minus" },             .{ "=", "equal" },
-    .{ "[", "bracketleft" },   .{ "]", "bracketright" },      .{ "\\", "backslash" },
-    .{ ";", "semicolon" },     .{ "'", "apostrophe" },        .{ "`", "grave" },
-    .{ ",", "comma" },         .{ ".", "period" },            .{ "/", "slash" },
-    .{ "Num +", "KP_Add" },    .{ "Num -", "KP_Subtract" },   .{ "Num *", "KP_Multiply" },
-    .{ "Num /", "KP_Divide" }, .{ "Num .", "KP_Decimal" },    .{ "Num Enter", "KP_Enter" },
-    .{ "Num =", "KP_Equal" },  .{ "Num 0", "KP_0" },          .{ "Num 1", "KP_1" },
-    .{ "Num 2", "KP_2" },      .{ "Num 3", "KP_3" },          .{ "Num 4", "KP_4" },
-    .{ "Num 5", "KP_5" },      .{ "Num 6", "KP_6" },          .{ "Num 7", "KP_7" },
-    .{ "Num 8", "KP_8" },      .{ "Num 9", "KP_9" },
-};
 
 const testing = std.testing;
 /// Nodes `rawIndex` looked at: the work a call costs, in tests.

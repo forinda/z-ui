@@ -73,6 +73,7 @@ const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
 const TrayItem = @import("TrayItem.zig");
+const GlobalShortcuts = @import("GlobalShortcuts.zig");
 const SecretService = @import("SecretService.zig");
 const secrets = @import("secrets.zig");
 const tray_wire = @import("tray.zig");
@@ -173,6 +174,9 @@ hand_off_environ: []const []const u8 = &.{},
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
+/// Shortcuts bound system wide (`setShortcuts`, `Frame.globalShortcuts`):
+/// the session, and the presses heard (`shortcuts.activated`).
+shortcuts: GlobalShortcuts,
 /// The keyring (`storeSecret`, `lookUpSecret`, `deleteSecret`): the
 /// Secret Service's ops and their answers.
 keyring: SecretService,
@@ -329,7 +333,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, system:
 /// `SettingChanged`, then `ReadAll`; `poll` takes their answers. Closes
 /// `conn` on failure.
 pub fn start(gpa: std.mem.Allocator, conn: Connection) Connection.Error!Desktop {
-    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
+    var d: Desktop = .{ .gpa = gpa, .conn = conn, .tray = .{ .gpa = gpa }, .shortcuts = .{ .gpa = gpa }, .keyring = .{ .gpa = gpa } };
     errdefer d.deinit();
     try d.sendAddMatch(match_rule);
     var body: std.ArrayList(u8) = .empty;
@@ -392,6 +396,7 @@ pub fn deinit(d: *Desktop) void {
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
     d.tray.deinit();
+    d.shortcuts.deinit();
     d.keyring.deinit();
     d.conn.deinit();
     d.* = undefined;
@@ -1081,6 +1086,7 @@ pub fn poll(d: *Desktop, system: *System) error{OutOfMemory}!bool {
 /// One message: the settings, a change, or a call we don't serve.
 fn take(d: *Desktop, m: wire.Message, system: *System) Connection.Error!void {
     if (try d.tray.take(&d.conn, m)) return;
+    if (try d.shortcuts.take(&d.conn, m)) return;
     if (try d.keyring.take(&d.conn, m)) return;
     const h = m.header;
     const f = h.fields;
@@ -1302,6 +1308,18 @@ pub fn setTray(d: *Desktop, item: ?tray_wire.Item) error{OutOfMemory}!void {
     };
 }
 
+/// Binds `list` system wide through the GlobalShortcuts portal, or
+/// none (empty): a new list opens a new session, the same one sends
+/// nothing (GlobalShortcuts.zig). Without the portal nothing is bound,
+/// logged at info. `Ui` calls it after each frame of the window that
+/// hears the desktop with what the frame asked (`Frame.globalShortcuts`).
+pub fn setShortcuts(d: *Desktop, list: []const GlobalShortcuts.Shortcut) error{OutOfMemory}!void {
+    if (d.gone) return;
+    d.shortcuts.set(&d.conn, list) catch |e| {
+        _ = try d.lose(e);
+    };
+}
+
 /// Forgets the activations (`Frame.activations` copied them).
 pub fn clearActivations(d: *Desktop) void {
     d.activations.clearRetainingCapacity();
@@ -1327,6 +1345,8 @@ fn lose(d: *Desktop, e: Connection.Error) error{OutOfMemory}!bool {
     d.notes.clearRetainingCapacity();
     // The bus dropped the tray item's name, and the item with it.
     d.tray.lose();
+    // Our shortcuts' session went with our connection.
+    d.shortcuts.lose();
     // The keyring's ops won't hear back.
     d.keyring.lose();
     // No more picking: an eyedropper shown goes.
@@ -2275,7 +2295,7 @@ const Two = struct {
         var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator }, .keyring = .{ .gpa = testing.allocator } };
+        t.second = .{ .gpa = testing.allocator, .conn = .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') }, .tray = .{ .gpa = testing.allocator }, .shortcuts = .{ .gpa = testing.allocator }, .keyring = .{ .gpa = testing.allocator } };
         t.bus2 = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
         return t;
     }

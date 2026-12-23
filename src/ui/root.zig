@@ -478,6 +478,7 @@ test {
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
+        _ = @import("platform/portal/GlobalShortcuts.zig");
         _ = @import("platform/portal/SecretService.zig");
     }
     _ = @import("render/color.zig");

@@ -63,6 +63,7 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     chosen: std.ArrayList(Chosen) = .empty,
     picked: std.ArrayList(PickedColor) = .empty,
     pick_color_news: bool = false,
+    shortcuts: struct { activated: std.ArrayList(void) = .empty } = .{},
     tray: struct {
         events: std.ArrayList(TrayEvent) = .empty,
         pub fn clearEvents(_: *@This()) void {}
@@ -142,6 +143,7 @@ pub const Activation = application.Activation;
 /// What `singleInstance` found.
 pub const Instance = application.Instance;
 const tray_ = @import("tray.zig");
+const action_ = @import("action.zig");
 /// The tray icon a frame shows (`Frame.tray`).
 pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
@@ -1058,6 +1060,13 @@ pub const Frame = struct {
     secrets: []const secrets.Answer = &.{},
     /// The tray icon this frame asked for (`tray`), borrowed.
     tray_item: ?Tray = null,
+    /// The names of the actions whose system-wide shortcuts
+    /// (`globalShortcuts`) were pressed since the last frame, oldest
+    /// first, while another window had the keyboard too; `action.dispatch`
+    /// gives them as their actions.
+    global_shortcuts: []const []const u8 = &.{},
+    /// The actions this frame asked to bind system wide, borrowed.
+    global_ask: []const action_.Action = &.{},
     /// The app's timers that fired since the last frame, each heard
     /// once (`Ui.sources`).
     timers: []const Sources.Timer = &.{},
@@ -1760,6 +1769,23 @@ pub const Frame = struct {
     // ponytail: a frame is built only for the window: a tray app whose
     // window is closed (#563) or minimized keeps its last tray until a
     // frame is built again; its events wait for that frame.
+    /// Binds the shortcuts of `actions` system wide while the frames of
+    /// the window that hears the desktop ask for them, as `tray` shows
+    /// its icon: their keys reach the app while another app has the
+    /// keyboard, through the GlobalShortcuts portal (CreateSession, then
+    /// BindShortcuts with each shortcut as the preferred trigger, the
+    /// label as what it does). The desktop may ask the user and bind
+    /// other keys. Presses come as `global_shortcuts` and through
+    /// `action.dispatch`, by name; disabled actions stay bound but
+    /// aren't fired. A changed list binds anew (a new session); the
+    /// first frame without one unbinds. Nothing without
+    /// `Ui.connectDesktop`, off Linux, or without the portal (GNOME before
+    /// 48), logged at info. A later call in the same frame replaces an
+    /// earlier one; at most `GlobalShortcuts.max_shortcuts`.
+    pub fn globalShortcuts(f: *Frame, actions: []const action_.Action) void {
+        f.global_ask = actions;
+    }
+
     pub fn tray(f: *Frame, t: Tray) bool {
         f.tray_item = t;
         const d = f.desktop orelse return false;
@@ -2526,7 +2552,10 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.awake_reason = f.awake_reason;
     try ui.syncAwake();
     // The tray shows what the main window's frames ask (`Frame.tray`).
-    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) try ui.syncTray(d, &f);
+    if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (ui.building == ui.windows.hearer()) {
+        try ui.syncTray(d, &f);
+        try syncShortcuts(d, &f);
+    };
     // The window's frame goes over the app's, taking presses first.
     f.scale = scale;
     if (own_bar) try window_widgets.titleBar(&f, @src(), .{ .x = 0, .y = 0, .w = width, .h = bar_h }, f.title orelse ui.title.items, .{});
@@ -2629,7 +2658,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
+    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -2641,6 +2670,17 @@ fn actsOn(events: []const Event) bool {
         else => {},
     };
     return false;
+}
+
+/// Sends the desktop the shortcuts frame `f` asked to bind
+/// (`Frame.globalShortcuts`): each action with a shortcut, by name.
+fn syncShortcuts(d: *Desktop, f: *const Frame) error{OutOfMemory}!void {
+    const Shortcut = @import("../platform/portal/GlobalShortcuts.zig").Shortcut;
+    var list: std.ArrayList(Shortcut) = .empty;
+    for (f.global_ask) |a| if (a.shortcut) |s| {
+        try list.append(f.arena, .{ .id = a.name, .description = a.label, .trigger = try std.fmt.allocPrint(f.arena, "{f}", .{s}) });
+    };
+    try d.setShortcuts(list.items);
 }
 
 /// Sends the desktop what frame `f` asked of the tray (`Frame.tray`):
@@ -3115,7 +3155,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 d.pick_color_news = false;
                 ui.hearLoop(&main).touch();
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -4083,6 +4123,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
+    var global_shortcuts: []const []const u8 = &.{};
     var secret_answers: []const secrets.Answer = &.{};
     // They go to the main window's frames (`run` builds it first), or
     // once it closed to the first window still open (#563).
@@ -4119,6 +4160,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearActivations();
         tray_events = try arena.dupe(TrayEvent, d.tray.events.items);
         d.tray.clearEvents();
+        if (builtin.os.tag == .linux) {
+            const names = try arena.alloc([]const u8, d.shortcuts.activated.items.len);
+            for (names, d.shortcuts.activated.items) |*name, *p| name.* = try arena.dupe(u8, p.id());
+            global_shortcuts = names;
+            d.shortcuts.clearActivated();
+        }
         // The secrets the last frame heard are zeroed here.
         secret_answers = try d.keyring.takeAnswers(arena);
     };
@@ -4223,6 +4270,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .notification_actions = actions,
         .activations = activations,
         .tray_events = tray_events,
+        .global_shortcuts = global_shortcuts,
         .secrets = secret_answers,
         .desktop = if (ui.desktop) |*d| d else null,
         .fetched = fetched,
@@ -6470,6 +6518,124 @@ test "a notification's action wakes the loop and the next frame hears it, once" 
     try testing.expectEqual(0, app.heard[0]);
     try testing.expectEqual(1, app.heard[1]);
     try testing.expectEqualStrings("open", app.name[0..4]);
+}
+
+test "#809: a frame's global shortcuts are bound through the portal; a press reaches a later frame as its action" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const wire = @import("../platform/dbus/wire.zig");
+    const test_bus = @import("../platform/dbus/test_bus.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    for (0..2) |_| { // AddMatch and ReadAll: no settings portal here
+        var m = try test_bus.waitMessage(&bus);
+        defer m.deinit(testing.allocator);
+        try bus.replyError(m.message, "org.freedesktop.DBus.Error.ServiceUnknown", "none");
+    }
+    const session = "/org/freedesktop/portal/desktop/session/1_2/zui_gs2";
+    const App = struct {
+        bus: *Connection,
+        step: usize = 0,
+        trigger: [16]u8 = @splat(0),
+        fired: usize = 0,
+        const acts = [_]action_.Action{.{ .name = "quit", .label = "Quit", .shortcut = .ctrl(.q) }};
+
+        /// The portal answers `call` with Request `handle`, then ends it
+        /// with `results` (a session handle, or nothing).
+        fn answer(app: *@This(), call: wire.Message, handle: []const u8, with_session: bool) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath(handle);
+            try app.bus.reply(call, .{ .signature = "o", .bytes = body.items });
+            body.clearRetainingCapacity();
+            w = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const a = try w.beginArray('{');
+            if (with_session) {
+                try w.structure();
+                try w.string("session_handle");
+                try w.variant("o");
+                try w.objectPath(session);
+            }
+            try w.endArray(a);
+            try app.bus.signal(handle, "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+        }
+
+        /// What the app sent comes within 2 s (`waitMessage` alone waits forever).
+        fn sent(app: *@This()) !void {
+            var fds = [_]linux.pollfd{.{ .fd = app.bus.fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&fds, 1, 2000) == 0) return error.TestNothingSent;
+        }
+
+        fn build(app: *@This(), f: *Frame) !void {
+            f.globalShortcuts(&acts);
+            for (try action_.dispatch(f, &acts)) |k| app.fired += @intFromBool(k == 0);
+            switch (app.step) {
+                0 => {},
+                1 => { // the first frame's end: AddMatches, CreateSession
+                    try app.sent();
+                    for (0..3) |_| {
+                        var m = try test_bus.waitMessage(app.bus);
+                        m.deinit(testing.allocator);
+                    }
+                    var create = try test_bus.waitMessage(app.bus);
+                    defer create.deinit(testing.allocator);
+                    try testing.expectEqualStrings("CreateSession", create.message.header.fields.member.?);
+                    try app.answer(create.message, "/org/freedesktop/portal/desktop/request/1_2/zui_gs1", true);
+                },
+                2 => { // BindShortcuts, then a press
+                    try app.sent();
+                    var bind = try test_bus.waitMessage(app.bus);
+                    defer bind.deinit(testing.allocator);
+                    try testing.expectEqualStrings("BindShortcuts", bind.message.header.fields.member.?);
+                    var r = bind.message.reader();
+                    _ = try r.objectPath();
+                    var list = try r.array();
+                    var e = try list.structure();
+                    try testing.expectEqualStrings("quit", try e.string());
+                    var opts = try e.array();
+                    while (opts.peek() != null) {
+                        var kv = try opts.structure();
+                        const k = try kv.string();
+                        var v = try kv.variant();
+                        const val = try v.string();
+                        if (std.mem.eql(u8, k, "preferred_trigger")) @memcpy(app.trigger[0..val.len], val);
+                    }
+                    try app.answer(bind.message, "/org/freedesktop/portal/desktop/request/1_2/zui_gs3", false);
+                    var body: std.ArrayList(u8) = .empty;
+                    defer body.deinit(testing.allocator);
+                    var w: wire.Writer = .init(testing.allocator, &body);
+                    try w.objectPath(session);
+                    try w.string("quit");
+                    try w.uint64(1);
+                    const a = try w.beginArray('{');
+                    try w.endArray(a);
+                    try app.bus.signal("/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "Activated", .{ .signature = "osta{sv}", .bytes = body.items });
+                },
+                else => {},
+            }
+            app.step += 1;
+            // ponytail: a headless window's wait doesn't watch the bus, so
+            // the press is heard by the closing frame; the wake itself
+            // (`hearLoop.touch`) is checked on a real window only.
+            if (app.step < 3) f.redrawIn(10);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .bus = &bus };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqualStrings("CTRL+q", std.mem.sliceTo(&app.trigger, 0));
+    try testing.expectEqual(1, app.fired);
 }
 
 test "without a desktop, notifying says there's no portal" {
