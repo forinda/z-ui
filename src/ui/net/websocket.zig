@@ -219,6 +219,8 @@ pub const Reader = struct {
             else => len7,
         };
         if (len >> 63 != 0) return r.fail(.protocol);
+        // The shortest encoding only (§5.2).
+        if ((len7 == 126 and len < 126) or (len7 == 127 and len <= 0xffff)) return r.fail(.protocol);
         switch (op) {
             .close, .ping, .pong => {
                 if (!fin or len > 125) return r.fail(.protocol);
@@ -402,6 +404,8 @@ test "#804: a server breaking the protocol: the close code to send" {
         &.{ 0x88, 0x02, 0x13, 0x88 }, // 5000
         &.{ 0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0 }, // a 64-bit length with its top bit
         &.{ 0x01, 0x01, 'a', 0x81, 0x01, 'b' }, // a new message inside a fragmented one
+        &.{ 0x81, 0x7e, 0x00, 0x01, 'a' }, // a 16-bit length under 126
+        &.{ 0x82, 0x7f, 0, 0, 0, 0, 0, 0, 0xff, 0xff }, // a 64-bit length under 65536
     };
     for (cases) |c| {
         r.deinit(testing.allocator);

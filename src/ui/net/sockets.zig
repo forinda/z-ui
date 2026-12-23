@@ -54,7 +54,7 @@ pub const Options = struct {
     /// The largest message taken; bigger closes with 1009.
     max_message: usize = ws.default_max_message,
     /// Messages read and not yet taken by frames, in bytes, past which
-    /// reading pauses. At least `max_message`.
+    /// reading pauses. At least `max_message`, and 1.
     max_unread: usize = 4 * ws.default_max_message,
     /// Connecting and the handshake, on the frame clock; null: no limit.
     connect_ms: ?u32 = 5_000,
@@ -147,6 +147,8 @@ pub const Socket = struct {
     unread: usize = 0,
     outbox: std.ArrayList(u8) = .empty,
     close_sent: bool = false,
+    /// A pong waits in `outbox`: one may, past `max_unread`.
+    pong_queued: bool = false,
     reader_done: bool = false,
     peer_code: ?u16 = null,
     peer_reason: [123]u8 = undefined,
@@ -259,7 +261,7 @@ pub fn open(net: *Net, opts: Options, now_ms: i64) OpenError!u32 {
         .protocols = owned[joined_start..at],
         .asked = asked,
         .max_message = opts.max_message,
-        .max_unread = @max(opts.max_unread, opts.max_message),
+        .max_unread = @max(opts.max_unread, opts.max_message, 1),
         .connect_ms = opts.connect_ms,
         .close_ms = opts.close_ms,
         .started_ms = now_ms,
@@ -551,6 +553,11 @@ fn talk(sk: *Socket) Error!void {
         const picked = try gpa.dupe(u8, protocol);
         net.mutex.lockUncancelable(io);
         defer net.mutex.unlock(io);
+        // Closed, timed out or released meanwhile: never open.
+        if (sk.stop.isSet()) {
+            gpa.free(picked);
+            return error.Network;
+        }
         sk.inbox.append(gpa, .{ .kind = .open, .data = picked }) catch |err| {
             gpa.free(picked);
             return err;
@@ -578,6 +585,7 @@ fn writeLoop(sk: *Socket, conn: *http.Client.Connection) Error!void {
             while (sk.outbox.items.len == 0 and !sk.reader_done) sk.cond.wait(io, &net.mutex) catch return error.Network;
             if (sk.outbox.items.len == 0) return;
             std.mem.swap(std.ArrayList(u8), &local, &sk.outbox);
+            sk.pong_queued = false;
         }
         {
             const tls = conn.protocol == .tls;
@@ -670,6 +678,8 @@ fn fail(sk: *Socket, why: ws.Failure) Error!void {
         sk.close_sent = true;
     }
     sk.state = .closing;
+    // So `poll` starts the close's deadline, the writer maybe blocked.
+    if (net.waker) |w| w.wake();
 }
 
 fn heard(sk: *Socket, ev: ws.Event) Error!void {
@@ -693,10 +703,14 @@ fn heard(sk: *Socket, ev: ws.Event) Error!void {
         .ping => |bytes| {
             net.mutex.lockUncancelable(io);
             defer net.mutex.unlock(io);
-            // A pong only while what waits to be written stays within
-            // `max_unread`: a flood of pings to one that doesn't read
-            // is answered by its latest ones (§5.5.3 allows it).
-            if (!sk.close_sent and sk.outbox.items.len + bytes.len + ws.max_head <= sk.max_unread) try sk.queueFrame(.pong, bytes);
+            // A pong while what waits to be written stays within
+            // `max_unread`, and one more past it (§5.5.2: every ping
+            // answered, whatever the limit): a flood of pings to one that
+            // doesn't read is answered by some (§5.5.3 allows it).
+            if (!sk.close_sent and (!sk.pong_queued or sk.outbox.items.len + bytes.len + ws.max_head <= sk.max_unread)) {
+                try sk.queueFrame(.pong, bytes);
+                sk.pong_queued = true;
+            }
         },
         .pong => {},
         .close => |c| {
@@ -726,6 +740,7 @@ fn heard(sk: *Socket, ev: ws.Event) Error!void {
 
 const testing = std.testing;
 const TestServer = @import("test_server.zig");
+const Waker = @import("../core/wake.zig");
 
 const Harness = struct {
     net: Net,
@@ -1021,4 +1036,110 @@ test "#804: review: a flood of empty messages pauses reading too" {
     h.net.mutex.lockUncancelable(testing.io);
     defer h.net.mutex.unlock(testing.io);
     try testing.expect(h.net.web_sockets.items[0].inbox.items.len <= 1);
+}
+
+test "#804: review: a connect timed out is settled: its closed is in before a stepped frame is built" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var ub: [64]u8 = undefined;
+    _ = try open(&h.net, .{ .url = h.url(&ub, "/"), .connect_ms = 100 }, 0);
+    const c = try h.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    _ = poll(&h.net, 101);
+    h.net.settle();
+    try testing.expect(answered(&h.net));
+}
+
+test "#804: review: max_unread 0 with max_message 0 still reads empty messages" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var ub: [64]u8 = undefined;
+    _ = try open(&h.net, .{ .url = h.url(&ub, "/"), .max_message = 0, .max_unread = 0 }, 0);
+    const c, _ = try h.accept("");
+    defer TestServer.done(c);
+    _ = try h.waitFor(.open, 0);
+    try c.send(&.{ 0x81, 0x00 });
+    try testing.expectEqualStrings("", (try h.waitFor(.text, 0)).data);
+}
+
+test "#804: review: closed while its handshake's answer is being taken: no open event" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var ub: [64]u8 = undefined;
+    _ = try open(&h.net, .{ .url = h.url(&ub, "/"), .connect_ms = null }, 0);
+    const sk = h.net.web_sockets.items[0];
+    {
+        // The task waits for the mutex past the handshake; `close` runs first.
+        h.net.mutex.lockUncancelable(testing.io);
+        defer h.net.mutex.unlock(testing.io);
+        const c, _ = try h.accept("");
+        defer TestServer.done(c);
+        try testing.io.sleep(.fromMilliseconds(100), .awake);
+        sk.dropped = true;
+        sk.stop.set(testing.io);
+    }
+    const gone = try h.waitFor(.closed, 0);
+    try testing.expectEqual(@as(?Error, null), gone.err);
+    for (h.events.items) |e| try testing.expect(e.kind != .open);
+}
+
+test "#804: review: a protocol failure while the writer is blocked wakes the loop" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    h.net.waker = &waker;
+    var ub: [64]u8 = undefined;
+    const id = try open(&h.net, .{ .url = h.url(&ub, "/"), .max_message = 1 << 16, .max_unread = 1 << 16 }, 0);
+    const c, _ = try h.accept("");
+    defer TestServer.done(c);
+    _ = try h.waitFor(.open, 0);
+    // The server reads nothing: send until the writer blocks.
+    const big = try testing.allocator.alloc(u8, 1 << 16);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    var refused: u32 = 0;
+    while (refused < 300) {
+        if (send(&h.net, id, .binary, big)) |_| {
+            refused = 0;
+        } else |_| {
+            refused += 1;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    _ = waker.take();
+    try c.send(&.{ 0x83, 0x00 }); // a reserved opcode
+    for (0..5000) |_| {
+        h.net.mutex.lockUncancelable(testing.io);
+        const state = h.net.web_sockets.items[0].state;
+        const woken = waker.requested.load(.acquire);
+        h.net.mutex.unlock(testing.io);
+        if (state != .open) {
+            try testing.expectEqual(State.closing, state);
+            try testing.expect(woken);
+            break;
+        }
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+}
+
+test "#804: review: an empty ping is answered even when max_unread is max_message" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var ub: [64]u8 = undefined;
+    _ = try open(&h.net, .{ .url = h.url(&ub, "/"), .max_message = 8, .max_unread = 8 }, 0);
+    const c, _ = try h.accept("");
+    defer TestServer.done(c);
+    _ = try h.waitFor(.open, 0);
+    try c.send(&.{ 0x89, 0x00 });
+    try c.send(&.{ 0x88, 0x02, 0x03, 0xe8 });
+    var fb: [200]u8 = undefined;
+    const b0, _ = try readClientFrame(c, &fb);
+    try testing.expectEqual(0x8a, b0);
 }

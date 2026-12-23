@@ -1164,6 +1164,9 @@ fn ending(net: *Net) bool {
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     for (net.jobs.items) |j| if (j.stop.isSet()) return true;
+    // Sockets stopped (a deadline, a close while connecting) and not yet
+    // ended: their `closed` is on its way. Open ones aren't waited for.
+    for (net.web_sockets.items) |sk| if (sk.stop.isSet() and sk.state != .ended) return true;
     return false;
 }
 
