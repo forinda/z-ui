@@ -142,6 +142,17 @@ retired: bool = false,
 /// Times `raise` was called (#564): what a Wayland window would ask of
 /// the compositor.
 raises: u32 = 0,
+/// Other clients' windows as a compositor would list them (#810): null
+/// when it lists none (GNOME); set by `setForeign`. The first window's.
+foreign: ?[]const WindowFrame.ForeignWindow = null,
+/// Whether listed windows can be focused (wlr's manager): false is
+/// ext's list alone.
+foreign_activatable: bool = true,
+/// Times `watchForeign` was called, `setForeign` changed the list, and
+/// the window last asked to be focused.
+foreign_watched: u32 = 0,
+foreign_changes: u32 = 0,
+foreign_activated: ?WindowFrame.ForeignWindow.Id = null,
 /// Frame pacing: after a present, the next frame may be drawn this much
 /// later (a 60 Hz display).
 frame_ms: i64 = 16,
@@ -473,6 +484,56 @@ pub fn takeWallTimer(self: *Window) WallWake {
 /// (`Ui.run`): `zone_env`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return w.zone_env;
+}
+
+/// Sets the windows a compositor lists (borrowed), or none (null): a
+/// change a frame shows.
+pub fn setForeign(w: *Window, list: ?[]const WindowFrame.ForeignWindow) void {
+    const first = w.root();
+    first.foreign = list;
+    first.foreign_changes +%= 1;
+}
+
+/// As a Wayland window's: whether there is a list, whether its windows
+/// can be focused.
+pub fn canListForeign(w: *const Window) bool {
+    return w.root().foreign != null;
+}
+
+pub fn canActivateForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign != null and first.foreign_activatable;
+}
+
+/// Counts the watch (`foreign_watched`), as a Wayland window binds the
+/// list; the list then comes, as a compositor sends it (a change).
+pub fn watchForeign(w: *Window) Error!void {
+    const first = w.root();
+    first.foreign_watched += 1;
+    if (first.foreign != null) first.foreign_changes +%= 1;
+}
+
+/// The windows listed, copied into `arena`; none when unwatched.
+pub fn foreignWindows(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const WindowFrame.ForeignWindow {
+    const first = w.root();
+    if (first.foreign_watched == 0) return &.{};
+    return arena.dupe(WindowFrame.ForeignWindow, first.foreign orelse &.{});
+}
+
+pub fn foreignChanges(w: *const Window) u32 {
+    return w.root().foreign_changes;
+}
+
+/// Records the window asked to be focused (`foreign_activated`): false
+/// when it can't be (`canActivateForeign`, or `id` not listed).
+pub fn activateForeign(w: *Window, id: WindowFrame.ForeignWindow.Id) Error!bool {
+    const first = w.root();
+    if (!w.canActivateForeign()) return false;
+    for (first.foreign.?) |x| if (x.id == id) {
+        first.foreign_activated = id;
+        return true;
+    };
+    return false;
 }
 
 /// Records a raise (`raises`), as a Wayland window would ask the

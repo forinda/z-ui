@@ -339,6 +339,10 @@ pub const WindowState = @import("core/WindowState.zig");
 /// (`Window.setLimits`).
 pub const WindowLimits = @import("platform/frame.zig").Limits;
 
+/// Another app's window, as the compositor lists it for docks and task
+/// bars (`Frame.foreignWindows`).
+pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
+
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
@@ -470,6 +474,7 @@ test {
         _ = @import("debug/mcp_test.zig");
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
+        _ = @import("platform/wayland/foreign.zig");
         _ = @import("platform/wayland/Window.zig");
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");

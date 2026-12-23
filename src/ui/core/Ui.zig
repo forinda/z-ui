@@ -447,6 +447,10 @@ title_bar: TitleBar = .auto,
 /// doesn't look can't keep its window open by mistake; `run` returns
 /// once no window is open.
 confirm_close: bool = false,
+/// A frame asked for other apps' windows (`Frame.foreignWindows`): the
+/// window list is watched from then on. Logged once when there's none.
+foreign_asked: bool = false,
+foreign_logged: bool = false,
 /// The events taken this turn of `run` hold a close the user asked for
 /// (`Frame.close_requested`).
 close_asked: bool = false,
@@ -804,6 +808,9 @@ const Loop = struct {
     /// The window's `popup_changes` last heard: a popup placed or closed
     /// by the system needs a frame.
     popup_changes: u32 = 0,
+    /// The window list's changes last heard (`foreignChanges`): a frame
+    /// shows each.
+    foreign_changes: u32 = 0,
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
@@ -988,6 +995,17 @@ pub const Frame = struct {
     /// Set by a title bar or border (widgets/window.zig): what to ask
     /// the window for, sent once the frame is built.
     window_request: ?platform_frame.Request = null,
+    /// Other apps' windows (`foreignWindows`): the platform window that
+    /// lists them (null without a list) and its reader, so only a frame
+    /// that asks copies them; the copy, once made; whether they can be
+    /// focused.
+    foreign_window: ?*const anyopaque = null,
+    foreign_read: *const fn (*const anyopaque, std.mem.Allocator) error{OutOfMemory}![]const platform_frame.ForeignWindow = undefined,
+    foreign_list: ?[]const platform_frame.ForeignWindow = null,
+    foreign_activatable: bool = false,
+    /// This frame asked for them, and which to focus after it.
+    foreign_asked: bool = false,
+    foreign_activate: ?platform_frame.ForeignWindow.Id = null,
     /// The user asked to close the window since the last frame: the
     /// compositor (Alt+F4, its title bar) or zui's close button. With
     /// `Ui.confirm_close` the window stays until `closeWindow`; without,
@@ -1171,6 +1189,35 @@ pub const Frame = struct {
     pub fn windowOpen(f: *const Frame, which: WindowId) bool {
         const ws = f.windows orelse return which == .main;
         return ws.isOpen(which);
+    }
+
+    /// Other apps' windows, as the compositor lists them (#810): what a
+    /// dock or a task bar shows, in the order they opened, the app's own
+    /// included (filter by app id). The first call starts the list, so
+    /// it's empty until the compositor sends it (a frame is built at
+    /// each change). Null when the compositor lists none (GNOME), logged
+    /// at info once. Wayland: wlr-foreign-toplevel-management where
+    /// offered (wlroots compositors; titles, app ids, state), else
+    /// ext-foreign-toplevel-list (KWin, COSMIC; no state). Titles are
+    /// other apps' and may be private: Wayland's debug log shows them.
+    /// Out of memory: none listed this frame.
+    pub fn foreignWindows(f: *Frame) ?[]const platform_frame.ForeignWindow {
+        f.foreign_asked = true;
+        const window = f.foreign_window orelse return null;
+        if (f.foreign_list == null) f.foreign_list = f.foreign_read(window, f.arena) catch &.{};
+        return f.foreign_list;
+    }
+
+    /// Asks the compositor to focus listed window `which` after this frame
+    /// (wlr-foreign-toplevel-management's activate): false when it
+    /// can't (ext's list alone, not listed). The last asked wins.
+    pub fn activateForeign(f: *Frame, which: platform_frame.ForeignWindow.Id) bool {
+        if (!f.foreign_activatable) return false;
+        for (f.foreignWindows() orelse &.{}) |x| if (x.id == which) {
+            f.foreign_activate = which;
+            return true;
+        };
+        return false;
     }
 
     /// Asks the system to bring window `which` to the front and focus it
@@ -2510,6 +2557,17 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.clipboard = .of(window);
     f.primary = .primaryOf(window);
     f.window = windowFrameOf(window);
+    if (@hasDecl(@TypeOf(window.*), "canListForeign")) if (window.canListForeign()) {
+        const W = @TypeOf(window.*);
+        f.foreign_window = window;
+        f.foreign_read = struct {
+            fn read(w: *const anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const platform_frame.ForeignWindow {
+                const win: *const W = @ptrCast(@alignCast(w));
+                return win.foreignWindows(arena); // empty until watched
+            }
+        }.read;
+        f.foreign_activatable = window.canActivateForeign();
+    };
     // Portal dialogs this frame asks for open over its window
     // (xdg-foreign); none where the window can't say.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
@@ -2670,6 +2728,22 @@ fn actsOn(events: []const Event) bool {
         else => {},
     };
     return false;
+}
+
+/// Starts the window list the first time a frame asks for it
+/// (`Frame.foreignWindows`), and focuses the listed window a frame
+/// asked for (`activate`).
+fn syncForeign(ui: *Ui, window: anytype, f: *const Frame, activate: ?platform_frame.ForeignWindow.Id) !void {
+    if (f.foreign_asked and !ui.foreign_asked) {
+        ui.foreign_asked = true;
+        if (window.canListForeign()) {
+            try window.watchForeign();
+        } else if (!ui.foreign_logged) {
+            ui.foreign_logged = true;
+            log.info("the compositor lists no other windows: no window list", .{});
+        }
+    }
+    if (activate) |id| _ = try window.activateForeign(id);
 }
 
 /// Sends the desktop the shortcuts frame `f` asked to bind
@@ -3649,6 +3723,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.popup_changes = window.popup_changes;
         loop.dirty = true;
     }
+    // So does the window list (#810).
+    if (@hasDecl(W, "foreignChanges") and window.foreignChanges() != loop.foreign_changes) {
+        loop.foreign_changes = window.foreignChanges();
+        loop.dirty = true;
+    }
     // So does a new zoom (the app's, or the main window's it follows).
     if (ui.zoomNow() != loop.zoom) {
         loop.zoom = ui.zoomNow();
@@ -3690,11 +3769,13 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // #534): built now, routed where the widgets were shown, and
         // only the last shown, with the first window request asked.
         var held_request = f.window_request;
+        var held_activate = f.foreign_activate;
         while (!quit and ui.input.split) {
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             quit = f.close_window;
             acted = acted or tookInput(&f);
             if (held_request == null) held_request = f.window_request;
+            if (f.foreign_activate) |id| held_activate = id;
         }
         f.window_request = held_request;
         if (acted) {
@@ -3710,6 +3791,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             defer ui.hold_events = false;
             f = try ui.buildFrame(window, loop.focused, @floatFromInt(px.width), @floatFromInt(px.height), px.scale, ctx, build);
             if (f.window_request == null) f.window_request = asked;
+            if (f.foreign_activate) |id| held_activate = id;
             quit = quit or f.close_window;
             loop.acted = true;
         }
@@ -3717,6 +3799,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         ui.dropEdits(ui.building);
         if (quit) return true;
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
+        if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, held_activate);
         try window.setCursor(f.cursor);
         if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
             try window.setTitle(t);
@@ -6636,6 +6719,100 @@ test "#809: a frame's global shortcuts are bound through the portal; a press rea
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqualStrings("CTRL+q", std.mem.sliceTo(&app.trigger, 0));
     try testing.expectEqual(1, app.fired);
+}
+
+test "#810: a frame asking for other apps' windows starts the list, sees it once it comes, and focuses one; frames that don't ask never watch" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const listed = [_]platform_frame.ForeignWindow{
+        .{ .id = @fromBackingInt(@intCast(1)), .title = "Editor", .app_id = "org.example.Edit" },
+        .{ .id = @fromBackingInt(@intCast(2)), .title = "Files", .app_id = "org.example.Files" },
+    };
+    // A frame that never asks.
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var win: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer win.close();
+        win.setForeign(&listed);
+        const Quiet = struct {
+            fn build(_: *@This(), _: *Frame) !void {}
+        };
+        var q: Quiet = .{};
+        try ui.run(std.testing.io, &win, &q, Quiet.build);
+        try testing.expectEqual(0, win.foreign_watched);
+    }
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.setForeign(&listed);
+    win.advance(1000);
+    const App = struct {
+        lens: [8]usize = @splat(99),
+        n: usize = 0,
+        asked: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            const list = f.foreignWindows() orelse return error.TestNoList;
+            if (app.n < app.lens.len) app.lens[app.n] = list.len;
+            app.n += 1;
+            if (list.len == 2 and !app.asked) {
+                try testing.expectEqualStrings("Files", list[1].title);
+                try testing.expect(f.activateForeign(list[1].id));
+                try testing.expect(!f.activateForeign(@fromBackingInt(@intCast(9))));
+                app.asked = true;
+            }
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(0, app.lens[0]); // asked, not yet watched
+    try testing.expectEqual(2, app.lens[app.n - 1]);
+    try testing.expectEqual(1, win.foreign_watched);
+    try testing.expectEqual(@as(?platform_frame.ForeignWindow.Id, @fromBackingInt(@intCast(2))), win.foreign_activated);
+}
+
+test "#810: ext's list alone: windows listed, none focusable" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const listed = [_]platform_frame.ForeignWindow{.{ .id = @fromBackingInt(@intCast(1)), .title = "A", .app_id = "a" }};
+    win.setForeign(&listed);
+    win.foreign_activatable = false;
+    const App = struct {
+        seen: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            const list = f.foreignWindows() orelse return error.TestNoList;
+            if (list.len == 1) {
+                app.seen = true;
+                try testing.expect(!f.activateForeign(list[0].id));
+            }
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.seen);
+    try testing.expectEqual(null, win.foreign_activated);
+}
+
+test "#810: without a window list, foreignWindows is null and nothing is watched" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const App = struct {
+        nulls: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.foreignWindows() == null) app.nulls += 1;
+            try testing.expect(!f.activateForeign(@fromBackingInt(@intCast(1))));
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.nulls > 0);
+    try testing.expectEqual(0, win.foreign_watched);
 }
 
 test "without a desktop, notifying says there's no portal" {

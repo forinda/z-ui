@@ -203,3 +203,29 @@ test "edges have xdg_toplevel's resize_edge values" {
     try std.testing.expectEqual(10, @as(u4, @bitCast(Edges{ .bottom = true, .right = true })));
     try std.testing.expect(!Edges.none.any());
 }
+
+/// Another client's window, as the compositor lists it
+/// (ext-foreign-toplevel-list-v1, or wlr-foreign-toplevel-management-
+/// unstable-v1 where offered): what a dock or a task bar shows. The
+/// app's own windows are listed too (no protocol ties a listed window
+/// to ours: filter by the app id).
+pub const ForeignWindow = struct {
+    /// zui's number for it, never reused while the app runs (the
+    /// compositor's object ids are).
+    pub const Id = enum(u32) { _ };
+    /// What wlr-foreign-toplevel-management says; all false from
+    /// ext-foreign-toplevel-list.
+    pub const Flags = packed struct(u4) { activated: bool = false, maximized: bool = false, minimized: bool = false, fullscreen: bool = false };
+    id: Id,
+    /// UTF-8, at most `max_title` bytes (cut at a character); "" when the
+    /// compositor sent none, or text that isn't UTF-8.
+    title: []const u8 = "",
+    /// UTF-8, at most `max_app_id` bytes; "" likewise.
+    app_id: []const u8 = "",
+    state: Flags = .{},
+
+    pub const max_title = 256;
+    pub const max_app_id = 128;
+    /// The most windows listed; more are let go, logged once.
+    pub const max_listed = 256;
+};

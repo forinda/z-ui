@@ -50,6 +50,8 @@ const data_device = @import("clipboard.zig");
 const formats = @import("../formats.zig");
 const Clipboard = data_device.Clipboard;
 const TextInput = @import("text_input.zig").TextInput;
+const Foreign = @import("foreign.zig").Foreign;
+const ForeignWindow = @import("../frame.zig").ForeignWindow;
 const event = @import("../event.zig");
 const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
@@ -348,6 +350,13 @@ clipboard: Clipboard,
 primary: Clipboard,
 /// Input methods (`setTextInput`; text and preedit events).
 text_input: TextInput = .{},
+/// Other clients' windows (`watchForeign`, foreign.zig); the first
+/// window's.
+foreign: Foreign = .{},
+/// The window-list globals, kept unbound until a frame asks
+/// (`watchForeign`): wlr's manager, else ext's list.
+foreign_manager: ?Global = null,
+foreign_list: ?Global = null,
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
@@ -709,6 +718,9 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     if (globals.activation) |g| w.activation = try w.bind(g, "xdg_activation_v1", 1);
     if (globals.exporter) |g| w.exporter = try w.bind(g, "zxdg_exporter_v2", 1);
     if (globals.wm_dialog) |g| w.wm_dialog = try w.bind(g, "xdg_wm_dialog_v1", 1);
+    // Not bound until a frame asks: the list sends every window's title.
+    w.foreign_manager = globals.foreign_manager;
+    w.foreign_list = globals.foreign_list;
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
@@ -942,6 +954,7 @@ pub fn close(w: *Window) void {
     w.clipboard.deinit(c);
     w.primary.deinit(c);
     w.text_input.deinit(c, w.keys.gpa);
+    w.foreign.deinit(w.keys.gpa);
     if (w.cursor_device != 0) c.request(w.cursor_device, op.cursor_shape_device_destroy, .{}) catch {};
     if (w.cursor_buffer != 0) c.request(w.cursor_buffer, op.buffer_destroy, .{}) catch {};
     if (w.cursor_surface != 0) c.request(w.cursor_surface, op.surface_destroy, .{}) catch {};
@@ -1270,6 +1283,51 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 pub fn activate(w: *Window, token: []const u8) Error!void {
     if (w.activation == 0) return;
     try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
+}
+
+/// Whether the compositor lists other clients' windows (#810): wlr's
+/// foreign toplevel manager or ext's list. GNOME offers neither.
+pub fn canListForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign_manager != null or first.foreign_list != null;
+}
+
+/// Whether listed windows can be focused (`activateForeign`): wlr's
+/// manager and a seat.
+pub fn canActivateForeign(w: *const Window) bool {
+    const first = w.root();
+    return first.foreign_manager != null and first.seat != 0;
+}
+
+/// Starts the window list (#810): binds wlr's manager where offered,
+/// else ext's list; again, nothing. No roundtrip: windows come as the
+/// compositor sends them (`foreignChanges`).
+// ponytail: once watched, the list isn't stopped when frames stop asking.
+pub fn watchForeign(w: *Window) Error!void {
+    const first = w.root();
+    if (first.foreign.kind != .none) return;
+    if (first.foreign_manager) |g| {
+        first.foreign.watch(.wlr, try first.bind(g, "zwlr_foreign_toplevel_manager_v1", 3));
+    } else if (first.foreign_list) |g| {
+        first.foreign.watch(.ext, try first.bind(g, "ext_foreign_toplevel_list_v1", 1));
+    }
+}
+
+/// The windows the compositor lists (`watchForeign`), in `arena`.
+pub fn foreignWindows(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const ForeignWindow {
+    return w.root().foreign.list(arena);
+}
+
+/// Counts changes to the window list: a frame shows each.
+pub fn foreignChanges(w: *const Window) u32 {
+    return w.root().foreign.changes;
+}
+
+/// Asks the compositor to focus listed window `id` (wlr's activate, with
+/// our seat): false when it can't (ext's list only, no seat, not listed).
+pub fn activateForeign(w: *Window, id: ForeignWindow.Id) Error!bool {
+    const first = w.root();
+    return first.foreign.activate(w.link(), id, first.seat);
 }
 
 /// Asks the compositor to bring this window to the front (#564): a
@@ -2335,6 +2393,8 @@ const Globals = struct {
     activation: ?Global = null,
     exporter: ?Global = null,
     wm_dialog: ?Global = null,
+    foreign_list: ?Global = null,
+    foreign_manager: ?Global = null,
 };
 
 const Global = struct { name: u32, version: u32 };
@@ -2395,6 +2455,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "xdg_activation_v1")) globals.activation = g;
         if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) globals.exporter = g;
         if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) globals.wm_dialog = g;
+        if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) globals.foreign_list = g;
+        if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) globals.foreign_manager = g;
     } else if (obj == w.sync_callback and opcode == op.callback_done) {
         w.sync_callback = 0;
     } else if (obj == w.wm_base and opcode == op.wm_base_ping) {
@@ -2406,6 +2468,8 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         // a clipboard object's event: handled
     } else if (try w.primary.handle(w.link(), obj, opcode, &r, &w.focusWindow().events, 1, now())) {
         // the primary selection's: handled
+    } else if (try w.root().foreign.handle(w.link(), w.keys.gpa, obj, opcode, &r)) {
+        // a window listed, changed or gone (foreign.zig)
     } else if (try w.text_input.handle(w.link(), w.keys.gpa, obj, opcode, &r, &w.focusWindow().events)) {
         // the input method's: handled
     } else if (obj == w.seat and opcode == op.seat_capabilities) {
@@ -2939,6 +3003,12 @@ const Fake = struct {
     exports: u32 = 0,
     /// The handle sent instead of "fake-handle-N".
     handle_text: ?[]const u8 = null,
+    /// Advertise ext_foreign_toplevel_list_v1 and
+    /// zwlr_foreign_toplevel_manager_v1 (v3); the ids the client bound.
+    foreign_list: bool = false,
+    foreign_manager: bool = false,
+    foreign_list_id: u32 = 0,
+    foreign_manager_id: u32 = 0,
     /// Advertise xdg_wm_dialog_v1.
     wm_dialog: bool = false,
     wm_dialog_id: u32 = 0,
@@ -3104,6 +3174,8 @@ const Fake = struct {
                 if (f.activation) try f.server.request(registry, 0, .{ @as(u32, 12), "xdg_activation_v1", 1 });
                 if (f.exporter) try f.server.request(registry, 0, .{ @as(u32, 14), "zxdg_exporter_v2", 1 });
                 if (f.wm_dialog) try f.server.request(registry, 0, .{ @as(u32, 15), "xdg_wm_dialog_v1", 1 });
+                if (f.foreign_list) try f.server.request(registry, 0, .{ @as(u32, 18), "ext_foreign_toplevel_list_v1", 1 });
+                if (f.foreign_manager) try f.server.request(registry, 0, .{ @as(u32, 19), "zwlr_foreign_toplevel_manager_v1", 3 });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
@@ -3129,6 +3201,8 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "xdg_activation_v1")) f.activation_id = id;
                 if (std.mem.eql(u8, interface, "zxdg_exporter_v2")) f.exporter_id = id;
                 if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) f.wm_dialog_id = id;
+                if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) @atomicStore(u32, &f.foreign_list_id, id, .release);
+                if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) @atomicStore(u32, &f.foreign_manager_id, id, .release);
                 if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) f.tablet_manager = id;
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
@@ -6290,6 +6364,232 @@ fn waitPlaced(w: *Window, key: u64) !Place {
         _ = try w.wait(20);
     }
     return error.TestNotPlaced;
+}
+
+/// Test helper: the window list watched, and the id the fake saw it
+/// bound with (`id`: the fake's field).
+fn watchedForeign(w: *Window, id: *const u32) !u32 {
+    try w.watchForeign();
+    var tries: usize = 0;
+    while (@atomicLoad(u32, id, .acquire) == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try testing.expect(id.* != 0);
+    return id.*;
+}
+
+/// Test helper: the windows listed now, in `arena`.
+fn listed(w: *Window, arena: std.mem.Allocator) ![]const ForeignWindow {
+    try settle(w);
+    return w.foreignWindows(arena);
+}
+
+test "#810: without a window list, nothing is bound and nothing can be focused" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!w.canListForeign());
+    try w.watchForeign();
+    try testing.expectEqual(.none, w.foreign.kind);
+    try testing.expect(!try w.activateForeign(@fromBackingInt(@intCast(1))));
+    w.close();
+    f.join();
+}
+
+test "#810: ext's list: a window listed at its done, changed at the next, gone at closed (destroyed)" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try settle(&w);
+    try testing.expect(w.canListForeign());
+    try testing.expect(!w.canActivateForeign());
+    try testing.expectEqual(0, f.foreign_list_id); // not bound until asked
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try watchedForeign(&w, &f.foreign_list_id);
+    const h: u32 = 0xff000010;
+    try f.server.request(list, 0, .{h}); // toplevel
+    try f.server.request(h, 2, .{"Editor"}); // title
+    try f.server.request(h, 3, .{"org.example.Edit"}); // app_id
+    try f.server.request(h, 4, .{"abc"}); // identifier
+    try testing.expectEqual(0, (try listed(&w, arena.allocator())).len); // no done yet
+    const before = w.foreignChanges();
+    try f.server.request(h, 1, .{}); // done
+    var got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("Editor", got[0].title);
+    try testing.expectEqualStrings("org.example.Edit", got[0].app_id);
+    try testing.expect(w.foreignChanges() != before);
+    try f.server.request(h, 2, .{"Editor — notes"});
+    try testing.expectEqualStrings("Editor", (try listed(&w, arena.allocator()))[0].title);
+    try f.server.request(h, 1, .{});
+    got = try listed(&w, arena.allocator());
+    try testing.expectEqualStrings("Editor — notes", got[0].title);
+    try testing.expect(!try w.activateForeign(got[0].id)); // ext: no activation
+    try f.server.request(h, 0, .{}); // closed
+    try testing.expectEqual(0, (try listed(&w, arena.allocator())).len);
+    try testing.expect(f.find(0, h, 0) != null); // destroy
+    // finished: the list destroyed, a second watch binds nothing.
+    try f.server.request(list, 1, .{});
+    try settle(&w);
+    const destroyed = f.find(0, list, 1) orelse return error.TestExpectedDestroy;
+    try f.server.request(list, 1, .{}); // again: nothing more sent
+    try settle(&w);
+    try testing.expectEqual(null, f.find(destroyed + 1, list, 1));
+    try w.watchForeign();
+    try testing.expectEqual(list, w.foreign.id);
+    w.close();
+    f.join();
+}
+
+test "#810: wlr's manager preferred: state, two windows' events interleaved, activation with the seat" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_list = true, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try settle(&w);
+    try testing.expect(w.canActivateForeign());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    try testing.expectEqual(0, f.foreign_list_id); // ext's not bound too
+    const a: u32 = 0xff000020;
+    const b: u32 = 0xff000021;
+    try f.server.request(manager, 0, .{a});
+    try f.server.request(manager, 0, .{b});
+    try f.server.request(a, 0, .{"A"});
+    try f.server.request(b, 0, .{"B"});
+    const st = [_]u32{ 2, 1, 99 };
+    try f.server.request(a, 4, .{Connection.Array{ .bytes = std.mem.sliceAsBytes(&st) }}); // state
+    try f.server.request(a, 5, .{}); // a's done only
+    var got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("A", got[0].title);
+    try testing.expectEqual(ForeignWindow.Flags{ .activated = true, .minimized = true }, got[0].state);
+    try f.server.request(b, 5, .{});
+    got = try listed(&w, arena.allocator());
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqualStrings("B", got[1].title);
+    try testing.expect(try w.activateForeign(got[1].id));
+    try settle(&w);
+    const i = f.find(0, b, 4) orelse return error.TestExpectedActivate;
+    var rd = try f.logged(i, b, 4);
+    try testing.expectEqual(f.seat, try rd.uint());
+    // Closed: no longer focusable; finished: nothing sent (the
+    // compositor destroys the manager).
+    try f.server.request(b, 6, .{});
+    try settle(&w);
+    try testing.expect(!try w.activateForeign(got[1].id));
+    const n = f.log_len;
+    try f.server.request(manager, 1, .{});
+    try settle(&w);
+    try testing.expectEqual(null, f.find(n, manager, 0));
+    try testing.expectEqual(null, f.find(n, manager, 1));
+    w.close();
+    f.join();
+}
+
+test "#810: hostile strings and arrays: cut on a character, not UTF-8 empty, a ragged state array's tail ignored; unknown handles ignored" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    const h: u32 = 0xff000030;
+    try f.server.request(0xff0000ff, 5, .{}); // a done for no handle
+    try f.server.request(manager, 0, .{@as(u32, 0)}); // not the compositor's ids
+    try f.server.request(manager, 0, .{w.surface});
+    try f.server.request(manager, 0, .{h});
+    try f.server.request(manager, 0, .{h}); // twice
+    var long: [ForeignWindow.max_title + 1]u8 = @splat('a');
+    long[ForeignWindow.max_title - 1] = 0xc3; // é split by the cut
+    long[ForeignWindow.max_title] = 0xa9;
+    try f.server.request(h, 0, .{@as([]const u8, &long)});
+    try f.server.request(h, 1, .{"bad\xff"});
+    const ragged = [_]u8{ 3, 0, 0, 0, 2, 0 };
+    try f.server.request(h, 4, .{Connection.Array{ .bytes = &ragged }});
+    try f.server.request(h, 5, .{});
+    const got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(1, w.foreign.entries.items.len);
+    try testing.expectEqual(.wl_surface, w.link().objects.get(w.surface).?);
+    try testing.expectEqual(ForeignWindow.max_title - 1, got[0].title.len);
+    try testing.expectEqualStrings("", got[0].app_id);
+    try testing.expectEqual(ForeignWindow.Flags{ .fullscreen = true }, got[0].state);
+    w.close();
+    f.join();
+}
+
+test "#810: past max_listed, and closed before its first done: never listed, destroyed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try watchedForeign(&w, &f.foreign_list_id);
+    const early: u32 = 0xff000040;
+    try f.server.request(list, 0, .{early});
+    try f.server.request(early, 0, .{}); // closed, never done
+    for (0..ForeignWindow.max_listed + 1) |k| {
+        const h: u32 = 0xff001000 + @as(u32, @intCast(k));
+        try f.server.request(list, 0, .{h});
+        try f.server.request(h, 1, .{});
+        // Read as they come: a socket holds a few hundred small messages.
+        if (k % 32 == 31) try settle(&w);
+    }
+    try testing.expectEqual(ForeignWindow.max_listed, (try listed(&w, arena.allocator())).len);
+    try testing.expect(f.find(0, early, 0) != null);
+    const dropped: u32 = 0xff001000 + ForeignWindow.max_listed;
+    try testing.expect(f.find(0, dropped, 0) != null);
+    // Its events afterwards change nothing.
+    try f.server.request(dropped, 2, .{"late"});
+    try f.server.request(dropped, 1, .{});
+    try testing.expectEqual(ForeignWindow.max_listed, (try listed(&w, arena.allocator())).len);
+    w.close();
+    f.join();
+}
+
+test "#810: wlr's manager without a seat: windows listed, none focusable" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_manager = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expect(!w.canActivateForeign());
+    const manager = try watchedForeign(&w, &f.foreign_manager_id);
+    try f.server.request(manager, 0, .{@as(u32, 0xff000060)});
+    try f.server.request(@as(u32, 0xff000060), 5, .{});
+    const got = try listed(&w, arena.allocator());
+    try testing.expectEqual(1, got.len);
+    const n = f.log_len;
+    try testing.expect(!try w.activateForeign(got[0].id));
+    try settle(&w);
+    try testing.expectEqual(null, f.find(n, 0xff000060, 4));
+    w.close();
+    f.join();
+}
+
+test "#810: another window of the app sees the first's list" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .foreign_list = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const o = try w.openWindow("second", 30, 20);
+    const list = try watchedForeign(o, &f.foreign_list_id);
+    try f.server.request(list, 0, .{@as(u32, 0xff000050)});
+    try f.server.request(@as(u32, 0xff000050), 1, .{});
+    try settle(&w);
+    try testing.expectEqual(1, (try o.foreignWindows(arena.allocator())).len);
+    try testing.expect(o.canListForeign());
+    o.close();
+    w.close();
+    f.join();
 }
 
 /// Waits until the fake compositor has handled every request sent.
