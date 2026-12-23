@@ -152,6 +152,8 @@ const Net = @import("../net/Net.zig");
 /// A request answered (`Frame.fetched`): its id and the response, or
 /// why none came.
 pub const Fetched = Net.Fetched;
+/// A streamed body's next bytes (`Frame.chunks`, `FetchRequest.stream`).
+pub const Chunk = Net.Chunk;
 /// What `Frame.fetch` asks.
 pub const FetchRequest = Net.Request;
 /// A download answered (`Frame.downloaded`): its id and where the file
@@ -1013,6 +1015,13 @@ pub const Frame = struct {
     /// each id once: a response of any status, or why none came; in the
     /// frame's arena.
     fetched: []const Fetched = &.{},
+    /// Streamed bodies' bytes (`FetchRequest.stream`) since the last
+    /// frame, oldest first, each stream's in order and at most its
+    /// `frame_bytes` (the rest in the next frames), its first chunk with
+    /// its status and headers; in the frame's arena. A stream's answer
+    /// comes in `fetched` in the frame of its last chunk or a later one,
+    /// with an empty body.
+    chunks: []const Chunk = &.{},
     /// Downloads (`download`) answered since the last frame, oldest
     /// first, each id once; in the frame's arena.
     downloaded: []const Downloaded = &.{},
@@ -1400,7 +1409,9 @@ pub const Frame = struct {
     /// bad response). Timeouts (on the frame clock) and size limits are
     /// on by default (`Request.timeouts`, `Request.limits`). Refused at
     /// once (nothing sent) as `zui.net.FetchError` says. `Ui.gpa` must be
-    /// thread-safe: requests allocate from other threads.
+    /// thread-safe: requests allocate from other threads. With
+    /// `request.stream` the body comes as it arrives, in frames'
+    /// `chunks`: a chat's reply, an AI completion, a feed.
     pub fn fetch(f: *Frame, request: FetchRequest) Net.FetchError!u32 {
         const n = f.net orelse return error.NoIo;
         return n.fetch(request, f.time_ms);
@@ -2585,7 +2596,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
     return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.secrets.len > 0 or
-        f.fetched.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
+        f.fetched.len > 0 or f.chunks.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
 /// Whether `events` hold input widgets act on (presses, keys, text,
@@ -4081,6 +4092,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // nothing: they live one frame, not until the next input.
     if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
     // Requests answered too.
+    // Chunks first: a stream's answer waits for its last one.
+    const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
     const downloading = try ui.net.progress(arena);
@@ -4178,6 +4191,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .secrets = secret_answers,
         .desktop = if (ui.desktop) |*d| d else null,
         .fetched = fetched,
+        .chunks = chunks,
         .downloaded = downloaded,
         .downloading = downloading,
         .net = &ui.net,
@@ -5983,6 +5997,64 @@ test "a request from a frame: the next frame hears its answer, body in its arena
     try ui.run(testing.io, &win, &app, App.build);
     try testing.expectEqual(app.id, app.heard_id);
     try testing.expectEqualStrings("hello", app.heard.items);
+}
+
+test "a streamed request from a frame: its bytes in the next frames' chunks, a frame's worth each, then its answer" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const App = struct {
+        server: *TestServer,
+        ui: *Ui,
+        frames: usize = 0,
+        id: u32 = 0,
+        heard: std.ArrayList(u8) = .empty,
+        status: u16 = 0,
+        /// Frames that heard bytes, and the one that heard the answer.
+        chunk_frames: usize = 0,
+        answered_after: ?usize = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.chunks) |c| {
+                try testing.expectEqual(app.id, c.id);
+                try testing.expect(app.answered_after == null);
+                if (c.head) |h| app.status = h.status;
+                try testing.expect(c.data.len <= 2);
+                try app.heard.appendSlice(testing.allocator, c.data);
+            }
+            if (f.chunks.len > 0) app.chunk_frames += 1;
+            for (f.fetched) |got| {
+                try testing.expectEqualStrings("", (try got.result).body);
+                app.answered_after = app.chunk_frames;
+            }
+            if (app.frames != 1) return;
+            var buf: [64]u8 = undefined;
+            app.id = try f.fetch(.{ .url = app.server.url(&buf, "/"), .stream = .{ .frame_bytes = 2 } });
+            const c = try app.server.accept();
+            defer TestServer.done(c);
+            _ = try c.readRequest();
+            try c.send("HTTP/1.1 201 Created\r\nContent-Length: 5\r\n\r\nhello");
+            var tries: usize = 0;
+            while (app.ui.net.busy()) : (tries += 1) {
+                if (tries > 5000) return error.TestTimedOut;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server, .ui = &ui };
+    defer app.heard.deinit(testing.allocator);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expectEqualStrings("hello", app.heard.items);
+    try testing.expectEqual(201, app.status);
+    try testing.expectEqual(3, app.chunk_frames);
+    try testing.expectEqual(3, app.answered_after.?);
 }
 
 test "a request to a server that never answers times out on the headless clock" {
