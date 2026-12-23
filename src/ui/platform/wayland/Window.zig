@@ -1039,7 +1039,8 @@ pub fn openLockSurface(self: *Window) Error!?*Window {
 }
 
 fn hasLockSurface(w: *const Window, out: u32) bool {
-    for (w.others.items) |o| if (o.lock_surface != 0 and o.lock_output == out and !o.gone) return true;
+    // An ended one too, until it's destroyed: never two on an output.
+    for (w.others.items) |o| if (o.lock_surface != 0 and o.lock_output == out) return true;
     return false;
 }
 
@@ -1168,6 +1169,7 @@ pub fn close(w: *Window) void {
     // (ext-session-lock-v1's unlock_and_destroy): a sync answered says
     // so. First, while every window is whole: events are read meanwhile.
     // Bounded: a compositor that never answers doesn't hold us.
+    if (w.lock_withdrawn) w.answerWithdrawn();
     if (w.unlock_unsynced) w.syncBeforeExit();
     // Every popup first, the newest first (a submenu before its menu,
     // a toplevel's before it): closing one takes it out of `others`.
@@ -2434,7 +2436,8 @@ fn noteSize(w: *Window) void {
 /// of the last `present` has fired. Drawing earlier wastes work on frames
 /// nobody sees.
 pub fn canDraw(w: *const Window) bool {
-    return w.frame_callback == 0 and !w.gone;
+    // A lock surface draws nothing before its first configure is acked.
+    return w.frame_callback == 0 and !w.gone and (w.lock_surface == 0 or w.configured);
 }
 
 /// Waits up to `timeout_ms` (null = forever) for compositor events and
@@ -2663,6 +2666,17 @@ fn syncBeforeExit(w: *Window) void {
 }
 
 const exit_sync_ms = 500;
+
+/// A lock withdrawn and not yet answered when the app goes: waits
+/// `exit_sync_ms` at most for its `locked` (unlocked then) or `finished`,
+/// so an app that unlocked and quit doesn't leave the session locked.
+fn answerWithdrawn(w: *Window) void {
+    var tries: usize = 0;
+    while (w.session_lock != 0 and tries < exit_sync_ms / 10) : (tries += 1) {
+        _ = w.wait(10) catch return;
+        while (w.nextEvent()) |_| {}
+    }
+}
 
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
@@ -6950,7 +6964,9 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     const b = (try w.openLockSurface()).?;
     try testing.expectEqual(null, try w.openLockSurface()); // one an output
     try testing.expect(!a.configured); // not waited for
+    try testing.expect(!a.canDraw()); // nothing committed before its configure
     try settle(&w);
+    try testing.expect(a.canDraw());
     try testing.expect(a.lock_output != b.lock_output);
     try testing.expect(a.lock_output == f.output_id or a.lock_output == f.output2_id);
     try testing.expect(b.lock_output == f.output_id or b.lock_output == f.output2_id);
@@ -7074,6 +7090,19 @@ test "#808: withdrawn before locked: its locked answered with unlock_and_destroy
     b.close();
     w.close();
     f.join();
+}
+
+test "#808: withdrawn and the app gone before the answer: the locked that comes is still answered" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    const asked = w.session_lock;
+    try w.unlock();
+    w.close();
+    f.join();
+    try testing.expect(f.find(0, asked, 2) != null);
 }
 
 test "#808: withdrawn, then asked again before the answer: the lock is kept" {

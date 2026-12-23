@@ -3924,6 +3924,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     }
     // A headless window's time ran out: no more input will come, so
     // its close is final, not one the app is asked about.
+    // A lock surface ended (only those close): final, not the app's to
+    // confirm.
+    if (closing and lock_window) return true;
     const ended = closing and @hasField(W, "ended") and window.ended;
     ui.close_asked = closing and !ended;
     if (closing and (!ui.confirm_close or ended or !window.canDraw())) {
@@ -9110,6 +9113,7 @@ test "#808: where the session can't be locked, or the compositor ends the lock, 
     try ui.run(std.testing.io, &w, &app, LockApp.build);
     try testing.expectEqual(.locked, app.state);
     try testing.expectEqual(1, app.lock_len);
+    ui.confirm_close = true; // an ended lock surface closes all the same
     w.finishLock();
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, LockApp.build);
