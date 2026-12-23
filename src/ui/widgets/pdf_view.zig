@@ -892,14 +892,19 @@ fn findIn(f: *Ui.Frame, view: *PdfView, opts: Options, rect: Rect, s: *Scroll, z
         count.total += c.*.?;
     }
     count.total = @min(count.total, max_matches);
+    // A step finding nothing while pages are still read waits for them,
+    // and those after it; once all are in, nothing is nothing.
+    var stepped: usize = 0;
     for (view.steps[0..view.steps_len]) |dir| {
         const start: PdfView.Match = view.current_match orelse .{ .page = current(view, s.y + rect.h / 2, z, gap), .at = 0 };
         if (stepFrom(view, opts, start, dir, view.current_match != null)) |m| {
             view.current_match = m;
             view.reveal = true;
-        }
+        } else if (count.searching) break;
+        stepped += 1;
     }
-    view.steps_len = 0;
+    std.mem.copyForwards(PdfView.Direction, view.steps[0..], view.steps[stepped..view.steps_len]);
+    view.steps_len -= stepped;
     // Into view: its line a third of the way down; its page's top till
     // that page is read, then its line.
     if (view.reveal) if (view.current_match) |m| {
@@ -1475,6 +1480,28 @@ test "#905 review: a step starts at the page in view, its text taken from the pa
     x.view.step(.next);
     try x.frame();
     try testing.expect(x.view.current_match.?.page >= 4);
+}
+
+test "#920 review: a step before the page with the match is read waits for it, not dropped" {
+    var a: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer a.deinit();
+    var objects: std.ArrayList([]const u8) = .empty;
+    try objects.append(a.allocator(), "<< /Type /Catalog /Pages 2 0 R >>");
+    try objects.append(a.allocator(), "<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] /Count 6 /MediaBox [0 0 200 100] /Resources << /Font << /F1 3 0 R >> >> >>");
+    try objects.append(a.allocator(), "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (0..5) |_| try objects.append(a.allocator(), "<< /Type /Page /Parent 2 0 R /Contents 10 0 R >>");
+    try objects.append(a.allocator(), "<< /Type /Page /Parent 2 0 R /Contents 11 0 R >>");
+    try objects.append(a.allocator(), "<< /Length 38 >>\nstream\nBT /F1 10 Tf 20 50 Td (hello) Tj ET\nendstream");
+    try objects.append(a.allocator(), "<< /Length 38 >>\nstream\nBT /F1 10 Tf 20 50 Td (world) Tj ET\nendstream");
+    var x: Fixture = undefined;
+    try x.initWith(try test_pdf.build(testing.allocator, .{ .objects = objects.items }));
+    defer x.deinit();
+    x.opts.find = "world";
+    x.view.step(.next);
+    try x.frame();
+    try testing.expect(x.last.count.searching); // the last pages not in yet
+    try x.frame();
+    try testing.expectEqual(5, x.view.current_match.?.page);
 }
 
 test "#905: a match across two spans is marked on its glyphs, on both; the current one stronger" {
