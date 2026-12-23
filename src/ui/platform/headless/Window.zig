@@ -399,7 +399,7 @@ pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupport
     const first = w.root();
     if (!first.layer_shell) return error.Unsupported;
     try opts.check();
-    const o = try w.openWindow(opts.title, if (opts.width > 0) opts.width else first.width, if (opts.height > 0) opts.height else first.height);
+    const o = try w.openWindow(opts.title, if (opts.width > 0) opts.width else first.logicalSide(first.width), if (opts.height > 0) opts.height else first.logicalSide(first.height));
     var l = opts;
     l.title = "";
     l.namespace = o.layer_namespace[0..keep(&o.layer_namespace, opts.namespace)];
@@ -463,7 +463,7 @@ pub fn openLockSurface(self: *Window) Error!?*Window {
     var n: usize = 0;
     for (w.others.items) |o| n += @intFromBool(o.lock_surface and !o.gone);
     if (n >= w.lock_outputs) return null;
-    const o = try w.openWindow("", w.width, w.height);
+    const o = try w.openWindow("", w.logicalSide(w.width), w.logicalSide(w.height));
     o.lock_surface = true;
     o.offers_decorations = true;
     o.activated = false;
@@ -718,6 +718,11 @@ fn toRestoreSize(w: *Window) Error!void {
     try w.resize(pixelSide(w.restore_width, w.scale), pixelSide(w.restore_height, w.scale), w.scale);
     // Not the size rounded through pixels and the limits: the app's.
     w.restore_width, w.restore_height = saved;
+}
+
+/// A side in pixels as logical px, at this window's scale.
+fn logicalSide(w: *const Window, pixels: i32) i32 {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(pixels)) / w.scale));
 }
 
 fn pixelSide(logical: i32, scale: f32) i32 {
@@ -1005,6 +1010,21 @@ test "resizing clears the pixels and says so; sizes are clamped" {
     for (f.pixels) |p| try testing.expectEqual(0, p);
     try w.resize(3, 2, std.math.nan(f32)); // NaN scale: 1
     try testing.expectEqual(1, w.reported_size.scale);
+}
+
+test "#807/#808: a stretched layer surface and a lock surface are the first window's size at its scale, not twice it" {
+    var w: Window = try .open(testing.allocator, 400, 300, 2);
+    defer w.close();
+    try testing.expectEqual(400, w.width);
+    const l = try w.openLayer(.{ .anchor = .{ .left = true, .right = true, .top = true, .bottom = true } });
+    defer l.close();
+    try testing.expectEqual(400, l.width);
+    try testing.expectEqual(300, l.height);
+    try w.lock();
+    const k = (try w.openLockSurface()).?;
+    defer k.close();
+    try testing.expectEqual(400, k.width);
+    try testing.expectEqual(300, k.height);
 }
 
 test "a window opened from another: its own size, title and events, on the first one's clock" {

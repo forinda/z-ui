@@ -2170,6 +2170,8 @@ fn seatKeyboard(w: *Window, has: bool) Error!void {
         w.keyboard = 0;
         w.flushKeyboardLeave();
         if (w.keyboard_focus) w.keys.leave(&w.focusWindow().events);
+        // A layer or lock surface is active only while it has the keys.
+        if (w.keyboard_focus and (w.focusWindow().layer_surface != 0 or w.focusWindow().lock_surface != 0)) w.focusWindow().activated = false;
         w.keyboard_focus = false;
         w.keyboard_on = null;
     }
@@ -2908,6 +2910,7 @@ fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void 
         try w.link().request(w.layer_surface, op.layer_surface_ack_configure, .{serial});
         w.configure_uncommitted = true;
         w.configured = true;
+        w.noteSize(); // the first resize event, now that it's configured
     } else if (obj == w.layer_surface and obj != 0 and opcode == op.layer_surface_closed) {
         // Ended by the compositor (its output gone): nothing more on it.
         w.endSurface();
@@ -2918,10 +2921,10 @@ fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void 
         w.pending_height = @intCast(std.math.clamp(try r.uint(), 1, max_pixels));
         w.width = w.pending_width;
         w.height = w.pending_height;
-        w.noteSize();
         try w.link().request(w.lock_surface, op.lock_surface_ack_configure, .{serial});
         w.configure_uncommitted = true;
         w.configured = true;
+        w.noteSize();
     } else if (obj == w.decoration and obj != 0 and opcode == op.decoration_configure) {
         // Applied with the xdg_surface.configure that follows.
         w.pending_decorations = if (try r.uint() == op.decoration_server_side) .server else .client;
@@ -6802,6 +6805,7 @@ test "#807: a panel: its role asked as it is, before its commit; its configure a
         .namespace = "panel",
     });
     try settle(&w); // the ack, sent as its configure was handled
+    try testing.expectEqual(1280, o.reported_size.width); // its size told
     try testing.expect(o.layer_surface != 0 and o.toplevel == 0);
     const at = f.find(0, f.layer_shell_id, 0) orelse return error.TestExpectedRole;
     var r = try f.logged(at, f.layer_shell_id, 0);
@@ -6978,6 +6982,8 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     try testing.expect(!a.canDraw()); // nothing committed before its configure
     try settle(&w);
     try testing.expect(a.canDraw());
+    try testing.expectEqual(1920, a.reported_size.width); // its size told, a resize event
+    try testing.expect(a.nextEvent().? == .resize);
     try testing.expect(a.lock_output != b.lock_output);
     try testing.expect(a.lock_output == f.output_id or a.lock_output == f.output2_id);
     try testing.expect(b.lock_output == f.output_id or b.lock_output == f.output2_id);
@@ -6994,6 +7000,10 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     try sendKeyboardEnter(&f, w.keyboard, a.surface);
     try settle(&w);
     try testing.expect(a.activated);
+    // The seat loses its keyboard: no longer active.
+    try f.server.request(w.seat, 0, .{@as(u32, 1)}); // capabilities: pointer only
+    try settle(&w);
+    try testing.expect(!a.activated);
     while (a.nextEvent()) |_| {}
     try w.unlock();
     try testing.expectEqual(.none, w.lockState());

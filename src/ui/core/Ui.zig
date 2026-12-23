@@ -631,6 +631,8 @@ pub const Windows = struct {
     /// done on `run`'s next turn; where the lock is as of that turn.
     lock_ask: ?bool = null,
     lock_state: platform_frame.LockState = .none,
+    /// A frame asked for the window list (`Frame.foreignWindows`).
+    foreign_want: bool = false,
 
     /// Most windows open or asked for at once, besides the main one.
     pub const max = 16;
@@ -1303,6 +1305,9 @@ pub const Frame = struct {
     /// Out of memory: none listed this frame.
     pub fn foreignWindows(f: *Frame) ?[]const platform_frame.ForeignWindow {
         f.foreign_asked = true;
+        // Kept past this build: a frame built again without asking (one
+        // that took input is) still starts the list.
+        if (f.windows) |ws| ws.foreign_want = true;
         const window = f.foreign_window orelse return null;
         if (f.foreign_list == null) f.foreign_list = f.foreign_read(window, f.arena) catch &.{};
         return f.foreign_list;
@@ -2860,7 +2865,7 @@ fn actsOn(events: []const Event) bool {
 /// (`Frame.foreignWindows`), and focuses the listed window a frame
 /// asked for (`activate`).
 fn syncForeign(ui: *Ui, window: anytype, f: *const Frame, activate: ?platform_frame.ForeignWindow.Id) !void {
-    if (f.foreign_asked and !ui.foreign_asked) {
+    if ((f.foreign_asked or ui.windows.foreign_want) and !ui.foreign_asked) {
         ui.foreign_asked = true;
         if (window.canListForeign()) {
             try window.watchForeign();
@@ -3479,6 +3484,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 timeout = 0;
             };
             if (ui.windows.queued.items.len > 0 or (redo_main and window.canDraw())) timeout = 0;
+            // A lock or unlock asked: done next turn, whatever was drawn.
+            if (ui.windows.lock_ask != null) timeout = 0;
             if (ui.zone_reloaded) timeout = 0; // read in a frame: the next turn tells every window
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The soonest frame a window asked for on the wall clock.
@@ -3924,9 +3931,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     }
     // A headless window's time ran out: no more input will come, so
     // its close is final, not one the app is asked about.
-    // A lock surface ended (only those close): final, not the app's to
-    // confirm.
-    if (closing and lock_window) return true;
+    // A layer or lock surface the compositor (or the lock) ended can't
+    // draw again: its close is final, not the app's to confirm.
+    if (closing and (lock_window or window.gone)) return true;
     const ended = closing and @hasField(W, "ended") and window.ended;
     ui.close_asked = closing and !ended;
     if (closing and (!ui.confirm_close or ended or !window.canDraw())) {
@@ -7030,6 +7037,46 @@ test "#810: a frame asking for other apps' windows starts the list, sees it once
     try testing.expectEqual(@as(?platform_frame.ForeignWindow.Id, @fromBackingInt(@intCast(2))), win.foreign_activated);
 }
 
+test "#810: review: asked only by the frame that took input (built again without it), the list still starts" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.setForeign(&.{});
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            for (f.events) |e| if (e == .key) {
+                _ = f.foreignWindows();
+            };
+        }
+    };
+    var app: App = .{};
+    win.advance(1000);
+    win.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(1, win.foreign_watched);
+}
+
+test "#808: review: a lock asked by the frame that took input is done, though nothing more is drawn" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) return;
+            for (f.events) |e| if (e == .key) f.lockSession();
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    w.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expectEqual(.locked, w.lock_state);
+}
+
 test "#810: ext's list alone: windows listed, none focusable" {
     const Headless = @import("../platform/headless/Window.zig");
     var ui = Ui.init(testing.allocator);
@@ -9020,6 +9067,7 @@ test "#807: the compositor ending a layer surface closes that window alone" {
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
     try testing.expect(ui.windows.isOpen(osd));
+    ui.confirm_close = true; // ended by the compositor: closes all the same
     ui.platformWindow(Headless, osd).?.endLayer();
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoWindows.build);
