@@ -706,7 +706,8 @@ fn start(net: *Net, request: Request, save: ?Save, own: bool, now_ms: i64) Fetch
 pub const Listen = struct {
     /// An absolute `http` or `https` URL serving `text/event-stream`.
     url: []const u8,
-    /// Sent with every connection, as `Request.headers`; `Accept`,
+    /// Sent with every connection, as `Request.headers` (at most
+    /// `max_listen_headers`); `Accept`,
     /// `Cache-Control` and `Last-Event-ID` are zui's (`InvalidHeader`).
     headers: []const Header = &.{},
     /// Per connection: no total, an idle stream (no byte, not even a
@@ -725,6 +726,10 @@ pub const Listen = struct {
     /// How each connection's bytes are read (backpressure).
     stream: Stream = .{},
 };
+
+/// A listen's most headers: room for zui's `Accept`, `Cache-Control`
+/// and `Last-Event-ID` within `max_headers`.
+pub const max_listen_headers = max_headers - 3;
 
 /// The longest a listen waits before trying again.
 pub const max_backoff_ms = 60_000;
@@ -793,6 +798,8 @@ const Source = struct {
 // ponytail: reconnects by the reconnection time and backoff alone; no
 // jitter, no network-change hints.
 pub fn listen(net: *Net, opts: Listen, now_ms: i64) FetchError!u32 {
+    // Room beside zui's three in each connection's request.
+    if (opts.headers.len > max_listen_headers) return error.InvalidHeader;
     for (opts.headers) |h| for ([_][]const u8{ "accept", "cache-control", "last-event-id" }) |own|
         if (std.ascii.eqlIgnoreCase(h.name, own)) return error.InvalidHeader;
     try check(.{ .url = opts.url, .headers = opts.headers, .stream = opts.stream }, false);
@@ -826,14 +833,14 @@ pub fn listen(net: *Net, opts: Listen, now_ms: i64) FetchError!u32 {
 /// A source's connection: an own streamed GET, its last event ID sent.
 fn connect(net: *Net, s: *Source, now_ms: i64) FetchError!u32 {
     var headers: [max_headers + 3]Header = undefined;
-    const user = s.headers[0..@min(s.headers.len, max_headers - 3)];
+    const user = s.headers; // at most `max_listen_headers`
     @memcpy(headers[0..user.len], user);
     var n = user.len;
     headers[n] = .{ .name = "Accept", .value = "text/event-stream" };
     headers[n + 1] = .{ .name = "Cache-Control", .value = "no-store" };
     n += 2;
-    if (s.parser.last_id.items.len > 0) {
-        headers[n] = .{ .name = "Last-Event-ID", .value = s.parser.last_id.items };
+    if (s.parser.reconnect_id.items.len > 0) {
+        headers[n] = .{ .name = "Last-Event-ID", .value = s.parser.reconnect_id.items };
         n += 1;
     }
     return net.fetchOwn(.{
@@ -893,22 +900,35 @@ pub fn takeEvents(net: *Net, arena: std.mem.Allocator, now_ms: i64) error{OutOfM
         };
         // One chunk a call (at most `Stream.frame_bytes`): the rest for
         // the next frames (`answered` says they're there).
-        if (try net.takeOwnChunk(c.job, arena)) |chunk| {
+        if (try net.peekOwnChunk(c.job, arena)) |chunk| {
+            // Room for all that can come of it before any is taken: each
+            // event ends a line, and the head's open or closed.
+            var lines: usize = 0;
+            for (chunk.data) |b| lines += @intFromBool(b == '\n' or b == '\r');
+            try out.ensureUnusedCapacity(arena, lines + 1);
+            msgs.clearRetainingCapacity();
+            try msgs.ensureTotalCapacity(arena, lines);
+            // And for their text: what they're made of (this chunk and
+            // what the parser holds), at worst three bytes a byte (U+FFFD),
+            // and the type "message" each. Once taken, nothing can fail.
+            const held = s.parser.data.items.len + s.parser.event.items.len + s.parser.last_id.items.len;
+            const room = try arena.alloc(u8, 3 * (chunk.data.len + held) + 21 * lines);
+            var fixed: std.heap.FixedBufferAllocator = .init(room);
+            net.commitOwnChunk(c.job, chunk.data.len);
             if (chunk.head) |h| {
                 if (!isEventStream(h)) {
-                    try out.append(arena, .{ .id = s.id, .kind = .{ .closed = .{ .status = h.status, .err = if (h.status == 200) error.BadResponse else null } } });
+                    out.appendAssumeCapacity(.{ .id = s.id, .kind = .{ .closed = .{ .status = h.status, .err = if (h.status == 200) error.BadResponse else null } } });
                     net.cancel(c.job);
                     s.state = .{ .closing = c.job };
                     continue;
                 }
                 c.open = true;
                 s.parser.restart();
-                try out.append(arena, .{ .id = s.id, .kind = .open });
+                out.appendAssumeCapacity(.{ .id = s.id, .kind = .open });
             }
-            msgs.clearRetainingCapacity();
-            // Out of memory drops the event being read, never more.
-            s.parser.feed(net.gpa, chunk.data, arena, &msgs) catch {};
-            for (msgs.items) |m| try out.append(arena, .{ .id = s.id, .kind = .{ .message = m } });
+            // Out of memory for an event's text drops it, never more.
+            s.parser.feed(net.gpa, chunk.data, fixed.allocator(), &msgs) catch {};
+            for (msgs.items) |m| out.appendAssumeCapacity(.{ .id = s.id, .kind = .{ .message = m } });
             if (s.parser.retry_ms) |r| {
                 s.retry_ms = std.math.clamp(r, min_retry_ms, max_backoff_ms);
                 s.parser.retry_ms = null;
@@ -982,6 +1002,8 @@ pub fn cancel(net: *Net, id: u32) void {
         _ = net.waiting.swapRemove(i);
         j.outcome = error.Cancelled;
         net.done.appendAssumeCapacity(j); // room made by fetch
+        // No task left to wake the loop for its answer.
+        if (net.waker) |w| w.wake();
         return;
     };
 }
@@ -1021,14 +1043,23 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
     var w: usize = 0;
     while (w < net.waiting.items.len) {
         const j = net.waiting.items[w];
-        const due = j.due_ms orelse blk: {
+        const retry_at = j.due_ms orelse blk: {
             const at = now_ms + (j.hint_ms orelse backoff(j));
             j.due_ms = at;
             break :blk at;
         };
+        // The whole request's time runs across its tries.
+        const end: ?i64 = if (j.timeouts.total_ms) |t| j.started_ms + t else null;
+        const due = @min(retry_at, end orelse retry_at);
         if (now_ms < due) {
             next = @min(next orelse due, due);
             w += 1;
+            continue;
+        }
+        if (end != null and now_ms >= end.?) {
+            _ = net.waiting.swapRemove(w);
+            j.outcome = error.Timeout;
+            net.done.appendAssumeCapacity(j); // room made by fetch
             continue;
         }
         net.jobs.ensureUnusedCapacity(net.gpa, 1) catch {
@@ -1215,27 +1246,44 @@ pub fn takeChunks(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]cons
         j.head_sent = true;
         j.room.set(io);
     };
+    // A finished stream has no task left to wake the loop: its next
+    // chunk or its answer, the next turn's.
+    for (net.done.items) |j| if (j.stream != null and j.head_sent) {
+        if (net.waker) |w| w.wake();
+        break;
+    };
     return out;
 }
 
 /// Own stream `id`'s next bytes (`fetchOwn` with a stream), copied into
 /// `arena`, and its head the first time; null when nothing waits.
-fn takeOwnChunk(net: *Net, id: u32, arena: std.mem.Allocator) error{OutOfMemory}!?Chunk {
+/// Not taken until `commitOwnChunk`: what comes of it may still fail.
+fn peekOwnChunk(net: *Net, id: u32, arena: std.mem.Allocator) error{OutOfMemory}!?Chunk {
     const io = net.io orelse return null;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     const lists = [_][]const *Job{ net.done.items, net.jobs.items };
     for (lists) |list| for (list) |j| if (j.own and j.id == id and hasAnyChunk(j)) {
         const head: ?Response = if (j.head_sent) null else try responseOf(arena, j, "");
-        const len = chunkLen(j);
-        const out: Chunk = .{ .id = j.id, .head = head, .data = try arena.dupe(u8, j.pending[0..len]) };
+        // Only the frame's thread takes bytes: these stay first until then.
+        return .{ .id = j.id, .head = head, .data = try arena.dupe(u8, j.pending[0..chunkLen(j)]) };
+    };
+    return null;
+}
+
+/// Takes what `peekOwnChunk` gave of own stream `id`: `len` bytes and its head.
+fn commitOwnChunk(net: *Net, id: u32, len: usize) void {
+    const io = net.io orelse return;
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    const lists = [_][]const *Job{ net.done.items, net.jobs.items };
+    for (lists) |list| for (list) |j| if (j.own and j.id == id) {
         std.mem.copyForwards(u8, j.pending[0 .. j.unread - len], j.pending[len..j.unread]);
         j.unread -= len;
         j.head_sent = true;
         j.room.set(io);
-        return out;
+        return;
     };
-    return null;
 }
 
 /// How much of a stream's unread bytes a frame takes.
@@ -1473,7 +1521,7 @@ fn restart(net: *Net, job: *Job, now_ms: i64) void {
     job.progress.store(0, .release);
     job.seen = 0;
     job.seen_connected = false;
-    job.started_ms = now_ms;
+    // `started_ms` kept: the total runs from `fetch`.
     job.since_ms = now_ms;
     job.outcome = {};
     job.status = 0;
@@ -2554,6 +2602,42 @@ test "#805: a refused connection is tried again; a cancel while waiting answers 
     try testing.expectError(error.Cancelled, got.result);
     try testing.expect(!t.net.busy());
     try testing.expectEqual(null, t.net.poll(1_000_000));
+}
+
+test "#920 review: a cancel while waiting to try again wakes the loop for its answer" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    t.net.waker = &waker;
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    const id = try t.net.fetch(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 10 } }, 0);
+    try waitRetrying(&t.net, 1);
+    _ = waker.take(); // the refusal's
+    t.net.cancel(id);
+    try testing.expect(waker.take());
+    try testing.expectError(error.Cancelled, (try t.one()).result);
+}
+
+test "#920 review: the whole request's time runs across its tries: a wait past it answers Timeout" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    const id = try t.net.fetch(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 1000 }, .timeouts = .{ .total_ms = 100 } }, 0);
+    try waitRetrying(&t.net, 1);
+    try testing.expectEqual(100, t.net.poll(0).?); // the total's end, before the retry's
+    _ = t.net.poll(100);
+    const got = try t.one();
+    try testing.expectEqual(id, got.id);
+    try testing.expectError(error.Timeout, got.result);
 }
 
 test "#805: a request waiting to be tried again is cancelled by release, and freed by deinit" {
@@ -4179,6 +4263,32 @@ test "stream: reading pauses at unread_bytes, paused is never idle, and a frame 
     _ = try (try t.one()).result;
 }
 
+test "#920 review: a finished stream with more than a frame's bytes left wakes the loop for the next frame's" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    t.net.waker = &waker;
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = 8, .frame_bytes = 5 } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef");
+    for (0..5000) |_| {
+        t.net.mutex.lockUncancelable(testing.io);
+        const finished = t.net.done.items.len == 1;
+        t.net.mutex.unlock(testing.io);
+        if (finished) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    _ = waker.take(); // its finishing's
+    try testing.expectEqual(5, (try t.net.takeChunks(t.arena.allocator()))[0].data.len);
+    try testing.expect(waker.take());
+    try testing.expectEqual(1, (try t.net.takeChunks(t.arena.allocator()))[0].data.len);
+    _ = try (try t.one()).result;
+}
+
 test "stream: a cancel ends it, paused or not: no more chunks, answered cancelled" {
     var t: TestCase = try .init();
     defer t.deinit();
@@ -4346,6 +4456,35 @@ fn waitEvents(t: *TestCase, now: i64, n: usize) ![]const ServerEvent {
 
 const event_stream_head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n";
 
+test "#920 review: out of memory while a stream's bytes are taken leaves them to take again: its open and events come once" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.listen(.{ .url = t.url(&buf, "/events") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send(event_stream_head ++ "data: hi\n\ndata: there\n\n");
+    for (0..5000) |_| {
+        t.net.mutex.lockUncancelable(testing.io);
+        const in = t.net.jobs.items.len == 1 and t.net.jobs.items[0].unread >= 24;
+        t.net.mutex.unlock(testing.io);
+        if (in) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    var got: std.ArrayList(ServerEvent) = .empty;
+    var k: usize = 0;
+    while (got.items.len < 3 and k < 100) : (k += 1) {
+        var failing: std.testing.FailingAllocator = .init(t.arena.allocator(), .{ .fail_index = k });
+        const events = t.net.takeEvents(failing.allocator(), 10) catch continue;
+        try got.appendSlice(t.arena.allocator(), events);
+    }
+    try testing.expectEqual(3, got.items.len);
+    try testing.expect(got.items[0].kind == .open);
+    try testing.expectEqualStrings("hi", got.items[1].kind.message.data);
+    try testing.expectEqualStrings("there", got.items[2].kind.message.data);
+}
+
 test "listen: events as they come; the server closing reconnects after its retry, sending the last ID" {
     var t: TestCase = try .init();
     defer t.deinit();
@@ -4383,6 +4522,16 @@ test "listen: events as they come; the server closing reconnects after its retry
     try testing.expectEqualStrings("again", again[1].kind.message.data);
     try testing.expectEqualStrings("4", again[1].kind.message.id);
     try testing.expectEqualStrings("message", again[1].kind.message.event);
+}
+
+test "#920 review: a listen with more headers than a connection has room for beside zui's own is refused" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    var many: [max_headers - 2]Header = undefined;
+    for (&many) |*h| h.* = .{ .name = "X-A", .value = "b" };
+    try testing.expectError(error.InvalidHeader, t.net.listen(.{ .url = t.url(&buf, "/"), .headers = &many }, 0));
+    try testing.expectEqual(0, t.net.sources.items.len);
 }
 
 test "listen: a 204, a 500 or a 200 of another type closes it for good" {

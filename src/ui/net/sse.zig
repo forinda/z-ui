@@ -46,6 +46,9 @@ pub const Parser = struct {
     event: std.ArrayList(u8) = .empty,
     /// The last event ID buffer: kept across events and `restart`.
     last_id: std.ArrayList(u8) = .empty,
+    /// The last event ID string: the buffer as the last blank line found
+    /// it, what a reconnection sends (`Last-Event-ID`).
+    reconnect_id: std.ArrayList(u8) = .empty,
     /// A `retry` field's milliseconds, until the caller takes it.
     retry_ms: ?u32 = null,
     /// Events dropped for their size (or memory) since `init`.
@@ -68,12 +71,18 @@ pub const Parser = struct {
         p.data.deinit(gpa);
         p.event.deinit(gpa);
         p.last_id.deinit(gpa);
+        p.reconnect_id.deinit(gpa);
         p.* = undefined;
     }
 
     /// A new connection's stream: what was being read is forgotten, the
     /// last event ID kept (sent as `Last-Event-ID`).
     pub fn restart(p: *Parser) void {
+        // An ID whose event never ended isn't the stream's (the buffer
+        // has held every ID, so room for this one).
+        p.last_id.clearRetainingCapacity();
+        p.last_id.appendSliceAssumeCapacity(p.reconnect_id.items);
+        p.id_copy = null;
         p.line.clearRetainingCapacity();
         p.data.clearRetainingCapacity();
         p.event.clearRetainingCapacity();
@@ -155,12 +164,13 @@ pub const Parser = struct {
             // An ID with a NUL in it is ignored (it can't go in a header),
             // and one past `max_id` (every event carries it).
             if (std.mem.indexOfScalar(u8, value, 0) != null or value.len > max_id) return;
+            // Room first, for it and the reconnection's copy: without it
+            // the event goes and the last ID stays.
+            p.last_id.ensureTotalCapacity(gpa, value.len) catch return p.dropFor(error.OutOfMemory);
+            p.reconnect_id.ensureTotalCapacity(gpa, value.len) catch return p.dropFor(error.OutOfMemory);
             p.id_copy = null;
             p.last_id.clearRetainingCapacity();
-            p.last_id.appendSlice(gpa, value) catch {
-                p.last_id.clearRetainingCapacity();
-                return error.OutOfMemory;
-            };
+            p.last_id.appendSliceAssumeCapacity(value);
         } else if (std.mem.eql(u8, name, "retry")) {
             if (value.len == 0) return;
             for (value) |d| if (!std.ascii.isDigit(d)) return;
@@ -178,6 +188,11 @@ pub const Parser = struct {
         buf.appendSliceAssumeCapacity(tail);
     }
 
+    fn dropFor(p: *Parser, err: error{OutOfMemory}) error{OutOfMemory} {
+        p.drop();
+        return err;
+    }
+
     fn drop(p: *Parser) void {
         p.dropping = true;
         p.data.clearRetainingCapacity();
@@ -189,6 +204,10 @@ pub const Parser = struct {
             p.data.clearRetainingCapacity();
             p.event.clearRetainingCapacity();
         }
+        // The ID a reconnection sends, the event dispatched or not
+        // (room made when the ID came).
+        p.reconnect_id.clearRetainingCapacity();
+        p.reconnect_id.appendSliceAssumeCapacity(p.last_id.items);
         if (p.dropping) {
             p.dropping = false;
             p.dropped +|= 1;
@@ -196,6 +215,7 @@ pub const Parser = struct {
             return;
         }
         if (p.data.items.len == 0) return;
+        errdefer p.dropped +|= 1; // no memory for it: lost too
         const data = p.data.items[0 .. p.data.items.len - 1]; // its last LF
         const event = if (p.event.items.len == 0) "message" else p.event.items;
         try out.ensureUnusedCapacity(arena, 1);
@@ -412,4 +432,42 @@ test "out of memory drops the event being read, never more, and leaks nothing" {
         try testing.expect(out.items.len >= 2);
         try testing.expectEqualStrings("third", out.items[out.items.len - 1].data);
     }
+}
+
+test "#920 review: the ID a reconnection sends is the last dispatched event's, not one whose event never ended" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var p: Parser = .{};
+    defer p.deinit(testing.allocator);
+    _ = try parse(arena.allocator(), &p, "id: 1\ndata: a\n\nid: 2\ndata: partial", 64);
+    try testing.expectEqualStrings("1", p.reconnect_id.items);
+    p.restart();
+    _ = try parse(arena.allocator(), &p, "data: b\n\n", 64);
+    try testing.expectEqualStrings("1", p.reconnect_id.items);
+    _ = try parse(arena.allocator(), &p, "id: 3\n\n", 64);
+    try testing.expectEqualStrings("3", p.reconnect_id.items);
+}
+
+test "#920 review: an ID with no memory for it drops its event and keeps the last one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var p: Parser = .{};
+    defer p.deinit(testing.allocator);
+    // Lines and data of 300 bytes held: only the ID needs memory.
+    _ = try parse(arena.allocator(), &p, "id: 1\ndata: " ++ @as([300]u8, @splat('d')) ++ "\n\n", 64);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var out: std.ArrayList(Message) = .empty;
+    try testing.expectError(error.OutOfMemory, p.feed(failing.allocator(), "data: x\nid: " ++ @as([200]u8, @splat('9')) ++ "\n\n", arena.allocator(), &out));
+    try testing.expectEqual(0, out.items.len);
+    try testing.expectEqualStrings("1", p.last_id.items);
+    try testing.expectEqual(1, p.dropped);
+}
+
+test "#920 review: an event the arena has no room for is counted dropped" {
+    var p: Parser = .{};
+    defer p.deinit(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var out: std.ArrayList(Message) = .empty;
+    try testing.expectError(error.OutOfMemory, p.feed(testing.allocator, "data: x\n\n", failing.allocator(), &out));
+    try testing.expectEqual(1, p.dropped);
 }
