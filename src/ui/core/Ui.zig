@@ -160,6 +160,10 @@ pub const Chunk = Net.Chunk;
 pub const ServerEvent = Net.ServerEvent;
 /// What `Frame.listen` asks.
 pub const Listen = Net.Listen;
+/// What happened to a WebSocket (`Frame.socket`, `Frame.socket_events`).
+pub const SocketEvent = Net.sockets.Event;
+/// What `Frame.socket` opens.
+pub const SocketOptions = Net.sockets.Options;
 /// What `Frame.fetch` asks.
 pub const FetchRequest = Net.Request;
 /// A download answered (`Frame.downloaded`): its id and where the file
@@ -1050,6 +1054,9 @@ pub const Frame = struct {
     /// last frame, oldest first: opened, each event, lost and
     /// reconnecting, closed; in the frame's arena.
     server_events: []const ServerEvent = &.{},
+    /// WebSocket events (`socket`) since the last frame, oldest first:
+    /// open, each message, closed; in the frame's arena.
+    socket_events: []const SocketEvent = &.{},
     /// Downloads (`download`) answered since the last frame, oldest
     /// first, each id once; in the frame's arena.
     downloaded: []const Downloaded = &.{},
@@ -1603,6 +1610,29 @@ pub const Frame = struct {
     pub fn listen(f: *Frame, opts: Listen) Net.FetchError!u32 {
         const n = f.net orelse return error.NoIo;
         return n.listen(opts, f.time_ms);
+    }
+
+    /// Opens a WebSocket to `opts.url` (`ws:` or `wss:`) off the frame
+    /// thread and returns its id at once: its open, messages and close
+    /// come in later frames' `socket_events`. As `fetch`, `Ui.gpa` must
+    /// be thread-safe.
+    pub fn socket(f: *Frame, opts: SocketOptions) Net.sockets.OpenError!u32 {
+        const n = f.net orelse return error.NoIo;
+        return Net.sockets.open(n, opts, f.time_ms);
+    }
+
+    /// Sends a message on open socket `socket_id`: text is checked as
+    /// UTF-8.
+    pub fn sendSocket(f: *Frame, socket_id: u32, kind: Net.sockets.Message, bytes: []const u8) Net.sockets.SendError!void {
+        const n = f.net orelse return error.NotOpen;
+        return Net.sockets.send(n, socket_id, kind, bytes);
+    }
+
+    /// Closes socket `socket_id` with `code` (1000: done) and a reason;
+    /// its `closed` event follows once the server answers, or after
+    /// `SocketOptions.close_ms`.
+    pub fn closeSocket(f: *Frame, socket_id: u32, code: u16, reason: []const u8) void {
+        if (f.net) |n| Net.sockets.close(n, socket_id, code, reason, f.time_ms);
     }
 
     /// Ends listen `listen_id`: none of its events after this frame.
@@ -2717,7 +2747,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
     return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
-        f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
+        f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
 /// Whether `events` hold input widgets act on (presses, keys, text,
@@ -4259,6 +4289,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // Chunks first: a stream's answer waits for its last one.
     const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
     const server_events: []const ServerEvent = if (ui.hold_events or !is_main) &.{} else try ui.net.takeEvents(arena, ui.clock_ms);
+    const socket_events: []const SocketEvent = if (ui.hold_events or !is_main) &.{} else try Net.sockets.take(&ui.net, arena);
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
     const downloading = try ui.net.progress(arena);
@@ -4359,6 +4390,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .fetched = fetched,
         .chunks = chunks,
         .server_events = server_events,
+        .socket_events = socket_events,
         .downloaded = downloaded,
         .downloading = downloading,
         .net = &ui.net,
@@ -6281,6 +6313,76 @@ test "#803: a frame listens to Server-Sent Events: opened and each event in late
     try testing.expectEqualStrings("ab", app.data.items);
     try testing.expect(app.stopped);
     try testing.expectEqual(0, app.after_unlisten);
+}
+
+test "#804: a frame opens a WebSocket: open and messages in later frames' socket_events, sends and a close from frames" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    const App = struct {
+        server: *TestServer,
+        ui: *Ui,
+        conn: ?*TestServer.Conn = null,
+        frames: usize = 0,
+        id: u32 = 0,
+        opened: bool = false,
+        heard: std.ArrayList(u8) = .empty,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.socket_events) |e| {
+                try testing.expectEqual(app.id, e.id);
+                switch (e.kind) {
+                    .open => app.opened = true,
+                    .text => {
+                        try app.heard.appendSlice(testing.allocator, e.data);
+                        try f.sendSocket(app.id, .text, "back");
+                        f.closeSocket(app.id, 1000, "bye");
+                    },
+                    else => {},
+                }
+            }
+            if (app.frames != 1) return;
+            var buf: [64]u8 = undefined;
+            const url = std.fmt.bufPrint(&buf, "ws://127.0.0.1:{d}/", .{app.server.port()}) catch unreachable;
+            app.id = try f.socket(.{ .url = url });
+            const c = try app.server.accept();
+            app.conn = c;
+            _ = try TestServer.upgrade(c, "");
+            try c.send("\x81\x02hi");
+            var tries: usize = 0;
+            while (!app.ui.net.answered()) : (tries += 1) {
+                if (tries > 5000) return error.TestTimedOut;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            // The text too, before the frame ends.
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server, .ui = &ui };
+    defer app.heard.deinit(testing.allocator);
+    try ui.run(testing.io, &win, &app, App.build);
+    const c = app.conn orelse return error.TestNoConnection;
+    defer TestServer.done(c);
+    try testing.expect(app.opened);
+    try testing.expectEqualStrings("hi", app.heard.items);
+    // What the frame sent: its text, then its close.
+    const r = &c.reader.interface;
+    const h1 = try r.takeArray(2);
+    try testing.expectEqual(0x81, h1[0]);
+    try testing.expectEqual(0x80 | 4, h1[1]);
+    const m1 = try r.takeArray(4);
+    const b1 = try r.takeArray(4);
+    var back: [4]u8 = undefined;
+    for (&back, b1, 0..) |*o, x, i| o.* = x ^ m1[i % 4];
+    try testing.expectEqualStrings("back", &back);
+    try testing.expectEqual(0x88, (try r.takeArray(2))[0]);
 }
 
 test "a request to a server that never answers times out on the headless clock" {

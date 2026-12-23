@@ -43,6 +43,7 @@ pub const Conn = struct {
     /// The last request's head, kept apart from its body.
     head_buf: [16 * 1024]u8 = undefined,
     reader: Io.net.Stream.Reader = undefined,
+    closed: bool = false,
 
     /// Reads one request's head (and its body, by Content-Length, of any
     /// size: read in pieces and dropped) and returns the head's text,
@@ -78,10 +79,28 @@ pub const Conn = struct {
         try w.interface.flush();
     }
 
+    /// Closes the connection; again, nothing.
     pub fn close(c: *Conn) void {
+        if (c.closed) return;
+        c.closed = true;
         c.stream.close(c.io);
     }
 };
+
+/// Reads a WebSocket handshake on `c` and answers it (`101`, the
+/// accept key for its key, `extra` header lines): the request head.
+pub fn upgrade(c: *Conn, extra: []const u8) ![]const u8 {
+    const head = try c.readRequest();
+    const k = headerOf(head, "sec-websocket-key") orelse return error.TestNoKey;
+    var sha = std.crypto.hash.Sha1.init(.{});
+    sha.update(k);
+    sha.update("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    var accept_b64: [28]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&accept_b64, &sha.finalResult());
+    var buf: [512]u8 = undefined;
+    try c.send(try std.fmt.bufPrint(&buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n{s}\r\n", .{ &accept_b64, extra }));
+    return head;
+}
 
 /// Waits for the next connection.
 pub fn accept(s: *Server) !*Conn {
