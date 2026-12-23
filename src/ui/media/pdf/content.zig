@@ -68,7 +68,21 @@ pub const Item = union(enum) {
 
 /// A string of text shown on the page: where it starts (its baseline, in
 /// page space), the font size there, and how far it runs.
-pub const Span = struct { text: []const u8, x: f32, y: f32, size: f32, width: f32 };
+pub const Span = struct {
+    text: []const u8,
+    /// Where its baseline starts, in page space.
+    x: f32,
+    y: f32,
+    size: f32,
+    width: f32,
+    /// Each byte's start along the baseline from (`x`, `y`), in page
+    /// units, and its end last (`text.len + 1` of them): a glyph's
+    /// advance split across its bytes (a ligature's letters), a TJ gap's
+    /// space over the gap (#904).
+    carets: []const f32 = &.{0},
+    /// The baseline's direction in page space (a unit vector).
+    dir: Point = .{ .x = 1, .y = 0 },
+};
 
 /// What running a content stream gives.
 pub const Output = struct {
@@ -80,6 +94,12 @@ pub const Output = struct {
 pub const Limits = struct {
     max_items: usize = 1 << 20,
     max_spans: usize = 1 << 18,
+    /// Text only (#905): nothing drawn, no glyph outline made, no image
+    /// decoded.
+    text_only: bool = false,
+    /// Bytes of text the page's spans keep, all told: past it a span
+    /// keeps none (#904: each byte costs a caret too).
+    max_text: usize = 1 << 22,
     /// Operators run, forms included.
     max_ops: usize = 1 << 24,
     /// Forms inside forms.
@@ -249,6 +269,10 @@ const Interp = struct {
     tm: Transform = .identity,
     tlm: Transform = .identity,
     ops: usize = 0,
+    /// Items a text-only run didn't keep (`Limits.text_only`).
+    skipped: usize = 0,
+    /// Bytes of text the spans kept (`Limits.max_text`).
+    text_used: usize = 0,
     forms: usize = 0,
     /// Pattern space for the stream running: the CTM it started with.
     base: Transform,
@@ -282,6 +306,18 @@ const Interp = struct {
     }
 
     fn add(it: *Interp, item: Item) IErr!void {
+        // Text alone: counted, not kept, so it stops where a drawn run
+        // would.
+        // ponytail: images aren't decoded, so the page's decode budget
+        // lasts longer than a drawn run's.
+        if (it.limits.text_only) {
+            if (it.out.items.items.len + it.skipped >= it.limits.max_items) {
+                it.full = true;
+                return;
+            }
+            it.skipped += 1;
+            return;
+        }
         if ((item == .shape or item == .image) and (it.gs.blend != .normal or it.gs.smask != null)) return it.addBlended(item);
         if (it.out.items.items.len >= it.limits.max_items) {
             it.full = true;
@@ -651,8 +687,14 @@ const Interp = struct {
         return segs.items;
     }
 
-    /// Shows `s`, adding its text to `text`.
-    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8)) IErr!void {
+    /// The text pen's point, in page space.
+    fn pen(it: *const Interp) Point {
+        return it.tm.then(it.gs.ctm).apply(.{ .x = 0, .y = it.gs.text.rise });
+    }
+
+    /// Shows `s`, adding its text to `text` and each byte's start to
+    /// `starts` (the pen, a glyph's advance split across its bytes).
+    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8), starts: *std.ArrayList(Point)) IErr!void {
         const ts = it.gs.text;
         const f = ts.font orelse return;
         var i: usize = 0;
@@ -662,8 +704,11 @@ const Interp = struct {
             // Each glyph is work, like an operator.
             it.ops += 1;
             if (it.ops > it.limits.max_ops) return;
+            const before = text.items.len;
+            const before_starts = starts.items.len;
+            const p0 = it.pen();
             const mode = ts.mode;
-            if (f.type3) |t3| {
+            if (it.limits.text_only) {} else if (f.type3) |t3| {
                 if (mode != 3 and mode != 7 and code.value < 256) {
                     const trm = (Transform{ .a = ts.size * ts.th, .d = ts.size, .f = ts.rise }).then(it.tm).then(it.gs.ctm);
                     try it.type3Glyph(t3, t3.procs[code.value], trm);
@@ -702,11 +747,25 @@ const Interp = struct {
                     0xfb04 => "ffl",
                     else => enc[0 .. std.unicode.utf8Encode(u, &enc) catch continue],
                 };
-                if (text.items.len + piece.len <= 1 << 16) try text.appendSlice(it.a, piece);
+                // Within a span's 64 KiB and the page's `max_text`.
+                if (text.items.len + piece.len <= 1 << 16 and it.text_used + text.items.len + piece.len <= it.limits.max_text) try text.appendSlice(it.a, piece);
             };
             const word: f32 = if (code.len == 1 and code.value == 32) ts.tw else 0;
             const tx = (f.width(code) * ts.size + ts.tc + word) * ts.th;
             it.tm = Transform.translation(tx, 0).then(it.tm);
+            const p1 = it.pen();
+            // The advance split across the glyph's characters; a
+            // character's later bytes at its start.
+            const got = text.items[before..];
+            var chars: usize = 0;
+            for (got) |c| chars += @intFromBool(c & 0xc0 != 0x80);
+            try starts.ensureUnusedCapacity(it.a, got.len);
+            var nth: usize = 0;
+            for (got) |c| {
+                if (c & 0xc0 != 0x80 and starts.items.len > before_starts) nth += 1;
+                const t: f32 = @as(f32, @floatFromInt(nth)) / @as(f32, @floatFromInt(@max(chars, 1)));
+                starts.appendAssumeCapacity(.{ .x = p0.x + (p1.x - p0.x) * t, .y = p0.y + (p1.y - p0.y) * t });
+            }
         }
     }
 
@@ -756,25 +815,41 @@ const Interp = struct {
         const start = m.apply(.{ .x = 0, .y = ts.rise });
         const up = Point{ .x = m.c * ts.size, .y = m.d * ts.size };
         var text: std.ArrayList(u8) = .empty;
+        var starts: std.ArrayList(Point) = .empty;
         for (strings) |o| switch (o) {
-            .string => |s| try it.show(s, &text),
+            .string => |s| try it.show(s, &text, &starts),
             .integer, .real => {
                 const v: f32 = @floatCast(o.number().?);
                 if (!std.math.isFinite(v)) continue;
+                const p0 = it.pen();
                 it.tm = Transform.translation(-v / 1000 * ts.size * ts.th, 0).then(it.tm);
                 // A gap of a quarter em or more reads as a space.
-                if (v <= -250 and text.items.len > 0 and text.items[text.items.len - 1] != ' ') try text.append(it.a, ' ');
+                if (v <= -250 and text.items.len > 0 and text.items[text.items.len - 1] != ' ') {
+                    try text.append(it.a, ' ');
+                    try starts.append(it.a, p0);
+                }
             },
             else => {},
         };
-        const end = it.tm.then(it.gs.ctm).apply(.{ .x = 0, .y = ts.rise });
+        const end = it.pen();
         if (it.in_glyph > 0 or it.out.spans.items.len >= it.limits.max_spans) return;
+        it.text_used += text.items.len;
+        // Along the text's own x axis (where it goes, even when it moves
+        // nowhere), from the start.
+        var dir: Point = .{ .x = m.a, .y = m.b };
+        const len = @sqrt(dir.x * dir.x + dir.y * dir.y);
+        dir = if (len > 1e-12 and std.math.isFinite(len)) .{ .x = dir.x / len, .y = dir.y / len } else .{ .x = 1, .y = 0 };
+        const carets = try it.a.alloc(f32, starts.items.len + 1);
+        for (carets[0..starts.items.len], starts.items) |*c, q| c.* = (q.x - start.x) * dir.x + (q.y - start.y) * dir.y;
+        carets[starts.items.len] = (end.x - start.x) * dir.x + (end.y - start.y) * dir.y;
         try it.out.spans.append(it.a, .{
             .text = text.items,
             .x = start.x,
             .y = start.y,
             .size = @sqrt(up.x * up.x + up.y * up.y),
             .width = @sqrt((end.x - start.x) * (end.x - start.x) + (end.y - start.y) * (end.y - start.y)),
+            .carets = carets,
+            .dir = dir,
         });
     }
 
@@ -1001,6 +1076,7 @@ const Interp = struct {
     /// Draws image `s`; `key`, its object number, keeps it decoded for
     /// the page's other uses (unless it's a stencil, in the fill color).
     fn drawImage(it: *Interp, s: syntax.Stream, res: Dict, key: ?u32) IErr!void {
+        if (it.limits.text_only) return;
         const mask = try it.file.resolve(s.dict.get("ImageMask") orelse .null);
         const cacheable = key != null and !(mask == .boolean and mask.boolean);
         const img = (if (cacheable) it.images.get(key.?) else null) orelse decoded: {
@@ -1585,6 +1661,64 @@ test "text: glyphs placed along the line, spacing, TJ adjustments, render modes,
     try testing.expectEqual(10, spans[0].size);
     try testing.expectEqual(13, spans[0].width);
     try testing.expectEqualStrings("A B", spans[1].text); // a big gap reads as a space
+}
+
+test "#904: carets: each byte's place along the baseline, a TJ gap's space over it, a ligature's advance split, the baseline's direction" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const objects = [_][]const u8{
+        "<< /Font << /F1 3 0 R /F2 4 0 R >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [600 700] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /fi] >> /FirstChar 65 /LastChar 65 /Widths [800] >>",
+    };
+    const out = try testRun(&arena, "BT /F1 10 Tf 100 200 Td (AB) Tj 2 Tc [(A) -1000 (B)] TJ 0 Tc /F2 10 Tf (A) Tj ET " ++
+        "q 0 1 -1 0 0 0 cm BT /F1 10 Tf (AB) Tj ET Q", &objects);
+    const spans = out.spans.items;
+    try testing.expectEqual(4, spans.len);
+    try testing.expectEqualSlices(f32, &.{ 0, 6, 13 }, spans[0].carets);
+    try testing.expectEqual(content_point(1, 0), spans[0].dir);
+    // A (6 and 2 of spacing), the gap's space (10), B (7 and 2).
+    try testing.expectEqualStrings("A B", spans[1].text);
+    try testing.expectEqualSlices(f32, &.{ 0, 8, 18, 27 }, spans[1].carets);
+    // One glyph, two letters: its 8 split between them.
+    try testing.expectEqualStrings("fi", spans[2].text);
+    try testing.expectEqualSlices(f32, &.{ 0, 4, 8 }, spans[2].carets);
+    // Turned a quarter: up the page.
+    try testing.expectEqualSlices(f32, &.{ 0, 6, 13 }, spans[3].carets);
+    const d = spans[3].dir;
+    try testing.expect(@abs(d.x) < 1e-6 and @abs(d.y - 1) < 1e-6);
+}
+
+test "#904: past max_text a page's spans keep no more text, checked as it's kept" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const objects = [_][]const u8{
+        "<< /Font << /F1 3 0 R >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [600 700] >>",
+    };
+    const out = try testRunWith(&arena, "BT /F1 10 Tf (AB) Tj (AB) Tj (A) Tj ET", &objects, .{ .max_text = 3 });
+    const spans = out.spans.items;
+    try testing.expectEqualStrings("AB", spans[0].text);
+    try testing.expectEqualStrings("A", spans[1].text);
+    try testing.expectEqual(2, spans[1].carets.len);
+    try testing.expectEqualStrings("", spans[2].text);
+    try testing.expectEqual(1, spans[2].carets.len);
+}
+
+test "review of #904: a glyph's advance splits by characters, a character's later bytes at its start" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const objects = [_][]const u8{
+        "<< /Font << /F1 3 0 R >> >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 233 /LastChar 233 /Widths [500] >>",
+    };
+    const out = try testRun(&arena, "BT /F1 10 Tf (\\351) Tj ET", &objects);
+    try testing.expectEqualStrings("\xc3\xa9", out.spans.items[0].text);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 5 }, out.spans.items[0].carets);
+}
+
+fn content_point(x: f32, y: f32) Point {
+    return .{ .x = x, .y = y };
 }
 
 test "text in a fallback font: faux bold strokes, ligatures drawn and read as letters" {

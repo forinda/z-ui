@@ -160,6 +160,7 @@ pub fn Screen(comptime App: type) type {
         picture: Node(App, .picture, This),
         image_view: Node(App, .image_view, This),
         pdf_view: Node(App, .pdf_view, This),
+        preview: Node(App, .preview, This),
         /// Filled by the app's function of that name (`App.Slot`).
         slot: SlotOf(App),
     };
@@ -211,6 +212,7 @@ fn spec(comptime k: Kind) Spec {
         .progress, .progress_ring, .spinner, .separator, .status_bar => .{},
         .picture, .image_view => .{ .asset = true },
         .pdf_view => .{ .asset = true, .bind = ?@import("../widgets/widgets.zig").PdfView },
+        .preview => .{ .asset = true, .bind = ?@import("../widgets/widgets.zig").Preview },
         else => @compileError("builder: no file holds a " ++ @tagName(k)),
     };
 }
@@ -558,6 +560,7 @@ fn makeKind(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, fp: anyt
         .picture => ui.picture(assetName(App, fp.asset)),
         .image_view => ui.imageView(assetName(App, fp.asset)),
         .pdf_view => ui.pdfView(assetName(App, fp.asset), b),
+        .preview => ui.preview(assetName(App, fp.asset), b),
         else => comptime unreachable,
     };
 }
@@ -1194,6 +1197,7 @@ test "#882 review: a file's slider bounds reach the slider drawn" {
 const Pictured = struct {
     gpa: std.mem.Allocator = testing.allocator,
     doc: ?@import("../widgets/widgets.zig").PdfView = null,
+    pv: ?@import("../widgets/widgets.zig").Preview = null,
     // ponytail: std.zon can't parse an App with no bool field (a check's
     // empty enum of bindings); one here until `Bound` makes that void.
     shown: bool = false,
@@ -1207,6 +1211,7 @@ const Pictured = struct {
             ui.picture("logo").set(.label, "Logo").set(.fit, .cover),
             ui.imageView("logo").set(.label, "Zoom").set(.height, .fixed(80)),
             ui.pdfView("report", .doc).set(.label, "Report").set(.height, .fixed(120)),
+            ui.preview("report", .pv).set(.label, "Report").set(.height, .fixed(120)),
         });
     }
 };
@@ -1216,6 +1221,7 @@ const pictured_bytes =
     \\    .{ .picture = .{ .fit = .cover, .label = "Logo", .asset = .logo } },
     \\    .{ .image_view = .{ .height = .{ .fixed = 80 }, .label = "Zoom", .asset = .logo } },
     \\    .{ .pdf_view = .{ .height = .{ .fixed = 120 }, .label = "Report", .asset = .report, .bind = .doc } },
+    \\    .{ .preview = .{ .height = .{ .fixed = 120 }, .label = "Report", .asset = .report, .bind = .pv } },
     \\} } }
 ;
 
@@ -1237,6 +1243,7 @@ test "#882: a file's pictures by asset name draw what the chain draws; load and 
     for (0..2) |i| {
         var app: Pictured = .{};
         defer if (app.doc) |*d| d.deinit();
+        defer if (app.pv) |*d| d.deinit();
         var f = try t.frame(400, 320, 1);
         if (i == 0) try builder.render(&f, &app, Pictured.chain) else try show(&f, &app, l.screen, .{});
         var tree: std.Io.Writer.Allocating = .init(testing.allocator);
