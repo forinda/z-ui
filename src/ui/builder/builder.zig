@@ -75,6 +75,8 @@ pub const write = file.write;
 pub const Loaded = file.Loaded;
 pub const Problem = file.Problem;
 pub const LoadError = file.LoadError;
+/// A screen file read again when it changes (#725): `live.zig`.
+pub const Live = @import("live.zig").Live;
 
 /// Spacing: a theme step (`Theme.Spacing`) or logical pixels.
 pub const Space = union(enum) {
@@ -1938,7 +1940,32 @@ pub fn Ui(comptime App: type) type {
                 if (in_dialog) return error.NestedDialog;
                 try ui.dialogs.append(ui.f.arena, a);
             }
-            for (a.kids.items) |kid| try ui.collect(kid, in_dialog or a.kind == .dialog);
+            // What a tree gets wrong, found before any widget is built:
+            // an error once containers are open would leave them so.
+            const n = a.kids.items.len;
+            switch (a.kind) {
+                .tabs => if (a.labels.len != n) return error.TabsWithoutPages,
+                .field => if (n != 1) return error.FieldWithoutOneControl,
+                .split => if (n != 2) return error.SplitWithoutTwoPanes,
+                .expander => if (n != 1) return error.ExpanderWithoutOneChild,
+                .view_stack => if (a.labels.len != n) return error.PagesWithoutTitles,
+                .checkbox, .@"switch", .toggle_button => if (a.flag == null and a.msgs[0] == null) return error.UnboundCheck,
+                .toggle_group => if (a.flags.?.len != a.labels.len) return error.TogglesWithoutValues,
+                else => {},
+            }
+            for (a.kids.items) |kid| {
+                const is_row = isRow(kid.kind);
+                if (a.kind == .preferences_group and !is_row) return error.NotARow;
+                if (a.kind != .preferences_group and is_row) return error.RowOutsideGroup;
+                try ui.collect(kid, in_dialog or a.kind == .dialog);
+            }
+        }
+
+        fn isRow(k: Kind) bool {
+            return switch (k) {
+                .action_row, .switch_row, .combo_row, .entry_row, .spin_row, .button_row => true,
+                else => false,
+            };
         }
 
         fn keyOf(a: *Any) ?u64 {
