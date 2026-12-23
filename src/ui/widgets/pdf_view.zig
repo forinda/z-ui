@@ -626,6 +626,9 @@ fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/in
     if (!view.dragging) if (view.selection) |sel| {
         const t = (try view.selectedText(f.arena)) orelse "";
         try common.offerPrimary(f, &view.primary, t, @min(sel.anchor, sel.caret));
+    } else {
+        // None: the same text selected again is offered again.
+        view.primary = 0;
     };
     // An I-beam over text.
     if (view.dragging) {
@@ -715,10 +718,14 @@ fn mark(f: *Ui.Frame, view: *const PdfView, k: usize, p: *const pdf.Page, l: pdf
     // contrast's at high contrast); the current match outlined too.
     const Theme = @import("../core/theme.zig").Theme;
     const accent = if (f.theme.level == .aaa) Theme.light.highContrast().colors.accent else Theme.light.colors.accent;
+    // Matches and pieces both in the text's order: walked together.
+    var first: usize = 0;
     while (nextMatch(l.text, opts, from)) |at| : (from = at + opts.find.len) {
         count += 1;
         const now = if (view.current_match) |c| c.page == k and c.at == at else false;
-        for (try l.boxes(f.arena, at, at + opts.find.len)) |b| {
+        while (first < l.pieces.len and l.pieces[first].start + l.pieces[first].len <= at) first += 1;
+        const rest: pdf.TextLayout = .{ .text = l.text, .pieces = l.pieces[first..] };
+        for (try rest.boxes(f.arena, at, at + opts.find.len)) |b| {
             const a = onto.apply(.{ .x = b.x, .y = b.y });
             const e = onto.apply(.{ .x = b.x + b.w, .y = b.y + b.h });
             const r: Rect = .{ .x = @min(a.x, e.x), .y = @min(a.y, e.y), .w = @abs(e.x - a.x), .h = @abs(e.y - a.y) };
@@ -1084,6 +1091,24 @@ test "#904: a drag selects a page's text, Ctrl+C in the same frame copies it; of
     releaseAt(&x.t.ui, 20, line_y, 5100);
     try x.frame();
     try testing.expectEqualStrings("Hello World", try selected(&x));
+}
+
+test "#920 review: the same text selected again after the selection was cleared is offered as the primary selection again" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 1100);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", x.prim.text.items);
+    x.view.selection = null;
+    try x.frame();
+    x.prim.text.clearRetainingCapacity(); // another app took it meanwhile
+    pressAt(&x.t.ui, 20, line_y, 5000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 5100);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", x.prim.text.items);
 }
 
 test "#904: a double click picks a word, a triple the line; Shift+click extends; Ctrl+A the page in view; Escape clears" {

@@ -82,6 +82,9 @@ pub const Span = struct {
     carets: []const f32 = &.{0},
     /// The baseline's direction in page space (a unit vector).
     dir: Point = .{ .x = 1, .y = 0 },
+    /// Which way the glyphs go up in page space (a unit vector): a
+    /// quarter turn from `dir`, unless the text is mirrored or sheared.
+    up: Point = .{ .x = 0, .y = 1 },
 };
 
 /// What running a content stream gives.
@@ -694,7 +697,15 @@ const Interp = struct {
 
     /// Shows `s`, adding its text to `text` and each byte's start to
     /// `starts` (the pen, a glyph's advance split across its bytes).
-    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8), starts: *std.ArrayList(Point)) IErr!void {
+    /// Where a span's kept text ends: the pen after its last glyph kept
+    /// whole, once one didn't fit the text's budget.
+    const Kept = struct { end: Point, cut: bool = false };
+
+    fn fits(it: *const Interp, text: []const u8, more: usize) bool {
+        return text.len + more <= 1 << 16 and it.text_used + text.len + more <= it.limits.max_text;
+    }
+
+    fn show(it: *Interp, s: []const u8, text: *std.ArrayList(u8), starts: *std.ArrayList(Point), kept: *Kept) IErr!void {
         const ts = it.gs.text;
         const f = ts.font orelse return;
         var i: usize = 0;
@@ -708,7 +719,9 @@ const Interp = struct {
             const before_starts = starts.items.len;
             const p0 = it.pen();
             const mode = ts.mode;
-            if (it.limits.text_only) {} else if (f.type3) |t3| {
+            // Text alone too: `add` counts the glyphs' items, so it stops
+            // where a drawn run would.
+            if (f.type3) |t3| {
                 if (mode != 3 and mode != 7 and code.value < 256) {
                     const trm = (Transform{ .a = ts.size * ts.th, .d = ts.size, .f = ts.rise }).then(it.tm).then(it.gs.ctm);
                     try it.type3Glyph(t3, t3.procs[code.value], trm);
@@ -748,12 +761,15 @@ const Interp = struct {
                     else => enc[0 .. std.unicode.utf8Encode(u, &enc) catch continue],
                 };
                 // Within a span's 64 KiB and the page's `max_text`.
-                if (text.items.len + piece.len <= 1 << 16 and it.text_used + text.items.len + piece.len <= it.limits.max_text) try text.appendSlice(it.a, piece);
+                if (!kept.cut and it.fits(text.items, piece.len)) try text.appendSlice(it.a, piece) else {
+                    kept.cut = true;
+                }
             };
             const word: f32 = if (code.len == 1 and code.value == 32) ts.tw else 0;
             const tx = (f.width(code) * ts.size + ts.tc + word) * ts.th;
             it.tm = Transform.translation(tx, 0).then(it.tm);
             const p1 = it.pen();
+            if (!kept.cut) kept.end = p1;
             // The advance split across the glyph's characters; a
             // character's later bytes at its start.
             const got = text.items[before..];
@@ -816,22 +832,28 @@ const Interp = struct {
         const up = Point{ .x = m.c * ts.size, .y = m.d * ts.size };
         var text: std.ArrayList(u8) = .empty;
         var starts: std.ArrayList(Point) = .empty;
+        var kept: Kept = .{ .end = it.pen() };
         for (strings) |o| switch (o) {
-            .string => |s| try it.show(s, &text, &starts),
+            .string => |s| try it.show(s, &text, &starts, &kept),
             .integer, .real => {
                 const v: f32 = @floatCast(o.number().?);
                 if (!std.math.isFinite(v)) continue;
                 const p0 = it.pen();
                 it.tm = Transform.translation(-v / 1000 * ts.size * ts.th, 0).then(it.tm);
                 // A gap of a quarter em or more reads as a space.
-                if (v <= -250 and text.items.len > 0 and text.items[text.items.len - 1] != ' ') {
-                    try text.append(it.a, ' ');
-                    try starts.append(it.a, p0);
+                if (!kept.cut and v <= -250 and text.items.len > 0 and text.items[text.items.len - 1] != ' ') {
+                    if (it.fits(text.items, 1)) {
+                        try text.append(it.a, ' ');
+                        try starts.append(it.a, p0);
+                    } else kept.cut = true;
                 }
+                if (!kept.cut) kept.end = it.pen();
             },
             else => {},
         };
-        const end = it.pen();
+        // The carets end with the text kept; the span's width is all of it.
+        const all_end = it.pen();
+        const end = if (kept.cut) kept.end else all_end;
         if (it.in_glyph > 0 or it.out.spans.items.len >= it.limits.max_spans) return;
         it.text_used += text.items.len;
         // Along the text's own x axis (where it goes, even when it moves
@@ -847,10 +869,17 @@ const Interp = struct {
             .x = start.x,
             .y = start.y,
             .size = @sqrt(up.x * up.x + up.y * up.y),
-            .width = @sqrt((end.x - start.x) * (end.x - start.x) + (end.y - start.y) * (end.y - start.y)),
+            .width = @sqrt((all_end.x - start.x) * (all_end.x - start.x) + (all_end.y - start.y) * (all_end.y - start.y)),
             .carets = carets,
             .dir = dir,
+            .up = upOf(up, dir),
         });
+    }
+
+    /// `up` as a unit vector; a quarter turn from `dir` when it has none.
+    fn upOf(up: Point, dir: Point) Point {
+        const len = @sqrt(up.x * up.x + up.y * up.y);
+        return if (len > 1e-12 and std.math.isFinite(len)) .{ .x = up.x / len, .y = up.y / len } else .{ .x = -dir.y, .y = dir.x };
     }
 
     fn nextLine(it: *Interp, tx: f32, ty: f32) void {
@@ -1076,7 +1105,9 @@ const Interp = struct {
     /// Draws image `s`; `key`, its object number, keeps it decoded for
     /// the page's other uses (unless it's a stencil, in the fill color).
     fn drawImage(it: *Interp, s: syntax.Stream, res: Dict, key: ?u32) IErr!void {
-        if (it.limits.text_only) return;
+        // Counted, not decoded.
+        // ponytail: one that wouldn't decode is counted here, not drawn.
+        if (it.limits.text_only) return it.add(.end_mask);
         const mask = try it.file.resolve(s.dict.get("ImageMask") orelse .null);
         const cacheable = key != null and !(mask == .boolean and mask.boolean);
         const img = (if (cacheable) it.images.get(key.?) else null) orelse decoded: {

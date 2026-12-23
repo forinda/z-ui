@@ -509,13 +509,13 @@ pub const Page = struct {
                     try out.append(a, ' ');
                 };
                 const o = screen.apply(.{ .x = sp.x, .y = sp.y });
-                // Up the glyphs: a quarter turn from the baseline, page space y up.
+                // Up the glyphs, as the text matrix turns them (page space y up).
                 try pieces.append(a, .{
                     .start = out.items.len,
                     .len = sp.text.len,
                     .origin = o,
                     .dir = linear(screen, sp.dir),
-                    .up = linear(screen, .{ .x = -sp.dir.y, .y = sp.dir.x }),
+                    .up = linear(screen, sp.up),
                     .size = sp.size,
                     .carets = if (sp.carets.len == sp.text.len + 1) sp.carets else &.{},
                 });
@@ -586,12 +586,7 @@ pub const TextLayout = struct {
             const u = vx * pc.dir.x + vy * pc.dir.y;
             const w = vx * pc.up.x + vy * pc.up.y;
             const line = if (w < -below * pc.size) -below * pc.size - w else if (w > above * pc.size) w - above * pc.size else 0;
-            const first = pc.caret(0);
-            const last = pc.caret(pc.len);
-            const along = if (u < first) first - u else if (u > last) u - last else 0;
-            if (!(line < best_line or (line == best_line and along < best_along))) continue;
-            best_line = line;
-            best_along = along;
+            // Its nearest caret, in any order (a TJ may move the pen back).
             var k_best: usize = 0;
             var d_best = std.math.inf(f32);
             const t = l.text[pc.start..][0..pc.len];
@@ -603,6 +598,9 @@ pub const TextLayout = struct {
                     k_best = k;
                 }
             }
+            if (!(line < best_line or (line == best_line and d_best < best_along))) continue;
+            best_line = line;
+            best_along = d_best;
             best = pc.start + k_best;
         }
         return best;
@@ -618,6 +616,7 @@ pub const TextLayout = struct {
         var out: std.ArrayList(DrawList.Rect) = .empty;
         errdefer out.deinit(a);
         for (l.pieces) |pc| {
+            if (pc.start >= to) break; // pieces are in the text's order
             const s = @max(from, pc.start);
             const e = @min(to, pc.start + pc.len);
             if (s >= e) continue;
@@ -865,6 +864,76 @@ test "#905 review: text alone stops where the drawn run would: past max_items" {
     const t = try d.textOf(testing.allocator, 0);
     defer testing.allocator.free(t);
     try testing.expectEqualStrings(try p.text(a), t);
+}
+
+test "#920 review: a hit goes to the nearest caret, though a piece's carets run backwards" {
+    const pieces = [_]TextLayout.Piece{
+        .{ .start = 0, .len = 1, .origin = .{ .x = 0, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 6 } },
+        .{ .start = 2, .len = 2, .origin = .{ .x = 20, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, -6, -13 } },
+    };
+    const l: TextLayout = .{ .text = "C AB", .pieces = &pieces };
+    try testing.expectEqual(3, l.hit(.{ .x = 12, .y = 0 }).?); // AB's caret at 14, not C's end at 6
+}
+
+test "#920 review: a mirrored text matrix's glyphs go down the page: their up does too" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try layoutPage(a, "", "BT /F1 10 Tf 1 0 0 1 20 50 Tm (A) Tj 1 0 0 -1 20 80 Tm (B) Tj ET");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const l = try p.layout(a);
+    try testing.expectEqual(2, l.pieces.len);
+    for (l.pieces) |pc| {
+        const mirrored = l.text[pc.start] == 'B';
+        // On screen y grows down: upright glyphs go up (y < 0).
+        try testing.expect(if (mirrored) pc.up.y > 0 else pc.up.y < 0);
+    }
+}
+
+test "#920 review: past max_text a TJ's gap adds no space, and the last caret is where the kept text ends" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try layoutPage(a, "", "BT /F1 10 Tf 20 50 Td [(A) -1000] TJ ET");
+    defer d.deinit();
+    d.opts.limits.max_text = 1;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expectEqualStrings("A", p.spans[0].text); // its space past the budget
+    try testing.expectEqual(2, p.spans[0].carets.len);
+    var e = try layoutPage(a, "", "BT /F1 10 Tf 20 50 Td (AB) Tj ET");
+    defer e.deinit();
+    e.opts.limits.max_text = 1;
+    var q = try e.page(testing.allocator, 0);
+    defer q.deinit();
+    try testing.expectEqualStrings("A", q.spans[0].text);
+    try testing.expectEqual(2, q.spans[0].carets.len);
+    try testing.expectApproxEqAbs(6, q.spans[0].carets[1], 0.01); // A's 600, not AB's 1300
+}
+
+test "#920 review: text alone counts glyphs and images as the drawn run does: past max_items both stop at the same letter" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /I 6 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 20 50 Td (A) Tj (B) Tj ET q 5 0 0 5 0 0 cm /I Do Q BT /F1 10 Tf 20 30 Td (C) Tj (D) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\nA\nendstream",
+    });
+    defer d.deinit();
+    for ([_]usize{ 1, 2, 3, 4 }) |n| {
+        d.opts.limits.max_items = n;
+        var p = try d.page(testing.allocator, 0);
+        defer p.deinit();
+        const t = try d.textOf(testing.allocator, 0);
+        defer testing.allocator.free(t);
+        try testing.expectEqualStrings(try p.text(a), t);
+    }
 }
 
 test "#904: on a page turned a quarter the text runs down it; hit and boxes follow" {
