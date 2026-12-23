@@ -909,9 +909,10 @@ pub fn takeEvents(net: *Net, arena: std.mem.Allocator, now_ms: i64) error{OutOfM
             msgs.clearRetainingCapacity();
             try msgs.ensureTotalCapacity(arena, lines);
             // And for their text: what they're made of (this chunk and
-            // what the parser holds), at worst three bytes a byte (U+FFFD),
-            // and the type "message" each. Once taken, nothing can fail.
-            const held = s.parser.data.items.len + s.parser.event.items.len + s.parser.last_id.items.len;
+            // what the parser holds, a line begun in an earlier chunk too),
+            // at worst three bytes a byte (U+FFFD), and the type "message"
+            // each. Once taken, nothing can fail.
+            const held = s.parser.data.items.len + s.parser.event.items.len + s.parser.last_id.items.len + s.parser.line.items.len;
             const room = try arena.alloc(u8, 3 * (chunk.data.len + held) + 21 * lines);
             var fixed: std.heap.FixedBufferAllocator = .init(room);
             net.commitOwnChunk(c.job, chunk.data.len);
@@ -4464,10 +4465,11 @@ test "#920 review: out of memory while a stream's bytes are taken leaves them to
     const c = try t.server.accept();
     defer TestServer.done(c);
     _ = try c.readRequest();
-    try c.send(event_stream_head ++ "data: hi\n\ndata: there\n\n");
+    const body = "data: hi\n\ndata: there\n\n";
+    try c.send(event_stream_head ++ body);
     for (0..5000) |_| {
         t.net.mutex.lockUncancelable(testing.io);
-        const in = t.net.jobs.items.len == 1 and t.net.jobs.items[0].unread >= 24;
+        const in = t.net.jobs.items.len == 1 and t.net.jobs.items[0].unread >= body.len;
         t.net.mutex.unlock(testing.io);
         if (in) break;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
@@ -4483,6 +4485,23 @@ test "#920 review: out of memory while a stream's bytes are taken leaves them to
     try testing.expect(got.items[0].kind == .open);
     try testing.expectEqualStrings("hi", got.items[1].kind.message.data);
     try testing.expectEqualStrings("there", got.items[2].kind.message.data);
+}
+
+test "#920 review: an event whose line came in an earlier chunk has room for its text when it ends" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.listen(.{ .url = t.url(&buf, "/events") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send(event_stream_head ++ "data: " ++ @as([4096]u8, @splat('x')));
+    const opened = try waitEvents(&t, 10, 1);
+    try testing.expect(opened[0].kind == .open);
+    for (0..20) |_| _ = try t.net.takeEvents(t.arena.allocator(), 10); // the line's bytes, held
+    try c.send("\n\n");
+    const got = try waitEvents(&t, 20, 1);
+    try testing.expectEqual(4096, got[0].kind.message.data.len);
 }
 
 test "listen: events as they come; the server closing reconnects after its retry, sending the last ID" {
