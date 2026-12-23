@@ -22,7 +22,7 @@
 //! the width) for the app to set from its own buttons.
 //!
 //! Spec: https://developer.gnome.org/hig/patterns/containers/document-views.html
-// ponytail: text can't be selected (#904); find marks the pages in
+// ponytail: a selection stays on one page (#904); find marks the pages in
 // view, not the whole document, and doesn't step through matches (#905).
 // A read that ran out of memory is tried again in the next frame built
 // for another reason.
@@ -37,6 +37,7 @@ const Scroll = @import("../core/scroll.zig").Scroll;
 const common = @import("common.zig");
 const Waker = @import("../core/wake.zig");
 const progress = @import("progress.zig");
+const edit = @import("edit.zig");
 
 /// A PDF view's document, the pages it read and its zoom: the app's,
 /// kept across frames.
@@ -55,9 +56,24 @@ pub const PdfView = struct {
     source: u64 = 0,
     /// Pages read, on whatever thread (tests).
     pages_read: u64 = 0,
+    /// The text selected, on one page (#904): bytes of its
+    /// `pdf.TextLayout`'s text, the anchor where it began.
+    // ponytail: a selection stays on one page; across pages, a
+    // document-wide layout.
+    selection: ?Selection = null,
+    /// Presses in a row (1 to 3: caret, word, line), the last one's time
+    /// and place; whether a drag is selecting; the selection last offered
+    /// as the primary selection.
+    clicks: u8 = 0,
+    click_time: u32 = 0,
+    click_at: [2]f32 = .{ 0, 0 },
+    dragging: bool = false,
+    primary: u64 = 0,
     /// Off the frame's thread (`Frame.io`): what its reader shares with
     /// the frames; made with the first frame given an Io.
     shared: ?*Shared = null,
+
+    pub const Selection = struct { page: usize, anchor: usize, caret: usize };
 
     const Kept = struct {
         /// Null: it couldn't be read.
@@ -102,6 +118,18 @@ pub const PdfView = struct {
         var it = v.kept.valueIterator();
         while (it.next()) |k| if (k.page) |*p| p.deinit();
         v.kept.deinit(v.gpa);
+    }
+
+    /// The text selected, in `a`; null when nothing is (or its page
+    /// isn't read any more).
+    pub fn selectedText(v: *const PdfView, a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+        const sel = v.selection orelse return null;
+        const kp = v.kept.getPtr(sel.page) orelse return null;
+        const page = if (kp.page) |*p| p else return null;
+        const l = try page.layout(a);
+        const lo = @min(sel.anchor, sel.caret, l.text.len);
+        const hi = @min(@max(sel.anchor, sel.caret), l.text.len);
+        return l.text[lo..hi];
     }
 
     /// Tests: the reader waits before each page until `releaseReads`.
@@ -255,9 +283,12 @@ pub const Result = struct {
 };
 
 /// A PDF view over `rect` (pixels): `view`'s pages one under another on
-/// the theme's background, scrolled, zoomed. A focus stop, a `document`
-/// node named by `label` holding a `group` per page in view ("Page 2 of
-/// 9", its text the value). A page that can't be read is a blank sheet.
+/// the theme's background, scrolled, zoomed; text selected by the
+/// pointer (`PdfView.selection`, #904). A focus stop, a read-only
+/// `document` node named by `label` (the selected page's text and caret,
+/// else the page in view's) holding a read-only `document` per page in
+/// view ("Page 2 of 9", its text the value, the selection's page its
+/// caret). A page that can't be read is a blank sheet.
 pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, view: *PdfView, opts: Options) (error{OutOfMemory} || Store.Error)!Result {
     const id = f.id(src, opts.key);
     const scroll_id = f.id(src, opts.key ^ 0x9df1_7a3c_44e0_b215);
@@ -311,8 +342,6 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     s.x = std.math.clamp(s.x, 0, @max(0, bounds.content_w - rect.w));
     s.y = std.math.clamp(s.y, 0, @max(0, bounds.content_h - rect.h));
 
-    try f.beginNode(.{ .id = id, .role = .document, .label = opts.label, .bounds = rect });
-    try s.begin(f, rect);
     var result: Result = .{ .zoom = z, .page = current(view, s.y + rect.h / 2, z, gap) };
     const inner: f32 = @floatCast(@max(rect.w - 2 * gap - bar, widest * z));
     // The pages in view, and their paper.
@@ -330,25 +359,65 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const want = try f.arena.alloc(usize, shown.items.len);
     for (shown.items, want) |sp, *k| k.* = sp.k;
     const off_thread = try exchange(view, f, want);
-    for (shown.items) |sp| {
-        const k = sp.k;
-        const paper = sp.paper;
+    const pages = try f.arena.alloc(Shown, shown.items.len);
+    for (shown.items, pages) |sp, *pg| {
         // Off the frame's thread a page not in yet is a blank sheet.
         var waiting = false;
-        const page = if (!off_thread) try pageOf(view, f.serial, k) else if (view.kept.getPtr(k)) |kp| blk: {
+        const page = if (!off_thread) try pageOf(view, f.serial, sp.k) else if (view.kept.getPtr(sp.k)) |kp| blk: {
             kp.used = f.serial;
             break :blk if (kp.page) |*p| p else null;
         } else blk: {
             waiting = true;
             break :blk null;
         };
+        pg.* = .{ .k = sp.k, .paper = sp.paper, .page = page, .waiting = waiting, .layout = if (page) |p| try p.layout(f.arena) else null };
+    }
+    try select(f, id, i, view, pages, result.page);
+    // The view holds the selected page's text and caret (else the page
+    // in view's): what the Edit menu and screen readers read from the
+    // focused node.
+    // ponytail: zui has no page role (AT-SPI's ROLE_PAGE, Evince's); a
+    // page is a read-only document inside the view's.
+    var outer_text: []const u8 = "";
+    var outer_caret: ?@import("../core/semantics.zig").Caret = null;
+    for (pages) |pg| if (pg.layout) |l| {
+        if (view.selection) |sel| if (sel.page == pg.k) {
+            outer_text = l.text;
+            outer_caret = .of(sel.caret, sel.anchor, l.text.len);
+            break;
+        };
+        if (pg.k == result.page and outer_caret == null) outer_text = l.text;
+    };
+    try f.beginNode(.{ .id = id, .role = .document, .label = opts.label, .value = outer_text, .bounds = rect, .read_only = true, .caret = outer_caret });
+    try s.begin(f, rect);
+    for (pages) |pg| {
+        const k = pg.k;
+        const paper = pg.paper;
+        const waiting = pg.waiting;
         var text: []const u8 = "";
-        if (page) |p| {
-            try p.draw(paper, f);
-            text = try p.text(f.arena);
+        var caret: ?@import("../core/semantics.zig").Caret = null;
+        if (pg.page) |p| {
+            const l = pg.layout.?;
+            text = l.text;
+            var under: std.ArrayList(DrawList.Command) = .empty;
+            if (view.selection) |sel| if (sel.page == k) {
+                caret = .of(sel.caret, sel.anchor, text.len);
+                // Paper is white whatever the theme: the light theme's
+                // selection color (high contrast's at high contrast),
+                // under the text.
+                const Theme = @import("../core/theme.zig").Theme;
+                const color = if (f.theme.level == .aaa) Theme.light.highContrast().colors.selection else Theme.light.colors.selection;
+                const onto = p.fitFor(paper);
+                for (try l.boxes(f.arena, @min(sel.anchor, sel.caret), @max(sel.anchor, sel.caret))) |b| {
+                    const a = onto.apply(.{ .x = b.x, .y = b.y });
+                    const z2 = onto.apply(.{ .x = b.x + b.w, .y = b.y + b.h });
+                    try under.append(f.arena, .{ .rect = .{ .bounds = .{ .x = @min(a.x, z2.x), .y = @min(a.y, z2.y), .w = @abs(z2.x - a.x), .h = @abs(z2.y - a.y) }, .color = color } });
+                }
+            };
+            try p.drawOver(paper, f, under.items);
             if (opts.find.len > 0) result.matches += try mark(f, p, paper, opts.find);
         } else try f.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
-        try f.beginNode(.{ .role = .group, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper, .busy = waiting });
+        try f.beginNode(.{ .role = .document, .label = try std.fmt.allocPrint(f.arena, "Page {d} of {d}", .{ k + 1, n }), .value = text, .bounds = paper, .busy = waiting, .caret = caret, .read_only = true });
         if (waiting) {
             // Coming: a spinner on its sheet, so it isn't taken for empty.
             result.pending += 1;
@@ -363,6 +432,121 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     f.endNode();
     try forget(view, f.serial);
     return result;
+}
+
+/// A page in view this frame: its paper, the page read (null: not yet,
+/// or it can't be) and its text's layout.
+const Shown = struct { k: usize, paper: Rect, page: ?*const pdf.Page, waiting: bool, layout: ?pdf.TextLayout };
+
+/// Page `pg`'s text byte nearest the window point (`x`, `y`); null
+/// without text.
+fn hitOn(pg: Shown, x: f32, y: f32) ?usize {
+    const l = pg.layout orelse return null;
+    const back = pg.page.?.fitFor(pg.paper).inverse() orelse return null;
+    return l.hit(back.apply(.{ .x = x, .y = y }));
+}
+
+/// Whether the window point (`x`, `y`) is over page `pg`'s text.
+fn overText(f: *Ui.Frame, pg: Shown, x: f32, y: f32) error{OutOfMemory}!bool {
+    const l = pg.layout orelse return false;
+    if (!inside(pg.paper, x, y)) return false;
+    const back = pg.page.?.fitFor(pg.paper).inverse() orelse return false;
+    const at = back.apply(.{ .x = x, .y = y });
+    for (try l.boxes(f.arena, 0, l.text.len)) |b| if (inside(b, at.x, at.y)) return true;
+    return false;
+}
+
+fn inside(r: Rect, x: f32, y: f32) bool {
+    return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+}
+
+/// The frame's selecting, in event order (#904): presses on a page's
+/// text place the caret, double and triple ones a word and a line, Shift
+/// extends, a drag moves the caret; keys sent to the view: Ctrl+A the
+// ponytail: no caret navigation (Evince's F7, Shift+arrows): part of a
+// page is selected with the pointer only; a drag past the view's edge
+// doesn't scroll.
+/// page in view (`in_view`), Ctrl+C copies, Escape clears.
+fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, view: *PdfView, pages: []const Shown, in_view: usize) error{OutOfMemory}!void {
+    for (f.events, 0..) |e, n| switch (e) {
+        .pointer_button => |b| if (b.button == .left) {
+            if (!b.pressed) {
+                view.dragging = false;
+                continue;
+            }
+            const ours = if (f.targets.len == f.events.len) f.targets[n] == id else i.pressed;
+            if (!ours) continue;
+            const pg = for (pages) |pg| {
+                if (inside(pg.paper, b.x, b.y)) break pg;
+            } else null;
+            const at = if (pg) |p| hitOn(p, b.x, b.y) else null;
+            if (at == null) {
+                view.selection = null;
+                view.dragging = false;
+                view.clicks = 0;
+                continue;
+            }
+            const text = pg.?.layout.?.text;
+            const near = 3 * f.scale;
+            const again = !b.mods.shift and view.clicks > 0 and b.time != 0 and b.time -% view.click_time <= common.doubleClickMs(f) and
+                @abs(b.x - view.click_at[0]) <= near and @abs(b.y - view.click_at[1]) <= near;
+            view.clicks = if (again) view.clicks % 3 + 1 else 1;
+            view.click_time = b.time;
+            view.click_at = .{ b.x, b.y };
+            // ponytail: a drag after a double or triple click keeps the
+            // selection, as the text field's.
+            view.dragging = view.clicks == 1;
+            const k = pg.?.k;
+            view.selection = switch (view.clicks) {
+                1 => .{ .page = k, .caret = at.?, .anchor = if (b.mods.shift) if (view.selection) |s| (if (s.page == k) s.anchor else at.?) else at.? else at.? },
+                2 => blk: {
+                    const w = edit.wordAround(text, at.?);
+                    break :blk .{ .page = k, .anchor = w[0], .caret = w[1] };
+                },
+                else => blk: {
+                    const lo = if (std.mem.lastIndexOfScalar(u8, text[0..at.?], '\n')) |j| j + 1 else 0;
+                    const hi = std.mem.indexOfScalarPos(u8, text, at.?, '\n') orelse text.len;
+                    break :blk .{ .page = k, .anchor = lo, .caret = hi };
+                },
+            };
+        },
+        .pointer_motion => |m| if (view.dragging) if (view.selection) |*sel| {
+            for (pages) |pg| if (pg.k == sel.page) {
+                if (hitOn(pg, m.x, m.y)) |at| sel.caret = at;
+            };
+        },
+        .key => |k| if (k.pressed and common.sentTo(f, n, id, i)) {
+            const m = k.mods;
+            if (m.ctrl and !m.alt and !m.shift and !m.super and k.sym == .a) {
+                for (pages) |pg| if (pg.k == in_view) if (pg.layout) |l| {
+                    view.selection = .{ .page = pg.k, .anchor = 0, .caret = l.text.len };
+                };
+            } else if (m.ctrl and !m.alt and !m.shift and !m.super and k.sym == .c) {
+                if (try view.selectedText(f.arena)) |t| if (t.len > 0) {
+                    _ = try f.copy(t);
+                };
+            } else if (k.sym == .escape and !m.ctrl and !m.alt and !m.shift and !m.super and !f.escape_taken) {
+                const t = try view.selectedText(f.arena);
+                if (t != null and t.?.len > 0) {
+                    view.selection = null;
+                    f.escape_taken = true;
+                }
+            }
+        },
+        else => {},
+    };
+    if (!i.active) view.dragging = false;
+    if (!view.dragging) if (view.selection) |sel| {
+        const t = (try view.selectedText(f.arena)) orelse "";
+        try common.offerPrimary(f, &view.primary, t, @min(sel.anchor, sel.caret));
+    };
+    // An I-beam over text.
+    if (view.dragging) {
+        f.cursor = .text;
+    } else if (i.hovered) if (f.pointer) |p| for (pages) |pg| if (try overText(f, pg, p.x, p.y)) {
+        f.cursor = .text;
+        break;
+    };
 }
 
 const step: f32 = 1.25;
@@ -464,6 +648,7 @@ fn mark(f: *Ui.Frame, p: *const pdf.Page, paper: Rect, find: []const u8) error{O
 const testing = std.testing;
 const t_ui = @import("test_ui.zig");
 const test_pdf = @import("../media/pdf/test_pdf.zig");
+const golden = @import("../render/golden.zig");
 
 /// Three 200 × 100 pages, "Hello World" on the first, "Page two" on the
 /// second, the third empty.
@@ -498,6 +683,8 @@ const Fixture = struct {
     /// Frames given an Io, as `run`'s are: pages read off the frame's
     /// thread.
     io: bool = false,
+    clip: t_ui.FakeClipboard = .{},
+    prim: t_ui.FakeClipboard = .{},
 
     fn init(x: *Fixture) !void {
         x.* = .{};
@@ -511,6 +698,8 @@ const Fixture = struct {
         x.view.deinit();
         x.doc.deinit();
         testing.allocator.free(x.bytes);
+        x.clip.deinit();
+        x.prim.deinit();
         x.t.deinit();
     }
 
@@ -522,6 +711,8 @@ const Fixture = struct {
             x.f.io = testing.io;
             x.f.waker = &x.t.ui.waker;
         }
+        x.f.clipboard = x.clip.clipboard();
+        x.f.primary = x.prim.clipboard();
         x.last = try pdfView(&x.f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &x.view, x.opts);
         try x.f.end();
     }
@@ -546,19 +737,193 @@ test "#240: a PDF view fits its pages' width, one under another; only those in v
     try testing.expectEqual(Rect{ .x = 8, .y = 116, .w = 200, .h = 100 }, p[1]);
     try testing.expectEqual(2, x.view.kept.count());
     try testing.expectEqual(0, x.last.page);
-    // A document node, each page in view a group named by its number, its
+    // A document node, each page in view a document named by its number, its
     // text its value.
     var doc_node = false;
     var pages: usize = 0;
     for (x.f.semantics.nodes.items) |n| {
         if (n.role == .document and std.mem.eql(u8, n.label, "Report")) doc_node = true;
-        if (n.role == .group and std.mem.eql(u8, n.label, "Page 1 of 3")) {
+        if (n.role == .document and std.mem.eql(u8, n.label, "Page 1 of 3")) {
             pages += 1;
             try testing.expectEqualStrings("Hello World", n.value);
         }
     }
     try testing.expect(doc_node);
     try testing.expectEqual(1, pages);
+}
+
+fn pressAt(ui: *Ui, x: f32, y: f32, time: u32, mods: @import("../platform/key.zig").Mods) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y, .time = time, .mods = mods } });
+}
+
+fn releaseAt(ui: *Ui, x: f32, y: f32, time: u32) void {
+    ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y, .time = time } });
+}
+
+/// The first page's "Hello World": its baseline 58 down the view.
+const line_y = 56;
+
+fn selected(x: *Fixture) ![]const u8 {
+    return (try x.view.selectedText(x.f.arena)) orelse "";
+}
+
+test "#904: a drag selects a page's text, Ctrl+C in the same frame copies it; offered as the primary selection, drawn in the selection color" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 1100);
+    t_ui.keyWith(&x.t.ui, .c, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    try testing.expectEqualStrings("Hello World", x.clip.text.items);
+    try testing.expectEqualStrings("Hello World", x.prim.text.items);
+    var marked = false;
+    for (x.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, @import("../core/theme.zig").Theme.light.colors.selection)) {
+        marked = true;
+        try testing.expect(c.rect.bounds.x >= 8 + 19 and c.rect.bounds.y > 8 and c.rect.bounds.y + c.rect.bounds.h < 8 + 100);
+    };
+    try testing.expect(marked);
+    // The page a document with its caret: AT-SPI's Text.
+    var page = false;
+    for (x.f.semantics.nodes.items) |n| if (std.mem.eql(u8, n.label, "Page 1 of 3")) {
+        page = true;
+        try testing.expectEqual(.document, n.role);
+        try testing.expectEqual(11, n.caret.?.at);
+        try testing.expectEqual(0, n.caret.?.anchor);
+    };
+    try testing.expect(page);
+    // Part of it: from inside "World" back to its start.
+    pressAt(&x.t.ui, 200, line_y, 5000, .{});
+    releaseAt(&x.t.ui, 20, line_y, 5100);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+}
+
+test "#904: a double click picks a word, a triple the line; Shift+click extends; Ctrl+A the page in view; Escape clears" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    t_ui.click(&x.t.ui, 75, line_y);
+    try x.frame();
+    const at = x.view.selection.?.caret;
+    // A click a frame (#534).
+    for ([_]u32{ 1000, 1100 }) |time| {
+        pressAt(&x.t.ui, 75, line_y, time, .{});
+        releaseAt(&x.t.ui, 75, line_y, time + 10);
+        try x.frame();
+    }
+    try testing.expectEqualStrings("World", try selected(&x));
+    pressAt(&x.t.ui, 75, line_y, 1200, .{});
+    releaseAt(&x.t.ui, 75, line_y, 1210);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    t_ui.key(&x.t.ui, .escape);
+    try x.frame();
+    try testing.expectEqualStrings("", try selected(&x));
+    try testing.expect(x.f.escape_taken);
+    // Escape again isn't the view's.
+    t_ui.key(&x.t.ui, .escape);
+    try x.frame();
+    try testing.expect(!x.f.escape_taken);
+    pressAt(&x.t.ui, 20, line_y, 5000, .{});
+    releaseAt(&x.t.ui, 20, line_y, 5010);
+    pressAt(&x.t.ui, 75, line_y, 8000, .{ .shift = true });
+    releaseAt(&x.t.ui, 75, line_y, 8010);
+    try x.frame();
+    try x.frame();
+    try testing.expectEqualStrings("Hello World"[0..at], try selected(&x));
+    t_ui.keyWith(&x.t.ui, .a, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    // A press on a page with no text, or off the pages, clears it.
+    t_ui.click(&x.t.ui, 4, 4);
+    try x.frame();
+    try testing.expectEqualStrings("", try selected(&x));
+}
+
+test "golden: a PDF view with a word selected, dark, light and high contrast" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    x.view.selection = .{ .page = 0, .anchor = 0, .caret = 5 };
+    const Theme = @import("../core/theme.zig").Theme;
+    const themes = [_]Theme{ Theme.dark, Theme.light, Theme.dark.highContrast() };
+    inline for (.{ "pdf_view_selection_dark", "pdf_view_selection_light", "pdf_view_selection_high_contrast" }, 0..) |gname, k| {
+        x.t.ui.theme = themes[k];
+        var f = try x.t.frame(226, 116, 1);
+        _ = try pdfView(&f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 116 }, &x.view, x.opts);
+        const bm = try x.t.render(&f);
+        defer testing.allocator.free(bm.pixels);
+        try golden.expectMatches(bm, gname);
+    }
+}
+
+test "review of #904: the view and its pages are read-only; the focused view holds the selected page's text and caret, so the Edit menu reads it" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 1100);
+    try x.frame();
+    try x.frame();
+    for (x.f.semantics.nodes.items) |n| if (n.role == .document) try testing.expect(n.state.read_only);
+    const outer = for (x.f.semantics.nodes.items) |n| {
+        if (std.mem.eql(u8, n.label, "Report")) break n;
+    } else unreachable;
+    try testing.expectEqualStrings("Hello World", outer.value);
+    try testing.expectEqual(11, outer.caret.?.at);
+    // `Ui.editCaps` reads that: a read-only document with a selection
+    // copies and selects all, takes no paste (its own test).
+}
+
+test "review of #904: Ctrl+C copies a selection scrolled out of view; a quick Shift+click extends, never a double click" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 20, line_y, 1010);
+    try x.frame();
+    pressAt(&x.t.ui, 205, line_y, 1100, .{ .shift = true });
+    releaseAt(&x.t.ui, 205, line_y, 1110);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    // Shift at the same place soon after: still a caret, not a word.
+    pressAt(&x.t.ui, 75, line_y, 2000, .{});
+    releaseAt(&x.t.ui, 75, line_y, 2010);
+    try x.frame();
+    pressAt(&x.t.ui, 76, line_y, 2100, .{ .shift = true });
+    releaseAt(&x.t.ui, 76, line_y, 2110);
+    try x.frame();
+    try testing.expect((try selected(&x)).len <= 1);
+    t_ui.keyWith(&x.t.ui, .a, .{ .ctrl = true });
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    try x.frame();
+    try testing.expectEqual(2, x.last.page);
+    t_ui.keyWith(&x.t.ui, .c, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", x.clip.text.items);
+}
+
+test "#904: the I-beam over a page's text, not over its blank paper" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 40, .y = line_y } });
+    try x.frame();
+    try testing.expectEqual(.text, x.f.cursor);
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 150, .y = 100 } });
+    try x.frame();
+    try testing.expectEqual(.default, x.f.cursor);
 }
 
 test "#240: scrolling reads the pages coming into view, keeps at most max_kept" {
@@ -698,7 +1063,7 @@ test "#240: pages drawn this frame are kept past max_kept; the page in a gap at 
 
 fn busyPages(f: *const Ui.Frame) usize {
     var n: usize = 0;
-    for (f.semantics.nodes.items) |node| if (node.role == .group and node.state.busy) {
+    for (f.semantics.nodes.items) |node| if (node.role == .document and node.state.busy) {
         n += 1;
     };
     return n;

@@ -74,11 +74,15 @@ const Shown = struct {
 
     /// Page space into `rect`: the page scaled to fit, centered.
     fn transformFor(s: Shown, rect: DrawList.Rect) Transform {
+        return s.screen().then(s.fitFor(rect));
+    }
+
+    /// Screen space into `rect`: scaled to fit, centered.
+    fn fitFor(s: Shown, rect: DrawList.Rect) Transform {
         const sz = s.size();
         if (!(sz.w > 0 and sz.h > 0)) return .translation(rect.x, rect.y);
         const k = @min(rect.w / sz.w, rect.h / sz.h);
-        const fit: Transform = .{ .a = k, .d = k, .e = rect.x + (rect.w - sz.w * k) / 2, .f = rect.y + (rect.h - sz.h * k) / 2 };
-        return s.screen().then(fit);
+        return .{ .a = k, .d = k, .e = rect.x + (rect.w - sz.w * k) / 2, .f = rect.y + (rect.h - sz.h * k) / 2 };
     }
 };
 
@@ -366,11 +370,18 @@ pub const Page = struct {
     /// (anything with `draw(DrawList.Command) !void`): white paper, then
     /// what the page draws. The commands borrow the page's memory.
     pub fn draw(p: *const Page, rect: DrawList.Rect, sink: anytype) !void {
+        return p.drawOver(rect, sink, &.{});
+    }
+
+    /// `draw`, with `under` drawn on the paper before what the page
+    /// draws (a text selection's highlight, #904).
+    pub fn drawOver(p: *const Page, rect: DrawList.Rect, sink: anytype, under: []const DrawList.Command) !void {
         const v = p.transformFor(rect);
         const b = p.shown.box;
         const paper = boxOn(v, .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] });
         try sink.draw(.{ .push_clip = paper });
         try sink.draw(.{ .rect = .{ .bounds = paper, .color = .{ .r = 255, .g = 255, .b = 255 } } });
+        for (under) |c| try sink.draw(c);
         for (p.items) |it| switch (it) {
             .shape => |s| {
                 var q = s;
@@ -417,19 +428,34 @@ pub const Page = struct {
     }
 
     /// The page's text, in reading order as the page is shown (turned
-    /// by its Rotate): lines from the top, each line's spans from the left, a space between words apart and a newline
-    /// between lines. The caller owns it (free with `a`).
+    /// by its Rotate): lines from the top, each line's spans from the
+    /// left, a space between words apart and a newline between lines.
+    /// The caller owns it (free with `a`).
     pub fn text(p: *const Page, a: std.mem.Allocator) error{OutOfMemory}![]u8 {
-        // Each span where it's shown (the page turned, y down): its
-        // baseline's height and its left and right ends.
-        const Placed = struct { text: []const u8, y: f32, left: f32, right: f32, size: f32 };
+        const l = try p.layout(a);
+        a.free(l.pieces);
+        return @constCast(l.text);
+    }
+
+    /// The page's text (`text`) and where each piece of it is shown
+    /// (#904): in shown space, a point a unit, y down, the page turned,
+    /// its top left corner at the origin (`fitFor` takes it into a
+    /// rectangle). The caller owns both slices (`a`); the pieces'
+    /// carets are the page's.
+    pub fn layout(p: *const Page, a: std.mem.Allocator) error{OutOfMemory}!TextLayout {
+        // Each span where it's shown: its baseline's height and its left
+        // and right ends.
+        const Placed = struct { span: usize, y: f32, left: f32, right: f32, size: f32 };
         const screen = p.shown.screen();
         const spans = try a.alloc(Placed, p.spans.len);
         defer a.free(spans);
-        for (spans, p.spans) |*s, sp| {
+        for (spans, p.spans, 0..) |*s, sp, k| {
             const from = screen.apply(.{ .x = sp.x, .y = sp.y });
-            const to = screen.apply(.{ .x = sp.x + sp.width, .y = sp.y });
-            s.* = .{ .text = sp.text, .y = from.y, .left = @min(from.x, to.x), .right = @max(from.x, to.x), .size = sp.size };
+            // Its run signed: a pen moved back (a TJ gap, negative
+            // spacing) ends behind where it began.
+            const run = if (sp.carets.len == sp.text.len + 1) sp.carets[sp.text.len] else sp.width;
+            const to = screen.apply(.{ .x = sp.x + run * sp.dir.x, .y = sp.y + run * sp.dir.y });
+            s.* = .{ .span = k, .y = from.y, .left = @min(from.x, to.x), .right = @max(from.x, to.x), .size = sp.size };
         }
         std.sort.pdq(Placed, spans, {}, struct {
             fn lessThan(_: void, x: Placed, y: Placed) bool {
@@ -438,6 +464,8 @@ pub const Page = struct {
         }.lessThan);
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
+        var pieces: std.ArrayList(TextLayout.Piece) = .empty;
+        errdefer pieces.deinit(a);
         var start: usize = 0;
         while (start < spans.len) {
             // A line: spans whose baselines are within half a size of the first's.
@@ -454,14 +482,141 @@ pub const Page = struct {
             if (out.items.len > 0) try out.append(a, '\n');
             var right: ?f32 = null;
             for (line) |s| {
-                if (s.text.len == 0) continue;
-                if (right) |r| if (s.left - r > 0.15 * s.size and out.items.len > 0 and out.items[out.items.len - 1] != ' ' and s.text[0] != ' ') {
+                const sp = p.spans[s.span];
+                if (sp.text.len == 0) continue;
+                if (right) |r| if (s.left - r > 0.15 * s.size and out.items.len > 0 and out.items[out.items.len - 1] != ' ' and sp.text[0] != ' ') {
                     try out.append(a, ' ');
                 };
-                try out.appendSlice(a, s.text);
+                const o = screen.apply(.{ .x = sp.x, .y = sp.y });
+                // Up the glyphs: a quarter turn from the baseline, page space y up.
+                try pieces.append(a, .{
+                    .start = out.items.len,
+                    .len = sp.text.len,
+                    .origin = o,
+                    .dir = linear(screen, sp.dir),
+                    .up = linear(screen, .{ .x = -sp.dir.y, .y = sp.dir.x }),
+                    .size = sp.size,
+                    .carets = if (sp.carets.len == sp.text.len + 1) sp.carets else &.{},
+                });
+                try out.appendSlice(a, sp.text);
                 right = s.right;
             }
             start = end;
+        }
+        const pieces_owned = try pieces.toOwnedSlice(a);
+        errdefer a.free(pieces_owned);
+        return .{ .text = try out.toOwnedSlice(a), .pieces = pieces_owned };
+    }
+
+    /// Shown space (`layout`'s) into `rect`, as `draw` fits the page.
+    pub fn fitFor(p: *const Page, rect: DrawList.Rect) Transform {
+        return p.shown.fitFor(rect);
+    }
+};
+
+/// `v` through `t`'s linear part (a direction).
+fn linear(t: Transform, v: path.Point) path.Point {
+    return .{ .x = t.a * v.x + t.c * v.y, .y = t.b * v.x + t.d * v.y };
+}
+
+/// A page's text and where it's shown (`Page.layout`, #904).
+pub const TextLayout = struct {
+    /// As `Page.text`.
+    text: []const u8,
+    /// The spans' text in it, in its order; the spaces and newlines
+    /// between them are no piece's.
+    pieces: []const Piece,
+
+    /// A span's text at `text[start..][0..len]`, in shown space.
+    pub const Piece = struct {
+        start: usize,
+        len: usize,
+        /// Its baseline's start, the way it runs and the way its glyphs
+        /// stand (units).
+        origin: path.Point,
+        dir: path.Point,
+        up: path.Point,
+        size: f32,
+        /// Each byte's start along `dir` from `origin`, its end last
+        /// (`len + 1`); empty when not known (then spread evenly over
+        /// nothing: no box, and hits at its start).
+        carets: []const f32,
+
+        fn caret(pc: Piece, k: usize) f32 {
+            return if (pc.carets.len == pc.len + 1) pc.carets[k] else 0;
+        }
+    };
+
+    /// How far below the baseline and above it a line's boxes reach, in
+    /// sizes.
+    const below = 0.25;
+    const above = 0.85;
+
+    /// The byte of `text` at the caret nearest `at` (shown space): on
+    /// the nearest line, then the nearest place along it, at a UTF-8
+    /// character's start or the piece's end. Null without text.
+    pub fn hit(l: TextLayout, at: path.Point) ?usize {
+        var best: ?usize = null;
+        var best_line = std.math.inf(f32);
+        var best_along = std.math.inf(f32);
+        for (l.pieces) |pc| {
+            const vx = at.x - pc.origin.x;
+            const vy = at.y - pc.origin.y;
+            const u = vx * pc.dir.x + vy * pc.dir.y;
+            const w = vx * pc.up.x + vy * pc.up.y;
+            const line = if (w < -below * pc.size) -below * pc.size - w else if (w > above * pc.size) w - above * pc.size else 0;
+            const first = pc.caret(0);
+            const last = pc.caret(pc.len);
+            const along = if (u < first) first - u else if (u > last) u - last else 0;
+            if (!(line < best_line or (line == best_line and along < best_along))) continue;
+            best_line = line;
+            best_along = along;
+            var k_best: usize = 0;
+            var d_best = std.math.inf(f32);
+            const t = l.text[pc.start..][0..pc.len];
+            for (0..pc.len + 1) |k| {
+                if (k < pc.len and t[k] & 0xc0 == 0x80) continue; // inside a character
+                const d = @abs(pc.caret(k) - u);
+                if (d < d_best) {
+                    d_best = d;
+                    k_best = k;
+                }
+            }
+            best = pc.start + k_best;
+        }
+        return best;
+    }
+
+    /// The boxes (shown space) bytes `from..to` of `text` cover: one per
+    /// piece they reach, its line's height; nothing for the spaces and
+    /// newlines between pieces. In `a`.
+    // ponytail: a box is the bounds of the piece's turned part: exact for
+    // text along the page's axes (a page turned any quarter), loose for
+    // slanted text.
+    pub fn boxes(l: TextLayout, a: std.mem.Allocator, from: usize, to: usize) error{OutOfMemory}![]DrawList.Rect {
+        var out: std.ArrayList(DrawList.Rect) = .empty;
+        errdefer out.deinit(a);
+        for (l.pieces) |pc| {
+            const s = @max(from, pc.start);
+            const e = @min(to, pc.start + pc.len);
+            if (s >= e) continue;
+            const ua = pc.caret(s - pc.start);
+            const ub = pc.caret(e - pc.start);
+            var x0 = std.math.inf(f32);
+            var y0 = std.math.inf(f32);
+            var x1 = -std.math.inf(f32);
+            var y1 = -std.math.inf(f32);
+            for ([2]f32{ ua, ub }) |u| for ([2]f32{ -below, above }) |h| {
+                const x = pc.origin.x + pc.dir.x * u + pc.up.x * h * pc.size;
+                const y = pc.origin.y + pc.dir.y * u + pc.up.y * h * pc.size;
+                x0 = @min(x0, x);
+                y0 = @min(y0, y);
+                x1 = @max(x1, x);
+                y1 = @max(y1, y);
+            };
+            const r: DrawList.Rect = .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+            if (!(r.w > 0 and r.h > 0) or !std.math.isFinite(r.x + r.y + r.w + r.h)) continue;
+            try out.append(a, r);
         }
         return out.toOwnedSlice(a);
     }
@@ -525,6 +680,140 @@ test "a page's text, in reading order: lines top down, spans left to right" {
     try testing.expectEqual(3, p.spans.len);
     const text = try p.text(a);
     try testing.expectEqualStrings("Hello World\nNext", text);
+}
+
+fn layoutPage(a: std.mem.Allocator, rotate: []const u8, ops: []const u8) !Document {
+    return testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        try std.fmt.allocPrint(a, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {s} /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>", .{rotate}),
+        try contents(a, ops),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 68 /Widths [600 700 600 700] >>",
+    });
+}
+
+test "#904: a page's text layout: hit finds the nearest caret, boxes cover the bytes, as the page is shown" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try layoutPage(a, "", "BT /F1 10 Tf 20 50 Td (AB) Tj 0 -20 Td (CD) Tj ET");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const l = try p.layout(a);
+    try testing.expectEqualStrings("AB\nCD", l.text);
+    try testing.expectEqual(2, l.pieces.len);
+    try testing.expectEqual(3, l.pieces[1].start);
+    // Shown space: y down, the first baseline at 100 - 50.
+    try testing.expectEqual(1, l.hit(.{ .x = 24, .y = 47 }).?);
+    try testing.expectEqual(2, l.hit(.{ .x = 150, .y = 47 }).?); // past its end
+    try testing.expectEqual(0, l.hit(.{ .x = 0, .y = 5 }).?); // above it all: the first line
+    try testing.expectEqual(4, l.hit(.{ .x = 25, .y = 68 }).?); // the second line
+    const b = try l.boxes(a, 0, 1);
+    try testing.expectEqual(1, b.len);
+    try testing.expectEqual(DrawList.Rect{ .x = 20, .y = 41.5, .w = 6, .h = 11 }, b[0]);
+    // Across the line break: a box on each line.
+    try testing.expectEqual(2, (try l.boxes(a, 1, 4)).len);
+    try testing.expectEqual(0, (try l.boxes(a, 2, 3)).len); // the newline alone
+    // Page.text is the layout's.
+    try testing.expectEqualStrings(l.text, try p.text(a));
+}
+
+test "#904: hit stops at a character's start, and picks the nearer piece on a line" {
+    const pieces = [_]TextLayout.Piece{
+        .{ .start = 0, .len = 4, .origin = .{ .x = 0, .y = 10 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 5, 7.5, 10, 15 } },
+        .{ .start = 5, .len = 1, .origin = .{ .x = 40, .y = 10 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 5 } },
+    };
+    const l: TextLayout = .{ .text = "a\xc3\xa9b c", .pieces = &pieces };
+    // Inside é's two bytes: before it or after it, never between.
+    try testing.expectEqual(1, l.hit(.{ .x = 7, .y = 8 }).?);
+    try testing.expectEqual(3, l.hit(.{ .x = 9, .y = 8 }).?);
+    // Nearer the second piece than the first's end.
+    try testing.expectEqual(5, l.hit(.{ .x = 39, .y = 8 }).?);
+    try testing.expectEqual(4, l.hit(.{ .x = 20, .y = 8 }).?);
+}
+
+test "#904: text turned on an upright page: its box stands on its own baseline" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try layoutPage(a, "", "q 0 1 -1 0 100 0 cm BT /F1 10 Tf 20 50 Td (A) Tj ET Q");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const l = try p.layout(a);
+    try testing.expectEqual(DrawList.Rect{ .x = 41.5, .y = 74, .w = 11, .h = 6 }, (try l.boxes(a, 0, 1))[0]);
+}
+
+test "#904: out of memory making a page's layout leaks nothing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var d = try layoutPage(arena.allocator(), "", "BT /F1 10 Tf 20 50 Td (AB) Tj 0 -20 Td (CD) Tj ET");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(a: std.mem.Allocator, page: *const Page) !void {
+            const l = try page.layout(a);
+            a.free(l.pieces);
+            a.free(l.text);
+            const b = try l.boxes(a, 0, 5);
+            a.free(b);
+        }
+    }.f, .{&p});
+}
+
+test "#904: every prefix and byte flip of a page with text: its layout, hits and boxes, no panic" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try test_pdf.build(a, .{ .objects = &.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate 90 /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 20 50 Td 2 Tc [(AB) -300 (C)] TJ 0 1 -1 0 9 9 Tm (DD) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 68 /Widths [600 700 600 700] >>",
+    } });
+    const copy = try a.dupe(u8, bytes);
+    var n: usize = 0;
+    while (n <= bytes.len) : (n += 1) {
+        var k: usize = 0;
+        while (k < 2) : (k += 1) {
+            const input = if (k == 0) bytes[0..n] else blk: {
+                if (n == bytes.len) break;
+                @memcpy(copy, bytes);
+                copy[n] ^= 0x5a;
+                break :blk copy;
+            };
+            var d = Document.open(testing.allocator, input, .{}) catch continue;
+            defer d.deinit();
+            if (d.pageCount() == 0) continue;
+            var p = d.page(testing.allocator, 0) catch continue;
+            defer p.deinit();
+            const l = try p.layout(testing.allocator);
+            defer testing.allocator.free(l.text);
+            defer testing.allocator.free(l.pieces);
+            _ = l.hit(.{ .x = 30, .y = 40 });
+            _ = l.hit(.{ .x = std.math.nan(f32), .y = std.math.inf(f32) });
+            const b = try l.boxes(testing.allocator, 0, l.text.len + 3);
+            testing.allocator.free(b);
+        }
+    }
+}
+
+test "#904: on a page turned a quarter the text runs down it; hit and boxes follow" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try layoutPage(a, "/Rotate 90", "BT /F1 10 Tf 20 50 Td (AB) Tj ET");
+    defer d.deinit();
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const l = try p.layout(a);
+    const b = try l.boxes(a, 0, 1);
+    try testing.expectEqual(DrawList.Rect{ .x = 47.5, .y = 20, .w = 11, .h = 6 }, b[0]);
+    try testing.expectEqual(1, l.hit(.{ .x = 52, .y = 24 }).?);
+    try testing.expectEqual(null, (TextLayout{ .text = "", .pieces = &.{} }).hit(.{ .x = 0, .y = 0 }));
 }
 
 test "#451: annotations: each appearance stream drawn into its Rect (Algorithm 8.1), the state AS names, none Hidden or NoView" {
