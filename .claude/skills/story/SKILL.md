@@ -74,8 +74,9 @@ Update the `AGENTS.md` rows for what changed.
 
 ## 6. Review
 
-Run the reviewers for the paths the story touches, committed or not (`git diff --stat <story's first commit>^`,
-`git diff --stat HEAD`, `git status --short`), in parallel:
+Run the reviewers for the paths the story touches, in parallel. A committed story: `git diff <story's first
+commit>^`. One still uncommitted (a builder's report): only the files it lists, `git diff HEAD -- <files>`, as other
+builders' work may sit beside it; a shared file it lists (`AGENTS.md`, `root.zig`) is reviewed for its hunks only.
 
 | Paths | Reviewers |
 |---|---|

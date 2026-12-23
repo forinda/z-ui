@@ -28,6 +28,8 @@ folder, on different files; the main session commits, reviews and writes the web
 - Read the issue: `gh api repos/forinda/z-ui/issues/<N> --jq '.title,.body'` and its comments.
 
 ## Rules that bite
+- Mutants sit on disk in the folder other builders test in: mutate only your own story's code, restore at once, and
+  run a test that failed while another builder may be mutating again before you count it red (or green).
 - Tests first: each test seen failing on behaviour (not just a compile error: stub first), then the code. Mutation-check
   new tests: break the code, see red, restore (back files up first; never `git stash`, never `git checkout --` on your work).
 - Edge cases reviews keep finding: two events in one frame; out of memory (`std.testing.checkAllAllocationFailures`, or a
