@@ -624,6 +624,12 @@ fn readLoop(sk: *Socket, conn: *http.Client.Connection) Error!void {
                 error.OutOfMemory => return error.OutOfMemory,
             } orelse break;
             try heard(sk, ev);
+            // One read may hold many messages: stop at the cap, the rest
+            // left in the buffer until frames take what waits.
+            net.mutex.lockUncancelable(io);
+            const full = sk.unread >= sk.max_unread;
+            net.mutex.unlock(io);
+            if (full) break;
         }
     }
 }
@@ -1007,8 +1013,10 @@ test "#804: review: a flood of empty messages pauses reading too" {
     const c, _ = try h.accept("");
     defer TestServer.done(c);
     _ = try h.waitFor(.open, 0);
-    var sb: [4]u8 = undefined;
-    for (0..200) |_| try c.send(frame(&sb, 0x81, ""));
+    // All in one write, so one read may hold them all.
+    var all: [400]u8 = undefined;
+    for (0..200) |i| all[i * 2 ..][0..2].* = .{ 0x81, 0 };
+    try c.send(&all);
     try testing.io.sleep(.fromMilliseconds(200), .awake);
     h.net.mutex.lockUncancelable(testing.io);
     defer h.net.mutex.unlock(testing.io);
