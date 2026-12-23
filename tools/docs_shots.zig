@@ -324,7 +324,22 @@ const state = struct {
     var tab: usize = 0;
     var bar_open = true;
     var menu_open = true;
+    var preview: w.Preview = .init(std.heap.page_allocator);
 };
+
+/// A picture drawn here: a dusk sky over hills, premultiplied ARGB.
+fn scene(f: *Frame) !w.Pixels {
+    const wd = 96;
+    const ht = 60;
+    const px = try f.arena.alloc(u32, wd * ht);
+    for (0..ht) |y| for (0..wd) |x| {
+        const fy: f32 = @as(f32, @floatFromInt(y)) / ht;
+        const hill = 40 + 8 * @sin(@as(f32, @floatFromInt(x)) / 14);
+        const c: [3]f32 = if (@as(f32, @floatFromInt(y)) > hill) .{ 40, 70, 60 } else .{ 250 - 120 * fy, 150 - 40 * fy, 120 + 60 * fy };
+        px[y * wd + x] = 0xff000000 | @as(u32, @intFromFloat(c[0])) << 16 | @as(u32, @intFromFloat(c[1])) << 8 | @as(u32, @intFromFloat(c[2]));
+    };
+    return .{ .pixels = px, .width = wd, .height = ht };
+}
 
 /// The controls each theme shot shows.
 fn controls(f: *Frame) !void {
@@ -466,6 +481,15 @@ pub const widget_shots = [_]Shot{
             try w.progressRing(f, .{ .x = r[2].x, .y = r[2].y, .w = 32, .h = 32 }, 0.6, .{ .label = "Copying" });
             try w.spinner(f, .{ .x = r[2].x + 48, .y = r[2].y, .w = 32, .h = 32 }, .{ .label = "Working" });
             _ = try w.infoBar(f, @src(), r[3], "A newer version is ready.", &state.bar_open, .{ .severity = .info });
+        }
+    }.d },
+    .{ .name = "widgets-media", .width = 560, .height = 300, .draw = struct {
+        fn d(f: *Frame) !void {
+            const r = try samples(f, &.{ .{ .caption = "image", .w = 160, .h = 72 }, .{ .caption = "imageView", .w = 380, .h = 72 }, .{ .caption = "preview", .w = 380, .h = 96 } });
+            const pic = try scene(f);
+            try w.image(f, r[0], pic, .{ .label = "Dusk over hills" });
+            _ = try w.imageView(f, @src(), r[1], .{ .still = pic }, .{ .label = "dusk.png" });
+            _ = try w.preview(f, @src(), r[2], .{ .failed = .{ .err = error.Unsupported, .kind = .jpeg } }, &state.preview, .{ .label = "scan.jpg", .file_type = "JPEG image", .file_size = 2_400_000 });
         }
     }.d },
     .{ .name = "widgets-tabs", .width = 560, .height = 120, .draw = struct {
