@@ -3104,11 +3104,29 @@ pub fn openWindow(ui: *Ui, opts: WindowOptions) error{ OutOfMemory, TooManyWindo
 /// The platform window of `id`, a window `run` opened, as type `W` (the
 /// type of the window `run` was given): to inject into it in tests, or
 /// call what zui doesn't (`setAppId`). Null for the main window (the
-/// app has it), one not open yet or closed, or another type.
-pub fn platformWindow(ui: *const Ui, comptime W: type, id: WindowId) ?*W {
+/// app has it), one not open yet or closed, or another type. For
+/// `zui.Window` (#789: Wayland's or X11's) a `zui.Window.Ref`, the
+/// backend's window.
+pub fn platformWindow(ui: *const Ui, comptime W: type, id: WindowId) ?PlatformRef(W) {
     const x = ui.windows.find(id) orelse return null;
+    if (comptime isSystemWindow(W)) {
+        const u = @typeInfo(W).@"union";
+        inline for (u.field_names, u.field_types) |name, T| {
+            if (x.kind == kindOf(T)) return @unionInit(W.Ref, name, @ptrCast(@alignCast(x.window)));
+        }
+        return null;
+    }
     if (x.kind != kindOf(W)) return null;
     return @ptrCast(@alignCast(x.window));
+}
+
+/// What `platformWindow` gives for `W`.
+fn PlatformRef(comptime W: type) type {
+    return if (isSystemWindow(W)) W.Ref else *W;
+}
+
+fn isSystemWindow(comptime W: type) bool {
+    return @typeInfo(W) == .@"union" and @hasDecl(W, "system_window");
 }
 
 /// Hands `p` (a worker's result) to the next frame (`Frame.posts`) and
@@ -3219,7 +3237,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     const W = @TypeOf(window.*);
     // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
     // what follows sees that type's own methods.
-    if (@typeInfo(W) == .@"union" and @hasDecl(W, "system_window")) switch (window.*) {
+    if (comptime isSystemWindow(W)) switch (window.*) {
         inline else => |*b| return ui.run(io, b, ctx, build),
     };
     try ui.defaultFaces();

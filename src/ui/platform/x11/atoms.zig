@@ -110,4 +110,12 @@ test "x11: atoms are interned in one round trip; None is Malformed" {
         defer c.close();
         try testing.expectError(error.Malformed, intern(&c, Connection.now() + 1000));
     }
+    {
+        // The server goes away while the replies are awaited.
+        const f = try Fake.start(.{ .hang_up_at_intern = true });
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        try testing.expectError(error.Disconnected, intern(&c, Connection.now() + 1000));
+    }
 }

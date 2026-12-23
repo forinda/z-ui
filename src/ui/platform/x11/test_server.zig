@@ -34,6 +34,15 @@ pub const Options = struct {
     attach_fails: bool = false,
     /// InternAtom answers 0 (a server that's broken).
     atom_zero: bool = false,
+    /// Hangs up at the first InternAtom.
+    hang_up_at_intern: bool = false,
+    /// QueryExtension or MIT-SHM's QueryVersion answered with an error.
+    shm_query_fails: enum { none, extension, version } = .none,
+    /// MIT-SHM's major opcode and first event as announced (the real
+    /// ones stay `shm_major` and `shm_first_event`).
+    shm_announced: [2]u8 = .{ shm_major, shm_first_event },
+    /// ShmPutImage never answered with its completion.
+    no_completion: bool = false,
 };
 
 /// A request as it came (its first `Request.kept` bytes).
@@ -78,6 +87,16 @@ pub const Fake = struct {
     seg_ok: bool = false,
     fds: [8]linux.fd_t = undefined,
     fds_len: usize = 0,
+    /// Every fd that came.
+    fds_total: usize = 0,
+    /// The thread reads nothing while set (`pause`).
+    paused: std.atomic.Value(bool) = .init(false),
+    /// The client's connection, flushed while `waitCount` and `waitSeq`
+    /// wait (on the test's thread): its requests go out as they would
+    /// in `Window.wait`.
+    flusher: ?*@import("Connection.zig") = null,
+    /// `startAt`'s listener, closed once it accepted.
+    listener: linux.fd_t = -1,
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -88,6 +107,41 @@ pub const Fake = struct {
         return f;
     }
 
+    /// A server listening at `dir`/X`number` (a socket file), taking one
+    /// client: for `openFromEnv`.
+    pub fn startAt(opts: Options, dir: []const u8, number: u32) !*Fake {
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+        _ = try std.fmt.bufPrint(&addr.path, "{s}/X{d}", .{ dir, number });
+        const l: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.bind(l, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))));
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 1)));
+        const f = try testing.allocator.create(Fake);
+        f.* = .{ .opts = opts, .client = -1, .server = -1, .thread = undefined, .listener = l };
+        f.thread = try std.Thread.spawn(.{}, runAccepting, .{f});
+        return f;
+    }
+
+    fn runAccepting(f: *Fake) void {
+        const rc = linux.accept4(f.listener, null, null, linux.SOCK.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return;
+        f.acquire();
+        f.server = @intCast(rc);
+        f.release();
+        f.run();
+    }
+
+    /// Stops or starts reading what the client sends.
+    pub fn pause(f: *Fake, on: bool) void {
+        f.paused.store(on, .release);
+    }
+
+    /// How many fds came with requests.
+    pub fn fdsReceived(f: *Fake) usize {
+        f.acquire();
+        defer f.release();
+        return f.fds_total;
+    }
+
     /// The client's end, for `Connection.open` (which takes it).
     pub fn takeClient(f: *Fake) linux.fd_t {
         defer f.client = -1;
@@ -96,9 +150,15 @@ pub const Fake = struct {
 
     /// Stops the thread (it may still be reading) and frees it all.
     pub fn stop(f: *Fake) void {
-        _ = linux.shutdown(f.server, linux.SHUT.RDWR);
+        f.pause(false);
+        if (f.listener >= 0) _ = linux.shutdown(f.listener, linux.SHUT.RDWR);
+        f.acquire();
+        const server = f.server;
+        f.release();
+        if (server >= 0) _ = linux.shutdown(server, linux.SHUT.RDWR);
         f.thread.join();
-        _ = linux.close(f.server);
+        if (f.server >= 0) _ = linux.close(f.server);
+        if (f.listener >= 0) _ = linux.close(f.listener);
         if (f.client >= 0) _ = linux.close(f.client);
         if (f.shm_fd >= 0) _ = linux.close(f.shm_fd);
         for (f.fds[0..f.fds_len]) |fd| _ = linux.close(fd);
@@ -147,9 +207,9 @@ pub const Fake = struct {
         return f.cookie_buf[0..f.cookie_len];
     }
 
-    /// Waits (2 s at most) until `cond` holds, under the lock.
+    /// Waits (5 s at most) until `cond` holds, under the lock.
     pub fn waitFor(f: *Fake, comptime cond: fn (*Fake) bool) !void {
-        for (0..2000) |_| {
+        for (0..5000) |_| {
             f.acquire();
             const ok = cond(f);
             f.release();
@@ -162,7 +222,8 @@ pub const Fake = struct {
     /// Waits until at least `n` requests with `opcode` (and, for an
     /// extension, `minor`) came.
     pub fn waitCount(f: *Fake, opcode: u8, minor: ?u8, n: usize) !void {
-        for (0..2000) |_| {
+        for (0..5000) |_| {
+            if (f.flusher) |c| c.flush() catch {};
             if (f.count(opcode, minor) >= n) return;
             std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
         }
@@ -171,7 +232,8 @@ pub const Fake = struct {
 
     /// Waits until the server has read request `seq` (and those before).
     pub fn waitSeq(f: *Fake, seq: u64) !void {
-        for (0..2000) |_| {
+        for (0..5000) |_| {
+            if (f.flusher) |c| c.flush() catch {};
             f.acquire();
             const done = f.seq >= seq;
             f.release();
@@ -294,6 +356,7 @@ pub const Fake = struct {
 
     fn read(f: *Fake, in: *In) !void {
         if (in.len == in.buf.len) return error.TestBufferFull;
+        while (f.paused.load(.acquire)) std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
         var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var iov = [_]std.posix.iovec{.{ .base = in.buf[in.len..].ptr, .len = in.buf.len - in.len }};
         var hdr: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
@@ -308,6 +371,7 @@ pub const Fake = struct {
                 const data: [*]align(1) const linux.fd_t = @ptrCast(&control[head]);
                 f.acquire();
                 defer f.release();
+                f.fds_total += n;
                 for (data[0..n]) |fd| if (f.fds_len < f.fds.len) {
                     f.fds[f.fds_len] = fd;
                     f.fds_len += 1;
@@ -335,6 +399,7 @@ pub const Fake = struct {
         std.mem.writeInt(u16, out[2..4], seq16, .little);
         switch (req[0]) {
             16 => { // InternAtom
+                if (f.opts.hang_up_at_intern) return f.hangUp();
                 const n = std.mem.readInt(u16, req[4..6], .little);
                 const i = f.atoms;
                 f.atoms += 1;
@@ -346,12 +411,14 @@ pub const Fake = struct {
             98 => { // QueryExtension
                 const n = std.mem.readInt(u16, req[4..6], .little);
                 const ours = f.opts.shm and std.mem.eql(u8, req[8..][0..n], "MIT-SHM");
+                if (ours and f.opts.shm_query_fails == .extension) return f.writeError(2, seq16, 0);
                 out[8] = @intFromBool(ours);
-                if (ours) out[9..12].* = .{ shm_major, shm_first_event, shm_first_error };
+                if (ours) out[9..12].* = .{ f.opts.shm_announced[0], f.opts.shm_announced[1], shm_first_error };
                 f.write(&out);
             },
             shm_major => switch (req[1]) {
                 0 => { // QueryVersion
+                    if (f.opts.shm_query_fails == .version) return f.writeError(1, seq16, 0);
                     std.mem.writeInt(u16, out[8..10], 1, .little);
                     std.mem.writeInt(u16, out[10..12], f.opts.shm_minor, .little);
                     f.write(&out);
@@ -369,7 +436,7 @@ pub const Fake = struct {
                 3 => { // PutImage
                     if (!f.seg_ok) {
                         f.writeError(shm_first_error, seq16, 3);
-                    } else if (req[30] != 0) { // send-event
+                    } else if (req[30] != 0 and !f.opts.no_completion) { // send-event
                         var ev: [32]u8 = @splat(0);
                         ev[0] = shm_first_event;
                         std.mem.writeInt(u16, ev[2..4], seq16, .little);

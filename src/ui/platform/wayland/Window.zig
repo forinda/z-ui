@@ -6707,6 +6707,41 @@ test "#230: Ui.run opens a second toplevel, draws it on its own surface, and clo
     try testing.expect(f.find(title, app.toplevel, op.toplevel_destroy).? < f.find(title, app.main_toplevel, op.toplevel_destroy).?);
 }
 
+test "#789: through zui.Window, Ui.run drives Wayland, and platformWindow gives another window's backend" {
+    const Ui = @import("../../core/Ui.zig");
+    const System = @import("../system_window.zig").Window;
+    var f: Fake = .{ .server = undefined, .client = undefined, .others_size = .{ 0, 0 } };
+    try f.init();
+    defer f.closePool();
+    var sw: System = .{ .wayland = try Window.open(testing.allocator, f.client, "main", null) };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main_toplevel: u32,
+        found: bool = false,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try testing.expectEqual(null, app.ui.platformWindow(System, .main)); // the app has it
+            if (fr.window_id == .main) return;
+            const o = app.ui.platformWindow(System, fr.window_id).?.wayland;
+            try testing.expectEqual(app.ui.platformWindow(Window, fr.window_id).?, o);
+            if (!app.found) {
+                app.found = true;
+                try app.fake.server.request(o.toplevel, 1, .{}); // closed
+                try app.fake.server.request(app.main_toplevel, 1, .{}); // then the main one
+            }
+        }
+    };
+    var app: App = .{ .fake = &f, .ui = &ui, .main_toplevel = sw.wayland.toplevel };
+    _ = try ui.openWindow(.{ .title = "second", .width = 30, .height = 20 });
+    try ui.run(testing.io, &sw, &app, App.build);
+    try testing.expect(app.found);
+    sw.close();
+    f.join();
+}
+
 test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes again, then answered" {
     const Ui = @import("../../core/Ui.zig");
     var f: Fake = .{ .server = undefined, .client = undefined };

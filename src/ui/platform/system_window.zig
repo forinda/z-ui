@@ -32,6 +32,13 @@ pub const Window = union(enum) {
     /// Marks the union for `Ui.run`, which unwraps it.
     pub const system_window = {};
 
+    /// A backend's window, as `Ui.platformWindow(zui.Window, id)` gives
+    /// another window `run` opened.
+    pub const Ref = union(enum) {
+        wayland: *Wayland,
+        x11: *X11,
+    };
+
     /// What `openFromEnv` says about a Wayland failure beyond its error.
     pub const Diagnostics = Wayland.Diagnostics;
 
@@ -47,16 +54,21 @@ pub const Window = union(enum) {
     /// (`X11.openFromEnv`). The error is Wayland's unless Wayland had no
     /// display at all (`NoDisplay`): then X11's. `diag` as Wayland's.
     pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) OpenError!Window {
+        return openIn(gpa, env, title, diag, @import("x11/Connection.zig").socket_dir);
+    }
+
+    /// `openFromEnv` with the X server's sockets in `x11_dir` (tests).
+    fn openIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics, x11_dir: []const u8) OpenError!Window {
         switch (forced(env)) {
             .wayland => return .{ .wayland = try Wayland.openFromEnv(gpa, env, title, diag) },
-            .x11 => return .{ .x11 = try X11.openFromEnv(gpa, env, title) },
+            .x11 => return .{ .x11 = try X11.openFromEnvIn(gpa, env, title, x11_dir) },
             .either => {},
         }
         const first = Wayland.openFromEnv(gpa, env, title, diag);
         if (first) |w| return .{ .wayland = w } else |e| {
             const display = env.get("DISPLAY") orelse "";
             if (!fallsBack(e) or display.len == 0) return e;
-            if (X11.openFromEnv(gpa, env, title)) |w| {
+            if (X11.openFromEnvIn(gpa, env, title, x11_dir)) |w| {
                 log.info("no Wayland ({t}): on the X server at {s}", .{ e, display });
                 return .{ .x11 = w };
             } else |x| {
@@ -202,6 +214,38 @@ test "x11: no Wayland, then X11 when $DISPLAY is set; its error when Wayland had
     try testing.expectError(error.ConnectionRefused, Window.openFromEnv(testing.allocator, &env, "t", null));
 }
 
+test "x11: no compositor in $XDG_RUNTIME_DIR: the X server at $DISPLAY, with the Xauthority cookie" {
+    const linux = std.os.linux;
+    const Fake = @import("x11/test_server.zig").Fake;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var host: linux.utsname = undefined;
+    _ = linux.uname(&host);
+    const name = std.mem.sliceTo(&host.nodename, 0);
+    var xa: std.ArrayList(u8) = .empty;
+    defer xa.deinit(testing.allocator);
+    for ([_][]const u8{ "\x01\x00", name, "4", "MIT-MAGIC-COOKIE-1", "fedcba9876543210" }, 0..) |part, k| {
+        if (k > 0) try xa.appendSlice(testing.allocator, &.{ @intCast(part.len >> 8), @truncate(part.len) });
+        try xa.appendSlice(testing.allocator, part);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "xauth", .data = xa.items });
+    var path_buf: [128]u8 = undefined;
+    const f = try Fake.startAt(.{}, dir, 4);
+    defer f.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", dir); // no wayland-0 there
+    try env.put("DISPLAY", ":4");
+    try env.put("XAUTHORITY", try std.fmt.bufPrint(&path_buf, "{s}/xauth", .{dir}));
+    var w = try Window.openIn(testing.allocator, &env, "t", null, dir);
+    defer w.close();
+    try testing.expectEqual(.x11, w.backend());
+    try f.waitSetup();
+    try testing.expectEqualStrings("fedcba9876543210", f.cookie());
+}
+
 test "x11: the union forwards what apps call, and WindowState reads through it" {
     const Fake = @import("x11/test_server.zig").Fake;
     const Connection = @import("x11/Connection.zig");
@@ -211,6 +255,7 @@ test "x11: the union forwards what apps call, and WindowState reads through it" 
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
+    f.flusher = &w.x11.conn;
     try testing.expectEqual(.x11, w.backend());
     try w.setAppId("org.example.T");
     try w.setTitle("Two");
@@ -237,6 +282,7 @@ test "x11: Ui.run draws on the X server through zui.Window and ends at WM_DELETE
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
+    f.flusher = &w.x11.conn;
     try w.setAppId("org.example.Run");
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();

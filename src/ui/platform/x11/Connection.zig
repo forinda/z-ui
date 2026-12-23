@@ -11,10 +11,17 @@
 //! go (`send`, with fds as SCM_RIGHTS for MIT-SHM), and what the server
 //! sends framed and widened to 64-bit sequence numbers (`next`).
 //!
-//! Only blocking calls zui makes are at startup: the setup and the few
-//! replies a window waits for before it shows (atoms, extensions:
-//! `awaitReply`, with the same deadline). After that `Window.wait` polls
-//! the socket and `receive` never blocks.
+//! The socket is nonblocking from the connect on. Only at startup does
+//! zui wait, to a deadline: the connect, the setup and the few replies a
+//! window waits for before it shows (atoms, extensions: `awaitReply`).
+//! After that requests go into an out buffer (`send`), written as the
+//! socket takes them (`flush`, `wantsWrite`: `Window.wait` polls for
+//! it), and `receive` never blocks.
+//!
+//! The abstract socket is anyone's to bind: a server there that isn't
+//! root's or ours (SO_PEERCRED) is passed over for the file, whose
+//! directory's permissions say who may make it, so the cookie only goes
+//! to the user's X server.
 //!
 //! Linux only (raw syscalls via std.os.linux).
 
@@ -31,8 +38,11 @@ pub const setup_timeout_ms = 5000;
 pub const socket_dir = "/tmp/.X11-unix";
 /// Server messages read while waiting for a reply, kept for `next`.
 pub const max_queued = 64;
-/// The most fds sent with a request.
+/// The most requests with an fd waiting in the out buffer.
 const max_fds = 4;
+/// How much the out buffer holds before `send` says `Stalled` (a window
+/// raises it to hold a frame: `out_limit`).
+pub const default_out_limit = 1 << 20;
 
 fd: linux.fd_t,
 gpa: std.mem.Allocator,
@@ -54,12 +64,25 @@ queue_len: usize = 0,
 taken: [32]u8 = undefined,
 /// The code of the error `awaitReply` last failed with.
 last_error: u8 = 0,
+/// Requests not yet written: out[out_sent..out_len].
+out: []u8 = &.{},
+out_sent: usize = 0,
+out_len: usize = 0,
+/// The fds going with requests not yet written (duplicates, closed once
+/// sent), each at its request's start in `out`.
+out_fds: [max_fds]OutFd = undefined,
+out_fds_len: usize = 0,
+/// The most bytes the out buffer holds (`send`'s `Stalled` past it).
+out_limit: usize = default_out_limit,
+
+const OutFd = struct { at: usize, fd: linux.fd_t };
 
 /// What a connection's calls fail with: `Disconnected` (the server hung
 /// up), `Malformed` (it sent what no server sends: the connection can't
 /// go on), `Timeout` (no answer at startup), `RequestFailed` (an error
-/// answered the request waited on; its code in `Message.bytes[1]`).
-pub const Error = error{ Disconnected, Malformed, Unexpected, OutOfIds, OutOfMemory, TooLarge, Timeout, RequestFailed };
+/// answered the request waited on; its code in `last_error`), `Stalled`
+/// (the server hasn't read `out_limit` bytes of requests).
+pub const Error = error{ Disconnected, Malformed, Unexpected, OutOfIds, OutOfMemory, TooLarge, Timeout, RequestFailed, Stalled };
 
 /// A display as `$DISPLAY` names it: `[unix]:number[.screen]`.
 pub const Display = struct {
@@ -100,25 +123,51 @@ fn digits(s: []const u8) ?u32 {
     return std.fmt.parseInt(u32, s, 10) catch null;
 }
 
-/// Connects to display `number`'s socket in `dir` (`socket_dir`): the
-/// abstract name `@<dir>/X<n>` first, as xcb on Linux, then the file.
+/// What `connectIn` fails with.
+pub const ConnectError = error{ ConnectionRefused, AccessDenied, NameTooLong, Unexpected, Timeout };
+
+/// Connects to display `number`'s socket in `dir` (`socket_dir`), a
+/// nonblocking socket: the abstract name `@<dir>/X<n>` first, as xcb on
+/// Linux, when root or this user listens there, then the file.
 /// `ConnectionRefused` when neither answers (no server there);
-/// `AccessDenied` for a socket the app may not open.
-pub fn connectIn(dir: []const u8, number: u32) error{ ConnectionRefused, AccessDenied, NameTooLong, Unexpected }!linux.fd_t {
+/// `AccessDenied` for a socket the app may not open; `Timeout` when the
+/// server's queue stays full past `deadline` (`now`'s clock).
+pub fn connectIn(dir: []const u8, number: u32, deadline: i64) ConnectError!linux.fd_t {
+    return connectAs(dir, number, deadline, linux.getuid());
+}
+
+/// `connectIn` trusting an abstract socket of root's or `uid`'s.
+fn connectAs(dir: []const u8, number: u32, deadline: i64, uid: u32) ConnectError!linux.fd_t {
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     const name = std.fmt.bufPrint(addr.path[1..], "{s}/X{d}", .{ dir, number }) catch return error.NameTooLong;
     if (name.len + 1 >= addr.path.len) return error.NameTooLong;
     // Abstract: a leading NUL, the address as long as the name.
     const abstract_len: u32 = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
-    if (try connectTo(&addr, abstract_len)) |fd| return fd;
+    if (try connectTo(&addr, abstract_len, deadline)) |fd| {
+        if (peerIs(fd, uid)) return fd;
+        _ = linux.close(fd);
+        log.info("the abstract X socket @{s} isn't root's or ours: passed over", .{name});
+    }
     std.mem.copyForwards(u8, addr.path[0..name.len], name);
     addr.path[name.len] = 0;
-    return try connectTo(&addr, @sizeOf(linux.sockaddr.un)) orelse error.ConnectionRefused;
+    return try connectTo(&addr, @sizeOf(linux.sockaddr.un), deadline) orelse error.ConnectionRefused;
 }
 
-/// One connect: the socket, or null when nothing is there.
-fn connectTo(addr: *const linux.sockaddr.un, len: u32) error{ AccessDenied, Unexpected }!?linux.fd_t {
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+/// SO_PEERCRED's answer (`struct ucred`).
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+/// Whether the peer on `fd` is root or `uid`.
+fn peerIs(fd: linux.fd_t, uid: u32) bool {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS) return false;
+    return len == @sizeOf(Ucred) and (cred.uid == 0 or cred.uid == uid);
+}
+
+/// One connect: the socket, or null when nothing is there. A full
+/// queue (EAGAIN, nonblocking) is tried again until `deadline`.
+fn connectTo(addr: *const linux.sockaddr.un, len: u32, deadline: i64) ConnectError!?linux.fd_t {
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
     const fd: linux.fd_t = @intCast(rc);
     while (true) {
@@ -126,6 +175,14 @@ fn connectTo(addr: *const linux.sockaddr.un, len: u32) error{ AccessDenied, Unex
         switch (linux.errno(c)) {
             .SUCCESS => return fd,
             .INTR => continue,
+            .AGAIN => {
+                if (now() >= deadline) {
+                    _ = linux.close(fd);
+                    return error.Timeout;
+                }
+                _ = linux.poll(&[0]linux.pollfd{}, 0, 10);
+                continue;
+            },
             .NOENT, .CONNREFUSED, .CONNRESET => {},
             .ACCES, .PERM => {
                 _ = linux.close(fd);
@@ -151,10 +208,14 @@ pub fn open(gpa: std.mem.Allocator, fd: linux.fd_t, cookie: ?[]const u8, screen:
     var c: Connection = .{ .fd = fd, .gpa = gpa, .setup = undefined };
     errdefer c.close();
     c.in = try gpa.alloc(u8, 64 << 10);
-    var req_buf: [12 + 2 * wire.max_auth]u8 = undefined;
-    const req = if (cookie) |d| try wire.setupRequest(&req_buf, @import("auth.zig").name, d) else try wire.setupRequest(&req_buf, "", "");
-    try c.write(req, &.{});
     const deadline = now() + timeout_ms;
+    {
+        // The cookie is copied here alone, zeroed on every path.
+        var req_buf: [12 + 2 * wire.max_auth]u8 = undefined;
+        defer std.crypto.secureZero(u8, &req_buf);
+        const req = if (cookie) |d| try wire.setupRequest(&req_buf, @import("auth.zig").name, d) else try wire.setupRequest(&req_buf, "", "");
+        try c.writeAll(req, deadline);
+    }
     // The header, then what its length says (at most 256 KiB: a CARD16
     // of 4-byte units).
     while (c.in_end < 8) try c.fill(deadline);
@@ -182,7 +243,9 @@ pub fn open(gpa: std.mem.Allocator, fd: linux.fd_t, cookie: ?[]const u8, screen:
 /// Closes the socket and frees the buffers.
 pub fn close(c: *Connection) void {
     _ = linux.close(c.fd);
+    for (c.out_fds[0..c.out_fds_len]) |o| _ = linux.close(o.fd);
     c.gpa.free(c.in);
+    c.gpa.free(c.out);
     c.* = undefined;
 }
 
@@ -204,35 +267,134 @@ pub fn maxRequest(c: *const Connection) usize {
     return @as(usize, c.setup.maximum_request_length) * 4;
 }
 
-/// Sends one encoded request (from `wire.Writer`), with `fds` attached,
-/// and returns its sequence number.
+/// Queues one encoded request (from `wire.Writer`), with at most one
+/// fd attached (duplicated: the caller keeps its own), writes what the
+/// socket takes now (`flush`), and returns its sequence number.
+/// `Stalled` when the server hasn't read `out_limit` bytes.
 pub fn send(c: *Connection, req: []const u8, fds: []const linux.fd_t) Error!u64 {
-    std.debug.assert(req.len % 4 == 0 and req.len >= 4);
-    try c.write(req, fds);
+    std.debug.assert(req.len % 4 == 0 and req.len >= 4 and fds.len <= 1);
+    if (!c.fits(req.len) or (fds.len > 0 and c.out_fds_len == max_fds)) return error.Stalled;
+    try c.reserve(req.len);
+    if (fds.len > 0) {
+        const rc = linux.fcntl(fds[0], linux.F.DUPFD_CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+        c.out_fds[c.out_fds_len] = .{ .at = c.out_len, .fd = @intCast(rc) };
+        c.out_fds_len += 1;
+    }
+    @memcpy(c.out[c.out_len..][0..req.len], req);
+    c.out_len += req.len;
     c.sent += 1;
+    try c.flush();
     return c.sent;
 }
 
-fn write(c: *Connection, bytes: []const u8, fds: []const linux.fd_t) Error!void {
-    std.debug.assert(fds.len <= max_fds);
-    var control: [cmsgSpace(max_fds)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
-    var done: usize = 0;
-    var first = true;
-    while (done < bytes.len) {
-        var iov = [_]std.posix.iovec_const{.{ .base = bytes[done..].ptr, .len = bytes.len - done }};
-        var hdr: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
-        if (first and fds.len > 0) {
-            const cmsg: *linux.cmsghdr = @ptrCast(&control);
-            cmsg.* = .{ .len = cmsgLen(fds.len), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
-            const data: [*]align(1) linux.fd_t = @ptrCast(&control[cmsgLen(0)]);
-            @memcpy(data[0..fds.len], fds);
-            hdr.control = &control;
-            hdr.controllen = cmsgSpace(fds.len);
+/// Bytes queued and not yet written.
+pub fn queued(c: *const Connection) usize {
+    return c.out_len - c.out_sent;
+}
+
+/// Whether `n` more bytes fit the out buffer's limit.
+pub fn fits(c: *const Connection, n: usize) bool {
+    return c.queued() + n <= c.out_limit;
+}
+
+/// Whether requests wait to be written (poll the socket for POLLOUT,
+/// then `flush`).
+pub fn wantsWrite(c: *const Connection) bool {
+    return c.out_sent < c.out_len;
+}
+
+/// Writes what the socket takes of the queued requests, without
+/// blocking.
+pub fn flush(c: *Connection) Error!void {
+    while (c.out_sent < c.out_len) {
+        var end = c.out_len;
+        var fd: ?linux.fd_t = null;
+        if (c.out_fds_len > 0) {
+            const first = c.out_fds[0];
+            if (first.at == c.out_sent) {
+                fd = first.fd;
+                if (c.out_fds_len > 1) end = c.out_fds[1].at;
+            } else end = first.at;
         }
-        const rc = linux.sendmsg(c.fd, &hdr, linux.MSG.NOSIGNAL);
+        const n = c.sendSome(c.out[c.out_sent..end], fd) catch |e| switch (e) {
+            error.WouldBlock => return,
+            else => |x| return x,
+        };
+        if (fd) |f| {
+            // Sent with the request's first bytes.
+            _ = linux.close(f);
+            std.mem.copyForwards(OutFd, c.out_fds[0 .. c.out_fds_len - 1], c.out_fds[1..c.out_fds_len]);
+            c.out_fds_len -= 1;
+        }
+        c.out_sent += n;
+    }
+    c.out_sent = 0;
+    c.out_len = 0;
+}
+
+/// Room for `n` more bytes in the out buffer.
+fn reserve(c: *Connection, n: usize) Error!void {
+    if (c.out_len + n <= c.out.len) return;
+    if (c.out_sent > 0) {
+        std.mem.copyForwards(u8, c.out[0 .. c.out_len - c.out_sent], c.out[c.out_sent..c.out_len]);
+        for (c.out_fds[0..c.out_fds_len]) |*o| o.at -= c.out_sent;
+        c.out_len -= c.out_sent;
+        c.out_sent = 0;
+    }
+    if (c.out_len + n <= c.out.len) return;
+    c.out = try c.gpa.realloc(c.out, @max(c.out_len + n, @min(c.out.len * 2, c.out_limit), 64 << 10));
+}
+
+/// Writes `bytes` (the setup request) before `deadline`.
+fn writeAll(c: *Connection, bytes: []const u8, deadline: i64) Error!void {
+    var done: usize = 0;
+    while (done < bytes.len) {
+        done += c.sendSome(bytes[done..], null) catch |e| switch (e) {
+            error.WouldBlock => {
+                try c.pollUntil(linux.POLL.OUT, deadline);
+                continue;
+            },
+            else => |x| return x,
+        };
+    }
+}
+
+/// Waits for `events` on the socket until `deadline`.
+fn pollUntil(c: *Connection, events: i16, deadline: i64) Error!void {
+    while (true) {
+        const left = deadline - now();
+        if (left <= 0) return error.Timeout;
+        var pf = [_]linux.pollfd{.{ .fd = c.fd, .events = events, .revents = 0 }};
+        const rc = linux.poll(&pf, 1, @intCast(@min(left, std.math.maxInt(i32))));
         switch (linux.errno(rc)) {
-            .SUCCESS => {},
+            .SUCCESS => if (rc > 0) return,
+            .INTR => {},
+            else => return error.Unexpected,
+        }
+    }
+}
+
+/// One nonblocking sendmsg of `bytes`, with `fd` as SCM_RIGHTS; the
+/// bytes written.
+fn sendSome(c: *Connection, bytes: []const u8, fd: ?linux.fd_t) (Error || error{WouldBlock})!usize {
+    var control: [cmsgSpace(1)]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    var iov = [_]std.posix.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+    var hdr: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = null, .controllen = 0, .flags = 0 };
+    if (fd) |f| {
+        const cmsg: *linux.cmsghdr = @ptrCast(&control);
+        cmsg.* = .{ .len = cmsgLen(1), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
+        const data: *align(1) linux.fd_t = @ptrCast(&control[cmsgLen(0)]);
+        data.* = f;
+        hdr.control = &control;
+        hdr.controllen = cmsgSpace(1);
+    }
+    while (true) {
+        const rc = linux.sendmsg(c.fd, &hdr, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return rc,
             .INTR => continue,
+            .AGAIN => return error.WouldBlock,
             .PIPE, .CONNRESET => return error.Disconnected,
             .NOMEM, .NOBUFS => return error.OutOfMemory,
             else => |e| {
@@ -240,8 +402,6 @@ fn write(c: *Connection, bytes: []const u8, fds: []const linux.fd_t) Error!void 
                 return error.Unexpected;
             },
         }
-        done += rc;
-        first = false;
     }
 }
 
@@ -276,18 +436,11 @@ pub fn receive(c: *Connection) Error!bool {
 }
 
 /// Waits for bytes until `deadline` (the monotonic clock in ms), then
-/// reads them.
+/// reads them, writing queued requests as the socket takes them.
 fn fill(c: *Connection, deadline: i64) Error!void {
     while (true) {
-        const left = deadline - now();
-        if (left <= 0) return error.Timeout;
-        var p = [_]linux.pollfd{.{ .fd = c.fd, .events = linux.POLL.IN, .revents = 0 }};
-        const rc = linux.poll(&p, 1, @intCast(@min(left, std.math.maxInt(i32))));
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            else => return error.Unexpected,
-        }
+        try c.pollUntil(if (c.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, deadline);
+        try c.flush();
         if (try c.receive()) return;
     }
 }
@@ -334,6 +487,15 @@ pub fn next(c: *Connection) Error!?Message {
     return c.messageOf(have[0..n]);
 }
 
+/// Whether `next` has a message (or an error) without reading more.
+pub fn ready(c: *const Connection) bool {
+    if (c.queue_len > 0) return true;
+    const have = c.in[c.in_start..c.in_end];
+    if (have.len < 32) return false;
+    const n = wire.messageLength(have[0..32]) catch return true;
+    return have.len >= n;
+}
+
 fn messageOf(c: *const Connection, bytes: []const u8) Message {
     return .{ .kind = wire.kindOf(bytes[0]), .seq = wire.widen(c.sent, std.mem.readInt(u16, bytes[2..4], .little)), .bytes = bytes };
 }
@@ -369,9 +531,9 @@ pub fn awaitReply(c: *Connection, seq: u64, deadline: i64) Error![]const u8 {
 
 /// `next` from the read buffer alone.
 fn nextRead(c: *Connection) Error!?Message {
-    const queued = c.queue_len;
+    const kept = c.queue_len;
     c.queue_len = 0;
-    defer c.queue_len += queued;
+    defer c.queue_len += kept;
     return c.next();
 }
 
@@ -415,17 +577,17 @@ test "x11: connect tries the abstract socket, then the file; nothing there is re
     defer tmp.cleanup();
     var dir_buf: [64]u8 = undefined;
     const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    try testing.expectError(error.ConnectionRefused, connectIn(dir, 3));
+    try testing.expectError(error.ConnectionRefused, connectIn(dir, 3, now() + 1000));
 
     // A file socket.
     const file = try listenAt(dir, 3, false);
     defer _ = linux.close(file);
-    const a = try connectIn(dir, 3);
+    const a = try connectIn(dir, 3, now() + 1000);
     _ = linux.close(a);
     // An abstract one is taken first.
     const abs = try listenAt(dir, 3, true);
     defer _ = linux.close(abs);
-    const b = try connectIn(dir, 3);
+    const b = try connectIn(dir, 3, now() + 1000);
     defer _ = linux.close(b);
     var pending = [_]linux.pollfd{.{ .fd = abs, .events = linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(1, linux.poll(&pending, 1, 0));
@@ -436,9 +598,93 @@ test "x11: connect tries the abstract socket, then the file; nothing there is re
     var path_buf: [128]u8 = undefined;
     const p = try std.fmt.bufPrintSentinel(&path_buf, "{s}/X4", .{dir}, 0);
     _ = linux.chmod(p, 0);
-    if (linux.getuid() != 0) try testing.expectError(error.AccessDenied, connectIn(dir, 4));
+    if (linux.getuid() != 0) try testing.expectError(error.AccessDenied, connectIn(dir, 4, now() + 1000));
     const long: [120]u8 = @splat('a');
-    try testing.expectError(error.NameTooLong, connectIn(&long, 0));
+    try testing.expectError(error.NameTooLong, connectIn(&long, 0, now() + 1000));
+}
+
+test "x11: an abstract socket that isn't root's or ours is passed over for the file" {
+    // A squatter: here our own socket, taken as another user's by
+    // trusting someone else.
+    if (linux.getuid() == 0) return error.SkipZigTest; // root's peers are trusted
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const abs = try listenAt(dir, 5, true);
+    defer _ = linux.close(abs);
+    const file = try listenAt(dir, 5, false);
+    defer _ = linux.close(file);
+    const fd = try connectAs(dir, 5, now() + 1000, linux.getuid() +% 1);
+    defer _ = linux.close(fd);
+    var at_file = [_]linux.pollfd{.{ .fd = file, .events = linux.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(1, linux.poll(&at_file, 1, 0));
+    // No file: refused, never the squatter.
+    var path_buf: [128]u8 = undefined;
+    _ = linux.unlink(try std.fmt.bufPrintSentinel(&path_buf, "{s}/X5", .{dir}, 0));
+    try testing.expectError(error.ConnectionRefused, connectAs(dir, 5, now() + 1000, linux.getuid() +% 1));
+}
+
+test "x11: a server whose queue stays full is a timeout, not a hang" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const l = try listenAt(dir, 6, false);
+    defer _ = linux.close(l);
+    _ = linux.listen(l, 0);
+    // Fill its queue (nobody accepts).
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    _ = try std.fmt.bufPrint(&addr.path, "{s}/X6", .{dir});
+    var held: [8]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| {
+        _ = linux.close(fd);
+    };
+    while (n < held.len) {
+        const fd: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK, 0));
+        held[n] = fd;
+        n += 1;
+        if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) == .AGAIN) break;
+    }
+    const t = now();
+    try testing.expectError(error.Timeout, connectIn(dir, 6, now() + 50));
+    try testing.expect(now() - t < 1000);
+}
+
+test "x11: requests the server doesn't read wait in the out buffer, fds with them, up to its limit" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var c = try open(testing.allocator, f.takeClient(), null, 0, 1000);
+    defer c.close();
+    try f.waitSetup();
+    f.pause(true);
+    var buf: [128 << 10]u8 = undefined;
+    var w = wire.Writer.begin(&buf, 127, 0); // NoOperation, as long as a strip
+    w.skip(buf.len - 4);
+    const big = try w.finish(1 << 20);
+    var sent: u64 = 0;
+    while (!c.wantsWrite()) sent = try c.send(big, &.{});
+    // One with an fd behind it: it goes when its bytes do.
+    const m = try @import("present.zig").Memory.make(4096);
+    var mem = m;
+    defer mem.free();
+    sent = try c.send(&.{ 127, 0, 1, 0 }, &.{mem.fd});
+    try testing.expect(c.queued() > 0);
+    // Past the limit: Stalled, nothing queued.
+    c.out_limit = c.queued();
+    const before = c.queued();
+    try testing.expectError(error.Stalled, c.send(&.{ 127, 0, 1, 0 }, &.{}));
+    try testing.expectEqual(before, c.queued());
+    f.pause(false);
+    while (c.wantsWrite()) {
+        var pf = [_]linux.pollfd{.{ .fd = c.fd, .events = linux.POLL.OUT, .revents = 0 }};
+        _ = linux.poll(&pf, 1, 1000);
+        try c.flush();
+    }
+    try f.waitSeq(sent);
+    try testing.expectEqual(sent, f.count(127, null));
+    try testing.expectEqual(1, f.fdsReceived());
 }
 
 /// A listening socket at `dir`/X`n` (test-only), abstract or a file.
@@ -565,6 +811,32 @@ test "x11: framing over the wire: events queued while waiting, stray replies dro
     f.send(&huge);
     while (!try c.receive()) {}
     try testing.expectError(error.Malformed, c.next());
+}
+
+test "x11: past max_queued events while waiting the oldest go; a GenericEvent is passed over" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var c = try open(testing.allocator, f.takeClient(), null, 0, 1000);
+    defer c.close();
+    try f.waitSetup();
+    const seq = try c.send(&.{ 127, 0, 1, 0 }, &.{});
+    var msgs: [(max_queued + 6) * 32 + 64 + 32]u8 = @splat(0);
+    for (0..max_queued + 6) |i| {
+        msgs[i * 32] = 12; // Expose, numbered by its x
+        std.mem.writeInt(u16, msgs[i * 32 + 8 ..][0..2], @intCast(i), .little);
+    }
+    const g = (max_queued + 6) * 32;
+    msgs[g] = wire.generic_event; // 32 bytes and 32 more
+    std.mem.writeInt(u32, msgs[g + 4 ..][0..4], 8, .little);
+    msgs[g + 64] = 1; // the reply
+    std.mem.writeInt(u16, msgs[g + 66 ..][0..2], @truncate(seq), .little);
+    f.send(&msgs);
+    _ = try c.awaitReply(seq, now() + 1000);
+    for (6..max_queued + 6) |i| {
+        const m = (try c.next()).?;
+        try testing.expectEqual(i, std.mem.readInt(u16, m.bytes[8..10], .little));
+    }
+    try testing.expectEqual(null, try c.next());
 }
 
 test "x11: a long reply in pieces grows the buffer; numbers widen past 65536 requests" {

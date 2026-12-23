@@ -75,9 +75,16 @@ pub const Shm = struct {
     /// ShmPutImages whose completion hasn't come: the memory may still
     /// be read.
     pending: u32 = 0,
+    /// When the first of them was sent (`Connection.now`).
+    since: i64 = 0,
+
+    /// How long a ShmCompletion may take: past it the server is taken to
+    /// have read the memory, and the next frame goes whole.
+    pub const completion_ms = 500;
 
     /// MIT-SHM 1.2 or later (ShmAttachFd), asked at startup; null (and
-    /// an info log) without it.
+    /// an info log) without it, when either question is answered with an
+    /// error, or for opcode and event numbers no extension has.
     // ponytail: no SysV segments (ShmAttach) for servers before 1.2 (2013):
     // they get strips.
     pub fn query(c: *Connection, deadline: i64) Connection.Error!?Shm {
@@ -86,14 +93,20 @@ pub const Shm = struct {
         w.card16(7);
         w.skip(2);
         w.bytes("MIT-SHM");
-        const ext = try c.awaitReply(try c.send(try w.finish(c.setup.maximum_request_length), &.{}), deadline);
+        const ext = try answer(c, try c.send(try w.finish(c.setup.maximum_request_length), &.{}), deadline) orelse return null;
         if (ext[8] == 0) {
             log.info("the X server has no MIT-SHM: frames go in PutImage strips", .{});
             return null;
         }
+        // Extensions' opcodes are 128..255, their events after the core's
+        // (2..63) and below the synthetic bit.
+        if (ext[9] < 128 or ext[10] < 64 or ext[10] > 127) {
+            log.info("the X server's MIT-SHM numbers aren't an extension's ({d}, {d}): frames go in PutImage strips", .{ ext[9], ext[10] });
+            return null;
+        }
         const s: Shm = .{ .major = ext[9], .first_event = ext[10] };
         var v = wire.Writer.begin(&buf, s.major, 0); // ShmQueryVersion
-        const version = try c.awaitReply(try c.send(try v.finish(c.setup.maximum_request_length), &.{}), deadline);
+        const version = try answer(c, try c.send(try v.finish(c.setup.maximum_request_length), &.{}), deadline) orelse return null;
         const major = std.mem.readInt(u16, version[8..10], .little);
         const minor = std.mem.readInt(u16, version[10..12], .little);
         if (major < 1 or (major == 1 and minor < 2)) {
@@ -101,6 +114,17 @@ pub const Shm = struct {
             return null;
         }
         return s;
+    }
+
+    /// The reply to `seq`, null (logged) when an error answers it.
+    fn answer(c: *Connection, seq: u64, deadline: i64) Connection.Error!?[]const u8 {
+        return c.awaitReply(seq, deadline) catch |e| switch (e) {
+            error.RequestFailed => {
+                log.info("the X server answered MIT-SHM's question with error {d}: frames go in PutImage strips", .{c.last_error});
+                return null;
+            },
+            else => |x| return x,
+        };
     }
 
     /// Whether frames go through shared memory.
@@ -116,7 +140,7 @@ pub const Shm = struct {
         var buf: [16]u8 = undefined;
         var w = wire.Writer.begin(&buf, s.major, shm_attach_fd);
         w.card32(s.seg);
-        w.card8(0); // read-only: no, the server may write (it doesn't)
+        w.card8(1); // read-only: the server only reads it
         w.skip(3);
         _ = try c.send(try w.finish(c.setup.maximum_request_length), &.{m.fd});
         s.attached = true;
@@ -154,12 +178,18 @@ pub const Shm = struct {
         w.card32(s.seg);
         w.card32(0); // offset
         _ = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
+        if (s.pending == 0) s.since = Connection.now();
         s.pending += 1;
+    }
+
+    /// Whether a completion is owed and its time not up.
+    pub fn waiting(s: *const Shm, at: i64) bool {
+        return s.pending > 0 and at < s.since + completion_ms;
     }
 
     /// Takes an event if it's our segment's ShmCompletion.
     pub fn event(s: *Shm, ev: []const u8) bool {
-        if (ev[0] & 0x7f != s.first_event) return false;
+        if (ev[0] != s.first_event) return false; // a synthetic one isn't the server's
         if (std.mem.readInt(u32, ev[12..16], .little) != s.seg) return true; // another segment's: ours to drop
         s.pending -|= 1;
         return true;
@@ -181,14 +211,14 @@ pub const Shm = struct {
 const put_header = 24;
 
 // ponytail: requests within the core maximum-request-length (256 KiB),
-// no BIG-REQUESTS; sent with blocking writes, as Wayland's: a server
-// slow to read holds the frame back meanwhile.
+// no BIG-REQUESTS.
 /// Sends `a` of the frame (`pixels`, rows `stride` apart) to `drawable`
 /// in PutImage requests, each at most `c.maxRequest()` bytes: whole rows
 /// that fit, or pieces of a row too long for one. `scratch` holds a
-/// request (`c.maxRequest()` bytes).
-pub fn putStrips(c: *Connection, scratch: []u8, drawable: u32, gc: u32, depth: u8, pixels: []const u32, stride: usize, a: Area) Connection.Error!void {
-    if (a.width <= 0 or a.height <= 0) return;
+/// request (`c.maxRequest()` bytes). False when the out buffer had no
+/// room left for all of it (`Connection.fits`): what's left isn't sent.
+pub fn putStrips(c: *Connection, scratch: []u8, drawable: u32, gc: u32, depth: u8, pixels: []const u32, stride: usize, a: Area) Connection.Error!bool {
+    if (a.width <= 0 or a.height <= 0) return true;
     const room = (@min(scratch.len, c.maxRequest()) - put_header) / 4; // pixels a request holds
     const width: usize = @intCast(a.width);
     var y: usize = @intCast(a.y);
@@ -196,15 +226,18 @@ pub fn putStrips(c: *Connection, scratch: []u8, drawable: u32, gc: u32, depth: u
     while (y < end) {
         if (width <= room) {
             const rows = @min(room / width, end - y);
+            if (!c.fits(put_header + rows * width * 4)) return false;
             try putOne(c, scratch, drawable, gc, depth, pixels, stride, @intCast(a.x), y, width, rows);
             y += rows;
         } else {
             var x: usize = @intCast(a.x);
             const row_end = x + width;
+            if (!c.fits(put_header * (width / room + 1) + width * 4)) return false;
             while (x < row_end) : (x += room) try putOne(c, scratch, drawable, gc, depth, pixels, stride, x, y, @min(room, row_end - x), 1);
             y += 1;
         }
     }
+    return true;
 }
 
 fn putOne(c: *Connection, scratch: []u8, drawable: u32, gc: u32, depth: u8, pixels: []const u32, stride: usize, x: usize, y: usize, w: usize, h: usize) Connection.Error!void {

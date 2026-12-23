@@ -14,13 +14,13 @@
 //! display's, or empty (any display); and its name is
 //! MIT-MAGIC-COOKIE-1. The first such entry wins, as libXau's. The file
 //! is the user's and may be anything: every length is checked, an entry
-//! cut short ends the search, the file is read through `files.read`
-//! (never a FIFO, at most `max_file` bytes), and its bytes are zeroed
-//! before they're freed.
+//! cut short ends the search, the file is read without blocking (never
+//! a FIFO: regular files only) into one buffer sized by its length (at
+//! most `max_file` bytes; no stack or grown copies), zeroed before it's
+//! freed.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const files = @import("../wayland/files.zig");
 const wire = @import("wire.zig");
 
 /// The only authorization protocol zui speaks.
@@ -88,12 +88,32 @@ pub const Cookie = struct {
 /// or null when there's no file, it can't be read, or nothing in it
 /// matches: the server may still let us in (`xhost +si:localuser:`).
 pub fn load(gpa: std.mem.Allocator, file: [:0]const u8, host: []const u8, number: []const u8) error{OutOfMemory}!?Cookie {
-    const bytes = try files.read(gpa, file, max_file) orelse return null;
+    if (builtin.os.tag != .linux) return null;
+    const linux = std.os.linux;
+    const rc = linux.open(file, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &st)) != .SUCCESS) return null;
+    if (!linux.S.ISREG(st.mode)) return null;
+    const buf = try gpa.alloc(u8, @intCast(@min(st.size, max_file)));
     defer {
-        std.crypto.secureZero(u8, bytes);
-        gpa.free(bytes);
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
     }
-    const d = find(bytes, host, number) orelse return null;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = linux.read(fd, buf[len..].ptr, buf.len - len);
+        switch (linux.errno(n)) {
+            .SUCCESS => if (n == 0) break else {
+                len += n;
+            },
+            .INTR => {},
+            else => return null,
+        }
+    }
+    const d = find(buf[0..len], host, number) orelse return null;
     var c: Cookie = .{ .len = d.len };
     @memcpy(c.buf[0..d.len], d);
     return c;
@@ -184,4 +204,37 @@ test "x11: the cookie loads from a file, none from a missing one, and out of mem
     const again = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/xauth", .{tmp.sub_path}, 0);
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     try testing.expectError(error.OutOfMemory, load(failing.allocator(), again, "box", "3"));
+    // One block, as long as the file, never grown or moved (so no copy
+    // is left behind; its zeroing before `free` a debug build's
+    // `Allocator.free` hides: it fills the block first).
+    var watch: Watch = .{};
+    _ = (try load(watch.allocator(), again, "box", "3")).?;
+    try testing.expectEqual(1, watch.allocs);
+    try testing.expectEqual(f.items.len, watch.largest);
 }
+
+/// An allocator that counts blocks and refuses to grow or move one
+/// (test-only).
+const Watch = struct {
+    allocs: usize = 0,
+    largest: usize = 0,
+
+    fn allocator(w: *Watch) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        w.allocs += 1;
+        w.largest = @max(w.largest, n);
+        return testing.allocator.rawAlloc(n, a, ra);
+    }
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        @panic("an Xauthority buffer grew");
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        @panic("an Xauthority buffer moved");
+    }
+    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, a, ra);
+    }
+};

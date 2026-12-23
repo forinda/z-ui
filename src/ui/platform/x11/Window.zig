@@ -90,6 +90,9 @@ mapped: bool = false,
 drawn: bool = false,
 /// The next `present` must send a whole frame (`needsCommit`).
 stale: bool = true,
+/// Strips didn't fit the out buffer: the frame in memory goes whole once
+/// the server has read the rest (`wait`), or with the next `present`.
+owed: bool = false,
 /// Frames are paced: none drawn before this (the monotonic clock, ms).
 next_frame_ms: i64 = 0,
 /// The window was destroyed: it draws no more.
@@ -136,6 +139,10 @@ pub const default_height = 600;
 pub const max_title = 1024;
 /// How many fds `watch_fds` holds.
 pub const max_watched = 4;
+/// The most reads of the socket a `wait` turn makes, and messages it
+/// handles: a server flooding events can't hold the frame loop.
+pub const max_reads = 8;
+pub const max_messages = 256;
 /// How many of the app's fds `app_fds` holds (`Sources.max_polled`).
 pub const max_app_fds = 80;
 /// A frame's time: X has no frame callbacks.
@@ -163,10 +170,16 @@ pub const Buffer = struct {
 /// Opens a window titled `title` on the X server `$DISPLAY` names, with
 /// the Xauthority cookie for it (`auth.zig`). `env` is the process's.
 pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8) OpenError!Window {
+    return openFromEnvIn(gpa, env, title, Connection.socket_dir);
+}
+
+/// `openFromEnv` with the server's sockets in `dir` (tests).
+pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, dir: []const u8) OpenError!Window {
     const text = env.get("DISPLAY") orelse return error.NoDisplay;
     if (text.len == 0) return error.NoDisplay;
     const d = try Connection.parseDisplay(text);
-    const fd = try Connection.connectIn(Connection.socket_dir, d.number);
+    const deadline = Connection.now() + Connection.setup_timeout_ms;
+    const fd = try Connection.connectIn(dir, d.number, deadline);
     var host: linux.utsname = undefined;
     const named = linux.errno(linux.uname(&host)) == .SUCCESS;
     var path_buf: [4096]u8 = undefined;
@@ -178,7 +191,8 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
             return e;
         };
     }
-    const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, Connection.setup_timeout_ms);
+    const left: u32 = @intCast(std.math.clamp(deadline - Connection.now(), 1, Connection.setup_timeout_ms));
+    const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
     var w = try open(gpa, conn, title);
     errdefer w.close();
     w.zone_env = .init(gpa);
@@ -239,7 +253,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     try w.setTitle(title);
     w.pushSize();
     // What came while waiting at startup.
-    try w.drain();
+    _ = try w.drain(Connection.max_queued);
+    w.pushSize();
     return w;
 }
 
@@ -408,6 +423,9 @@ pub fn frame(w: *Window) Error!Buffer {
         w.memory = try present_.Memory.make(n);
         w.memory_width = w.width;
         w.memory_height = w.height;
+        // Room for a frame in strips (and their headers) while the server
+        // reads slowly; past it they wait for the next frame.
+        w.conn.out_limit = @max(Connection.default_out_limit, n + n / 64 + (64 << 10));
         if (w.shm) |*s| if (!s.broken) try s.attach(&w.conn, &w.memory);
     }
     return .{
@@ -436,32 +454,46 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
         _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
         w.mapped = true;
     }
+    const t = Connection.now();
+    if (w.shm) |*s| if (s.pending > 0 and !s.waiting(t)) {
+        // A completion that never came: taken as read, and the frame
+        // goes whole in case the server missed some of it.
+        log.info("no ShmCompletion in {d} ms: the frame goes whole", .{present_.Shm.completion_ms});
+        s.pending = 0;
+        w.stale = true;
+    };
     const all = [_]Area{.{ .x = 0, .y = 0, .width = f.width, .height = f.height }};
-    for (if (w.stale) &all else damage orelse &all) |a| try w.put(a);
-    w.drawn = true;
+    const areas: []const Area = if (w.stale or w.owed) &all else damage orelse &all;
     w.stale = false;
-    w.next_frame_ms = Connection.now() + frame_ms;
+    w.owed = false;
+    for (areas) |a| if (!try w.put(a)) break;
+    w.drawn = true;
+    w.next_frame_ms = t + frame_ms;
 }
 
 /// Puts area `a` of the frame in memory in the window, clipped to it.
-fn put(w: *Window, a: Area) Error!void {
+/// False when strips didn't fit the out buffer: the next frame goes
+/// whole (`stale`).
+fn put(w: *Window, a: Area) Error!bool {
     const x0 = std.math.clamp(a.x, 0, w.memory_width);
     const y0 = std.math.clamp(a.y, 0, w.memory_height);
     const x1 = std.math.clamp(a.x +| a.width, x0, w.memory_width);
     const y1 = std.math.clamp(a.y +| a.height, y0, w.memory_height);
-    if (x1 == x0 or y1 == y0) return;
+    if (x1 == x0 or y1 == y0) return true;
     const clipped: Area = .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
     if (present_.Shm.usable(&w.shm)) {
         try w.shm.?.put(&w.conn, w.window, w.gc, w.depth, w.memory_width, w.memory_height, clipped);
-    } else {
-        try present_.putStrips(&w.conn, w.scratch, w.window, w.gc, w.depth, w.pixels(), @intCast(w.memory_width), clipped);
+    } else if (!try present_.putStrips(&w.conn, w.scratch, w.window, w.gc, w.depth, w.pixels(), @intCast(w.memory_width), clipped)) {
+        w.owed = true;
+        return false;
     }
+    return true;
 }
 
 /// Whether the next `present` must send the whole frame though it draws
 /// the same: nothing shown yet, or shared memory refused since.
 pub fn needsCommit(w: *const Window) bool {
-    return w.stale;
+    return w.stale or w.owed;
 }
 
 /// Paces a frame that showed nothing new: the next comes `frame_ms`
@@ -471,12 +503,14 @@ pub fn requestFrame(w: *Window) Error!void {
     if (w.next_frame_ms <= t) w.next_frame_ms = t + frame_ms;
 }
 
-/// Whether a frame may be drawn now: its time has come and the server
-/// has read the last one's shared memory.
+/// Whether a frame may be drawn now: its time has come, the last one's
+/// requests are written, and the server has read its shared memory (or
+/// `Shm.completion_ms` went by).
 pub fn canDraw(w: *const Window) bool {
-    if (w.gone) return false;
-    if (w.shm) |s| if (s.pending > 0) return false;
-    return Connection.now() >= w.next_frame_ms;
+    if (w.gone or w.conn.wantsWrite()) return false;
+    const t = Connection.now();
+    if (w.shm) |s| if (s.waiting(t)) return false;
+    return t >= w.next_frame_ms;
 }
 
 /// Waits up to `timeout_ms` (null: forever, cut to the next frame's
@@ -488,16 +522,23 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     var all: [app + max_app_fds]linux.pollfd = undefined;
     const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
     @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
-    fds[0] = .{ .fd = w.conn.fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[0] = .{ .fd = w.conn.fd, .events = if (w.conn.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, .revents = 0 };
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..timer], w.watch_fds) |*f, fd| f.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     fds[timer] = .{ .fd = w.wall.fd, .events = linux.POLL.IN, .revents = 0 };
     var timeout: i32 = timeout_ms orelse -1;
-    const left = w.next_frame_ms - Connection.now();
+    const t = Connection.now();
+    var due = w.next_frame_ms;
+    if (w.shm) |s| if (s.waiting(t)) {
+        due = @max(due, s.since + present_.Shm.completion_ms);
+    };
+    const left = due - t;
     if (left > 0) {
         const soon: i32 = @intCast(@min(left, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     }
+    // Messages read last turn and not handled yet: no waiting.
+    if (w.conn.ready()) timeout = 0;
     while (true) {
         const rc = linux.poll(fds.ptr, fds.len, timeout);
         switch (linux.errno(rc)) {
@@ -506,30 +547,43 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
             else => return error.Unexpected,
         }
     }
-    const readable = fds[0].revents != 0;
+    if (fds[0].revents & linux.POLL.OUT != 0) try w.conn.flush();
+    const readable = fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0 or w.conn.ready();
     if (readable) try w.dispatch();
+    if (w.owed and w.drawn and !w.gone and !w.conn.wantsWrite()) {
+        // The server read what was queued: the whole frame, now.
+        w.owed = false;
+        _ = try w.put(.{ .x = 0, .y = 0, .width = w.memory_width, .height = w.memory_height });
+    }
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     return readable or woken;
 }
 
-/// Reads what the server sent, without blocking, and handles it.
+/// Reads what the server sent, without blocking, and handles it: at
+/// most `max_reads` reads and `max_messages` messages (the rest next
+/// turn: `wait` doesn't block while some are read).
 pub fn dispatch(w: *Window) Error!void {
-    while (true) {
-        const got = try w.conn.receive();
-        try w.drain();
-        if (!got) return;
+    var handled: usize = 0;
+    for (0..max_reads) |_| {
+        handled += try w.drain(max_messages - handled);
+        if (handled == max_messages or !try w.conn.receive()) break;
     }
+    w.pushSize();
 }
 
-/// Handles every whole message read.
-fn drain(w: *Window) Error!void {
-    while (try w.conn.next()) |m| switch (m.kind) {
-        .event => if (m.bytes.len == 32) try w.handleEvent(m.bytes[0..32]),
-        .err => try w.handleError(m.bytes),
-        .reply => {}, // nothing waits for one after startup
-    };
-    w.pushSize();
+/// Handles at most `most` whole messages read; how many it did.
+fn drain(w: *Window, most: usize) Error!usize {
+    var n: usize = 0;
+    while (n < most) : (n += 1) {
+        const m = try w.conn.next() orelse break;
+        switch (m.kind) {
+            .event => if (m.bytes.len == 32) try w.handleEvent(m.bytes[0..32]),
+            .err => try w.handleError(m.bytes),
+            .reply => {}, // nothing waits for one after startup
+        }
+    }
+    return n;
 }
 
 /// A `resize` event when the size changed since the last one.
@@ -556,9 +610,11 @@ fn card16(b: *const [32]u8, at: usize) u16 {
 
 fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
     if (w.shm) |*s| if (s.event(b)) return;
-    switch (b[0] & 0x7f) {
-        12 => if (card32(b, 4) == w.window and w.drawn) { // Expose: the last frame back
-            try w.put(.{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) });
+    // The window's own structure only from the server (another client's
+    // SendEvent sets the top bit); ClientMessages are always sent ones.
+    switch (b[0]) {
+        12, 12 | 0x80 => if (card32(b, 4) == w.window and w.drawn) { // Expose: the last frame back
+            _ = try w.put(.{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) });
         },
         22 => if (card32(b, 8) == w.window) { // ConfigureNotify
             w.width = std.math.clamp(card16(b, 20), 1, max_pixels);
@@ -570,7 +626,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             w.gone = true;
             w.push(.close);
         },
-        33 => if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
+        33, 33 | 0x80 => if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
             const what = card32(b, 12);
             if (what == w.atoms.wm_delete_window) w.push(.close);
             if (what == w.atoms.net_wm_ping) try w.pong(b);
@@ -600,7 +656,7 @@ fn handleError(w: *Window, b: []const u8) Error!void {
             if (!was and w.drawn) {
                 // What shared memory didn't show, in strips now.
                 w.stale = true;
-                try w.put(.{ .x = 0, .y = 0, .width = w.memory_width, .height = w.memory_height });
+                _ = try w.put(.{ .x = 0, .y = 0, .width = w.memory_width, .height = w.memory_height });
             }
             return;
         }
@@ -643,6 +699,7 @@ test "x11: open creates the window with ICCCM and EWMH properties, and maps it o
     const f = try Fake.start(.{});
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     var pb: [test_server.Request.kept]u8 = undefined;
     try w.setAppId("org.example.Hello");
@@ -701,6 +758,7 @@ test "x11: a frame goes through shared memory, and the next waits for its comple
     const f = try Fake.start(.{});
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     const px = try w.frame();
     @memset(px.pixels, 0xff112233);
@@ -752,6 +810,7 @@ test "x11: without MIT-SHM, frames go in strips that cover the damage exactly" {
     const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 4096 / 4 } });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     try testing.expectEqual(null, w.shm);
     try w.setSize(100, 50);
@@ -783,6 +842,7 @@ test "x11: MIT-SHM before 1.2 (no ShmAttachFd) is as none" {
     const f = try Fake.start(.{ .shm_minor = 1 });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     try testing.expectEqual(null, w.shm);
 }
@@ -791,6 +851,7 @@ test "x11: a row longer than a request is split in pieces" {
     const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 4096 / 4 } });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     try w.setSize(2000, 3);
     const px = try w.frame();
@@ -808,6 +869,7 @@ test "x11: shared memory refused, the frame goes again in strips and later ones 
     const f = try Fake.start(.{ .attach_fails = true });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     const px = try w.frame();
     try w.present(px, null);
@@ -856,6 +918,7 @@ test "x11: Expose puts the last frame back where it says" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     _ = w.nextEvent();
     f.send(&expose(w.window, 0, 0, 10, 10)); // before any frame: nothing
@@ -880,6 +943,7 @@ test "x11: two events in one read: configures coalesced, order kept" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     _ = w.nextEvent();
     f.send(&(configure(w.window, 300, 200) ++ configure(w.window, 310, 210) ++ configure(w.window, 320, 220)));
@@ -916,6 +980,7 @@ test "x11: WM_DELETE_WINDOW closes, _NET_WM_PING is answered to the root, others
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     _ = w.nextEvent();
     var ping = ev(33, &.{ .{ 4, w.window }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("_NET_WM_PING") }, .{ 16, 1234 }, .{ 20, w.window } });
@@ -950,6 +1015,7 @@ test "x11: DestroyNotify ends the window: a close, no more frames" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     _ = w.nextEvent();
     f.send(&ev(17, &.{ .{ 4, w.window + 3 }, .{ 8, w.window + 3 } })); // another's
@@ -966,6 +1032,7 @@ test "x11: titles cut on a character; WM_NORMAL_HINTS carry the size asked and t
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     var pb: [test_server.Request.kept]u8 = undefined;
     var long: [max_title + 1]u8 = @splat('a');
@@ -1006,6 +1073,7 @@ test "x11: a hostile server: errors logged once and passed over, unknown events 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     _ = w.nextEvent();
     var err = ev(0, &.{});
@@ -1029,6 +1097,7 @@ test "x11: the server hanging up is Disconnected" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     f.hangUp();
     try testing.expectError(error.Disconnected, w.wait(1000));
@@ -1038,6 +1107,7 @@ test "x11: wait wakes for the wake fd and times out, cut to the next frame's tim
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
+    f.flusher = &w.conn;
     defer w.close();
     var sp: [2]linux.fd_t = undefined;
     try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
@@ -1055,4 +1125,181 @@ test "x11: wait wakes for the wake fd and times out, cut to the next frame's tim
     const t0 = Connection.now();
     try testing.expect(!try w.wait(null));
     try testing.expect(Connection.now() - t0 < 1000);
+}
+
+test "x11: a server that stops reading never blocks the frame loop; what's queued goes once it reads" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    _ = w.nextEvent();
+    try w.setSize(2000, 1000); // 8 MB a frame: past any socket buffer
+    try f.waitSeq(w.conn.sent);
+    f.pause(true);
+    const wake: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(wake);
+    w.wake_fd = wake;
+    const px = try w.frame();
+    @memset(px.pixels, 0xff445566);
+    const t = Connection.now();
+    try w.present(px, null);
+    try testing.expect(Connection.now() - t < 1000);
+    try testing.expect(w.conn.wantsWrite());
+    w.next_frame_ms = 0;
+    try testing.expect(!w.canDraw()); // its strips still queued
+    // The loop still wakes.
+    _ = linux.write(wake, std.mem.asBytes(&@as(u64, 1)), 8);
+    try testing.expect(try w.wait(5000));
+    try testing.expect(Connection.now() - t < 2000);
+    w.wake_fd = -1; // taken (as `Ui.run`'s waker would)
+    // Exposes meanwhile don't grow the buffer past its limit: the frame
+    // is owed whole instead.
+    for (0..4) |_| f.send(&expose(w.window, 0, 0, 2000, 1000));
+    const until = Connection.now() + 10_000;
+    while (!w.owed and Connection.now() < until) _ = try w.wait(10);
+    try testing.expect(w.owed);
+    try testing.expect(w.conn.queued() <= w.conn.out_limit);
+    f.pause(false);
+    while ((w.conn.wantsWrite() or w.owed) and Connection.now() < until) _ = try w.wait(100);
+    try testing.expect(!w.owed and !w.conn.wantsWrite());
+    try testing.expect(w.canDraw());
+    try f.waitSeq(w.conn.sent);
+    // Every pixel sent at least once, the last request whole.
+    const last = f.nth(72, null, -1).?;
+    try testing.expectEqual(f.seq, last.seq);
+}
+
+test "x11: DestroyNotify and ConfigureNotify another client sends are ignored" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    var destroy_ev = ev(17, &.{ .{ 4, w.window }, .{ 8, w.window } });
+    destroy_ev[0] |= 0x80;
+    var size = configure(w.window, 300, 200);
+    size[0] |= 0x80;
+    f.send(&(destroy_ev ++ size));
+    _ = try w.wait(1000);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(!w.gone);
+    try testing.expectEqual(800, w.width);
+}
+
+test "x11: MIT-SHM that errs or announces impossible numbers is as none, never a failed open" {
+    inline for (.{
+        test_server.Options{ .shm_query_fails = .extension },
+        test_server.Options{ .shm_query_fails = .version },
+        test_server.Options{ .shm_announced = .{ 100, test_server.shm_first_event } },
+        test_server.Options{ .shm_announced = .{ test_server.shm_major, 40 } },
+        test_server.Options{ .shm_announced = .{ test_server.shm_major, 130 } },
+    }) |o| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(null, w.shm);
+    }
+}
+
+test "x11: a ShmCompletion that never comes: after its time the next frame goes whole" {
+    const f = try Fake.start(.{ .no_completion = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 1);
+    w.next_frame_ms = 0;
+    try testing.expect(!w.canDraw());
+    // Another client's (synthetic) completion isn't the server's.
+    var fake_done = ev(test_server.shm_first_event | 0x80, &.{.{ 12, w.shm.?.seg }});
+    f.send(&fake_done);
+    _ = try w.wait(100);
+    try testing.expectEqual(1, w.shm.?.pending);
+    // `wait` wakes when its time is up.
+    const t = Connection.now();
+    while (!w.canDraw()) _ = try w.wait(5000);
+    try testing.expect(Connection.now() - t >= present_.Shm.completion_ms - 20);
+    try testing.expect(Connection.now() - t < present_.Shm.completion_ms + 1000);
+    try w.present(try w.frame(), &.{.{ .x = 0, .y = 0, .width = 1, .height = 1 }});
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 2);
+    const second = f.nth(test_server.shm_major, present_.shm_put_image, 1).?;
+    try testing.expectEqual(800, second.card16(20)); // whole
+    try testing.expectEqual(600, second.card16(22));
+    try testing.expectEqual(1, w.shm.?.pending);
+}
+
+test "x11: a flood of events is handled a turn's worth at a time" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setSize(4, 4);
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const before = f.count(72, null);
+    var flood: [2 * max_messages * 32]u8 = undefined;
+    for (0..2 * max_messages) |i| flood[i * 32 ..][0..32].* = expose(w.window, 0, 0, 1, 1);
+    f.send(&flood);
+    std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    _ = try w.wait(1000);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.count(72, null) - before <= max_messages);
+    try testing.expect(w.conn.ready()); // the rest next turn, without waiting
+    w.next_frame_ms = 0;
+    const t = Connection.now();
+    var turns: usize = 0;
+    while (w.conn.ready() and turns < 10) : (turns += 1) try testing.expect(try w.wait(1000));
+    try testing.expect(Connection.now() - t < 500);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2 * max_messages, f.count(72, null) - before);
+}
+
+test "x11: ShmAttachFd shares the memory read-only" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = try w.frame();
+    try f.waitCount(test_server.shm_major, present_.shm_attach_fd, 1);
+    try testing.expectEqual(1, f.nth(test_server.shm_major, present_.shm_attach_fd, 0).?.bytes[8]);
+}
+
+test "x11: openFromEnv reaches the server in its socket dir with the host's cookie" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var host: linux.utsname = undefined;
+    _ = linux.uname(&host);
+    const name = std.mem.sliceTo(&host.nodename, 0);
+    // An Xauthority file: another display's cookie, then ours.
+    var xa: std.ArrayList(u8) = .empty;
+    defer xa.deinit(testing.allocator);
+    for ([_][2][]const u8{ .{ "8", "not-this-one" }, .{ "7", "0123456789abcdef" } }) |e| {
+        for ([_][]const u8{ "\x01\x00", name, e[0], auth.name, e[1] }, 0..) |part, k| {
+            if (k > 0) try xa.appendSlice(testing.allocator, &.{ @intCast(part.len >> 8), @truncate(part.len) });
+            try xa.appendSlice(testing.allocator, part);
+        }
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "xauth", .data = xa.items });
+    var path_buf: [128]u8 = undefined;
+    const xauth = try std.fmt.bufPrint(&path_buf, "{s}/xauth", .{dir});
+    const f = try Fake.startAt(.{}, dir, 7);
+    defer f.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("DISPLAY", ":7");
+    try env.put("XAUTHORITY", xauth);
+    try env.put("TZ", "UTC");
+    var w = try openFromEnvIn(testing.allocator, &env, "t", dir);
+    defer w.close();
+    try f.waitSetup();
+    try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    try testing.expectEqualStrings("UTC", w.zoneEnv().?.get("TZ").?);
+    try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
 }
