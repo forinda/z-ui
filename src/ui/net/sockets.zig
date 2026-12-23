@@ -679,7 +679,8 @@ fn heard(sk: *Socket, ev: ws.Event) Error!void {
                     net.gpa.free(copy);
                     return err;
                 };
-                sk.unread += copy.len;
+                // Each message costs its record too: empty ones count.
+                sk.unread += copy.len + @sizeOf(Queued);
             }
             if (net.waker) |w| w.wake();
         },
@@ -995,4 +996,21 @@ test "#804: review: released while connecting to a server that never answers, it
     h.net.release();
     TestServer.done(c);
     h.deinit();
+}
+
+test "#804: review: a flood of empty messages pauses reading too" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: Harness = try .init();
+    defer h.deinit();
+    var ub: [64]u8 = undefined;
+    _ = try open(&h.net, .{ .url = h.url(&ub, "/"), .max_message = 16, .max_unread = 16 }, 0);
+    const c, _ = try h.accept("");
+    defer TestServer.done(c);
+    _ = try h.waitFor(.open, 0);
+    var sb: [4]u8 = undefined;
+    for (0..200) |_| try c.send(frame(&sb, 0x81, ""));
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    h.net.mutex.lockUncancelable(testing.io);
+    defer h.net.mutex.unlock(testing.io);
+    try testing.expect(h.net.web_sockets.items[0].inbox.items.len <= 1);
 }
