@@ -383,7 +383,7 @@ pub fn canLayer(w: *const Window) bool {
 
 /// Opens a layer surface (#807) as a Wayland window's `openLayer` does:
 /// a side of 0 the first window's; its options kept in `layer`.
-pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer })!*Window {
+pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer, Closed })!*Window {
     const first = w.root();
     if (!first.layer_shell) return error.Unsupported;
     try opts.check();
@@ -394,7 +394,8 @@ pub fn openLayer(w: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupport
     l.output = if (opts.output) |out| o.layer_output[0..keep(&o.layer_output, out)] else null;
     o.layer = l;
     o.offers_decorations = true;
-    o.activated = opts.keyboard == .exclusive;
+    // Focus is the compositor's to give, as on Wayland: none promised.
+    o.activated = false;
     return o;
 }
 

@@ -11,7 +11,8 @@
 //!
 //! Spec: https://wayland.app/protocols/wayland#wl_output
 // ponytail: names only (no geometry, modes or scale): enough to pick
-// one. Outputs below v4 have no name and are never matched.
+// one. Outputs below v4 have no name and are never matched. Outputs
+// past `max_outputs` are left out for good, even once one goes.
 
 const std = @import("std");
 const Connection = @import("Connection.zig");
@@ -55,6 +56,7 @@ pub const Outputs = struct {
 
     /// A `wl_output` global announced.
     pub fn add(o: *Outputs, c: *Connection, registry: u32, global: u32, version: u32) Connection.Error!void {
+        if (version == 0) return; // no such version: binding it ends the connection
         if (o.len == max_outputs) {
             if (!o.warned) log.info("over {d} outputs: the rest ignored", .{max_outputs});
             o.warned = true;

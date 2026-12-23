@@ -645,9 +645,9 @@ pub const Windows = struct {
         errdefer ws.gpa.free(o.title);
         if (opts.layer) |l| {
             var copy = l;
-            copy.namespace = try ws.gpa.dupe(u8, l.namespace[0..@min(l.namespace.len, platform_frame.Layer.max_namespace)]);
+            copy.namespace = try ws.gpa.dupe(u8, cutOnChar(l.namespace, platform_frame.Layer.max_namespace));
             errdefer ws.gpa.free(copy.namespace);
-            copy.output = if (l.output) |out| try ws.gpa.dupe(u8, out[0..@min(out.len, platform_frame.Layer.max_output)]) else null;
+            copy.output = if (l.output) |out| try ws.gpa.dupe(u8, cutOnChar(out, platform_frame.Layer.max_output)) else null;
             copy.title = o.title;
             o.layer = copy;
         }
@@ -727,6 +727,13 @@ pub const Windows = struct {
 
 /// A window asked for (`Windows.openWindow`).
 const Queued = struct { id: WindowId, options: WindowOptions, raise: bool = false };
+
+/// `s` cut to at most `max` bytes, before a UTF-8 character.
+fn cutOnChar(s: []const u8, max: usize) []const u8 {
+    var n = @min(s.len, max);
+    while (n > 0 and n < s.len and s[n] & 0xc0 == 0x80) n -= 1;
+    return s[0..n];
+}
 
 /// Frees what `Windows.openWindow` copied of a window's options.
 fn freeQueued(gpa: std.mem.Allocator, q: Queued) void {
@@ -8869,6 +8876,22 @@ test "#807: a layer surface opens as asked, its strings copied; where none can b
     try ui2.run(std.testing.io, &g, &app2, TwoWindows.build);
     try testing.expect(!ui2.windows.isOpen(none));
     try testing.expect(!ui2.windows.isOpen(bad));
+}
+
+test "#807: review: a long namespace is cut on a character, not emptied" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: TwoWindows = .{};
+    const pre: [63]u8 = @splat('a');
+    const name = pre ++ "é" ++ "bcd";
+    const id = try ui.openWindow(.{ .layer = .{ .width = 4, .height = 2, .namespace = name } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqualStrings(&pre, ui.platformWindow(Headless, id).?.layer.?.namespace);
+    try testing.expect(!ui.platformWindow(Headless, id).?.activated); // no focus promised
 }
 
 test "#807: the compositor ending a layer surface closes that window alone" {

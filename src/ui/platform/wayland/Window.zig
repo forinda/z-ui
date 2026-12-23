@@ -905,9 +905,10 @@ pub fn canLayer(w: *const Window) bool {
 /// anchors). Returns once configured, as `openWindow`; its input
 /// through the first window's seat; `activated` while it has the
 /// keyboard. The compositor's `closed` makes it `gone`, with a `close`
-/// event; `close` destroys it then. `Unsupported` without the protocol (logged at info),
+/// event; `close` destroys it then. `Closed` when the compositor closes
+/// it before showing it (no output on). `Unsupported` without the protocol (logged at info),
 /// `InvalidLayer` as `Layer.check` says.
-pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer })!*Window {
+pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer, Closed })!*Window {
     const w = self.root();
     if (w.layer_shell == 0) {
         log.info("no zwlr_layer_shell_v1: no layer surfaces", .{});
@@ -918,7 +919,9 @@ pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupp
     errdefer o.close();
     o.decorations = .server;
     try o.createLayer(opts);
-    while (!o.configured) try w.dispatch();
+    // Closed before any configure (no output to show it on): no wait.
+    while (!o.configured and !o.gone) try w.dispatch();
+    if (o.gone) return error.Closed;
     return o;
 }
 
@@ -2417,7 +2420,7 @@ pub fn needsCommit(w: *const Window) bool {
 /// animating app is still paced by the display. `canDraw` is false until
 /// the callback fires.
 pub fn requestFrame(w: *Window) Error!void {
-    if (w.frame_callback != 0 or w.retired) return;
+    if (w.frame_callback != 0 or w.retired or w.gone) return;
     try w.askFrame();
     try w.link().request(w.surface, op.surface_commit, .{});
 }
@@ -3151,6 +3154,8 @@ const Fake = struct {
     layer_shell_id: u32 = 0,
     /// What a layer surface's first configure says (0 the app's).
     layer_size: [2]u32 = .{ 0, 0 },
+    /// Answer a layer surface's first commit with closed, no configure.
+    layer_close_first: bool = false,
     /// The name the wl_output (global 2) is given; null sends none.
     output_name: ?[]const u8 = "DP-1",
     output_id: u32 = 0,
@@ -3404,6 +3409,10 @@ const Fake = struct {
                 const o = f.other(obj, .surface).?;
                 o.configured = true;
                 if (o.layer != 0) {
+                    if (f.layer_close_first) {
+                        try f.server.request(o.layer, 1, .{}); // closed
+                        continue;
+                    }
                     try f.server.request(o.layer, 0, .{ @as(u32, 70), f.layer_size[0], f.layer_size[1] }); // configure
                     continue;
                 }
@@ -6658,6 +6667,26 @@ test "#807: the compositor's closed: gone, a close event, nothing drawn, then de
     f.join();
 }
 
+test "#807: review: closed before any configure: the open fails, nothing waits; no frame asked of a closed surface" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4, .layer_close_first = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try testing.expectError(error.Closed, w.openLayer(.{ .width = 10, .height = 10 }));
+    // A closed one once configured: no frame callback asked of it.
+    f.layer_close_first = false;
+    const o = try w.openLayer(.{ .width = 10, .height = 10 });
+    try f.server.request(o.layer_surface, 1, .{}); // closed
+    try settle(&w);
+    const before = f.log_len;
+    try o.requestFrame();
+    try settle(&w);
+    try testing.expectEqual(null, f.find(before, o.surface, 3));
+    o.close();
+    w.close();
+    f.join();
+}
+
 test "#807: outputs by name; one removed is released and no longer found; hostile names cut" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4 };
     defer f.closePool();
@@ -6686,6 +6715,10 @@ test "#807: outputs by name; one removed is released and no longer found; hostil
     try settle(&w); // the release, sent while the first was answered
     try testing.expectEqual(null, w.outputs.find("DP-1"));
     try testing.expect(f.find(0, first_output, 0) != null); // released
+    try testing.expectEqual(1, w.outputs.len);
+    // Version 0 isn't a version: not bound.
+    try f.server.request(reg, 0, .{ @as(u32, 35), "wl_output", @as(u32, 0) });
+    try settle(&w);
     try testing.expectEqual(1, w.outputs.len);
     // Past max_outputs: ignored.
     for (0..@import("outputs.zig").max_outputs + 2) |i| try f.server.request(reg, 0, .{ @as(u32, @intCast(40 + i)), "wl_output", @as(u32, 2) });
