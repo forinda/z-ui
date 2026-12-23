@@ -77,7 +77,7 @@ const App = struct {
                 try zui.widgets.image(f, .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, .{});
             },
             .loading => {},
-            .failed => |err| return err,
+            .failed => |fl| return fl.err,
         }
     }
 };
