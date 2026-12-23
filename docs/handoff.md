@@ -55,10 +55,11 @@ approval) are open.
 
 ## How work is done
 
-- One branch and PR per story: `<issue>-short-name`, body says `Closes #N`, conventional title with a scope. The
-  title (or a change file in `.changes/`) is the changelog line, so write it for app authors; a breaking change has
-  `!` and a change file (CI `changes.yml` checks).
-- Tests first. A subagent reviews finished work; its fixes land as `fix(<scope>): review of #N: …` commits on the
+- Stories in batches: one branch `batch-<name>` from main, a commit (or a few) per story, conventional with a scope,
+  naming the story; one PR batch→main once all are in and the full run passes, a `Closes #N` line each. The PR's
+  title (or a change file in `.changes/`) is the changelog line, so write it for app authors, its kind the highest of
+  its stories' (`feat` over `fix`); a breaking change has `!` and a change file (CI `changes.yml` checks).
+- Tests first. Reviewers check finished work; their fixes land as `fix(<scope>): review of #N: …` commits on the
   same branch before merge.
 - "Stack" means branch the next story off the open PR's branch and set that PR as the base.
 - Hostile input gets a budget, not just bounds checks: decoded-size caps, op and nesting caps, a test per bomb found.

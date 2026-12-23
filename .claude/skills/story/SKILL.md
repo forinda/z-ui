@@ -97,6 +97,8 @@ Behaviour or what's built changed: a pull request in forinda/z-ui-website (read 
 
 - Conventional commits with a scope (`feat(widgets):`, `fix(wayland):`…), written for app authors, naming the story
   (`(#<N>)`). No AI attribution lines (no `Co-Authored-By`, no "Generated with").
+- The batch PR is squash-merged and its title is what the release reads: give it the highest kind of its stories
+  (`feat` over `fix`; a `!` and a change file if any breaks apps), so the version bump is the batch's.
 - No PR per story. Once every story of the batch is committed and the full run passes (`zig fmt --check`, `zig build
   test`, the cross-compiles), push the branch and open one PR batch→main: a summary per story, a `Closes #<N>` line for
   each, the docs PR named ("Docs: forinda/z-ui-website#M"), and the docs PR naming this one ("Documents
