@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+
+//! `zui.Window` on Linux: the system's window, Wayland's or X11's,
+//! picked as it opens (`Window.openFromEnv`). Wayland is tried first;
+//! when there is none (no compositor, a socket the app may not open, one
+//! lacking a global zui needs) and `$DISPLAY` is set, an X server. An
+//! X session, or Xwayland where Wayland won't do, runs the same app.
+//! `ZUI_BACKEND=wayland` or `x11` forces one (any other value is warned
+//! of and ignored).
+//!
+//! `Ui.run` takes the union and drives the backend inside (it unwraps it
+//! once, so each backend's own methods are what it sees). What apps call
+//! on their window themselves is forwarded here, to the backend that has
+//! it: `close`, `setAppId`, `setTitle`, `setSize`, `setLimits`,
+//! `request`, `activate`, `setComposeEnv` (X11 lacks the last three
+//! until #790 and #791: nothing happens). Code reaching for a backend's
+//! own fields or methods switches on the union (`.wayland`, `.x11`).
+//!
+//! Linux only: elsewhere `zui.Window` is another type (root.zig).
+
+const std = @import("std");
+const Wayland = @import("wayland/Window.zig");
+const X11 = @import("x11/Window.zig");
+const WindowFrame = @import("frame.zig");
+const log = std.log.scoped(.x11);
+
+/// The window `Ui.run` draws into: a Wayland toplevel or an X11 window.
+pub const Window = union(enum) {
+    wayland: Wayland,
+    x11: X11,
+
+    /// Marks the union for `Ui.run`, which unwraps it.
+    pub const system_window = {};
+
+    /// What `openFromEnv` says about a Wayland failure beyond its error.
+    pub const Diagnostics = Wayland.Diagnostics;
+
+    /// What `openFromEnv` fails with: Wayland's errors and X11's.
+    pub const OpenError = Wayland.Error || X11.OpenError || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied };
+
+    /// A backend `ZUI_BACKEND` may name.
+    pub const Backend = enum { wayland, x11 };
+
+    /// Opens a window titled `title` on the system the environment
+    /// names: Wayland's compositor (`Wayland.openFromEnv`), else, when
+    /// that finds none and `$DISPLAY` is set, the X server
+    /// (`X11.openFromEnv`). The error is Wayland's unless Wayland had no
+    /// display at all (`NoDisplay`): then X11's. `diag` as Wayland's.
+    pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) OpenError!Window {
+        switch (forced(env)) {
+            .wayland => return .{ .wayland = try Wayland.openFromEnv(gpa, env, title, diag) },
+            .x11 => return .{ .x11 = try X11.openFromEnv(gpa, env, title) },
+            .either => {},
+        }
+        const first = Wayland.openFromEnv(gpa, env, title, diag);
+        if (first) |w| return .{ .wayland = w } else |e| {
+            const display = env.get("DISPLAY") orelse "";
+            if (!fallsBack(e) or display.len == 0) return e;
+            if (X11.openFromEnv(gpa, env, title)) |w| {
+                log.info("no Wayland ({t}): on the X server at {s}", .{ e, display });
+                return .{ .x11 = w };
+            } else |x| {
+                if (e == error.NoDisplay) return x;
+                log.info("no X11 either: {t}", .{x});
+                return e;
+            }
+        }
+    }
+
+    /// The Wayland failures after which X11 is tried: no compositor
+    /// answering, one the app may not use, or one lacking what zui needs.
+    pub fn fallsBack(e: anyerror) bool {
+        return e == error.NoDisplay or e == error.ConnectionRefused or e == error.AccessDenied or e == error.MissingGlobal;
+    }
+
+    /// The backend `ZUI_BACKEND` forces, `.either` when it's unset or
+    /// names none (warned of).
+    pub fn forced(env: *const std.process.Environ.Map) enum { wayland, x11, either } {
+        const v = env.get("ZUI_BACKEND") orelse return .either;
+        if (v.len == 0) return .either;
+        const b = std.meta.stringToEnum(Backend, v) orelse {
+            log.warn("ZUI_BACKEND={s} is neither wayland nor x11: ignored", .{v});
+            return .either;
+        };
+        return switch (b) {
+            .wayland => .wayland,
+            .x11 => .x11,
+        };
+    }
+
+    /// Which backend it is.
+    pub fn backend(w: *const Window) Backend {
+        return switch (w.*) {
+            .wayland => .wayland,
+            .x11 => .x11,
+        };
+    }
+
+    /// Closes the window and its connection.
+    pub fn close(w: *Window) void {
+        switch (w.*) {
+            inline else => |*b| b.close(),
+        }
+    }
+
+    /// The app's id (`setAppId` of the backend).
+    pub fn setAppId(w: *Window, id: []const u8) !void {
+        switch (w.*) {
+            inline else => |*b| try b.setAppId(id),
+        }
+    }
+
+    /// The window's title.
+    pub fn setTitle(w: *Window, title: []const u8) !void {
+        switch (w.*) {
+            inline else => |*b| try b.setTitle(title),
+        }
+    }
+
+    /// The size asked for (before `Ui.run`: the size it opens at).
+    pub fn setSize(w: *Window, width: i32, height: i32) !void {
+        switch (w.*) {
+            inline else => |*b| try b.setSize(width, height),
+        }
+    }
+
+    /// The smallest and largest size allowed.
+    pub fn setLimits(w: *Window, limits: WindowFrame.Limits) !void {
+        switch (w.*) {
+            inline else => |*b| try b.setLimits(limits),
+        }
+    }
+
+    /// A window request (maximize, fullscreen...); nothing on X11 yet
+    /// (#791).
+    pub fn request(w: *Window, r: WindowFrame.Request) !void {
+        switch (w.*) {
+            inline else => |*b| if (@hasDecl(@TypeOf(b.*), "request")) try b.request(r),
+        }
+    }
+
+    /// To the front with a launcher's activation token; nothing on X11
+    /// yet (#791: _NET_ACTIVE_WINDOW).
+    pub fn activate(w: *Window, token: []const u8) !void {
+        switch (w.*) {
+            inline else => |*b| if (@hasDecl(@TypeOf(b.*), "activate")) try b.activate(token),
+        }
+    }
+
+    /// Where Compose sequences are read from; nothing on X11 yet (#790).
+    pub fn setComposeEnv(w: *Window, env: @import("wayland/compose.zig").Env) void {
+        switch (w.*) {
+            inline else => |*b| if (@hasDecl(@TypeOf(b.*), "setComposeEnv")) b.setComposeEnv(env),
+        }
+    }
+};
+
+const testing = std.testing;
+
+test "x11: the backend: ZUI_BACKEND forces one, an unknown one is ignored" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(.either, Window.forced(&env));
+    try env.put("ZUI_BACKEND", "x11");
+    try testing.expectEqual(.x11, Window.forced(&env));
+    try env.put("ZUI_BACKEND", "wayland");
+    try testing.expectEqual(.wayland, Window.forced(&env));
+    try env.put("ZUI_BACKEND", "");
+    try testing.expectEqual(.either, Window.forced(&env));
+    try env.put("ZUI_BACKEND", "windows");
+    try testing.expectEqual(.either, Window.forced(&env));
+    for ([_]anyerror{ error.NoDisplay, error.ConnectionRefused, error.AccessDenied, error.MissingGlobal }) |e| try testing.expect(Window.fallsBack(e));
+    for ([_]anyerror{ error.OutOfMemory, error.ProtocolError, error.NameTooLong }) |e| try testing.expect(!Window.fallsBack(e));
+}
+
+test "x11: no Wayland, then X11 when $DISPLAY is set; its error when Wayland had no display" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    // Neither: Wayland's NoDisplay.
+    try testing.expectError(error.NoDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // A display number nothing serves: X11's answer.
+    try env.put("DISPLAY", ":98765");
+    try testing.expectError(error.ConnectionRefused, Window.openFromEnv(testing.allocator, &env, "t", null));
+    try env.put("DISPLAY", "box:0");
+    try testing.expectError(error.RemoteDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // Forced to Wayland: X11 never tried.
+    try env.put("ZUI_BACKEND", "wayland");
+    try testing.expectError(error.NoDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // Forced to X11 with no $DISPLAY.
+    try env.put("ZUI_BACKEND", "x11");
+    _ = env.swapRemove("DISPLAY");
+    try testing.expectError(error.NoDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // A Wayland failure that isn't "none there" is Wayland's, X11 untried:
+    // a socket path too long.
+    _ = env.swapRemove("ZUI_BACKEND");
+    try env.put("DISPLAY", ":98765");
+    const long: [200]u8 = @splat('a');
+    try env.put("XDG_RUNTIME_DIR", &long);
+    try testing.expectError(error.NameTooLong, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // Forced to X11: Wayland never tried.
+    try env.put("ZUI_BACKEND", "x11");
+    try testing.expectError(error.ConnectionRefused, Window.openFromEnv(testing.allocator, &env, "t", null));
+}
+
+test "x11: the union forwards what apps call, and WindowState reads through it" {
+    const Fake = @import("x11/test_server.zig").Fake;
+    const Connection = @import("x11/Connection.zig");
+    const WindowState = @import("../core/WindowState.zig");
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    try testing.expectEqual(.x11, w.backend());
+    try w.setAppId("org.example.T");
+    try w.setTitle("Two");
+    try w.setLimits(.{ .min_width = 10 });
+    try w.activate("token"); // X11: nothing yet
+    try w.request(.maximize);
+    w.setComposeEnv(.{});
+    try WindowState.apply(.{ .width = 300, .height = 200, .maximized = true }, &w);
+    try testing.expectEqual(300, w.x11.width);
+    const ws = WindowState.of(&w);
+    try testing.expectEqual(WindowState{ .width = 300, .height = 200, .maximized = false }, ws);
+    try testing.expectError(error.InvalidAppId, w.setAppId("bad id"));
+    try f.waitSeq(w.x11.conn.sent);
+    try testing.expectEqual(1, f.count(12, null)); // the size, as ConfigureWindow
+    try testing.expect(f.atom("_NET_WM_NAME") != 0);
+}
+
+test "x11: Ui.run draws on the X server through zui.Window and ends at WM_DELETE_WINDOW" {
+    const Fake = @import("x11/test_server.zig").Fake;
+    const Connection = @import("x11/Connection.zig");
+    const Ui = @import("../core/Ui.zig");
+    const f = try Fake.start(.{});
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    try w.setAppId("org.example.Run");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        window: u32,
+        frames: u32 = 0,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            app.frames += 1;
+            if (app.frames != 1) return;
+            // The user closes it from the window manager.
+            var del: [32]u8 = @splat(0);
+            del[0] = 33;
+            del[1] = 32;
+            std.mem.writeInt(u32, del[4..8], app.window, .little);
+            std.mem.writeInt(u32, del[8..12], app.fake.atom("WM_PROTOCOLS"), .little);
+            std.mem.writeInt(u32, del[12..16], app.fake.atom("WM_DELETE_WINDOW"), .little);
+            app.fake.send(&del);
+        }
+    };
+    var app: App = .{ .fake = f, .window = w.x11.window };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 2); // the frame shown, and the close's
+    try f.waitSeq(w.x11.conn.sent);
+    try testing.expectEqual(1, f.count(8, null)); // mapped
+    try testing.expectEqual(1, f.count(@import("x11/test_server.zig").shm_major, 3)); // one frame, in shared memory
+    // The pixels the server was given.
+    const shared = std.os.linux.mmap(null, 4, .{ .READ = true }, .{ .TYPE = .SHARED }, f.shm_fd, 0);
+    defer _ = std.os.linux.munmap(@ptrFromInt(shared), 4);
+    try testing.expectEqual(0xff336699, @as(*const u32, @ptrFromInt(shared)).*);
+}

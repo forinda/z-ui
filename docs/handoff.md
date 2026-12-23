@@ -38,7 +38,7 @@ and zui v0.2.0 are closed. The plan, from an audit of the code against other too
   shaping, COLRv1 and variable fonts (#404, #406, #407), API stability (#333).
 - **Later** (label `later`, no milestone): docking (E29 #433, with #231, #232), languages and locales (E31 #439),
   media II (E33 #447), touch and pen (E35 #458), GPU and WebAssembly spikes (#472, #473), #240 image and PDF viewers,
-  #382 images through any transform. X11 has no epic: XWayland runs zui apps.
+  #382 images through any transform. X11 is epic #750 (zui v0.13.0): #789 the connection and a window drawn, then input (#790), the window frame and HiDPI (#791), selections (#792), popups (#793), input methods (#794), TCP displays (#928), several windows (#929).
 
 Built since M1, in short: input (pointer, XKB keyboard from scratch, IME, Compose, clipboard, drag and drop),
 layout, widget ids and state, input routing and focus, a full widget set (AGENTS.md lists them), shaping (GSUB,

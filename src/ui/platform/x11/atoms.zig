@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+
+//! The atoms a window uses (X protocol § InternAtom), interned at once:
+//! every request sent, then every reply read, one round trip for all, as
+//! xcb's cookies allow. The names are ICCCM's
+//! (https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html,
+//! § 4.1.2.7 WM_PROTOCOLS) and EWMH's
+//! (https://specifications.freedesktop.org/wm-spec/latest/: _NET_WM_NAME,
+//! _NET_WM_PID, _NET_WM_PING, _NET_WM_WINDOW_TYPE). The predefined atoms
+//! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
+//! `predefined`'s.
+//!
+//! Linux only (through `Connection`).
+
+const std = @import("std");
+const wire = @import("wire.zig");
+const Connection = @import("Connection.zig");
+
+/// The core protocol's own atoms (its "Predefined Atoms" appendix).
+pub const predefined = struct {
+    pub const atom = 4;
+    pub const cardinal = 6;
+    pub const string = 31;
+    pub const wm_hints = 35;
+    pub const wm_client_machine = 36;
+    pub const wm_name = 39;
+    pub const wm_normal_hints = 40;
+    pub const wm_size_hints = 41;
+    pub const wm_class = 67;
+};
+
+/// The interned atoms, by their field names; `names` holds their X names.
+pub const Atoms = struct {
+    wm_protocols: u32,
+    wm_delete_window: u32,
+    net_wm_ping: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    net_wm_pid: u32,
+    net_wm_window_type: u32,
+    net_wm_window_type_normal: u32,
+};
+
+/// Each field's atom name.
+pub const names = blk: {
+    const fields = @typeInfo(Atoms).@"struct".field_names;
+    var out: [fields.len][]const u8 = undefined;
+    for (fields, &out) |f, *o| {
+        var up: [f.len]u8 = undefined;
+        for (&up, f) |*d, c| d.* = std.ascii.toUpper(c);
+        const n = up;
+        // net_wm_x → _NET_WM_X; the others as they are.
+        o.* = if (std.mem.startsWith(u8, f, "net_")) "_" ++ &n else &n;
+    }
+    break :blk out;
+};
+
+/// Interns every atom in `Atoms`, waiting (until `deadline`) for the
+/// replies after sending all the requests. `Malformed` when a reply
+/// says atom 0 (None).
+pub fn intern(c: *Connection, deadline: i64) Connection.Error!Atoms {
+    var seqs: [names.len]u64 = undefined;
+    for (names, &seqs) |name, *s| {
+        var buf: [64]u8 = undefined;
+        var w = wire.Writer.begin(&buf, 16, 0); // InternAtom, only-if-exists false
+        w.card16(@intCast(name.len));
+        w.skip(2);
+        w.bytes(name);
+        s.* = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
+    }
+    var out: Atoms = undefined;
+    inline for (@typeInfo(Atoms).@"struct".field_names, seqs) |f, s| {
+        const reply = try c.awaitReply(s, deadline);
+        const a = std.mem.readInt(u32, reply[8..12], .little);
+        if (a == 0) return error.Malformed;
+        @field(out, f) = a;
+    }
+    return out;
+}
+
+const testing = std.testing;
+const Fake = @import("test_server.zig").Fake;
+
+test "x11: atom names are ICCCM's and EWMH's" {
+    try testing.expectEqualStrings("WM_PROTOCOLS", names[0]);
+    try testing.expectEqualStrings("_NET_WM_PING", names[2]);
+    try testing.expectEqualStrings("UTF8_STRING", names[4]);
+    try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", names[7]);
+}
+
+test "x11: atoms are interned in one round trip; None is Malformed" {
+    {
+        const f = try Fake.start(.{});
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        const a = try intern(&c, Connection.now() + 1000);
+        try testing.expectEqualStrings("WM_DELETE_WINDOW", f.atomName(a.wm_delete_window));
+        try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", f.atomName(a.net_wm_window_type_normal));
+        // One InternAtom each, numbered in order.
+        var reqs: [16]@import("test_server.zig").Request = undefined;
+        const got = f.requests(&reqs);
+        try testing.expectEqual(names.len, got.len);
+        for (got, 1..) |r, i| try testing.expectEqual(i, r.seq);
+    }
+    {
+        const f = try Fake.start(.{ .atom_zero = true });
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        try testing.expectError(error.Malformed, intern(&c, Connection.now() + 1000));
+    }
+}

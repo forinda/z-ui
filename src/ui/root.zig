@@ -265,6 +265,17 @@ pub const wayland = struct {
     pub const Window = @import("platform/wayland/Window.zig");
 };
 
+/// The X11 backend (#789), for apps that connect themselves or want
+/// X11 alone; most use `Window`, which picks it when there's no
+/// Wayland.
+pub const x11 = struct {
+    /// A connection to an X server: `$DISPLAY`, the setup, requests and
+    /// what the server sends.
+    pub const Connection = @import("platform/x11/Connection.zig");
+    /// A top-level window on an X server.
+    pub const Window = @import("platform/x11/Window.zig");
+};
+
 /// D-Bus, the desktop's message bus (Linux): portals, accessibility and
 /// notifications talk over it.
 pub const dbus = struct {
@@ -357,10 +368,12 @@ pub const LockState = @import("platform/frame.zig").LockState;
 /// (`Ui.system`, `Frame.system`).
 pub const System = Ui.System;
 
-/// The system's window, what `Ui.run` draws into: Wayland on Linux
-/// (`Window.openFromEnv`). Win32 and Cocoa come with zui v1.0.
+/// The system's window, what `Ui.run` draws into: on Linux Wayland's or
+/// X11's, picked as it opens (`Window.openFromEnv`, #789: a union of the
+/// two, `platform/system_window.zig`). Win32 and Cocoa come with zui
+/// v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
-    .linux => wayland.Window,
+    .linux => @import("platform/system_window.zig").Window,
     else => NoWindow,
 };
 
@@ -371,7 +384,7 @@ const NoWindow = struct {
     /// Never returns: a compile error where it's called.
     pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8, diag: anytype) noreturn {
         _ = .{ gpa, env, title, diag };
-        @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
+        @compileError("zui has no window for this system yet: Linux (Wayland, X11) only until zui v1.0");
     }
 };
 
@@ -394,6 +407,8 @@ test {
 test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/trace.zig");
+    _ = @import("platform/x11/wire.zig");
+    _ = @import("platform/x11/auth.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");
@@ -495,6 +510,12 @@ test {
         _ = @import("platform/wayland/foreign.zig");
         _ = @import("platform/wayland/outputs.zig");
         _ = @import("platform/wayland/Window.zig");
+        _ = @import("platform/x11/Connection.zig");
+        _ = @import("platform/x11/atoms.zig");
+        _ = @import("platform/x11/present.zig");
+        _ = @import("platform/x11/Window.zig");
+        _ = @import("platform/system_window.zig");
+        _ = @import("platform/x11/test_server.zig");
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");

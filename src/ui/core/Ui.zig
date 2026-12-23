@@ -3198,9 +3198,9 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
 ///
-/// `window` is a pointer to a platform window: Wayland's
-/// (platform/wayland/Window.zig) or a headless one
-/// (platform/headless/Window.zig). This is the platform seam: any type
+/// `window` is a pointer to a platform window: `zui.Window` (Wayland's,
+/// platform/wayland/Window.zig, or X11's, platform/x11/Window.zig), one
+/// of those, or a headless one (platform/headless/Window.zig). This is the platform seam: any type
 /// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
 /// works, checked at compile time.
 ///
@@ -3217,6 +3217,11 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// which closes them.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
+    // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
+    // what follows sees that type's own methods.
+    if (@typeInfo(W) == .@"union" and @hasDecl(W, "system_window")) switch (window.*) {
+        inline else => |*b| return ui.run(io, b, ctx, build),
+    };
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;

@@ -36,9 +36,12 @@ pub const width_key = "window.width";
 pub const height_key = "window.height";
 pub const maximized_key = "window.maximized";
 
-/// The state of `window` (a Wayland or headless window): its restore
-/// size and whether it is maximized.
+/// The state of `window` (`zui.Window`, a Wayland, X11 or headless
+/// window): its restore size and whether it is maximized.
 pub fn of(window: anytype) WindowState {
+    if (@typeInfo(@TypeOf(window.*)) == .@"union") switch (window.*) {
+        inline else => |*b| return of(b),
+    };
     return .{ .width = window.restore_width, .height = window.restore_height, .maximized = window.state.maximized };
 }
 

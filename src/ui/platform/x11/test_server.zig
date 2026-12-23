@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: MIT
+
+//! Test-only: a fake X server on a socket pair, run on a thread of its
+//! own, as the Wayland tests' fake compositor. It reads the setup
+//! request (X protocol § "Connection Setup") and answers it as told
+//! (`Options.setup`), then reads requests, numbering them as a server
+//! does, logs each (`Request`), and answers what a window's startup
+//! waits for: InternAtom, QueryExtension, MIT-SHM's QueryVersion
+//! (https://www.x.org/releases/X11R7.7/doc/xextproto/shm.html), and
+//! ShmAttachFd/ShmPutImage with an error or a completion event as told.
+//! The test sends events with `send` and looks at what came with
+//! `count`, `last` and `waitFor`.
+//!
+//! Linux only.
+
+const std = @import("std");
+const linux = std.os.linux;
+const testing = std.testing;
+const wire = @import("wire.zig");
+
+/// MIT-SHM's numbers here.
+pub const shm_major = 130;
+pub const shm_first_event = 65;
+pub const shm_first_error = 128;
+
+/// How the fake answers.
+pub const Options = struct {
+    setup: enum { ok, refuse, silent, hang_up } = .ok,
+    test_setup: wire.TestSetup = .{},
+    /// MIT-SHM offered, at this minor version.
+    shm: bool = true,
+    shm_minor: u16 = 2,
+    /// ShmAttachFd answered with BadAccess (as across machines).
+    attach_fails: bool = false,
+    /// InternAtom answers 0 (a server that's broken).
+    atom_zero: bool = false,
+};
+
+/// A request as it came (its first `Request.kept` bytes).
+pub const Request = struct {
+    pub const kept = 160;
+    opcode: u8,
+    /// The data byte: an extension's minor opcode.
+    data: u8,
+    seq: u64,
+    len: usize,
+    bytes: [kept]u8,
+
+    /// A CARD32 at `at` (within `kept`).
+    pub fn card32(r: *const Request, at: usize) u32 {
+        return std.mem.readInt(u32, r.bytes[at..][0..4], .little);
+    }
+    pub fn card16(r: *const Request, at: usize) u16 {
+        return std.mem.readInt(u16, r.bytes[at..][0..2], .little);
+    }
+    pub fn body(r: *const Request) []const u8 {
+        return r.bytes[0..@min(r.len, kept)];
+    }
+};
+
+pub const Fake = struct {
+    opts: Options,
+    client: linux.fd_t,
+    server: linux.fd_t,
+    thread: std.Thread,
+    lock: std.atomic.Value(bool) = .init(false),
+    setup_done: bool = false,
+    cookie_buf: [wire.max_auth]u8 = undefined,
+    cookie_len: usize = 0,
+    log: [1024]Request = undefined,
+    log_len: usize = 0,
+    seq: u64 = 0,
+    atom_names: [64][32]u8 = undefined,
+    atom_lens: [64]usize = @splat(0),
+    atoms: usize = 0,
+    /// The fd the last ShmAttachFd brought (closed by `stop`).
+    shm_fd: linux.fd_t = -1,
+    seg_ok: bool = false,
+    fds: [8]linux.fd_t = undefined,
+    fds_len: usize = 0,
+
+    pub fn start(opts: Options) !*Fake {
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+        const f = try testing.allocator.create(Fake);
+        f.* = .{ .opts = opts, .client = sp[0], .server = sp[1], .thread = undefined };
+        f.thread = try std.Thread.spawn(.{}, run, .{f});
+        return f;
+    }
+
+    /// The client's end, for `Connection.open` (which takes it).
+    pub fn takeClient(f: *Fake) linux.fd_t {
+        defer f.client = -1;
+        return f.client;
+    }
+
+    /// Stops the thread (it may still be reading) and frees it all.
+    pub fn stop(f: *Fake) void {
+        _ = linux.shutdown(f.server, linux.SHUT.RDWR);
+        f.thread.join();
+        _ = linux.close(f.server);
+        if (f.client >= 0) _ = linux.close(f.client);
+        if (f.shm_fd >= 0) _ = linux.close(f.shm_fd);
+        for (f.fds[0..f.fds_len]) |fd| _ = linux.close(fd);
+        testing.allocator.destroy(f);
+    }
+
+    fn acquire(f: *Fake) void {
+        while (f.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+    fn release(f: *Fake) void {
+        f.lock.store(false, .release);
+    }
+
+    /// Sends bytes to the client (events, replies, garbage).
+    pub fn send(f: *Fake, bytes: []const u8) void {
+        f.acquire();
+        defer f.release();
+        f.write(bytes);
+    }
+
+    fn write(f: *Fake, bytes: []const u8) void {
+        var done: usize = 0;
+        while (done < bytes.len) {
+            const rc = linux.sendto(f.server, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(rc) != .SUCCESS) return;
+            done += rc;
+        }
+    }
+
+    /// Hangs up on the client.
+    pub fn hangUp(f: *Fake) void {
+        _ = linux.shutdown(f.server, linux.SHUT.RDWR);
+    }
+
+    /// Waits until the setup is answered.
+    pub fn waitSetup(f: *Fake) !void {
+        try f.waitFor(struct {
+            fn ok(g: *Fake) bool {
+                return g.setup_done;
+            }
+        }.ok);
+    }
+
+    /// The cookie the setup request brought.
+    pub fn cookie(f: *Fake) []const u8 {
+        return f.cookie_buf[0..f.cookie_len];
+    }
+
+    /// Waits (2 s at most) until `cond` holds, under the lock.
+    pub fn waitFor(f: *Fake, comptime cond: fn (*Fake) bool) !void {
+        for (0..2000) |_| {
+            f.acquire();
+            const ok = cond(f);
+            f.release();
+            if (ok) return;
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return error.Timeout;
+    }
+
+    /// Waits until at least `n` requests with `opcode` (and, for an
+    /// extension, `minor`) came.
+    pub fn waitCount(f: *Fake, opcode: u8, minor: ?u8, n: usize) !void {
+        for (0..2000) |_| {
+            if (f.count(opcode, minor) >= n) return;
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return error.Timeout;
+    }
+
+    /// Waits until the server has read request `seq` (and those before).
+    pub fn waitSeq(f: *Fake, seq: u64) !void {
+        for (0..2000) |_| {
+            f.acquire();
+            const done = f.seq >= seq;
+            f.release();
+            if (done) return;
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        return error.Timeout;
+    }
+
+    /// How many requests with `opcode` (and `minor`) came.
+    pub fn count(f: *Fake, opcode: u8, minor: ?u8) usize {
+        f.acquire();
+        defer f.release();
+        var n: usize = 0;
+        for (f.log[0..f.log_len]) |r| {
+            if (r.opcode == opcode and (minor == null or r.data == minor.?)) n += 1;
+        }
+        return n;
+    }
+
+    /// The `i`th request with `opcode` (and `minor`), from the last when
+    /// `i` is negative.
+    pub fn nth(f: *Fake, opcode: u8, minor: ?u8, i: isize) ?Request {
+        f.acquire();
+        defer f.release();
+        var found: [1024]usize = undefined;
+        var n: usize = 0;
+        for (f.log[0..f.log_len], 0..) |r, k| if (r.opcode == opcode and (minor == null or r.data == minor.?)) {
+            found[n] = k;
+            n += 1;
+        };
+        const at: isize = if (i < 0) @as(isize, @intCast(n)) + i else i;
+        if (at < 0 or at >= n) return null;
+        return f.log[found[@intCast(at)]];
+    }
+
+    /// Every request so far, in order (a copy).
+    pub fn requests(f: *Fake, out: []Request) []Request {
+        f.acquire();
+        defer f.release();
+        const n = @min(out.len, f.log_len);
+        @memcpy(out[0..n], f.log[0..n]);
+        return out[0..n];
+    }
+
+    /// The name of atom `a` as interned here.
+    pub fn atomName(f: *Fake, a: u32) []const u8 {
+        f.acquire();
+        defer f.release();
+        if (a < 0x100 or a - 0x100 >= f.atoms) return "?";
+        const i = a - 0x100;
+        return f.atom_names[i][0..f.atom_lens[i]];
+    }
+
+    /// The atom interned for `name`, 0 when none was.
+    pub fn atom(f: *Fake, name: []const u8) u32 {
+        f.acquire();
+        defer f.release();
+        for (0..f.atoms) |i| if (std.mem.eql(u8, f.atom_names[i][0..f.atom_lens[i]], name)) return @intCast(0x100 + i);
+        return 0;
+    }
+
+    fn run(f: *Fake) void {
+        f.serve() catch {};
+    }
+
+    /// Bytes read and not yet taken.
+    const In = struct {
+        buf: [1 << 20]u8 = undefined,
+        len: usize = 0,
+    };
+
+    fn serve(f: *Fake) !void {
+        const in = try std.heap.page_allocator.create(In);
+        defer std.heap.page_allocator.destroy(in);
+        in.* = .{};
+        // The setup request.
+        while (in.len < 12) try f.read(in);
+        const n_name = std.mem.readInt(u16, in.buf[6..8], .little);
+        const n_data = std.mem.readInt(u16, in.buf[8..10], .little);
+        const setup_len = 12 + wire.pad4(n_name) + wire.pad4(n_data);
+        while (in.len < setup_len) try f.read(in);
+        f.acquire();
+        f.cookie_len = n_data;
+        @memcpy(f.cookie_buf[0..n_data], in.buf[12 + wire.pad4(n_name) ..][0..n_data]);
+        f.release();
+        take(in, setup_len);
+        switch (f.opts.setup) {
+            .silent => while (true) try f.read(in),
+            .hang_up => return f.hangUp(),
+            .refuse => {
+                f.send(&(.{ 0, 11, 11, 0, 0, 0, 3, 0 } ++ "No protocol".* ++ .{0}));
+                return;
+            },
+            .ok => {
+                var buf: [1024]u8 = undefined;
+                f.send(wire.testSetup(&buf, f.opts.test_setup));
+            },
+        }
+        f.acquire();
+        f.setup_done = true;
+        f.release();
+        while (true) {
+            while (in.len < 4 or in.len < reqLen(in)) try f.read(in);
+            const len = reqLen(in);
+            if (len == 0) return; // BIG-REQUESTS: zui never sends them
+            f.handle(in.buf[0..len]);
+            take(in, len);
+        }
+    }
+
+    fn reqLen(in: *const In) usize {
+        return @as(usize, std.mem.readInt(u16, in.buf[2..4], .little)) * 4;
+    }
+
+    fn take(in: *In, n: usize) void {
+        std.mem.copyForwards(u8, in.buf[0 .. in.len - n], in.buf[n..in.len]);
+        in.len -= n;
+    }
+
+    fn read(f: *Fake, in: *In) !void {
+        if (in.len == in.buf.len) return error.TestBufferFull;
+        var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        var iov = [_]std.posix.iovec{.{ .base = in.buf[in.len..].ptr, .len = in.buf.len - in.len }};
+        var hdr: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
+        const rc = linux.recvmsg(f.server, &hdr, linux.MSG.CMSG_CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return error.Disconnected;
+        in.len += rc;
+        if (hdr.controllen >= @sizeOf(linux.cmsghdr)) {
+            const cmsg: *const linux.cmsghdr = @ptrCast(&control);
+            if (cmsg.type == linux.SCM.RIGHTS) {
+                const head = std.mem.alignForward(usize, @sizeOf(linux.cmsghdr), linux.cmsg_align);
+                const n = (cmsg.len - head) / 4;
+                const data: [*]align(1) const linux.fd_t = @ptrCast(&control[head]);
+                f.acquire();
+                defer f.release();
+                for (data[0..n]) |fd| if (f.fds_len < f.fds.len) {
+                    f.fds[f.fds_len] = fd;
+                    f.fds_len += 1;
+                } else {
+                    _ = linux.close(fd);
+                };
+            }
+        }
+    }
+
+    fn handle(f: *Fake, req: []const u8) void {
+        f.acquire();
+        defer f.release();
+        f.seq += 1;
+        if (f.log_len < f.log.len) {
+            var r: Request = .{ .opcode = req[0], .data = req[1], .seq = f.seq, .len = req.len, .bytes = undefined };
+            const n = @min(req.len, Request.kept);
+            @memcpy(r.bytes[0..n], req[0..n]);
+            f.log[f.log_len] = r;
+            f.log_len += 1;
+        }
+        const seq16: u16 = @truncate(f.seq);
+        var out: [32]u8 = @splat(0);
+        out[0] = 1;
+        std.mem.writeInt(u16, out[2..4], seq16, .little);
+        switch (req[0]) {
+            16 => { // InternAtom
+                const n = std.mem.readInt(u16, req[4..6], .little);
+                const i = f.atoms;
+                f.atoms += 1;
+                @memcpy(f.atom_names[i][0..n], req[8..][0..n]);
+                f.atom_lens[i] = n;
+                std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else @intCast(0x100 + i), .little);
+                f.write(&out);
+            },
+            98 => { // QueryExtension
+                const n = std.mem.readInt(u16, req[4..6], .little);
+                const ours = f.opts.shm and std.mem.eql(u8, req[8..][0..n], "MIT-SHM");
+                out[8] = @intFromBool(ours);
+                if (ours) out[9..12].* = .{ shm_major, shm_first_event, shm_first_error };
+                f.write(&out);
+            },
+            shm_major => switch (req[1]) {
+                0 => { // QueryVersion
+                    std.mem.writeInt(u16, out[8..10], 1, .little);
+                    std.mem.writeInt(u16, out[10..12], f.opts.shm_minor, .little);
+                    f.write(&out);
+                },
+                6 => { // AttachFd
+                    if (f.fds_len > 0) {
+                        if (f.shm_fd >= 0) _ = linux.close(f.shm_fd);
+                        f.shm_fd = f.fds[0];
+                        std.mem.copyForwards(linux.fd_t, f.fds[0 .. f.fds_len - 1], f.fds[1..f.fds_len]);
+                        f.fds_len -= 1;
+                    }
+                    f.seg_ok = !f.opts.attach_fails;
+                    if (f.opts.attach_fails) f.writeError(10, seq16, 6);
+                },
+                3 => { // PutImage
+                    if (!f.seg_ok) {
+                        f.writeError(shm_first_error, seq16, 3);
+                    } else if (req[30] != 0) { // send-event
+                        var ev: [32]u8 = @splat(0);
+                        ev[0] = shm_first_event;
+                        std.mem.writeInt(u16, ev[2..4], seq16, .little);
+                        @memcpy(ev[4..8], req[4..8]); // drawable
+                        std.mem.writeInt(u16, ev[8..10], 3, .little);
+                        ev[10] = shm_major;
+                        @memcpy(ev[12..16], req[32..36]); // shmseg
+                        @memcpy(ev[16..20], req[36..40]); // offset
+                        f.write(&ev);
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    fn writeError(f: *Fake, code: u8, seq16: u16, minor: u16) void {
+        var e: [32]u8 = @splat(0);
+        e[1] = code;
+        std.mem.writeInt(u16, e[2..4], seq16, .little);
+        std.mem.writeInt(u16, e[8..10], minor, .little);
+        e[10] = shm_major;
+        f.write(&e);
+    }
+};
