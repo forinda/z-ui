@@ -776,8 +776,8 @@ test "#904: out of memory making a page's layout leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(a: std.mem.Allocator, page: *const Page) !void {
             const l = try page.layout(a);
-            a.free(l.pieces);
-            a.free(l.text);
+            defer a.free(l.pieces);
+            defer a.free(l.text);
             const b = try l.boxes(a, 0, 5);
             a.free(b);
         }

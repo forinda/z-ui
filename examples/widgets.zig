@@ -924,6 +924,8 @@ pub fn main(init: std.process.Init) !void {
     var a11y = try zui.atspi.Bridge.open(gpa, init.environ_map, "widgets");
     defer if (a11y) |*b| b.deinit();
     ui.accessibility = if (a11y) |*b| b else null;
+    // The portals: Open Image's file dialog, the desktop's style.
+    try ui.connectDesktop(init.environ_map);
 
     var app: App = .{ .gpa = gpa };
     defer app.deinit();

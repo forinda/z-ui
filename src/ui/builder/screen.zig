@@ -442,6 +442,12 @@ fn zonable(comptime T: type) bool {
 /// `fn (*const App, *builder.Ui(App)) builder.Ui(App).Node` for each
 /// of `App.Slot`'s names.
 pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anytype) !void {
+    var origin: builder.Origin = .screen;
+    return showFrom(f, app, screen, slots, &origin);
+}
+
+/// `show`, telling where an error came from (`builder.renderFrom`).
+pub fn showFrom(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anytype, origin: *builder.Origin) !void {
     const App = @TypeOf(app.*);
     if (@hasDecl(App, "Slot")) inline for (@typeInfo(App.Slot).@"enum".field_names) |n| {
         if (!@hasField(@TypeOf(slots), n)) @compileError("builder: slot " ++ n ++ " has no function in show's slots");
@@ -449,7 +455,7 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
     // A dialog is built over a screen, not as one.
     if (screen == .dialog) return error.DialogRoot;
     const Ctx = struct { screen: *const Screen(App), slots: @TypeOf(slots) };
-    return builder.renderWith(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
+    return builder.renderFrom(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
         fn call(c: Ctx, a: *const App, ui: *builder.Ui(App)) void {
             // The root fills the client area, as `Ui.root`'s does.
             const top = make(App, ui, a, c.slots, c.screen.*).set(.width, .grow).set(.height, .grow);
@@ -460,7 +466,7 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
             }
             if (!top.any.dead) ui.top = top.any;
         }
-    }.call);
+    }.call, origin);
 }
 
 /// The builder's node for a file's node `n`, its children under it.

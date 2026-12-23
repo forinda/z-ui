@@ -1940,8 +1940,18 @@ pub fn Ui(comptime App: type) type {
                 if (in_dialog) return error.NestedDialog;
                 try ui.dialogs.append(ui.f.arena, a);
             }
-            // What a tree gets wrong, found before any widget is built:
-            // an error once containers are open would leave them so.
+            try check(a);
+            for (a.kids.items) |kid| try ui.collect(kid, in_dialog or a.kind == .dialog);
+        }
+
+        /// What `a` and what's under it get wrong, found before any of it
+        /// is built: an error once containers are open would leave them so.
+        fn checkTree(a: *const Any) !void {
+            try check(a);
+            for (a.kids.items) |kid| try checkTree(kid);
+        }
+
+        fn check(a: *const Any) !void {
             const n = a.kids.items.len;
             switch (a.kind) {
                 .tabs => if (a.labels.len != n) return error.TabsWithoutPages,
@@ -1957,7 +1967,6 @@ pub fn Ui(comptime App: type) type {
                 const is_row = isRow(kid.kind);
                 if (a.kind == .preferences_group and !is_row) return error.NotARow;
                 if (a.kind != .preferences_group and is_row) return error.RowOutsideGroup;
-                try ui.collect(kid, in_dialog or a.kind == .dialog);
             }
         }
 
@@ -1974,11 +1983,32 @@ pub fn Ui(comptime App: type) type {
             };
         }
 
+        /// A list's rows in view, each from the app's function.
+        fn listRows(ui: *Self, a: *Any, lst: anytype) anyerror!void {
+            while (try lst.next()) |row_| {
+                const node_ = a.row_fn.?(ui.app, ui, row_.index);
+                if (ui.failed) |e| return e;
+                try ui.buildOne(node_.any, childPath(a.path, keyOf(node_.any) orelse row_.index, .list, 0), row_.inner());
+            }
+        }
+
+        /// A table's rows in view, their cells each from the app's function.
+        fn tableRows(ui: *Self, a: *Any, tbl: anytype) anyerror!void {
+            while (try tbl.next()) |row_| for (0..a.columns.len) |c| {
+                const at = try row_.cell(c);
+                const node_ = a.cell_fn.?(ui.app, ui, row_.index, c);
+                if (ui.failed) |e| return e;
+                try ui.buildOne(node_.any, childPath(childPath(a.path, row_.index, .table, 0), null, .table, c), at);
+            };
+        }
+
         /// `kid` alone laid out to fill `r` and built: a list's row, a
         /// table's cell.
         fn buildOne(ui: *Self, kid: *Any, path: u64, r: Rect) anyerror!void {
             var l: layout.Layout = .init(ui.f.arena);
             l.direction = ui.f.direction;
+            // Checked first: the list or table it's in is open.
+            try checkTree(kid);
             const top = try l.node(.none, .{ .dir = .row, .cross_align = .center, .width = .fixed(r.w), .height = .fixed(r.h) });
             try ui.place(&l, kid, top, path, .{});
             l.solve(r);
@@ -2315,11 +2345,11 @@ pub fn Ui(comptime App: type) type {
                         .list => {
                             const from = f.semantics.nodes.items.len;
                             var lst = try w.beginList(f, @src(), r, a.count, a.index.?, optsOf(w.ListOptions, p, a.path));
-                            while (try lst.next()) |row_| {
-                                const node_ = a.row_fn.?(ui.app, ui, row_.index);
-                                if (ui.failed) |e| return e;
-                                try ui.buildOne(node_.any, childPath(a.path, keyOf(node_.any) orelse row_.index, .list, 0), row_.inner());
-                            }
+                            // A row that fails ends the list first: none left open.
+                            ui.listRows(a, &lst) catch |e| {
+                                _ = lst.end() catch {};
+                                return e;
+                            };
                             const res = try lst.end();
                             if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
                             if (res.activated) |i| if (a.at_msg) |m| try ui.send(m(i), eventAt(f, from, .submit));
@@ -2328,11 +2358,9 @@ pub fn Ui(comptime App: type) type {
                         .table => {
                             const from = f.semantics.nodes.items.len;
                             var tbl = try w.beginTable(f, @src(), r, a.columns, a.count, @ptrCast(@alignCast(a.bound.?)), @ptrCast(@alignCast(a.bound2.?)), optsOf(w.TableOptions, p, a.path));
-                            while (try tbl.next()) |row_| for (0..a.columns.len) |c| {
-                                const at = try row_.cell(c);
-                                const node_ = a.cell_fn.?(ui.app, ui, row_.index, c);
-                                if (ui.failed) |e| return e;
-                                try ui.buildOne(node_.any, childPath(childPath(a.path, row_.index, .table, 0), null, .table, c), at);
+                            ui.tableRows(a, &tbl) catch |e| {
+                                _ = tbl.end() catch {};
+                                return e;
                             };
                             const res = try tbl.end();
                             if (res.changed) try ui.send(a.msgs[0], eventAt(f, from, .choose));
@@ -2494,6 +2522,18 @@ pub fn render(f: *Frame, app: anytype, comptime screen: fn (*const @TypeOf(app.*
 /// `render` with a context `screen` is called with first: a screen read
 /// from a file (`show`).
 pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@TypeOf(ctx), *const @TypeOf(app.*), *Ui(@TypeOf(app.*))) void) !void {
+    var origin: Origin = .screen;
+    return renderFrom(f, app, ctx, screen, &origin);
+}
+
+/// Where an error `renderFrom` returned came from: the screen (its tree,
+/// out of memory building it) or `App.update`.
+pub const Origin = enum { screen, update };
+
+/// `renderWith`, setting `origin` to `.update` when the error it returns
+/// is `App.update`'s (`builder.Live` puts the last good screen back only
+/// for the screen's own).
+pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@TypeOf(ctx), *const @TypeOf(app.*), *Ui(@TypeOf(app.*))) void, origin: *Origin) !void {
     const App = @TypeOf(app.*);
     var ui: Ui(App) = .{ .f = f, .app = app };
     // zui draws only what's built: the window's background first.
@@ -2532,7 +2572,10 @@ pub fn renderWith(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
             // `update(app, f, msg)`: the frame too, for what acts on it
             // (a form's `next` and `submit`, focus, the clipboard).
             const r = if (comptime U.param_types.len == 3) App.update(app, f, m.msg) else App.update(app, m.msg);
-            if (@typeInfo(R) == .error_union) try r;
+            if (@typeInfo(R) == .error_union) r catch |e| {
+                origin.* = .update;
+                return e;
+            };
         }
     }
 }
@@ -4418,4 +4461,36 @@ test "builder #741: an asset PDF reloaded while its pages are read off the frame
     }
     try testing.expect(first != 0 and app.doc.?.source != first);
     try testing.expect(app.doc.?.pages_read > 0);
+}
+
+test "#920 review: a list row or a table cell the tree gets wrong is refused before it's built: the list and table aren't left open" {
+    const Bad = struct {
+        gpa: std.mem.Allocator,
+        picked: usize = 0,
+        ratio: f32 = 0.5,
+        selection: w.Selection = .{},
+        sort: ?w.Sort = null,
+        fn row(_: *const @This(), ui: *Ui(@This()), _: usize) Ui(@This()).Node {
+            return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
+        }
+        fn cell(_: *const @This(), ui: *Ui(@This()), _: usize, _: usize) Ui(@This()).Node {
+            return ui.split(.ratio).mount(.{ui.label("one")}).node();
+        }
+        fn listed(_: *const @This(), ui: *Ui(@This())) void {
+            _ = ui.root().mount(.{ui.list(3, .picked, row).set(.label, "Rows").set(.height, .fixed(120))});
+        }
+        fn tabled(_: *const @This(), ui: *Ui(@This())) void {
+            _ = ui.root().mount(.{ui.table(&.{.{ .label = "A" }}, 3, .selection, .sort, cell).set(.label, "T").set(.height, .fixed(120))});
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Bad = .{ .gpa = testing.allocator };
+    var f = try t.frame(300, 200, 1);
+    try testing.expectError(error.FieldWithoutOneControl, render(&f, &app, Bad.listed));
+    try f.end(); // nothing left open
+    f = try t.frame(300, 200, 1);
+    try testing.expectError(error.SplitWithoutTwoPanes, render(&f, &app, Bad.tabled));
+    try f.end();
 }

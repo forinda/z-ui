@@ -102,7 +102,14 @@ pub fn Live(comptime App: type) type {
                     error.ParseZon => try l.failed("{f}", .{problem.fmt(l.path)}),
                     else => try l.failed("{s}: {s}", .{ l.path, reasonOf(err) }),
                 }
-            } else try l.failed("{s}: can't be read", .{l.path});
+            } else {
+                try l.failed("{s}: can't be read", .{l.path});
+                // Read again next look: it may be readable then without
+                // its size or mtime changing (permissions, out of fds).
+                l.stamp = null;
+                l.reads += 1;
+                return;
+            }
             l.stamp = st;
             l.reads += 1;
         }
@@ -119,8 +126,8 @@ pub fn Live(comptime App: type) type {
                 l.doubt = true;
                 return;
             }
-            l.doubt = false;
             try l.fail(fmt, args);
+            l.doubt = false;
         }
 
         /// Shows why in the bar: the first line, and how many more.
@@ -164,8 +171,9 @@ pub fn Live(comptime App: type) type {
             // The screen below the bar.
             f.client = .{ .x = client.x, .y = client.y + top, .w = client.w, .h = client.h - top };
             defer f.client = client;
-            if (l.loaded) |x| file.show(f, app, x.screen, slots) catch |err| {
-                if (err == error.OutOfMemory or appError(App, err)) return err;
+            var origin: builder.Origin = .screen;
+            if (l.loaded) |x| file.showFrom(f, app, x.screen, slots, &origin) catch |err| {
+                if (err == error.OutOfMemory or origin == .update) return err;
                 // Loaded but not drawable: the last good one back.
                 try l.fail("{s}: {s}", .{ l.path, @errorName(err) });
                 // (`builder.render` finds these before building any widget.)
@@ -176,7 +184,15 @@ pub fn Live(comptime App: type) type {
             } else try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
             f.client = client;
             // Read again: a screen that didn't draw replaced the text.
-            if (l.problem) |now| _ = try info_bar.infoBar(f, here, .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h }, now, &l.revealed, bar);
+            if (l.problem) |now| {
+                // Within its capped height: drawn and taking input no further.
+                const at: Rect = .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h };
+                try f.draw(.{ .push_clip = at });
+                try f.pushInputClip(at);
+                defer f.popInputClip();
+                _ = try info_bar.infoBar(f, here, at, now, &l.revealed, bar);
+                try f.draw(.pop_clip);
+            }
         }
     };
 }
@@ -197,17 +213,6 @@ fn reasonOf(err: file.LoadError) []const u8 {
 /// What file calls block on off Linux.
 fn fileIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
-}
-
-/// Whether `err` is one `App.update` may return (the app's), not the
-/// screen's.
-fn appError(comptime App: type, err: anyerror) bool {
-    if (!@hasDecl(App, "update")) return false;
-    const R = @typeInfo(@TypeOf(App.update)).@"fn".return_type.?;
-    if (@typeInfo(R) != .error_union) return false;
-    const set = @typeInfo(@typeInfo(R).error_union.error_set).error_set orelse return true;
-    inline for (set) |e| if (std.mem.eql(u8, e.name, @errorName(err))) return true;
-    return false;
 }
 
 const testing = std.testing;
@@ -563,5 +568,133 @@ test "#725 security review: a second failure that loads but doesn't draw shows i
     const why = r.alert() orelse return error.TestExpectedAlert;
     try testing.expect(std.mem.indexOf(u8, why, "UnboundCheck") != null);
     try testing.expect(r.has("First"));
+    try r.f.end();
+}
+
+test "#920 review: a file that couldn't be read is read again once it can, though its size and mtime didn't change" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon", one);
+    const path = sc.path("main.zon");
+    var zpath: [256]u8 = @splat(0);
+    @memcpy(zpath[0..path.len], path);
+    const z: [*:0]const u8 = @ptrCast(&zpath);
+    _ = std.os.linux.chmod(z, 0);
+    var live: Live(Note) = try .init(testing.allocator, path);
+    defer live.deinit();
+    live.recheck_ms = 100;
+    try live.check(0);
+    if (live.loaded != null) return error.SkipZigTest; // root reads it anyway
+    _ = std.os.linux.chmod(z, 0o644);
+    try live.check(100);
+    try testing.expect(live.loaded != null);
+}
+
+test "#920 review: out of memory while a failure is confirmed: the next look still confirms and shows it" {
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        var sc: Scratch = .init();
+        defer sc.tmp.cleanup();
+        try sc.write("main.zon", one);
+        var live: Live(Note) = try .init(testing.allocator, sc.path("main.zon"));
+        defer live.deinit();
+        live.recheck_ms = 100;
+        try live.check(0);
+        try sc.write("main.zon", broken);
+        try live.check(100); // doubted
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        live.gpa = failing.allocator();
+        const oom = if (live.check(150)) |_| false else |_| true;
+        live.gpa = testing.allocator;
+        if (!oom) {
+            try testing.expect(live.problem != null);
+            break;
+        }
+        try live.check(150);
+        try testing.expect(live.problem != null);
+    }
+}
+
+test "#920 review: with an update of anyerror, a screen's error still puts the last good one back; update's own goes to the app" {
+    const Loud = struct {
+        gpa: std.mem.Allocator = testing.allocator,
+        tab: usize = 0,
+        flag: bool = false,
+        pub const Msg = enum { go };
+        pub fn update(_: *@This(), m: Msg) anyerror!void {
+            if (m == .go) return error.AppSaid;
+        }
+    };
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon",
+        \\.{ .column = .{ .children = .{ .{ .button = .{ .text = "Go", .on_click = .go } } } } }
+    );
+    var live: Live(Loud) = try .init(testing.allocator, sc.path("main.zon"));
+    defer live.deinit();
+    live.recheck_ms = 100;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Loud = .{};
+    var f = try t.frame(400, 300, 1);
+    f.time_ms = 0;
+    try live.show(&f, &app, .{});
+    var go: ?@import("../render/DrawList.zig").Rect = null;
+    for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Go")) {
+        go = n.bounds;
+    };
+    try f.end();
+    try sc.write("main.zon",
+        \\.{ .tabs = .{ .labels = .{ "A", "B" }, .bind = .tab, .children = .{ .{ .label = .{ .text = "Only" } } } } }
+    );
+    for ([_]i64{ 100, 150 }) |ms| {
+        f = try t.frame(400, 300, 1);
+        f.time_ms = ms;
+        try live.show(&f, &app, .{}); // not TabsWithoutPages: rolled back
+        for (f.semantics.nodes.items) |n| if (n.role == .button and std.mem.eql(u8, n.label, "Go")) {
+            go = n.bounds;
+        };
+        try f.end();
+    }
+    try testing.expect(live.problem != null);
+    // The good screen's button: update's error is the app's.
+    const g = go orelse return error.TestExpectedButton;
+    t_ui.click(&t.ui, g.x + g.w / 2, g.y + g.h / 2);
+    f = try t.frame(400, 300, 1);
+    f.time_ms = 160;
+    try testing.expectError(error.AppSaid, live.show(&f, &app, .{}));
+}
+
+test "#920 review: an error too long for half the window is cut to it: drawn and taking input no further" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon", one);
+    var live: Live(Note) = try .init(testing.allocator, sc.path("main.zon"));
+    defer live.deinit();
+    var r: Run = .{};
+    try r.t.init();
+    defer r.t.deinit();
+    defer r.app.deinit();
+    try r.frame(&live, 0);
+    try r.f.end();
+    var long: [1440]u8 = undefined;
+    for (0..120) |i| @memcpy(long[i * 12 ..][0..12], "a long word ");
+    try live.fail("{s}", .{&long});
+    r.t.ui.reduced_motion = true;
+    r.f = try r.t.frame(400, 160, 1);
+    r.f.time_ms = 10;
+    try live.show(&r.f, &r.app, .{});
+    for (r.f.semantics.nodes.items) |n| if (n.role == .alert) {
+        const s = n.shown orelse return error.TestExpectedCut;
+        try testing.expect(s.y + s.h <= 80 + 8 + 0.5);
+    };
+    var saw = false;
+    for (r.f.list.commands.items) |c| if (c == .push_clip and c.push_clip.y + c.push_clip.h <= 88.5 and c.push_clip.w < 400) {
+        saw = true;
+    };
+    try testing.expect(saw);
     try r.f.end();
 }

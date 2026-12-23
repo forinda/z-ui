@@ -232,7 +232,9 @@ pub fn addEmbedded(a: *Assets, comptime set: type) error{OutOfMemory}!void {
 
 fn add(a: *Assets, name: []const u8, source: Source) error{OutOfMemory}!void {
     try a.entries.ensureUnusedCapacity(a.gpa, 1);
-    try a.retired.ensureUnusedCapacity(a.gpa, 1);
+    // Room to retire every entry there is, and those retired: `remove`
+    // never allocates.
+    try a.retired.ensureTotalCapacity(a.gpa, a.entries.count() + a.retired.items.len + 1);
     const e = try a.gpa.create(Entry);
     errdefer a.gpa.destroy(e);
     const owned = try a.gpa.dupe(u8, name);
@@ -250,11 +252,7 @@ pub fn remove(a: *Assets, name: []const u8) void {
     // goes once the frame is over (`poll`).
     if (e.media != null and e.used == a.serial and a.serial != 0) {
         a.detach(e);
-        a.retired.append(a.gpa, e) catch {
-            // ponytail: no room to retire it (only `remove` from an app,
-            // `add` reserves it): leaked rather than freed under the frame.
-            log.warn("asset {s}: removed while drawn, and no memory to keep it to the frame's end", .{e.name});
-        };
+        a.retired.appendAssumeCapacity(e); // `add` made room
         return;
     }
     a.freeEntry(e);
@@ -456,14 +454,28 @@ fn readFile(a: *Assets, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8
 /// blocks on a FIFO (`files.read` on Linux).
 pub fn readWhole(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
     if (builtin.os.tag == .linux) return files.read(gpa, path, max);
+    return readPortable(gpa, io, path, max);
+}
+
+/// `readWhole` off Linux, through `io`.
+fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    // By path first: a FIFO isn't opened (it would wait for a writer).
     const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     if (st.kind != .file) return null;
-    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max)) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        // Past `max`: the caller's check refuses it, as files.read's.
-        error.StreamTooLong => try gpa.alloc(u8, max),
-        else => null,
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    // Past `max`, its first `max` bytes: the caller's check refuses it,
+    // as files.read's, and can still sniff what it is.
+    const want: usize = @intCast(@min(st.size, max));
+    const buf = try gpa.alloc(u8, want);
+    const n = file.readPositionalAll(io, buf, 0) catch {
+        gpa.free(buf);
+        return null;
     };
+    if (n == want) return buf;
+    // Shorter than it said (cut meanwhile): what's there.
+    defer gpa.free(buf);
+    return try gpa.dupe(u8, buf[0..n]);
 }
 
 /// What file calls block on off Linux: the jobs' `io`, else (decoded as
@@ -674,6 +686,36 @@ test "review of #883: an asset drawn this frame, replaced or removed in it, keep
     a.remove("x");
     try testing.expectEqualSlices(u32, kept, px);
     _ = a.poll(); // the next turn: freed
+    try testing.expectEqual(0, a.retired.items.len);
+}
+
+test "#920 review: a file past the limit read off Linux gives its first bytes, not memory never written" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "f", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/f", .{dir}, 0);
+    defer testing.allocator.free(path);
+    const cut = (try readPortable(testing.allocator, testing.io, path, 4)).?;
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("0123", cut);
+    const whole = (try readPortable(testing.allocator, testing.io, path, 20)).?;
+    defer testing.allocator.free(whole);
+    try testing.expectEqualStrings("0123456789", whole);
+}
+
+test "#920 review: several assets drawn this frame, removed with no memory left, are kept to its end and freed then" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var a: Assets = .init(failing.allocator());
+    defer a.deinit();
+    const names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t" };
+    for (names) |n| try a.addBytes(n, other_png);
+    for (names) |n| _ = a.get(n, 5, 0).ready;
+    failing.fail_index = failing.alloc_index; // nothing more
+    for (names) |n| a.remove(n);
+    try testing.expectEqual(names.len, a.retired.items.len);
+    _ = a.poll();
     try testing.expectEqual(0, a.retired.items.len);
 }
 
