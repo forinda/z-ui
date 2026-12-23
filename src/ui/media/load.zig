@@ -3,15 +3,17 @@
 //! One call for any file zui's decoders read (#879): `sniff` tells the
 //! format from the bytes' signature, never from a file name, and `load`
 //! decodes it into a `Media`: pixels (PNG, JPEG, BMP, ICO and CUR, a
-//! still GIF or WebP), frames (an animated GIF or WebP), vector paths
-//! (SVG) or a document (PDF). One `Options` budget goes to every decoder.
+//! still GIF or WebP, JPEG 2000), frames (an animated GIF or WebP),
+//! vector paths (SVG) or a document (PDF). One `Options` budget goes to
+//! every decoder.
 //!
 //! Signatures: PNG (RFC 2083 §3.1), JPEG's SOI marker (ITU T.81 B.1.1.2),
 //! GIF87a/GIF89a, RIFF....WEBP (RFC 9649 §2.4), BMP's "BM", ICO and CUR's
 //! reserved 0 and type 1 or 2, PDF's `%PDF-` within its first 1024 bytes
-//! (ISO 32000-1 §7.5.2; readers allow junk before it), and an SVG's
-//! `<svg` root after a byte order mark, an XML declaration, comments,
-//! processing instructions and a doctype.
+//! (ISO 32000-1 §7.5.2; readers allow junk before it), JPEG 2000's
+//! signature box or a codestream's SOC then SIZ (T.800 I.5.1, A.4.1),
+//! and an SVG's `<svg` root after a byte order mark, an XML declaration,
+//! comments, processing instructions and a doctype.
 
 const std = @import("std");
 const png = @import("png.zig");
@@ -22,6 +24,7 @@ const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
 const svg = @import("svg.zig");
 const pdf = @import("pdf/pdf.zig");
+const jpeg2000 = @import("jpeg2000/jpeg2000.zig");
 const Animation = @import("animation.zig").Animation;
 
 /// A format `sniff` tells and `load` reads.
@@ -34,6 +37,7 @@ pub const Kind = enum {
     ico,
     svg,
     pdf,
+    jpeg2000,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -46,6 +50,7 @@ pub const Kind = enum {
             .ico => "ICO",
             .svg => "SVG",
             .pdf => "PDF",
+            .jpeg2000 => "JPEG 2000",
         };
     }
 };
@@ -55,6 +60,7 @@ pub const Kind = enum {
 pub const mimes = [_][]const u8{
     "image/png",   "image/jpeg",               "image/gif",    "image/webp",    "image/bmp",
     "image/x-bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/svg+xml", "application/pdf",
+    "image/jp2",   "image/jpx",                "image/j2k",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
@@ -62,6 +68,7 @@ pub const mimes = [_][]const u8{
 pub const globs = [_][]const u8{
     "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg", "*.pdf",
     "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG", "*.PDF",
+    "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -163,6 +170,7 @@ pub fn sniff(bytes: []const u8) ?Kind {
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (starts(u8, bytes, "BM")) return .bmp;
+    if (starts(u8, bytes, jpeg2000.jp2_signature) or starts(u8, bytes, jpeg2000.codestream_signature)) return .jpeg2000;
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
     if (svgRoot(bytes)) return .svg;
@@ -225,6 +233,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .webp => stillOrAnimated(gpa, try webp.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
+        .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -264,6 +273,8 @@ const fixtures = struct {
     const bmp_file = @embedFile("testdata/bmp/bgr24.bmp");
     const ico_file = @embedFile("testdata/ico/png.ico");
     const pdf_file = @embedFile("testdata/pdf/aes128.pdf");
+    const jp2_file = @embedFile("testdata/jpeg2000/rgb_lossy.jp2");
+    const j2k_file = @embedFile("testdata/jpeg2000/gray_r1.j2k");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -459,4 +470,38 @@ test "#879: out of memory at every allocation leaks nothing: BMP" {
 }
 test "#879: out of memory at every allocation leaks nothing: an animated WebP" {
     try checkOom(fixtures.webp_anim);
+}
+test "#800: out of memory at every allocation leaks nothing: JPEG 2000" {
+    try checkOom(fixtures.jp2_file);
+}
+
+test "#800: a JP2 file and a raw codestream are JPEG 2000, read by its decoder; the file dialog offers them" {
+    const gpa = testing.allocator;
+    try testing.expectEqual(Kind.jpeg2000, sniff(fixtures.jp2_file).?);
+    try testing.expectEqual(Kind.jpeg2000, sniff(fixtures.j2k_file).?);
+    try testing.expectEqualStrings("JPEG 2000", Kind.jpeg2000.name());
+    // SOC alone, or a JP2 signature box cut short: not one.
+    try testing.expectEqual(@as(?Kind, null), sniff("\xff\x4f\xff\x52"));
+    try testing.expectEqual(@as(?Kind, null), sniff(jpeg2000.jp2_signature[0..11]));
+    inline for (.{ fixtures.jp2_file, fixtures.j2k_file }) |file| {
+        var m = try load(gpa, file, .{});
+        defer m.deinit(gpa);
+        const want = try jpeg2000.decode(gpa, file, .{});
+        defer want.deinit(gpa);
+        try expectSamePixels(want, m.value.image);
+        for (0..file.len) |n| {
+            if (load(gpa, file[0..n], .{})) |got| {
+                var mm = got;
+                mm.deinit(gpa);
+            } else |_| {}
+        }
+    }
+    try testing.expectError(error.TooLarge, load(gpa, fixtures.jp2_file, .{ .max_pixels = 4 }));
+    inline for (.{ "image/jp2", "image/jpx", "image/j2k" }) |m| try testing.expect(contains(&mimes, m));
+    inline for (.{ "*.jp2", "*.j2k", "*.j2c", "*.jpx", "*.jpf", "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF" }) |g| try testing.expect(contains(&globs, g));
+}
+
+fn contains(list: []const []const u8, item: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, item)) return true;
+    return false;
 }

@@ -241,6 +241,9 @@ pub const media = struct {
     /// PDF documents: pages drawn as vector paths at any zoom, and their
     /// text (`pdf.Document.open`, `page`, `Page.draw`, `Page.text`).
     pub const pdf = @import("media/pdf/pdf.zig");
+    /// JPEG 2000: JP2 files and raw codestreams (`jpeg2000.decode`;
+    /// `decodeRaw` for the components as coded).
+    pub const jpeg2000 = @import("media/jpeg2000/jpeg2000.zig");
 };
 /// A window with no screen: frames drawn into memory, input injected.
 /// For tests and agents; `Ui.run` takes it like a real window.
@@ -449,6 +452,12 @@ test {
     _ = @import("media/pdf/image.zig");
     _ = @import("media/pdf/content.zig");
     _ = @import("media/pdf/pdf.zig");
+    _ = @import("media/mq.zig");
+    _ = @import("media/jpeg2000/jpeg2000.zig");
+    _ = @import("media/jpeg2000/codestream.zig");
+    _ = @import("media/jpeg2000/tier2.zig");
+    _ = @import("media/jpeg2000/tier1.zig");
+    _ = @import("media/jpeg2000/dwt.zig");
     _ = @import("core/drag.zig");
     _ = @import("core/action.zig");
     _ = @import("core/theme.zig");

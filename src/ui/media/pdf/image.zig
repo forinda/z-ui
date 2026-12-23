@@ -2,18 +2,21 @@
 
 //! Image XObjects (and inline images): samples to pixels. Components of
 //! 1 to 16 bits through the image's color space and Decode array, JPEG
-//! (DCTDecode) through zui's decoder, scans (CCITTFaxDecode, JBIG2Decode)
-//! through `ccitt.zig` and `jbig2.zig` into 1-bit samples, stencil masks
+//! (DCTDecode) and JPEG 2000 (JPXDecode) through zui's decoders, scans
+//! (CCITTFaxDecode, JBIG2Decode) through `ccitt.zig` and `jbig2.zig`
+//! into 1-bit samples, stencil masks
 //! painted in the fill color, and transparency from a soft mask (SMask),
 //! a stencil (Mask) or a range of colors (Mask array).
 //!
-//! Spec: ISO 32000-1 (PDF 1.7), 8.9 Images, 11.6.5.3 Soft-mask images,
-//! 7.4.6, 7.4.7.
+//! Spec: ISO 32000-1 (PDF 1.7), 8.9 Images, 11.6.5.3 Soft-mask images
+//! (SMaskInData), 7.4.6, 7.4.7, 7.4.9 (JPXDecode: the color space and
+//! bits from the file unless the dictionary names a space; an Indexed
+//! space takes component 0's values as they are, as pdfium does).
 //!
 //! Untrusted input: the size is capped before anything is allocated,
 //! and short data leaves the missing samples at zero.
-//! ponytail: JPXDecode (JPEG 2000) images aren't decoded (they're left
-//! out), nor CMYK JPEGs; a soft mask's Matte is ignored.
+//! ponytail: CMYK JPEGs aren't decoded; a soft mask's Matte is ignored;
+//! a JPX image can't be a stencil (ImageMask) and takes no color key.
 
 const std = @import("std");
 const File = @import("File.zig");
@@ -23,6 +26,8 @@ const jpeg = @import("../jpeg.zig");
 const ccitt = @import("ccitt.zig");
 const filters = @import("filters.zig");
 const jbig2 = @import("jbig2.zig");
+const jpeg2000 = @import("../jpeg2000/jpeg2000.zig");
+const Bitmap = @import("../../render/Bitmap.zig");
 const icc = @import("../icc.zig");
 const Color = @import("../../render/color.zig").Color;
 const test_pdf = @import("test_pdf.zig");
@@ -67,6 +72,12 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     if (wf < 1 or hf < 1 or wf > 1 << 20 or hf > 1 << 20 or wf * hf > @as(f64, @floatFromInt(opts.max_pixels))) return null;
     const w: u32 = @intFromFloat(wf);
     const h: u32 = @intFromFloat(hf);
+    const last = try lastFilter(file, s);
+    if (last != null and std.mem.eql(u8, last.?, "JPXDecode")) {
+        const img = try jpxImage(file, a, s, w, h, resources, opts, alpha_only) orelse return null;
+        if (!alpha_only) try transparency(file, a, d, resources, fill, opts, img.pixels, img.width, img.height, null);
+        return img;
+    }
     const stencil = !alpha_only and try flag(file, d, "ImageMask");
     const bpc: u8 = if (stencil) 1 else switch (@as(i64, @intFromFloat(std.math.clamp(try num(file, d, "BitsPerComponent") orelse 8, 0, 64)))) {
         1, 2, 4, 8, 16 => |b| @intCast(b),
@@ -81,8 +92,8 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     // line's EOL and padding (fax's worst, single-pixel runs, is under
     // 5 bits a pixel), plus `scan_slack`; JBIG2's segment headers too
     // (`jbig2_slack`).
-    const limit: usize = if (try scanOf(file, s)) |name|
-        @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h + 4 * @as(u64, h) + scan_slack + @as(u64, if (std.mem.eql(u8, name, "JBIG2Decode")) jbig2_slack else 0)))
+    const limit: usize = if (last != null and isScan(last.?))
+        @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h + 4 * @as(u64, h) + scan_slack + @as(u64, if (std.mem.eql(u8, last.?, "JBIG2Decode")) jbig2_slack else 0)))
     else
         @intCast((row + 1) * h + 64);
     const decoded = file.decode(a, s, limit) catch |e| switch (e) {
@@ -136,8 +147,18 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
         try samples(file, d, data, w, h, n, bpc, space, stencil, fill, alpha_only, pixels);
     }
     if (alpha_only or stencil) return .{ .width = w, .height = h, .pixels = pixels };
+    // ponytail: a color key on a JPEG isn't applied; it would compare
+    // the decoded samples, which the JPEG decoder doesn't give.
+    try transparency(file, a, d, resources, fill, opts, pixels, w, h, if (codec == null) .{ .data = data, .n = n, .bpc = bpc } else null);
+    return .{ .width = w, .height = h, .pixels = pixels };
+}
 
-    // Transparency: a soft mask, else a stencil or a color key.
+/// An image's samples as a color key compares them.
+const Keyed = struct { data: []const u8, n: usize, bpc: u8 };
+
+/// Transparency: a soft mask, else a stencil or (with `keyed`) a color
+/// key.
+fn transparency(file: *File, a: std.mem.Allocator, d: Dict, resources: ?Dict, fill: Color, opts: Options, pixels: []u32, w: u32, h: u32, keyed: ?Keyed) File.Error!void {
     if (d.get("SMask")) |sm| {
         const ms = try file.resolve(sm);
         if (ms == .stream) if (try decodeAs(file, a, ms.stream, resources, fill, opts, true)) |mask| applyAlpha(pixels, w, h, mask, false);
@@ -147,17 +168,13 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
         .stream => |ms| if (try flag(file, ms.dict, "ImageMask")) {
             if (try decodeAs(file, a, ms, resources, .{ .r = 0, .g = 0, .b = 0 }, opts, false)) |mk| applyAlpha(pixels, w, h, mk, true);
         },
-        // ponytail: a color key on a JPEG isn't applied; it would compare
-        // the decoded samples, which the JPEG decoder doesn't give.
-        .array => |keys| if (codec == null) try colorKey(file, d, data, w, h, n, bpc, keys, pixels),
+        .array => |keys| if (keyed) |k| try colorKey(file, d, k.data, w, h, k.n, k.bpc, keys, pixels),
         else => {},
     };
-    return .{ .width = w, .height = h, .pixels = pixels };
 }
 
-/// `s`'s last filter's name when it's a scan's (CCITTFaxDecode,
-/// JBIG2Decode).
-fn scanOf(file: *File, s: syntax.Stream) File.Error!?[]const u8 {
+/// `s`'s last filter's canonical name.
+fn lastFilter(file: *File, s: syntax.Stream) File.Error!?[]const u8 {
     const names = if (s.dict.get("Filter")) |x| try file.resolve(x) else return null;
     const last = switch (names) {
         .name => names,
@@ -165,8 +182,95 @@ fn scanOf(file: *File, s: syntax.Stream) File.Error!?[]const u8 {
         else => return null,
     };
     if (last != .name) return null;
-    const name = filters.canonical(last.name);
-    return if (isScan(name)) name else null;
+    return filters.canonical(last.name);
+}
+
+/// A JPXDecode image (§7.4.9): its own size, its colors through the
+/// dictionary's space when it names one (an Indexed one taking
+/// component 0's values as they are), else the file's own; its opacity
+/// only as SMaskInData asks and no SMask is there (§11.6.5.3). A soft
+/// mask (`alpha_only`) takes its first channel. Null when it doesn't
+/// decode or is past the page's budget.
+fn jpxImage(file: *File, a: std.mem.Allocator, s: syntax.Stream, w: u32, h: u32, resources: ?Dict, opts: Options, alpha_only: bool) File.Error!?Image {
+    const d = s.dict;
+    if (!alpha_only and try flag(file, d, "ImageMask")) return null;
+    const space: ?colorspace.Space = if (alpha_only) null else if (d.get("ColorSpace")) |cs| try colorspace.parse(file, a, cs, resources) orelse return null else null;
+    if (space != null and space.? == .pattern) return null;
+    // Coded data straight from the file isn't held by `decode`: a
+    // lossless RGBA image's bytes may pass a byte a sample.
+    const limit: usize = @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h * 8 + scan_slack));
+    const decoded = file.decode(a, s, limit) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (decoded.data.len > limit) return null;
+    var raw = jpeg2000.decodeRaw(a, decoded.data, .{ .max_pixels = @min(opts.max_pixels, file.page_left / 4) }, &file.page_left) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const count = @as(usize, raw.width) * raw.height;
+    if (count > file.page_left / 4) return null;
+    file.page_left -= count * 4;
+    if (alpha_only) {
+        const pixels = try a.alloc(u32, count);
+        const ch = raw.colour_channels[0];
+        for (pixels, 0..) |*p, i| p.* = jpeg2000.to8(raw.value(ch, @intCast(i % raw.width), @intCast(i / raw.width)), raw.bitsOf(ch));
+        return .{ .width = raw.width, .height = raw.height, .pixels = pixels };
+    }
+    const in_data: u2 = if (d.get("SMask") != null) 0 else @intFromFloat(std.math.clamp(try num(file, d, "SMaskInData") orelse 0, 0, 2));
+    const opacity = raw.opacity;
+    raw.opacity = null;
+    var pixels: []u32 = undefined;
+    if (space) |sp| {
+        pixels = try a.alloc(u32, count);
+        try jpxSamples(file, a, &raw, sp, pixels) orelse return null;
+    } else {
+        const img = jpeg2000.toPixels(a, &raw) catch return error.OutOfMemory;
+        pixels = img.pixels;
+    }
+    if (opacity) |o| if (in_data != 0) for (pixels, 0..) |*p, i| {
+        const al: u32 = jpeg2000.to8(raw.value(o, @intCast(i % raw.width), @intCast(i / raw.width)), raw.bitsOf(o));
+        p.* = if (in_data == 1)
+            Bitmap.pack(.{ .r = @truncate(p.* >> 16), .g = @truncate(p.* >> 8), .b = @truncate(p.*), .a = @intCast(al) })
+        else
+            al << 24 | @min(p.* >> 16 & 0xff, al) << 16 | @min(p.* >> 8 & 0xff, al) << 8 | @min(p.* & 0xff, al);
+    };
+    return .{ .width = raw.width, .height = raw.height, .pixels = pixels };
+}
+
+/// `raw`'s channels through a PDF space: packed as 16-bit samples
+/// scaled to their full range (an Indexed space's 8-bit indexes as they
+/// are), read by `samples` with no Decode array. Null when the image has
+/// fewer channels than the space.
+fn jpxSamples(file: *File, a: std.mem.Allocator, raw: *const jpeg2000.Raw, space: colorspace.Space, pixels: []u32) File.Error!?void {
+    const n = space.components();
+    const indexed = space == .indexed;
+    var chans: [colorspace.max_components]jpeg2000.Channel = undefined;
+    if (indexed) {
+        chans[0] = .{ .component = 0 };
+    } else if (raw.colour_channels.len >= n) {
+        @memcpy(chans[0..n], raw.colour_channels[0..n]);
+    } else if (raw.components.len >= n) {
+        for (chans[0..n], 0..) |*c, k| c.* = .{ .component = @intCast(k) };
+    } else return null;
+    const bpc: u8 = if (indexed) 8 else 16;
+    const count = @as(usize, raw.width) * raw.height;
+    const bytes = count * n * bpc / 8;
+    if (bytes > file.page_left) return null;
+    file.page_left -= bytes;
+    const data = try a.alloc(u8, bytes);
+    for (0..count) |i| for (chans[0..n], 0..) |ch, k| {
+        const v = raw.value(ch, @intCast(i % raw.width), @intCast(i / raw.width));
+        const at = i * n + k;
+        if (indexed) {
+            data[at] = @intCast(@min(v, 255));
+        } else {
+            const max = (@as(u64, 1) << raw.bitsOf(ch)) - 1;
+            const wide: u16 = @intCast((@min(v, max) * 65535 + max / 2) / max);
+            std.mem.writeInt(u16, data[2 * at ..][0..2], wide, .big);
+        }
+    };
+    try samples(file, .{}, data, raw.width, raw.height, n, bpc, space, false, .{ .r = 0, .g = 0, .b = 0 }, false, pixels);
 }
 
 fn isScan(name: []const u8) bool {
@@ -729,4 +833,100 @@ test "a scan's samples are charged to the page, and one past its budget isn't dr
     _ = (try decode(&file, a, st, null, red, .{})).?;
     // The samples (8 bytes a row), the line buffers, then the pixels.
     try testing.expectEqual((1 << 20) - 64 * 8 - 2 * 66 * 4 - 64 * 64 * 4, file.page_left);
+}
+
+const jpx_rgb = @embedFile("../testdata/jpeg2000/rgb.jp2");
+const jpx_rgba = @embedFile("../testdata/jpeg2000/rgba.jp2");
+const jpx_pclr = @embedFile("../testdata/jpeg2000/pclr.jp2");
+const jpx_gray = @embedFile("../testdata/jpeg2000/gray_r1.j2k");
+
+/// A JPX image's dictionary entries with `extra` after them.
+fn jpxStream(a: std.mem.Allocator, bytes: []const u8, w: u32, h: u32, extra: []const u8) ![]const u8 {
+    return imageStream(a, try std.fmt.allocPrint(a, "/Width {d} /Height {d} /Filter /JPXDecode {s}", .{ w, h, extra }), bytes);
+}
+
+test "#800: a JPX image in a PDF space, or the file's own, is the decoder's; BitsPerComponent and Decode are not read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = try jpeg2000.decode(a, jpx_rgb, .{});
+    for ([_][]const u8{ "/ColorSpace /DeviceRGB", "", "/ColorSpace /DeviceRGB /BitsPerComponent 3 /Decode [1 0 1 0 1 0]" }) |extra| {
+        const got = (try testImage(&arena, &.{try jpxStream(a, jpx_rgb, 64, 48, extra)}, red)).?;
+        try testing.expectEqualSlices(u32, want.pixels, got.pixels);
+    }
+    const gray = try jpeg2000.decode(a, jpx_gray, .{});
+    const got = (try testImage(&arena, &.{try jpxStream(a, jpx_gray, 32, 24, "")}, red)).?;
+    try testing.expectEqualSlices(u32, gray.pixels, got.pixels);
+    // Another size than the dictionary's: the codestream's own.
+    const other = (try testImage(&arena, &.{try jpxStream(a, jpx_rgb, 60, 40, "")}, red)).?;
+    try testing.expectEqual(64, other.width);
+    try testing.expectEqual(48, other.height);
+    // A stencil mask can't be JPX; broken data draws nothing.
+    try testing.expectEqual(null, try testImage(&arena, &.{try jpxStream(a, jpx_rgb, 64, 48, "/ImageMask true")}, red));
+    try testing.expectEqual(null, try testImage(&arena, &.{try jpxStream(a, jpx_rgb[0..200], 64, 48, "/ColorSpace /DeviceRGB")}, red));
+}
+
+test "#800: an Indexed space takes component 0's raw values, the file's palette not applied" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: usize = 1 << 24;
+    const raw = try jpeg2000.decodeRaw(a, jpx_pclr, .{}, &budget);
+    try testing.expect(raw.palette != null);
+    // Entry i is (i * 8, 255 - i * 8, 0).
+    var hex: std.ArrayList(u8) = .empty;
+    for (0..32) |i| try hex.print(a, "{x:0>2}{x:0>2}00", .{ i * 8, 255 - i * 8 });
+    const space = try std.fmt.allocPrint(a, "/ColorSpace [/Indexed /DeviceRGB 31 <{s}>]", .{hex.items});
+    const got = (try testImage(&arena, &.{try jpxStream(a, jpx_pclr, raw.width, raw.height, space)}, red)).?;
+    for (got.pixels, raw.components[0].samples) |p, s| {
+        const i: u32 = @min(s, 31);
+        try testing.expectEqual(0xff000000 | (i * 8) << 16 | (255 - i * 8) << 8, p);
+    }
+}
+
+test "#800: SMaskInData 1 is the file's opacity, 2 its premultiplied opacity; an SMask wins; 0 or none is opaque" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const with_alpha = try jpeg2000.decode(a, jpx_rgba, .{});
+    const one = (try testImage(&arena, &.{try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 1")}, red)).?;
+    try testing.expectEqualSlices(u32, with_alpha.pixels, one.pixels);
+    const opaque_ = (try testImage(&arena, &.{try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 0")}, red)).?;
+    const none = (try testImage(&arena, &.{try jpxStream(a, jpx_rgba, 40, 32, "")}, red)).?;
+    try testing.expectEqualSlices(u32, opaque_.pixels, none.pixels);
+    // Premultiplied: the colours as stored (each at most its alpha).
+    const two = (try testImage(&arena, &.{try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 2")}, red)).?;
+    var translucent = false;
+    for (opaque_.pixels, with_alpha.pixels, two.pixels) |p, w, t| {
+        try testing.expectEqual(0xff, p >> 24);
+        translucent = translucent or w >> 24 != 0xff;
+        const al = w >> 24;
+        try testing.expectEqual(al, t >> 24);
+        for ([_]u5{ 0, 8, 16 }) |sh| try testing.expectEqual(@min(p >> sh & 0xff, al), t >> sh & 0xff);
+    }
+    try testing.expect(translucent);
+    // An SMask of all-opaque gray beats the data's opacity.
+    const all = [_][]const u8{
+        try jpxStream(a, jpx_rgba, 40, 32, "/SMaskInData 1 /SMask 3 0 R"),
+        try imageStream(a, "/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "\xff"),
+    };
+    const masked = (try testImage(&arena, &all, red)).?;
+    try testing.expectEqualSlices(u32, opaque_.pixels, masked.pixels);
+}
+
+test "#800: a JPX image is held to the page's budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all = [_][]const u8{ "<< /Type /Catalog /Pages 99 0 R >>", try jpxStream(a, jpx_rgb, 64, 48, "") };
+    var file = try File.open(a, try test_pdf.build(a, .{ .objects = &all }), .{});
+    const s = (try file.resolve(.{ .ref = .{ .num = 2, .gen = 0 } })).stream;
+    file.beginPage(1000);
+    try testing.expectEqual(null, try decode(&file, a, s, null, red, .{}));
+    file.beginPage(1 << 24);
+    _ = (try decode(&file, a, s, null, red, .{})).?;
+    // The decoder's own memory, and the pixels on top.
+    var budget: usize = 1 << 24;
+    _ = try jpeg2000.decodeRaw(a, jpx_rgb, .{}, &budget);
+    try testing.expect(file.page_left <= budget - 64 * 48 * 4);
 }

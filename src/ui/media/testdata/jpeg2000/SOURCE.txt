@@ -1,0 +1,34 @@
+JPEG 2000 fixtures for media/jpeg2000 (T.800 codestreams and JP2 files)
+and OpenJPEG's decodes of them.
+
+Made by make_fixtures.py in this folder (python3 -I make_fixtures.py),
+with Pillow 12.1.1 on OpenJPEG 2.5.4 and ffmpeg 8.0.1's own jpeg2000
+encoder. Every .png beside a file is OpenJPEG's decode of it through
+Pillow; gray16.raw is OpenJPEG's 16-bit decode, big-endian samples, rows
+top first. The pictures are made by the script (gradients, edges, noise);
+nothing is downloaded. MIT, as zui.
+
+Pillow (OpenJPEG):
+  gray_r1.j2k      32x24 gray, one resolution (no wavelet levels)
+  gray.j2k         64x48 gray, 5 levels of 5/3
+  rgb.jp2          64x48 RGB in a JP2 file, the RCT
+  tiled.j2k        75x61, 32x32 tiles, image offset (5,3), tile offset (2,1)
+  prog_*.j2k       48x40 RGB, each progression order (LRCP, RLCP, RPCL,
+                   PCRL, CPRL), 16x16 code-blocks, 32x32 precincts, 3 layers
+  layers.j2k       40x32 RGB in 3 quality layers
+  rgba.jp2         40x32 RGBA with a cdef box
+  rgba.j2k         the same as a raw codestream: the 4th component opacity
+  gray16.j2k       16-bit gray (with gray16.raw)
+  rgb_lossy.jp2    64x48 RGB, 9/7 and the ICT in 3 layers (decoded within 1)
+ffmpeg (its own encoder, a second implementation's codestreams):
+  yuv420.j2k       48x32 YCbCr 4:2:0: subsampled components
+  sop_eph.j2k      40x24 RGB, SOP and EPH markers, 16x16 tiles
+  pal8.jp2         32x16 with a pclr palette and cmap
+Hand-built JP2 boxes (in make_fixtures.py) around Pillow codestreams:
+  pclr.jp2         a 32-entry palette and component mapping
+  sycc.jp2         colr method 1, enumerated space 18 (sYCC), no MCT
+The test encoder (styleStream in ../../jpeg2000/test_jpeg2000.zig), each
+decoded by OpenJPEG to the picture it coded exactly:
+  styles_*.j2k     32x32 gray, no levels, 16x16 code-blocks, each
+                   code-block style (bypass, reset, termall, causal,
+                   segmentation symbols, bypass with termall, all six)
