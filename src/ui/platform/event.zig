@@ -74,7 +74,9 @@ pub const Event = union(enum) {
     pub const Point = struct { x: f32, y: f32 };
 
     /// Where a drag from another app came in, and what it offers.
-    pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false };
+    /// What it offers: text, a URI list (files), a PNG or JPEG image
+    /// (#883: a picture dragged from a browser).
+    pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false, png: bool = false, jpeg: bool = false };
 
     /// How a drag out to other apps ended (`drag_end`).
     pub const DragEnd = enum { cancelled, copy, move };
@@ -322,15 +324,18 @@ pub const Event = union(enum) {
 };
 
 /// What another app dropped on the window: its data, read as `kind`
-/// (`text/uri-list` or `text/plain`). A window keeps the drops whose
+/// (`text/uri-list`, `text/plain`, `image/png` or `image/jpeg`). A window keeps the drops whose
 /// `drop` event it gave until the app takes each (`takeDrop`), oldest
 /// first.
 pub const Dropped = struct { kind: []const u8, data: []const u8 };
 
 /// The kind a drop was read as, from the MIME type asked for: a URI
-/// list, or text (of any of its types); "" for anything else.
+/// list, text (of any of its types), a PNG or a JPEG; "" for anything
+/// else.
 pub fn dropKind(mime: []const u8) []const u8 {
     if (std.mem.eql(u8, mime, "text/uri-list")) return "text/uri-list";
+    if (std.ascii.eqlIgnoreCase(mime, "image/png")) return "image/png";
+    if (std.ascii.eqlIgnoreCase(mime, "image/jpeg")) return "image/jpeg";
     if (std.mem.startsWith(u8, mime, "text/plain") or std.mem.eql(u8, mime, "UTF8_STRING")) return "text/plain";
     return "";
 }

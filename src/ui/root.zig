@@ -127,6 +127,9 @@ pub const Bitmap = @import("render/Bitmap.zig");
 /// PNG files written from a `Bitmap` (`png.encode`: 8-bit RGBA, stored
 /// DEFLATE) and read back (`png.decode`); `media.png` is the full decoder.
 pub const png = @import("render/png.zig");
+/// Draw lists written as PDF pages (`pdf_writer.write`): vector paths,
+/// groups, gradients, images, and text in embedded font subsets.
+pub const pdf_writer = @import("render/pdf_writer.zig");
 /// For apps' tests: `testing.golden.expectMatchesFile(bitmap, path)`
 /// compares a headless window's frame with a reviewed PNG in the app's
 /// tree (written when missing; `ZUI_UPDATE_GOLDENS=1` updates it; on a
@@ -388,6 +391,7 @@ test {
     _ = @import("core/wake.zig");
     _ = @import("core/touch.zig");
     _ = @import("net/Net.zig");
+    _ = @import("net/sse.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
     _ = @import("net/test_server.zig");
@@ -419,6 +423,8 @@ test {
     _ = @import("media/svg.zig");
     _ = @import("media/pdf/syntax.zig");
     _ = @import("media/pdf/filters.zig");
+    _ = @import("media/pdf/ccitt.zig");
+    _ = @import("media/pdf/jbig2.zig");
     _ = @import("media/pdf/File.zig");
     _ = @import("media/pdf/crypt.zig");
     _ = @import("media/pdf/type1.zig");
@@ -485,6 +491,7 @@ test {
     _ = @import("render/path.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
+    _ = @import("render/pdf_writer.zig");
     _ = @import("render/golden.zig");
     _ = @import("builder/grid.zig");
     _ = @import("builder/builder.zig");
@@ -527,6 +534,7 @@ test {
     _ = @import("widgets/label.zig");
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");
+    _ = @import("widgets/preview.zig");
     _ = @import("widgets/gutter.zig");
     _ = @import("widgets/badge.zig");
     _ = @import("widgets/step_indicator.zig");
