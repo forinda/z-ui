@@ -76,6 +76,21 @@ pub const Options = struct {
     render_minor: u32 = 11,
     argb: bool = true,
     cursor_fails: bool = false,
+    /// XKEYBOARD's UseExtension answers supported, and the first event
+    /// QueryExtension announces for it.
+    xkb_supported: bool = true,
+    xkb_event: u8 = xkb_first_event,
+    /// XIQueryVersion answered with an error, or at this major version.
+    xi_refused: bool = false,
+    xi_version: u16 = 2,
+    /// RENDER's QueryVersion answered with an error.
+    render_refused: bool = false,
+    /// CreatePixmap of depth 32 answered with BadValue.
+    pixmap_fails: bool = false,
+    /// GetMap, XIQueryDevice and QueryPictFormats never answered.
+    unanswered: bool = false,
+    /// An EWMH window manager: the root's _NET_SUPPORTING_WM_CHECK set.
+    wm: bool = false,
 };
 
 /// A request as it came (its first `Request.kept` bytes).
@@ -443,6 +458,30 @@ pub const Fake = struct {
                 std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else @intCast(0x100 + i), .little);
                 f.write(&out);
             },
+            20 => { // GetProperty: only the root's _NET_SUPPORTING_WM_CHECK is set
+                const name = "_NET_SUPPORTING_WM_CHECK";
+                const which = std.mem.readInt(u32, req[8..12], .little);
+                const named = which >= 0x100 and which - 0x100 < f.atoms and std.mem.eql(u8, f.atom_names[which - 0x100][0..f.atom_lens[which - 0x100]], name);
+                if (f.opts.wm and named) {
+                    var r: [36]u8 = @splat(0);
+                    r[0] = 1;
+                    r[1] = 32;
+                    std.mem.writeInt(u16, r[2..4], seq16, .little);
+                    std.mem.writeInt(u32, r[4..8], 1, .little);
+                    std.mem.writeInt(u32, r[8..12], 33, .little); // WINDOW
+                    std.mem.writeInt(u32, r[16..20], 1, .little);
+                    std.mem.writeInt(u32, r[32..36], 0x999, .little);
+                    return f.write(&r);
+                }
+                f.write(&out); // none: format 0
+            },
+            53 => if (f.opts.pixmap_fails and req[1] == 32) { // CreatePixmap
+                var e: [32]u8 = @splat(0);
+                e[1] = 2; // BadValue
+                std.mem.writeInt(u16, e[2..4], seq16, .little);
+                e[10] = 53;
+                f.write(&e);
+            },
             98 => { // QueryExtension
                 const n = std.mem.readInt(u16, req[4..6], .little);
                 const name = req[8..][0..n];
@@ -451,7 +490,7 @@ pub const Fake = struct {
                 out[8] = @intFromBool(ours);
                 if (ours) out[9..12].* = .{ f.opts.shm_announced[0], f.opts.shm_announced[1], shm_first_error };
                 for ([_]struct { []const u8, bool, [3]u8 }{
-                    .{ "XKEYBOARD", f.opts.xkb, .{ xkb_major, xkb_first_event, 137 } },
+                    .{ "XKEYBOARD", f.opts.xkb, .{ xkb_major, f.opts.xkb_event, 137 } },
                     .{ "XInputExtension", f.opts.xi, .{ xi_major, 66, 129 } },
                     .{ "RENDER", f.opts.render, .{ render_major, 0, render_first_error } },
                 }) |e| if (e[1] and std.mem.eql(u8, name, e[0])) {
@@ -462,7 +501,7 @@ pub const Fake = struct {
             },
             xkb_major => switch (req[1]) {
                 xkb.op.use_extension => {
-                    out[1] = 1;
+                    out[1] = @intFromBool(f.opts.xkb_supported);
                     std.mem.writeInt(u16, out[8..10], 1, .little);
                     f.write(&out);
                 },
@@ -476,6 +515,7 @@ pub const Fake = struct {
                     f.write(xkb.testControls(&b, seq16, f.opts.repeat_delay, f.opts.repeat_interval, &.{ xkb.test_keys.shift, xkb.test_keys.control }));
                 },
                 xkb.op.get_map => {
+                    if (f.opts.unanswered) return;
                     if (f.maps < f.opts.maps_refused) {
                         f.maps += 1;
                         var e: [32]u8 = @splat(0);
@@ -495,11 +535,13 @@ pub const Fake = struct {
             },
             xi_major => switch (req[1]) {
                 xinput.op.query_version => {
-                    std.mem.writeInt(u16, out[8..10], 2, .little);
+                    if (f.opts.xi_refused) return f.extError(seq16, xi_major, xinput.op.query_version);
+                    std.mem.writeInt(u16, out[8..10], f.opts.xi_version, .little);
                     std.mem.writeInt(u16, out[10..12], f.opts.xi_minor, .little);
                     f.write(&out);
                 },
                 xinput.op.query_device => {
+                    if (f.opts.unanswered) return;
                     var b: [1024]u8 = undefined;
                     f.write(xinput.testDevices(&b, seq16));
                 },
@@ -507,10 +549,12 @@ pub const Fake = struct {
             },
             render_major => switch (req[1]) {
                 cursor.op.query_version => {
+                    if (f.opts.render_refused) return f.extError(seq16, render_major, cursor.op.query_version);
                     std.mem.writeInt(u32, out[12..16], f.opts.render_minor, .little);
                     f.write(&out);
                 },
                 cursor.op.query_pict_formats => {
+                    if (f.opts.unanswered) return;
                     var b: [256]u8 = undefined;
                     f.write(cursor.testFormats(&b, seq16, f.opts.argb));
                 },
@@ -560,6 +604,16 @@ pub const Fake = struct {
             },
             else => {},
         }
+    }
+
+    /// BadImplementation for an extension's request.
+    fn extError(f: *Fake, seq16: u16, major: u8, minor: u16) void {
+        var e: [32]u8 = @splat(0);
+        e[1] = 17;
+        std.mem.writeInt(u16, e[2..4], seq16, .little);
+        std.mem.writeInt(u16, e[8..10], minor, .little);
+        e[10] = major;
+        f.write(&e);
     }
 
     fn writeError(f: *Fake, code: u8, seq16: u16, minor: u16) void {

@@ -39,6 +39,7 @@ pub const Atoms = struct {
     net_wm_pid: u32,
     net_wm_window_type: u32,
     net_wm_window_type_normal: u32,
+    net_supporting_wm_check: u32,
 };
 
 /// Each field's atom name.

@@ -261,6 +261,8 @@ pub fn deviceEvent(b: []const u8) ?Pointer {
 pub const Crossing = struct {
     evtype: u16,
     sourceid: u16,
+    /// Normal (0), or a grab's or ungrab's crossing.
+    mode: u8 = 0,
     detail: u8,
     event: u32,
     x: f32,
@@ -275,6 +277,7 @@ pub fn crossingEvent(b: []const u8) ?Crossing {
     return .{
         .evtype = std.mem.readInt(u16, b[8..10], .little),
         .sourceid = std.mem.readInt(u16, b[16..18], .little),
+        .mode = b[18],
         .detail = b[19],
         .event = std.mem.readInt(u32, b[24..28], .little),
         .x = fp1616(b[40..44]),

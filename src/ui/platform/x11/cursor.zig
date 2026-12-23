@@ -91,6 +91,12 @@ pub const Render = struct {
     /// Takes an error if it's RENDER's: no more cursors.
     pub fn failed(r: *Render, err: []const u8) bool {
         if (err[10] != r.major) return false;
+        return r.refuse(err);
+    }
+
+    /// No more cursors after `err` (RENDER's, or the depth-32 CreatePixmap
+    /// a cursor's image goes in: the only one zui sends).
+    pub fn refuse(r: *Render, err: []const u8) bool {
         if (!r.broken) log.info("the X server refused a cursor (error {d}): the window manager's cursor stays", .{err[1]});
         r.broken = true;
         return true;
