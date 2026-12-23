@@ -1067,6 +1067,7 @@ fn freeOpen(d: *Desktop, o: Open) void {
 /// `fd` is -1 and polls do nothing.
 pub fn poll(d: *Desktop, system: *System) error{OutOfMemory}!bool {
     if (d.gone) return false;
+    d.shortcuts.checkAnswer(nowMs());
     const before = system.*;
     var hung_up = false;
     d.conn.receive() catch |e| switch (e) {

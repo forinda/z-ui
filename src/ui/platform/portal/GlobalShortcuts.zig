@@ -37,6 +37,11 @@ const GlobalShortcuts = @This();
 gpa: std.mem.Allocator,
 /// Where the session stands.
 phase: Phase = .off,
+/// When the call we wait on (CreateSession, BindShortcuts) went out, on
+/// the monotonic clock, and whether its silence was logged
+/// (`checkAnswer`).
+asked_ms: i64 = 0,
+silence_logged: bool = false,
 /// Presses heard, oldest first, for the next frame
 /// (`Frame.global_shortcuts` takes them); at most `max_events`.
 activated: std.ArrayList(Pressed) = .empty,
@@ -168,12 +173,20 @@ pub fn set(g: *GlobalShortcuts, conn: *Connection, list: []const Shortcut) Conne
             .trigger = try arena.allocator().dupe(u8, s.trigger),
         });
     }
+    // The old list is no longer bound from here: a failure below leaves
+    // none, so the same list asks again.
+    g.has_list = false;
     if (g.session.len > 0) {
         _ = try conn.call(.{ .destination = bus_name, .path = g.session.get(), .interface = session_iface, .member = "Close" }, .{});
         g.session.len = 0;
     }
-    // ponytail: a CreateSession still on its way when the list changes
-    // isn't closed; the portal drops its session when we leave the bus.
+    // A CreateSession still on its way: its Request closed, so no
+    // session is made for a list that's gone.
+    // ponytail: one the portal made before the Close reached it stays
+    // until we leave the bus (its handle never read).
+    if (g.phase == .creating and g.handle.len > 0) {
+        _ = try conn.call(.{ .destination = bus_name, .path = g.handle.get(), .interface = request_iface, .member = "Close" }, .{});
+    }
     g.serial = 0;
     g.handle.len = 0;
     g.held_len = 0;
@@ -199,6 +212,7 @@ pub fn set(g: *GlobalShortcuts, conn: *Connection, list: []const Shortcut) Conne
         try w.endArray(a);
         g.serial = try conn.call(.{ .destination = bus_name, .path = object_path, .interface = iface, .member = "CreateSession" }, .{ .signature = "a{sv}", .bytes = body.items });
         g.phase = .creating;
+        g.asked(monotonicMs());
     }
     g.arena.promote(g.gpa).deinit();
     g.arena = arena.state;
@@ -353,6 +367,7 @@ fn bind(g: *GlobalShortcuts, conn: *Connection) Connection.Error!void {
     try w.endArray(o);
     g.serial = try conn.call(.{ .destination = bus_name, .path = object_path, .interface = iface, .member = "BindShortcuts" }, .{ .signature = "oa(sa{sv})sa{sv}", .bytes = body.items });
     g.phase = .binding;
+    g.asked(monotonicMs());
 }
 
 /// The `session_handle` of CreateSession's results, an object path
@@ -394,6 +409,30 @@ pub fn lose(g: *GlobalShortcuts) void {
 }
 
 /// A new handle token in `buf`, NUL after it.
+/// How long a call may go unanswered before it's logged.
+pub const answer_ms = 10_000;
+
+fn asked(g: *GlobalShortcuts, now_ms: i64) void {
+    g.asked_ms = now_ms;
+    g.silence_logged = false;
+}
+
+/// Logs once (info) a CreateSession or BindShortcuts the portal hasn't
+/// answered `answer_ms` after it went out; nothing waited for. Called by
+/// `Desktop.poll`.
+pub fn checkAnswer(g: *GlobalShortcuts, now_ms: i64) void {
+    if (g.silence_logged or (g.phase != .creating and g.phase != .binding)) return;
+    if (now_ms - g.asked_ms < answer_ms) return;
+    g.silence_logged = true;
+    log.info("global shortcuts: the portal hasn't answered {t} in {d} s", .{ g.phase, answer_ms / 1000 });
+}
+
+fn monotonicMs() i64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
+}
+
 fn token(g: *GlobalShortcuts, buf: *[16]u8) []const u8 {
     g.tokens +%= 1;
     const t = std.fmt.bufPrint(buf[0..15], "zui_gs{d}", .{g.tokens}) catch unreachable;
@@ -791,6 +830,60 @@ test "#809: out of memory in set leaves nothing half sent: the next set asks aga
     try p.takeMatches();
     var create = try p.takeCall("CreateSession");
     create.deinit(p.bus.gpa);
+}
+
+test "#922 review: out of memory after the old session's Close: the same list asks again, never left unbound" {
+    const other = [_]Shortcut{.{ .id = "app.other", .description = "Other", .trigger = "CTRL+o" }};
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var p: Pair = try .init(testing.allocator);
+        defer p.deinit();
+        try p.bind(&quit_and_find);
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        p.g.gpa = failing.allocator();
+        p.conn.gpa = failing.allocator();
+        const got = p.g.set(&p.conn, &other);
+        p.g.gpa = testing.allocator;
+        p.conn.gpa = testing.allocator;
+        got catch {
+            // Whatever failed: a session gone means the old list asks again.
+            if (p.g.session.len == 0) try testing.expect(!p.g.has_list);
+            continue;
+        };
+        break;
+    } else return error.TestNeverSucceeded;
+}
+
+test "#922 review: a list changed while CreateSession is on its way closes that Request; silence logged once after answer_ms" {
+    var p: Pair = try .init(testing.allocator);
+    defer p.deinit();
+    const me = ":1.2";
+    @memcpy(p.conn.name_buf[0..me.len], me);
+    p.conn.name_len = me.len;
+    try p.g.set(&p.conn, &quit_and_find);
+    if (p.conn.wantsWrite()) try p.conn.flush();
+    try p.takeMatches();
+    var c1 = try p.takeCall("CreateSession");
+    c1.deinit(p.bus.gpa);
+    const handle = p.g.handle.get();
+    try testing.expect(handle.len > 0);
+    var held: [128]u8 = undefined;
+    @memcpy(held[0..handle.len], handle);
+    const first = held[0..handle.len];
+    // Not answered: logged once, after answer_ms.
+    p.g.checkAnswer(p.g.asked_ms + answer_ms - 1);
+    try testing.expect(!p.g.silence_logged);
+    p.g.checkAnswer(p.g.asked_ms + answer_ms);
+    try testing.expect(p.g.silence_logged);
+    try p.g.set(&p.conn, quit_and_find[0..1]);
+    if (p.conn.wantsWrite()) try p.conn.flush();
+    var close = try p.takeCall("Close");
+    defer close.deinit(p.bus.gpa);
+    try testing.expectEqualStrings(request_iface, close.message.header.fields.interface.?);
+    try testing.expectEqualStrings(first, close.message.header.fields.path.?);
+    var c2 = try p.takeCall("CreateSession");
+    c2.deinit(p.bus.gpa);
+    try testing.expect(!p.g.silence_logged); // a new call, a new wait
 }
 
 test "#809: trigger: shortcuts as the XDG shortcuts spec writes them" {
