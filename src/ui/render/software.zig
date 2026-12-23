@@ -1660,7 +1660,7 @@ fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: DrawList.Radii, reverse: bo
 /// Radii no smaller than 0, scaled down together so the two on each side
 /// fit along it (CSS backgrounds 3, "Overlapping Curves"). Infinite radii
 /// make a pill; NaN ones are square.
-fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
+pub fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
     // An infinite radius would turn the scaling below into inf * 0 =
     // NaN: cap it at a finite one so big that it still takes the whole
     // side, and finite neighbours shrink to nothing next to it.

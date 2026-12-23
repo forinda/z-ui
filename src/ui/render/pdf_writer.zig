@@ -264,15 +264,19 @@ const Doc = struct {
                 try d.roundRect(b.bounds, b.radius);
                 const w = if (std.math.isFinite(b.width)) @max(0, b.width) else 0;
                 const inner: Rect = .{ .x = b.bounds.x + w, .y = b.bounds.y + w, .w = b.bounds.w - 2 * w, .h = b.bounds.h - 2 * w };
+                // Inside the outer corners as they fit, as the renderer.
+                const outer = software.fitRadii(b.bounds, b.radius);
                 if (inner.w > 0 and inner.h > 0) try d.roundRect(inner, .{
-                    .top_left = @max(0, b.radius.top_left - w),
-                    .top_right = @max(0, b.radius.top_right - w),
-                    .bottom_right = @max(0, b.radius.bottom_right - w),
-                    .bottom_left = @max(0, b.radius.bottom_left - w),
+                    .top_left = @max(0, outer.top_left - w),
+                    .top_right = @max(0, outer.top_right - w),
+                    .bottom_right = @max(0, outer.bottom_right - w),
+                    .bottom_left = @max(0, outer.bottom_left - w),
                 });
                 try d.emit("f* Q\n", .{});
             },
             .line => |l| {
+                // No width draws nothing (PDF's 0 is a hairline).
+                if (!(l.width > 0 and std.math.isFinite(l.width))) return i;
                 try d.stroke(l.color);
                 try d.emit("{f} w 0 J {f} {f} m {f} {f} l S Q\n", .{ num(l.width), num(l.from.x), num(l.from.y), num(l.to.x), num(l.to.y) });
             },
@@ -295,7 +299,10 @@ const Doc = struct {
                 }
             },
             .push_group => |g| {
-                if (g.filter.len > 0) {
+                // A stroke clipping (its coverage, which PDF's `W` can't
+                // say) drawn as an image too.
+                const stroked = if (g.clip) |c| c.stroke != null else false;
+                if (g.filter.len > 0 or stroked) {
                     // Its matching pop_group, else the list's end.
                     var depth: usize = 0;
                     var j = i;
@@ -349,7 +356,7 @@ const Doc = struct {
     /// A form XObject over `bounds` drawing `data`: a transparency group
     /// (with a color space, for a soft mask's).
     fn form(d: *Doc, bounds: Rect, data: []const u8, mask: bool) error{OutOfMemory}!u32 {
-        const dict = try std.fmt.allocPrint(d.a, "/Type /XObject /Subtype /Form /BBox [{f} {f} {f} {f}] /Group << /S /Transparency{s} >> /Resources {d} 0 R", .{ num(bounds.x), num(bounds.y), num(bounds.x + bounds.w), num(bounds.y + bounds.h), if (mask) " /CS /DeviceRGB" else "", d.resources });
+        const dict = try std.fmt.allocPrint(d.a, "/Type /XObject /Subtype /Form /BBox [{f} {f} {f} {f}] /Group << /S /Transparency /I true{s} >> /Resources {d} 0 R", .{ num(bounds.x), num(bounds.y), num(bounds.x + bounds.w), num(bounds.y + bounds.h), if (mask) " /CS /DeviceRGB" else "", d.resources });
         const f = try d.stream(dict, data);
         try d.xobjects.append(d.a, f);
         return f;
@@ -383,18 +390,12 @@ const Doc = struct {
     /// A rectangle with rounded corners, shrunk together as CSS does.
     fn roundRect(d: *Doc, r: Rect, radii: DrawList.Radii) error{OutOfMemory}!void {
         if (radii.isZero()) return d.emit("{f} {f} {f} {f} re ", .{ num(r.x), num(r.y), num(r.w), num(r.h) });
-        var tl = @max(0, radii.top_left);
-        var tr = @max(0, radii.top_right);
-        var br = @max(0, radii.bottom_right);
-        var bl = @max(0, radii.bottom_left);
-        var s: f32 = 1;
-        for ([_][3]f32{ .{ r.w, tl, tr }, .{ r.w, bl, br }, .{ r.h, tl, bl }, .{ r.h, tr, br } }) |e| {
-            if (e[1] + e[2] > 0) s = @min(s, @max(0, e[0]) / (e[1] + e[2]));
-        }
-        tl *= s;
-        tr *= s;
-        br *= s;
-        bl *= s;
+        // As the software renderer fits them.
+        const fit = software.fitRadii(r, radii);
+        const tl = fit.top_left;
+        const tr = fit.top_right;
+        const br = fit.bottom_right;
+        const bl = fit.bottom_left;
         const k = 1 - 0.5522848; // how far in from a corner its handles go
         const x0 = r.x;
         const y0 = r.y;
@@ -463,7 +464,24 @@ const Doc = struct {
 
     fn pathCmd(d: *Doc, cmds: []const Command, i: usize, p: path.Path) Error!void {
         if (p.segments.len == 0) return;
+        // No width draws nothing (PDF's 0 is a hairline).
+        if (p.stroke) |st| if (!(st.width > 0 and std.math.isFinite(st.width))) return;
         const op: []const u8 = if (p.stroke != null) "S" else if (p.rule == .even_odd) "f*" else "f";
+        // A gradient with no length or circle: its last stop, as drawn.
+        const degenerate = switch (p.paint) {
+            .linear => |l| !((l.to.x - l.from.x) * (l.to.x - l.from.x) + (l.to.y - l.from.y) * (l.to.y - l.from.y) > 0),
+            .radial => |r| !(r.radius > 0),
+            .solid => false,
+        };
+        if (degenerate) {
+            var q = p;
+            q.paint = .{ .solid = path.lastStop(switch (p.paint) {
+                .linear => |l| l.gradient,
+                .radial => |r| r.gradient,
+                .solid => unreachable,
+            }) };
+            return d.pathCmd(cmds, i, q);
+        }
         switch (p.paint) {
             .solid => |c| if (p.stroke != null) try d.stroke(c) else try d.fill(c),
             .linear, .radial => {
@@ -516,7 +534,13 @@ const Doc = struct {
                 break :l l.gradient;
             },
             .radial => |r| r: {
-                const f = r.focus orelse r.center;
+                // Pulled inside the circle, as `path.paintAt` does.
+                var f = r.focus orelse r.center;
+                const fd = @sqrt((f.x - r.center.x) * (f.x - r.center.x) + (f.y - r.center.y) * (f.y - r.center.y));
+                if (fd >= r.radius and fd > 0) {
+                    const k = 0.99 * r.radius / fd;
+                    f = .{ .x = r.center.x + (f.x - r.center.x) * k, .y = r.center.y + (f.y - r.center.y) * k };
+                }
                 try sh.print(d.a, "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [{f} {f} 0 {f} {f} {f}]", .{ num(f.x), num(f.y), num(r.center.x), num(r.center.y), num(@max(0, r.radius)) });
                 break :r r.gradient;
             },
@@ -748,7 +772,9 @@ fn pathBounds(p: path.Path) Rect {
     }
     if (x1 < x0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
     const t = p.transform;
-    const g = if (p.stroke) |s| s.width * @sqrt(@abs(t.a * t.d - t.b * t.c)) * @max(1, s.miter_limit) / 2 + 1 else 1;
+    // The most it stretches a length: no more than its Frobenius norm.
+    const stretch = @sqrt(t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d);
+    const g = if (p.stroke) |s| s.width * stretch * @max(1, s.miter_limit) / 2 + 1 else 1;
     return .{ .x = x0 - g, .y = y0 - g, .w = x1 - x0 + 2 * g, .h = y1 - y0 + 2 * g };
 }
 
@@ -780,29 +806,17 @@ fn be32(b: []const u8, at: usize) ?u32 {
     return std.mem.readInt(u32, b[at..][0..4], .big);
 }
 
-/// The face's table records (16 bytes each): in a collection, the face
-/// whose glyf, loca and hmtx are the parsed font's and which has the
-/// head, hhea and maxp a subset copies; null when none is.
+/// The face's table records (16 bytes each), the parsed face's own
+/// (`Font.directory`); null when the subset's tables aren't all there.
 fn tableDirectory(f: *const Font) ?[]const u8 {
-    const want_glyf = f.tables.glyf orelse return null;
-    const want_loca = f.tables.loca orelse return null;
+    const dir = f.directory;
     const data = f.data;
-    const collection = std.mem.startsWith(u8, data, "ttcf");
-    const faces: u32 = if (collection) @min(be32(data, 8) orelse 0, Font.max_faces) else 1;
-    for (0..faces) |i| {
-        const start: usize = if (collection) be32(data, 12 + 4 * i) orelse return null else 0;
-        const count = be16(data, start + 4) orelse return null;
-        if (start + 12 + @as(usize, count) * 16 > data.len) return null;
-        const dir = data[start + 12 ..][0 .. @as(usize, count) * 16];
-        const glyf = tableIn(data, dir, "glyf") orelse continue;
-        const loca = tableIn(data, dir, "loca") orelse continue;
-        const hmtx = tableIn(data, dir, "hmtx") orelse continue;
-        if (glyf.ptr != want_glyf.ptr or loca.ptr != want_loca.ptr or hmtx.ptr != f.hmtx.ptr) continue;
-        if ((tableIn(data, dir, "head") orelse continue).len < 54) continue;
-        if (tableIn(data, dir, "hhea") == null or tableIn(data, dir, "maxp") == null) continue;
-        return dir;
-    }
-    return null;
+    const glyf = tableIn(data, dir, "glyf") orelse return null;
+    const loca = tableIn(data, dir, "loca") orelse return null;
+    if (glyf.ptr != (f.tables.glyf orelse return null).ptr or loca.ptr != (f.tables.loca orelse return null).ptr) return null;
+    if ((tableIn(data, dir, "head") orelse return null).len < 54) return null;
+    if (tableIn(data, dir, "hhea") == null or tableIn(data, dir, "maxp") == null) return null;
+    return dir;
 }
 
 fn tableIn(data: []const u8, dir: []const u8, tag: *const [4]u8) ?[]const u8 {
@@ -1092,6 +1106,81 @@ test "shapes round-trip through zui's PDF reader as the software renderer draws 
     try expectRoundTrip(&cmds, 100, 100, &glyphs, 24, 150);
 }
 
+test "#920 review: a stroke's bounds hold it however its transform stretches it" {
+    const line = [_]path.Segment{ .{ .move = .{ .x = 10, .y = 100 } }, .{ .line = .{ .x = 10, .y = 500 } } };
+    const b = pathBounds(.{ .segments = &line, .paint = .{ .solid = .hex(0) }, .stroke = .{ .width = 10 }, .transform = .{ .a = 10, .b = 0, .c = 0, .d = 0.1, .e = 50, .f = 50 } });
+    try testing.expect(b.x <= 100 and b.x + b.w >= 200);
+}
+
+test "#920 review: a border's inner corners from its fitted outer ones" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    try expectRoundTrip(&.{.{ .border = .{ .bounds = .{ .x = 10, .y = 10, .w = 80, .h = 80 }, .color = .hex(0x000000), .width = 10, .radius = .{ .top_left = 120, .top_right = 40 } } }}, 100, 100, &glyphs, 24, 100); // 60 off as for radii given fitted: big arcs; 179 unfitted
+}
+
+test "#920 review: a stroke of no width draws nothing, a line's too" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const zig = [_]path.Segment{ .{ .move = .{ .x = 5, .y = 75 } }, .{ .line = .{ .x = 25, .y = 60 } }, .{ .line = .{ .x = 45, .y = 75 } } };
+    const doc = try writeOne(&.{
+        .{ .path = .{ .segments = &zig, .paint = .{ .solid = .hex(0) }, .stroke = .{ .width = 0 } } },
+        .{ .line = .{ .from = .{ .x = 0, .y = 5 }, .to = .{ .x = 50, .y = 5 }, .width = 0, .color = .hex(0) } },
+    }, &glyphs, .{});
+    defer testing.allocator.free(doc);
+    const content = try contentOf(doc);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.indexOf(u8, content, " S") == null);
+}
+
+test "#920 review: a group clipped by a stroke is clipped to the stroke's strip" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const across = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 50 } }, .{ .line = .{ .x = 100, .y = 50 } } };
+    try expectRoundTrip(&.{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .clip = .{ .segments = &across, .paint = .{ .solid = .hex(0) }, .stroke = .{ .width = 10 } } } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = .hex(0xcc00cc) } },
+        .pop_group,
+    }, 100, 100, &glyphs, 24, 150);
+}
+
+test "#920 review: groups are isolated, as the renderer's layers start transparent" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const doc = try writeOne(&.{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .opacity = 128 } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .color = .hex(0) } },
+        .pop_group,
+    }, &glyphs, .{});
+    defer testing.allocator.free(doc);
+    try testing.expect(std.mem.indexOf(u8, doc, "/S /Transparency /I true") != null);
+}
+
+test "#920 review: degenerate gradients fill with their last stop; a radial focus outside its circle is pulled in" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0xff0000) }, .{ .offset = 1, .color = .hex(0x0000ff) } };
+    const box = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 100, .y = 0 } }, .{ .line = .{ .x = 100, .y = 50 } }, .{ .line = .{ .x = 0, .y = 50 } }, .close };
+    const low = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 50 } }, .{ .line = .{ .x = 100, .y = 50 } }, .{ .line = .{ .x = 100, .y = 100 } }, .{ .line = .{ .x = 0, .y = 100 } }, .close };
+    try expectRoundTrip(&.{
+        .{ .path = .{ .segments = &box, .paint = .{ .linear = .{ .from = .{ .x = 50, .y = 25 }, .to = .{ .x = 50, .y = 25 }, .gradient = .{ .stops = &stops } } } } },
+        .{ .path = .{ .segments = &low, .paint = .{ .radial = .{ .center = .{ .x = 50, .y = 75 }, .radius = 0, .gradient = .{ .stops = &stops } } } } },
+    }, 100, 100, &glyphs, 24, 40);
+    try expectRoundTrip(&.{
+        .{ .path = .{ .segments = &box, .paint = .{ .radial = .{ .center = .{ .x = 50, .y = 25 }, .radius = 20, .focus = .{ .x = 90, .y = 25 }, .gradient = .{ .stops = &stops } } } } },
+    }, 100, 100, &glyphs, 24, 150); // Written: no shading for the degenerate ones, the focus inside.
+    const doc = try writeOne(&.{
+        .{ .path = .{ .segments = &box, .paint = .{ .linear = .{ .from = .{ .x = 50, .y = 25 }, .to = .{ .x = 50, .y = 25 }, .gradient = .{ .stops = &stops } } } } },
+        .{ .path = .{ .segments = &low, .paint = .{ .radial = .{ .center = .{ .x = 50, .y = 75 }, .radius = 0, .gradient = .{ .stops = &stops } } } } },
+    }, &glyphs, .{});
+    defer testing.allocator.free(doc);
+    try testing.expect(std.mem.indexOf(u8, doc, "/ShadingType") == null);
+    const focus = try writeOne(&.{
+        .{ .path = .{ .segments = &box, .paint = .{ .radial = .{ .center = .{ .x = 50, .y = 25 }, .radius = 20, .focus = .{ .x = 90, .y = 25 }, .gradient = .{ .stops = &stops } } } } },
+    }, &glyphs, .{});
+    defer testing.allocator.free(focus);
+    try testing.expect(std.mem.indexOf(u8, focus, "/Coords [90 ") == null);
+}
+
 test "images round-trip: alpha as a soft mask, scaled, turned through a transform (the reader draws them smooth)" {
     var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
     defer glyphs.deinit();
@@ -1310,6 +1399,35 @@ test "in a collection, a decoy face holding another's glyf, hmtx and loca but no
     const two = try writeGlyphs(&glyphs, f2, &.{a_});
     defer testing.allocator.free(two);
     try testing.expect(std.mem.indexOf(u8, two, "/FontFile2") != null);
+}
+
+test "#920 review: in a collection, an earlier face sharing the glyphs but not the metrics isn't the one embedded" {
+    // Face 0: sans's glyf, loca, hmtx and head, its hhea and maxp empty;
+    // face 1: sans whole.
+    const shift = 12 + 8 + 12 + 6 * 16;
+    const ttc = try testing.allocator.alloc(u8, shift + bundled.sans.len);
+    defer testing.allocator.free(ttc);
+    @memset(ttc[0..shift], 0);
+    @memcpy(ttc[shift..], bundled.sans);
+    @memcpy(ttc[0..4], "ttcf");
+    std.mem.writeInt(u32, ttc[4..8], 0x00010000, .big);
+    std.mem.writeInt(u32, ttc[8..12], 2, .big);
+    std.mem.writeInt(u32, ttc[12..16], 20, .big);
+    std.mem.writeInt(u32, ttc[16..20], shift, .big);
+    std.mem.writeInt(u32, ttc[20..24], 0x00010000, .big);
+    std.mem.writeInt(u16, ttc[24..26], 6, .big);
+    const count = be16(bundled.sans, 4).?;
+    for (0..count) |i| {
+        const at = shift + 12 + 16 * i + 8;
+        std.mem.writeInt(u32, ttc[at..][0..4], be32(ttc, at).? + shift, .big);
+    }
+    for ([_]*const [4]u8{ "glyf", "head", "hhea", "hmtx", "loca", "maxp" }, 0..) |tag, i| {
+        const rec = ttc[32 + 16 * i ..][0..16];
+        @memcpy(rec, ttc[shift + recordOf(bundled.sans, tag) ..][0..16]);
+        if (std.mem.eql(u8, tag, "hhea") or std.mem.eql(u8, tag, "maxp")) std.mem.writeInt(u32, rec[12..16], 0, .big);
+    }
+    const f = try Font.parseFace(ttc, 1);
+    try testing.expectEqual(ttc.ptr + shift + 12, tableDirectory(&f).?.ptr);
 }
 
 test "glyphs overlapping in glyf (every other loca entry its end) are drawn as images, the file bounded" {
