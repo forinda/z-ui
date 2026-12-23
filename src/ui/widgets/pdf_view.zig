@@ -403,7 +403,12 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     try s.update(f, scroll_id, bounds);
     const i = try f.interact(id, rect, .{ .click = true, .focus = true });
     var z = old;
-    for (f.events, 0..) |e, k| if (e == .key and e.key.pressed and common.sentTo(f, k, id, i)) {
+    // The page in view as each event came: Ctrl+A selects that one.
+    const in_view_at = try f.arena.alloc(usize, f.events.len);
+    for (f.events, 0..) |e, k| {
+        const room = boundsOf(view, rect, z, gap, bar, widest).content_h - rect.h;
+        in_view_at[k] = current(view, std.math.clamp(s.y, 0, @max(0, room)) + rect.h / 2, z, gap);
+        if (!(e == .key and e.key.pressed and common.sentTo(f, k, id, i))) continue;
         const m = e.key.mods;
         if (m.alt or m.super) continue;
         const was = z;
@@ -434,7 +439,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             s.x = (s.x + rect.w / 2) * z / was - rect.w / 2;
             if (m.ctrl and e.key.sym != .@"0") view.zoom = z;
         }
-    };
+    }
     const counted = try findIn(f, view, opts, rect, s, z, gap);
     bounds = boundsOf(view, rect, z, gap, bar, widest);
     s.x = std.math.clamp(s.x, 0, @max(0, bounds.content_w - rect.w));
@@ -473,7 +478,7 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         };
         pg.* = .{ .k = sp.k, .paper = sp.paper, .page = page, .waiting = waiting, .layout = if (page) |p| try p.layout(f.arena) else null };
     }
-    try select(f, id, i, view, pages, result.page);
+    try select(f, id, i, view, pages, in_view_at);
     // The view holds the selected page's text and caret (else the page
     // in view's): what the Edit menu and screen readers read from the
     // focused node.
@@ -488,6 +493,11 @@ pub fn pdfView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             break;
         };
         if (pg.k == result.page and outer_caret == null) outer_text = l.text;
+    };
+    // Its page out of view but kept: read from there.
+    if (outer_caret == null) if (view.selection) |sel| if (try keptText(view, f.arena, sel.page)) |t| {
+        outer_text = t;
+        outer_caret = .of(sel.caret, sel.anchor, t.len);
     };
     try f.beginNode(.{ .id = id, .role = .document, .label = opts.label, .value = outer_text, .bounds = rect, .read_only = true, .caret = outer_caret });
     try s.begin(f, rect);
@@ -568,7 +578,14 @@ fn inside(r: Rect, x: f32, y: f32) bool {
 // page is selected with the pointer only; a drag past the view's edge
 // doesn't scroll.
 /// page in view (`in_view`), Ctrl+C copies, Escape clears.
-fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, view: *PdfView, pages: []const Shown, in_view: usize) error{OutOfMemory}!void {
+/// Page `k`'s text when it's kept and read, in `a`; null otherwise.
+fn keptText(view: *const PdfView, a: std.mem.Allocator, k: usize) error{OutOfMemory}!?[]const u8 {
+    const kp = view.kept.getPtr(k) orelse return null;
+    const page = if (kp.page) |*p| p else return null;
+    return (try page.layout(a)).text;
+}
+
+fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, view: *PdfView, pages: []const Shown, in_view_at: []const usize) error{OutOfMemory}!void {
     for (f.events, 0..) |e, n| switch (e) {
         .pointer_button => |b| if (b.button == .left) {
             if (!b.pressed) {
@@ -619,9 +636,12 @@ fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/in
         .key => |k| if (k.pressed and common.sentTo(f, n, id, i)) {
             const m = k.mods;
             if (m.ctrl and !m.alt and !m.shift and !m.super and k.sym == .a) {
-                for (pages) |pg| if (pg.k == in_view) if (pg.layout) |l| {
-                    view.selection = .{ .page = pg.k, .anchor = 0, .caret = l.text.len };
-                };
+                const k_in = in_view_at[n];
+                const shown_len: ?usize = for (pages) |pg| {
+                    if (pg.k == k_in) if (pg.layout) |l| break l.text.len;
+                } else null;
+                const len = shown_len orelse if (try keptText(view, f.arena, k_in)) |t| t.len else null;
+                if (len) |l| view.selection = .{ .page = k_in, .anchor = 0, .caret = l };
             } else if (m.ctrl and !m.alt and !m.shift and !m.super and k.sym == .c) {
                 if (try view.selectedText(f.arena)) |t| if (t.len > 0) {
                     _ = try f.copy(t);
@@ -1299,6 +1319,41 @@ test "review of #904: Ctrl+C copies a selection scrolled out of view; a quick Sh
     t_ui.keyWith(&x.t.ui, .c, .{ .ctrl = true });
     try x.frame();
     try testing.expectEqualStrings("Hello World", x.clip.text.items);
+}
+
+test "#920 review: Ctrl+A then End in one frame selects the page in view at Ctrl+A; Ctrl+C after copies it" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    t_ui.click(&x.t.ui, 75, line_y);
+    try x.frame();
+    t_ui.keyWith(&x.t.ui, .a, .{ .ctrl = true });
+    t_ui.key(&x.t.ui, .end);
+    t_ui.keyWith(&x.t.ui, .c, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqual(2, x.last.page);
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    try testing.expectEqualStrings("Hello World", x.clip.text.items);
+}
+
+test "#920 review: a selection scrolled out of view, its page kept, is still the focused view's text and caret" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    pressAt(&x.t.ui, 20, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 205, line_y, 1100);
+    try x.frame();
+    t_ui.key(&x.t.ui, .end);
+    try x.frame();
+    try x.frame();
+    try testing.expectEqual(2, x.last.page);
+    const outer = for (x.f.semantics.nodes.items) |n| {
+        if (std.mem.eql(u8, n.label, "Report")) break n;
+    } else unreachable;
+    try testing.expectEqualStrings("Hello World", outer.value);
+    try testing.expectEqual(11, outer.caret.?.at);
 }
 
 test "#904: the I-beam over a page's text, not over its blank paper" {
