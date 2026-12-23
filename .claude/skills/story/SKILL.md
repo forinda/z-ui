@@ -1,11 +1,12 @@
 ---
 name: story
-description: Build one zui story from its issue to its pull request - plan, tests first, implement, verify, review, docs PR. Use when asked to build, implement or pick up a story (an issue number in forinda/z-ui).
+description: Build one zui story from its issue to its commit on the batch branch - plan, tests first, implement, verify, review, docs; the batch's one PR once all its stories are in. Use when asked to build, implement or pick up a story (an issue number in forinda/z-ui).
 ---
 
 # Building a zui story
 
-One story, one branch, one pull request. The issue's "Done when" list is the bar.
+One story, one commit (or a few) on the batch's branch; one pull request for the whole batch, opened once all its
+stories are in. The issue's "Done when" list is the bar.
 
 ## 1. Read
 
@@ -19,7 +20,8 @@ One story, one branch, one pull request. The issue's "Done when" list is the bar
 
 ## 2. Branch and plan
 
-- Branch `<issue>-short-name` from `main`.
+- On the batch's branch (`batch-<name>`, made from `main` for the batch's first story) in the repo's own folder: no
+  worktrees, no other clones, no branch per story.
 - Medium or large story (more than one file of real logic, a new public API, anything on the bus or the
   compositor): run the `planner` agent first. Save its report to `docs/superpowers/plans/<issue>-<name>.md`
   (gitignored). Bring its "Decisions for the maintainer" to the maintainer before building on them.
@@ -72,7 +74,7 @@ Update the `AGENTS.md` rows for what changed.
 
 ## 6. Review
 
-Run the reviewers for the paths the branch touches, committed or not (`git diff --stat main...HEAD`,
+Run the reviewers for the paths the story touches, committed or not (`git diff --stat <story's first commit>^`,
 `git diff --stat HEAD`, `git status --short`), in parallel:
 
 | Paths | Reviewers |
@@ -83,7 +85,7 @@ Run the reviewers for the paths the branch touches, committed or not (`git diff 
 | `src/ui/platform/atspi/` | `protocol-reviewer`, `a11y-reviewer` |
 | `src/ui/font/`, `src/ui/text/`, `src/ui/media/`, `src/ui/time/` | `text-reviewer` |
 
-Fix each finding with a test first, or say in the PR why it stands. Decisions they raise go to the maintainer.
+Fix each finding with a test first, or say in the commit (and the batch PR) why it stands. Decisions they raise go to the maintainer.
 
 ## 7. Docs
 
@@ -91,16 +93,18 @@ Behaviour or what's built changed: a pull request in forinda/z-ui-website (read 
 `src/pages/guide/writing-docs.md`): the Features row, a how-it-works or guide section, the limits. Run `pnpm test`,
 `pnpm format:check`, `pnpm check` and `pnpm build`. Commit as `docs: <what> (z-ui story #N)`.
 
-## 8. Commit and pull request
+## 8. Commit; the batch's pull request
 
-- Conventional commits with a scope (`feat(widgets):`, `fix(wayland):`…), written for app authors. No AI
-  attribution lines (no `Co-Authored-By`, no "Generated with").
-- The PR body says `Closes #<N>`, names the docs PR ("Docs: forinda/z-ui-website#M"), and the docs PR names this one
-  ("Documents forinda/z-ui#P"). Edit a body with
-  `gh api -X PATCH repos/OWNER/REPO/pulls/P -F body=@file` (`gh pr edit` fails here). No AI attribution in PR bodies.
+- Conventional commits with a scope (`feat(widgets):`, `fix(wayland):`…), written for app authors, naming the story
+  (`(#<N>)`). No AI attribution lines (no `Co-Authored-By`, no "Generated with").
+- No PR per story. Once every story of the batch is committed and the full run passes (`zig fmt --check`, `zig build
+  test`, the cross-compiles), push the branch and open one PR batch→main: a summary per story, a `Closes #<N>` line for
+  each, the docs PR named ("Docs: forinda/z-ui-website#M"), and the docs PR naming this one ("Documents
+  forinda/z-ui#P"). Edit a body with `gh api -X PATCH repos/OWNER/REPO/pulls/P -F body=@file` (`gh pr edit` fails
+  here). No AI attribution in PR bodies. CodeRabbit's and CI's findings are fixed on the same branch.
 
 ## 9. Report
 
 Report: the API added; design choices and limits (their `ponytail:` notes); how each test failed first; by-hand
-checks; anything breaking; the PR URLs. Not done after about 45 minutes: report where you are, what's left and
+checks; anything breaking; the commits (and, at the batch's end, the PR URL). Not done after about 45 minutes: report where you are, what's left and
 what blocks you, then carry on if asked.

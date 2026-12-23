@@ -250,7 +250,7 @@ widgets. Each lives under `src/ui/<layer>/`.
 ## Work tracking
 
 Epics (label `epic`) hold stories (label `story`) as sub-issues; every story belongs to one milestone (zui v0.1.0: usable on Linux, then zui v1.0: ships on Linux, Windows and
-macOS; M1–M5 are the history). Editor issues go to forinda/swala. One branch and one PR per story: `<issue>-short-name`, PR body says `Closes #<issue>`.
+macOS; M1–M5 are the history). Editor issues go to forinda/swala. Stories are built in batches: one branch, `batch-<name>` from main, in the repo's own folder (no worktrees, no other clones); each story a commit (or a few) on it in turn; no PR per story. Once the whole batch is built and the full test run passes, one PR batch→main summarizes every story, a `Closes #<issue>` line for each; CodeRabbit and CI review it, fixes go on the same branch.
 
 ## Agents
 
