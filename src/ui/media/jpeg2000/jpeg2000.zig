@@ -182,7 +182,7 @@ fn decodeRawIn(a: std.mem.Allocator, backing: std.mem.Allocator, bytes: []const 
         defer arena.deinit();
         const scratch = arena.allocator();
         const cs = try codestream.parse(scratch, cs_bytes, .{ .max_pixels = opts.max_pixels }, budget);
-        const comps = try decodeComponents(a, scratch, backing, &cs, opts, budget, &kept);
+        const comps = try decodeComponents(a, scratch, backing, &cs, opts, budget, &kept, refund);
         break :scratch .{
             .width = cs.image.width(),
             .height = cs.image.height(),
@@ -533,7 +533,7 @@ fn readPalette(a: std.mem.Allocator, body: []const u8, budget: *usize) Error!Pal
 /// Every tile decoded into components (allocated with `a`; the
 /// codestream's records in `scratch`, each tile's in an arena over
 /// `backing`).
-fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, backing: std.mem.Allocator, cs: *const codestream.Codestream, opts: Options, budget: *usize, kept: *usize) Error![]Component {
+fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, backing: std.mem.Allocator, cs: *const codestream.Codestream, opts: Options, budget: *usize, kept: *usize, refund: bool) Error![]Component {
     try codestream.charge(budget, cs.components.len * @sizeOf(Component));
     kept.* += cs.components.len * @sizeOf(Component);
     const comps = try a.alloc(Component, cs.components.len);
@@ -557,14 +557,19 @@ fn decodeComponents(a: std.mem.Allocator, scratch: std.mem.Allocator, backing: s
     try codestream.charge(budget, @sizeOf(tier1.Decoder));
     const t1 = try scratch.create(tier1.Decoder);
     // One arena for every tile, its memory kept and used again: a
-    // tile's charges are given back once it's done.
+    // tile's charges are given back once it's done, only where that
+    // memory goes back (`refund`: `backing` a real allocator, not the
+    // caller's arena, which keeps what's freed into it).
+    // ponytail: `decodeRaw` into an arena (a PDF page) charges every
+    // tile, so a big tiled scan in a PDF may be refused; a page
+    // allocator to decode on would let it refund too.
     var arena: std.heap.ArenaAllocator = .init(backing);
     defer arena.deinit();
     for (cs.tiles) |*t| {
         if (!t.seen) continue;
         const left = budget.*;
         try decodeTile(arena.allocator(), cs, t, comps, t1, budget, &work, &header_work);
-        budget.* = left;
+        if (refund) budget.* = left;
         _ = arena.reset(.retain_capacity);
     }
     return comps;
@@ -1029,6 +1034,13 @@ test "#800 review: a tile's memory is given back once it's done: a tiled image w
     const img = try decode(testing.allocator, fixtures.tiled, .{ .max_bytes = 200_000 });
     img.deinit(testing.allocator);
     try testing.expectError(error.TooLarge, decode(testing.allocator, fixtures.tiled, .{ .max_bytes = 100_000 }));
+}
+
+test "#800 review: into the caller's arena, which keeps what's freed into it, a tile's memory isn't given back" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var budget: usize = 200_000; // enough for decode, which refunds
+    try testing.expectError(error.TooLarge, decodeRaw(arena.allocator(), fixtures.tiled, .{}, &budget));
 }
 
 test "#800 review: CMYK, named or by its profile, is Unsupported, its K never opacity" {
