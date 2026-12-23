@@ -1121,7 +1121,8 @@ test "#804: review: a protocol failure while the writer is blocked wakes the loo
         const woken = waker.requested.load(.acquire);
         h.net.mutex.unlock(testing.io);
         if (state != .open) {
-            try testing.expectEqual(State.closing, state);
+            // Past `.closing` already when this looks late: woken all the same.
+            try testing.expect(state == .closing or state == .ended);
             try testing.expect(woken);
             break;
         }
