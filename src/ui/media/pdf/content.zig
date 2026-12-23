@@ -298,7 +298,7 @@ const Interp = struct {
     /// Adds a clip or group and notes it open; false if items ran out,
     /// so nothing will close it.
     fn open(it: *Interp, item: Item, kind: Opened) IErr!bool {
-        if (it.out.items.items.len >= it.limits.max_items) {
+        if (it.used() >= it.limits.max_items) {
             it.full = true;
             return false;
         }
@@ -309,24 +309,29 @@ const Interp = struct {
     }
 
     fn add(it: *Interp, item: Item) IErr!void {
-        // Text alone: counted, not kept, so it stops where a drawn run
-        // would.
-        // ponytail: images aren't decoded, so the page's decode budget
-        // lasts longer than a drawn run's.
-        if (it.limits.text_only) {
-            if (it.out.items.items.len + it.skipped >= it.limits.max_items) {
-                it.full = true;
-                return;
-            }
-            it.skipped += 1;
-            return;
-        }
         if ((item == .shape or item == .image) and (it.gs.blend != .normal or it.gs.smask != null)) return it.addBlended(item);
-        if (it.out.items.items.len >= it.limits.max_items) {
+        if (it.used() >= it.limits.max_items) {
             it.full = true;
             return;
         }
-        try it.out.items.append(it.a, item);
+        try it.put(&.{item});
+    }
+
+    /// Items so far, kept or (text alone) counted.
+    fn used(it: *const Interp) usize {
+        return it.out.items.items.len + it.skipped;
+    }
+
+    /// Appends `items`; text alone counts them, not kept, so it stops
+    /// where a drawn run would.
+    // ponytail: images aren't decoded, so the page's decode budget
+    // lasts longer than a drawn run's.
+    fn put(it: *Interp, items: []const Item) IErr!void {
+        if (it.limits.text_only) {
+            it.skipped += items.len;
+            return;
+        }
+        try it.out.items.appendSlice(it.a, items);
     }
 
     /// Whether a group with the graphics state's soft mask fits within
@@ -341,6 +346,10 @@ const Interp = struct {
     /// After a group's start: the soft mask's items, then `end_mask`.
     fn maskItems(it: *Interp, box: Box) IErr!void {
         const m = it.gs.smask orelse return;
+        if (it.limits.text_only) {
+            it.skipped += m.items.len + 1 + @intFromBool(if (m.backdrop) |bc| bc.a != 0 else false);
+            return;
+        }
         try it.out.items.ensureUnusedCapacity(it.a, m.items.len + 2);
         if (m.backdrop) |bc| if (bc.a != 0) {
             const rect = try it.a.dupe(path.Segment, &.{ .{ .move = .{ .x = box.x, .y = box.y } }, .{ .line = .{ .x = box.x + box.w, .y = box.y } }, .{ .line = .{ .x = box.x + box.w, .y = box.y + box.h } }, .{ .line = .{ .x = box.x, .y = box.y + box.h } }, .close });
@@ -370,20 +379,20 @@ const Interp = struct {
                 it.gs = g;
                 it.blend_opacity = op;
             }
-            const fade = op < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips and it.out.items.items.len + 3 <= it.limits.max_items;
-            if (fade) try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = op } });
+            const fade = op < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips and it.used() + 3 <= it.limits.max_items;
+            if (fade) try it.put(&.{.{ .group = .{ .box = box, .clip = null, .opacity = op } }});
             try it.add(item);
-            if (fade) try it.out.items.append(it.a, .end_group);
+            if (fade) try it.put(&.{.end_group});
             return;
         }
         const masked = if (it.gs.smask) |m| m.items.len + 3 else 0;
-        if (it.out.items.items.len + 3 + masked > it.limits.max_items) {
+        if (it.used() + 3 + masked > it.limits.max_items) {
             it.full = true;
             return;
         }
-        try it.out.items.append(it.a, .{ .group = .{ .box = box, .clip = null, .opacity = it.blend_opacity, .mask = if (it.gs.smask) |m| m.kind else .none, .blend = it.gs.blend } });
+        try it.put(&.{.{ .group = .{ .box = box, .clip = null, .opacity = it.blend_opacity, .mask = if (it.gs.smask) |m| m.kind else .none, .blend = it.gs.blend } }});
         try it.maskItems(box);
-        try it.out.items.appendSlice(it.a, &.{ item, .end_group });
+        try it.put(&.{ item, .end_group });
     }
 
     /// The last `n` operands as numbers, or null.
@@ -1071,7 +1080,7 @@ const Interp = struct {
         const grouped = try isTransparencyGroup(it.file, o.stream.dict);
         const alpha: u8 = @intFromFloat(@round(std.math.clamp(it.gs.fill.alpha, 0, 1) * 255));
         const effects = alpha < 255 or it.gs.blend != .normal or it.gs.smask != null;
-        if (grouped and effects and it.maskFits() and it.out.items.items.len + 2 + (if (it.gs.smask) |sm| sm.items.len + 1 else 0) <= it.limits.max_items) {
+        if (grouped and effects and it.maskFits() and it.used() + 2 + (if (it.gs.smask) |sm| sm.items.len + 1 else 0) <= it.limits.max_items) {
             const bb = try it.file.rect(o.stream.dict.get("BBox")) orelse [4]f64{ -1e5, -1e5, 1e5, 1e5 };
             const t = it.gs.ctm;
             const x0: f32 = @floatCast(bb[0]);
@@ -1106,12 +1115,11 @@ const Interp = struct {
     /// Draws image `s`; `key`, its object number, keeps it decoded for
     /// the page's other uses (unless it's a stencil, in the fill color).
     fn drawImage(it: *Interp, s: syntax.Stream, res: Dict, key: ?u32) IErr!void {
-        // Counted, not decoded.
+        // Text alone: counted as drawn, groups too, not decoded.
         // ponytail: one that wouldn't decode is counted here, not drawn.
-        if (it.limits.text_only) return it.add(.end_mask);
-        const mask = try it.file.resolve(s.dict.get("ImageMask") orelse .null);
+        const mask = if (it.limits.text_only) .null else try it.file.resolve(s.dict.get("ImageMask") orelse .null);
         const cacheable = key != null and !(mask == .boolean and mask.boolean);
-        const img = (if (cacheable) it.images.get(key.?) else null) orelse decoded: {
+        const img: image.Image = if (it.limits.text_only) .{ .width = 0, .height = 0, .pixels = &.{} } else (if (cacheable) it.images.get(key.?) else null) orelse decoded: {
             if (it.file.page_left == 0) return;
             const got = image.decode(it.file, it.a, s, res, color(it.gs.fill), it.limits.image) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1130,12 +1138,12 @@ const Interp = struct {
         var faded = !blended and alpha < 255 and it.groups < it.limits.max_groups and it.opened.items.len < it.limits.max_clips;
         if (faded) {
             const corners = [4]Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
-            const before = it.out.items.items.len;
+            const before = it.used();
             try it.add(.{ .group = .{ .box = bounds(&corners), .clip = null, .opacity = alpha } });
-            faded = it.out.items.items.len > before;
+            faded = it.used() > before;
         }
         try it.add(.{ .image = .{ .transform = t, .width = img.width, .height = img.height, .pixels = img.pixels } });
-        if (faded) try it.out.items.append(it.a, .end_group);
+        if (faded) try it.put(&.{.end_group});
     }
 
     /// An unfiltered inline image's data length, from its size, bits and

@@ -880,6 +880,42 @@ test "#905 review: text alone stops where the drawn run would: past max_items" {
     try testing.expectEqualStrings(try p.text(a), t);
 }
 
+test "#920 review: text alone counts a blended shape's group as the drawn run does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ExtGState << /M << /BM /Multiply >> >> >> >>",
+        try contents(a, "/M gs 0 0 10 10 re f BT /F1 10 Tf 20 50 Td (A) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer d.deinit();
+    d.opts.limits.max_items = 2;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    const t = try d.textOf(testing.allocator, 0);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings(try p.text(a), t);
+    try testing.expectEqualStrings("", t);
+    // An image's opacity group: three items drawn, three counted.
+    var e = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /ExtGState << /H << /ca 0.5 >> >> >> >>",
+        try contents(a, "/H gs BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI BT /F1 10 Tf 20 50 Td (A) Tj (B) Tj (C) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    });
+    defer e.deinit();
+    e.opts.limits.max_items = 2;
+    var q = try e.page(testing.allocator, 0);
+    defer q.deinit();
+    const u = try e.textOf(testing.allocator, 0);
+    defer testing.allocator.free(u);
+    try testing.expectEqualStrings(try q.text(a), u);
+}
+
 test "#920 review: a hit goes to the nearest caret, though a piece's carets run backwards" {
     const pieces = [_]TextLayout.Piece{
         .{ .start = 0, .len = 1, .origin = .{ .x = 0, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 6 } },
