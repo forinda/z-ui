@@ -2658,11 +2658,24 @@ fn syncBeforeExit(w: *Window) void {
     w.unlock_unsynced = false;
     w.sync_callback = w.link().newObject(.wl_callback) catch return;
     w.link().request(display_id, op.display_sync, .{w.sync_callback}) catch return;
-    var tries: usize = 0;
-    while (w.sync_callback != 0 and tries < exit_sync_ms / 10) : (tries += 1) {
-        _ = w.wait(10) catch return;
-        while (w.nextEvent()) |_| {}
-    }
+    const deadline = now() + exit_sync_ms;
+    while (w.sync_callback != 0) if (!w.exitStep(deadline)) return;
+}
+
+/// At exit: waits for the compositor alone (not the app's fds or wakes,
+/// which could end the wait early or spin it) until `deadline`, then
+/// handles what came, events dropped. False once the time's up or the
+/// connection failed.
+fn exitStep(w: *Window, deadline: i64) bool {
+    const left = deadline - now();
+    if (left <= 0) return false;
+    var fds = [1]linux.pollfd{.{ .fd = w.link().fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, @intCast(left));
+    if (linux.errno(rc) == .INTR) return true;
+    if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+    w.dispatch() catch return false;
+    while (w.nextEvent()) |_| {}
+    return true;
 }
 
 const exit_sync_ms = 500;
@@ -2671,11 +2684,8 @@ const exit_sync_ms = 500;
 /// `exit_sync_ms` at most for its `locked` (unlocked then) or `finished`,
 /// so an app that unlocked and quit doesn't leave the session locked.
 fn answerWithdrawn(w: *Window) void {
-    var tries: usize = 0;
-    while (w.session_lock != 0 and tries < exit_sync_ms / 10) : (tries += 1) {
-        _ = w.wait(10) catch return;
-        while (w.nextEvent()) |_| {}
-    }
+    const deadline = now() + exit_sync_ms;
+    while (w.session_lock != 0) if (!w.exitStep(deadline)) return;
 }
 
 /// Sends wl_display.sync and handles events until its callback fires:
