@@ -1969,6 +1969,13 @@ pub const Frame = struct {
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
         };
         f.layers.clearRetainingCapacity();
+        // An image a screen reader may focus: one whose widget takes it.
+        if (f.input) |in| for (f.semantics.nodes.items) |*n| if (n.role == .image and n.id != .none) {
+            for (in.next.items) |r| if (r.id == n.id and r.sense.focus) {
+                n.state.takes_focus = true;
+                break;
+            };
+        };
     }
 
     /// Draws with `t` until `pop`: a region in another theme (a
@@ -10199,4 +10206,22 @@ test "#888: fonts the app set are used, and the bundled sans never parsed" {
     try ui.run(testing.io, &w, &app, App.build);
     try testing.expect(ui.default_sans == null);
     try testing.expectEqual(&faces[0], &ui.faces[0]);
+}
+
+test "#920 review: an image node is marked taking the focus only where its widget has a region that does" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(100, 100, 1);
+    const shown = f.id(@src(), 0);
+    const viewer = f.id(@src(), 0);
+    const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40, .h = 40 };
+    try f.describe(.{ .id = shown, .role = .image, .label = "Logo", .bounds = r });
+    _ = try f.interact(viewer, .{ .x = 50, .y = 0, .w = 40, .h = 40 }, .{ .focus = true });
+    try f.describe(.{ .id = viewer, .role = .image, .label = "Photo", .bounds = .{ .x = 50, .y = 0, .w = 40, .h = 40 } });
+    try f.end();
+    const nodes = f.semantics.nodes.items;
+    try testing.expect(!nodes[nodes.len - 2].state.takes_focus);
+    try testing.expect(nodes[nodes.len - 1].state.takes_focus);
 }
