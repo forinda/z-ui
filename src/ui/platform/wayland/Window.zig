@@ -1164,6 +1164,11 @@ pub fn close(w: *Window) void {
         gpa.destroy(w);
         return;
     }
+    // An unlock just sent must reach the compositor before we hang up
+    // (ext-session-lock-v1's unlock_and_destroy): a sync answered says
+    // so. First, while every window is whole: events are read meanwhile.
+    // Bounded: a compositor that never answers doesn't hold us.
+    if (w.unlock_unsynced) w.syncBeforeExit();
     // Every popup first, the newest first (a submenu before its menu,
     // a toplevel's before it): closing one takes it out of `others`.
     var i = w.others.items.len;
@@ -1176,11 +1181,8 @@ pub fn close(w: *Window) void {
         o.orphaned = true;
     }
     w.others.deinit(w.keys.gpa);
+    w.others = .empty;
     const c = w.link();
-    // An unlock just sent must reach the compositor before we hang up
-    // (ext-session-lock-v1's unlock_and_destroy): a sync answered says
-    // so. Bounded: a compositor that never answers doesn't hold us.
-    if (w.unlock_unsynced) w.syncBeforeExit();
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
