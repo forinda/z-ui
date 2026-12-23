@@ -858,7 +858,8 @@ fn destroyToplevel(w: *Window) void {
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
-    if (w.layer_surface != 0 and !w.gone) c.request(w.layer_surface, op.layer_surface_destroy, .{}) catch {};
+    // After `closed` too: the protocol asks for it.
+    if (w.layer_surface != 0) c.request(w.layer_surface, op.layer_surface_destroy, .{}) catch {};
     if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
     w.layer_surface = 0;
     w.xdg_popup = 0;
@@ -904,7 +905,7 @@ pub fn canLayer(w: *const Window) bool {
 /// anchors). Returns once configured, as `openWindow`; its input
 /// through the first window's seat; `activated` while it has the
 /// keyboard. The compositor's `closed` makes it `gone`, with a `close`
-/// event. `Unsupported` without the protocol (logged at info),
+/// event; `close` destroys it then. `Unsupported` without the protocol (logged at info),
 /// `InvalidLayer` as `Layer.check` says.
 pub fn openLayer(self: *Window, opts: WindowFrame.Layer) (Error || error{ Unsupported, InvalidLayer })!*Window {
     const w = self.root();
@@ -6627,7 +6628,7 @@ test "#807: a panel: its role asked as it is, before its commit; its configure a
     f.join();
 }
 
-test "#807: the compositor's closed: gone, a close event, nothing drawn, not destroyed twice" {
+test "#807: the compositor's closed: gone, a close event, nothing drawn, then destroyed as the protocol says" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 3 };
     defer f.closePool();
     try f.init();
@@ -6651,7 +6652,8 @@ test "#807: the compositor's closed: gone, a close event, nothing drawn, not des
     try testing.expect(o.nextEvent().? == .close);
     o.close();
     try settle(&w);
-    try testing.expectEqual(null, f.find(0, ls, 7)); // the compositor's to end
+    const destroyed = f.find(0, ls, 7) orelse return error.TestExpectedDestroy; // as closed asks
+    try testing.expectEqual(null, f.find(destroyed + 1, ls, 7));
     w.close();
     f.join();
 }
