@@ -34,7 +34,7 @@ pub const Filter = struct { name: []const u8, parms: syntax.Dict = .{} };
 pub const Decoded = struct { data: []const u8, image: ?Filter = null };
 
 /// The filters' names, including their abbreviations (inline images).
-fn canonical(name: []const u8) []const u8 {
+pub fn canonical(name: []const u8) []const u8 {
     const short = [_][2][]const u8{
         .{ "Fl", "FlateDecode" },     .{ "LZW", "LZWDecode" },      .{ "AHx", "ASCIIHexDecode" },
         .{ "A85", "ASCII85Decode" },  .{ "RL", "RunLengthDecode" }, .{ "DCT", "DCTDecode" },
@@ -72,10 +72,10 @@ pub fn decodeBudgeted(a: std.mem.Allocator, data: []const u8, filters: []const F
                     else => return error.Malformed,
                 },
             };
-            cur = try predict(a, raw, f.parms);
+            cur = try predicted(a, raw, f.parms, limit, budget);
         } else if (std.mem.eql(u8, name, "LZWDecode")) {
             const early = if (f.parms.get("EarlyChange")) |e| (e.number() orelse 1) != 0 else true;
-            cur = try predict(a, try lzw(a, cur, early, limit), f.parms);
+            cur = try predicted(a, try lzw(a, cur, early, limit), f.parms, limit, budget);
         } else if (std.mem.eql(u8, name, "ASCIIHexDecode")) {
             cur = try asciiHex(a, cur, limit);
         } else if (std.mem.eql(u8, name, "ASCII85Decode")) {
@@ -85,10 +85,28 @@ pub fn decodeBudgeted(a: std.mem.Allocator, data: []const u8, filters: []const F
         } else if (i == filters.len - 1 and isImage(name)) {
             return .{ .data = cur, .image = .{ .name = name, .parms = f.parms } };
         } else return error.Unsupported;
-        if (cur.ptr != before.ptr) budget.* -|= cur.len;
+        if (cur.ptr != before.ptr and !isPredicted(name)) budget.* -|= cur.len;
         if (cur.len > limit) return error.TooLarge;
     }
     return .{ .data = cur };
+}
+
+/// Flate's and LZW's output through their predictor, both copies held
+/// and charged (`predicted` charges them itself).
+fn isPredicted(name: []const u8) bool {
+    return std.mem.eql(u8, name, "FlateDecode") or std.mem.eql(u8, name, "LZWDecode");
+}
+
+/// `raw` charged, then predicted; a predictor's new copy charged too.
+fn predicted(a: std.mem.Allocator, raw: []const u8, parms: syntax.Dict, limit: usize, budget: *usize) Error![]const u8 {
+    if (raw.len > budget.*) return error.TooLarge;
+    budget.* -= raw.len;
+    const out = try predict(a, raw, parms, @min(budget.*, limit));
+    if (out.ptr != raw.ptr) {
+        if (out.len > budget.* or out.len > limit) return error.TooLarge;
+        budget.* -= out.len;
+    }
+    return out;
 }
 
 fn isImage(name: []const u8) bool {
@@ -106,7 +124,8 @@ fn int(d: syntax.Dict, key: []const u8, default: i64) i64 {
 }
 
 /// Undoes a Flate or LZW predictor (`Predictor` 2: TIFF; 10–15: PNG).
-fn predict(a: std.mem.Allocator, data: []const u8, parms: syntax.Dict) Error![]const u8 {
+/// A copy past `max` bytes is `TooLarge` before it's made.
+fn predict(a: std.mem.Allocator, data: []const u8, parms: syntax.Dict, max: usize) Error![]const u8 {
     const pred = int(parms, "Predictor", 1);
     if (pred < 2) return data;
     const colors = int(parms, "Colors", 1);
@@ -124,6 +143,7 @@ fn predict(a: std.mem.Allocator, data: []const u8, parms: syntax.Dict) Error![]c
         // ponytail: TIFF prediction only for 8-bit components, the
         // common case; other depths are left as they are.
         if (bpc != 8) return data;
+        if (data.len > max) return error.TooLarge;
         const out = try a.dupe(u8, data);
         var y: usize = 0;
         while (y + row <= out.len) : (y += row) for (bpp..row) |x| {
@@ -133,6 +153,7 @@ fn predict(a: std.mem.Allocator, data: []const u8, parms: syntax.Dict) Error![]c
     }
     // PNG: each row has a filter type byte first.
     const n = data.len / (row + 1);
+    if (n * row > max) return error.TooLarge;
     const out = try a.alloc(u8, n * row);
     for (0..n) |r| {
         const src = data[r * (row + 1) ..][0 .. row + 1];
@@ -355,7 +376,29 @@ test "PNG and TIFF predictors" {
     const out = try decode(a, z, &.{.{ .name = "FlateDecode", .parms = .{ .keys = &keys, .values = &vals } }}, 100);
     try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 2, 4, 6 }, out.data);
     vals[0] = .{ .integer = 2 };
-    try testing.expectEqualSlices(u8, &.{ 1, 3, 6, 4, 4, 4 }, try predict(a, &.{ 1, 2, 3, 4, 0, 0 }, .{ .keys = &keys, .values = &vals }));
+    try testing.expectEqualSlices(u8, &.{ 1, 3, 6, 4, 4, 4 }, try predict(a, &.{ 1, 2, 3, 4, 0, 0 }, .{ .keys = &keys, .values = &vals }, 100));
+}
+
+test "#799 review: a predictor's input counts against the budget too: both copies are held" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var keys = [_][]const u8{ "Predictor", "Columns" };
+    var vals = [_]syntax.Object{ .{ .integer = 12 }, .{ .integer = 3 } };
+    var hex: [64]u8 = undefined;
+    const z = try std.fmt.hexToBytes(&hex, "789c6360646266026200003c000f");
+    const fs = [_]Filter{.{ .name = "FlateDecode", .parms = .{ .keys = &keys, .values = &vals } }};
+    // 8 bytes inflated, 6 predicted: 14 held.
+    var budget: usize = 14;
+    _ = try decodeBudgeted(a, z, &fs, 100, &budget);
+    try testing.expectEqual(0, budget);
+    budget = 13;
+    try testing.expectError(error.TooLarge, decodeBudgeted(a, z, &fs, 100, &budget));
+    // No predictor: one copy, charged once.
+    budget = 8;
+    const plain = [_]Filter{.{ .name = "FlateDecode" }};
+    _ = try decodeBudgeted(a, z, &plain, 100, &budget);
+    try testing.expectEqual(0, budget);
 }
 
 test "bombs and garbage: limits held, errors not crashes" {
@@ -399,5 +442,15 @@ test "review of #369: a PNG predictor's byte stride rounds up for pixels under a
     // Two RGB pixels at 4 bits: 12 bits each, so a stride of 2 bytes.
     var keys = [_][]const u8{ "Predictor", "Colors", "BitsPerComponent", "Columns" };
     var vals = [_]syntax.Object{ .{ .integer = 11 }, .{ .integer = 3 }, .{ .integer = 4 }, .{ .integer = 2 } };
-    try testing.expectEqualSlices(u8, &.{ 1, 2, 4 }, try predict(a, &.{ 1, 1, 2, 3 }, .{ .keys = &keys, .values = &vals }));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 4 }, try predict(a, &.{ 1, 1, 2, 3 }, .{ .keys = &keys, .values = &vals }, 100));
+}
+
+test "#920 review: a predictor's copy that the budget can't hold is refused before it's made" {
+    var keys = [_][]const u8{ "Predictor", "Columns" };
+    for ([_]i64{ 2, 12 }) |p| {
+        var vals = [_]syntax.Object{ .{ .integer = p }, .{ .integer = 3 } };
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        var budget: usize = 7; // the 6 raw bytes and one more
+        try testing.expectError(error.TooLarge, predicted(failing.allocator(), &.{ 1, 2, 3, 4, 0, 0 }, .{ .keys = &keys, .values = &vals }, 100, &budget));
+    }
 }

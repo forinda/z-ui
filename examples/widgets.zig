@@ -86,6 +86,10 @@ pub const App = struct {
     /// The Preferences dialog (File › Preferences, Ctrl+,): open, its
     /// page and search.
     prefs_open: bool = false,
+    /// File › Open Image…'s dialog (#883), until it answers; the
+    /// picture it opened, shown in a dialog of its own.
+    open_dialog: ?u32 = null,
+    image_open: bool = false,
     prefs: zui.widgets.Preferences = .{},
     /// Its Files page: the expander row and its switch row, and the
     /// Network sub-page's switch.
@@ -130,6 +134,11 @@ pub const App = struct {
                 if (is(name, "zoom_out")) f.setZoom(@round(f.zoom * 10 - 1) / 10);
                 if (is(name, "zoom_reset")) f.setZoom(1);
                 if (is(name, "preferences")) app.prefs_open = true;
+                // The file chosen becomes the asset "opened" (#883).
+                if (is(name, "open_image")) app.open_dialog = f.openMedia("opened", .{ .title = "Open Image" }) catch |e| blk: {
+                    std.log.info("no file dialog: {t}", .{e});
+                    break :blk null;
+                };
             },
             .press => app.clicks += 1,
             .clear => app.clicks = 0,
@@ -142,6 +151,11 @@ pub const App = struct {
         f.title = "widgets";
         // When the window first drew, for the Settings tab's "Opened".
         if (app.opened == null) app.opened = f.now();
+        // File › Open Image…'s answer: its file is the asset "opened".
+        for (f.chosen) |c| if (c.id == app.open_dialog) {
+            app.open_dialog = null;
+            app.image_open = c.result == .chosen;
+        };
         // The theme is the frame's, for every widget built in it. The
         // switch changes it after it was used: zui builds a frame that
         // took input again before showing it, so it shows at once.
@@ -174,12 +188,13 @@ pub const App = struct {
             .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.kp_subtract) },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
             .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) },
+            .{ .name = "open_image", .label = "Open Image…", .shortcut = .ctrl(.o) },
             // The menus' own words for the toolbar's actions: not heard
-            // apart (`acts[..12]` is), fired by the same names.
+            // apart (`acts[..13]` is), fired by the same names.
             .{ .name = "light", .label = "Light theme", .checked = app.light },
             .{ .name = "wrap", .label = "Wrap text", .checked = app.wrap },
         }) catch return;
-        ui.actions(acts[0..12]);
+        ui.actions(acts[0..13]);
         const dark = f.theme.scheme == .dark;
         // In its own tone: a style on the panel holds for every widget
         // in it (Catppuccin's crust on dark; on light a paler surface).
@@ -191,8 +206,8 @@ pub const App = struct {
         const row_h: zui.layout.Size = .fixed(h);
         _ = ui.root().mount(.{
             ui.menuBar(&.{
-                .{ .label = "File", .items = &.{ .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
-                .{ .label = "View", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[13] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+                .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
+                .{ .label = "View", .items = &.{ .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
             }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
             // Sidebar and main area, with a divider to drag. The panes
             // may shrink past what they hold, so the status bar stays in
@@ -251,6 +266,12 @@ pub const App = struct {
             // waits until it closes): its pages hold the credits and the
             // licenses, zui's own notices included. The website is a link
             // the app opens when it's followed.
+            // The picture File › Open Image… opened: loading, shown,
+            // or why it can't be (`picture`'s fallback icon, the reason
+            // its description).
+            ui.dialog("Opened Image", .image_open).set(.width, .fixed(480)).set(.height, .fixed(360)).mount(.{
+                ui.picture("opened").set(.label, "The opened image").set(.width, .grow).set(.height, .grow),
+            }),
             ui.aboutDialog(.{
                 .name = "widgets",
                 .icon = zui.icons.lucide.layout_grid,
@@ -903,6 +924,8 @@ pub fn main(init: std.process.Init) !void {
     var a11y = try zui.atspi.Bridge.open(gpa, init.environ_map, "widgets");
     defer if (a11y) |*b| b.deinit();
     ui.accessibility = if (a11y) |*b| b else null;
+    // The portals: Open Image's file dialog, the desktop's style.
+    try ui.connectDesktop(init.environ_map);
 
     var app: App = .{ .gpa = gpa };
     defer app.deinit();
@@ -1025,6 +1048,32 @@ test "widgets: Working shows a spinner and an indeterminate bar, the panel busy;
         try testing.expectEqual(k == 0, find(&ui, .progressbar, "Working") != null);
         try testing.expectEqual(k == 0, find(&ui, .tab_panel, "").?.state.busy);
     }
+}
+
+test "widgets: File › Open Image… is in the menu; the picture it opened shows in a dialog, accessible" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .menuitem, "File").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expect(find(&ui, .menuitem, "Open Image…") != null);
+    // As if the file dialog had answered: the asset there, the dialog open.
+    try ui.assets.addBytes("opened", "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='#3a7'/></svg>");
+    app.image_open = true;
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(find(&ui, .dialog, "Opened Image") != null);
+    try testing.expect(find(&ui, .image, "The opened image") != null);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w3.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
 }
 
 test "widgets: File › About opens a dialog; Close closes it" {

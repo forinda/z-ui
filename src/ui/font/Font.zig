@@ -56,6 +56,9 @@ hmtx: []const u8,
 cmap: Cmap,
 /// Tables later stages read; null when absent.
 tables: Tables,
+/// The face's table records (16 bytes each), in `data`: in a
+/// collection, this face's.
+directory: []const u8 = &.{},
 /// The instance drawn, for a variable font (`instance`): normalized
 /// coordinates per axis, all zero for the default.
 coords: variations.Coords = @splat(0),
@@ -177,6 +180,7 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
 
     return .{
         .data = data,
+        .directory = dir,
         .units_per_em = units_per_em,
         .num_glyphs = num_glyphs,
         .ascender = be(i16, hhea, 4) orelse return error.InvalidFont,

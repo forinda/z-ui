@@ -925,7 +925,8 @@ fn gradientPoint(g: Gradient, q: Point) ?Point {
     return inv.apply(q);
 }
 
-fn lastStop(g: Gradient) Color {
+/// What a gradient with no length or circle paints: its last stop.
+pub fn lastStop(g: Gradient) Color {
     if (g.stops.len == 0) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
     return g.stops[g.stops.len - 1].color;
 }

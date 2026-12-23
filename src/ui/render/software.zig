@@ -416,11 +416,12 @@ fn clipOf(area: damage.Area, target: *const Bitmap) Clip {
 // ponytail: a path's flattening still allocates (`path.outline`'s
 // scratch), so pages of thousands of small paths wait on this lock a
 // little; a per-thread allocator if documents show it.
-const Locked = struct {
+/// An allocator safe from several threads: `child` behind a spin lock.
+pub const Locked = struct {
     child: std.mem.Allocator,
     lock: std.atomic.Mutex = .unlocked,
 
-    fn allocator(l: *Locked) std.mem.Allocator {
+    pub fn allocator(l: *Locked) std.mem.Allocator {
         return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
@@ -1659,7 +1660,7 @@ fn roundedRect(s: *Shape, rc: DrawList.Rect, radius: DrawList.Radii, reverse: bo
 /// Radii no smaller than 0, scaled down together so the two on each side
 /// fit along it (CSS backgrounds 3, "Overlapping Curves"). Infinite radii
 /// make a pill; NaN ones are square.
-fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
+pub fn fitRadii(rc: DrawList.Rect, radius: DrawList.Radii) DrawList.Radii {
     // An infinite radius would turn the scaling below into inf * 0 =
     // NaN: cap it at a finite one so big that it still takes the whole
     // side, and finite neighbours shrink to nothing next to it.

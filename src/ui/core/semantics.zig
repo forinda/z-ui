@@ -168,6 +168,10 @@ pub const State = struct {
     /// Must be filled in before a form is sent (aria-required): a
     /// field's control marked required (`widgets.beginField`).
     required: bool = false,
+    /// A region of its id takes the focus: what a screen reader may
+    /// focus, for roles that are not always controls (an image). Set by
+    /// the frame.
+    takes_focus: bool = false,
     /// Wholly outside the clip it was described in (a cell scrolled out
     /// of its table): in the tree, but not on screen. Set by the frame.
     clipped: bool = false,

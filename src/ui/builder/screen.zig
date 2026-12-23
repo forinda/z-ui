@@ -44,8 +44,7 @@ const Props = builder.Props;
 
 // ponytail: customs, lists, tables, menus and the standard dialogs
 // aren't in files (a slot builds them: they take functions or
-// pointers); the app picks up a changed file by `load`ing the bytes it's
-// given, nothing watches files.
+// pointers). A file read again when it changes: `live.zig` (#725).
 
 /// A size in a file: `.fit`, `.grow`, `.{ .fixed = 80 }`, `.{ .percent
 /// = 50 }`, or any `layout.Size` as `.{ .size = .{ ... } }`.
@@ -161,6 +160,7 @@ pub fn Screen(comptime App: type) type {
         picture: Node(App, .picture, This),
         image_view: Node(App, .image_view, This),
         pdf_view: Node(App, .pdf_view, This),
+        preview: Node(App, .preview, This),
         /// Filled by the app's function of that name (`App.Slot`).
         slot: SlotOf(App),
     };
@@ -212,6 +212,7 @@ fn spec(comptime k: Kind) Spec {
         .progress, .progress_ring, .spinner, .separator, .status_bar => .{},
         .picture, .image_view => .{ .asset = true },
         .pdf_view => .{ .asset = true, .bind = ?@import("../widgets/widgets.zig").PdfView },
+        .preview => .{ .asset = true, .bind = ?@import("../widgets/widgets.zig").Preview },
         else => @compileError("builder: no file holds a " ++ @tagName(k)),
     };
 }
@@ -441,6 +442,12 @@ fn zonable(comptime T: type) bool {
 /// `fn (*const App, *builder.Ui(App)) builder.Ui(App).Node` for each
 /// of `App.Slot`'s names.
 pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anytype) !void {
+    var origin: builder.Origin = .screen;
+    return showFrom(f, app, screen, slots, &origin);
+}
+
+/// `show`, telling where an error came from (`builder.renderFrom`).
+pub fn showFrom(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anytype, origin: *builder.Origin) !void {
     const App = @TypeOf(app.*);
     if (@hasDecl(App, "Slot")) inline for (@typeInfo(App.Slot).@"enum".field_names) |n| {
         if (!@hasField(@TypeOf(slots), n)) @compileError("builder: slot " ++ n ++ " has no function in show's slots");
@@ -448,7 +455,7 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
     // A dialog is built over a screen, not as one.
     if (screen == .dialog) return error.DialogRoot;
     const Ctx = struct { screen: *const Screen(App), slots: @TypeOf(slots) };
-    return builder.renderWith(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
+    return builder.renderFrom(f, app, Ctx{ .screen = &screen, .slots = slots }, struct {
         fn call(c: Ctx, a: *const App, ui: *builder.Ui(App)) void {
             // The root fills the client area, as `Ui.root`'s does.
             const top = make(App, ui, a, c.slots, c.screen.*).set(.width, .grow).set(.height, .grow);
@@ -459,7 +466,7 @@ pub fn show(f: *Frame, app: anytype, screen: Screen(@TypeOf(app.*)), slots: anyt
             }
             if (!top.any.dead) ui.top = top.any;
         }
-    }.call);
+    }.call, origin);
 }
 
 /// The builder's node for a file's node `n`, its children under it.
@@ -559,6 +566,7 @@ fn makeKind(comptime App: type, ui: *builder.Ui(App), comptime k: Kind, fp: anyt
         .picture => ui.picture(assetName(App, fp.asset)),
         .image_view => ui.imageView(assetName(App, fp.asset)),
         .pdf_view => ui.pdfView(assetName(App, fp.asset), b),
+        .preview => ui.preview(assetName(App, fp.asset), b),
         else => comptime unreachable,
     };
 }
@@ -1195,6 +1203,7 @@ test "#882 review: a file's slider bounds reach the slider drawn" {
 const Pictured = struct {
     gpa: std.mem.Allocator = testing.allocator,
     doc: ?@import("../widgets/widgets.zig").PdfView = null,
+    pv: ?@import("../widgets/widgets.zig").Preview = null,
     // ponytail: std.zon can't parse an App with no bool field (a check's
     // empty enum of bindings); one here until `Bound` makes that void.
     shown: bool = false,
@@ -1208,6 +1217,7 @@ const Pictured = struct {
             ui.picture("logo").set(.label, "Logo").set(.fit, .cover),
             ui.imageView("logo").set(.label, "Zoom").set(.height, .fixed(80)),
             ui.pdfView("report", .doc).set(.label, "Report").set(.height, .fixed(120)),
+            ui.preview("report", .pv).set(.label, "Report").set(.height, .fixed(120)),
         });
     }
 };
@@ -1217,6 +1227,7 @@ const pictured_bytes =
     \\    .{ .picture = .{ .fit = .cover, .label = "Logo", .asset = .logo } },
     \\    .{ .image_view = .{ .height = .{ .fixed = 80 }, .label = "Zoom", .asset = .logo } },
     \\    .{ .pdf_view = .{ .height = .{ .fixed = 120 }, .label = "Report", .asset = .report, .bind = .doc } },
+    \\    .{ .preview = .{ .height = .{ .fixed = 120 }, .label = "Report", .asset = .report, .bind = .pv } },
     \\} } }
 ;
 
@@ -1238,6 +1249,7 @@ test "#882: a file's pictures by asset name draw what the chain draws; load and 
     for (0..2) |i| {
         var app: Pictured = .{};
         defer if (app.doc) |*d| d.deinit();
+        defer if (app.pv) |*d| d.deinit();
         var f = try t.frame(400, 320, 1);
         if (i == 0) try builder.render(&f, &app, Pictured.chain) else try show(&f, &app, l.screen, .{});
         var tree: std.Io.Writer.Allocating = .init(testing.allocator);
