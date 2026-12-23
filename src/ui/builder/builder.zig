@@ -159,6 +159,7 @@ pub const Kind = enum {
     picture,
     image_view,
     pdf_view,
+    preview,
     // #863: fields and pickers.
     field,
     form_field,
@@ -420,6 +421,7 @@ pub fn Props(comptime k: Kind) type {
         .picture => Merge(&.{ Common, w.ImageOptions, AssetRef, PictureProps }),
         .image_view => Merge(&.{ Common, w.ImageViewOptions, AssetRef }),
         .pdf_view => Merge(&.{ Common, w.PdfViewOptions, AssetRef }),
+        .preview => Merge(&.{ Common, w.PreviewOptions, AssetRef }),
         .field => Merge(&.{ Common, w.FieldOptions }),
         .form_field => Merge(&.{ Common, FormField }),
         .form_label, .form_errors => Common,
@@ -1112,6 +1114,19 @@ pub fn Ui(comptime App: type) type {
             if (!@hasField(App, "gpa")) @compileError("builder: a PDF view needs App.gpa, the allocator its pages are read with");
             setSource(Of(.pdf_view).propsOf(n.any), what);
             n.any.bound = ui.ptr(?w.PdfView, "PDF view", bind);
+            return n;
+        }
+
+        /// The viewer for whatever an asset (or a `*const Media`) turned
+        /// out to be (`widgets.preview`): an image, an animation or an SVG
+        /// to zoom, a PDF's pages, or a quiet "Can't Preview This File";
+        /// its state the app's `?zui.widgets.Preview` field `bind`, made
+        /// with `App.gpa`; the app frees it. Growing unless sized.
+        pub fn preview(ui: *Self, what: anytype, comptime bind: Field) Of(.preview) {
+            const n = Of(.preview).make(ui);
+            if (!@hasField(App, "gpa")) @compileError("builder: a preview needs App.gpa, the allocator its PDF pages are read with");
+            setSource(Of(.preview).propsOf(n.any), what);
+            n.any.bound = ui.ptr(?w.Preview, "preview", bind);
             return n;
         }
 
@@ -1883,7 +1898,7 @@ pub fn Ui(comptime App: type) type {
                             const size: Media.Size = if (mediaOf(f, p) == .ready) mediaSize(mediaOf(f, p).ready, p.page) else .{ .w = 0, .h = 0 };
                             st.content = try w.fixedContent(f, @round(size.w * s), @round(size.h * s));
                         },
-                        .image_view, .pdf_view => {
+                        .image_view, .pdf_view, .preview => {
                             if (p.width.kind == .fit) st.width = .grow;
                             if (p.height.kind == .fit) st.height = .grow;
                         },
@@ -2174,6 +2189,11 @@ pub fn Ui(comptime App: type) type {
                                 else => try drawPicture(f, r, .{ .ready = m }, .{ .label = p.label }, a.path),
                             },
                             else => |st| try drawPicture(f, r, st, .{ .label = p.label }, a.path),
+                        },
+                        .preview => if (comptime @hasField(App, "gpa")) {
+                            const pv: *?w.Preview = @ptrCast(@alignCast(a.bound.?));
+                            if (pv.* == null) pv.* = .init(ui.app.gpa);
+                            _ = try w.preview(f, @src(), r, mediaOf(f, p), &pv.*.?, optsOf(w.PreviewOptions, p, a.path));
                         },
                         .field => {
                             var fld = try w.beginField(f, @src(), r, a.text, optsOf(w.FieldOptions, p, a.path));
@@ -4102,6 +4122,52 @@ test "builder #882: a picture of each kind at its media's size; loading busy, fa
     try testing.expect(nodeOf(&f, .image, "Photo view") != null);
     try testing.expect(nodeOf(&f, .document, "Report view") != null);
     try testing.expect(app.doc != null); // bound: made from the asset
+    try f.end();
+}
+
+/// #884: previews of whatever a file turned out to be.
+const Previews = struct {
+    gpa: std.mem.Allocator,
+    a: ?w.Preview = null,
+    b: ?w.Preview = null,
+    c: ?w.Preview = null,
+    fn deinit(app: *Previews) void {
+        inline for (.{ &app.a, &app.b, &app.c }) |pv| if (pv.*) |*x| x.deinit();
+    }
+    fn screen(_: *const Previews, ui: *Ui(Previews)) void {
+        _ = ui.root().mount(.{
+            ui.preview("photo", .a).set(.label, "photo.png").set(.height, .fixed(80)),
+            ui.preview("report", .b).set(.label, "report.pdf").set(.height, .fixed(80)),
+            ui.preview("gone", .c).set(.label, "gone.png").set(.file_type, "PNG image").set(.height, .fixed(80)),
+        });
+    }
+};
+
+test "builder #884: a preview of each asset, its state the bound Preview made with App.gpa" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    try Pictures.add(&t.ui.assets);
+    t.ui.assets.io = testing.io;
+    var app: Previews = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    {
+        var f = try t.frame(480, 320, 1);
+        try render(&f, &app, Previews.screen);
+        try testing.expect((nodeOf(&f, .image, "photo.png") orelse return error.TestExpectedNode).state.busy);
+        try f.end();
+    }
+    t.ui.assets.settle();
+    _ = t.ui.assets.poll();
+    var f = try t.frame(480, 320, 1);
+    try render(&f, &app, Previews.screen);
+    const photo = nodeOf(&f, .image, "photo.png") orelse return error.TestExpectedNode;
+    try testing.expect(std.mem.startsWith(u8, photo.description, "Image, "));
+    try testing.expect(nodeOf(&f, .document, "report.pdf") != null);
+    const gone = nodeOf(&f, .image, "gone.png") orelse return error.TestExpectedNode;
+    try testing.expectEqualStrings("Can't Preview This File. PNG image", gone.description);
+    try testing.expect(app.b.?.pdf != null);
     try f.end();
 }
 
