@@ -145,6 +145,9 @@ pub const Options = struct {
     /// The message's spans: bold, colors, links (`rich_label.Span`).
     /// Borrowed for the call.
     spans: []const rich_label.Span = &.{},
+    /// The most it grows to (pixels): a longer message is cut there,
+    /// from its top, the buttons inside it.
+    max_height: ?f32 = null,
 };
 
 /// What happened to an info bar this frame.
@@ -176,7 +179,8 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const t = try reveal(f, id, revealed.*);
     const g = try geometry(f, opts);
     const msg = try rich_label.content(f, message, opts.spans, .{});
-    const full = g.fullHeight(msg, rect.w);
+    const natural = g.fullHeight(msg, rect.w);
+    const full = g.capped(natural, opts.max_height);
     const shown = @round(full * t);
     // A bar not showing a pixel: nothing drawn, no nodes.
     if (shown <= 0) return .{ .id = id };
@@ -249,7 +253,19 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const msg_x = icon_rect.x + g.icon + g.gap;
     const msg_w = g.messageWidth(rect.w);
     const msg_h = @ceil(msg.height(msg.ctx, msg_w));
-    const r = try rich_label.richLabel(f, label_src, .{ .x = msg_x, .y = @round(row_y + (row_h - msg_h) / 2), .w = msg_w, .h = msg_h }, message, opts.spans, .{ .inert = !live or closed });
+    // Cut to the bar (`max_height`): from its top, drawn and taking
+    // input no further.
+    const cut = msg_h > row_h;
+    const row: Rect = .{ .x = msg_x, .y = row_y, .w = msg_w, .h = @max(0, row_h) };
+    if (cut) {
+        try f.draw(.{ .push_clip = row });
+        try f.pushInputClip(row);
+    }
+    const r = try rich_label.richLabel(f, label_src, .{ .x = msg_x, .y = if (cut) row_y else @round(row_y + (row_h - msg_h) / 2), .w = msg_w, .h = msg_h }, message, opts.spans, .{ .inert = !live or closed });
+    if (cut) {
+        f.popInputClip();
+        try f.draw(.pop_clip);
+    }
     for (opts.actions, slots, ins, 0..) |a, sl, i, n| {
         const bid = buttonId(id, n);
         try f.describe(.{ .id = if (a.enabled) bid else .none, .role = .button, .label = a.label, .bounds = sl, .disabled = !a.enabled });
@@ -286,6 +302,7 @@ pub fn content(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, message: 
         .g = try geometry(f, opts),
         .msg = try rich_label.content(f, message, opts.spans, .{}),
         .t = try reveal(f, f.id(src, opts.key), revealed),
+        .max = opts.max_height,
     };
     return .{ .ctx = m, .max_width = m.g.fixed + m.msg.max_width, .min_width = m.g.fixed + m.msg.min_width, .height = Measured.height };
 }
@@ -294,10 +311,11 @@ const Measured = struct {
     g: Geometry,
     msg: layout.Content,
     t: f32,
+    max: ?f32,
 
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const m: *const Measured = @ptrCast(@alignCast(ctx));
-        return @round(m.g.fullHeight(m.msg, width) * m.t);
+        return @round(m.g.capped(m.g.fullHeight(m.msg, width), m.max) * m.t);
     }
 };
 
@@ -319,6 +337,12 @@ const Geometry = struct {
 
     /// The bar's height wholly shown, `w` wide: its message wrapped,
     /// or its controls, whichever is higher, and padding.
+    /// `full` within `max`, never too short for a button's row.
+    fn capped(g: Geometry, full: f32, max: ?f32) f32 {
+        const m = max orelse return full;
+        return @min(full, @max(m, g.ctl_h + 2 * g.pad));
+    }
+
     fn fullHeight(g: Geometry, msg: layout.Content, w: f32) f32 {
         const h = msg.height(msg.ctx, g.messageWidth(w));
         return @max(@ceil(if (h > 0) h else 0), g.ctl_h) + 2 * g.pad;

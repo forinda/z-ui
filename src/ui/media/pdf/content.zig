@@ -769,7 +769,8 @@ const Interp = struct {
             const tx = (f.width(code) * ts.size + ts.tc + word) * ts.th;
             it.tm = Transform.translation(tx, 0).then(it.tm);
             const p1 = it.pen();
-            if (!kept.cut) kept.end = p1;
+            // Its text kept, whole or in part: the kept text ends here.
+            if (!kept.cut or text.items.len > before) kept.end = p1;
             // The advance split across the glyph's characters; a
             // character's later bytes at its start.
             const got = text.items[before..];

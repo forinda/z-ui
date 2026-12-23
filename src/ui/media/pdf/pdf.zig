@@ -583,8 +583,12 @@ pub const TextLayout = struct {
         for (l.pieces) |pc| {
             const vx = at.x - pc.origin.x;
             const vy = at.y - pc.origin.y;
-            const u = vx * pc.dir.x + vy * pc.dir.y;
-            const w = vx * pc.up.x + vy * pc.up.y;
+            // Along the baseline and up the glyphs' slant (which may not
+            // be square to it: sheared text), through the inverse basis.
+            const det = pc.dir.x * pc.up.y - pc.dir.y * pc.up.x;
+            const square = @abs(det) < 1e-6;
+            const u = if (square) vx * pc.dir.x + vy * pc.dir.y else (vx * pc.up.y - vy * pc.up.x) / det;
+            const w = if (square) vx * pc.up.x + vy * pc.up.y else (pc.dir.x * vy - pc.dir.y * vx) / det;
             const line = if (w < -below * pc.size) -below * pc.size - w else if (w > above * pc.size) w - above * pc.size else 0;
             // Its nearest caret, in any order (a TJ may move the pen back).
             var k_best: usize = 0;
@@ -620,8 +624,18 @@ pub const TextLayout = struct {
             const s = @max(from, pc.start);
             const e = @min(to, pc.start + pc.len);
             if (s >= e) continue;
-            const ua = pc.caret(s - pc.start);
-            const ub = pc.caret(e - pc.start);
+            // Every caret between: a TJ may move the pen back and forth.
+            var ua = pc.caret(s - pc.start);
+            var ub = ua;
+            for (s - pc.start..e - pc.start + 1) |k| {
+                const c = pc.caret(k);
+                ua = @min(ua, c);
+                ub = @max(ub, c);
+                // A letter before a step back ends past the next caret.
+                // ponytail: its width unknown there, the em's 0.6 taken
+                // (the audit's glyph box); exact needs each glyph's end.
+                if (k < e - pc.start and pc.caret(k + 1) < c) ub = @max(ub, c + 0.6 * pc.size);
+            }
             var x0 = std.math.inf(f32);
             var y0 = std.math.inf(f32);
             var x1 = -std.math.inf(f32);
@@ -1364,4 +1378,50 @@ test "#741: deinit waits for a read in flight" {
     d.deinit();
     try testing.expectEqual(1, done.load(.acquire));
     try testing.expectEqual(1, out[1]);
+}
+
+test "#920 review: a glyph whose text is cut part way past max_text: the last caret is its end" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <00660069> endbfchar endcmap end end";
+    var d = try testDoc(&.{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        try contents(a, "BT /F1 10 Tf 20 50 Td (AA) Tj ET"),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 65 /Widths [800] /ToUnicode 6 0 R >>",
+        try contents(a, cmap),
+    });
+    defer d.deinit();
+    d.opts.limits.max_text = 1;
+    var p = try d.page(testing.allocator, 0);
+    defer p.deinit();
+    try testing.expectEqualStrings("f", p.spans[0].text);
+    try testing.expectEqual(2, p.spans[0].carets.len);
+    try testing.expectApproxEqAbs(8, p.spans[0].carets[1], 0.01);
+}
+
+test "#920 review: a hit on sheared text measures its line across the glyphs' slant, not straight up" {
+    // Glyphs leaning right (up is (1, -1) for each unit up): a point on
+    // the leaning line's carets is on it.
+    const s = @sqrt(0.5);
+    const pieces = [_]TextLayout.Piece{
+        .{ .start = 0, .len = 1, .origin = .{ .x = 20, .y = 50 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = s, .y = -s }, .size = 10, .carets = &.{ 0, 36 } },
+        .{ .start = 2, .len = 1, .origin = .{ .x = 60, .y = 60 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 7 } },
+    };
+    const l: TextLayout = .{ .text = "A B", .pieces = &pieces };
+    try testing.expectEqual(1, l.hit(.{ .x = 56, .y = 50 }).?);
+}
+
+test "#920 review: a box covers a run whose carets go back and forth, its letters drawn past both ends" {
+    // `[(AB) -1000 (C) 2000 (D)]`: C drawn at 23, D back at 9.
+    const pieces = [_]TextLayout.Piece{
+        .{ .start = 0, .len = 5, .origin = .{ .x = 0, .y = 0 }, .dir = .{ .x = 1, .y = 0 }, .up = .{ .x = 0, .y = -1 }, .size = 10, .carets = &.{ 0, 6, 13, 23, 9, 16 } },
+    };
+    const l: TextLayout = .{ .text = "AB CD", .pieces = &pieces };
+    const b = try l.boxes(testing.allocator, 0, 5);
+    defer testing.allocator.free(b);
+    try testing.expectEqual(1, b.len);
+    try testing.expect(b[0].x <= 0 and b[0].x + b[0].w >= 29);
 }

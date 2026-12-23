@@ -23,7 +23,6 @@ const builder = @import("builder.zig");
 const file = @import("screen.zig");
 const Frame = @import("../core/Ui.zig").Frame;
 const info_bar = @import("../widgets/info_bar.zig");
-const Rect = @import("../render/DrawList.zig").Rect;
 const Assets = @import("../core/Assets.zig");
 const log = std.log.scoped(.core);
 
@@ -45,6 +44,9 @@ pub fn Live(comptime App: type) type {
         /// Whether the error bar shows: true while the file doesn't load,
         /// until its close button hides it until the next problem.
         revealed: bool = false,
+        /// The bar shows a failure still going on (not one fixed since):
+        /// the same again leaves a Close in place.
+        failing: bool = false,
         /// Times the file was read (a change seen, or the first look).
         reads: u32 = 0,
         stamp: ?Stamp = null,
@@ -97,6 +99,7 @@ pub fn Live(comptime App: type) type {
                     l.doubt = false;
                     // The bar slides out, its words kept till it's gone.
                     l.revealed = false;
+                    l.failing = false;
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.ParseZon => try l.failed("{f}", .{problem.fmt(l.path)}),
@@ -140,8 +143,15 @@ pub fn Live(comptime App: type) type {
             const more = std.mem.count(u8, body[first.len..], ": error: ");
             const shown = if (more == 0) try l.gpa.dupe(u8, first) else try std.fmt.allocPrint(l.gpa, "{s} (and {d} more)", .{ first, more });
             if (more > 0) log.info("{s}", .{body});
+            // The same failure again (a file still unreadable, looked at
+            // once more): a Close keeps it closed.
+            if (l.failing) if (l.problem) |p| if (std.mem.eql(u8, p, shown)) {
+                l.gpa.free(shown);
+                return;
+            };
             if (l.problem) |p| l.gpa.free(p);
             l.problem = shown;
+            l.failing = true;
             l.revealed = true;
         }
 
@@ -156,14 +166,15 @@ pub fn Live(comptime App: type) type {
             f.redrawIn(@intCast(@max(0, @as(i64, l.wait()) - @max(0, since))));
             const client = f.client;
             const here = @src();
-            const bar: info_bar.Options = .{ .severity = .@"error" };
             const s = f.scale;
             const gap = @round(f.theme.spacing.md * s);
+            // At most half the window, its Close inside.
+            const bar: info_bar.Options = .{ .severity = .@"error", .max_height = client.h / 2 };
             var h: f32 = 0;
             const message = l.problem orelse "";
             if (l.problem != null) {
                 const c = try info_bar.content(f, here, message, l.revealed, bar);
-                h = @min(client.h / 2, c.height(c.ctx, client.w - 2 * gap));
+                h = c.height(c.ctx, client.w - 2 * gap);
             }
             // Its margins grow with it, so the screen follows smoothly.
             const g = gap * @min(1, h / @max(1, gap));
@@ -176,6 +187,8 @@ pub fn Live(comptime App: type) type {
                 if (err == error.OutOfMemory or origin == .update) return err;
                 // Loaded but not drawable: the last good one back.
                 try l.fail("{s}: {s}", .{ l.path, @errorName(err) });
+                // Its bar wasn't measured above: drawn next frame, at once.
+                f.redrawIn(0);
                 // (`builder.render` finds these before building any widget.)
                 const bad = l.loaded;
                 l.loaded = l.old;
@@ -184,15 +197,7 @@ pub fn Live(comptime App: type) type {
             } else try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
             f.client = client;
             // Read again: a screen that didn't draw replaced the text.
-            if (l.problem) |now| {
-                // Within its capped height: drawn and taking input no further.
-                const at: Rect = .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h };
-                try f.draw(.{ .push_clip = at });
-                try f.pushInputClip(at);
-                defer f.popInputClip();
-                _ = try info_bar.infoBar(f, here, at, now, &l.revealed, bar);
-                try f.draw(.pop_clip);
-            }
+            if (l.problem) |now| _ = try info_bar.infoBar(f, here, .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h }, now, &l.revealed, bar);
         }
     };
 }
@@ -668,7 +673,7 @@ test "#920 review: with an update of anyerror, a screen's error still puts the l
     try testing.expectError(error.AppSaid, live.show(&f, &app, .{}));
 }
 
-test "#920 review: an error too long for half the window is cut to it: drawn and taking input no further" {
+test "#920 review: an error too long for half the window is cut to it, its Close inside" {
     var sc: Scratch = .init();
     defer sc.tmp.cleanup();
     try sc.write("main.zon", one);
@@ -687,14 +692,28 @@ test "#920 review: an error too long for half the window is cut to it: drawn and
     r.f = try r.t.frame(400, 160, 1);
     r.f.time_ms = 10;
     try live.show(&r.f, &r.app, .{});
-    for (r.f.semantics.nodes.items) |n| if (n.role == .alert) {
-        const s = n.shown orelse return error.TestExpectedCut;
-        try testing.expect(s.y + s.h <= 80 + 8 + 0.5);
-    };
-    var saw = false;
-    for (r.f.list.commands.items) |c| if (c == .push_clip and c.push_clip.y + c.push_clip.h <= 88.5 and c.push_clip.w < 400) {
-        saw = true;
-    };
-    try testing.expect(saw);
+    var close = false;
+    for (r.f.semantics.nodes.items) |n| {
+        if (n.role == .alert) try testing.expect(n.bounds.y + n.bounds.h <= 80 + 8 + 0.5);
+        if (n.role == .button and std.mem.eql(u8, n.label, "Close")) {
+            close = true;
+            try testing.expect(n.bounds.y + n.bounds.h <= 80 + 8 + 0.5);
+        }
+    }
+    try testing.expect(close);
     try r.f.end();
+}
+
+test "#920 review: a Close stays while the same failure is read again; a new one shows" {
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("main.zon", one);
+    var live: Live(Note) = try .init(testing.allocator, sc.path("main.zon"));
+    defer live.deinit();
+    try live.fail("{s}: can't be read", .{"x"});
+    live.revealed = false; // closed
+    try live.fail("{s}: can't be read", .{"x"});
+    try testing.expect(!live.revealed);
+    try live.fail("{s}: other", .{"x"});
+    try testing.expect(live.revealed);
 }

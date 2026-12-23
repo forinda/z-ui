@@ -465,17 +465,22 @@ fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) 
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
     // Past `max`, its first `max` bytes: the caller's check refuses it,
-    // as files.read's, and can still sniff what it is.
-    const want: usize = @intCast(@min(st.size, max));
-    const buf = try gpa.alloc(u8, want);
-    const n = file.readPositionalAll(io, buf, 0) catch {
-        gpa.free(buf);
-        return null;
-    };
-    if (n == want) return buf;
-    // Shorter than it said (cut meanwhile): what's there.
-    defer gpa.free(buf);
-    return try gpa.dupe(u8, buf[0..n]);
+    // as files.read's, and can still sniff what it is. To its end, not
+    // the size the look said (it may have grown since): that is a hint.
+    var buf: std.ArrayList(u8) = try .initCapacity(gpa, @intCast(@min(st.size, max)));
+    errdefer buf.deinit(gpa);
+    while (buf.items.len < max) {
+        if (buf.unusedCapacitySlice().len == 0) try buf.ensureTotalCapacity(gpa, @min(max, @max(4096, buf.capacity * 2)));
+        const room = buf.unusedCapacitySlice();
+        const into = room[0..@min(room.len, max - buf.items.len)];
+        const n = file.readPositionalAll(io, into, buf.items.len) catch {
+            buf.deinit(gpa);
+            return null;
+        };
+        buf.items.len += n;
+        if (n < into.len) break; // its end
+    }
+    return try buf.toOwnedSlice(gpa);
 }
 
 /// What file calls block on off Linux: the jobs' `io`, else (decoded as
@@ -965,4 +970,15 @@ test "#880 review: a file missing at first is found once it's there, looked at o
     a.settle();
     try testing.expect(a.poll());
     try testing.expect(a.get("pic", 4, 30) == .ready);
+}
+
+test "#920 review: off Linux's reader reads to the end, not to the size the file said it had" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // /proc's files say they're empty and aren't: as a file grown since.
+    const got = (try readPortable(testing.allocator, testing.io, "/proc/self/status", 1 << 16)).?;
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.startsWith(u8, got, "Name:"));
+    const cut = (try readPortable(testing.allocator, testing.io, "/proc/self/status", 3)).?;
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("Nam", cut);
 }
