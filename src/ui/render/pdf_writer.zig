@@ -468,10 +468,11 @@ const Doc = struct {
         // No width draws nothing (PDF's 0 is a hairline).
         if (p.stroke) |st| if (!(st.width > 0 and std.math.isFinite(st.width))) return;
         const op: []const u8 = if (p.stroke != null) "S" else if (p.rule == .even_odd) "f*" else "f";
-        // A gradient with no length or circle: its last stop, as drawn.
+        // A gradient with no length or circle, or through a transform
+        // with no inverse: its last stop, as drawn (`path.paintAt`).
         const degenerate = switch (p.paint) {
-            .linear => |l| !((l.to.x - l.from.x) * (l.to.x - l.from.x) + (l.to.y - l.from.y) * (l.to.y - l.from.y) > 0),
-            .radial => |r| !(r.radius > 0),
+            .linear => |l| !((l.to.x - l.from.x) * (l.to.x - l.from.x) + (l.to.y - l.from.y) * (l.to.y - l.from.y) > 0) or l.gradient.transform.inverse() == null,
+            .radial => |r| !(r.radius > 0) or r.gradient.transform.inverse() == null,
             .solid => false,
         };
         if (degenerate) {
@@ -758,13 +759,28 @@ fn pathBounds(p: path.Path) Rect {
     var y0: f32 = std.math.inf(f32);
     var x1: f32 = -std.math.inf(f32);
     var y1: f32 = -std.math.inf(f32);
+    // Where the pen is: a path not starting with a move draws from the
+    // origin (`path.Flat.build`).
+    var start: path.Point = .{ .x = 0, .y = 0 };
+    var cur = start;
     for (p.segments) |s| {
-        const pts: [3]?path.Point = switch (s) {
-            .move, .line => |q| .{ q, null, null },
-            .quad => |q| .{ q.c, q.to, null },
-            .cubic => |q| .{ q.c1, q.c2, q.to },
-            .close => .{ null, null, null },
+        const from: ?path.Point = if (s == .move or s == .close) null else cur;
+        const pts: [4]?path.Point = switch (s) {
+            .move, .line => |q| .{ from, q, null, null },
+            .quad => |q| .{ from, q.c, q.to, null },
+            .cubic => |q| .{ from, q.c1, q.c2, q.to },
+            .close => .{ null, null, null, null },
         };
+        switch (s) {
+            .move => |q| {
+                start = q;
+                cur = q;
+            },
+            .line => |q| cur = q,
+            .quad => |q| cur = q.to,
+            .cubic => |q| cur = q.to,
+            .close => cur = start,
+        }
         for (pts) |o| if (o) |q| {
             const t = p.transform.apply(q);
             x0 = @min(x0, t.x);
@@ -1182,6 +1198,26 @@ test "#920 review: degenerate gradients fill with their last stop; a radial focu
     }, &glyphs, .{});
     defer testing.allocator.free(focus);
     try testing.expect(std.mem.indexOf(u8, focus, "/Coords [90 ") == null);
+}
+
+test "#920 review: a gradient through a transform with no inverse fills with its last stop, as drawn" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0xff0000) }, .{ .offset = 1, .color = .hex(0x0000ff) } };
+    const box = [_]path.Segment{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 100, .y = 0 } }, .{ .line = .{ .x = 100, .y = 50 } }, .{ .line = .{ .x = 0, .y = 50 } }, .close };
+    const flat: Transform = .{ .a = 0, .b = 0, .c = 0, .d = 1, .e = 0, .f = 0 };
+    const doc = try writeOne(&.{
+        .{ .path = .{ .segments = &box, .paint = .{ .linear = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .x = 100, .y = 0 }, .gradient = .{ .stops = &stops, .transform = flat } } } } },
+        .{ .path = .{ .segments = &box, .paint = .{ .radial = .{ .center = .{ .x = 50, .y = 25 }, .radius = 20, .gradient = .{ .stops = &stops, .transform = flat } } } } },
+    }, &glyphs, .{});
+    defer testing.allocator.free(doc);
+    try testing.expect(std.mem.indexOf(u8, doc, "/ShadingType") == null);
+}
+
+test "#920 review: a fallback's bounds hold a path's implicit start, the origin" {
+    const tri = [_]path.Segment{ .{ .line = .{ .x = 80, .y = 0 } }, .{ .line = .{ .x = 80, .y = 80 } }, .close };
+    const b = pathBounds(.{ .segments = &tri, .paint = .{ .solid = .hex(0) } });
+    try testing.expect(b.x <= 0 and b.x + b.w >= 80 and b.y <= 0 and b.y + b.h >= 80);
 }
 
 test "images round-trip: alpha as a soft mask, scaled, turned through a transform (the reader draws them smooth)" {
