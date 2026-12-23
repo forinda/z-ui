@@ -477,6 +477,13 @@ gone: bool = false,
 lock_manager: u32 = 0,
 session_lock: u32 = 0,
 lock_state: WindowFrame.LockState = .none,
+/// `unlock` asked while locking: `destroy` is refused once the
+/// compositor sent `locked`, which may be on its way, so the lock waits
+/// for its answer (`locked`: unlocked; `finished`: destroyed).
+lock_withdrawn: bool = false,
+/// An unlock sent and not yet known to have reached the compositor:
+/// `close` syncs first, or the session may stay locked.
+unlock_unsynced: bool = false,
 /// This window's ext_session_lock_surface_v1, if it is one
 /// (`openLockSurface`), and the output it covers.
 lock_surface: u32 = 0,
@@ -878,9 +885,10 @@ fn destroyToplevel(w: *Window) void {
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
     if (w.xdg_surface != 0) c.request(w.xdg_surface, op.xdg_surface_destroy, .{}) catch {};
     // After `closed` too: the protocol asks for it.
+    // Role objects before their wl_surface (defunct_role_object).
     if (w.layer_surface != 0) c.request(w.layer_surface, op.layer_surface_destroy, .{}) catch {};
-    if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
     if (w.lock_surface != 0) c.request(w.lock_surface, op.lock_surface_destroy, .{}) catch {};
+    if (w.surface != 0) c.request(w.surface, op.surface_destroy, .{}) catch {};
     w.layer_surface = 0;
     w.lock_surface = 0;
     w.lock_output = 0;
@@ -956,7 +964,8 @@ pub fn canLock(w: *const Window) bool {
 /// Where the session lock is: asked, `locked` once the compositor says
 /// so, `none` again after `unlock` or when it ended it (`finished`).
 pub fn lockState(w: *const Window) WindowFrame.LockState {
-    return w.root().lock_state;
+    const first = w.root();
+    return if (first.lock_withdrawn) .none else first.lock_state;
 }
 
 /// Asks the compositor to lock the session (#808): the app then shows a
@@ -967,7 +976,10 @@ pub fn lockState(w: *const Window) WindowFrame.LockState {
 pub fn lock(self: *Window) (Error || error{Unsupported})!void {
     const w = self.root();
     if (w.lock_manager == 0) return error.Unsupported;
-    if (w.session_lock != 0) return;
+    if (w.session_lock != 0) {
+        w.lock_withdrawn = false; // asked again before the answer: kept
+        return;
+    }
     const c = w.link();
     const id = try c.newObject(.ext_session_lock_v1);
     try c.request(w.lock_manager, op.lock_manager_lock, .{id});
@@ -980,13 +992,20 @@ pub fn lock(self: *Window) (Error || error{Unsupported})!void {
 pub fn unlock(self: *Window) Error!void {
     const w = self.root();
     if (w.session_lock == 0) return;
-    try w.link().request(w.session_lock, if (w.lock_state == .locked) op.lock_unlock_and_destroy else op.lock_destroy, .{});
+    if (w.lock_state != .locked) {
+        w.lock_withdrawn = true;
+        for (w.others.items) |o| if (o.lock_surface != 0) o.endSurface();
+        return;
+    }
+    try w.link().request(w.session_lock, op.lock_unlock_and_destroy, .{});
+    w.unlock_unsynced = true;
     w.endLock();
 }
 
 /// The lock object gone: its surfaces end.
 fn endLock(w: *Window) void {
     w.session_lock = 0;
+    w.lock_withdrawn = false;
     w.lock_state = .none;
     for (w.others.items) |o| if (o.lock_surface != 0) o.endSurface();
 }
@@ -999,12 +1018,12 @@ fn endSurface(w: *Window) void {
 }
 
 /// Makes the lock surface of the next output that has none while a lock
-/// is asked or held, as the protocol asks of a locking client; returns
-/// once configured at that output's size. Null when every output has
-/// one, or no lock. Its input comes through the first window's seat.
+/// is asked or held, as the protocol asks of a locking client; it draws
+/// once its configure comes (at that output's size). Null when every
+/// output has one, or no lock. Its input comes through the first window's seat.
 pub fn openLockSurface(self: *Window) Error!?*Window {
     const w = self.root();
-    if (w.session_lock == 0) return null;
+    if (w.session_lock == 0 or w.lock_withdrawn) return null;
     const out = for (w.outputs.slice()) |o| {
         if (o.id != 0 and !w.hasLockSurface(o.id)) break o.id;
     } else return null;
@@ -1016,13 +1035,7 @@ pub fn openLockSurface(self: *Window) Error!?*Window {
     o.lock_surface = try c.newObject(.ext_session_lock_surface_v1);
     o.lock_output = out;
     try c.request(w.session_lock, op.lock_get_lock_surface, .{ o.lock_surface, o.surface, out });
-    // Its configure comes at once; the lock ending meanwhile ends it.
-    while (!o.configured and !o.gone) try w.dispatch();
-    if (o.gone) {
-        o.close();
-        return null;
-    }
-    return o;
+    return o; // not waited for: its configure comes through `wait`
 }
 
 fn hasLockSurface(w: *const Window, out: u32) bool {
@@ -1164,6 +1177,10 @@ pub fn close(w: *Window) void {
     }
     w.others.deinit(w.keys.gpa);
     const c = w.link();
+    // An unlock just sent must reach the compositor before we hang up
+    // (ext-session-lock-v1's unlock_and_destroy): a sync answered says
+    // so. Bounded: a compositor that never answers doesn't hold us.
+    if (w.unlock_unsynced) w.syncBeforeExit();
     w.destroyPool();
     // Best effort: the compositor may already be gone.
     w.clipboard.deinit(c);
@@ -1426,6 +1443,7 @@ pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
 /// need one are dropped.
 pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
     const c = w.link();
+    if (w.lock_surface != 0) return; // not the app's to close: `unlock` ends it
     if (w.toplevel == 0 and r != .close) return; // a layer surface, or retired
     switch (r) {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
@@ -2629,6 +2647,21 @@ fn bind(w: *Window, g: Global, interface: []const u8, max_version: u32) Error!u3
     return id;
 }
 
+/// A sync and its answer, waiting `exit_sync_ms` at most, events read
+/// meanwhile dropped: the app is going.
+fn syncBeforeExit(w: *Window) void {
+    w.unlock_unsynced = false;
+    w.sync_callback = w.link().newObject(.wl_callback) catch return;
+    w.link().request(display_id, op.display_sync, .{w.sync_callback}) catch return;
+    var tries: usize = 0;
+    while (w.sync_callback != 0 and tries < exit_sync_ms / 10) : (tries += 1) {
+        _ = w.wait(10) catch return;
+        while (w.nextEvent()) |_| {}
+    }
+}
+
+const exit_sync_ms = 500;
+
 /// Sends wl_display.sync and handles events until its callback fires:
 /// everything the compositor sent before that is then processed.
 fn roundtrip(w: *Window, globals: *Globals) Error!void {
@@ -2691,6 +2724,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         };
     } else if (obj == w.session_lock and obj != 0 and opcode == op.lock_locked) {
         w.lock_state = .locked;
+        if (w.lock_withdrawn) try w.unlock();
     } else if (obj == w.session_lock and obj != 0 and opcode == op.lock_finished) {
         // Refused, or ended by the compositor: the lock object goes, by
         // the request its state allows.
@@ -6913,6 +6947,8 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     const a = (try w.openLockSurface()).?;
     const b = (try w.openLockSurface()).?;
     try testing.expectEqual(null, try w.openLockSurface()); // one an output
+    try testing.expect(!a.configured); // not waited for
+    try settle(&w);
     try testing.expect(a.lock_output != b.lock_output);
     try testing.expect(a.lock_output == f.output_id or a.lock_output == f.output2_id);
     try testing.expect(b.lock_output == f.output_id or b.lock_output == f.output2_id);
@@ -6934,15 +6970,37 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     try testing.expectEqual(.none, w.lockState());
     try testing.expect(a.gone and b.gone);
     try testing.expect(a.nextEvent().? == .close);
+    // The app can't close a lock surface itself.
+    try a.request(.close);
+    try testing.expectEqual(null, a.nextEvent());
     const surface_a = a.lock_surface;
+    const wl_surface_a = a.surface;
     a.close();
     b.close();
     try settle(&w);
     const at = f.find(0, f.lock_id, 2) orelse return error.TestExpectedUnlock;
-    try testing.expect((f.find(0, surface_a, 0) orelse return error.TestExpectedDestroy) > at); // destroyed after
+    const role_gone = f.find(0, surface_a, 0) orelse return error.TestExpectedDestroy;
+    try testing.expect(role_gone > at); // destroyed after
+    // The role object before its wl_surface (defunct_role_object).
+    try testing.expect((f.find(0, wl_surface_a, 0) orelse return error.TestExpectedDestroy) > role_gone);
     try testing.expectEqual(null, f.find(0, f.lock_id, 0)); // never destroy once locked
     w.close();
     f.join();
+}
+
+test "#808: quitting right after unlocking syncs first, so the unlock reaches the compositor" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    try settle(&w);
+    try w.unlock();
+    const at = f.log_len;
+    w.close();
+    f.join();
+    const unlocked = f.find(0, f.lock_id, 2) orelse return error.TestExpectedUnlock;
+    try testing.expect((f.find(@max(at, unlocked), 1, 0) orelse return error.TestExpectedSync) > unlocked);
 }
 
 test "#808: refused (finished at once): destroyed, not unlocked; asked again after, it locks" {
@@ -6958,6 +7016,16 @@ test "#808: refused (finished at once): destroyed, not unlocked; asked again aft
     try testing.expect(f.find(0, first, 0) != null); // destroy
     try testing.expectEqual(null, f.find(0, first, 2));
     try testing.expectEqual(null, try w.openLockSurface());
+    // Withdrawn before the refusal was read: destroyed once, as finished
+    // asks; never unlocked.
+    try w.lock();
+    const second = w.session_lock;
+    try w.unlock();
+    try testing.expectEqual(.none, w.lockState());
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(1, countLogged(&f, second, 0));
+    try testing.expectEqual(0, countLogged(&f, second, 2));
     f.lock_refuse = false;
     try w.lock();
     try settle(&w);
@@ -6966,23 +7034,26 @@ test "#808: refused (finished at once): destroyed, not unlocked; asked again aft
     f.join();
 }
 
-test "#808: withdrawn before locked: destroy; finished once locked: unlock_and_destroy, surfaces end; an output gone ends its surface" {
+test "#808: withdrawn before locked: its locked answered with unlock_and_destroy, never destroy; finished once locked: unlock_and_destroy, surfaces end; an output gone ends its surface" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true, .output2 = true };
     defer f.closePool();
     try f.init();
     var w = try Window.open(testing.allocator, f.client, "main", null);
     try w.lock();
     const asked = w.session_lock;
-    try w.unlock(); // before its locked was read
+    try w.unlock(); // before its locked was read: it may be on its way
+    try testing.expectEqual(.none, w.lockState());
+    try testing.expectEqual(null, try w.openLockSurface());
     try settle(&w);
     try settle(&w);
-    try testing.expect(f.find(0, asked, 0) != null);
-    try testing.expectEqual(null, f.find(0, asked, 2));
-    try testing.expectEqual(.none, w.lockState()); // the late locked: on a dead object, ignored
+    try testing.expectEqual(null, f.find(0, asked, 0)); // invalid_destroy once locked was sent
+    try testing.expect(f.find(0, asked, 2) != null);
+    try testing.expectEqual(.none, w.lockState());
     try w.lock();
     try settle(&w);
     const a = (try w.openLockSurface()).?;
     const b = (try w.openLockSurface()).?;
+    try settle(&w);
     // The output under one goes: that surface ends, the other stays.
     const gone_one = if (a.lock_output == f.output2_id) a else b;
     const kept = if (gone_one == a) b else a;
@@ -6999,6 +7070,24 @@ test "#808: withdrawn before locked: destroy; finished once locked: unlock_and_d
     try testing.expect(kept.gone);
     a.close();
     b.close();
+    w.close();
+    f.join();
+}
+
+test "#808: withdrawn, then asked again before the answer: the lock is kept" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "main", null);
+    try w.lock();
+    try w.unlock();
+    try w.lock();
+    try testing.expectEqual(.locking, w.lockState());
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.locked, w.lockState());
+    try testing.expectEqual(0, countLogged(&f, f.lock_id, 2));
+    try testing.expectEqual(1, countLogged(&f, f.lock_manager_id, 1));
     w.close();
     f.join();
 }

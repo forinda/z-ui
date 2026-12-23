@@ -1895,6 +1895,7 @@ pub const Frame = struct {
     /// its connection for the others (#563); its owner tears it down,
     /// `Window.close`, once `run` returned.
     pub fn closeWindow(f: *Frame) void {
+        if (f.isLockSurface()) return; // `unlockSession` ends it
         f.close_window = true;
     }
 
@@ -3652,6 +3653,10 @@ fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
         ws.next += 1;
         x.* = .{ .id = id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) }, .lock = true };
         x.loop.window_frame = windowFrameOf(w);
+        // Named for screen readers (its AT-SPI frame).
+        // ponytail: appended after the app's windows, so past
+        // `Bridge.max_windows` open a lock surface isn't exported.
+        x.state.title.appendSlice(ws.gpa, "Lock Screen") catch {};
         ws.open.appendAssumeCapacity(x);
     }
     return ws.lock_state != was;
@@ -3845,6 +3850,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
     // Every event gets a frame for now (resize included); widgets
     // will say whether an event changed anything once they exist.
     var closing = false;
+    // A lock surface closes only when the compositor or the lock ends
+    // it (`gone`), never by the app's or a close button's asking.
+    const lock_window = if (ui.windows.find(ui.building)) |x| x.lock else false;
     // A modal dialog of this window is open: its input goes nowhere (the
     // compositor may send it: xdg-dialog-v1 leaves that to clients).
     const blocked = ui.windows.modalOver(ui.building);
@@ -3854,6 +3862,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             if (e == .touch) ui.touches.cancel(&ui.pending); // no fling under a modal
             continue;
         }
+        if (e == .close and lock_window and !window.gone) continue;
         ui.addEvent(e);
         loop.touch();
         if (e == .close) closing = true;
@@ -9028,6 +9037,10 @@ const LockApp = struct {
     fn build(app: *LockApp, f: *Frame) anyerror!void {
         if (f.isLockSurface()) {
             app.lock_frames += 1;
+            if (app.close_tried) {
+                f.closeWindow(); // refused: not the app's to close
+                f.window_request = .close;
+            }
             for (app.lock_ids[0..app.lock_len]) |x| if (x == f.window_id) return;
             app.lock_ids[app.lock_len] = f.window_id;
             app.lock_len += 1;
@@ -9060,8 +9073,11 @@ test "#808: a frame locks the session: a lock surface an output, built by the ap
     try testing.expectEqual(8, first.width);
     // The app trying to close one: it stays.
     app.close_tried = true;
+    const built = app.lock_frames;
+    first.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 1, .y = 1 } }); // a frame of its own
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expect(app.lock_frames > built);
     try testing.expect(ui.windows.isOpen(app.lock_ids[0]));
     app.close_tried = false;
     app.ask = false;
