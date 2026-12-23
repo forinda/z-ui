@@ -1089,10 +1089,11 @@ test "#804: review: closed while its handshake's answer is being taken: no open 
 
 test "#804: review: a protocol failure while the writer is blocked wakes the loop" {
     if (builtin.single_threaded) return error.SkipZigTest;
-    var h: Harness = try .init();
-    defer h.deinit();
+    // The waker outlives the harness: its cleanup joins the tasks that wake it.
     var waker: Waker = .init();
     defer waker.deinit();
+    var h: Harness = try .init();
+    defer h.deinit();
     h.net.waker = &waker;
     var ub: [64]u8 = undefined;
     const id = try open(&h.net, .{ .url = h.url(&ub, "/"), .max_message = 1 << 16, .max_unread = 1 << 16 }, 0);
