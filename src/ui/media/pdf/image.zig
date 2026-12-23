@@ -79,9 +79,10 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     // A PNG predictor adds a tag byte to each row. A scan's coded data
     // can be bigger than its samples, never past a byte a pixel and a
     // line's EOL and padding (fax's worst, single-pixel runs, is under
-    // 5 bits a pixel), plus `scan_slack`.
-    const limit: usize = if (try endsInScan(file, s))
-        @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h + 4 * @as(u64, h) + scan_slack))
+    // 5 bits a pixel), plus `scan_slack`; JBIG2's segment headers too
+    // (`jbig2_slack`).
+    const limit: usize = if (try scanOf(file, s)) |name|
+        @intCast(@min(@as(u64, file.page_left), @as(u64, w) * h + 4 * @as(u64, h) + scan_slack + @as(u64, if (std.mem.eql(u8, name, "JBIG2Decode")) jbig2_slack else 0)))
     else
         @intCast((row + 1) * h + 64);
     const decoded = file.decode(a, s, limit) catch |e| switch (e) {
@@ -154,15 +155,18 @@ fn decodeAs(file: *File, a: std.mem.Allocator, s: syntax.Stream, resources: ?Dic
     return .{ .width = w, .height = h, .pixels = pixels };
 }
 
-/// Whether `s`'s last filter is a scan's (CCITTFaxDecode, JBIG2Decode).
-fn endsInScan(file: *File, s: syntax.Stream) File.Error!bool {
-    const names = if (s.dict.get("Filter")) |x| try file.resolve(x) else return false;
+/// `s`'s last filter's name when it's a scan's (CCITTFaxDecode,
+/// JBIG2Decode).
+fn scanOf(file: *File, s: syntax.Stream) File.Error!?[]const u8 {
+    const names = if (s.dict.get("Filter")) |x| try file.resolve(x) else return null;
     const last = switch (names) {
         .name => names,
-        .array => |arr| if (arr.len == 0) return false else try file.resolve(arr[arr.len - 1]),
-        else => return false,
+        .array => |arr| if (arr.len == 0) return null else try file.resolve(arr[arr.len - 1]),
+        else => return null,
     };
-    return last == .name and isScan(filters.canonical(last.name));
+    if (last != .name) return null;
+    const name = filters.canonical(last.name);
+    return if (isScan(name)) name else null;
 }
 
 fn isScan(name: []const u8) bool {
@@ -583,8 +587,29 @@ test "JBIG2 images: the page from the globals, the region from the image; symbol
     try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode", t.out.items)}, red));
 }
 
+test "#920 review: a JBIG2 image of many small regions isn't refused for its segments' headers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(16, 16, 0);
+    for (0..200) |i| try s.region(.{ .rows = &.{"#"}, .x = @intCast(i % 16), .y = @intCast(i / 16), .mmr = true });
+    try testing.expect(s.out.items.len > 16 * 16 + 4 * 16 + scan_slack);
+    const img = (try testImage(&arena, &.{try imageStream(a, "/Width 16 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode", s.out.items)}, red)).?;
+    try testing.expectEqual(0xff000000, img.pixels[0]);
+    try testing.expectEqual(0xffffffff, img.pixels[255]);
+}
+
 /// Bytes a scan's coded data may have past a byte a pixel (`decode`).
 const scan_slack = 4096;
+
+/// What JBIG2's segments may add to their coded data: a header, region
+/// information and flags (about 30 bytes), with room, for each region
+/// the decoder reads.
+// ponytail: other segments (end of stripe, page information) and long
+// referred-to lists share it; a byte count per segment kind if real
+// files pass it.
+const jbig2_slack = jbig2.max_regions * 64;
 
 test "a scan under another filter may inflate past its samples' size: coded data can be bigger" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
