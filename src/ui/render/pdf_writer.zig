@@ -47,6 +47,7 @@ const Color = @import("color.zig").Color;
 const Bitmap = @import("Bitmap.zig");
 const Rasterizer = @import("Rasterizer.zig");
 const software = @import("software.zig");
+const damage = @import("damage.zig");
 const GlyphCache = @import("../font/GlyphCache.zig");
 const Font = @import("../font/Font.zig");
 
@@ -653,8 +654,10 @@ const Doc = struct {
             break :ok v;
         };
         if (!ok) {
-            const s = if (std.math.isFinite(g.size)) @abs(g.size) else 0;
-            return d.raster(cmds[i .. i + 1], .{ .x = g.x - s, .y = g.y - 1.5 * s, .w = 3 * s + 2, .h = 2.5 * s + 2 });
+            // Where its outline reaches, synthetic styles too, as the
+            // renderer damages it.
+            const r = damage.bounds(cmds[i], fonts) orelse return;
+            return d.raster(cmds[i .. i + 1], .{ .x = @floatFromInt(r.x0), .y = @floatFromInt(r.y0), .w = @floatFromInt(r.x1 - r.x0), .h = @floatFromInt(r.y1 - r.y0) });
         }
         const e = try d.fonts.getOrPut(d.a, g.font);
         if (!e.found_existing) e.value_ptr.* = .{ .type0 = try d.reserve() };
@@ -1351,6 +1354,22 @@ fn writeGlyphs(glyphs: *GlyphCache, font: u16, ids: []const u16) ![]u8 {
     var d = try pdf.Document.open(testing.allocator, out.written(), .{});
     d.deinit();
     return out.toOwnedSlice();
+}
+
+test "#920 review: a glyph drawn as an image is drawn whole, however far its ink reaches from its pen" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    // COLR makes it no font to embed; glyph 3's square moved 3 em right.
+    const colr = try @import("../font/test_font.zig").colrTable(testing.allocator, &.{.{ .glyph = 7, .layers = &.{.{ .glyph = 1, .palette = 0 }} }});
+    defer testing.allocator.free(colr);
+    var t: TestFont = .{ .extra = &.{.{ .tag = "COLR", .data = colr }} };
+    defer t.deinit();
+    const bytes = try t.build(false);
+    const at = std.mem.indexOf(u8, bytes, &.{ 0, 0x23, 0, 1, 0, 100, 0, 50 }).?;
+    std.mem.writeInt(i16, bytes[at + 4 ..][0..2], 3000, .big);
+    for ([_]i16{ 0, 0, 3100, 150 }, 0..) |v, k| std.mem.writeInt(i16, bytes[at - 8 + 2 * k ..][0..2], v, .big); // its box, as a real font's says
+    const f = try glyphs.addFont(try Font.parse(bytes));
+    try expectRoundTrip(&.{.{ .glyph = .{ .font = f, .id = 3, .size = 20, .x = 10, .y = 50, .color = .hex(0) } }}, 100, 100, &glyphs, 24, 0);
 }
 
 test "a font with glyf and a CFF table but no loca is not taken for TrueType" {
