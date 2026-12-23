@@ -191,11 +191,16 @@ fn scan(file: *File, a: std.mem.Allocator, img: filters.Filter, data: []const u8
         var globals: []const u8 = "";
         if (p.get("JBIG2Globals")) |g| switch (try file.resolve(g)) {
             // A globals stream with an image filter of its own is
-            // nonsense: its bytes are read as they are.
-            .stream => |gs| globals = (file.decode(a, gs, @min(file.page_left, jbig2.max_globals)) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            }).data,
+            // nonsense: its bytes are read as they are, held to the
+            // same size (`decode` doesn't hold what it leaves coded).
+            .stream => |gs| {
+                const max = @min(file.page_left, jbig2.max_globals);
+                globals = (file.decode(a, gs, max) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                }).data;
+                if (globals.len > max) return null;
+            },
             else => {},
         };
         break :blk jbig2.decode(a, globals, data, w, h, &file.page_left);
@@ -656,6 +661,26 @@ test "JBIG2 globals are held to a small fixed size, whatever the page's budget" 
         const img = try testImage(&arena, &.{
             try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 3 0 R >>", s.out.items),
             try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ g.out.items.len, g.out.items }),
+        }, red);
+        try testing.expectEqual(size == jbig2.max_globals, img != null);
+    }
+}
+
+test "#920 review: JBIG2 globals behind an image filter of their own are held to the same size" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.region(.{ .rows = &.{ "#.#", ".#." } });
+    for ([_]usize{ jbig2.max_globals, jbig2.max_globals + 1 }) |size| {
+        var g: test_jbig2.Stream = .{ .gpa = a };
+        try g.page(3, 2, 0);
+        const pad = try a.alloc(u8, size - g.out.items.len - 11);
+        @memset(pad, 0);
+        try g.segment(62, pad, null);
+        const img = try testImage(&arena, &.{
+            try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 3 0 R >>", s.out.items),
+            try std.fmt.allocPrint(a, "<< /Length {d} /Filter /DCTDecode >>\nstream\n{s}\nendstream", .{ g.out.items.len, g.out.items }),
         }, red);
         try testing.expectEqual(size == jbig2.max_globals, img != null);
     }
