@@ -254,14 +254,15 @@ pub fn infoBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const msg_w = g.messageWidth(rect.w);
     const msg_h = @ceil(msg.height(msg.ctx, msg_w));
     // Cut to the bar (`max_height`): from its top, drawn and taking
-    // input no further.
+    // input no further; links wholly below no Tab stops (the label's
+    // rect the part shown).
     const cut = msg_h > row_h;
     const row: Rect = .{ .x = msg_x, .y = row_y, .w = msg_w, .h = @max(0, row_h) };
     if (cut) {
         try f.draw(.{ .push_clip = row });
         try f.pushInputClip(row);
     }
-    const r = try rich_label.richLabel(f, label_src, .{ .x = msg_x, .y = if (cut) row_y else @round(row_y + (row_h - msg_h) / 2), .w = msg_w, .h = msg_h }, message, opts.spans, .{ .inert = !live or closed });
+    const r = try rich_label.richLabel(f, label_src, .{ .x = msg_x, .y = if (cut) row_y else @round(row_y + (row_h - msg_h) / 2), .w = msg_w, .h = if (cut) row.h else msg_h }, message, opts.spans, .{ .inert = !live or closed });
     if (cut) {
         f.popInputClip();
         try f.draw(.pop_clip);
@@ -721,6 +722,24 @@ test "#425: out of memory building a bar as it slides comes back as an error, le
             }
         }
     }.run, .{});
+}
+
+test "#920 review: a link cut off with the rest of a capped message is no Tab stop" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.t.deinit();
+    s.opts.actions = &.{};
+    s.opts.closable = false;
+    s.opts.max_height = 40;
+    s.message = "A long error, line after line, that goes on and on and on past the bar's room for it, and then further still, and further, until at last there is a link to the log.";
+    const start: u32 = @intCast(std.mem.indexOf(u8, s.message, "the log").?);
+    s.opts.spans = &.{.{ .start = start, .end = start + 7, .link = "log" }};
+    try s.settle();
+    for (0..4) |_| {
+        t_ui.key(&s.t.ui, .tab);
+        try s.frame();
+        try testing.expect(!s.node(.link, "the log").?.state.focused);
+    }
 }
 
 test "golden: info bars of each severity, dark and light, and high contrast" {
