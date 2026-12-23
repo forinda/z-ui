@@ -1367,6 +1367,14 @@ fn sandboxed() bool {
     return linux.errno(linux.access("/.flatpak-info", linux.F_OK)) == .SUCCESS;
 }
 
+/// Milliseconds until an unanswered global shortcuts call is due to be
+/// logged (`GlobalShortcuts.checkAnswer`), for the loop's wait; null
+/// when none waits.
+pub fn shortcutsWaitMs(d: *const Desktop) ?i32 {
+    const at = d.shortcuts.answerDeadline() orelse return null;
+    return @intCast(std.math.clamp(at - nowMs(), 0, std.math.maxInt(i32)));
+}
+
 fn nowMs() i64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC, &ts);

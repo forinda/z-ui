@@ -42,6 +42,9 @@ phase: Phase = .off,
 /// (`checkAnswer`).
 asked_ms: i64 = 0,
 silence_logged: bool = false,
+/// The portal closed our session: a frame should bind the list again.
+/// Set by `take`, cleared by `Ui.run`.
+news: bool = false,
 /// Presses heard, oldest first, for the next frame
 /// (`Frame.global_shortcuts` takes them); at most `max_events`.
 activated: std.ArrayList(Pressed) = .empty,
@@ -283,6 +286,7 @@ pub fn take(g: *GlobalShortcuts, conn: *Connection, m: wire.Message) Connection.
                 g.session.len = 0;
                 g.phase = .off;
                 g.has_list = false;
+                g.news = true;
                 return true;
             }
             if (!std.mem.eql(u8, f.path orelse "", object_path) or !std.mem.eql(u8, f.interface orelse "", iface)) return false;
@@ -425,6 +429,13 @@ pub fn checkAnswer(g: *GlobalShortcuts, now_ms: i64) void {
     if (now_ms - g.asked_ms < answer_ms) return;
     g.silence_logged = true;
     log.info("global shortcuts: the portal hasn't answered {t} in {d} s", .{ g.phase, answer_ms / 1000 });
+}
+
+/// When `checkAnswer` will log the call waiting, on its clock; null when
+/// none waits or it was logged.
+pub fn answerDeadline(g: *const GlobalShortcuts) ?i64 {
+    if (g.silence_logged or (g.phase != .creating and g.phase != .binding)) return null;
+    return g.asked_ms + answer_ms;
 }
 
 fn monotonicMs() i64 {
@@ -870,11 +881,13 @@ test "#922 review: a list changed while CreateSession is on its way closes that 
     var held: [128]u8 = undefined;
     @memcpy(held[0..handle.len], handle);
     const first = held[0..handle.len];
-    // Not answered: logged once, after answer_ms.
+    // Not answered: logged once, after answer_ms; the loop's wait knows when.
+    try testing.expectEqual(p.g.asked_ms + answer_ms, p.g.answerDeadline().?);
     p.g.checkAnswer(p.g.asked_ms + answer_ms - 1);
     try testing.expect(!p.g.silence_logged);
     p.g.checkAnswer(p.g.asked_ms + answer_ms);
     try testing.expect(p.g.silence_logged);
+    try testing.expectEqual(null, p.g.answerDeadline());
     try p.g.set(&p.conn, quit_and_find[0..1]);
     if (p.conn.wantsWrite()) try p.conn.flush();
     var close = try p.takeCall("Close");
@@ -984,9 +997,11 @@ test "#809 review: the portal closing our session unbinds; the same list asks ag
     try p.sendFrom(.{ .kind = .signal, .serial = 0, .fields = .{ .path = "/elsewhere", .interface = "org.freedesktop.portal.Session", .member = "Closed", .sender = portal_name, .signature = "a{sv}" } }, "\x00\x00\x00\x00\x00\x00\x00\x00");
     try p.pump();
     try testing.expectEqual(.bound, p.g.phase);
+    try testing.expect(!p.g.news);
     try p.sendFrom(.{ .kind = .signal, .serial = 0, .fields = .{ .path = session_path, .interface = "org.freedesktop.portal.Session", .member = "Closed", .sender = portal_name, .signature = "a{sv}" } }, "\x00\x00\x00\x00\x00\x00\x00\x00");
     try p.pump();
     try testing.expectEqual(.off, p.g.phase);
+    try testing.expect(p.g.news); // a frame binds it again
     try p.activate(portal_name, "Activated", session_path, "app.quit");
     try p.pump();
     try testing.expectEqual(0, p.g.activated.items.len);

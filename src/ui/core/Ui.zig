@@ -3361,6 +3361,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 d.pick_color_news = false;
                 ui.hearLoop(&main).touch();
             }
+            // The portal closed our shortcuts' session: a frame binds
+            // the list again (`syncShortcuts`).
+            if (d.shortcuts.news) {
+                d.shortcuts.news = false;
+                ui.hearLoop(&main).touch();
+            }
             if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
         // The zone changed (the system's followed, or the app read it
@@ -3525,8 +3531,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // Calls the bus hasn't taken yet: try again soon.
             // ponytail: a retry every `retry_ms` while the bus is slow,
             // not POLLOUT on its fd; watch that if it ever shows.
-            if (builtin.os.tag == .linux) if (ui.desktop) |*d| if (d.wantsWrite()) {
-                timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+                if (d.wantsWrite()) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+                // A shortcuts call the portal hasn't answered: logged once due.
+                if (d.shortcutsWaitMs()) |left| timeout = @min(timeout orelse left, left);
             };
             if (builtin.os.tag == .linux and ui.zone_follows) {
                 if (ui.timedate) |*t| if (t.wantsWrite()) {
@@ -3945,6 +3953,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // compositor's (GNOME's "not responding") is the way out.
         const size = window.reported_size;
         const f = try ui.buildFrame(window, loop.focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
+        if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, f.foreign_activate);
         if (f.close_window or !ui.confirm_close or ended) return true;
     }
     if (loop.dirty and window.canDraw()) {
@@ -3991,9 +4000,9 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         }
         // This frame is shown: its edits (carried ones too) go with it.
         ui.dropEdits(ui.building);
+        if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, held_activate);
         if (quit) return true;
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
-        if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, held_activate);
         try window.setCursor(f.cursor);
         if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
             try window.setTitle(t);
@@ -4073,6 +4082,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // own route anew next turn, not against the frame this split
         // began with (#534).
         ui.input.split = false;
+        if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, f.foreign_activate);
         if (f.close_window) return true;
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
@@ -7054,6 +7064,25 @@ test "#810: review: asked only by the frame that took input (built again without
     var app: App = .{};
     win.advance(1000);
     win.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(1, win.foreign_watched);
+}
+
+test "#810: review: a closing frame asking for other apps' windows starts the list" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.setForeign(&.{});
+    const App = struct {
+        fn build(_: *@This(), f: *Frame) !void {
+            if (f.close_requested) _ = f.foreignWindows();
+        }
+    };
+    var app: App = .{};
+    win.advance(1000);
+    win.inject(.close);
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqual(1, win.foreign_watched);
 }
