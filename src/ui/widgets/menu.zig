@@ -73,6 +73,10 @@ pub const Options = struct {
     /// `&` mnemonic) for a menu bar; the Menu key and Shift+F10 for a
     /// context menu. Off when the app binds those keys itself.
     keys: bool = true,
+    /// F10 opens the menu bar (when `keys`). Off when the app binds F10
+    /// itself (a debugger's Step Over): Alt alone and Alt+letter still
+    /// reach the bar. A context menu's Shift+F10 is `keys`'s alone.
+    f10: bool = true,
 };
 
 const MenuState = struct {
@@ -637,7 +641,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             const m = k.mods;
             if (m.ctrl or m.super) continue;
             if (k.sym == .f10 and !m.alt and !m.shift) {
-                if (!k.repeat) toggle(f, st, tids, n);
+                if (opts.f10 and !k.repeat) toggle(f, st, tids, n);
                 continue;
             }
             const on_title = if (st.keyed) |at| st.open == null and n < f.targets.len and f.targets[n] == tids[at] else false;
@@ -1575,10 +1579,11 @@ test "a menu bar: closing a menu by its title while its submenu has the keys giv
 
 const KeyBar = struct {
     var keys_on: bool = true;
+    var f10_on: bool = true;
     var menus_: []const Menu = &bar_menus;
     fn build(f: *Ui.Frame, txt: *std.ArrayList(u8)) !?Choice {
         _ = try fieldAt(f, txt);
-        const r = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, menus_, .{ .keys = keys_on });
+        const r = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, menus_, .{ .keys = keys_on, .f10 = f10_on });
         try f.end();
         return r;
     }
@@ -1756,6 +1761,48 @@ test "Options.keys off: F10 and Alt are the app's" {
     var f = try t.frame(400, 300, 1);
     _ = try KeyBar.build(&f, &text);
     try testing.expectEqual(field, f.input.?.focused);
+}
+
+test "#934: Options.f10 off: F10 is the app's, Alt alone and Alt+letter still reach the bar" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.f10_on = false;
+    defer KeyBar.f10_on = true;
+    KeyBar.menus_ = &mnemonic_menus;
+    defer KeyBar.menus_ = &bar_menus;
+    const field = try keyBarStart(&t, &text);
+    // F10: the bar doesn't take the keyboard; the app's events still have it.
+    t_ui.key(&t.ui, .f10);
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    var saw_f10 = false;
+    for (f.events) |e| if (e == .key and e.key.sym == .f10 and e.key.pressed) {
+        saw_f10 = true;
+    };
+    try testing.expect(saw_f10);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expectEqual(field, f.input.?.focused);
+    try testing.expect(!keyFocused(&f, "File"));
+    // Alt alone still goes to the bar...
+    t_ui.key(&t.ui, .alt_left);
+    release(&t, .alt_left);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(keyFocused(&f, "File"));
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    // ...and Alt+E opens Edit.
+    t_ui.keyWith(&t.ui, .e, .{ .alt = true });
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(node(&f, .menu, "Edit") != null);
 }
 
 test "the Menu key or Shift+F10 opens a context menu at the focused widget in its area, at its first item" {
