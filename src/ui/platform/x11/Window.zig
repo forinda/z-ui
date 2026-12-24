@@ -507,8 +507,9 @@ dropped_at: usize = 0,
 pub const Error = Connection.Error || error{SystemResources};
 
 /// What opening one fails with beyond `Error`: no `$DISPLAY`
-/// (`NoDisplay`), one zui can't read (`InvalidDisplay`) or on another
-/// machine (`RemoteDisplay`, #928), nothing at its socket
+/// (`NoDisplay`), one zui can't read (`InvalidDisplay`) or whose host
+/// is a name zui doesn't look up (`RemoteDisplay`; addresses and
+/// `localhost` go over TCP, #928), nothing at its socket or port
 /// (`ConnectionRefused`), one the app may not open (`AccessDenied`), the
 /// server saying no (`Refused`), a visual zui can't draw in
 /// (`Unsupported`).
@@ -593,22 +594,30 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, dir: []const u8) OpenError!Window {
     const text = env.get("DISPLAY") orelse return error.NoDisplay;
     if (text.len == 0) return error.NoDisplay;
-    const d = try Connection.parseDisplay(text);
+    const d = Connection.parseDisplay(text) catch |e| {
+        if (e == error.RemoteDisplay) log.info("$DISPLAY names its host, which zui doesn't look up: give its address (127.0.0.1:10) or localhost", .{});
+        return e;
+    };
     const deadline = Connection.now() + Connection.setup_timeout_ms;
-    const fd = try Connection.connectIn(dir, d.number, deadline);
+    // #928: a host is TCP's; the cookie is filed under the address that
+    // answered.
+    const tcp: ?Connection.Tcp = if (d.host == .unix) null else try Connection.connectTcp(d.host, d.number, deadline);
+    const fd = if (tcp) |t| t.fd else try Connection.connectIn(dir, d.number, deadline);
     var host: linux.utsname = undefined;
     const named = linux.errno(linux.uname(&host)) == .SUCCESS;
     var path_buf: [4096]u8 = undefined;
     var cookie: ?auth.Cookie = null;
     defer if (cookie) |*k| std.crypto.secureZero(u8, &k.buf);
     if (auth.path(&path_buf, env.get("XAUTHORITY"), env.get("HOME"))) |file| {
-        cookie = auth.load(gpa, file, if (named) std.mem.sliceTo(&host.nodename, 0) else "", d.numberText()) catch |e| {
+        const address = Connection.authAddress(if (tcp) |t| t.peer else .unix, if (named) std.mem.sliceTo(&host.nodename, 0) else "");
+        cookie = auth.load(gpa, file, address, d.numberText()) catch |e| {
             _ = linux.close(fd);
             return e;
         };
     }
     const left: u32 = @intCast(std.math.clamp(deadline - Connection.now(), 1, Connection.setup_timeout_ms));
-    const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
+    var conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
+    if (tcp != null) conn.transport = .tcp;
     var w = try open(gpa, conn, title);
     errdefer w.close();
     try w.setCursorEnv(.{
@@ -671,7 +680,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.atoms = try atom_names.intern(w.conn, deadline);
     w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, .{ w.atoms.zui_clipboard, w.atoms.zui_clipboard_2 });
     w.primary = .init(gpa, .primary, p.primary, .{ w.atoms.zui_primary, w.atoms.zui_primary_2 });
-    w.shm = try present_.Shm.query(w.conn, exts[0], deadline);
+    // #928: no fds cross TCP, so no shared memory: strips.
+    w.shm = if (w.conn.transport == .tcp) noShm() else try present_.Shm.query(w.conn, exts[0], deadline);
     try w.versions(exts[1..6].*, deadline);
     // The window manager, what it supports and the resources: asked at
     // once, then each answer taken.
@@ -712,6 +722,11 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.flushLeave();
     w.pushSize();
     return w;
+}
+
+fn noShm() ?present_.Shm {
+    log.info("the X server is over TCP: no MIT-SHM (shared memory doesn't cross the network), frames go in PutImage strips", .{});
+    return null;
 }
 
 /// Bytes `createWindow` sends at most (its title twice).
@@ -4528,6 +4543,144 @@ test "x11: openFromEnv reaches the server in its socket dir with the host's cook
     try testing.expectEqualStrings("0123456789abcdef", f.cookie());
     try testing.expectEqualStrings("UTC", w.zoneEnv().?.get("TZ").?);
     try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
+}
+
+/// An Xauthority entry (test-only).
+const XauthEntry = struct { family: u16, address: []const u8, number: []const u8, data: []const u8 };
+
+/// An Xauthority file of `entries` in `tmp`, its path in `buf`
+/// (test-only).
+fn writeXauth(tmp: *testing.TmpDir, entries: []const XauthEntry, buf: []u8) ![]const u8 {
+    var xa: std.ArrayList(u8) = .empty;
+    defer xa.deinit(testing.allocator);
+    for (entries) |e| {
+        try xa.appendSlice(testing.allocator, &.{ @intCast(e.family >> 8), @truncate(e.family) });
+        for ([_][]const u8{ e.address, e.number, auth.name, e.data }) |part| {
+            try xa.appendSlice(testing.allocator, &.{ @intCast(part.len >> 8), @truncate(part.len) });
+            try xa.appendSlice(testing.allocator, part);
+        }
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "xauth", .data = xa.items });
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/xauth", .{tmp.sub_path});
+}
+
+/// This host's name (test-only).
+fn hostName(buf: *linux.utsname) []const u8 {
+    _ = linux.uname(buf);
+    return std.mem.sliceTo(&buf.nodename, 0);
+}
+
+/// Opens a window from `$DISPLAY` = `host`:`f.port - 6000` with the
+/// Xauthority file at `xauth`, settled (test-only).
+fn openTcp(f: *Fake, host: []const u8, xauth: []const u8, gpa: std.mem.Allocator) !Window {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var buf: [80]u8 = undefined;
+    try env.put("DISPLAY", try std.fmt.bufPrint(&buf, "{s}:{d}", .{ host, f.port - Connection.tcp_port }));
+    try env.put("XAUTHORITY", xauth);
+    return openFromEnvIn(gpa, &env, "t", "/nonexistent");
+}
+
+test "x11: a display over TCP (#928): 127.0.0.1's cookie is this host's, no MIT-SHM asked, frames in strips, no fds" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 1 } });
+    defer f.stop();
+    var uts: linux.utsname = undefined;
+    var num: [8]u8 = undefined;
+    const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+    var path_buf: [128]u8 = undefined;
+    // xcb's rule: loopback is this host's FamilyLocal entry, not an
+    // Internet one for 127.0.0.1.
+    const xauth = try writeXauth(&tmp, &.{
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 1 }, .number = n, .data = "internet-loopbak" },
+        .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "0123456789abcdef" },
+    }, &path_buf);
+    var w = try openTcp(f, "127.0.0.1", xauth, testing.allocator);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(Connection.Transport.tcp, w.conn.transport);
+    try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    try testing.expectEqual(null, w.shm);
+    try testing.expectEqual(0, f.count(test_server.shm_major, null));
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.count(72, null) > 0);
+    try testing.expectEqual(0, f.fdsReceived());
+}
+
+test "x11: over TCP to 127.0.0.2 the FamilyInternet entry is the cookie, this host's passed over" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 2 } });
+    defer f.stop();
+    var uts: linux.utsname = undefined;
+    var num: [8]u8 = undefined;
+    const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+    var path_buf: [128]u8 = undefined;
+    const xauth = try writeXauth(&tmp, &.{
+        .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "local-decoy-0000" },
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 3 }, .number = n, .data = "another-address0" },
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 2 }, .number = n, .data = "fedcba9876543210" },
+    }, &path_buf);
+    var w = try openTcp(f, "127.0.0.2", xauth, testing.allocator);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqualStrings("fedcba9876543210", f.cookie());
+}
+
+test "x11: over TCP to [::1], and localhost to ::1 when 127.0.0.1 refuses" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var v6: [16]u8 = @splat(0);
+    v6[15] = 1;
+    var uts: linux.utsname = undefined;
+    var path_buf: [128]u8 = undefined;
+    for ([_][]const u8{ "[::1]", "localhost" }) |host| {
+        const f = try Fake.startTcp(.{}, .{ .ip6 = v6 });
+        defer f.stop();
+        // The same port on 127.0.0.1 bound, not listening: refused.
+        const v4 = try test_server.tcpListener(.{ .ip4 = .{ 127, 0, 0, 1 } }, f.port, false);
+        defer _ = linux.close(v4);
+        var num: [8]u8 = undefined;
+        const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+        const xauth = try writeXauth(&tmp, &.{
+            .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "0123456789abcdef" },
+        }, &path_buf);
+        var w = try openTcp(f, host, xauth, testing.allocator);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try settle(&w);
+        try settle(&w);
+        try testing.expectEqual(Connection.Transport.tcp, w.conn.transport);
+        try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    }
+}
+
+test "x11: out of memory opening a display over TCP fails cleanly at every allocation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const xauth = try writeXauth(&tmp, &.{.{ .family = auth.family_wild, .address = "", .number = "", .data = "0123456789abcdef" }}, &path_buf);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 1 } });
+        defer f.stop();
+        var w = openTcp(f, "127.0.0.1", xauth, failing.allocator()) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        w.close();
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
 }
 
 /// A core KeyPress or KeyRelease for `w` (test-only).

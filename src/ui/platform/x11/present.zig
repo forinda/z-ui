@@ -12,7 +12,8 @@
 //! The frame's memory is a memfd mapped here whether or not the server
 //! shares it; MIT-SHM failing later (BadAccess on the attach, as for a
 //! server on another machine or in another container) leaves the same
-//! memory to be sent in strips.
+//! memory to be sent in strips. Over TCP (#928) MIT-SHM isn't asked at
+//! all (`Window.open`): its fd can't cross the network.
 //!
 //! Linux only.
 

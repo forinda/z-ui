@@ -23,11 +23,18 @@
 //! directory's permissions say who may make it, so the cookie only goes
 //! to the user's X server.
 //!
+//! #928: a display with a host (`127.0.0.1:10`, `[::1]:0`, ssh's
+//! `localhost:10.0`) is reached over TCP at port 6000 + n
+//! (`connectTcp`: nonblocking, to the same deadline; `localhost`
+//! 127.0.0.1, then ::1), the connection's `transport` then `tcp`: no
+//! fds cross it, so no MIT-SHM (`Window.open`).
+//!
 //! Linux only (raw syscalls via std.os.linux).
 
 const std = @import("std");
 const linux = std.os.linux;
 const wire = @import("wire.zig");
+const auth = @import("auth.zig");
 const log = std.log.scoped(.x11);
 
 const Connection = @This();
@@ -46,6 +53,9 @@ pub const default_out_limit = 1 << 20;
 
 fd: linux.fd_t,
 gpa: std.mem.Allocator,
+/// How the socket reaches the server (#928): set by the caller after
+/// `open`; over `tcp` no fds go with requests.
+transport: Transport = .unix,
 /// What the server said at setup.
 setup: wire.Setup,
 /// The last request's sequence number (0: none yet).
@@ -84,10 +94,24 @@ const OutFd = struct { at: usize, fd: linux.fd_t };
 /// (the server hasn't read `out_limit` bytes of requests).
 pub const Error = error{ Disconnected, Malformed, Unexpected, OutOfIds, OutOfMemory, TooLarge, Timeout, RequestFailed, Stalled };
 
-/// A display as `$DISPLAY` names it: `[unix]:number[.screen]`.
+/// Where a display is (#928): this machine's Unix socket, or a TCP
+/// address: `localhost` (127.0.0.1, then ::1), an IPv4 or IPv6
+/// address (network byte order).
+pub const Host = union(enum) { unix, localhost, ip4: [4]u8, ip6: [16]u8 };
+
+/// How a connection reaches its server.
+pub const Transport = enum { unix, tcp };
+
+/// Display n's TCP port is `tcp_port` + n.
+pub const tcp_port = 6000;
+/// The longest host read in `$DISPLAY`.
+pub const max_host = 64;
+
+/// A display as `$DISPLAY` names it: `[host]:number[.screen]`.
 pub const Display = struct {
     number: u32,
     screen: u32,
+    host: Host = .unix,
     /// The number as written (for Xauthority).
     text: [10]u8 = undefined,
     text_len: usize = 0,
@@ -97,23 +121,41 @@ pub const Display = struct {
     }
 };
 
-/// Reads `$DISPLAY`: `:0`, `:1.2`, `unix:0`. A host before the colon
-/// (`localhost:10`, `box:0`, ssh's forwarding) is `RemoteDisplay`;
-/// anything else not of that form `InvalidDisplay`.
-// ponytail: Unix sockets only; TCP displays (#928) and xcb's
-// `protocol/host:n` and macOS launchd paths aren't read.
+/// Reads `$DISPLAY`: `:0`, `:1.2`, `unix:0` (the Unix socket);
+/// `localhost:10.0`, `127.0.0.1:0`, `[::1]:0` (TCP, #928: the number
+/// at most 65535 - `tcp_port`). A host named otherwise (`box:0`) is
+/// `RemoteDisplay`: zui doesn't look names up; anything else not of
+/// that form (a host past `max_host`, brackets around no IPv6 address)
+/// `InvalidDisplay`.
+// ponytail: no name resolution (DNS, /etc/hosts) and no xcb
+// `protocol/host:n` or DECnet `host::n` forms; a resolver if remote
+// displays by name are ever wanted.
 pub fn parseDisplay(text: []const u8) error{ InvalidDisplay, RemoteDisplay }!Display {
     const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.InvalidDisplay;
-    const host = text[0..colon];
     const rest = text[colon + 1 ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.');
     const num = rest[0 .. dot orelse rest.len];
     var d: Display = .{ .number = digits(num) orelse return error.InvalidDisplay, .screen = 0 };
     if (dot) |i| d.screen = digits(rest[i + 1 ..]) orelse return error.InvalidDisplay;
-    if (host.len > 0 and !std.mem.eql(u8, host, "unix")) return error.RemoteDisplay;
+    d.host = try hostOf(text[0..colon]);
+    if (d.host != .unix and d.number > std.math.maxInt(u16) - tcp_port) return error.InvalidDisplay;
     @memcpy(d.text[0..num.len], num);
     d.text_len = num.len;
     return d;
+}
+
+fn hostOf(h: []const u8) error{ InvalidDisplay, RemoteDisplay }!Host {
+    if (h.len == 0 or std.mem.eql(u8, h, "unix")) return .unix;
+    if (h.len > max_host) return error.InvalidDisplay;
+    if (std.ascii.eqlIgnoreCase(h, "localhost")) return .localhost;
+    if (h[0] == '[') {
+        if (h.len < 2 or h[h.len - 1] != ']') return error.InvalidDisplay;
+        // A scope (`%eth0`) needs an interface lookup: refused.
+        const a = std.Io.net.Ip6Address.parse(h[1 .. h.len - 1], 0) catch return error.InvalidDisplay;
+        return .{ .ip6 = a.bytes };
+    }
+    const a = std.Io.net.Ip4Address.parse(h, 0) catch return error.RemoteDisplay;
+    return .{ .ip4 = a.bytes };
 }
 
 /// 1 to 9 decimal digits.
@@ -215,6 +257,121 @@ fn connectTo(addr: *const linux.sockaddr.un, len: u32, deadline: i64) ConnectErr
     }
 }
 
+/// A TCP connection to a display (`connectTcp`): its socket and the
+/// address that answered (`ip4` or `ip6`: the cookie's, `authAddress`).
+pub const Tcp = struct { fd: linux.fd_t, peer: Host };
+
+/// Connects over TCP to display `number` at `host` (not `unix`), port
+/// `tcp_port` + `number`: a nonblocking socket, its connect waited on
+/// until `deadline` (`Timeout`; a server whose queue stays full never
+/// answers), TCP_NODELAY set (requests are small and wait on replies).
+/// `localhost` tries 127.0.0.1, then ::1. `ConnectionRefused` when no
+/// address answers (refused, unreachable, no IPv6); `AccessDenied` when
+/// the system forbids it.
+// ponytail: no peer check over TCP (SO_PEERCRED says nothing there; a
+// loopback port's owner is in /proc/net/tcp if squatters on 6000 + n
+// ever matter): the cookie goes to whoever listens, as xcb's does.
+pub fn connectTcp(host: Host, number: u32, deadline: i64) ConnectError!Tcp {
+    if (number > std.math.maxInt(u16) - tcp_port) return error.ConnectionRefused;
+    const port: u16 = @intCast(tcp_port + number);
+    const loopback: [2]Host = .{ .{ .ip4 = .{ 127, 0, 0, 1 } }, .{ .ip6 = loopback6 } };
+    const one: [1]Host = .{host};
+    const tries: []const Host = switch (host) {
+        .unix => unreachable,
+        .localhost => &loopback,
+        .ip4, .ip6 => &one,
+    };
+    for (tries) |h| {
+        if (tcpTo(h, port, deadline)) |fd| return .{ .fd = fd, .peer = h } else |e| switch (e) {
+            error.ConnectionRefused => {},
+            else => |x| return x,
+        }
+    }
+    return error.ConnectionRefused;
+}
+
+/// ::1, and the prefix of an IPv4-mapped IPv6 address (::ffff:a.b.c.d).
+const loopback6: [16]u8 = @as([15]u8, @splat(0)) ++ [1]u8{1};
+const v4_mapped: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+/// One TCP connect to `h` (`ip4` or `ip6`) at `port`, waited on until
+/// `deadline`.
+fn tcpTo(h: Host, port: u16, deadline: i64) ConnectError!linux.fd_t {
+    var v4: linux.sockaddr.in = undefined;
+    var v6: linux.sockaddr.in6 = undefined;
+    const be = std.mem.nativeToBig(u16, port);
+    const addr: *const linux.sockaddr, const len: linux.socklen_t, const family: u32 = switch (h) {
+        .ip4 => |a| b: {
+            v4 = .{ .port = be, .addr = @bitCast(a) };
+            break :b .{ @ptrCast(&v4), @sizeOf(linux.sockaddr.in), linux.AF.INET };
+        },
+        .ip6 => |a| b: {
+            v6 = .{ .port = be, .flowinfo = 0, .addr = a, .scope_id = 0 };
+            break :b .{ @ptrCast(&v6), @sizeOf(linux.sockaddr.in6), linux.AF.INET6 };
+        },
+        .unix, .localhost => unreachable,
+    };
+    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AFNOSUPPORT => return error.ConnectionRefused, // no IPv6 here
+        else => return error.Unexpected,
+    }
+    const fd: linux.fd_t = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    var e = linux.errno(linux.connect(fd, addr, len));
+    if (e == .INPROGRESS or e == .INTR) {
+        // Connecting on: done when writable, its result in SO_ERROR.
+        while (true) {
+            const left = deadline - now();
+            if (left <= 0) return error.Timeout;
+            var pf = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+            const p = linux.poll(&pf, 1, @intCast(@min(left, std.math.maxInt(i32))));
+            switch (linux.errno(p)) {
+                .SUCCESS => if (p > 0) break,
+                .INTR => {},
+                else => return error.Unexpected,
+            }
+        }
+        var err: i32 = 0;
+        var err_len: linux.socklen_t = @sizeOf(i32);
+        if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.ERROR, @ptrCast(&err), &err_len)) != .SUCCESS) return error.Unexpected;
+        e = @fromBackingInt(@intCast(err));
+    }
+    switch (e) {
+        .SUCCESS => {},
+        .CONNREFUSED, .NETUNREACH, .HOSTUNREACH, .ADDRNOTAVAIL, .AFNOSUPPORT, .CONNRESET => return error.ConnectionRefused,
+        .TIMEDOUT => return error.Timeout,
+        .ACCES, .PERM => return error.AccessDenied,
+        else => {
+            log.info("connecting to the X server over TCP: {t}", .{e});
+            return error.Unexpected;
+        },
+    }
+    // Small requests waiting on replies: not held for Nagle.
+    const on: i32 = 1;
+    _ = linux.setsockopt(fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, std.mem.asBytes(&on), @sizeOf(i32));
+    return fd;
+}
+
+/// The Xauthority address a cookie is filed under for a connection to
+/// `peer`, as xcb's `get_authptr`: the Unix socket or a loopback
+/// address (127.0.0.1, ::1) this host's name (FamilyLocal); another
+/// IPv4 address (an IPv4-mapped IPv6 one too) FamilyInternet, IPv6
+/// FamilyInternet6.
+pub fn authAddress(peer: Host, hostname: []const u8) auth.Address {
+    return switch (peer) {
+        .unix, .localhost => .{ .local = hostname },
+        .ip4 => |a| if (std.mem.eql(u8, &a, &.{ 127, 0, 0, 1 })) .{ .local = hostname } else .{ .internet = a },
+        .ip6 => |a| if (std.mem.eql(u8, &a, &loopback6))
+            .{ .local = hostname }
+        else if (std.mem.eql(u8, a[0..12], &v4_mapped))
+            authAddress(.{ .ip4 = a[12..16].* }, hostname)
+        else
+            .{ .internet6 = a },
+    };
+}
+
 /// Sets up the connection on `fd` (which it takes: closed on error, or
 /// by `close`): the setup request with `cookie` (MIT-MAGIC-COOKIE-1's
 /// data, or none), its reply read within `timeout_ms`, for screen
@@ -229,7 +386,7 @@ pub fn open(gpa: std.mem.Allocator, fd: linux.fd_t, cookie: ?[]const u8, screen:
         // The cookie is copied here alone, zeroed on every path.
         var req_buf: [12 + 2 * wire.max_auth]u8 = undefined;
         defer std.crypto.secureZero(u8, &req_buf);
-        const req = if (cookie) |d| try wire.setupRequest(&req_buf, @import("auth.zig").name, d) else try wire.setupRequest(&req_buf, "", "");
+        const req = if (cookie) |d| try wire.setupRequest(&req_buf, auth.name, d) else try wire.setupRequest(&req_buf, "", "");
         try c.writeAll(req, deadline);
     }
     // The header, then what its length says (at most 256 KiB: a CARD16
@@ -628,11 +785,125 @@ test "x11: $DISPLAY: a local display and screen; a host is remote" {
     try testing.expectEqualStrings("1", d.numberText());
     try testing.expectEqual(0, (try parseDisplay(":0")).screen);
     try testing.expectEqualStrings("12", (try parseDisplay("unix:12")).numberText());
-    try testing.expectError(error.RemoteDisplay, parseDisplay("localhost:10.0"));
+    try testing.expectEqual(Host.unix, (try parseDisplay("unix:3")).host);
     try testing.expectError(error.RemoteDisplay, parseDisplay("box:0"));
-    try testing.expectError(error.RemoteDisplay, parseDisplay("[::1]:0"));
     for ([_][]const u8{ "", "0", ":", ":x", ":1.", ":1.x", ":-1", ":1234567890", ":0.0.0" }) |bad| {
         try testing.expectError(error.InvalidDisplay, parseDisplay(bad));
+    }
+}
+
+test "x11: $DISPLAY over TCP (#928): localhost, IPv4, [IPv6]; names stay remote" {
+    const ssh = try parseDisplay("localhost:10.0");
+    try testing.expectEqual(Host.localhost, ssh.host);
+    try testing.expectEqual(10, ssh.number);
+    try testing.expectEqualStrings("10", ssh.numberText());
+    try testing.expectEqual(Host.localhost, (try parseDisplay("LocalHost:1")).host);
+    try testing.expectEqual(Host{ .ip4 = .{ 192, 168, 1, 20 } }, (try parseDisplay("192.168.1.20:2.1")).host);
+    var v6: [16]u8 = @splat(0);
+    v6[15] = 1;
+    try testing.expectEqual(Host{ .ip6 = v6 }, (try parseDisplay("[::1]:0")).host);
+    const mapped = (try parseDisplay("[::ffff:10.0.0.1]:3")).host;
+    try testing.expectEqualSlices(u8, &.{ 0xff, 0xff, 10, 0, 0, 1 }, mapped.ip6[10..]);
+    // The highest number with a port.
+    try testing.expectEqual(65535 - tcp_port, (try parseDisplay("127.0.0.1:59535")).number);
+    try testing.expectError(error.InvalidDisplay, parseDisplay("127.0.0.1:59536"));
+    try testing.expectEqual(59536, (try parseDisplay(":59536")).number); // a socket has no port
+    // Names, xcb's protocol prefix, DECnet, unbracketed IPv6: remote.
+    for ([_][]const u8{ "box:0", "box.example.org:10", "tcp/localhost:0", "1.2.3:0", "256.0.0.1:0", "01.2.3.4:0", "::1:0", "host::0" }) |remote| {
+        try testing.expectError(error.RemoteDisplay, parseDisplay(remote));
+    }
+    const long: [max_host + 1]u8 = @splat('a');
+    var buf: [max_host + 8]u8 = undefined;
+    for ([_][]const u8{ "[]:0", "[::1:0", "[1.2.3.4]:0", "[fe80::1%eth0]:0", "[::g]:0", try std.fmt.bufPrint(&buf, "{s}:0", .{&long}) }) |bad| {
+        try testing.expectError(error.InvalidDisplay, parseDisplay(bad));
+    }
+}
+
+test "x11: the cookie's address for a TCP peer: loopback is this host, others by family" {
+    var v6: [16]u8 = @splat(0);
+    v6[15] = 1;
+    try testing.expectEqualStrings("box", authAddress(.{ .ip4 = .{ 127, 0, 0, 1 } }, "box").local);
+    try testing.expectEqualStrings("box", authAddress(.{ .ip6 = v6 }, "box").local);
+    try testing.expectEqualStrings("box", authAddress(.unix, "box").local);
+    try testing.expectEqual([4]u8{ 127, 0, 0, 2 }, authAddress(.{ .ip4 = .{ 127, 0, 0, 2 } }, "box").internet);
+    var mapped: [16]u8 = @splat(0);
+    mapped[10] = 0xff;
+    mapped[11] = 0xff;
+    mapped[12] = 10;
+    mapped[15] = 1;
+    try testing.expectEqual([4]u8{ 10, 0, 0, 1 }, authAddress(.{ .ip6 = mapped }, "box").internet);
+    mapped[12] = 127;
+    try testing.expectEqualStrings("box", authAddress(.{ .ip6 = mapped }, "box").local);
+    v6[0] = 0xfd;
+    try testing.expectEqual(v6, authAddress(.{ .ip6 = v6 }, "box").internet6);
+}
+
+test "x11: TCP: a port nobody listens on is refused, a full queue a timeout, a listener connects" {
+    const tests = @import("test_server.zig");
+    const lo: Host = .{ .ip4 = .{ 127, 0, 0, 1 } };
+    // Bound, not listening: nothing else takes the port, connects are reset.
+    const closed = try tests.tcpListener(lo, 0, false);
+    defer _ = linux.close(closed);
+    const cport = try tests.localPort(closed);
+    if (cport < tcp_port) return error.SkipZigTest;
+    try testing.expectError(error.ConnectionRefused, connectTcp(lo, cport - tcp_port, now() + 1000));
+    // A listener: connected, the peer the address asked, TCP_NODELAY on.
+    const l = try tests.tcpListener(lo, 0, false);
+    defer _ = linux.close(l);
+    _ = linux.listen(l, 0);
+    const port = try tests.localPort(l);
+    if (port < tcp_port) return error.SkipZigTest;
+    const t = try connectTcp(lo, port - tcp_port, now() + 1000);
+    defer _ = linux.close(t.fd);
+    try testing.expectEqual(lo, t.peer);
+    var nodelay: i32 = 0;
+    var len: linux.socklen_t = @sizeOf(i32);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockopt(t.fd, linux.IPPROTO.TCP, linux.TCP.NODELAY, @ptrCast(&nodelay), &len)));
+    try testing.expect(nodelay != 0);
+    const fl: linux.O = @bitCast(@as(u32, @truncate(linux.fcntl(t.fd, linux.F.GETFL, 0))));
+    try testing.expect(fl.NONBLOCK);
+    // Nobody accepts: the queue fills, and a connect waits to its deadline.
+    var held: [8]linux.fd_t = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |h| {
+        _ = linux.close(h);
+    };
+    const timed_out = while (n < held.len) {
+        const start = now();
+        if (connectTcp(lo, port - tcp_port, now() + 100)) |c| {
+            held[n] = c.fd;
+            n += 1;
+        } else |e| {
+            try testing.expectEqual(error.Timeout, e);
+            try testing.expect(now() - start < 1000);
+            break true;
+        }
+    } else false;
+    try testing.expect(timed_out);
+}
+
+test "x11: setup over TCP: the cookie goes, a silent server times out, a hang-up is a disconnect" {
+    const lo: Host = .{ .ip4 = .{ 127, 0, 0, 1 } };
+    {
+        const f = try Fake.startTcp(.{}, lo);
+        defer f.stop();
+        const t = try connectTcp(lo, f.port - tcp_port, now() + 1000);
+        var c = try open(testing.allocator, t.fd, "0123456789abcdef", 0, 1000);
+        defer c.close();
+        try f.waitSetup();
+        try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    }
+    {
+        const f = try Fake.startTcp(.{ .setup = .silent }, lo);
+        defer f.stop();
+        const t = try connectTcp(lo, f.port - tcp_port, now() + 1000);
+        try testing.expectError(error.Timeout, open(testing.allocator, t.fd, null, 0, 50));
+    }
+    {
+        const f = try Fake.startTcp(.{ .setup = .hang_up }, lo);
+        defer f.stop();
+        const t = try connectTcp(lo, f.port - tcp_port, now() + 1000);
+        try testing.expectError(error.Disconnected, open(testing.allocator, t.fd, null, 0, 1000));
     }
 }
 

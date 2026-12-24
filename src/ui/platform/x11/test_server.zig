@@ -39,6 +39,7 @@
 //! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
+//! #928: one listening on TCP (`startTcp`, `tcpListener`, `localPort`).
 //!
 //! Linux only.
 
@@ -50,6 +51,7 @@ const xkb = @import("xkb.zig");
 const xinput = @import("xinput.zig");
 const cursor = @import("cursor.zig");
 const randr = @import("randr.zig");
+const Connection = @import("Connection.zig");
 
 /// MIT-SHM's numbers here.
 pub const shm_major = 130;
@@ -267,9 +269,11 @@ pub const Fake = struct {
     /// The client's connection, flushed while `waitCount` and `waitSeq`
     /// wait (on the test's thread): its requests go out as they would
     /// in `Window.wait`.
-    flusher: ?*@import("Connection.zig") = null,
+    flusher: ?*Connection = null,
     /// `startAt`'s listener, closed once it accepted.
     listener: linux.fd_t = -1,
+    /// `startTcp`'s port.
+    port: u16 = 0,
     /// GetMaps answered so far.
     maps: usize = 0,
     /// Properties set by the test, answered by GetProperty.
@@ -303,6 +307,22 @@ pub const Fake = struct {
         try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 1)));
         const f = try testing.allocator.create(Fake);
         f.* = .{ .opts = opts, .client = -1, .server = -1, .thread = undefined, .listener = l };
+        f.thread = try std.Thread.spawn(.{}, runAccepting, .{f});
+        return f;
+    }
+
+    /// #928: a server listening on TCP at `ip` (`ip4` or `ip6`; tests
+    /// use 127.0.0.x and ::1), port 0 (the kernel's pick, in `port`),
+    /// taking one client: for `openFromEnv` with `DISPLAY` at
+    /// `port - 6000`. `SkipZigTest` when the address can't be bound (no
+    /// IPv6) or the port is under 6000.
+    pub fn startTcp(opts: Options, ip: Connection.Host) !*Fake {
+        const l = try tcpListener(ip, 0, true);
+        errdefer _ = linux.close(l);
+        const port = try localPort(l);
+        if (port < Connection.tcp_port) return error.SkipZigTest;
+        const f = try testing.allocator.create(Fake);
+        f.* = .{ .opts = opts, .client = -1, .server = -1, .thread = undefined, .listener = l, .port = port };
         f.thread = try std.Thread.spawn(.{}, runAccepting, .{f});
         return f;
     }
@@ -1247,4 +1267,37 @@ pub fn selectionClear(time: u32, owner: u32, selection: u32) [32]u8 {
     b[0] = 29;
     for ([_]u32{ time, owner, selection }, 0..) |v, i| std.mem.writeInt(u32, b[4 + 4 * i ..][0..4], v, .little);
     return b;
+}
+
+/// A TCP socket bound to `ip`:`port` (test-only; 0: the kernel's pick),
+/// listening (backlog 1) when `listening`. `SkipZigTest` when the
+/// address can't be bound (no IPv6 here, the port taken).
+pub fn tcpListener(ip: Connection.Host, port: u16, listening: bool) !linux.fd_t {
+    const family: u32 = if (ip == .ip6) linux.AF.INET6 else linux.AF.INET;
+    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: linux.fd_t = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const bound = switch (ip) {
+        .ip4 => |a| b: {
+            const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(a) };
+            break :b linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+        },
+        .ip6 => |a| b: {
+            const sa: linux.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = a, .scope_id = 0 };
+            break :b linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+        },
+        else => unreachable,
+    };
+    if (linux.errno(bound) != .SUCCESS) return error.SkipZigTest;
+    if (listening) try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(fd, 1)));
+    return fd;
+}
+
+/// The port `fd` is bound to (test-only).
+pub fn localPort(fd: linux.fd_t) !u16 {
+    var sa: linux.sockaddr.in6 = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in6);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&sa), &len)));
+    return std.mem.bigToNative(u16, sa.port);
 }

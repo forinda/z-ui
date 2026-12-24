@@ -212,6 +212,18 @@ test "x11: no Wayland, then X11 when $DISPLAY is set; its error when Wayland had
     try testing.expectError(error.ConnectionRefused, Window.openFromEnv(testing.allocator, &env, "t", null));
     try env.put("DISPLAY", "box:0");
     try testing.expectError(error.RemoteDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
+    // #928: a TCP display nothing listens at (a port bound, not listening).
+    {
+        const T = @import("x11/test_server.zig");
+        const closed = try T.tcpListener(.{ .ip4 = .{ 127, 0, 0, 1 } }, 0, false);
+        defer _ = std.os.linux.close(closed);
+        const port = try T.localPort(closed);
+        if (port >= 6000) {
+            var buf: [32]u8 = undefined;
+            try env.put("DISPLAY", try std.fmt.bufPrint(&buf, "127.0.0.1:{d}", .{port - 6000}));
+            try testing.expectError(error.ConnectionRefused, Window.openFromEnv(testing.allocator, &env, "t", null));
+        }
+    }
     // Forced to Wayland: X11 never tried.
     try env.put("ZUI_BACKEND", "wayland");
     try testing.expectError(error.NoDisplay, Window.openFromEnv(testing.allocator, &env, "t", null));
