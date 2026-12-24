@@ -62,6 +62,65 @@ pub const Place = struct {
     done: bool = false,
 };
 
+/// Where a popup goes (`widgets.popup`'s in a window; #793: X11's
+/// popups of their own, on the screen): a `w` × `h` rect on `side` of `anchor`, `gap` away, aligned with the
+/// anchor's start (left, or top for `right`/`left`). When it doesn't fit
+/// in `bounds` there and the opposite side has more room, it goes there;
+/// fitting on neither, it shrinks to the room on the side it goes, so it
+/// never covers its anchor (a menu taller than that scrolls, as GTK's
+/// popovers do); then it slides along, and shrinks, to stay inside
+/// `bounds`.
+pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) Rect {
+    return placeAligned(anchor, w, h, bounds, side, gap, false);
+}
+
+/// `place`, aligned with the anchor's end when `end` (its right edge
+/// below or above it, its bottom beside it): a right-to-left frame's
+/// popups.
+pub fn placeAligned(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32, end: bool) Rect {
+    const g = if (std.math.isFinite(gap)) gap else 0;
+    var width = withinF(w, 0, bounds.w);
+    var height = withinF(h, 0, bounds.h);
+    const right = bounds.x + bounds.w;
+    const bottom = bounds.y + bounds.h;
+    var out: Rect = .{ .x = anchor.x, .y = anchor.y, .w = width, .h = height };
+    switch (side) {
+        .below, .above => {
+            const room_below = bottom - (anchor.y + anchor.h + g);
+            const room_above = anchor.y - g - bounds.y;
+            const fits = if (side == .below) room_below >= height else room_above >= height;
+            const below = if (fits) side == .below else if (side == .below) !(room_above > room_below) else room_below > room_above;
+            const room = if (below) room_below else room_above;
+            if (room > 0) height = @min(height, room);
+            out.y = if (below) anchor.y + anchor.h + g else anchor.y - g - height;
+        },
+        .right, .left => {
+            const room_right = right - (anchor.x + anchor.w + g);
+            const room_left = anchor.x - g - bounds.x;
+            const fits = if (side == .right) room_right >= width else room_left >= width;
+            const to_right = if (fits) side == .right else if (side == .right) !(room_left > room_right) else room_right > room_left;
+            const room = if (to_right) room_right else room_left;
+            if (room > 0) width = @min(width, room);
+            out.x = if (to_right) anchor.x + anchor.w + g else anchor.x - g - width;
+        },
+    }
+    if (end) switch (side) {
+        .below, .above => out.x = anchor.x + anchor.w - width,
+        .right, .left => out.y = anchor.y + anchor.h - height,
+    };
+    out.w = width;
+    out.h = height;
+    out.x = withinF(out.x, bounds.x, right - width);
+    out.y = withinF(out.y, bounds.y, bottom - height);
+    return out;
+}
+
+/// `v` within `lo`..`hi` (`lo` when the range is empty or `v` is NaN).
+fn withinF(v: f32, lo: f32, hi: f32) f32 {
+    if (!(v >= lo)) return lo; // NaN too
+    return if (v > hi) @max(lo, hi) else v;
+}
+
 /// Who draws the title bar and the window's borders.
 pub const Decorations = enum {
     /// The app does (client-side decorations): zui's title bar, or the
@@ -303,3 +362,47 @@ pub const ForeignWindow = struct {
     /// The most windows listed; more are let go, logged once.
     pub const max_listed = 256;
 };
+
+const test_window: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
+
+fn rr(x: f32, y: f32, w: f32, h: f32) Rect {
+    return .{ .x = x, .y = y, .w = w, .h = h };
+}
+
+test "place: on the side asked, at the anchor's start, a gap away" {
+    const a = rr(20, 10, 30, 10);
+    try std.testing.expectEqual(rr(20, 22, 50, 40), place(a, 50, 40, test_window, .below, 2));
+    try std.testing.expectEqual(rr(20, 30, 50, 40), place(rr(20, 70, 30, 10), 50, 40, test_window, .above, 0));
+    try std.testing.expectEqual(rr(52, 10, 50, 40), place(a, 50, 40, test_window, .right, 2));
+    try std.testing.expectEqual(rr(10, 10, 10, 40), place(rr(20, 10, 30, 10), 10, 40, test_window, .left, 0));
+}
+
+test "place: flips to the other side when it doesn't fit and that side has more room" {
+    // Near the bottom: above instead.
+    try std.testing.expectEqual(rr(20, 30, 50, 40), place(rr(20, 70, 30, 10), 50, 40, test_window, .below, 0));
+    // Near the right edge: to the left.
+    try std.testing.expectEqual(rr(110, 10, 50, 20), place(rr(160, 10, 30, 10), 50, 20, test_window, .right, 0));
+    // Neither side fits: the roomier one (the one asked, on a tie),
+    // shrunk to its room (#432: never over the anchor).
+    try std.testing.expectEqual(rr(20, 55, 50, 45), place(rr(20, 45, 30, 10), 50, 90, test_window, .below, 0));
+    try std.testing.expectEqual(rr(20, 0, 50, 60), place(rr(20, 60, 30, 10), 50, 90, test_window, .below, 0));
+    try std.testing.expectEqual(rr(180, 10, 20, 40), place(rr(20, 10, 160, 10), 50, 40, test_window, .right, 0));
+    // No room either side (an anchor filling the window): inside it.
+    try std.testing.expectEqual(rr(0, 0, 50, 100), place(test_window, 50, 300, test_window, .below, 0));
+}
+
+test "review of #938: placeAligned: at the anchor's end: its right edge below or above, its bottom beside it" {
+    const a = rr(100, 50, 30, 10);
+    const b = rr(0, 0, 400, 300);
+    try std.testing.expectEqual(rr(80, 60, 50, 40), placeAligned(a, 50, 40, b, .below, 0, true));
+    try std.testing.expectEqual(rr(130, 20, 50, 40), placeAligned(a, 50, 40, b, .right, 0, true));
+    try std.testing.expectEqual(rr(50, 20, 50, 40), placeAligned(a, 50, 40, b, .left, 0, true));
+    try std.testing.expectEqual(rr(130, 50, 50, 40), placeAligned(a, 50, 40, b, .right, 0, false));
+}
+
+test "place: slides along to stay inside, shrinks to fit, and survives NaN" {
+    try std.testing.expectEqual(rr(150, 22, 50, 40), place(rr(180, 10, 20, 10), 50, 40, test_window, .below, 2));
+    try std.testing.expectEqual(rr(0, 22, 200, 40), place(rr(20, 10, 30, 10), 500, 40, test_window, .below, 2));
+    const nan = std.math.nan(f32);
+    _ = place(rr(nan, nan, nan, nan), nan, nan, test_window, .below, nan);
+}

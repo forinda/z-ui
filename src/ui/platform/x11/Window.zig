@@ -1,0 +1,6033 @@
+// SPDX-License-Identifier: MIT
+
+//! A top-level window on an X server (X protocol:
+//! https://www.x.org/releases/X11R7.7/doc/xproto/x11protocol.html), the
+//! platform seam `Ui.run` drives as it drives Wayland's: frames drawn in
+//! memory (`frame`) and put in the window (`present`, `present.zig`:
+//! MIT-SHM, else PutImage strips), events read from the socket (`wait`,
+//! `nextEvent`).
+//!
+//! What a window manager reads is set before the window maps, as the
+//! ICCCM asks
+//! (https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html
+//! § 4.1.2): WM_NAME and _NET_WM_NAME (`setTitle`), WM_CLASS from the
+//! app id (instance and class both, `setAppId`), WM_NORMAL_HINTS (size
+//! and limits), WM_HINTS (input), WM_PROTOCOLS (WM_DELETE_WINDOW: a
+//! close; _NET_WM_PING: answered to the root, EWMH
+//! https://specifications.freedesktop.org/wm-spec/latest/), _NET_WM_PID
+//! with WM_CLIENT_MACHINE, _NET_WM_WINDOW_TYPE_NORMAL. The window maps at
+//! the first `present`, so an app's `setAppId` before `Ui.run` lands
+//! first. Its size comes from ConfigureNotify (several in one read: the
+//! last), Expose puts the last frame back, DestroyNotify ends it.
+//!
+//! An X server has no frame callbacks: frames are paced at `frame_ms`
+//! (`canDraw`): the fastest active monitor's rate RandR 1.3 lists
+//! (https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/randrproto.txt),
+//! asked again on its notifies, else 16 ms; and while the server may still read shared memory (a
+//! ShmPutImage's completion not in) nothing draws into it.
+//!
+//! Input (#790): keys as core KeyPress and KeyRelease, named and typed
+//! through the server's keymap, read with XKEYBOARD's GetMap into
+//! Wayland's `xkb.Keymap` (`xkb.zig`) and handed to Wayland's `Keyboard`
+//! (dead keys, Compose); the modifiers and group from each key's state
+//! and XKB's StateNotify; held keys repeated by zui (detectable
+//! autorepeat: the server's own repeats, presses of a key already down,
+//! are dropped) at GetControls' delay and rate; focus from FocusIn and
+//! FocusOut (`activated`). The pointer through XInput 2 (`xinput.zig`):
+//! buttons, motion, crossings and smooth scrolling of the master
+//! pointer; without XI2, core pointer events. Cursors from the Xcursor
+//! theme through RENDER (`cursor.zig`). The keymap, the controls and the
+//! device list are asked again when the server says they changed
+//! (MapNotify, NewKeyboardNotify, ControlsNotify, HierarchyChanged),
+//! their replies taken in `dispatch` by sequence number (`pending`),
+//! never waited for; one of each on its way, asked once more if it
+//! changed meanwhile. Events another client sends (SendEvent's bit) are
+//! never taken for keys, focus, the pointer or the keymap.
+//!
+//! The scale and the window manager (#791): the scale is `Xft.dpi` in
+//! the root's RESOURCE_MANAGER (`resources.zig`, read at `open` and on
+//! its PropertyNotify), one for the window; sizes the app asks for and
+//! `restore_*` are logical, the window, frames and hints pixels. With an
+//! EWMH window manager (https://specifications.freedesktop.org/wm-spec/latest/)
+//! `request` maximizes and fullscreens through _NET_WM_STATE, minimizes
+//! through ICCCM's WM_CHANGE_STATE, moves and resizes through
+//! _NET_WM_MOVERESIZE from the press held, opens the window menu through
+//! _GTK_SHOW_WINDOW_MENU (`ewmh.zig`); `state` and `capabilities` follow
+//! the window's _NET_WM_STATE and _NET_WM_ALLOWED_ACTIONS once mapped;
+//! `activate` and `raise` send _NET_ACTIVE_WINDOW; `setDecorations`
+//! (.client) takes the frame away with _MOTIF_WM_HINTS, as GTK.
+//! Without a window manager the requests do nothing.
+//!
+//! The clipboard and the primary selection (#792): CLIPBOARD and PRIMARY
+//! as the ICCCM's § 2 says, through `selection.zig` (`setClipboard`,
+//! `readClipboard` and the rest, Wayland's signatures): owned from the
+//! latest input's time, pastes answered (INCR past a request), another
+//! owner's data read into the window's property, a `paste` event when it
+//! is in.
+//!
+//! Popups (#793): with a compositing manager (an owner of the screen's
+//! _NET_WM_CM_S<n>, EWMH § "Compositing managers") and an ARGB visual, each popup is an
+//! override-redirect window of its own on the root (`popup.zig`;
+//! _NET_WM_WINDOW_TYPE_POPUP_MENU or _TOOLTIP, ICCCM's WM_TRANSIENT_FOR
+//! the window), placed by zui on its anchor's monitor; a menu grabs the
+//! keyboard and pointer (core GrabKeyboard, XI2's XIGrabDevice
+//! (https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/specs/XI2proto.txt)
+//! or the core GrabPointer) with owner events, so a press elsewhere
+//! reaches the window (outside it, or over another client's window the
+//! crossings say the pointer is in) and closes it. Their requests wait
+//! for room in the out buffer. Otherwise popups stay in the window.
+//!
+//! #794: input methods through XIM (`xim.zig`): `$XMODIFIERS`' server,
+//! started at `openFromEnv` (`setImEnv`); `setTextInput` gives it the
+//! caret; while its input context has the focus, keys go to it, its
+//! commits and preedit come back as `text` and `preedit` events, and the
+//! server's repeats go through it in place of zui's.
+//!
+//! The server's messages are untrusted: framing is `Connection`'s, each
+//! event's fields are read from its fixed 32 bytes, sizes are clamped,
+//! and errors are logged once per code (at warn), never a panic.
+//!
+//! ponytail: what this window doesn't do yet, each a story of epic #750:
+//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928); several windows
+//! (`openWindow`, #929); startup notification (#931). Of #791's: one
+//! scale per window, not per monitor (#939), from exact `Xft.dpi` only (no
+//! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
+//! window's pixels; the cursor's resources read once; frames paced to
+//! the fastest monitor, no vsync and no _NET_WM_SYNC_REQUEST; no tiled
+//! state, no _NET_WM_FULLSCREEN_MONITORS, no _NET_WM_USER_TIME, no
+//! _GTK_FRAME_EXTENTS; _NET_SUPPORTED read once at `open`; a minimize
+//! before mapping dropped; an `activate` with no time in its token
+//! before any input sends time 0 (CurrentTime). `wait` is Wayland's, its
+//! selections on the X connection (no pipes): one poll loop for both
+//! when they share more. No keysyms without XKEYBOARD
+//! (keys come by code alone, as Wayland's without a keymap); keycodes
+//! are taken as evdev's plus 8 (Xorg's evdev and libinput drivers,
+//! Xwayland); one master pointer and keyboard; without detectable
+//! autorepeat the server's repeats come as presses; `input_time` is the
+//! latest press's, not a release's; Wayland's `Keyboard` logs (Compose)
+//! under `.wayland`; cursors made are kept until `close` or a new theme;
+//! no core cursor-font fallback without RENDER.
+//!
+//! Linux only (raw syscalls via std.os.linux).
+
+const std = @import("std");
+const linux = std.os.linux;
+const wire = @import("wire.zig");
+const auth = @import("auth.zig");
+const atom_names = @import("atoms.zig");
+const present_ = @import("present.zig");
+const Connection = @import("Connection.zig");
+const event = @import("../event.zig");
+const Event = event.Event;
+const Cursor = @import("../cursor.zig").Cursor;
+const WindowFrame = @import("../frame.zig");
+const app_id = @import("../app_id.zig");
+const wall_timer = @import("../wall_timer.zig");
+const xkb = @import("xkb.zig");
+const xinput = @import("xinput.zig");
+const cursor_ = @import("cursor.zig");
+const xcursor = @import("../wayland/xcursor.zig");
+const randr = @import("randr.zig");
+const ewmh = @import("ewmh.zig");
+const resources = @import("resources.zig");
+const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
+const selection = @import("selection.zig");
+const formats = @import("../formats.zig");
+const popup = @import("popup.zig");
+const xim_ = @import("xim.zig");
+const log = std.log.scoped(.x11);
+
+const Window = @This();
+
+const p = atom_names.predefined;
+
+gpa: std.mem.Allocator,
+conn: Connection,
+atoms: atom_names.Atoms,
+shm: ?present_.Shm,
+/// The window's XID, its graphics context's, the root's.
+window: u32 = 0,
+gc: u32 = 0,
+root: u32,
+depth: u8,
+/// The window's size in pixels (scale 1): the last ConfigureNotify's.
+width: i32 = default_width,
+height: i32 = default_height,
+/// The size it comes back to (`WindowState`): no maximize on X11 yet.
+restore_width: i32 = default_width,
+restore_height: i32 = default_height,
+/// The window frame's state (`WindowState.of`): never maximized yet.
+state: WindowFrame.State = .{},
+/// The scale in 1/120ths (`Xft.dpi`, `resources.scaleOf`): the window's
+/// sizes in pixels are its logical sizes times it.
+scale120: u32 = 120,
+/// Who draws the title bar: the window manager's frame (`.server`)
+/// unless `setDecorations(.client)` took it away.
+decorations: WindowFrame.Decorations = .server,
+/// What the window manager supports and allows (none without one).
+capabilities: WindowFrame.Capabilities = .{},
+/// A frame's time (ms): the fastest monitor's refresh (RandR), else
+/// `default_frame_ms`.
+frame_ms: i64 = default_frame_ms,
+events: event.Queue = .{},
+/// The size last pushed as a `resize` event.
+reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 0 },
+/// The frame's memory and its size.
+memory: present_.Memory = .{},
+memory_width: i32 = 0,
+memory_height: i32 = 0,
+/// One request's room, for PutImage strips.
+scratch: []u8 = &.{},
+/// MapWindow sent (at the first `present`).
+mapped: bool = false,
+/// A frame is in `memory`: Expose can put it back.
+drawn: bool = false,
+/// The next `present` must send a whole frame (`needsCommit`).
+stale: bool = true,
+/// Strips didn't fit the out buffer: the frame in memory goes whole once
+/// the server has read the rest (`wait`), or with the next `present`.
+owed: bool = false,
+/// Frames are paced: none drawn before this (the monotonic clock, ms).
+next_frame_ms: i64 = 0,
+/// The window was destroyed: it draws no more.
+gone: bool = false,
+/// The cursor asked for (`setCursor`), the one set on the window (null:
+/// none yet), and those made, a shape each, kept to `close`.
+cursor: Cursor = .default,
+cursor_shown: ?Cursor = null,
+cursors: std.EnumArray(Cursor, CursorSlot) = .initFill(.untried),
+/// Where the cursor theme is (`setCursorEnv`; its strings in
+/// `cursor_env_mem`, ours); null: no themed cursors.
+cursor_env: ?xcursor.Env = null,
+cursor_env_mem: []u8 = &.{},
+/// Keymap, modifiers, repeat, dead keys and Compose.
+keys: Keyboard,
+/// Whether the window has the keyboard focus (FocusIn, no FocusOut
+/// since).
+activated: bool = false,
+/// An EWMH window manager runs (read at `open`): without one, focus
+/// following the pointer (NotifyPointer) is the window's.
+wm: bool = false,
+/// The server's time (ms) of the latest key or button press.
+input_time: u32 = 0,
+/// Keycodes down: a press of one already down is the server's repeat.
+down: std.StaticBitSet(256) = .empty,
+/// XKEYBOARD (after UseExtension), XInputExtension (2.0 or later) and
+/// RENDER (0.5 or later) as the server has them.
+xkb_ext: ?Connection.Extension = null,
+xi: ?Connection.Extension = null,
+render: ?cursor_.Render = null,
+/// Detectable autorepeat granted (PerClientFlags): zui repeats held
+/// keys; else the server's repeats come as presses.
+detectable: bool = false,
+/// The repeat controls (GetControls), applied to each keymap.
+controls: ?xkb.Controls = null,
+/// Replies on their way, by sequence number, and those to ask again
+/// once they land.
+pending: [max_pending]Pending = undefined,
+pending_len: usize = 0,
+again: std.EnumSet(Ask) = .empty,
+/// Keymaps that ran out of memory since the last that read.
+map_retries: u8 = 0,
+/// XI2's devices (their scroll valuators) and smooth scrolling.
+devices: xinput.Devices = .{},
+scroller: xinput.Scroller = .{},
+/// The pointer's last position pushed (a motion that only scrolls
+/// pushes none).
+pointer_at: ?Event.Point = null,
+/// The app's limits (WM_NORMAL_HINTS), and the size `setSize` asked
+/// before the window mapped (0: none).
+limits: WindowFrame.Limits = .{},
+asked_width: i32 = 0,
+asked_height: i32 = 0,
+/// Error codes logged once each.
+logged: std.StaticBitSet(256) = .empty,
+/// What the window manager supports (_NET_SUPPORTED's atoms, read at
+/// `open`) and allows the window (_NET_WM_ALLOWED_ACTIONS', null until
+/// it says); whether it moves and resizes windows for clients
+/// (_NET_WM_MOVERESIZE).
+supported: [max_supported * 4]u8 = undefined,
+supported_len: usize = 0,
+allowed: [max_allowed * 4]u8 = undefined,
+allowed_len: ?usize = null,
+moveresize: bool = false,
+/// RESOURCE_MANAGER as last read (`resources.zig`).
+res: resources.Resources = .{},
+/// _MOTIF_WM_HINTS set (`setDecorations(.client)`).
+motif: bool = false,
+/// The state asked for before the window maps (its _NET_WM_STATE).
+want_maximized: bool = false,
+want_fullscreen: bool = false,
+/// From MapWindow to the first state read after the window manager
+/// mapped it, the state asked for is taken as the state: its configure
+/// may come before its _NET_WM_STATE.
+assumed: bool = false,
+/// The server said the window is mapped (MapNotify, ReparentNotify):
+/// from then on its _NET_WM_STATE is the window manager's, not ours.
+wm_mapped: bool = false,
+/// The last configure's size while a state read was on its way (pixels),
+/// taken as the size come back to when that read says floating.
+floating_size: ?[2]i32 = null,
+/// A move, resize or the window menu went to the window manager: its
+/// ungrab's Enter brings the pointer back (taken once, or a press).
+ungrab_enter: bool = false,
+/// An `activate` before mapping: the time sent once mapped.
+activate_at: ?u32 = null,
+/// The button press held: where a move, a resize or the window menu
+/// starts (null once released).
+press: ?Press = null,
+/// RANDR (1.3 or later), what it listed, the CRTC asked and the fastest
+/// rate so far (mHz).
+randr_ext: ?Connection.Extension = null,
+rr: randr.Resources = .{},
+rr_at: usize = 0,
+rr_best: u32 = 0,
+rr_logged: bool = false,
+/// `exportHandle`'s text: the XID in hex.
+handle_buf: [8]u8 = undefined,
+/// `openFromEnv`'s copy of the zone and locale environment.
+zone_env: ?std.process.Environ.Map = null,
+/// #792: MIME names and their atoms; the clipboard and the primary
+/// selection (`selection.zig`).
+names: selection.Names = .{},
+clipboard: selection.Selection,
+primary: selection.Selection,
+/// The wall-clock timer (`setWallTimer`).
+wall: wall_timer.Timer = .{},
+/// Set by `Ui.run`: `wait` wakes when it's readable.
+wake_fd: linux.fd_t = -1,
+/// Other fds `wait` wakes for (the debug server, the buses).
+watch_fds: [max_watched]linux.fd_t = @splat(-1),
+/// The app's own fds (`Ui.sources`).
+app_fds: [max_app_fds]linux.pollfd = undefined,
+app_fds_len: usize = 0,
+/// #793: popups on windows of their own (`syncPopups`): the screen's
+/// ARGB visual, whether a compositing manager runs (read at `open`),
+/// whether the server couldn't say where the window is (none from then
+/// on); those open, oldest first; a count of changes the app hears
+/// (`Ui.run` builds a frame).
+argb_visual: ?u32 = null,
+composited: bool = false,
+native_off: bool = false,
+popups: [max_popups]popup.Popup = undefined,
+popups_len: usize = 0,
+popup_changes: u32 = 0,
+/// More popups asked for than `max_popups` was logged.
+popups_warned: bool = false,
+/// The window's place on the root (TranslateCoordinates, asked as the
+/// first popup opens; null again once none is open).
+origin: ?[2]i32 = null,
+/// The popups' colormap (of the ARGB visual) and GC, made with the
+/// first, freed at `close`.
+popup_colormap: u32 = 0,
+popup_gc: u32 = 0,
+/// RandR's lit CRTCs on the root (x, y, width, height): the monitors
+/// popups are kept on; those of a sweep of the CRTCs under way.
+monitors: [randr.max_crtcs][4]i32 = undefined,
+monitors_len: usize = 0,
+monitors_next: [randr.max_crtcs][4]i32 = undefined,
+monitors_next_len: usize = 0,
+/// The pointer and keyboard grabs a menu takes, and the XI2 device the
+/// pointer's was asked for (null: the core pointer's); the master
+/// pointer XI2's events came from.
+grab_pointer: Grab = .none,
+grab_keyboard: Grab = .none,
+grab_device: ?u16 = null,
+pointer_device: ?u16 = null,
+/// A crossing out of one of the window's surfaces, held: an enter into
+/// another of them next is a motion.
+held_leave: bool = false,
+/// The cursor set on the window (0: the parent's), set on popups too.
+cursor_xid: u32 = 0,
+/// A popup request put off for room in the out buffer: once the server
+/// has read what's queued (`wait`), a change, so `Ui.run` syncs again.
+sync_owed: bool = false,
+/// The pointer is in none of the window's surfaces (a leave with no
+/// enter after it): grabbed, its events over other clients' windows
+/// come to the window and aren't the widgets'. Outside until the server
+/// says it came in.
+outside: bool = true,
+/// The server unmapped the window (minimized): no popups until it maps
+/// it again.
+unmapped: bool = false,
+/// Openings counted (`forgetOrigin`), and the one the place on its way
+/// was asked for: an answer for an earlier one isn't used.
+origin_epoch: u32 = 0,
+origin_asked: u32 = 0,
+/// The pointer grab on its way was XI2's (its reply's status where
+/// XIGrabDevice puts it).
+grab_asked_xi: bool = false,
+/// The sequence number of the event being handled.
+event_seq: u64 = 0,
+/// #794: the input method (XIM, `xim.zig`), and whether zui's own key
+/// repeat is off for it (the server's repeats go through it).
+xim: xim_.Im,
+xim_repeat: bool = false,
+
+/// What a window's calls fail with: the connection's, or a system
+/// resource refused (a memfd).
+pub const Error = Connection.Error || error{SystemResources};
+
+/// What opening one fails with beyond `Error`: no `$DISPLAY`
+/// (`NoDisplay`), one zui can't read (`InvalidDisplay`) or on another
+/// machine (`RemoteDisplay`, #928), nothing at its socket
+/// (`ConnectionRefused`), one the app may not open (`AccessDenied`), the
+/// server saying no (`Refused`), a visual zui can't draw in
+/// (`Unsupported`).
+pub const OpenError = Error || error{ NoDisplay, InvalidDisplay, RemoteDisplay, ConnectionRefused, AccessDenied, NameTooLong, Refused, Unsupported };
+
+/// Largest side in pixels.
+pub const max_pixels = WindowFrame.max_side;
+/// The size a window opens at.
+pub const default_width = 800;
+pub const default_height = 600;
+/// The longest title sent, in bytes (cut on a character).
+pub const max_title = 1024;
+/// How many fds `watch_fds` holds.
+pub const max_watched = 4;
+/// The most reads of the socket a `wait` turn makes, and messages it
+/// handles: a server flooding events can't hold the frame loop.
+pub const max_reads = 8;
+pub const max_messages = 256;
+/// How many of the app's fds `app_fds` holds (`Sources.max_polled`).
+pub const max_app_fds = 80;
+/// A frame's time without RandR: X has no frame callbacks.
+pub const default_frame_ms = 16;
+/// What `exportHandle`'s handle is for a portal's parent window.
+pub const handle_kind = "x11";
+
+/// Part of a buffer, in pixels.
+pub const Area = present_.Area;
+
+/// Most popups a window has open at once; more asked for are left out
+/// (logged).
+pub const max_popups = 16;
+
+/// A grab's state: not asked, on its way, held, refused (not asked
+/// again while a menu wants it).
+const Grab = enum { none, asked, held, refused };
+
+/// The most atoms read of _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS and
+/// _NET_WM_STATE.
+pub const max_supported = 1024;
+pub const max_allowed = 64;
+pub const max_states = 64;
+
+/// What the window asks the server after startup, its reply taken in
+/// `dispatch`: XKB's flags, controls and keymap, XI2's devices, RENDER's
+/// formats, RESOURCE_MANAGER, the window's _NET_WM_STATE and
+/// _NET_WM_ALLOWED_ACTIONS, RandR's resources and each CRTC in turn
+/// (one ask: the resources wait while a CRTC is asked).
+/// #793: and the window's place on the root and the grabs for popups.
+const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, origin, grab_pointer, grab_keyboard };
+/// A button press held (pixels in the window and on the root).
+const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
+const Pending = struct { seq: u64, ask: Ask };
+const max_pending = @typeInfo(Ask).@"enum".field_names.len;
+/// How many times a keymap that ran out of memory is asked again.
+const max_map_retries = 3;
+const CursorSlot = union(enum) { untried, missing, xid: u32 };
+
+/// A buffer to draw the next frame into: ARGB8888, one u32 a pixel,
+/// rows `stride` pixels apart.
+pub const Buffer = struct {
+    pixels: []u32,
+    width: i32,
+    height: i32,
+    /// The window's scale (`Xft.dpi`).
+    scale: f32,
+    stride: usize,
+    /// One buffer: the last frame drawn is in it.
+    buffer: u1 = 0,
+};
+
+/// Opens a window titled `title` on the X server `$DISPLAY` names, with
+/// the Xauthority cookie for it (`auth.zig`). `env` is the process's.
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8) OpenError!Window {
+    return openFromEnvIn(gpa, env, title, Connection.socket_dir);
+}
+
+/// `openFromEnv` with the server's sockets in `dir` (tests).
+pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, dir: []const u8) OpenError!Window {
+    const text = env.get("DISPLAY") orelse return error.NoDisplay;
+    if (text.len == 0) return error.NoDisplay;
+    const d = try Connection.parseDisplay(text);
+    const deadline = Connection.now() + Connection.setup_timeout_ms;
+    const fd = try Connection.connectIn(dir, d.number, deadline);
+    var host: linux.utsname = undefined;
+    const named = linux.errno(linux.uname(&host)) == .SUCCESS;
+    var path_buf: [4096]u8 = undefined;
+    var cookie: ?auth.Cookie = null;
+    defer if (cookie) |*k| std.crypto.secureZero(u8, &k.buf);
+    if (auth.path(&path_buf, env.get("XAUTHORITY"), env.get("HOME"))) |file| {
+        cookie = auth.load(gpa, file, if (named) std.mem.sliceTo(&host.nodename, 0) else "", d.numberText()) catch |e| {
+            _ = linux.close(fd);
+            return e;
+        };
+    }
+    const left: u32 = @intCast(std.math.clamp(deadline - Connection.now(), 1, Connection.setup_timeout_ms));
+    const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
+    var w = try open(gpa, conn, title);
+    errdefer w.close();
+    try w.setCursorEnv(.{
+        .theme = env.get("XCURSOR_THEME"),
+        .size = env.get("XCURSOR_SIZE"),
+        .path = env.get("XCURSOR_PATH"),
+        .home = env.get("HOME"),
+        .xdg_data_home = env.get("XDG_DATA_HOME"),
+        .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
+    });
+    w.zone_env = .init(gpa);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    return w;
+}
+
+/// Creates a window on `conn` (which it takes: closed by `close`, or
+/// here on error), unmapped until the first `present`. Waits (within
+/// `Connection.setup_timeout_ms`) for the extensions, the atoms and the
+/// extensions' versions; the keymap, the repeat controls, the devices
+/// and the cursor formats come later (`dispatch`). Without XKEYBOARD,
+/// XInput 2 or RENDER it opens all the same (logged at info).
+pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
+    const s = conn.setup.screen;
+    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined, .argb_visual = s.argb_visual, .xim = .init(gpa) };
+    errdefer w.conn.close();
+    errdefer w.keys.deinit();
+    const deadline = Connection.now() + Connection.setup_timeout_ms;
+    const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER", "RANDR" }, deadline);
+    w.atoms = try atom_names.intern(&w.conn, deadline);
+    w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, .{ w.atoms.zui_clipboard, w.atoms.zui_clipboard_2 });
+    w.primary = .init(gpa, .primary, p.primary, .{ w.atoms.zui_primary, w.atoms.zui_primary_2 });
+    w.shm = try present_.Shm.query(&w.conn, exts[0], deadline);
+    try w.versions(exts[1..5].*, deadline);
+    // The window manager, what it supports and the resources: asked at
+    // once, then each answer taken.
+    var b24: [24]u8 = undefined;
+    const wm_seq = try w.askWm();
+    var b8: [8]u8 = undefined;
+    const cm_seq = try w.conn.send(selection.getOwner(&b8, w.atoms.net_wm_cm_s), &.{});
+    const supported_seq = try w.conn.send(wire.getProperty(&b24, w.root, w.atoms.net_supported, p.atom, max_supported), &.{});
+    const res_seq = try w.conn.send(wire.getProperty(&b24, w.root, p.resource_manager, p.string, resources.max_bytes / 4), &.{});
+    w.wm = try w.takeWm(wm_seq, deadline);
+    if (try w.startupReply(cm_seq, deadline)) |r| w.composited = std.mem.readInt(u32, r[8..12], .little) != 0;
+    if (!w.composited or w.argb_visual == null) log.info("no compositing manager or no ARGB visual: popups stay in the window", .{});
+    if (try w.startupReply(supported_seq, deadline)) |r| {
+        // The server's length, not ours: whole atoms, no more than fit.
+        const v = atomsIn(r);
+        const n = @min(v.len / 4 * 4, w.supported.len);
+        @memcpy(w.supported[0..n], v[0..n]);
+        w.supported_len = n;
+    }
+    w.moveresize = w.wm and ewmh.has(w.supported[0..w.supported_len], w.atoms.net_wm_moveresize);
+    w.capabilities = ewmh.capabilitiesOf(w.wm, w.supported[0..w.supported_len], null, w.atoms);
+    if (try w.startupReply(res_seq, deadline)) |r| w.readResources(r);
+    w.scale120 = resources.scaleOf(w.res.dpi);
+    w.width = w.toPixels(default_width);
+    w.height = w.toPixels(default_height);
+    // Held keys repeat once the server grants detectable autorepeat.
+    w.keys.repeatInfo(0, w.keys.delay);
+    const names = w.atoms;
+    w.scratch = try gpa.alloc(u8, w.conn.maxRequest());
+    errdefer gpa.free(w.scratch);
+    const wc = &w.conn;
+    w.window = try wc.newId();
+    w.gc = try wc.newId();
+    var buf: [64]u8 = undefined;
+    var cw = wire.Writer.begin(&buf, 1, 0); // CreateWindow, depth CopyFromParent
+    cw.card32(w.window);
+    cw.card32(w.root);
+    cw.int16(0);
+    cw.int16(0);
+    cw.card16(@intCast(w.width));
+    cw.card16(@intCast(w.height));
+    cw.card16(0); // border width
+    cw.card16(1); // InputOutput
+    cw.card32(0); // visual CopyFromParent: the root's
+    cw.values(&.{
+        .{ 0x1, 0 }, // background-pixmap None: nothing cleared before a frame
+        .{ 0x10, 1 }, // bit-gravity NorthWest: a resize keeps what's there
+        .{ 0x800, ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | PropertyChangeMask | @as(u32, if (w.xi == null) core_pointer else 0) },
+    }, false);
+    _ = try wc.send(try cw.finish(wc.setup.maximum_request_length), &.{});
+    var gc = wire.Writer.begin(&buf, 55, 0); // CreateGC
+    gc.card32(w.gc);
+    gc.card32(w.window);
+    gc.values(&.{.{ 0x10000, 0 }}, false); // graphics-exposures off
+    _ = try wc.send(try gc.finish(wc.setup.maximum_request_length), &.{});
+
+    try w.changeProperty(names.wm_protocols, p.atom, 32, std.mem.sliceAsBytes(&[_]u32{ names.wm_delete_window, names.net_wm_ping }));
+    try w.changeProperty(names.net_wm_window_type, p.atom, 32, std.mem.asBytes(&names.net_wm_window_type_normal));
+    // WM_HINTS: the input field, so the window manager gives it the keys.
+    try w.changeProperty(p.wm_hints, p.wm_hints, 32, std.mem.sliceAsBytes(&[9]u32{ 1, 1, 0, 0, 0, 0, 0, 0, 0 }));
+    var host: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&host)) == .SUCCESS) {
+        try w.changeProperty(p.wm_client_machine, p.string, 8, std.mem.sliceTo(&host.nodename, 0));
+        const pid: u32 = @intCast(linux.getpid());
+        try w.changeProperty(names.net_wm_pid, p.cardinal, 32, std.mem.asBytes(&pid));
+    }
+    try w.normalHints();
+    try w.setTitle(title);
+    try w.selectInput();
+    w.pushSize();
+    // What came while waiting at startup.
+    _ = try w.drain(Connection.max_queued);
+    w.flushLeave();
+    w.pushSize();
+    return w;
+}
+
+/// GetProperty of the root's _NET_SUPPORTING_WM_CHECK: whether an EWMH
+/// window manager runs (`wm`).
+fn askWm(w: *Window) Error!u64 {
+    var buf: [24]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 20, 0); // GetProperty, delete false
+    r.card32(w.root);
+    r.card32(w.atoms.net_supporting_wm_check);
+    r.card32(33); // WINDOW
+    r.card32(0);
+    r.card32(1);
+    return w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+/// A reply asked at startup, null when the server answered with an
+/// error.
+fn startupReply(w: *Window, seq: u64, deadline: i64) Error!?[]const u8 {
+    return w.conn.awaitReply(seq, deadline) catch |e| switch (e) {
+        error.RequestFailed => null,
+        else => |x| x,
+    };
+}
+
+/// A GetProperty reply's atoms: the value when it is ATOM in 32-bit
+/// items (another client may have set anything), else none.
+fn atomsIn(reply: []const u8) []const u8 {
+    const v = wire.propertyValue(reply) catch return "";
+    return if (v.type == p.atom and v.format == 32) v.value else "";
+}
+
+/// RESOURCE_MANAGER's reply read: STRING in bytes, else nothing set.
+fn readResources(w: *Window, reply: []const u8) void {
+    const v = wire.propertyValue(reply) catch return;
+    const text = if (v.type == p.string and v.format == 8) v.value else "";
+    w.res = resources.parse(text, v.bytes_after > 0);
+}
+
+/// GetProperty's answer: a window named, else none (an error too).
+// ponytail: read once at open; a window manager started later isn't
+// seen, nor is the named window checked for the property in turn.
+fn takeWm(w: *Window, seq: u64, deadline: i64) Error!bool {
+    const r = w.conn.awaitReply(seq, deadline) catch |e| switch (e) {
+        error.RequestFailed => return false,
+        else => |x| return x,
+    };
+    return r.len >= 36 and r[1] == 32 and std.mem.readInt(u32, r[16..20], .little) >= 1 and std.mem.readInt(u32, r[32..36], .little) != 0;
+}
+
+/// Asks each extension's versions (UseExtension for XKEYBOARD), one
+/// round trip for all; each an info log and null when the server lacks
+/// it, refuses it, or has one too old.
+fn versions(w: *Window, exts: [4]?Connection.Extension, deadline: i64) Error!void {
+    const c = &w.conn;
+    var seqs: [4]u64 = @splat(0);
+    var b8: [8]u8 = undefined;
+    var b12: [12]u8 = undefined;
+    if (exts[0]) |e| seqs[0] = try c.send(xkb.useExtension(&b8, e.major), &.{});
+    if (exts[1]) |e| seqs[1] = try c.send(xinput.queryVersion(&b8, e.major), &.{});
+    if (exts[2]) |e| seqs[2] = try c.send(cursor_.Render.queryVersion(&b12, e.major), &.{});
+    if (exts[3]) |e| seqs[3] = try c.send(randr.queryVersion(&b12, e.major), &.{});
+    if (exts[0] == null) log.info("the X server has no XKEYBOARD: keys come without names or text", .{});
+    if (exts[1] == null) log.info("the X server has no XInputExtension: core pointer events, no smooth scrolling", .{});
+    if (exts[2] == null) log.info("the X server has no RENDER: the window manager's cursor stays", .{});
+    if (exts[3] == null) log.info("the X server has no RANDR: frames every {d} ms", .{default_frame_ms});
+    for (exts, seqs, 0..) |ext, seq, i| {
+        const e = ext orelse continue;
+        const r = c.awaitReply(seq, deadline) catch |err| switch (err) {
+            error.RequestFailed => {
+                log.info("the X server refused extension {d}'s version (error {d})", .{ e.major, c.last_error });
+                continue;
+            },
+            else => |x| return x,
+        };
+        switch (i) {
+            0 => if (r[1] != 0 and e.first_event >= 64 and e.first_event <= 127) {
+                w.xkb_ext = e;
+            } else log.info("the X server's XKEYBOARD won't speak 1.0: keys come without names or text", .{}),
+            1 => if (xinput.versionOf(r)) |v| if (v[0] >= 2) {
+                w.xi = e;
+            } else log.info("the X server's XInput is {d}.{d}, before XI2: core pointer events", .{ v[0], v[1] }),
+            2 => w.render = cursor_.Render.ofVersion(e, r),
+            else => if (randr.versionOk(r) and e.first_event >= 64 and e.first_event <= 126) {
+                w.randr_ext = e;
+            } else log.info("the X server's RANDR is before 1.3: frames every {d} ms", .{default_frame_ms}),
+        }
+    }
+}
+
+/// Selects the extensions' events and asks what comes after startup:
+/// detectable autorepeat, the repeat controls, the keymap, the devices,
+/// the cursor formats.
+fn selectInput(w: *Window) Error!void {
+    const c = &w.conn;
+    if (w.xkb_ext) |x| {
+        try w.ask(.flags);
+        var b: [32]u8 = undefined;
+        _ = try c.send(xkb.selectEvents(&b, x.major), &.{});
+        try w.ask(.controls);
+        try w.ask(.map);
+    }
+    if (w.xi) |x| {
+        var b: [20]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, w.window), &.{});
+        _ = try c.send(xinput.selectRoot(&b, x.major, w.root), &.{});
+        try w.ask(.devices);
+    }
+    if (w.render != null) try w.ask(.formats);
+    // RESOURCE_MANAGER's changes (xrdb), and the monitors'.
+    var b16: [16]u8 = undefined;
+    var cr = wire.Writer.begin(&b16, 2, 0); // ChangeWindowAttributes
+    cr.card32(w.root);
+    cr.values(&.{.{ 0x800, PropertyChangeMask }}, false);
+    _ = try c.send(try cr.finish(c.setup.maximum_request_length), &.{});
+    if (w.randr_ext) |x| {
+        var b12: [12]u8 = undefined;
+        _ = try c.send(randr.selectInput(&b12, x.major, w.root), &.{});
+        try w.ask(.screen);
+    }
+}
+
+/// Sends `a`'s request, unless one is on its way: then it's asked again
+/// once that one lands.
+fn ask(w: *Window, a: Ask) Error!void {
+    for (w.pending[0..w.pending_len]) |q| if (q.ask == a or (a == .screen and q.ask == .crtc)) {
+        w.again.insert(a);
+        return;
+    };
+    var buf: [28]u8 = undefined;
+    const req = switch (a) {
+        .flags => xkb.perClientFlags(&buf, w.xkb_ext.?.major),
+        .controls => xkb.getControls(buf[0..8], w.xkb_ext.?.major),
+        .map => xkb.getMap(&buf, w.xkb_ext.?.major),
+        .devices => xinput.queryDevice(buf[0..8], w.xi.?.major),
+        .formats => cursor_.Render.queryFormats(buf[0..4], w.render.?.major),
+        .resources => wire.getProperty(buf[0..24], w.root, p.resource_manager, p.string, resources.max_bytes / 4),
+        .net_state => wire.getProperty(buf[0..24], w.window, w.atoms.net_wm_state, p.atom, max_states),
+        .allowed => wire.getProperty(buf[0..24], w.window, w.atoms.net_wm_allowed_actions, p.atom, max_allowed),
+        .screen => randr.getScreenResourcesCurrent(buf[0..8], w.randr_ext.?.major, w.root),
+        .crtc => randr.getCrtcInfo(buf[0..12], w.randr_ext.?.major, w.rr.crtcs[w.rr_at], w.rr.config_timestamp),
+        .origin => translateOrigin(buf[0..16], w.window, w.root),
+        .grab_pointer => if (w.grab_device) |dev| xinput.grabDevice(buf[0..28], w.xi.?.major, w.window, w.input_time, dev) else grabPointer(buf[0..24], w.window, w.input_time),
+        .grab_keyboard => grabKeyboard(buf[0..16], w.window, w.input_time),
+    };
+    const seq = try w.conn.send(req, &.{});
+    w.pending[w.pending_len] = .{ .seq = seq, .ask = a };
+    w.pending_len += 1;
+    if (a == .origin) w.origin_asked = w.origin_epoch;
+    if (a == .grab_pointer) w.grab_asked_xi = w.grab_device != null;
+}
+
+/// Whether `a` is on its way.
+fn asking(w: *const Window, a: Ask) bool {
+    for (w.pending[0..w.pending_len]) |q| if (q.ask == a) return true;
+    return false;
+}
+
+/// The ask `seq` answers, taken off `pending`.
+fn answered(w: *Window, seq: u64) ?Ask {
+    for (w.pending[0..w.pending_len], 0..) |q, i| if (q.seq == seq) {
+        w.pending[i] = w.pending[w.pending_len - 1];
+        w.pending_len -= 1;
+        return q.ask;
+    };
+    return null;
+}
+
+/// Takes the reply (or error: `bytes` null) to `a`, then asks again if
+/// it changed meanwhile.
+fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
+    if (a == .crtc) return w.takeCrtc(bytes);
+    if (a == .origin or a == .grab_pointer or a == .grab_keyboard) return w.takePopupAsk(a, bytes);
+    if (bytes) |b| switch (a) {
+        .flags => {
+            w.detectable = xkb.detectable(b);
+            if (!w.detectable) log.info("the X server won't detect autorepeat: its own repeats come as presses", .{});
+            w.applyRepeat();
+        },
+        .controls => {
+            w.controls = xkb.parseControls(b) catch {
+                log.info("the X server's keyboard controls didn't read: repeat as before", .{});
+                return w.askAgain(a);
+            };
+            w.applyRepeat();
+        },
+        .map => {
+            if (xkb.parseMap(w.gpa, b)) |km| {
+                var m = km;
+                if (w.controls) |*ctl| xkb.applyRepeats(&m, ctl);
+                w.keys.useKeymap(m);
+                w.map_retries = 0;
+            } else |e| if (e == error.OutOfMemory and w.map_retries < max_map_retries) {
+                // Asked again at once: its reply comes on a later turn.
+                w.map_retries += 1;
+                w.again.insert(.map);
+            } else log.warn("the X server's keymap didn't read ({t}): {s}", .{ e, if (w.keys.keymap == null) "keys come without names or text" else "keeping the last one" });
+        },
+        .devices => {
+            w.devices = xinput.parseDevices(b) catch blk: {
+                log.info("the X server's input devices didn't read: no smooth scrolling", .{});
+                break :blk .{};
+            };
+            w.scroller.reset();
+        },
+        .formats => {
+            w.render.?.takeFormats(b);
+            try w.applyCursor();
+        },
+        .resources => {
+            w.readResources(b);
+            try w.rescale(resources.scaleOf(w.res.dpi));
+        },
+        .net_state => {
+            const st = ewmh.stateOf(atomsIn(b), w.atoms);
+            w.state.maximized = st.maximized;
+            w.state.fullscreen = st.fullscreen;
+            w.assumed = false;
+            // A resize that came while this was on its way: the size
+            // come back to if it says floating, else nothing.
+            if (w.floating()) if (w.floating_size) |size| {
+                w.restore_width = w.toLogical(size[0]);
+                w.restore_height = w.toLogical(size[1]);
+            };
+            w.floating_size = null;
+        },
+        .allowed => {
+            const v = wire.propertyValue(b) catch wire.Property{ .type = 0, .format = 0, .value = "", .bytes_after = 0 };
+            if (v.type == p.atom and v.format == 32) {
+                const n = @min(v.value.len / 4 * 4, w.allowed.len);
+                @memcpy(w.allowed[0..n], v.value[0..n]);
+                w.allowed_len = n;
+            } else w.allowed_len = null;
+            w.capabilities = ewmh.capabilitiesOf(w.wm, w.supported[0..w.supported_len], if (w.allowed_len) |n| w.allowed[0..n] else null, w.atoms);
+        },
+        .screen => if (randr.parseResources(b)) |r| {
+            w.rr = r;
+            w.rr_at = 0;
+            w.rr_best = 0;
+            w.monitors_next_len = 0;
+            if (r.crtcs_len == 0) {
+                w.monitors_len = 0;
+                w.pace();
+            } else try w.ask(.crtc);
+        } else |_| {
+            log.info("the X server's RandR resources didn't read", .{});
+            w.rr_best = 0;
+            w.pace();
+        },
+        .crtc, .origin, .grab_pointer, .grab_keyboard => unreachable,
+    } else {
+        log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
+        if (a == .screen) {
+            w.rr_best = 0;
+            w.pace();
+        }
+    }
+    try w.askAgain(a);
+}
+
+/// A CRTC's mode taken (or its error passed over); the next CRTC asked,
+/// or after the last the frame time set and the resources asked again
+/// if they changed meanwhile.
+fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
+    if (bytes) |b| if (randr.crtcMode(b)) |mode| if (mode != 0) {
+        w.rr_best = @max(w.rr_best, w.rr.rateOf(mode));
+    };
+    // Where it is: popups are kept on the monitor their anchor is on.
+    if (bytes) |b| if (randr.crtcRect(b)) |r| if (w.monitors_next_len < w.monitors_next.len) {
+        w.monitors_next[w.monitors_next_len] = r;
+        w.monitors_next_len += 1;
+    };
+    w.rr_at += 1;
+    if (w.rr_at < w.rr.crtcs_len) return w.ask(.crtc);
+    w.monitors = w.monitors_next;
+    w.monitors_len = w.monitors_next_len;
+    w.pace();
+    try w.askAgain(.screen);
+}
+
+/// The frame time from the fastest monitor's rate (`rr_best`), else
+/// `default_frame_ms` (logged once).
+fn pace(w: *Window) void {
+    w.frame_ms = randr.frameMs(w.rr_best) orelse blk: {
+        if (!w.rr_logged) log.info("RandR names no monitor's refresh rate: frames every {d} ms", .{default_frame_ms});
+        w.rr_logged = true;
+        break :blk default_frame_ms;
+    };
+}
+
+/// A new scale (RESOURCE_MANAGER changed): the window keeps its pixels,
+/// so its logical size changes; the hints in pixels again, a `resize`,
+/// and the pointer where it is in the new logical pixels.
+fn rescale(w: *Window, scale120: u32) Error!void {
+    if (scale120 == w.scale120) return;
+    w.scale120 = scale120;
+    if (w.floating()) {
+        w.restore_width = w.toLogical(w.width);
+        w.restore_height = w.toLogical(w.height);
+    }
+    try w.normalHints();
+    w.pushSize();
+    if (w.pointer_at) |at| w.events.push(.{ .pointer_motion = at });
+}
+
+/// Neither maximized nor fullscreen.
+fn floating(w: *const Window) bool {
+    if (w.assumed) return !w.want_maximized and !w.want_fullscreen;
+    return !w.state.maximized and !w.state.fullscreen;
+}
+
+/// A logical size in pixels at the scale, rounded, 1 to `max_pixels`.
+fn toPixels(w: *const Window, logical_side: i32) i32 {
+    const v = @divFloor(@as(i64, logical_side) * w.scale120 + 60, 120);
+    return @intCast(std.math.clamp(v, 1, max_pixels));
+}
+
+/// Pixels as a logical size, rounded, at least 1.
+fn toLogical(w: *const Window, side: i32) i32 {
+    const v = @divFloor(@as(i64, side) * 120 + w.scale120 / 2, w.scale120);
+    return @intCast(std.math.clamp(v, 1, max_pixels));
+}
+
+fn askAgain(w: *Window, a: Ask) Error!void {
+    if (!w.again.contains(a)) return;
+    w.again.remove(a);
+    try w.ask(a);
+}
+
+/// The keyboard's repeat as the server says: its controls' delay and rate
+/// (and per-key bits) when it detects autorepeat, else none (its own).
+fn applyRepeat(w: *Window) void {
+    // Through an input method the server's repeats are the keys'.
+    const ours = w.detectable and !w.xim_repeat;
+    const ctl = w.controls orelse return w.keys.repeatInfo(if (ours) 25 else 0, w.keys.delay);
+    w.keys.repeatInfo(if (ours) ctl.rate() else 0, ctl.delay);
+    if (w.keys.keymap) |*km| xkb.applyRepeats(km, &ctl);
+}
+
+/// The X event masks a window selects (X protocol § Events).
+const KeyPressMask = 1 << 0;
+const KeyReleaseMask = 1 << 1;
+const PropertyChangeMask = 1 << 22;
+const FocusChangeMask = 1 << 21;
+/// Buttons, crossings and motion: selected only without XI2 (whose
+/// events take their place).
+const core_pointer = 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6;
+const ExposureMask = 1 << 15;
+const StructureNotifyMask = 1 << 17;
+const SubstructureNotifyMask = 1 << 19;
+const SubstructureRedirectMask = 1 << 20;
+
+/// Destroys the window and closes the connection.
+pub fn close(w: *Window) void {
+    w.xim.stop(w.imCtx());
+    w.closePopups() catch {};
+    // Those the out buffer couldn't destroy: the connection's end does.
+    for (w.popups[0..w.popups_len]) |pp| w.gpa.free(pp.pixels);
+    w.popups_len = 0;
+    w.freePopupResources() catch {};
+    const cx = w.selCtx();
+    w.clipboard.deinit(cx);
+    w.primary.deinit(cx);
+    if (!w.gone) w.destroy() catch {};
+    w.memory.free();
+    w.gpa.free(w.scratch);
+    w.gpa.free(w.cursor_env_mem);
+    w.keys.deinit();
+    if (w.zone_env) |*m| m.deinit();
+    w.wall.deinit();
+    w.conn.close();
+}
+
+/// FreeGC and FreeColormap of the popups'.
+fn freePopupResources(w: *Window) Error!void {
+    var buf: [8]u8 = undefined;
+    for ([_][2]u32{ .{ 60, w.popup_gc }, .{ 79, w.popup_colormap } }) |x| if (x[1] != 0) {
+        var r = wire.Writer.begin(&buf, @intCast(x[0]), 0);
+        r.card32(x[1]);
+        _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+    };
+    w.popup_gc = 0;
+    w.popup_colormap = 0;
+}
+
+fn destroy(w: *Window) Error!void {
+    const wc = &w.conn;
+    if (w.shm) |*s| try s.detach(wc);
+    var buf: [8]u8 = undefined;
+    var fg = wire.Writer.begin(&buf, 60, 0); // FreeGC
+    fg.card32(w.gc);
+    _ = try wc.send(try fg.finish(wc.setup.maximum_request_length), &.{});
+    var dw = wire.Writer.begin(&buf, 4, 0); // DestroyWindow
+    dw.card32(w.window);
+    _ = try wc.send(try dw.finish(wc.setup.maximum_request_length), &.{});
+    try w.freeCursors();
+}
+
+/// FreeCursor for each cursor made; their slots tried anew.
+fn freeCursors(w: *Window) Error!void {
+    for (&w.cursors.values) |*slot| {
+        if (slot.* == .xid) {
+            var buf: [8]u8 = undefined;
+            var fc = wire.Writer.begin(&buf, 95, 0); // FreeCursor
+            fc.card32(slot.xid);
+            _ = try w.conn.send(try fc.finish(w.conn.setup.maximum_request_length), &.{});
+        }
+        slot.* = .untried;
+    }
+}
+
+/// Replaces property `property` of the window with `data` of `type` in
+/// `format`-bit items.
+fn changeProperty(w: *Window, property: u32, @"type": u32, format: u8, data: []const u8) Error!void {
+    return w.changePropertyOn(w.window, property, @"type", format, data);
+}
+
+fn changePropertyOn(w: *Window, window: u32, property: u32, @"type": u32, format: u8, data: []const u8) Error!void {
+    var buf: [24 + max_title + 8]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 18, 0); // ChangeProperty, Replace
+    r.card32(window);
+    r.card32(property);
+    r.card32(@"type");
+    r.card8(format);
+    r.skip(3);
+    r.card32(@intCast(data.len / (format / 8)));
+    r.bytes(data);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+/// The environment the local zone is read from (`openFromEnv`'s `TZ`,
+/// `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, locale), null when opened by
+/// `open`.
+pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
+    return if (w.zone_env) |*m| m else null;
+}
+
+/// Starts the input method `env` names (`XMODIFIERS`' `@im=`, as
+/// Xlib; `openFromEnv` passes the process's): its server looked for at
+/// once, nothing waited for (`xim.zig`). None named: keys as they are.
+/// The strings are copied.
+pub fn setImEnv(w: *Window, env: xim_.Env) Error!void {
+    try w.xim.start(w.imCtx(), env);
+    w.imRepeat();
+}
+
+/// Says where the app's caret is (pixels), for input methods, or null
+/// when nothing takes text (Wayland's `setTextInput`): with the keyboard
+/// focus, keys go through the input method, its windows placed there.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    try w.xim.want(w.imCtx(), area, w.activated);
+    w.imRepeat();
+}
+
+/// What the input method's calls need of the window (tests call it too).
+pub fn imCtx(w: *Window) xim_.Ctx {
+    return .{ .conn = &w.conn, .root = w.root, .window = w.window, .atoms = &w.atoms, .now = Connection.now(), .event_seq = w.event_seq, .owner = w, .local = imLocal, .push = imPush };
+}
+
+/// A key the input method gave back, or kept from it: handled as the
+/// server's (on the window or one of its popups).
+fn imLocal(owner: *anyopaque, b: *const [32]u8) void {
+    const w: *Window = @ptrCast(@alignCast(owner));
+    if (w.inputOffset(card32(b, 12)) == null) return;
+    // Its own modifiers for it, late as it may come; the keyboard's
+    // (XKB's StateNotify, the latest key's) back after it.
+    // Nor its time: the latest input's stays (a press since).
+    const mods = w.keys.mods;
+    const group = w.keys.group;
+    const time = w.input_time;
+    w.keyEvent(b, b[0] & 0x7f == 2);
+    w.keys.mods = mods;
+    w.keys.group = group;
+    w.input_time = time;
+}
+
+fn imPush(owner: *anyopaque, e: Event) void {
+    const w: *Window = @ptrCast(@alignCast(owner));
+    w.push(e);
+}
+
+/// zui's key repeat off while keys go through the input method (the
+/// server's repeats go through it), back once they don't.
+fn imRepeat(w: *Window) void {
+    if (w.xim.focused() == w.xim_repeat) return;
+    w.xim_repeat = !w.xim_repeat;
+    w.applyRepeat();
+}
+
+/// Puts `text` on the clipboard (plain text): the window owns CLIPBOARD
+/// from the latest input's time and answers pastes (`selection.zig`).
+/// False when it stays in the window: before any input (logged).
+pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
+    return copyText(&w.clipboard, w.selCtx(), text);
+}
+
+fn copyText(s: *selection.Selection, cx: selection.Ctx, text: []const u8) Error!bool {
+    return s.copy(cx, &.{.{ .mime = formats.text, .data = text }}) catch |err| switch (err) {
+        error.InvalidFormat => unreachable, // formats.text is valid
+        else => |e| e,
+    };
+}
+
+/// What the selections' calls need of the window.
+fn selCtx(w: *Window) selection.Ctx {
+    return .{ .conn = &w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers } };
+}
+
+/// The clipboard's text, in a new allocation; null when it holds none,
+/// and while another client's text is read (the first call starts it; a
+/// `paste` event says it is in, then this returns it).
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.clipboard.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// Puts the same thing on the clipboard in several formats (`items`:
+/// MIME type and bytes each, copied), as `setClipboard`.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
+    return w.clipboard.copy(w.selCtx(), items);
+}
+
+/// The clipboard's data in the first of `wanted` (best first; plain
+/// text's names stand for each other) it has, in a new allocation; null
+/// when it has none of them, and while another client's is read (a
+/// `paste` event says it is in). Asking for another type while one is
+/// read gives null until that read is in.
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
+    return w.clipboard.paste(w.selCtx(), gpa, wanted);
+}
+
+/// Makes `text` the primary selection (PRIMARY), as `setClipboard`.
+pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
+    return copyText(&w.primary, w.selCtx(), text);
+}
+
+/// The primary selection's text, as `readClipboard`.
+pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.primary.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// The selections' deadlines and owed chunks, then a `paste` event for
+/// each read finished; true when one was.
+fn tickSelections(w: *Window) Error!bool {
+    const cx = w.selCtx();
+    try w.clipboard.tick(cx);
+    try w.primary.tick(cx);
+    return w.announce();
+}
+
+fn announce(w: *Window) bool {
+    const a = w.clipboard.announce();
+    const b = w.primary.announce();
+    if (a or b) w.push(.paste);
+    return a or b;
+}
+
+/// Arms the wall-clock timer for `at` (ns since 1970), or disarms it.
+pub fn setWallTimer(w: *Window, at: ?i96) bool {
+    return w.wall.arm(at);
+}
+
+/// What the wall-clock timer says.
+pub fn takeWallTimer(w: *Window) wall_timer.Wake {
+    return w.wall.take();
+}
+
+/// Sets the title: WM_NAME and _NET_WM_NAME, cut on a character at
+/// `max_title` bytes.
+// ponytail: WM_NAME is UTF8_STRING, not the ICCCM's STRING or
+// COMPOUND_TEXT: window managers from before EWMH show it as Latin-1.
+pub fn setTitle(w: *Window, title: []const u8) Error!void {
+    var n = @min(title.len, max_title);
+    while (n > 0 and n < title.len and title[n] & 0xc0 == 0x80) n -= 1;
+    try w.changeProperty(p.wm_name, w.atoms.utf8_string, 8, title[0..n]);
+    try w.changeProperty(w.atoms.net_wm_name, w.atoms.utf8_string, 8, title[0..n]);
+}
+
+/// Names the app (a reverse DNS id, as the desktop entry's): WM_CLASS,
+/// its instance and class both the id. Set before the first frame, it
+/// is there as the window maps (window managers read it then).
+pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void {
+    if (!app_id.valid(id)) return error.InvalidAppId;
+    var buf: [2 * (app_id.max_len + 1)]u8 = undefined;
+    const class = std.fmt.bufPrint(&buf, "{s}\x00{s}\x00", .{ id, id }) catch unreachable;
+    try w.changeProperty(p.wm_class, p.string, 8, class);
+}
+
+/// Asks for a size in logical pixels (clamped to 1..`max_pixels`, then
+/// times the scale): before the
+/// window maps, the size it maps at (WM_NORMAL_HINTS' user size);
+/// after, a ConfigureWindow the window manager may grant (its
+/// ConfigureNotify says).
+pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
+    const lw = std.math.clamp(width, 1, max_pixels);
+    const lh = std.math.clamp(height, 1, max_pixels);
+    const cw = w.toPixels(lw);
+    const ch = w.toPixels(lh);
+    var buf: [20]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 12, 0); // ConfigureWindow
+    r.card32(w.window);
+    r.values(&.{ .{ 0x4, @intCast(cw) }, .{ 0x8, @intCast(ch) } }, true);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+    if (w.mapped) return;
+    w.asked_width = cw;
+    w.asked_height = ch;
+    w.width = cw;
+    w.height = ch;
+    w.restore_width = lw;
+    w.restore_height = lh;
+    try w.normalHints();
+    w.pushSize();
+}
+
+/// The smallest and largest size the window may take, logical
+/// (WM_NORMAL_HINTS' minimum and maximum in pixels; 0 none).
+pub fn setLimits(w: *Window, limits: WindowFrame.Limits) Error!void {
+    w.limits = limits.sane();
+    try w.normalHints();
+}
+
+/// WM_NORMAL_HINTS (ICCCM § 4.1.2.3) from `limits` and the size asked,
+/// in pixels at the scale.
+fn normalHints(w: *Window) Error!void {
+    var h: [18]u32 = @splat(0);
+    if (w.asked_width > 0) {
+        h[0] |= 2 | 8; // USSize, PSize
+        h[3] = @intCast(w.asked_width);
+        h[4] = @intCast(w.asked_height);
+    }
+    const l = w.limits;
+    if (l.min_width > 0 or l.min_height > 0) {
+        h[0] |= 16; // PMinSize
+        h[5] = @intCast(if (l.min_width > 0) w.toPixels(l.min_width) else 0);
+        h[6] = @intCast(if (l.min_height > 0) w.toPixels(l.min_height) else 0);
+    }
+    if (l.max_width > 0 or l.max_height > 0) {
+        h[0] |= 32; // PMaxSize
+        h[7] = @intCast(if (l.max_width > 0) w.toPixels(l.max_width) else max_pixels);
+        h[8] = @intCast(if (l.max_height > 0) w.toPixels(l.max_height) else max_pixels);
+    }
+    try w.changeProperty(p.wm_normal_hints, p.wm_size_hints, 32, std.mem.sliceAsBytes(&h));
+}
+
+/// Shows `c` over the window: the theme's image (`setCursorEnv`) made a
+/// cursor through RENDER, once per shape; with no image for it (or no
+/// RENDER) the window manager's.
+pub fn setCursor(w: *Window, c: Cursor) Error!void {
+    w.cursor = c;
+    try w.applyCursor();
+}
+
+/// Says where the cursor theme is (`openFromEnv` passes the
+/// environment's); no theme or size given: Xcursor.theme and
+/// Xcursor.size from the resources, else 24 at the window's scale. The
+/// strings are copied, the cursors made before freed.
+// ponytail: the resources' cursor theme and size as they were here; a
+// later xrdb isn't followed.
+pub fn setCursorEnv(w: *Window, given: xcursor.Env) Error!void {
+    // The environment's theme and size, else the resources' (Xcursor.*),
+    // else 24 at the window's scale.
+    var env = given;
+    var size_buf: [12]u8 = undefined;
+    if (env.theme == null or env.theme.?.len == 0) env.theme = w.res.cursorTheme();
+    if (env.size == null or env.size.?.len == 0) {
+        env.size = std.fmt.bufPrint(&size_buf, "{d}", .{w.res.cursor_size orelse 24 * w.scale120 / 120}) catch unreachable;
+    }
+    const copy = try xcursor.dupeEnv(w.gpa, env);
+    w.gpa.free(w.cursor_env_mem);
+    w.cursor_env_mem = copy.mem;
+    w.cursor_env = copy.env;
+    try w.freeCursors();
+    w.cursor_shown = null;
+    try w.applyCursor();
+}
+
+/// Says which environment variables pick the Compose file, as Wayland's
+/// (`XCOMPOSEFILE`, `HOME`, `LC_ALL`, `LC_CTYPE`, `LANG`); the strings
+/// must outlive the window.
+pub fn setComposeEnv(w: *Window, env: @import("../wayland/compose.zig").Env) void {
+    w.keys.compose_env = env;
+}
+
+/// Sets the wanted cursor on the window once RENDER's formats are in;
+/// an image the out buffer has no room for now waits for the next call.
+fn applyCursor(w: *Window) Error!void {
+    if (w.cursor_shown == w.cursor or w.gone) return;
+    const r = if (w.render) |*x| x else return;
+    if (!r.ready()) return;
+    const slot = w.cursors.getPtr(w.cursor);
+    if (slot.* == .untried) {
+        // A cursor is cosmetic: failing to load one keeps the window
+        // manager's, it never stops the window.
+        const env = w.cursor_env orelse return;
+        var loaded = (xcursor.load(w.gpa, env, w.cursor, xcursor.size(env)) catch null) orelse {
+            log.info("no themed cursor for {t}: the window manager's stays", .{w.cursor});
+            slot.* = .missing;
+            return w.defineCursor(0);
+        };
+        defer loaded.deinit(w.gpa);
+        if (!w.conn.fits(loaded.pixels.len + 256)) return;
+        slot.* = if (try r.make(&w.conn, w.scratch, w.root, &loaded)) |id| .{ .xid = id } else .missing;
+    }
+    try w.defineCursor(if (slot.* == .xid) slot.xid else 0);
+}
+
+/// ChangeWindowAttributes' cursor: `xid`, or 0 for the parent's.
+fn defineCursor(w: *Window, xid: u32) Error!void {
+    try w.cursorOn(w.window, xid);
+    w.cursor_shown = w.cursor;
+    w.cursor_xid = xid;
+    // Popups show the window's cursor (those the out buffer can't take
+    // now at the next sync).
+    for (w.popups[0..w.popups_len]) |*pp| if (!pp.destroyed and w.room(16)) {
+        try w.cursorOn(pp.xid, xid);
+        pp.cursor = xid;
+    };
+}
+
+fn cursorOn(w: *Window, window: u32, xid: u32) Error!void {
+    var buf: [16]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 2, 0); // ChangeWindowAttributes
+    r.card32(window);
+    r.values(&.{.{ 0x4000, xid }}, false);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+/// Says who draws the title bar and borders: `.client` takes the
+/// window manager's frame away (_MOTIF_WM_HINTS with no decorations, as
+/// GTK's client-side decorations do), `.server` puts it back (the hint
+/// deleted, if set). `decorations` says which; without a window manager
+/// no frame shows either way.
+// ponytail: no _GTK_FRAME_EXTENTS (the shadow zui's frame draws isn't
+// told to the window manager, which snaps and tiles to the window's
+// edge).
+pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
+    switch (d) {
+        .client => {
+            try w.changeProperty(w.atoms.motif_wm_hints, w.atoms.motif_wm_hints, 32, std.mem.sliceAsBytes(&ewmh.motif_no_decorations));
+            w.motif = true;
+        },
+        .server => if (w.motif) {
+            var buf: [12]u8 = undefined;
+            var r = wire.Writer.begin(&buf, 19, 0); // DeleteProperty
+            r.card32(w.window);
+            r.card32(w.atoms.motif_wm_hints);
+            _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+            w.motif = false;
+        },
+    }
+    w.decorations = d;
+}
+
+/// Asks the window manager for what the window's title bar or borders
+/// were used for (EWMH, `ewmh.zig`): maximize and fullscreen through
+/// _NET_WM_STATE (before the window maps, the state it maps with),
+/// minimize through WM_CHANGE_STATE, move and resize from the button
+/// press held (_NET_WM_MOVERESIZE, the press's grab let go first; the
+/// pointer then leaves, the window manager has it), the window menu at
+/// a point (_GTK_SHOW_WINDOW_MENU). `close` queues a `close` event.
+/// Without a window manager, or what it supports, the rest do nothing.
+// ponytail: a minimize before the window maps is dropped (WM_HINTS'
+// initial state would do).
+pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
+    if (r == .close) return w.push(.close);
+    if (!w.wm or w.gone) return;
+    const a = &w.atoms;
+    switch (r) {
+        .maximize, .unmaximize, .fullscreen, .unfullscreen => {
+            const on = r == .maximize or r == .fullscreen;
+            const maximize = r == .maximize or r == .unmaximize;
+            if (!w.mapped) {
+                // Nothing the window manager can't do.
+                if (on and !(if (maximize) w.capabilities.maximize else w.capabilities.fullscreen)) return;
+                if (maximize) w.want_maximized = on else w.want_fullscreen = on;
+                var list: [3]u32 = undefined;
+                const atoms = ewmh.stateAtoms(&list, w.want_maximized, w.want_fullscreen, w.atoms);
+                return w.changeProperty(a.net_wm_state, p.atom, 32, std.mem.sliceAsBytes(atoms));
+            }
+            const first = if (maximize) a.net_wm_state_maximized_vert else a.net_wm_state_fullscreen;
+            const second = if (maximize) a.net_wm_state_maximized_horz else 0;
+            try w.message(a.net_wm_state, .{ if (on) ewmh.add else ewmh.remove, first, second, ewmh.from_app, 0 });
+        },
+        .minimize => if (w.mapped) try w.message(a.wm_change_state, .{ ewmh.iconic, 0, 0, 0, 0 }),
+        .move, .resize => {
+            if (!w.moveresize) return;
+            const dir = ewmh.direction(r) orelse return;
+            const held = w.press orelse return;
+            try w.ungrab(held);
+            try w.message(a.net_wm_moveresize, .{ coord(held.root_x), coord(held.root_y), dir, held.button, ewmh.from_app });
+            w.press = null;
+            w.ungrab_enter = true;
+            w.leave();
+        },
+        .window_menu => |at| {
+            if (!w.capabilities.window_menu) return;
+            const held = w.press orelse return;
+            try w.ungrab(held);
+            try w.message(a.gtk_show_window_menu, .{ held.device orelse 0, coord(held.root_x + (at.x - held.x)), coord(held.root_y + (at.y - held.y)), 0, 0 });
+            w.press = null;
+            w.ungrab_enter = true;
+            w.leave();
+        },
+        .close => unreachable,
+    }
+}
+
+/// A position for a client message: whole pixels, NaN 0.
+fn coord(v: f32) u32 {
+    if (std.math.isNan(v)) return 0;
+    const n: i32 = @intFromFloat(std.math.clamp(@round(v), -32768, 32767));
+    return @bitCast(n);
+}
+
+/// A ClientMessage about the window to the root (the window manager).
+fn message(w: *Window, @"type": u32, data: [5]u32) Error!void {
+    var buf: [44]u8 = undefined;
+    _ = try w.conn.send(ewmh.clientMessage(&buf, w.root, w.window, @"type", data), &.{});
+}
+
+/// Lets go of the implicit grab a held press made (XI2's, or the
+/// core's), so the window manager can take the pointer.
+fn ungrab(w: *Window, held: Press) Error!void {
+    var buf: [12]u8 = undefined;
+    if (held.device) |dev| if (w.xi) |x| {
+        _ = try w.conn.send(xinput.ungrabDevice(&buf, x.major, dev, held.time), &.{});
+        return;
+    };
+    var r = wire.Writer.begin(&buf, 27, 0); // UngrabPointer
+    r.card32(held.time);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+/// Asks the window manager to bring the window to the front and focus
+/// it (_NET_ACTIVE_WINDOW) at the time in `token` (a launcher's startup
+/// id, `..._TIME<n>`), else the latest input's. The window manager
+/// decides; before the window maps, sent once it does; nothing without
+/// one.
+// ponytail: with no time in the token and no input yet the time is 0
+// (CurrentTime), which focus-stealing prevention may refuse; a launcher's
+// DESKTOP_STARTUP_ID is #931.
+pub fn activate(w: *Window, token: []const u8) Error!void {
+    const time = ewmh.timeOfToken(token) orelse w.input_time;
+    if (!w.mapped) {
+        if (w.wm) w.activate_at = time;
+        return;
+    }
+    try w.activeWindow(time);
+}
+
+/// `activate` at the latest input's time (#564: another window of the
+/// app asked).
+pub fn raise(w: *Window) Error!void {
+    try w.activeWindow(w.input_time);
+}
+
+fn activeWindow(w: *Window, time: u32) Error!void {
+    if (!w.wm or !w.mapped or w.gone) return;
+    try w.message(w.atoms.net_active_window, .{ ewmh.from_app, time, 0, 0, 0 });
+}
+
+/// The window's handle for other clients: its XID in hex, what a portal
+/// dialog takes as its parent (`x11:<xid>`, `handle_kind`).
+pub fn exportHandle(w: *Window) Error!?[]const u8 {
+    return std.fmt.bufPrint(&w.handle_buf, "{x}", .{w.window}) catch unreachable;
+}
+
+/// Puts `e` in the window's queue as if the server had sent it.
+pub fn inject(w: *Window, e: Event) void {
+    w.events.push(e);
+}
+
+/// The next event, or null when there is none.
+pub fn nextEvent(w: *Window) ?Event {
+    return w.events.pop();
+}
+
+/// The buffer to draw the next frame into, at the window's size; the
+/// last frame is in it (one buffer). Made again when the size changed.
+// ponytail: one buffer, so a frame waits for the server to have read
+// the last (ShmCompletion); two would draw while it reads.
+pub fn frame(w: *Window) Error!Buffer {
+    if (w.shm) |*s| if (s.pending > 0 and !s.waiting(Connection.now())) {
+        // A completion that never came: the server may still read the
+        // memory, so the frame goes whole into new memory, a new segment.
+        log.info("no ShmCompletion in {d} ms: the frame goes whole into new memory", .{present_.Shm.completion_ms});
+        try s.retire(&w.conn);
+        w.memory_width = 0;
+        w.stale = true;
+    };
+    if (w.memory_width != w.width or w.memory_height != w.height) {
+        if (w.shm) |*s| try s.detach(&w.conn);
+        w.memory.free();
+        w.drawn = false;
+        w.memory_width = 0;
+        w.memory_height = 0;
+        const n = @as(usize, @intCast(w.width)) * @as(usize, @intCast(w.height)) * 4;
+        w.memory = try present_.Memory.make(n);
+        w.memory_width = w.width;
+        w.memory_height = w.height;
+        w.fitOut();
+        if (w.shm) |*s| if (!s.broken) try s.attach(&w.conn, &w.memory);
+    }
+    return .{
+        .pixels = w.pixels(),
+        .width = w.memory_width,
+        .height = w.memory_height,
+        .scale = w.scale(),
+        .stride = @intCast(w.memory_width),
+    };
+}
+
+/// The out buffer's limit: room for the window's frame and each popup's
+/// in strips (and their headers) while the server reads slowly; past it
+/// they wait. Without it a popup bigger than the limit never sends its
+/// last rows (each try starts again at the top).
+fn fitOut(w: *Window) void {
+    var most = w.memory.mem.len;
+    for (w.popups[0..w.popups_len]) |pp| most = @max(most, pp.pixels.len * 4);
+    w.conn.out_limit = @max(Connection.default_out_limit, most + most / 64 + (64 << 10));
+}
+
+fn pixels(w: *const Window) []u32 {
+    return @as([*]u32, @ptrCast(w.memory.mem.ptr))[0 .. w.memory.mem.len / 4];
+}
+
+/// Shows `f` (from `frame`): maps the window first time, then puts the
+/// `damage` areas (null: all of it) in it, through shared memory or in
+/// strips. The next frame comes `frame_ms` later, and once the server
+/// has read the shared memory.
+pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
+    if (w.gone) return;
+    if (!w.mapped) {
+        var buf: [8]u8 = undefined;
+        var r = wire.Writer.begin(&buf, 8, 0); // MapWindow
+        r.card32(w.window);
+        _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+        w.mapped = true;
+        w.assumed = true;
+        if (w.activate_at) |time| {
+            w.activate_at = null;
+            try w.activeWindow(time);
+        }
+    }
+    const t = Connection.now();
+    const all = [_]Area{.{ .x = 0, .y = 0, .width = f.width, .height = f.height }};
+    const areas: []const Area = if (w.stale or w.owed) &all else damage orelse &all;
+    w.stale = false;
+    w.owed = false;
+    for (areas) |a| if (!try w.put(a)) break;
+    w.drawn = true;
+    w.next_frame_ms = t + w.frame_ms;
+}
+
+/// Puts area `a` of the frame in memory in the window, clipped to it.
+/// False when strips didn't fit the out buffer: the next frame goes
+/// whole (`stale`).
+fn put(w: *Window, a: Area) Error!bool {
+    const x0 = std.math.clamp(a.x, 0, w.memory_width);
+    const y0 = std.math.clamp(a.y, 0, w.memory_height);
+    const x1 = std.math.clamp(a.x +| a.width, x0, w.memory_width);
+    const y1 = std.math.clamp(a.y +| a.height, y0, w.memory_height);
+    if (x1 == x0 or y1 == y0) return true;
+    const clipped: Area = .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
+    if (present_.Shm.usable(&w.shm)) {
+        try w.shm.?.put(&w.conn, w.window, w.gc, w.depth, w.memory_width, w.memory_height, clipped);
+    } else if (!try present_.putStrips(&w.conn, w.scratch, w.window, w.gc, w.depth, w.pixels(), @intCast(w.memory_width), clipped)) {
+        w.owed = true;
+        return false;
+    }
+    return true;
+}
+
+/// Whether the next `present` must send the whole frame though it draws
+/// the same: nothing shown yet, or shared memory refused since.
+pub fn needsCommit(w: *const Window) bool {
+    return w.stale or w.owed;
+}
+
+/// Paces a frame that showed nothing new: the next comes `frame_ms`
+/// later.
+pub fn requestFrame(w: *Window) Error!void {
+    const t = Connection.now();
+    if (w.next_frame_ms <= t) w.next_frame_ms = t + w.frame_ms;
+}
+
+/// Whether a frame may be drawn now: its time has come, the last one's
+/// requests are written, and the server has read its shared memory (or
+/// `Shm.completion_ms` went by).
+pub fn canDraw(w: *const Window) bool {
+    if (w.gone or w.conn.wantsWrite()) return false;
+    const t = Connection.now();
+    if (w.shm) |s| if (s.waiting(t)) return false;
+    return t >= w.next_frame_ms;
+}
+
+/// Waits up to `timeout_ms` (null: forever, cut to the next frame's
+/// time) for the server, `wake_fd`, `watch_fds`, `app_fds` or the wall
+/// timer, and handles what the server sent. False on timeout.
+pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+    const timer = 2 + max_watched;
+    const app = timer + 1;
+    var all: [app + max_app_fds]linux.pollfd = undefined;
+    const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
+    @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
+    fds[0] = .{ .fd = w.conn.fd, .events = if (w.conn.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, .revents = 0 };
+    fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
+    for (fds[2..timer], w.watch_fds) |*f, fd| f.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[timer] = .{ .fd = w.wall.fd, .events = linux.POLL.IN, .revents = 0 };
+    var timeout: i32 = timeout_ms orelse -1;
+    const t = Connection.now();
+    var due = w.next_frame_ms;
+    if (w.shm) |s| if (s.waiting(t)) {
+        due = @max(due, s.since + present_.Shm.completion_ms);
+    };
+    const left = due - t;
+    if (left > 0) {
+        const soon: i32 = @intCast(@min(left, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    }
+    if (w.keys.timeout(t)) |ms| {
+        const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    }
+    for ([_]?i64{ w.clipboard.timeout(t), w.primary.timeout(t), w.xim.timeout(t) }) |due_ms| if (due_ms) |ms| {
+        const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    };
+    // Messages read last turn and not handled yet: no waiting.
+    if (w.conn.ready()) timeout = 0;
+    while (true) {
+        const rc = linux.poll(fds.ptr, fds.len, timeout);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+    if (fds[0].revents & linux.POLL.OUT != 0) try w.conn.flush();
+    const readable = fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0 or w.conn.ready();
+    if (readable) try w.dispatch();
+    if (w.owed and w.drawn and !w.gone and !w.conn.wantsWrite()) {
+        // The server read what was queued: the whole frame, now.
+        w.owed = false;
+        _ = try w.put(.{ .x = 0, .y = 0, .width = w.memory_width, .height = w.memory_height });
+    }
+    if (!w.gone and !w.conn.wantsWrite()) {
+        // So too popups whose strips didn't fit, and a sync put off.
+        for (w.popups[0..w.popups_len]) |*pp| if (pp.stale and pp.drawn and pp.mapped and !pp.done and !pp.destroyed) {
+            pp.stale = false;
+            if (!try w.putPopup(pp, .{ .x = 0, .y = 0, .width = pp.pixels_width, .height = pp.pixels_height })) {
+                pp.stale = true;
+                break;
+            }
+        };
+        if (w.sync_owed) {
+            w.sync_owed = false;
+            w.popup_changes +%= 1;
+        }
+    }
+    var woken = false;
+    for (fds[1..]) |f| woken = woken or f.revents != 0;
+    const repeated = w.keys.tick(&w.events, Connection.now());
+    const pasted = try w.tickSelections();
+    const typed = try w.xim.tick(w.imCtx());
+    w.imRepeat();
+    return readable or woken or repeated or pasted or typed;
+}
+
+/// Reads what the server sent, without blocking, and handles it: at
+/// most `max_reads` reads and `max_messages` messages (the rest next
+/// turn: `wait` doesn't block while some are read).
+pub fn dispatch(w: *Window) Error!void {
+    var handled: usize = 0;
+    for (0..max_reads) |_| {
+        handled += try w.drain(max_messages - handled);
+        if (handled == max_messages or !try w.conn.receive()) break;
+    }
+    w.flushLeave();
+    _ = w.announce();
+    w.pushSize();
+    w.imRepeat();
+}
+
+/// Handles at most `most` whole messages read; how many it did.
+fn drain(w: *Window, most: usize) Error!usize {
+    var n: usize = 0;
+    while (n < most) : (n += 1) {
+        const m = try w.conn.next() orelse break;
+        // A leave held for an enter into another of the window's
+        // surfaces: anything else comes after it.
+        if (w.held_leave and !w.isEnter(m.bytes)) w.flushLeave();
+        switch (m.kind) {
+            .event => if (m.bytes[0] == wire.generic_event) {
+                try w.handleGeneric(m.bytes);
+            } else if (m.bytes.len == 32) {
+                w.event_seq = m.seq;
+                try w.handleEvent(m.bytes[0..32]);
+            },
+            .err => try w.handleError(m.bytes, m.seq),
+            .reply => if (try w.xim.reply(w.imCtx(), m.seq, m.bytes)) {} else if (w.answered(m.seq)) |a| {
+                try w.take(a, m.bytes);
+            } else if (!w.names.reply(m.seq, m.bytes)) {
+                if (!try w.clipboard.reply(w.selCtx(), m.seq, m.bytes)) _ = try w.primary.reply(w.selCtx(), m.seq, m.bytes);
+            },
+        }
+    }
+    return n;
+}
+
+/// A `resize` event when the size changed since the last one.
+fn pushSize(w: *Window) void {
+    const size: Event.Size = .{ .width = w.width, .height = w.height, .scale = w.scale() };
+    if (std.meta.eql(size, w.reported_size)) return;
+    w.reported_size = size;
+    w.events.push(.{ .resize = size });
+}
+
+/// The scale as a factor.
+pub fn scale(w: *const Window) f32 {
+    return @as(f32, @floatFromInt(w.scale120)) / 120;
+}
+
+/// `e` after the size it came after.
+fn push(w: *Window, e: Event) void {
+    w.pushSize();
+    w.events.push(e);
+}
+
+fn card32(b: *const [32]u8, at: usize) u32 {
+    return std.mem.readInt(u32, b[at..][0..4], .little);
+}
+
+fn card16(b: *const [32]u8, at: usize) u16 {
+    return std.mem.readInt(u16, b[at..][0..2], .little);
+}
+
+fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
+    if (w.shm) |*s| if (s.event(b)) return;
+    // XKB's events from the server only (another client's has the top
+    // bit, and so no extension's number).
+    if (w.xkb_ext) |x| if (b[0] == x.first_event) return w.xkbEvent(b);
+    // RandR's screen or CRTC changes, from the server: the rates again.
+    if (w.randr_ext) |x| if (b[0] == x.first_event + randr.screen_change_notify or b[0] == x.first_event + randr.notify) return w.ask(.screen);
+    // The window's own structure only from the server (another client's
+    // SendEvent sets the top bit); ClientMessages are always sent ones.
+    switch (b[0]) {
+        12, 12 | 0x80 => if (card32(b, 4) == w.window and w.drawn) { // Expose: the last frame back
+            _ = try w.put(.{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) });
+        } else if (w.popupByXid(card32(b, 4))) |pp| if (pp.drawn) {
+            if (!try w.putPopup(pp, .{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) })) pp.stale = true;
+        },
+        22 => if (w.popupByXid(card32(b, 8))) |pp| { // ConfigureNotify
+            // One answering a move of ours before the last: passed over.
+            if (w.event_seq >= pp.configure_seq) w.popupConfigured(pp, b);
+        } else if (card32(b, 8) == w.window) {
+            w.width = std.math.clamp(card16(b, 20), 1, max_pixels);
+            w.height = std.math.clamp(card16(b, 22), 1, max_pixels);
+            // The size it comes back to: a floating one's, not one the
+            // window manager gives as it maximizes (its state on its
+            // way: the configure came first).
+            // A state read on its way, whatever the state was: kept
+            // until it says floating (a restore's configure comes while
+            // the state is still maximized), dropped if it doesn't.
+            if (w.asking(.net_state)) {
+                w.floating_size = .{ w.width, w.height };
+            } else if (w.floating()) {
+                w.restore_width = w.toLogical(w.width);
+                w.restore_height = w.toLogical(w.height);
+            }
+        },
+        // MapNotify, ReparentNotify: mapped by the server (the window
+        // manager); its state read from then on.
+        19, 21 => if (card32(b, 8) == w.window) {
+            // Mapped again (restored): popups of their own again.
+            if (b[0] == 19 and w.unmapped) {
+                w.unmapped = false;
+                w.popup_changes +%= 1;
+            }
+            if (!w.wm_mapped and w.mapped) {
+                w.wm_mapped = true;
+                try w.ask(.net_state);
+            }
+        },
+        17 => if (try w.xim.destroyed(w.imCtx(), b)) {} else if (w.popupByXid(card32(b, 8))) |pp| { // DestroyNotify
+            // Another client destroyed a popup: done, its XID not ours.
+            pp.destroyed = true;
+            try w.endPopup(pp);
+        } else if (card32(b, 8) == w.window and !w.gone) {
+            w.gone = true;
+            w.push(.close);
+            for (w.popups[0..w.popups_len]) |*pp| try w.endPopup(pp);
+        },
+        // UnmapNotify: a popup unmapped by another client: done; the
+        // window (minimized): its popups' windows destroyed, none made
+        // until it maps again.
+        18 => if (w.popupByXid(card32(b, 8))) |pp| {
+            try w.endPopup(pp);
+        } else if (card32(b, 8) == w.window) {
+            w.unmapped = true;
+            w.popup_changes +%= 1;
+            try w.closePopups();
+        },
+        33, 33 | 0x80 => if (try w.xim.clientMessage(w.imCtx(), b)) {} else if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
+            const what = card32(b, 12);
+            if (what == w.atoms.wm_delete_window) w.push(.close);
+            if (what == w.atoms.net_wm_ping) try w.pong(b);
+        },
+        28 => try w.propertyNotify(b), // PropertyNotify
+        // Selections (ICCCM § 2): requests and clears only from the
+        // server; a SelectionNotify is the owner's SendEvent.
+        29 => if (!w.clipboard.clear(w.selCtx(), b)) {
+            _ = w.primary.clear(w.selCtx(), b);
+        },
+        30 => if (!try w.clipboard.request(w.selCtx(), b)) {
+            _ = try w.primary.request(w.selCtx(), b);
+        },
+        31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b)) {
+            _ = try w.primary.notify(w.selCtx(), b);
+        },
+        // KeyPress, KeyRelease: through the input method when it takes them.
+        2, 3 => if (w.inputOffset(card32(b, 12)) != null and b[1] >= 8) {
+            if (b[0] == 2) w.input_time = card32(b, 4);
+            if (!try w.xim.key(w.imCtx(), b)) w.keyEvent(b, b[0] == 2);
+        },
+        // FocusIn, FocusOut: a child's isn't the window's, nor one while
+        // the keyboard is grabbed; the pointer's window's under
+        // PointerRoot focus (NotifyPointer) is only without a window
+        // manager (GTK's rule).
+        9, 10 => if (card32(b, 4) == w.window and b[1] != notify_inferior and (b[1] != notify_pointer or !w.wm) and b[8] != notify_while_grabbed) try w.focus(b[0] == 9),
+        4, 5, 6, 7, 8 => if (w.xi == null) if (w.inputOffset(card32(b, 12))) |off| try w.corePointer(b, off),
+        else => {},
+    }
+}
+
+/// A property changed (from the server: another client's SendEvent
+/// isn't heard): the resources on the root; the window's state and
+/// allowed actions once it maps (before, its _NET_WM_STATE is ours).
+fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
+    const window = card32(b, 4);
+    const atom = card32(b, 8);
+    // A paste's chunks on our property, a requestor's deletes on its own.
+    const cx = w.selCtx();
+    if (try w.clipboard.propertyChanged(cx, window, atom, b[16]) or try w.primary.propertyChanged(cx, window, atom, b[16])) return;
+    // The input method's properties, and the root's list of servers.
+    if (try w.xim.propertyChanged(w.imCtx(), window, atom, b[16])) return;
+    if (window == w.root and atom == p.resource_manager) return w.ask(.resources);
+    if (window != w.window or !w.mapped) return;
+    if (atom == w.atoms.net_wm_state) return if (w.wm_mapped) w.ask(.net_state);
+    if (atom == w.atoms.net_wm_allowed_actions) return w.ask(.allowed);
+}
+
+/// A crossing or focus change's detail for a child window's, and a focus
+/// change's for the window the pointer is in while focus follows it.
+const notify_inferior = 2;
+const notify_pointer = 5;
+/// A crossing or focus change's mode: not of a grab, and a focus change
+/// while the keyboard is grabbed.
+const notify_normal = 0;
+const notify_ungrab = 2;
+const notify_while_grabbed = 3;
+
+/// A key from the server: the modifiers and group its state says, then
+/// the key through the keymap. A press of a key already down is the
+/// server's repeat, dropped while zui repeats; keycodes under 8 aren't
+/// keys.
+fn keyEvent(w: *Window, b: *const [32]u8, pressed: bool) void {
+    const code = b[1];
+    if (code < 8) return;
+    const state = card16(b, 28);
+    w.keys.modifiers(state & 0xff, 0, 0, (state >> 13) & 3);
+    if (pressed) {
+        w.input_time = card32(b, 4);
+        // Through an input method the server's repeats are the keys'.
+        if (w.down.isSet(code) and w.detectable and !w.xim_repeat) return;
+        w.down.set(code);
+    } else w.down.unset(code);
+    w.pushSize();
+    w.keys.key(&w.events, code - 8, pressed, Connection.now());
+}
+
+/// The keyboard focus coming or going: an enter or leave when it changes.
+fn focus(w: *Window, in: bool) Error!void {
+    if (in == w.activated) return;
+    w.activated = in;
+    // Keys the input method holds come before the leave.
+    if (!in) try w.xim.want(w.imCtx(), w.xim.area, false);
+    w.pushSize();
+    if (in) w.keys.enter(&w.events) else {
+        w.keys.leave(&w.events);
+        w.down = .empty;
+    }
+    if (in) try w.xim.want(w.imCtx(), w.xim.area, true);
+    w.imRepeat();
+}
+
+/// XKB's events: the keymap or controls asked again, the modifiers and
+/// group taken.
+fn xkbEvent(w: *Window, b: *const [32]u8) Error!void {
+    switch (@as(xkb.Kind, @fromBackingInt(@intCast(b[1])))) {
+        .new_keyboard => {
+            try w.ask(.map);
+            try w.ask(.controls);
+        },
+        .map => try w.ask(.map),
+        .controls => try w.ask(.controls),
+        .state => {
+            const st = xkb.stateOf(b);
+            w.keys.modifiers(st.mods, 0, 0, st.group);
+        },
+        _ => {},
+    }
+}
+
+/// A button, motion or crossing without XI2 (core events: X protocol
+/// § Events, ButtonPress).
+fn corePointer(w: *Window, b: *const [32]u8, off: [2]f32) Error!void {
+    if (b[0] >= 4 and b[0] <= 6 and w.grabbedAway()) return w.awayPress(b[0] == 4, b[1]);
+    const x = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 24))))) + off[0];
+    const y = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 26))))) + off[1];
+    const mods = w.keys.modsOf(@truncate(card16(b, 28)));
+    switch (b[0]) {
+        4, 5 => w.button(b[1], b[0] == 4, .{ .x = x, .y = y, .root_x = @floatFromInt(@as(i16, @bitCast(card16(b, 20)))), .root_y = @floatFromInt(@as(i16, @bitCast(card16(b, 22)))), .button = b[1], .time = card32(b, 4), .device = null }, mods),
+        6 => w.motion(x, y),
+        7 => if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.crossIn(x, y),
+        else => if (b[1] != notify_inferior and b[30] == notify_normal) {
+            w.held_leave = true;
+        },
+    }
+}
+
+/// A button: a wheel's notch, or a button pressed or released (the
+/// press kept while held, `at`, for a move or the window menu).
+fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../key.zig").Mods) void {
+    switch (xinput.press(detail)) {
+        .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
+        .button => |which| {
+            if (pressed) {
+                w.input_time = at.time;
+                w.press = at;
+                w.ungrab_enter = false;
+            } else if (w.press) |held| if (held.button == detail) {
+                w.press = null;
+            };
+            w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = at.x, .y = at.y, .time = at.time, .mods = mods } });
+        },
+    }
+}
+
+fn motion(w: *Window, x: f32, y: f32) void {
+    const at: Event.Point = .{ .x = x, .y = y };
+    if (w.pointer_at != null and std.meta.eql(w.pointer_at.?, at)) return;
+    w.pointer_at = at;
+    w.push(.{ .pointer_motion = at });
+}
+
+/// Whether an ungrab's Enter is the pointer back after a move (once).
+fn takeUngrabEnter(w: *Window, ungrab_enter: bool) bool {
+    if (!ungrab_enter or !w.ungrab_enter) return false;
+    w.ungrab_enter = false;
+    return true;
+}
+
+fn enter(w: *Window, x: f32, y: f32) void {
+    w.outside = false;
+    w.scroller.reset();
+    w.pointer_at = .{ .x = x, .y = y };
+    w.push(.{ .pointer_enter = .{ .x = x, .y = y } });
+}
+
+fn leave(w: *Window) void {
+    w.outside = true;
+    w.pointer_at = null;
+    w.push(.pointer_leave);
+}
+
+/// An XI2 event (a GenericEvent of XInputExtension's, from the server):
+/// the master pointer's buttons, motion with smooth scrolling, crossings;
+/// a device change or a new hierarchy asks the devices again.
+fn handleGeneric(w: *Window, b: []const u8) Error!void {
+    const x = w.xi orelse return;
+    if (b.len < 32 or b[1] != x.major) return;
+    switch (xinput.evtypeOf(b) orelse return) {
+        xinput.ev.button_press, xinput.ev.button_release, xinput.ev.motion => {
+            var d = xinput.deviceEvent(b) orelse return;
+            const off = w.inputOffset(d.event) orelse return;
+            d.x += off[0];
+            d.y += off[1];
+            w.pointer_device = d.deviceid;
+            if (w.grabbedAway()) return w.awayPress(d.evtype == xinput.ev.button_press, d.detail);
+            if (d.evtype == xinput.ev.motion) {
+                w.motion(d.x, d.y);
+                // A wheel's emulated valuators: its button scrolled
+                // already, but the baseline moves with them.
+                const sc = w.scroller.scroll(w.devices.find(d.sourceid), &d);
+                if (d.flags & xinput.pointer_emulated == 0) if (sc) |s| w.push(.{ .scroll = s });
+                return;
+            }
+            // Wheels the server also sends as scroll valuators; other
+            // emulated buttons (a touchscreen's taps) are clicks, as GTK.
+            // The first after the pointer came in is a notch: its
+            // motion only set the baseline.
+            if (d.flags & xinput.pointer_emulated != 0 and d.detail >= 4 and d.detail <= 7) {
+                if (d.evtype == xinput.ev.button_press and w.scroller.seeded(d.sourceid)) switch (xinput.press(d.detail)) {
+                    .wheel => |n| w.push(.{ .scroll = xinput.notch(n) }),
+                    .button => {},
+                };
+                return;
+            }
+            w.button(d.detail, d.evtype == xinput.ev.button_press, .{ .x = d.x, .y = d.y, .root_x = d.root_x, .root_y = d.root_y, .button = d.detail, .time = d.time, .device = d.deviceid }, w.keys.modsOf(d.mods));
+        },
+        xinput.ev.enter, xinput.ev.leave => {
+            const c = xinput.crossingEvent(b) orelse return;
+            // A grab's or ungrab's crossing (a window manager's
+            // click-to-focus) isn't the pointer leaving, as Qt takes it.
+            const off = w.inputOffset(c.event) orelse return;
+            if (c.detail == notify_inferior) return;
+            if (c.mode != notify_normal and !w.takeUngrabEnter(c.evtype == xinput.ev.enter and c.mode == notify_ungrab)) return;
+            // Out of the window into a popup (or back): a motion, once
+            // the enter that follows says so (`held_leave`).
+            if (c.evtype == xinput.ev.enter) w.crossIn(c.x + off[0], c.y + off[1]) else {
+                w.held_leave = true;
+            }
+        },
+        xinput.ev.device_changed => {
+            w.scroller.reset();
+            if (b[20] == 2) try w.ask(.devices); // XIDeviceChange: its classes changed
+        },
+        xinput.ev.hierarchy => try w.ask(.devices),
+        else => {},
+    }
+}
+
+/// Answers _NET_WM_PING: the message back to the root, its window the
+/// root (EWMH § _NET_WM_PING).
+fn pong(w: *Window, b: *const [32]u8) Error!void {
+    var buf: [44]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 25, 0); // SendEvent, propagate no
+    r.card32(w.root);
+    r.card32(SubstructureNotifyMask | SubstructureRedirectMask);
+    var back = b.*;
+    back[0] = 33;
+    std.mem.writeInt(u32, back[4..8], w.root, .little);
+    r.bytes(&back);
+    _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+}
+
+fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
+    if (try w.xim.failed(w.imCtx(), seq, b)) return;
+    if (w.answered(seq)) |a| return w.take(a, null);
+    if (w.names.failed(seq)) return;
+    // Both: a requestor gone may have had an answer from each.
+    const clip = try w.clipboard.failed(w.selCtx(), seq, b);
+    if (try w.primary.failed(w.selCtx(), seq, b) or clip) return;
+    if (w.render) |*r| if (r.failed(b) or (b[10] == 53 and r.refuse(b))) {
+        // Cursors made may not be: the window manager's again.
+        if (!w.gone) try w.defineCursor(0);
+        return;
+    };
+    if (w.shm) |*s| {
+        const was = s.broken;
+        if (s.failed(b)) {
+            if (!was and w.drawn) {
+                // What shared memory didn't show, in strips now.
+                w.stale = true;
+                _ = try w.put(.{ .x = 0, .y = 0, .width = w.memory_width, .height = w.memory_height });
+            }
+            return;
+        }
+    }
+    if (w.logged.isSet(b[1])) return;
+    w.logged.set(b[1]);
+    log.warn("X error {d} for request {d}.{d}", .{ b[1], b[10], std.mem.readInt(u16, b[8..10], .little) });
+}
+
+// #793: popups on windows of their own.
+
+/// Whether this window shows popups on windows of their own
+/// (`syncPopups`): a compositing manager runs (an owner of the screen's
+/// _NET_WM_CM_S<n> at `open`) and the screen has an ARGB visual, so
+/// their shadows are see-through; the window is mapped (and the server
+/// hasn't unmapped it since: minimized); the server said where it is.
+/// Otherwise popups stay in the window.
+// ponytail: without a compositing manager popups stay in the window;
+// SHAPE's input and bounding regions would cut a solid one to its box.
+// The compositor is read once at `open` (XFIXES' selection events
+// would follow it).
+pub fn canPopup(w: *const Window) bool {
+    return w.composited and w.argb_visual != null and w.mapped and !w.unmapped and !w.native_off and !w.gone;
+}
+
+/// Whether the out buffer has room for `n` more bytes now; when not, a
+/// sync is owed once it has (`sync_owed`): popups' requests wait for
+/// room rather than fail.
+fn room(w: *Window, n: usize) bool {
+    if (w.conn.fits(n)) return true;
+    w.sync_owed = true;
+    return false;
+}
+
+/// A new opening: the window's place asked for an earlier one (and
+/// any on its way) isn't used for it.
+fn forgetOrigin(w: *Window) void {
+    w.origin = null;
+    w.origin_epoch +%= 1;
+}
+
+/// Grabbed, with the pointer in none of the window's surfaces: its
+/// events are over another client's window.
+fn grabbedAway(w: *const Window) bool {
+    return w.outside and (w.grab_pointer == .asked or w.grab_pointer == .held);
+}
+
+/// A pointer event over another client's window while grabbed: not the
+/// widgets'; a press (a wheel's aside) ends the menus, as a compositor's
+/// popup_done.
+fn awayPress(w: *Window, pressed: bool, detail: u32) Error!void {
+    if (!pressed or xinput.press(detail) != .button) return;
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.ask.grab) try w.endPopup(pp);
+}
+
+/// Makes this window's popups on windows of their own what `asks` says
+/// (`canPopup` first; `WindowFrame.Popup`, the window's pixels): each new
+/// one an override-redirect window on the root (`popup.zig`) placed by
+/// zui next to its anchor, on the monitor it is on; one whose anchor,
+/// size, side, gap or margin changed moved (ConfigureWindow); the rest
+/// destroyed, the newest first. The window's place on the root is asked
+/// as the first opens (TranslateCoordinates, never waited for): until
+/// it comes nothing is made, and its answer is a change
+/// (`popup_changes`). A popup opening from another (`parent`) is made
+/// once that one shows (`presentPopup`). While a menu (`grab`) is open
+/// the pointer (XI2's master pointer, or the core one) and the keyboard
+/// are grabbed with owner events, at the latest press's time: a press
+/// elsewhere comes to the window, outside it; the last menu gone lets
+/// them go. A grabbing popup ended by another client (`Place.done`)
+/// stays closed until it is no longer asked for; a tooltip's is made
+/// again. Input on a popup comes as the window's, at its place there.
+// ponytail: a popup doesn't follow its window moved while it's open
+// (the place is asked once per opening); POPUP_MENU and TOOLTIP only
+// (no Popup.kind); no WM_CLASS on popups; a compositor that shadows
+// popup menus (picom) may shadow the shadow zui draws.
+pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
+    if (!w.canPopup()) {
+        try w.closePopups();
+        return;
+    }
+    // Those not asked for, or asked differently: the newest first. One
+    // the out buffer can't take now waits, so does the rest.
+    var i = w.popups_len;
+    while (i > 0) {
+        i -= 1;
+        const pp = &w.popups[i];
+        const keep = for (asks) |a| {
+            if (a.key != pp.ask.key) continue;
+            break a.parent == pp.ask.parent and a.grab == pp.ask.grab and !(pp.done and !a.grab);
+        } else false;
+        if (!keep and !try w.dropPopup(i)) return;
+    }
+    const wanted = for (asks) |a| {
+        if (a.key != 0) break true;
+    } else false;
+    if (!wanted and w.popups_len == 0) w.forgetOrigin();
+    for (asks) |a| {
+        if (a.key == 0) continue;
+        if (w.popupOf(a.key)) |pp| {
+            try w.reposition(pp, a);
+            if (pp.cursor != w.cursor_xid and !pp.destroyed and w.room(16)) {
+                try w.cursorOn(pp.xid, w.cursor_xid);
+                pp.cursor = w.cursor_xid;
+            }
+            continue;
+        }
+        // The one it opens from must show first; the caller syncs again.
+        if (a.parent != 0) {
+            const over = w.popupOf(a.parent) orelse continue;
+            if (!over.mapped or over.done) continue;
+        }
+        if (w.popups_len == max_popups) {
+            if (!w.popups_warned) log.warn("more than {d} popups open: the rest left out", .{max_popups});
+            w.popups_warned = true;
+            continue;
+        }
+        if (w.origin == null) {
+            // Asked for this opening (one on its way for an earlier one:
+            // asked again after it).
+            if ((!w.asking(.origin) or w.origin_asked != w.origin_epoch) and w.room(16)) try w.ask(.origin);
+            continue;
+        }
+        try w.openPopup(a);
+    }
+    try w.grabs();
+}
+
+/// Popup `key`; null for none.
+fn popupOf(w: *Window, key: u64) ?*popup.Popup {
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.ask.key == key) return pp;
+    return null;
+}
+
+/// The popup whose window is `xid`, while it is ours.
+fn popupByXid(w: *Window, xid: u32) ?*popup.Popup {
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.xid == xid and !pp.destroyed) return pp;
+    return null;
+}
+
+/// Where input on `xid` goes in the window's pixels: the window's own
+/// at 0, 0; a popup's at its place there; null for windows not ours.
+fn inputOffset(w: *const Window, xid: u32) ?[2]f32 {
+    if (xid == w.window) return .{ 0, 0 };
+    const o = w.origin orelse return null;
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.xid == xid and !pp.destroyed) {
+        const at = pp.placed.window();
+        return .{ @floatFromInt(at[0] - o[0]), @floatFromInt(at[1] - o[1]) };
+    };
+    return null;
+}
+
+/// Bytes a popup's opening sends at most.
+const open_bytes = 256;
+
+/// Opens popup `a`: its colormap and GC with the first, then its
+/// window, its type, WM_TRANSIENT_FOR, its pointer events and cursor.
+/// Nothing when the out buffer can't take all of it now (a sync owed:
+/// `room`), nor without XIDs for all it makes (`OutOfIds`).
+fn openPopup(w: *Window, a: WindowFrame.Popup) Error!void {
+    const c = &w.conn;
+    if (!w.room(open_bytes)) return;
+    try c.reserve(open_bytes);
+    const visual = w.argb_visual.?;
+    const max = c.setup.maximum_request_length;
+    var buf: [64]u8 = undefined;
+    // Every XID first: none sent, none kept, unless all of them are.
+    const colormap = if (w.popup_colormap == 0) try c.newId() else w.popup_colormap;
+    const xid = try c.newId();
+    const gc_id = if (w.popup_gc == 0) try c.newId() else w.popup_gc;
+    if (w.popup_colormap == 0) {
+        var cm = wire.Writer.begin(&buf, 78, 0); // CreateColormap, alloc None
+        cm.card32(colormap);
+        cm.card32(w.root);
+        cm.card32(visual);
+        _ = try c.send(try cm.finish(max), &.{});
+        w.popup_colormap = colormap;
+    }
+    const placed = popup.place(a, w.origin.?, w.monitors[0..w.monitors_len], .{ c.setup.screen.width, c.setup.screen.height });
+    const mask: u32 = popup.ExposureMask | popup.StructureNotifyMask | @as(u32, if (w.xi == null) core_pointer else 0);
+    _ = try c.send(popup.createWindow(&buf, xid, w.root, placed.window(), visual, w.popup_colormap, mask), &.{});
+    w.popups[w.popups_len] = .{ .ask = a, .xid = xid, .placed = placed, .cursor = w.cursor_xid };
+    w.popups_len += 1;
+    w.popup_changes +%= 1;
+    if (w.popup_gc == 0) {
+        var gc = wire.Writer.begin(&buf, 55, 0); // CreateGC
+        gc.card32(gc_id);
+        gc.card32(xid);
+        gc.values(&.{.{ 0x10000, 0 }}, false); // graphics-exposures off
+        _ = try c.send(try gc.finish(max), &.{});
+        w.popup_gc = gc_id;
+    }
+    const kind = if (a.grab) w.atoms.net_wm_window_type_popup_menu else w.atoms.net_wm_window_type_tooltip;
+    try w.changePropertyOn(xid, w.atoms.net_wm_window_type, p.atom, 32, std.mem.asBytes(&kind));
+    try w.changePropertyOn(xid, p.wm_transient_for, p.window, 32, std.mem.asBytes(&w.window));
+    if (w.xi) |x| {
+        var b20: [20]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b20, x.major, xid), &.{});
+    }
+    if (w.cursor_xid != 0) try w.cursorOn(xid, w.cursor_xid);
+}
+
+/// Places popup `pp` again for `a`: moved when its place changed (the
+/// app hears it, and draws it there once told: `popupPlaces`); where it
+/// was while the out buffer has no room for the move.
+fn reposition(w: *Window, pp: *popup.Popup, a: WindowFrame.Popup) Error!void {
+    pp.ask = a;
+    const placed = popup.place(a, w.origin.?, w.monitors[0..w.monitors_len], .{ w.conn.setup.screen.width, w.conn.setup.screen.height });
+    if (std.meta.eql(placed, pp.placed)) return;
+    if (!pp.destroyed) {
+        if (!w.room(28)) return;
+        var buf: [28]u8 = undefined;
+        pp.configure_seq = try w.conn.send(popup.configureWindow(&buf, pp.xid, placed.window()), &.{});
+    }
+    pp.placed = placed;
+    pp.reported = false;
+    w.popup_changes +%= 1;
+}
+
+/// A popup's ConfigureNotify from the server (another client moved it):
+/// its place from then on. Its size stays ours: another client can't
+/// make us allocate pixels for any size it likes; what it shows past
+/// them is the window's background.
+fn popupConfigured(w: *Window, pp: *popup.Popup, b: *const [32]u8) void {
+    const m = pp.placed.margin;
+    const x: i32 = @as(i16, @bitCast(card16(b, 16)));
+    const y: i32 = @as(i16, @bitCast(card16(b, 18)));
+    const placed: popup.Placed = .{ .box = .{ x + m, y + m, pp.placed.box[2], pp.placed.box[3] }, .margin = m };
+    if (std.meta.eql(placed, pp.placed)) return;
+    pp.placed = placed;
+    pp.reported = false;
+    w.popup_changes +%= 1;
+}
+
+/// Popup `pp` ended by someone else: done (`Place.done`), the grabs let
+/// go if it was the last menu.
+fn endPopup(w: *Window, pp: *popup.Popup) Error!void {
+    if (pp.done) return;
+    pp.done = true;
+    w.popup_changes +%= 1;
+    try w.grabs();
+}
+
+/// Destroys popup `i` (unless another client did), keeping the others'
+/// order; with the last one gone the window's place is asked again at
+/// the next opening. False, nothing changed, when the out buffer can't
+/// take its DestroyWindow now (a sync owed).
+fn dropPopup(w: *Window, i: usize) Error!bool {
+    const pp = w.popups[i];
+    if (!pp.destroyed) {
+        if (!w.room(8)) return false;
+        var buf: [8]u8 = undefined;
+        var dw = wire.Writer.begin(&buf, 4, 0); // DestroyWindow
+        dw.card32(pp.xid);
+        _ = try w.conn.send(try dw.finish(w.conn.setup.maximum_request_length), &.{});
+    }
+    std.mem.copyForwards(popup.Popup, w.popups[i .. w.popups_len - 1], w.popups[i + 1 .. w.popups_len]);
+    w.popups_len -= 1;
+    w.gpa.free(pp.pixels);
+    w.popup_changes +%= 1;
+    if (w.popups_len == 0) w.forgetOrigin();
+    return true;
+}
+
+/// Destroys every popup, the newest first (those the out buffer can't
+/// take now at a later sync), and lets go of the grabs.
+fn closePopups(w: *Window) Error!void {
+    while (w.popups_len > 0) if (!try w.dropPopup(w.popups_len - 1)) break;
+    try w.grabs();
+}
+
+/// The server couldn't say where the window is: popups stay in it from
+/// then on (logged once), those open destroyed.
+fn endNative(w: *Window, why: []const u8) Error!void {
+    if (!w.native_off) log.info("{s}: popups stay in the window", .{why});
+    w.native_off = true;
+    w.popup_changes +%= 1;
+    try w.closePopups();
+}
+
+/// The grabs as the popups want them: while a menu is open the keyboard
+/// and the pointer (XI2's master pointer once its events named it, else
+/// the core pointer without XI2), asked once each; with none, let go,
+/// and a pointer left outside the window leaves.
+// ponytail: with XI2, no pointer grab before an XI2 event named the
+// master pointer; a refused grab isn't asked again while menus stay.
+fn grabs(w: *Window) Error!void {
+    const want = for (w.popups[0..w.popups_len]) |*pp| {
+        if (pp.ask.grab and !pp.done) break true;
+    } else false;
+    if (want) {
+        const keyboard = w.grab_keyboard == .none;
+        const pointer = w.grab_pointer == .none and (w.xi == null or w.pointer_device != null);
+        if ((keyboard or pointer) and !w.room(16 + 28)) return;
+        if (keyboard) {
+            try w.ask(.grab_keyboard);
+            w.grab_keyboard = .asked;
+        }
+        if (pointer) {
+            w.grab_device = if (w.xi != null) w.pointer_device else null;
+            try w.ask(.grab_pointer);
+            w.grab_pointer = .asked;
+        }
+        return;
+    }
+    const max = w.conn.setup.maximum_request_length;
+    const pointer = w.grab_pointer == .asked or w.grab_pointer == .held;
+    const keyboard = w.grab_keyboard == .asked or w.grab_keyboard == .held;
+    if ((pointer or keyboard) and !w.room(12 + 8)) return;
+    // Grabs asked again while one was on its way: not now.
+    w.again.remove(.grab_pointer);
+    w.again.remove(.grab_keyboard);
+    if (pointer) {
+        var buf: [12]u8 = undefined;
+        if (w.grab_device) |dev| {
+            _ = try w.conn.send(xinput.ungrabDevice(&buf, w.xi.?.major, dev, 0), &.{});
+        } else {
+            var r = wire.Writer.begin(&buf, 27, 0); // UngrabPointer, CurrentTime
+            r.card32(0);
+            _ = try w.conn.send(try r.finish(max), &.{});
+        }
+    }
+    w.grab_pointer = .none;
+    if (keyboard) {
+        var buf: [8]u8 = undefined;
+        var r = wire.Writer.begin(&buf, 32, 0); // UngrabKeyboard, CurrentTime
+        r.card32(0);
+        _ = try w.conn.send(try r.finish(max), &.{});
+    }
+    w.grab_keyboard = .none;
+    // Grabbed, the pointer outside came to the window: it's gone.
+    if (pointer) if (w.pointer_at) |at| if (at.x < 0 or at.y < 0 or at.x >= @as(f32, @floatFromInt(w.width)) or at.y >= @as(f32, @floatFromInt(w.height))) w.leave();
+}
+
+/// The answers to the popups' questions: the window's place on the root
+/// (another screen's, or an error: popups stay in the window), a grab's
+/// status (refused: logged, the popup open ungrabbed).
+fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
+    switch (a) {
+        // An answer for an earlier opening: not this one's.
+        .origin => if (w.origin_asked != w.origin_epoch) {} else if (bytes) |b| if (b[1] == 1) {
+            w.origin = .{ std.mem.readInt(i16, b[12..14], .little), std.mem.readInt(i16, b[14..16], .little) };
+            w.popup_changes +%= 1;
+        } else try w.endNative("the window is on another screen") else try w.endNative("the X server couldn't say where the window is"),
+        .grab_pointer, .grab_keyboard => {
+            const g = if (a == .grab_pointer) &w.grab_pointer else &w.grab_keyboard;
+            const status: u8 = if (bytes) |b| (if (a == .grab_pointer and w.grab_asked_xi) xinput.grabStatus(b) else b[1]) else 255;
+            // Asked again meanwhile: the next answer is the grab's.
+            if (g.* == .asked and !w.again.contains(a)) {
+                if (status == 0) g.* = .held else {
+                    log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
+                    g.* = .refused;
+                }
+            }
+        },
+        else => unreachable,
+    }
+    try w.askAgain(a);
+}
+
+/// Whether `b` is the pointer coming into one of the window's surfaces
+/// (XI2's Enter, or the core's without XI2).
+fn isEnter(w: *const Window, b: []const u8) bool {
+    if (b.len < 32) return false;
+    if (b[0] == wire.generic_event) {
+        const x = w.xi orelse return false;
+        return b[1] == x.major and xinput.evtypeOf(b) == xinput.ev.enter;
+    }
+    return w.xi == null and b[0] == 7;
+}
+
+/// The pointer in at `x`, `y`: after a leave held, a motion (it went
+/// from one of the window's surfaces to another).
+fn crossIn(w: *Window, x: f32, y: f32) void {
+    if (w.held_leave) {
+        w.held_leave = false;
+        return w.motion(x, y);
+    }
+    w.enter(x, y);
+}
+
+/// A leave held with no enter after it: the pointer left.
+fn flushLeave(w: *Window) void {
+    if (!w.held_leave) return;
+    w.held_leave = false;
+    w.leave();
+}
+
+/// Where each of this window's popups is (`syncPopups`), in the
+/// window's pixels; allocated with `gpa`. A frame built with these
+/// draws them there (`popupFrame`).
+pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]WindowFrame.Place {
+    const out = try gpa.alloc(WindowFrame.Place, w.popups_len);
+    const o = w.origin orelse .{ 0, 0 };
+    for (out, w.popups[0..w.popups_len]) |*pl, *pp| {
+        const b = pp.placed.box;
+        pl.* = .{ .key = pp.ask.key, .done = pp.done, .box = .{
+            .x = @floatFromInt(b[0] - o[0]),
+            .y = @floatFromInt(b[1] - o[1]),
+            .w = @floatFromInt(b[2]),
+            .h = @floatFromInt(b[3]),
+        } };
+        pp.reported = true;
+    }
+    return out;
+}
+
+/// A popup's pixels (`popupFrame`): `frame` to draw into, its top left
+/// corner at `x`, `y` in the window's pixels (the box less the margin),
+/// and whether it must be drawn whole (`fresh`: new pixels, or a put
+/// that didn't fit).
+pub const PopupFrame = struct { frame: Buffer, x: i32, y: i32, fresh: bool };
+
+/// Pixels to draw popup `key` into, at the window's scale; null until a
+/// frame was told its place (`popupPlaces`), and once it's done.
+pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
+    const pp = w.popupOf(key) orelse return null;
+    if (pp.done or pp.destroyed or !pp.reported) return null;
+    const at = pp.placed.window();
+    if (pp.pixels_width != at[2] or pp.pixels_height != at[3]) {
+        const px = try w.gpa.alloc(u32, @as(usize, @intCast(at[2])) * @as(usize, @intCast(at[3])));
+        w.gpa.free(pp.pixels);
+        pp.pixels = px;
+        pp.pixels_width = at[2];
+        pp.pixels_height = at[3];
+        pp.drawn = false;
+        pp.stale = true;
+        w.fitOut();
+    }
+    const o = w.origin.?;
+    return .{
+        .frame = .{ .pixels = pp.pixels, .width = at[2], .height = at[3], .scale = w.scale(), .stride = @intCast(at[2]) },
+        .x = at[0] - o[0],
+        .y = at[1] - o[1],
+        .fresh = pp.stale or !pp.drawn,
+    };
+}
+
+/// Shows popup `key`'s frame (`popupFrame`): maps its window the first
+/// time, then puts `damage` (null, or a fresh frame: all of it) there in
+/// PutImage strips at depth 32. Popups opening from it can be made
+/// after this (`syncPopups`).
+// ponytail: popups go in strips, not through MIT-SHM (a segment each);
+// drawn at the window's scale.
+pub fn presentPopup(w: *Window, key: u64, f: Buffer, damage: ?[]const Area) Error!void {
+    _ = f; // the popup's own pixels, which `popupFrame` gave
+    const pp = w.popupOf(key) orelse return;
+    if (pp.done or pp.destroyed or pp.pixels.len == 0) return;
+    if (!pp.mapped) {
+        if (!w.room(8)) {
+            pp.stale = true;
+            return;
+        }
+        var buf: [8]u8 = undefined;
+        var r = wire.Writer.begin(&buf, 8, 0); // MapWindow
+        r.card32(pp.xid);
+        _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+        pp.mapped = true;
+    }
+    const all = [_]Area{.{ .x = 0, .y = 0, .width = pp.pixels_width, .height = pp.pixels_height }};
+    const areas: []const Area = if (pp.stale or !pp.drawn) &all else damage orelse &all;
+    pp.stale = false;
+    for (areas) |a| if (!try w.putPopup(pp, a)) {
+        pp.stale = true;
+        break;
+    };
+    pp.drawn = true;
+}
+
+/// Puts area `a` of popup `pp`'s pixels in its window, clipped to them;
+/// false when the out buffer had no room for all of it.
+fn putPopup(w: *Window, pp: *popup.Popup, a: Area) Error!bool {
+    const x0 = std.math.clamp(a.x, 0, pp.pixels_width);
+    const y0 = std.math.clamp(a.y, 0, pp.pixels_height);
+    const x1 = std.math.clamp(a.x +| a.width, x0, pp.pixels_width);
+    const y1 = std.math.clamp(a.y +| a.height, y0, pp.pixels_height);
+    if (x1 == x0 or y1 == y0) return true;
+    return present_.putStrips(&w.conn, w.scratch, pp.xid, w.popup_gc, 32, pp.pixels, @intCast(pp.pixels_width), .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 });
+}
+
+/// TranslateCoordinates of `window`'s 0, 0 onto `root`: where it is.
+fn translateOrigin(buf: *[16]u8, window: u32, root: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 40, 0);
+    r.card32(window);
+    r.card32(root);
+    r.int16(0);
+    r.int16(0);
+    return r.finish(4) catch unreachable;
+}
+
+/// GrabPointer on `window` with owner events, the core pointer's events,
+/// asynchronous, at `time`.
+fn grabPointer(buf: *[24]u8, window: u32, time: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 26, 1);
+    r.card32(window);
+    r.card16(core_pointer);
+    r.card8(1); // pointer mode Async
+    r.card8(1); // keyboard mode Async
+    r.card32(0); // confine-to None
+    r.card32(0); // cursor None
+    r.card32(time);
+    return r.finish(6) catch unreachable;
+}
+
+/// GrabKeyboard on `window` with owner events, asynchronous, at `time`.
+fn grabKeyboard(buf: *[16]u8, window: u32, time: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 31, 1);
+    r.card32(window);
+    r.card32(time);
+    r.card8(1);
+    r.card8(1);
+    r.skip(2);
+    return r.finish(4) catch unreachable;
+}
+
+const testing = std.testing;
+const test_server = @import("test_server.zig");
+const Fake = test_server.Fake;
+
+/// A window on the fake server (test-only).
+fn openOn(f: *Fake) !Window {
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w = try open(testing.allocator, c, "Hello");
+    errdefer w.close();
+    try settle(&w);
+    return w;
+}
+
+/// Waits for the replies the window asked for after startup.
+fn settle(w: *Window) !void {
+    for (0..200) |_| {
+        if (w.pending_len == 0) return;
+        _ = try w.wait(10);
+    }
+    return error.Timeout;
+}
+
+/// The string data of a ChangeProperty request.
+/// The last ChangeProperty of `atom`'s data (its first bytes), copied
+/// into `buf`.
+fn propertyData(f: *Fake, atom: u32, buf: *[test_server.Request.kept]u8) []const u8 {
+    const r = findProperty(f, atom) orelse return "";
+    const n = @min(r.card32(20) * (r.bytes[16] / 8), test_server.Request.kept - 24);
+    @memcpy(buf[0..n], r.bytes[24..][0..n]);
+    return buf[0..n];
+}
+
+fn findProperty(f: *Fake, atom: u32) ?test_server.Request {
+    var reqs: [256]test_server.Request = undefined;
+    var found: ?test_server.Request = null;
+    for (f.requests(&reqs)) |r| if (r.opcode == 18 and r.card32(8) == atom) {
+        found = r;
+    };
+    return found;
+}
+
+test "x11: open creates the window with ICCCM and EWMH properties, and maps it only at the first frame" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var pb: [test_server.Request.kept]u8 = undefined;
+    try w.setAppId("org.example.Hello");
+    try f.waitCount(18, null, 9);
+    const cw = f.nth(1, null, 0).?;
+    try testing.expectEqual(w.window, cw.card32(4));
+    try testing.expectEqual(0x100, cw.card32(8)); // the root
+    try testing.expectEqual(0x811, cw.card32(28)); // back-pixmap, bit gravity, event mask
+    try testing.expectEqual(ExposureMask | StructureNotifyMask | KeyPressMask | KeyReleaseMask | FocusChangeMask | PropertyChangeMask, cw.card32(40));
+    // The root's property changes heard (RESOURCE_MANAGER).
+    const root_attrs = f.nth(2, null, 0).?;
+    try testing.expectEqual([3]u32{ 0x100, 0x800, PropertyChangeMask }, [3]u32{ root_attrs.card32(4), root_attrs.card32(8), root_attrs.card32(12) });
+    try testing.expectEqual(0, f.count(8, null)); // not mapped
+    try testing.expectEqualStrings("Hello", propertyData(f, p.wm_name, &pb));
+    try testing.expectEqualStrings("Hello", propertyData(f, f.atom("_NET_WM_NAME"), &pb));
+    try testing.expectEqualStrings("org.example.Hello\x00org.example.Hello\x00", propertyData(f, p.wm_class, &pb));
+    const protocols = propertyData(f, f.atom("WM_PROTOCOLS"), &pb);
+    try testing.expectEqual(f.atom("WM_DELETE_WINDOW"), std.mem.readInt(u32, protocols[0..4], .little));
+    try testing.expectEqual(f.atom("_NET_WM_PING"), std.mem.readInt(u32, protocols[4..8], .little));
+    const pid = propertyData(f, f.atom("_NET_WM_PID"), &pb);
+    try testing.expectEqual(@as(u32, @intCast(linux.getpid())), std.mem.readInt(u32, pid[0..4], .little));
+    try testing.expect(findProperty(f, p.wm_client_machine) != null);
+    try testing.expectEqual(f.atom("_NET_WM_WINDOW_TYPE_NORMAL"), std.mem.readInt(u32, propertyData(f, f.atom("_NET_WM_WINDOW_TYPE"), &pb)[0..4], .little));
+    try testing.expectEqual(Event{ .resize = .{ .width = 800, .height = 600, .scale = 1 } }, w.nextEvent().?);
+    try testing.expectError(error.InvalidAppId, w.setAppId("no spaces allowed"));
+
+    // The first frame maps it, after WM_CLASS.
+    const px = try w.frame();
+    try w.present(px, null);
+    try f.waitCount(8, null, 1);
+    try testing.expect(f.nth(8, null, 0).?.seq > findProperty(f, p.wm_class).?.seq);
+    const second = try w.frame();
+    try testing.expect(!w.canDraw()); // paced: shared memory read, and a frame's time
+    w.next_frame_ms = 0;
+    w.shm.?.pending = 0;
+    try w.present(second, &.{.{ .x = 0, .y = 0, .width = 1, .height = 1 }});
+    try testing.expectEqual(1, f.count(8, null)); // once
+}
+
+test "x11: open fails cleanly part way, and out of memory anywhere leaks nothing" {
+    {
+        const f = try Fake.start(.{ .atom_zero = true });
+        defer f.stop();
+        try testing.expectError(error.Malformed, openOn(f));
+    }
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const f = try Fake.start(.{});
+            defer f.stop();
+            const c = try Connection.open(gpa, f.takeClient(), null, 0, 1000);
+            var w = try open(gpa, c, "t");
+            defer w.close();
+            _ = try w.frame();
+        }
+    }.run, .{});
+}
+
+test "x11: a frame goes through shared memory, and the next waits for its completion" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const px = try w.frame();
+    @memset(px.pixels, 0xff112233);
+    try w.present(px, null);
+    try f.waitCount(test_server.shm_major, present_.shm_attach_fd, 1);
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 1);
+    const put_req = f.nth(test_server.shm_major, present_.shm_put_image, 0).?;
+    try testing.expectEqual(800, put_req.card16(20)); // src width
+    try testing.expectEqual(600, put_req.card16(22));
+    try testing.expectEqual(0, f.count(72, null));
+    // The server sees the frame in the memory it was given.
+    const shared = linux.mmap(null, 4, .{ .READ = true }, .{ .TYPE = .SHARED }, f.shm_fd, 0);
+    defer _ = linux.munmap(@ptrFromInt(shared), 4);
+    try testing.expectEqual(0xff112233, @as(*const u32, @ptrFromInt(shared)).*);
+    // No frame while the completion hasn't come.
+    w.next_frame_ms = 0;
+    try testing.expect(!w.canDraw());
+    _ = try w.wait(1000);
+    try testing.expectEqual(0, w.shm.?.pending);
+    try testing.expect(w.canDraw());
+    // A damaged area alone after.
+    try w.present(px, &.{.{ .x = 10, .y = 20, .width = 30, .height = 40 }});
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 2);
+    const second = f.nth(test_server.shm_major, present_.shm_put_image, 1).?;
+    try testing.expectEqual(10, second.card16(16));
+    try testing.expectEqual(20, second.card16(18));
+    try testing.expectEqual(30, second.card16(20));
+    try testing.expectEqual(40, second.card16(22));
+}
+
+/// The areas the fake's PutImages covered, as a mask of `width` ×
+/// `height` (test-only), each pixel's count.
+fn covered(f: *Fake, out: []u8, width: usize) !void {
+    @memset(out, 0);
+    var reqs: [1024]test_server.Request = undefined;
+    for (f.requests(&reqs)) |r| if (r.opcode == 72) {
+        const pw = r.card16(12);
+        const ph = r.card16(14);
+        const x: usize = r.card16(16);
+        const y: usize = r.card16(18);
+        try testing.expectEqual(24 + pw * ph * 4, r.len);
+        for (0..ph) |j| for (0..pw) |i| {
+            out[(y + j) * width + x + i] += 1;
+        };
+    };
+}
+
+test "x11: without MIT-SHM, frames go in strips that cover the damage exactly" {
+    const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 4096 / 4 } });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.shm);
+    try w.setSize(100, 50);
+    const px = try w.frame();
+    for (px.pixels, 0..) |*q, i| q.* = @intCast(i);
+    try w.present(px, null);
+    // 4096 bytes a request: 10 rows of 100 pixels each.
+    try f.waitCount(72, null, 5);
+    var mask: [100 * 50]u8 = undefined;
+    try covered(f, &mask, 100);
+    for (mask) |m| try testing.expectEqual(1, m);
+    try testing.expect(w.canDraw() == false); // paced
+    // A damaged area alone, then one past the edge, clipped.
+    w.next_frame_ms = 0;
+    try w.present(px, &.{ .{ .x = 3, .y = 4, .width = 5, .height = 6 }, .{ .x = 90, .y = 45, .width = 50, .height = 50 } });
+    try f.waitCount(72, null, 7);
+    try covered(f, &mask, 100);
+    for (0..50) |y| for (0..100) |x| {
+        const in_a = x >= 3 and x < 8 and y >= 4 and y < 10;
+        const in_b = x >= 90 and y >= 45;
+        try testing.expectEqual(@as(u8, 1) + @intFromBool(in_a) + @intFromBool(in_b), mask[y * 100 + x]);
+    };
+    // The pixels as they are in memory.
+    const strip = f.nth(72, null, 5).?;
+    try testing.expectEqual(4 * 100 + 3, std.mem.readInt(u32, strip.bytes[24..28], .little));
+}
+
+test "x11: MIT-SHM before 1.2 (no ShmAttachFd) is as none" {
+    const f = try Fake.start(.{ .shm_minor = 1 });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.shm);
+}
+
+test "x11: a row longer than a request is split in pieces" {
+    const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 4096 / 4 } });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setSize(2000, 3);
+    const px = try w.frame();
+    try w.present(px, null);
+    // (4096 - 24) / 4 = 1018 pixels a request: two a row.
+    try f.waitCount(72, null, 6);
+    var mask: [2000 * 3]u8 = undefined;
+    try covered(f, &mask, 2000);
+    for (mask) |m| try testing.expectEqual(1, m);
+    try testing.expectEqual(1018, f.nth(72, null, 0).?.card16(12));
+    try testing.expectEqual(982, f.nth(72, null, 1).?.card16(12));
+}
+
+test "x11: shared memory refused, the frame goes again in strips and later ones too" {
+    const f = try Fake.start(.{ .attach_fails = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const px = try w.frame();
+    try w.present(px, null);
+    try testing.expect(!w.needsCommit());
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 1);
+    // The BadAccess, then the put's BadShmSeg.
+    for (0..100) |_| if (w.shm.?.pending > 0) {
+        _ = try w.wait(1000);
+    };
+    try testing.expect(w.shm.?.broken);
+    try f.waitCount(72, null, 1); // the whole frame in strips
+    w.next_frame_ms = 0;
+    try testing.expect(w.canDraw());
+    // The next frame whole, though only a corner changed: 8 strips of
+    // 81 rows (a request's 256 KiB).
+    try f.waitSeq(w.conn.sent);
+    const before = f.count(72, null);
+    try w.present(try w.frame(), &.{.{ .x = 0, .y = 0, .width = 2, .height = 2 }});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before + 8, f.count(72, null));
+    try testing.expectEqual(1, f.count(test_server.shm_major, present_.shm_put_image));
+}
+
+/// An event's 32 bytes (test-only).
+fn ev(code: u8, fields: []const struct { usize, u32 }) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = code;
+    for (fields) |x| std.mem.writeInt(u32, b[x[0]..][0..4], x[1], .little);
+    return b;
+}
+
+fn configure(window: u32, width: u16, height: u16) [32]u8 {
+    var b = ev(22, &.{ .{ 4, window }, .{ 8, window } });
+    std.mem.writeInt(u16, b[20..22], width, .little);
+    std.mem.writeInt(u16, b[22..24], height, .little);
+    return b;
+}
+
+fn expose(window: u32, x: u16, y: u16, width: u16, height: u16) [32]u8 {
+    var b = ev(12, &.{.{ 4, window }});
+    for ([_]u16{ x, y, width, height }, 0..) |v, i| std.mem.writeInt(u16, b[8 + 2 * i ..][0..2], v, .little);
+    return b;
+}
+
+test "x11: Expose puts the last frame back where it says" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    f.send(&expose(w.window, 0, 0, 10, 10)); // before any frame: nothing
+    _ = try w.wait(1000);
+    _ = try w.frame(); // nor while the first is being drawn
+    f.send(&expose(w.window, 0, 0, 10, 10));
+    _ = try w.wait(1000);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, f.count(72, null));
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const strips = f.count(72, null);
+    f.send(&expose(w.window, 5, 6, 7, 8));
+    _ = try w.wait(1000);
+    try f.waitCount(72, null, strips + 1);
+    const r = f.nth(72, null, -1).?;
+    try testing.expectEqual([4]u16{ 7, 8, 5, 6 }, [4]u16{ r.card16(12), r.card16(14), r.card16(16), r.card16(18) });
+    try testing.expectEqual(null, w.nextEvent()); // nothing for the app
+}
+
+test "x11: two events in one read: configures coalesced, order kept" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    f.send(&(configure(w.window, 300, 200) ++ configure(w.window, 310, 210) ++ configure(w.window, 320, 220)));
+    _ = try w.wait(1000);
+    try testing.expectEqual(Event{ .resize = .{ .width = 320, .height = 220, .scale = 1 } }, w.nextEvent().?);
+    try testing.expectEqual(null, w.nextEvent());
+    // Expose and configure: the frame put back as it is in memory, then the size.
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const strips = f.count(72, null);
+    f.send(&(expose(w.window, 0, 0, 5, 5) ++ configure(w.window, 400, 300)));
+    _ = try w.wait(1000);
+    try f.waitCount(72, null, strips + 1);
+    try testing.expectEqual(Event{ .resize = .{ .width = 400, .height = 300, .scale = 1 } }, w.nextEvent().?);
+    // A size and a close, in the order they came.
+    var del = ev(33, &.{ .{ 4, w.window }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    del[1] = 32;
+    f.send(&(configure(w.window, 500, 400) ++ del));
+    _ = try w.wait(1000);
+    try testing.expectEqual(Event{ .resize = .{ .width = 500, .height = 400, .scale = 1 } }, w.nextEvent().?);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    f.send(&(del ++ configure(w.window, 600, 500)));
+    _ = try w.wait(1000);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(Event{ .resize = .{ .width = 600, .height = 500, .scale = 1 } }, w.nextEvent().?);
+    // Sizes clamped; another window's ignored.
+    f.send(&(configure(w.window, 0, 0xffff) ++ configure(w.window + 1, 9, 9)));
+    _ = try w.wait(1000);
+    try testing.expectEqual(Event{ .resize = .{ .width = 1, .height = max_pixels, .scale = 1 } }, w.nextEvent().?);
+    try testing.expectEqual(null, w.nextEvent());
+}
+
+test "x11: WM_DELETE_WINDOW closes, _NET_WM_PING is answered to the root, others ignored" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    var ping = ev(33, &.{ .{ 4, w.window }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("_NET_WM_PING") }, .{ 16, 1234 }, .{ 20, w.window } });
+    ping[1] = 32;
+    ping[0] |= 0x80; // sent by the window manager
+    f.send(&ping);
+    _ = try w.wait(1000);
+    try f.waitCount(25, null, 1);
+    const r = f.nth(25, null, 0).?;
+    try testing.expectEqual(0x100, r.card32(4)); // to the root
+    try testing.expectEqual(SubstructureNotifyMask | SubstructureRedirectMask, r.card32(8));
+    try testing.expectEqual(33, r.bytes[12]);
+    try testing.expectEqual(0x100, r.card32(16)); // its window the root
+    try testing.expectEqual(1234, r.card32(28)); // the timestamp kept
+    try testing.expectEqual(null, w.nextEvent());
+    // Another protocol, format 8, another window, another type: nothing.
+    var other = ev(33, &.{ .{ 4, w.window }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, 77 } });
+    other[1] = 32;
+    var format8 = ev(33, &.{ .{ 4, w.window }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    format8[1] = 8;
+    var elsewhere = ev(33, &.{ .{ 4, w.window + 5 }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    elsewhere[1] = 32;
+    var typed = ev(33, &.{ .{ 4, w.window }, .{ 8, 99 }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    typed[1] = 32;
+    f.send(&(other ++ format8 ++ elsewhere ++ typed));
+    _ = try w.wait(1000);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expectEqual(1, f.count(25, null));
+}
+
+test "x11: DestroyNotify ends the window: a close, no more frames" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    f.send(&ev(17, &.{ .{ 4, w.window + 3 }, .{ 8, w.window + 3 } })); // another's
+    _ = try w.wait(1000);
+    try testing.expectEqual(null, w.nextEvent());
+    f.send(&(ev(17, &.{ .{ 4, w.window }, .{ 8, w.window } }) ++ ev(17, &.{ .{ 4, w.window }, .{ 8, w.window } })));
+    _ = try w.wait(1000);
+    try testing.expectEqual(Event.close, w.nextEvent().?);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(w.gone and !w.canDraw());
+}
+
+test "x11: titles cut on a character; WM_NORMAL_HINTS carry the size asked and the limits" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var long: [max_title + 1]u8 = @splat('a');
+    @memcpy(long[max_title - 1 ..][0..2], "é");
+    try w.setTitle(&long);
+    try f.waitCount(18, null, 10);
+    try testing.expectEqual(max_title - 1, findProperty(f, p.wm_name).?.card32(20));
+
+    try w.setLimits(.{ .min_width = 200, .min_height = 100 });
+    try w.setSize(640, 480);
+    try testing.expectEqual(640, w.width);
+    _ = w.nextEvent();
+    try testing.expectEqual(Event{ .resize = .{ .width = 640, .height = 480, .scale = 1 } }, w.nextEvent().?);
+    try f.waitCount(12, null, 1);
+    const cfg = f.nth(12, null, 0).?;
+    try testing.expectEqual(0xc, cfg.card16(8));
+    try testing.expectEqual([2]u32{ 640, 480 }, [2]u32{ cfg.card32(12), cfg.card32(16) });
+    var hints = propertyData(f, p.wm_normal_hints, &pb);
+    try testing.expectEqual(18 * 4, hints.len);
+    try testing.expectEqual(2 | 8 | 16, std.mem.readInt(u32, hints[0..4], .little));
+    try testing.expectEqual(640, std.mem.readInt(u32, hints[12..16], .little));
+    try testing.expectEqual(200, std.mem.readInt(u32, hints[20..24], .little));
+
+    // Mapped: asked of the window manager, the size its ConfigureNotify's.
+    try w.present(try w.frame(), null);
+    try w.setSize(10_000_000, 300);
+    try f.waitCount(12, null, 2);
+    try testing.expectEqual(max_pixels, f.nth(12, null, 1).?.card32(12));
+    try testing.expectEqual(640, w.width);
+    try w.setLimits(.{ .max_width = 900 });
+    try f.waitCount(18, null, 13);
+    hints = propertyData(f, p.wm_normal_hints, &pb);
+    try testing.expectEqual(2 | 8 | 32, std.mem.readInt(u32, hints[0..4], .little));
+    try testing.expectEqual([2]u32{ 900, max_pixels }, [2]u32{ std.mem.readInt(u32, hints[28..32], .little), std.mem.readInt(u32, hints[32..36], .little) });
+}
+
+test "x11: a hostile server: errors logged once and passed over, unknown events ignored, a hang-up an error" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    var err = ev(0, &.{});
+    err[1] = 3; // BadWindow
+    var unknown = ev(99, &.{});
+    unknown[1] = 0xff;
+    var reply = ev(1, &.{}); // a reply nobody waits for
+    reply[1] = 0;
+    const generic = ev(wire.generic_event, &.{.{ 4, 2 }}); // and 8 more bytes
+    f.send(&(err ++ err ++ unknown ++ reply ++ generic ++ @as([8]u8, @splat(0xee))));
+    _ = try w.wait(1000);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(w.logged.isSet(3));
+    // A length past what any message has: Malformed.
+    const huge = ev(1, &.{.{ 4, 0x1000_0000 }});
+    f.send(&huge);
+    try testing.expectError(error.Malformed, w.wait(1000));
+}
+
+test "x11: the server hanging up is Disconnected" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    f.hangUp();
+    try testing.expectError(error.Disconnected, w.wait(1000));
+}
+
+test "x11: wait wakes for the wake fd and times out, cut to the next frame's time" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+    defer for (sp) |fd| {
+        _ = linux.close(fd);
+    };
+    w.wake_fd = sp[0];
+    try testing.expect(!try w.wait(0));
+    _ = linux.write(sp[1], "x", 1);
+    try testing.expect(try w.wait(1000));
+    var b: [1]u8 = undefined;
+    _ = linux.read(sp[0], &b, 1);
+    // Forever, but a frame is due soon: back by then.
+    w.next_frame_ms = Connection.now() + 20;
+    const t0 = Connection.now();
+    try testing.expect(!try w.wait(null));
+    try testing.expect(Connection.now() - t0 < 1000);
+}
+
+test "x11: a server that stops reading never blocks the frame loop; what's queued goes once it reads" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    _ = w.nextEvent();
+    try w.setSize(2000, 1000); // 8 MB a frame: past any socket buffer
+    try f.waitSeq(w.conn.sent);
+    f.pause(true);
+    const wake: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(wake);
+    w.wake_fd = wake;
+    const px = try w.frame();
+    @memset(px.pixels, 0xff445566);
+    const t = Connection.now();
+    try w.present(px, null);
+    try testing.expect(Connection.now() - t < 1000);
+    try testing.expect(w.conn.wantsWrite());
+    w.next_frame_ms = 0;
+    try testing.expect(!w.canDraw()); // its strips still queued
+    // The loop still wakes.
+    _ = linux.write(wake, std.mem.asBytes(&@as(u64, 1)), 8);
+    try testing.expect(try w.wait(5000));
+    try testing.expect(Connection.now() - t < 2000);
+    w.wake_fd = -1; // taken (as `Ui.run`'s waker would)
+    // Exposes meanwhile don't grow the buffer past its limit: the frame
+    // is owed whole instead.
+    for (0..4) |_| f.send(&expose(w.window, 0, 0, 2000, 1000));
+    const until = Connection.now() + 10_000;
+    while (!w.owed and Connection.now() < until) _ = try w.wait(10);
+    try testing.expect(w.owed);
+    try testing.expect(w.conn.queued() <= w.conn.out_limit);
+    f.pause(false);
+    while ((w.conn.wantsWrite() or w.owed) and Connection.now() < until) _ = try w.wait(100);
+    try testing.expect(!w.owed and !w.conn.wantsWrite());
+    try testing.expect(w.canDraw());
+    try f.waitSeq(w.conn.sent);
+    // Every pixel sent at least once, the last request whole.
+    const last = f.nth(72, null, -1).?;
+    try testing.expectEqual(f.seq, last.seq);
+}
+
+test "x11: DestroyNotify and ConfigureNotify another client sends are ignored" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = w.nextEvent();
+    var destroy_ev = ev(17, &.{ .{ 4, w.window }, .{ 8, w.window } });
+    destroy_ev[0] |= 0x80;
+    var size = configure(w.window, 300, 200);
+    size[0] |= 0x80;
+    f.send(&(destroy_ev ++ size));
+    _ = try w.wait(1000);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(!w.gone);
+    try testing.expectEqual(800, w.width);
+}
+
+test "x11: MIT-SHM that errs or announces impossible numbers is as none, never a failed open" {
+    inline for (.{
+        test_server.Options{ .shm_query_fails = .extension },
+        test_server.Options{ .shm_query_fails = .version },
+        test_server.Options{ .shm_announced = .{ 100, test_server.shm_first_event } },
+        test_server.Options{ .shm_announced = .{ test_server.shm_major, 40 } },
+        test_server.Options{ .shm_announced = .{ test_server.shm_major, 130 } },
+    }) |o| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(null, w.shm);
+    }
+}
+
+test "x11: a ShmCompletion that never comes: after its time the next frame goes whole (review of #938: into new memory)" {
+    const f = try Fake.start(.{ .no_completion = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 1);
+    w.next_frame_ms = 0;
+    try testing.expect(!w.canDraw());
+    // Another client's (synthetic) completion isn't the server's.
+    var fake_done = ev(test_server.shm_first_event | 0x80, &.{.{ 12, w.shm.?.seg }});
+    f.send(&fake_done);
+    _ = try w.wait(100);
+    try testing.expectEqual(1, w.shm.?.pending);
+    // `wait` wakes when its time is up.
+    const t = Connection.now();
+    while (!w.canDraw()) _ = try w.wait(5000);
+    try testing.expect(Connection.now() - t >= present_.Shm.completion_ms - 20);
+    try testing.expect(Connection.now() - t < present_.Shm.completion_ms + 1000);
+    const old_seg = w.shm.?.seg;
+    try w.present(try w.frame(), &.{.{ .x = 0, .y = 0, .width = 1, .height = 1 }});
+    try f.waitCount(test_server.shm_major, present_.shm_put_image, 2);
+    const second = f.nth(test_server.shm_major, present_.shm_put_image, 1).?;
+    try testing.expectEqual(800, second.card16(20)); // whole
+    try testing.expectEqual(600, second.card16(22));
+    try testing.expectEqual(1, w.shm.?.pending);
+    // Review of #938: the server may still read the old memory, so the
+    // frame was drawn into new memory under a segment of its own, and a
+    // late completion of the old one isn't the new one's.
+    try testing.expectEqual(2, f.count(test_server.shm_major, present_.shm_attach_fd));
+    try testing.expect(second.card32(32) != old_seg);
+    var late = ev(test_server.shm_first_event, &.{.{ 12, old_seg }});
+    f.send(&late);
+    _ = try w.wait(100);
+    _ = try w.wait(100);
+    try testing.expectEqual(1, w.shm.?.pending);
+}
+
+test "x11: a flood of events is handled a turn's worth at a time" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setSize(4, 4);
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const before = f.count(72, null);
+    var flood: [2 * max_messages * 32]u8 = undefined;
+    for (0..2 * max_messages) |i| flood[i * 32 ..][0..32].* = expose(w.window, 0, 0, 1, 1);
+    f.send(&flood);
+    std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    _ = try w.wait(1000);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.count(72, null) - before <= max_messages);
+    try testing.expect(w.conn.ready()); // the rest next turn, without waiting
+    w.next_frame_ms = 0;
+    const t = Connection.now();
+    var turns: usize = 0;
+    while (w.conn.ready() and turns < 10) : (turns += 1) try testing.expect(try w.wait(1000));
+    try testing.expect(Connection.now() - t < 500);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2 * max_messages, f.count(72, null) - before);
+}
+
+test "x11: ShmAttachFd shares the memory read-only" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    _ = try w.frame();
+    try f.waitCount(test_server.shm_major, present_.shm_attach_fd, 1);
+    try testing.expectEqual(1, f.nth(test_server.shm_major, present_.shm_attach_fd, 0).?.bytes[8]);
+}
+
+test "x11: openFromEnv reaches the server in its socket dir with the host's cookie" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var host: linux.utsname = undefined;
+    _ = linux.uname(&host);
+    const name = std.mem.sliceTo(&host.nodename, 0);
+    // An Xauthority file: another display's cookie, then ours.
+    var xa: std.ArrayList(u8) = .empty;
+    defer xa.deinit(testing.allocator);
+    for ([_][2][]const u8{ .{ "8", "not-this-one" }, .{ "7", "0123456789abcdef" } }) |e| {
+        for ([_][]const u8{ "\x01\x00", name, e[0], auth.name, e[1] }, 0..) |part, k| {
+            if (k > 0) try xa.appendSlice(testing.allocator, &.{ @intCast(part.len >> 8), @truncate(part.len) });
+            try xa.appendSlice(testing.allocator, part);
+        }
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "xauth", .data = xa.items });
+    var path_buf: [128]u8 = undefined;
+    const xauth = try std.fmt.bufPrint(&path_buf, "{s}/xauth", .{dir});
+    const f = try Fake.startAt(.{}, dir, 7);
+    defer f.stop();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("DISPLAY", ":7");
+    try env.put("XAUTHORITY", xauth);
+    try env.put("TZ", "UTC");
+    var w = try openFromEnvIn(testing.allocator, &env, "t", dir);
+    defer w.close();
+    try f.waitSetup();
+    try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    try testing.expectEqualStrings("UTC", w.zoneEnv().?.get("TZ").?);
+    try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
+}
+
+/// A core KeyPress or KeyRelease for `w` (test-only).
+fn keyEvent_(w: *const Window, pressed: bool, keycode: u8, state: u16, time: u32) [32]u8 {
+    var b = ev(if (pressed) 2 else 3, &.{ .{ 4, time }, .{ 12, w.window } });
+    b[1] = keycode;
+    std.mem.writeInt(u16, b[28..30], state, .little);
+    return b;
+}
+
+/// Sends `bytes`, then waits until the window has taken `n` events
+/// (test-only).
+fn sendWait(f: *Fake, w: *Window, bytes: []const u8) !void {
+    f.send(bytes);
+    _ = try w.wait(1000);
+}
+
+/// The events the window has, in a list (test-only).
+fn takeAll(w: *Window, buf: []Event) []Event {
+    var n: usize = 0;
+    while (w.nextEvent()) |e| {
+        if (e == .resize) continue;
+        if (n < buf.len) buf[n] = e;
+        n += 1;
+    }
+    return buf[0..@min(n, buf.len)];
+}
+
+/// The text typed among `events`, joined (test-only).
+fn typedText(events: []const Event, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (events) |e| if (e == .text) {
+        @memcpy(buf[n..][0..e.text.len], e.text.bytes[0..e.text.len]);
+        n += e.text.len;
+    };
+    return buf[0..n];
+}
+
+const tk = xkb.test_keys;
+
+test "x11: open asks XKB, XI2 and RENDER, the keymap and devices after startup, never waiting" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try f.waitSeq(w.conn.sent);
+    for ([_][2]u8{
+        .{ test_server.xkb_major, xkb.op.use_extension },
+        .{ test_server.xkb_major, xkb.op.per_client_flags },
+        .{ test_server.xkb_major, xkb.op.select_events },
+        .{ test_server.xkb_major, xkb.op.get_controls },
+        .{ test_server.xkb_major, xkb.op.get_map },
+        .{ test_server.xi_major, xinput.op.query_version },
+        .{ test_server.xi_major, xinput.op.query_device },
+        .{ test_server.render_major, cursor_.op.query_version },
+        .{ test_server.render_major, cursor_.op.query_pict_formats },
+    }) |r| try testing.expectEqual(1, f.count(r[0], r[1]));
+    try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.select_events)); // the window and the root
+    try testing.expect(w.keys.keymap != null);
+    try testing.expect(w.detectable);
+    try testing.expectEqual(0x31, w.render.?.format);
+    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(400, w.keys.delay);
+    try testing.expectEqual(25, w.keys.rate);
+}
+
+test "x11: keys: named and typed by the server's keymap, Shift and the group from the state; synthetic and keycodes under 8 dropped" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var evs: [32]Event = undefined;
+    var tb: [64]u8 = undefined;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 1, 12)); // Shift
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 1, 13));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.q, 1 << 13, 14)); // the second group
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.q, 1 << 13, 15));
+    var fake_key = keyEvent_(&w, true, tk.e, 0, 16);
+    fake_key[0] |= 0x80; // another client's
+    try sendWait(f, &w, &fake_key);
+    try sendWait(f, &w, &keyEvent_(&w, true, 3, 0, 17));
+    const got = takeAll(&w, &evs);
+    try testing.expectEqualStrings("aAй", typedText(got, &tb));
+    try testing.expectEqual(@import("../key.zig").Key.a, got[0].key.sym);
+    try testing.expectEqual(tk.a - 8, got[0].key.code);
+    try testing.expectEqual(14, w.input_time);
+    var keys_seen: usize = 0;
+    for (got) |e| keys_seen += @intFromBool(e == .key);
+    try testing.expectEqual(6, keys_seen);
+}
+
+test "x11: a held key repeats at the server's rate; the server's own repeats dropped; without detectable autorepeat they pass" {
+    {
+        const f = try Fake.start(.{ .shm = false, .repeat_delay = 30, .repeat_interval = 10 });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 2)); // the server's repeat
+        const t0 = Connection.now();
+        var repeats: usize = 0;
+        var presses: usize = 0;
+        while (repeats < 2 and Connection.now() - t0 < 2000) {
+            _ = try w.wait(100);
+            while (w.nextEvent()) |e| if (e == .key) {
+                if (e.key.repeat) repeats += 1 else presses += 1;
+            };
+        }
+        try testing.expectEqual(2, repeats);
+        try testing.expectEqual(1, presses);
+        try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 3));
+        try testing.expectEqual(null, w.keys.timeout(Connection.now()));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .detectable = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 2));
+        var evs: [8]Event = undefined;
+        var tb: [8]u8 = undefined;
+        try testing.expectEqualStrings("aa", typedText(takeAll(&w, &evs), &tb));
+        try testing.expectEqual(null, w.keys.timeout(Connection.now()));
+    }
+}
+
+/// An XKB event of `kind` (test-only).
+fn xkbEvent_(kind: u8, mods: u8, group: u8) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = test_server.xkb_first_event;
+    b[1] = kind;
+    b[9] = mods;
+    b[13] = group;
+    return b;
+}
+
+test "x11: XKB's StateNotify sets the modifiers and group; another client's is ignored" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fake_state = xkbEvent_(2, 1, 1);
+    fake_state[0] |= 0x80;
+    try sendWait(f, &w, &fake_state);
+    try testing.expect(!w.keys.currentMods().shift);
+    try sendWait(f, &w, &xkbEvent_(2, 4, 1)); // Control, the second group
+    try testing.expect(w.keys.currentMods().ctrl);
+    try testing.expectEqual(1, w.keys.group);
+}
+
+/// A FocusIn or FocusOut (test-only).
+fn focusEvent_(w: *const Window, in: bool, detail: u8) [32]u8 {
+    var b = ev(if (in) 9 else 10, &.{.{ 4, w.window }});
+    b[1] = detail;
+    return b;
+}
+
+test "x11: focus: FocusIn and FocusOut once each; a child's, or another client's, changes nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var evs: [8]Event = undefined;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try testing.expect(w.activated);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+    try sendWait(f, &w, &focusEvent_(&w, false, notify_inferior));
+    try testing.expect(w.activated);
+    var other = focusEvent_(&w, false, 3);
+    other[0] |= 0x80;
+    try sendWait(f, &w, &other);
+    try testing.expect(w.activated);
+    try sendWait(f, &w, &focusEvent_(&w, false, 3));
+    try testing.expect(!w.activated);
+    try testing.expect(!w.down.isSet(tk.a)); // pressed again after: a press, not a repeat
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(Event.keyboard_enter, got[0]);
+    try testing.expectEqual(Event.keyboard_leave, got[got.len - 1]);
+    var focus_events: usize = 0;
+    for (got) |e| focus_events += @intFromBool(e == .keyboard_enter or e == .keyboard_leave);
+    try testing.expectEqual(2, focus_events);
+}
+
+test "x11: the keymap asked again when it changes: one on its way, asked once more; one that doesn't read keeps the last" {
+    const f = try Fake.start(.{ .shm = false, .maps_broken_from = 1 });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const km = w.keys.keymap.?.keys.ptr;
+    // Three changes in one read: one GetMap on its way, one more after it.
+    var three: [96]u8 = undefined;
+    @memcpy(three[0..32], &xkbEvent_(1, 0, 0)); // MapNotify
+    @memcpy(three[32..64], &xkbEvent_(0, 0, 0)); // NewKeyboardNotify
+    @memcpy(three[64..96], &xkbEvent_(1, 0, 0));
+    f.send(&three);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(3, f.count(test_server.xkb_major, xkb.op.get_map)); // startup's, two more
+    try testing.expectEqual(0, w.again.count());
+    try testing.expectEqual(km, w.keys.keymap.?.keys.ptr); // the broken ones didn't replace it
+    try sendWait(f, &w, &xkbEvent_(3, 0, 0)); // ControlsNotify
+    try settle(&w);
+    try testing.expectEqual(3, f.count(test_server.xkb_major, xkb.op.get_controls)); // startup's, the new keyboard's, this one's
+    var evs: [4]Event = undefined;
+    var tb: [8]u8 = undefined;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: without XKEYBOARD the window opens, keys come by code alone" {
+    const f = try Fake.start(.{ .shm = false, .xkb = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.xkb_ext);
+    try testing.expectEqual(0, f.count(test_server.xkb_major, null));
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 1, 1));
+    var evs: [4]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(Event.Key{ .code = tk.a - 8, .mods = .{ .shift = true }, .pressed = true }, got[0].key);
+    // Its events' number is no extension's then: never taken for XKB's.
+    try sendWait(f, &w, &xkbEvent_(2, 4, 1));
+    try testing.expect(!w.keys.currentMods().ctrl);
+}
+
+test "x11: Compose sequences from the Compose file, through zui.Window's setComposeEnv" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "Compose", .data = "<Multi_key> <a> <e> : \"æ\"\n" });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/Compose", .{tmp.sub_path});
+    var sw: @import("../system_window.zig").Window = .{ .x11 = try openOn(f) };
+    defer sw.close();
+    const w = &sw.x11;
+    f.flusher = &w.conn;
+    sw.setComposeEnv(.{ .xcomposefile = path });
+    for ([_]u8{ tk.compose, tk.a, tk.e }) |c| {
+        try sendWait(f, w, &keyEvent_(w, true, c, 0, 1));
+        try sendWait(f, w, &keyEvent_(w, false, c, 0, 2));
+    }
+    var evs: [16]Event = undefined;
+    var tb: [16]u8 = undefined;
+    try testing.expectEqualStrings("æ", typedText(takeAll(w, &evs), &tb));
+}
+
+const TestPointer = xinput.TestPointer;
+
+/// An XI2 event for `w` (test-only).
+fn sendXi(f: *Fake, w: *Window, tp: TestPointer) !void {
+    var q = tp;
+    if (q.window == 0) q.window = w.window;
+    var b: [512]u8 = undefined;
+    try sendWait(f, w, xinput.testPointer(&b, test_server.xi_major, q));
+}
+
+test "x11: XI2's pointer: crossings, motion in fractions, buttons with the modifiers held; others' windows and emulated wheels passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0));
+    try sendXi(f, &w, .{ .x = 10.5, .y = 20.25 });
+    for ([_]u32{ 1, 3, 2, 8, 9 }, 0..) |b_, i| {
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = b_, .x = 10.5, .y = 20.25, .mods = 4, .time = @intCast(100 + i) });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = b_, .x = 10.5, .y = 20.25, .time = 200 });
+    }
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 4, .flags = xinput.pointer_emulated });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window + 1 });
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, notify_inferior));
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, 0));
+    var evs: [32]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(13, got.len);
+    try testing.expectEqual(Event.Point{ .x = 1, .y = 2 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 10.5, .y = 20.25 }, got[1].pointer_motion);
+    for ([_]Event.MouseButton{ .left, .right, .middle, .back, .forward }, 0..) |which, i| {
+        const down = got[2 + 2 * i].pointer_button;
+        try testing.expectEqual(which, down.button);
+        try testing.expect(down.pressed and down.mods.ctrl);
+        try testing.expectEqual(10.5, down.x);
+        try testing.expect(!got[3 + 2 * i].pointer_button.pressed);
+    }
+    try testing.expectEqual(Event.pointer_leave, got[12]);
+    try testing.expectEqual(104, w.input_time); // presses only
+}
+
+test "x11: XI2 smooth scrolling: a wheel's valuator in notches, a touchpad's in pixels; the first after entering sets the baseline" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 0, 0, 0));
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 10 }} });
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 12 }} });
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 100 }} });
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 75 }} });
+    // A device change (another device's classes): a new baseline.
+    var dc: [128]u8 = @splat(0);
+    dc[0] = wire.generic_event;
+    dc[1] = test_server.xi_major;
+    std.mem.writeInt(u16, dc[8..10], xinput.ev.device_changed, .little);
+    try sendWait(f, &w, &dc);
+    try sendXi(f, &w, .{ .source = 7, .valuators = &.{.{ 3, 50 }} });
+    var evs: [16]Event = undefined;
+    var scrolls: [4]Event.Scroll = undefined;
+    var n: usize = 0;
+    for (takeAll(&w, &evs)) |e| if (e == .scroll) {
+        scrolls[n] = e.scroll;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = 30, .steps_y = 2, .source = .wheel }, scrolls[0]);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = -7.5, .source = .finger }, scrolls[1]);
+}
+
+test "x11: XI2 events that lie about their lengths, or come from another extension, are nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [512]u8 = undefined;
+    const good = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window, .valuators = &.{.{ 2, 1 }} });
+    var bad: [512]u8 = undefined;
+    // Masks longer than the event, the wrong major, cut short (its
+    // length field says so too).
+    for ([_]struct { at: usize, v: u8 }{ .{ .at = 48, .v = 0xff }, .{ .at = 50, .v = 0xff }, .{ .at = 1, .v = 77 }, .{ .at = 84, .v = 0xff } }) |m| {
+        @memcpy(bad[0..good.len], good);
+        bad[m.at] = m.v;
+        try sendWait(f, &w, bad[0..good.len]);
+    }
+    @memcpy(bad[0..good.len], good);
+    std.mem.writeInt(u32, bad[4..8], 0, .little);
+    try sendWait(f, &w, bad[0..32]);
+    var evs: [8]Event = undefined;
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try sendWait(f, &w, good);
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+}
+
+test "x11: a new device hierarchy asks the devices again" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var h: [64]u8 = @splat(0);
+    h[0] = wire.generic_event;
+    h[1] = test_server.xi_major;
+    std.mem.writeInt(u16, h[8..10], xinput.ev.hierarchy, .little);
+    var other = h;
+    other[0] |= 0x80;
+    try sendWait(f, &w, &other);
+    try sendWait(f, &w, &h);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.query_device));
+    try testing.expectEqual(4, w.devices.len);
+}
+
+/// A core pointer event (test-only).
+fn coreButton(w: *const Window, code: u8, detail: u8, x: i16, y: i16, state: u16) [32]u8 {
+    var b = ev(code, &.{ .{ 4, 50 }, .{ 12, w.window } });
+    b[1] = detail;
+    std.mem.writeInt(i16, b[24..26], x, .little);
+    std.mem.writeInt(i16, b[26..28], y, .little);
+    std.mem.writeInt(u16, b[28..30], state, .little);
+    return b;
+}
+
+test "x11: without XI2 the core pointer events: buttons, the wheel's buttons as notches, motion, crossings" {
+    const f = try Fake.start(.{ .shm = false, .xi_minor = 0, .xi = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const cw = f.nth(1, null, 0).?;
+    try testing.expectEqual(core_pointer, cw.card32(40) & core_pointer);
+    try sendWait(f, &w, &coreButton(&w, 7, 0, 3, 4, 0));
+    try sendWait(f, &w, &coreButton(&w, 6, 0, 5, -6, 0));
+    try sendWait(f, &w, &coreButton(&w, 4, 3, 5, 6, 1));
+    try sendWait(f, &w, &coreButton(&w, 4, 5, 5, 6, 0));
+    try sendWait(f, &w, &coreButton(&w, 5, 5, 5, 6, 0)); // a notch's release: nothing
+    try sendWait(f, &w, &coreButton(&w, 8, 0, 0, 0, 0));
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(5, got.len);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 5, .y = -6 }, got[1].pointer_motion);
+    try testing.expectEqual(Event.MouseButton.right, got[2].pointer_button.button);
+    try testing.expect(got[2].pointer_button.mods.shift);
+    try testing.expectEqual(Event.Scroll{ .x = 0, .y = 15, .steps_y = 1, .source = .wheel }, got[3].scroll);
+    try testing.expectEqual(Event.pointer_leave, got[4]);
+}
+
+test "x11: a key and a button in one read keep their order" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [512]u8 = undefined;
+    var both: [512]u8 = undefined;
+    @memcpy(both[0..32], &keyEvent_(&w, true, tk.a, 0, 1));
+    const xi = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window });
+    @memcpy(both[32..][0..xi.len], xi);
+    @memcpy(both[32 + xi.len ..][0..32], &keyEvent_(&w, false, tk.a, 0, 2));
+    try sendWait(f, &w, both[0 .. 64 + xi.len]);
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(4, got.len);
+    try testing.expect(got[0] == .key and got[0].key.pressed);
+    try testing.expect(got[1] == .text);
+    try testing.expect(got[2] == .pointer_button);
+    try testing.expect(got[3] == .key and !got[3].key.pressed);
+}
+
+test "x11: cursors from the theme through RENDER, made once a shape; none in the theme, or RENDER's refusal, the window manager's" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{.{ .size = 24, .w = 4, .h = 3, .xhot = 3, .yhot = 1, .fill = 0xff102030 }});
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setCursorEnv(.{ .theme = "t", .path = path });
+    try w.setCursor(.text);
+    try w.setCursor(.default); // not in the theme: the parent's
+    try w.setCursor(.text);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
+    const cc = f.nth(test_server.render_major, cursor_.op.create_cursor, 0).?;
+    try testing.expectEqual([2]u16{ 3, 1 }, [2]u16{ cc.card16(12), cc.card16(14) }); // the hotspot
+    try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.free_picture));
+    try testing.expectEqual(1, f.count(54, null)); // FreePixmap
+    try testing.expectEqual(1, f.count(60, null)); // FreeGC
+    const pm = f.nth(53, null, 0).?;
+    try testing.expectEqual(32, pm.bytes[1]);
+    // The default first (not in the theme), then text, default, text.
+    var cursors: [4]u32 = undefined;
+    // The first ChangeWindowAttributes is the root's (its property changes).
+    for (&cursors, 0..) |*c, i| c.* = f.nth(2, null, @intCast(i + 1)).?.card32(12);
+    try testing.expectEqual([4]u32{ 0, cc.card32(4), 0, cc.card32(4) }, cursors);
+    try testing.expectEqual(5, f.count(2, null));
+    // Another theme: the cursors made freed, the window's own again.
+    try w.setCursorEnv(.{ .theme = "none", .path = "/nonexistent" });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(95, null)); // FreeCursor
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11: RENDER refusing a cursor leaves the window manager's; without RENDER, or before 0.5, none is made" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{.{ .size = 24, .w = 2, .h = 2 }});
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    for ([_]test_server.Options{
+        .{ .shm = false, .cursor_fails = true },
+        .{ .shm = false, .render = false },
+        .{ .shm = false, .render_minor = 4 },
+        .{ .shm = false, .argb = false },
+    }, 0..) |o, i| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(.{ .theme = "t", .path = path });
+        try w.setCursor(.text);
+        _ = try w.wait(100);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(@as(usize, @intFromBool(i == 0)), f.count(test_server.render_major, cursor_.op.create_cursor));
+        if (i == 0) {
+            try testing.expect(w.render.?.broken);
+            try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+            try w.setCursor(.default);
+            try w.setCursor(.text);
+            try f.waitSeq(w.conn.sent);
+            try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
+        } else try testing.expectEqual(1, f.count(2, null)); // the root's alone
+    }
+}
+
+test "x11: out of memory at any allocation: open fails cleanly, or the keymap is left out until it changes" {
+    var i: usize = 0;
+    while (i < 500) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        var w = open(failing.allocator(), c, "t") catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        defer w.close();
+        f.flusher = &w.conn;
+        try settle(&w);
+        if (!failing.has_induced_failure) break;
+        // What went missing comes back when the server says it changed.
+        failing.fail_index = std.math.maxInt(usize);
+        try sendWait(f, &w, &xkbEvent_(1, 0, 0));
+        try settle(&w);
+        try testing.expect(w.keys.keymap != null);
+    } else return error.TestUnexpectedResult;
+}
+
+/// What an app sees of a key event (test-only): headless and X11 alike.
+const Seen = struct { kind: std.meta.Tag(Event), pressed: bool = false, repeat: bool = false, sym: @import("../key.zig").Key = .unknown, text: u8 = 0 };
+
+fn seen(e: Event) ?Seen {
+    return switch (e) {
+        .key => |x| .{ .kind = .key, .pressed = x.pressed, .repeat = x.repeat, .sym = x.sym },
+        .text => |t| .{ .kind = .text, .text = t.bytes[0] },
+        else => null,
+    };
+}
+
+test "x11: a key pressed, held and let go reaches the app as on a headless window" {
+    var want: [16]Seen = undefined;
+    var n_want: usize = 0;
+    {
+        var h = try @import("../headless/Window.zig").open(testing.allocator, 4, 4, 1);
+        defer h.close();
+        h.repeat_delay = 30;
+        h.repeat_rate = 100;
+        h.pressKey(.{ .sym = .a, .code = tk.a - 8, .pressed = true }, "a");
+        var repeats: usize = 0;
+        while (repeats < 2) {
+            h.advance(10);
+            _ = try h.wait(null);
+            while (h.nextEvent()) |e| if (seen(e)) |s| {
+                want[n_want] = s;
+                n_want += 1;
+                repeats += @intFromBool(s.repeat and s.kind == .key);
+            };
+        }
+        h.releaseKey();
+        while (h.nextEvent()) |e| if (seen(e)) |s| {
+            want[n_want] = s;
+            n_want += 1;
+        };
+    }
+    var got: [16]Seen = undefined;
+    var n_got: usize = 0;
+    {
+        const f = try Fake.start(.{ .shm = false, .repeat_delay = 30, .repeat_interval = 10 });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+        var repeats: usize = 0;
+        const t0 = Connection.now();
+        while (repeats < 2 and Connection.now() - t0 < 2000) {
+            _ = try w.wait(100);
+            while (w.nextEvent()) |e| if (seen(e)) |s| {
+                got[n_got] = s;
+                n_got += 1;
+                repeats += @intFromBool(s.repeat and s.kind == .key);
+            };
+        }
+        try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 2));
+        while (w.nextEvent()) |e| if (seen(e)) |s| {
+            got[n_got] = s;
+            n_got += 1;
+        };
+    }
+    try testing.expectEqualSlices(Seen, want[0..n_want], got[0..n_got]);
+}
+
+test "x11: a keymap the server refuses: keys come by code, then the next change asks again" {
+    const f = try Fake.start(.{ .shm = false, .maps_refused = 1 });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(null, w.keys.keymap);
+    try sendWait(f, &w, &xkbEvent_(1, 0, 0));
+    try settle(&w);
+    try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_map));
+    try testing.expect(w.keys.keymap != null);
+}
+
+test "x11: a touchscreen's emulated button presses click; only emulated wheel buttons are passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .flags = xinput.pointer_emulated, .x = 3, .y = 4 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .flags = xinput.pointer_emulated, .x = 3, .y = 4 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 5, .flags = xinput.pointer_emulated });
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expect(got[0].pointer_button.pressed and got[0].pointer_button.button == .left);
+    try testing.expect(!got[1].pointer_button.pressed);
+}
+
+test "x11: NotifyPointer focus is the window's without an EWMH window manager, not with one" {
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &focusEvent_(&w, true, notify_pointer));
+        try testing.expect(w.activated);
+        try sendWait(f, &w, &focusEvent_(&w, false, notify_pointer));
+        try testing.expect(!w.activated);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &focusEvent_(&w, true, notify_pointer));
+        try testing.expect(!w.activated);
+        try sendWait(f, &w, &focusEvent_(&w, true, 3));
+        try sendWait(f, &w, &focusEvent_(&w, false, notify_pointer));
+        try testing.expect(w.activated);
+    }
+}
+
+test "x11: a click-to-focus grab: crossings of a grab or ungrab, XI2's and the core's, are no leave; focus while grabbed changes nothing" {
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        var b: [128]u8 = undefined;
+        try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0));
+        const out = xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 1, 2, 0);
+        b[18] = 1; // NotifyGrab
+        try sendWait(f, &w, out);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 1, .y = 2 });
+        const back = xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0);
+        b[18] = 2; // NotifyUngrab
+        try sendWait(f, &w, back);
+        var evs: [8]Event = undefined;
+        const got = takeAll(&w, &evs);
+        try testing.expectEqual(2, got.len);
+        try testing.expect(got[0] == .pointer_enter);
+        try testing.expect(got[1] == .pointer_button);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .xi = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try sendWait(f, &w, &coreButton(&w, 7, 0, 3, 4, 0));
+        var out = coreButton(&w, 8, 0, 3, 4, 0);
+        out[30] = 1;
+        try sendWait(f, &w, &out);
+        try sendWait(f, &w, &coreButton(&w, 4, 1, 3, 4, 0));
+        var back = coreButton(&w, 7, 0, 3, 4, 0);
+        back[30] = 2;
+        try sendWait(f, &w, &back);
+        var evs: [8]Event = undefined;
+        const got = takeAll(&w, &evs);
+        try testing.expectEqual(2, got.len);
+        try testing.expect(got[0] == .pointer_enter);
+        try testing.expect(got[1] == .pointer_button);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        var grabbed = focusEvent_(&w, true, 3);
+        grabbed[8] = 3; // NotifyWhileGrabbed
+        try sendWait(f, &w, &grabbed);
+        try testing.expect(!w.activated);
+        try sendWait(f, &w, &focusEvent_(&w, true, 3));
+        grabbed[0] = 10;
+        try sendWait(f, &w, &grabbed);
+        try testing.expect(w.activated);
+    }
+}
+
+test "x11: a new keyboard asks the repeat controls again too" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try sendWait(f, &w, &xkbEvent_(0, 0, 0)); // NewKeyboardNotify
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_controls));
+    try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_map));
+}
+
+test "x11: a keymap out of memory is asked again on the next turns, a few times at most" {
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        var w = try open(failing.allocator(), c, "t");
+        defer w.close();
+        f.flusher = &w.conn;
+        failing.fail_index = failing.alloc_index; // the keymap's first allocation
+        for (0..200) |_| {
+            _ = try w.wait(10);
+            if (failing.has_induced_failure) break;
+        }
+        try testing.expect(failing.has_induced_failure);
+        failing.fail_index = std.math.maxInt(usize); // (it fails all from there on)
+        for (0..20) |_| _ = try w.wait(10);
+        try settle(&w);
+        try testing.expect(w.keys.keymap != null);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_map));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        var w = try open(failing.allocator(), c, "t");
+        defer w.close();
+        f.flusher = &w.conn;
+        failing.fail_index = failing.alloc_index; // every allocation from here fails
+        for (0..40) |_| _ = try w.wait(10);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(w.keys.keymap == null);
+        try testing.expectEqual(1 + max_map_retries, f.count(test_server.xkb_major, xkb.op.get_map));
+    }
+}
+
+/// A theme folder with an `xterm` cursor of `side` pixels a side
+/// (test-only); its path in `buf`.
+fn testTheme(tmp: *std.testing.TmpDir, side: u32, buf: []u8) ![]const u8 {
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{.{ .size = 24, .w = side, .h = side }});
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+}
+
+test "x11: a depth-32 pixmap the screen refuses is the cursor failing: the window manager's" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [256]u8 = undefined;
+    const path = try testTheme(&tmp, 2, &pb);
+    const f = try Fake.start(.{ .shm = false, .pixmap_fails = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setCursorEnv(.{ .theme = "t", .path = path });
+    try w.setCursor(.text);
+    for (0..5) |_| _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(w.render.?.broken);
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11: a cursor larger than a request is the window manager's; one the out buffer can't take now waits for the next setCursor" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pb: [256]u8 = undefined;
+    const path = try testTheme(&tmp, 40, &pb);
+    {
+        const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 1024 } });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(.{ .theme = "t", .path = path });
+        try w.setCursor(.text);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(test_server.render_major, cursor_.op.create_cursor));
+        try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(.{ .theme = "t", .path = path });
+        const limit = w.conn.out_limit;
+        w.conn.out_limit = w.conn.queued() + 64;
+        try w.setCursor(.text);
+        w.conn.out_limit = limit;
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(test_server.render_major, cursor_.op.create_cursor));
+        try w.setCursor(.text);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(1, f.count(test_server.render_major, cursor_.op.create_cursor));
+    }
+}
+
+test "x11: replies that never come: open returns, keys by code, the pointer works, wait keeps its timeout" {
+    const f = try Fake.start(.{ .shm = false, .unanswered = true });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w = try open(testing.allocator, c, "t");
+    f.flusher = &w.conn;
+    defer w.close();
+    for (0..5) |_| _ = try w.wait(10);
+    while (w.nextEvent()) |_| {}
+    const t0 = Connection.now();
+    try testing.expect(!try w.wait(50));
+    try testing.expect(Connection.now() - t0 >= 40);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 1));
+    try sendXi(f, &w, .{ .x = 5, .y = 6 });
+    var evs: [4]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(Event.Key{ .code = tk.a - 8, .pressed = true }, got[0].key);
+    try testing.expectEqual(Event.Point{ .x = 5, .y = 6 }, got[1].pointer_motion);
+}
+
+test "x11: extensions that won't do: XKB unsupported or numbered oddly, XI2 refused or before 2.0, RENDER refused" {
+    for ([_]test_server.Options{
+        .{ .shm = false, .xkb_supported = false },
+        .{ .shm = false, .xkb_event = 50 },
+        .{ .shm = false, .xkb_event = 130 },
+        .{ .shm = false, .xi_refused = true },
+        .{ .shm = false, .xi_version = 1 },
+        .{ .shm = false, .render_refused = true },
+    }, 0..) |o, i| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expectEqual(i < 3, w.xkb_ext == null);
+        try testing.expectEqual(i == 3 or i == 4, w.xi == null);
+        try testing.expectEqual(i == 5, w.render == null);
+        const cw = f.nth(1, null, 0).?;
+        try testing.expectEqual(w.xi == null, cw.card32(40) & core_pointer != 0);
+    }
+}
+
+test "x11: core keys, buttons and crossings for another window are passed over" {
+    const f = try Fake.start(.{ .shm = false, .xi = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var key = keyEvent_(&w, true, tk.a, 0, 1);
+    std.mem.writeInt(u32, key[12..16], w.window + 1, .little);
+    try sendWait(f, &w, &key);
+    for ([_]u8{ 4, 5, 6, 7, 8 }) |code| {
+        var b = coreButton(&w, code, 1, 1, 1, 0);
+        std.mem.writeInt(u32, b[12..16], w.window + 1, .little);
+        try sendWait(f, &w, &b);
+    }
+    var evs: [4]Event = undefined;
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+}
+
+/// The EWMH hints a window manager supports in the tests (#791).
+const all_supported: []const []const u8 = &.{ "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW", "_GTK_SHOW_WINDOW_MENU" };
+
+/// A ClientMessage SendEvent's type and data (test-only).
+const Sent = struct { dest: u32, mask: u32, window: u32, type: u32, data: [5]u32 };
+
+fn sentOf(r: test_server.Request) Sent {
+    var d: [5]u32 = undefined;
+    for (&d, 0..) |*x, i| x.* = r.card32(24 + 4 * i);
+    return .{ .dest = r.card32(4), .mask = r.card32(8), .window = r.card32(16), .type = r.card32(20), .data = d };
+}
+
+/// The ClientMessages of `type` the window sent (test-only).
+fn sentOfType(f: *Fake, @"type": u32, out: []Sent) []Sent {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| if (r.opcode == 25 and r.bytes[12] == 33 and r.card32(20) == @"type" and n < out.len) {
+        out[n] = sentOf(r);
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// GetProperty requests for `atom` (test-only).
+fn getPropertyCount(f: *Fake, atom: u32) usize {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| n += @intFromBool(r.opcode == 20 and r.card32(8) == atom);
+    return n;
+}
+
+fn atomList(comptime n: usize, atoms: [n]u32) [n * 4]u8 {
+    return @bitCast(atoms);
+}
+
+/// The 4-byte words of a ChangeProperty's data (test-only).
+fn words(data: []const u8, out: []u32) []u32 {
+    const n = @min(data.len / 4, out.len);
+    for (out[0..n], 0..) |*x, i| x.* = std.mem.readInt(u32, data[4 * i ..][0..4], .little);
+    return out[0..n];
+}
+
+test "x11: Xft.dpi 192 opens at scale 2: the window, its hints and frames in pixels, sizes asked in logical ones" {
+    const f = try Fake.start(.{ .shm = false, .resources = "Xft.antialias: 1\nXft.dpi:\t192\n" });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(240, w.scale120);
+    const cw = f.nth(1, null, 0).?;
+    try testing.expectEqual([2]u16{ 1600, 1200 }, [2]u16{ cw.card16(16), cw.card16(18) });
+    try testing.expectEqual(Event{ .resize = .{ .width = 1600, .height = 1200, .scale = 2 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ default_width, default_height }, [2]i32{ w.restore_width, w.restore_height });
+    const px = try w.frame();
+    try testing.expectEqual([3]f32{ 1600, 1200, 2 }, [3]f32{ @floatFromInt(px.width), @floatFromInt(px.height), px.scale });
+    try w.setLimits(.{ .min_width = 200, .min_height = 100 });
+    try w.setSize(640, 480);
+    try testing.expectEqual(Event{ .resize = .{ .width = 1280, .height = 960, .scale = 2 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ 640, 480 }, [2]i32{ w.restore_width, w.restore_height });
+    try f.waitCount(12, null, 1);
+    const cfg = f.nth(12, null, -1).?;
+    try testing.expectEqual([2]u32{ 1280, 960 }, [2]u32{ cfg.card32(12), cfg.card32(16) });
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [18]u32 = undefined;
+    const hints = words(propertyData(f, p.wm_normal_hints, &pb), &hw);
+    try testing.expectEqual([4]u32{ 1280, 960, 400, 200 }, [4]u32{ hints[3], hints[4], hints[5], hints[6] });
+    // Configures are pixels; the size come back to is logical.
+    try sendWait(f, &w, &configure(w.window, 1000, 701));
+    try testing.expectEqual([2]i32{ 500, 351 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: Xft.dpi changed at run time: the scale follows, the window keeps its pixels, the pointer is where it was" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setLimits(.{ .min_width = 100, .min_height = 100 });
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 10, 20, 0));
+    while (w.nextEvent()) |_| {}
+    // Another client's PropertyNotify: nothing asked.
+    const asked = getPropertyCount(f, p.resource_manager);
+    var fake_notify = test_server.propertyNotify(w.root, p.resource_manager, false);
+    fake_notify[0] |= 0x80;
+    try sendWait(f, &w, &fake_notify);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(asked, getPropertyCount(f, p.resource_manager));
+    // One on another window isn't the root's.
+    try sendWait(f, &w, &test_server.propertyNotify(w.window, p.resource_manager, false));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(asked, getPropertyCount(f, p.resource_manager));
+    f.setProperty(w.root, p.resource_manager, p.string, 8, "Xft.dpi: 144\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(180, w.scale120);
+    try testing.expectEqual(Event{ .resize = .{ .width = 800, .height = 600, .scale = 1.5 } }, w.nextEvent().?);
+    try testing.expectEqual(Event{ .pointer_motion = .{ .x = 10, .y = 20 } }, w.nextEvent().?);
+    try testing.expectEqual([2]i32{ 533, 400 }, [2]i32{ w.restore_width, w.restore_height });
+    try f.waitSeq(w.conn.sent);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [18]u32 = undefined;
+    const hints = words(propertyData(f, p.wm_normal_hints, &pb), &hw);
+    try testing.expectEqual([2]u32{ 150, 150 }, [2]u32{ hints[5], hints[6] });
+    // A property of another type: no dpi, scale 1.
+    f.setProperty(w.root, p.resource_manager, p.cardinal, 8, "Xft.dpi: 192\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+}
+
+test "x11: a RESOURCE_MANAGER that isn't STRING is no resources, even from a server sending it whatever was asked" {
+    const f = try Fake.start(.{ .shm = false, .ignore_type = true });
+    defer f.stop();
+    f.setProperty(0x100, p.resource_manager, p.cardinal, 8, "Xft.dpi: 192\n", false);
+    var w = try openOn(f);
+    defer w.close();
+    try testing.expectEqual(120, w.scale120);
+}
+
+test "x11: the cursor's size and theme: the environment's, else Xcursor's resources, else 24 at the scale" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "icons/t/cursors");
+    const file = try xcursor.testFile(&.{ .{ .size = 24, .w = 4, .h = 4 }, .{ .size = 48, .w = 8, .h = 8 } });
+    defer testing.allocator.free(file);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "icons/t/cursors/xterm", .data = file });
+    var pb: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, ".zig-cache/tmp/{s}/icons", .{tmp.sub_path});
+    for ([_]struct { []const u8, xcursor.Env, u16 }{
+        .{ "Xcursor.size: 48\nXcursor.theme: t\n", .{ .path = path }, 8 },
+        .{ "Xft.dpi: 192\n", .{ .theme = "t", .path = path }, 8 },
+        .{ "Xcursor.size: 48\nXcursor.theme: none\n", .{ .theme = "t", .size = "24", .path = path }, 4 },
+        .{ "", .{ .theme = "t", .path = path }, 4 },
+    }) |c| {
+        const f = try Fake.start(.{ .shm = false, .resources = c[0] });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.setCursorEnv(c[1]);
+        try w.setCursor(.text);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(c[2], f.nth(53, null, -1).?.card16(12));
+    }
+}
+
+test "x11: setDecorations: the client's takes the window manager's frame away (Motif hints), the server's puts it back" {
+    const f = try Fake.start(.{ .shm = false, .wm = true });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(.server, w.decorations);
+    try w.setDecorations(.server); // nothing set: nothing to delete
+    try w.setDecorations(.client);
+    try testing.expectEqual(.client, w.decorations);
+    try f.waitSeq(w.conn.sent);
+    const motif = f.atom("_MOTIF_WM_HINTS");
+    const r = findProperty(f, motif).?;
+    try testing.expectEqual(motif, r.card32(12)); // its type
+    try testing.expectEqual(32, r.bytes[16]);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    var hw: [5]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 2, 0, 0, 0, 0 }, words(propertyData(f, motif, &pb), &hw));
+    try testing.expectEqual(0, f.count(19, null));
+    try w.setDecorations(.server);
+    try w.setDecorations(.server);
+    try testing.expectEqual(.server, w.decorations);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(19, null)); // DeleteProperty, once
+    try testing.expectEqual(motif, f.nth(19, null, 0).?.card32(8));
+}
+
+test "x11: requests: before mapping the state it maps with, after it messages to the window manager; none without one" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        const st = f.atom("_NET_WM_STATE");
+        const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+        const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+        const full = f.atom("_NET_WM_STATE_FULLSCREEN");
+        var pb: [test_server.Request.kept]u8 = undefined;
+        var aw: [4]u32 = undefined;
+        try w.request(.maximize);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualSlices(u32, &.{ vert, horz }, words(propertyData(f, st, &pb), &aw));
+        try testing.expectEqual(p.atom, findProperty(f, st).?.card32(12));
+        try w.request(.fullscreen);
+        try w.request(.unmaximize);
+        try w.request(.minimize); // not before mapping
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualSlices(u32, &.{full}, words(propertyData(f, st, &pb), &aw));
+        try testing.expectEqual(0, f.count(25, null));
+        try w.present(try w.frame(), null);
+        try w.request(.maximize);
+        try w.request(.unfullscreen);
+        try w.request(.minimize);
+        try w.request(.close);
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const states = sentOfType(f, st, &out);
+        try testing.expectEqual(2, states.len);
+        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = st, .data = .{ 1, vert, horz, 1, 0 } }, states[0]);
+        try testing.expectEqual([5]u32{ 0, full, 0, 1, 0 }, states[1].data);
+        const change = sentOfType(f, f.atom("WM_CHANGE_STATE"), &out);
+        try testing.expectEqual(1, change.len);
+        try testing.expectEqual(3, change[0].data[0]); // IconicState
+        var evs: [4]Event = undefined;
+        try testing.expectEqualSlices(Event, &.{.close}, takeAll(&w, &evs));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.request(.maximize);
+        try w.present(try w.frame(), null);
+        try w.request(.fullscreen);
+        try w.request(.minimize);
+        try w.request(.move);
+        try w.request(.close);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(findProperty(f, f.atom("_NET_WM_STATE")) == null);
+        try testing.expectEqual(0, f.count(25, null));
+        var evs: [4]Event = undefined;
+        try testing.expectEqualSlices(Event, &.{.close}, takeAll(&w, &evs));
+    }
+}
+
+test "x11: a _NET_SUPPORTED longer than asked for is cut to max_supported atoms, never past the buffer" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported, .supported_overlong = max_supported + 600 });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    try testing.expectEqual(max_supported * 4, w.supported_len);
+    // The first ones kept: what the window manager supports still reads.
+    try testing.expect(w.moveresize and w.capabilities.maximize);
+    try testing.expectEqual(0xf00000 + max_supported - 1, std.mem.readInt(u32, w.supported[w.supported.len - 4 ..][0..4], .little));
+}
+
+test "x11: the state the window manager sets: maximized both ways, fullscreen; another type, a cut atom or another client's notify is no state" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+    const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    const full = f.atom("_NET_WM_STATE_FULLSCREEN");
+    // Before it maps, our own property is no state.
+    try w.request(.maximize);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), false);
+    try sendWait(f, &w, &test_server.propertyNotify(w.window, st, false));
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // Mapped: the state read once, the window manager's now.
+    try testing.expectEqual(WindowFrame.State{ .maximized = true }, w.state);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{ .maximized = true }, w.state);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, full }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{ .fullscreen = true }, w.state);
+    // Hostile: another type, a format of 8, a cut atom.
+    f.setProperty(w.window, st, p.string, 32, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    f.setProperty(w.window, st, p.atom, 8, &atomList(1, .{full}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+    // Another client's PropertyNotify asks nothing.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{full}), false);
+    const before = getPropertyCount(f, st);
+    var fake_notify = test_server.propertyNotify(w.window, st, false);
+    fake_notify[0] |= 0x80;
+    try sendWait(f, &w, &fake_notify);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before, getPropertyCount(f, st));
+    try testing.expectEqual(WindowFrame.State{}, w.state);
+}
+
+test "x11: a state change and a configure in one read: the maximized size isn't the size come back to; two changes ask twice" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    const st = f.atom("_NET_WM_STATE");
+    const vert = f.atom("_NET_WM_STATE_MAXIMIZED_VERT");
+    const horz = f.atom("_NET_WM_STATE_MAXIMIZED_HORZ");
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ vert, horz }), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 1000, 700)));
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try testing.expectEqual([2]i32{ 1000, 700 }, [2]i32{ w.width, w.height });
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // A configure while maximized isn't one either.
+    try sendWait(f, &w, &configure(w.window, 1000, 690));
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Back to floating; then the user's own size is.
+    f.setProperty(w.window, st, p.atom, 32, "", false);
+    const before = getPropertyCount(f, st);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ test_server.propertyNotify(w.window, st, false)));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before + 2, getPropertyCount(f, st)); // one, then one more
+    try testing.expect(!w.state.maximized);
+    try sendWait(f, &w, &configure(w.window, 700, 500));
+    try testing.expectEqual([2]i32{ 700, 500 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: capabilities: none without a window manager; what it supports, narrowed by what it allows" {
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(WindowFrame.Capabilities{ .window_menu = false, .maximize = false, .fullscreen = false, .minimize = false }, w.capabilities);
+    }
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{ "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_GTK_SHOW_WINDOW_MENU" } });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false }, w.capabilities);
+    try w.present(try w.frame(), null);
+    const allowed = f.atom("_NET_WM_ALLOWED_ACTIONS");
+    f.setProperty(w.window, allowed, p.atom, 32, &atomList(1, .{f.atom("_NET_WM_ACTION_FULLSCREEN")}), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false, .minimize = false }, w.capabilities);
+    f.setProperty(w.window, allowed, p.string, 8, "garbage", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false }, w.capabilities);
+}
+
+/// A core button event with its root position (test-only).
+fn coreButtonAt(w: *const Window, code: u8, detail: u8, x: i16, y: i16, rx: i16, ry: i16, time: u32) [32]u8 {
+    var b = coreButton(w, code, detail, x, y, 0);
+    std.mem.writeInt(u32, b[4..8], time, .little);
+    std.mem.writeInt(i16, b[20..22], rx, .little);
+    std.mem.writeInt(i16, b[22..24], ry, .little);
+    return b;
+}
+
+test "x11: move and resize from a held press: the grab let go (XI2's or the core's), _NET_WM_MOVERESIZE at the press, the pointer gone" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.request(.move); // no press: nothing
+        // A press let go: none held, nothing either.
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 1, .y = 1, .time = 40, .device = 3 });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 1, .y = 1, .time = 41, .device = 3 });
+        try w.request(.move);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .root = .{ 110, 220 }, .time = 50, .device = 3 });
+        while (w.nextEvent()) |_| {}
+        try w.request(.move);
+        try f.waitSeq(w.conn.sent);
+        const ug = f.nth(test_server.xi_major, 52, 0).?;
+        try testing.expectEqual([2]u32{ 50, 3 }, [2]u32{ ug.card32(4), ug.card16(8) });
+        var out: [4]Sent = undefined;
+        const moves = sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out);
+        try testing.expectEqual(1, moves.len);
+        try testing.expectEqual([5]u32{ 110, 220, 8, 1, 1 }, moves[0].data);
+        try testing.expect(ug.seq < f.nth(25, null, -1).?.seq);
+        try testing.expectEqual(Event.pointer_leave, w.nextEvent().?);
+        // Released: no more.
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 10, .y = 20 });
+        try w.request(.{ .resize = .{ .right = true } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(1, sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out).len);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported, .xi = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendWait(f, &w, &coreButtonAt(&w, 4, 1, 5, 6, 305, 406, 60));
+        try w.request(.{ .resize = .{ .bottom = true, .right = true } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(60, f.nth(27, null, 0).?.card32(4)); // UngrabPointer
+        var out: [4]Sent = undefined;
+        try testing.expectEqual([5]u32{ 305, 406, 4, 1, 1 }, sentOfType(f, f.atom("_NET_WM_MOVERESIZE"), &out)[0].data);
+    }
+    {
+        // A window manager without _NET_WM_MOVERESIZE: nothing.
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1 });
+        try w.request(.move);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+        try testing.expectEqual(0, f.count(test_server.xi_major, 52));
+    }
+}
+
+test "x11: the window menu: _GTK_SHOW_WINDOW_MENU at the point on the root, from a held press; not without one or without support" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3, .x = 5, .y = 6, .root = .{ 105, 206 }, .device = 2 });
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const menus = sentOfType(f, f.atom("_GTK_SHOW_WINDOW_MENU"), &out);
+        try testing.expectEqual(1, menus.len);
+        try testing.expectEqual([5]u32{ 2, 107, 208, 0, 0 }, menus[0].data);
+        try testing.expectEqual(1, f.count(test_server.xi_major, 52));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3 });
+        try w.request(.{ .window_menu = .{ .x = 7, .y = 8 } });
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+    }
+}
+
+test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the last input's; a raise before mapping nothing; none without a window manager" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.activate("x_TIME5");
+        try w.raise();
+        try w.present(try w.frame(), null);
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 77));
+        try w.raise();
+        try w.activate("gnome-shell-1-box-app-0_TIME123");
+        try w.activate("no time");
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+        try testing.expectEqual(4, got.len);
+        try testing.expectEqual(5, got[0].data[1]); // the activate before mapping, as it maps
+        try testing.expectEqual(Sent{ .dest = w.root, .mask = SubstructureNotifyMask | SubstructureRedirectMask, .window = w.window, .type = f.atom("_NET_ACTIVE_WINDOW"), .data = .{ 1, 77, 0, 0, 0 } }, got[1]);
+        try testing.expectEqual(123, got[2].data[1]);
+        try testing.expectEqual(77, got[3].data[1]);
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.present(try w.frame(), null);
+        try w.raise();
+        try w.activate("x_TIME5");
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(25, null));
+    }
+}
+
+test "x11: exportHandle: the window's XID in hex, for a portal's x11: parent" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&buf, "{x}", .{w.window}), (try w.exportHandle()).?);
+    try testing.expectEqualStrings("x11", handle_kind);
+}
+
+test "x11: frames paced to the fastest monitor RandR lists; without RandR 1.3, or its CRTCs refused, 16 ms; a change asks again" {
+    const modes: []const [5]u32 = &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x51, 356_400_000, 2200, 1125, 0 } };
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(16, w.frame_ms);
+        try testing.expectEqual(1, f.count(test_server.randr_major, randr.op.select_input));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .crtcs = &.{ 0x41, 0x42, 0x43 }, .crtc_modes = &.{ 0x51, 0x50, 0 }, .modes = modes });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expectEqual(6, w.frame_ms);
+        try testing.expectEqual(3, f.count(test_server.randr_major, randr.op.get_crtc_info));
+        // The fast monitor off: asked again on RandR's notify (not on
+        // another client's), back to 60 Hz.
+        f.acquire();
+        f.opts.crtc_modes = &.{ 0x50, 0, 0 };
+        f.release();
+        var fake_change: [32]u8 = @splat(0);
+        fake_change[0] = test_server.randr_first_event | 0x80;
+        try sendWait(f, &w, &fake_change);
+        fake_change[0] = (test_server.randr_first_event + 1) | 0x80; // RRNotify
+        try sendWait(f, &w, &fake_change);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(1, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+        var change: [32]u8 = @splat(0);
+        change[0] = test_server.randr_first_event + 1; // RRNotify
+        try sendWait(f, &w, &change);
+        try settle(&w);
+        try testing.expectEqual(16, w.frame_ms);
+        // Two in one read: one asked, one more after it.
+        f.acquire();
+        f.opts.crtc_modes = &.{ 0x51, 0, 0 };
+        f.release();
+        try sendWait(f, &w, &(change ++ change));
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(4, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+        try testing.expectEqual(6, w.frame_ms);
+    }
+    for ([_]test_server.Options{
+        .{ .shm = false, .randr = false },
+        .{ .shm = false, .randr_minor = 2, .modes = modes, .crtc_modes = &.{0x51} },
+        .{ .shm = false, .crtc_fails = true, .modes = modes, .crtc_modes = &.{0x51} },
+        .{ .shm = false, .crtcs = &.{}, .crtc_modes = &.{} },
+    }, 0..) |o, i| {
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        try testing.expectEqual(default_frame_ms, w.frame_ms);
+        if (i < 2) try testing.expectEqual(0, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+    }
+}
+
+test "x11: out of memory anywhere while opening at a scale, with a window manager and RandR, leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const f = try Fake.start(.{ .wm = true, .supported = all_supported, .resources = "Xft.dpi: 192\nXcursor.size: 30\n" });
+            defer f.stop();
+            const c = try Connection.open(gpa, f.takeClient(), null, 0, 1000);
+            var w = try open(gpa, c, "t");
+            defer w.close();
+            try w.setDecorations(.client);
+            _ = try w.frame();
+        }
+    }.run, .{});
+}
+
+/// The server's MapNotify for `window` (test-only): the window manager
+/// mapped it.
+fn mapNotify(window: u32) [32]u8 {
+    return ev(19, &.{ .{ 4, window }, .{ 8, window } });
+}
+
+test "x11: mapped maximized, the window manager's configure before its state: not the size come back to" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.request(.maximize);
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &configure(w.window, 1000, 700));
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: our own _NET_WM_STATE's notify read after the window maps is no state; none written for what the window manager can't do" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        const st = f.atom("_NET_WM_STATE");
+        try w.request(.maximize);
+        f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+        try f.waitSeq(w.conn.sent);
+        try w.present(try w.frame(), null);
+        _ = try w.wait(200);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(!w.state.maximized);
+        try testing.expectEqual(0, getPropertyCount(f, st));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_GTK_SHOW_WINDOW_MENU"} });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try w.request(.maximize);
+        try w.request(.fullscreen);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(findProperty(f, f.atom("_NET_WM_STATE")) == null);
+    }
+}
+
+test "x11: after a move the window manager's ungrab crossing brings the pointer back" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    try w.request(.move);
+    while (w.nextEvent()) |_| {}
+    var b: [128]u8 = undefined;
+    // The ungrab's Leave isn't it.
+    var lb: [128]u8 = undefined;
+    const away = xinput.testCrossing(&lb, test_server.xi_major, xinput.ev.leave, w.window, 5, 6, 0);
+    lb[18] = 2; // NotifyUngrab
+    try sendWait(f, &w, away);
+    try testing.expectEqual(null, w.nextEvent());
+    const back = xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 0);
+    b[18] = 2; // NotifyUngrab
+    try sendWait(f, &w, back);
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 5, .y = 6 } }, w.nextEvent().?);
+    // Taken: the next one is a click-to-focus's again.
+    try sendWait(f, &w, back);
+    try testing.expectEqual(null, w.nextEvent());
+    // A move then a press (no move after all): the flag is gone.
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    try w.request(.move);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 20, .device = 3 });
+    while (w.nextEvent()) |_| {}
+    try sendWait(f, &w, back);
+    try testing.expectEqual(null, w.nextEvent());
+}
+
+test "x11: without XI2, after a move the core ungrab Enter brings the pointer back, a grab's doesn't" {
+    const f = try Fake.start(.{ .shm = false, .xi = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &coreButtonAt(&w, 4, 1, 5, 6, 305, 406, 60));
+    try w.request(.move);
+    while (w.nextEvent()) |_| {}
+    var grab = coreButton(&w, 7, 0, 3, 4, 0);
+    grab[30] = 1; // NotifyGrab
+    try sendWait(f, &w, &grab);
+    try testing.expectEqual(null, w.nextEvent());
+    var back = coreButton(&w, 7, 0, 3, 4, 0);
+    back[30] = 2; // NotifyUngrab
+    try sendWait(f, &w, &back);
+    try testing.expectEqual(Event{ .pointer_enter = .{ .x = 3, .y = 4 } }, w.nextEvent().?);
+}
+
+test "x11: a resize landing while a state read is on its way is the size come back to once it says floating" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // A focus change's state, then the user's resize, in one read.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(1, .{f.atom("_NET_WM_STATE_FULLSCREEN") +% 0x1000}), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 700, 500)));
+    try settle(&w);
+    try testing.expectEqual([2]i32{ 700, 500 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: review of #938: a maximize's configure landing before its state isn't the size come back to after a restore" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // Maximized: its configure before its state's read comes back.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 1000, 700)));
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Floating with no configure in the read: the size as it was.
+    const unmaximized = atomList(1, .{f.atom("_NET_WM_STATE_FULLSCREEN") +% 0x1000});
+    f.setProperty(w.window, st, p.atom, 32, &unmaximized, true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    // Restored the same way: the restore's configure is the size.
+    f.setProperty(w.window, st, p.atom, 32, &unmaximized, false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 810, 610)));
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try testing.expectEqual([2]i32{ 810, 610 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
+test "x11: activate before mapping: _NET_ACTIVE_WINDOW at the token's time once mapped" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.activate("launcher_TIME42");
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    var out: [4]Sent = undefined;
+    const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(42, got[0].data[1]);
+    try testing.expect(f.nth(8, null, 0).?.seq < f.nth(25, null, -1).?.seq);
+    try w.present(try w.frame(), null); // once
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out).len);
+}
+
+test "x11: a rescale while maximized keeps the floating size come back to; RESOURCE_MANAGER deleted is scale 1" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try sendWait(f, &w, &configure(w.window, 1900, 1000));
+    f.setProperty(w.root, p.resource_manager, p.string, 8, "Xft.dpi: 192\n", true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try testing.expectEqual(240, w.scale120);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Deleted (xrdb -remove): no resources, scale 1.
+    f.setProperty(w.root, p.resource_manager, 0, 0, "", false);
+    try sendWait(f, &w, &test_server.propertyNotify(w.root, p.resource_manager, true));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+}
+
+// #793: popups on windows of their own.
+
+/// A fake server with a compositing manager and an ARGB visual.
+const with_compositor: test_server.Options = .{ .shm = false, .compositor = true, .test_setup = .{ .argb = true } };
+
+/// A window on `f`, mapped (its first frame shown).
+/// A mapped window with a frame shown (its caller points `f.flusher` at
+/// its own copy).
+fn popupWindow(f: *Fake) !Window {
+    var w = try openOn(f);
+    errdefer w.close();
+    f.flusher = &w.conn;
+    try w.present(try w.frame(), null);
+    return w;
+}
+
+fn menuAsk(key: u64, x: f32, y: f32) WindowFrame.Popup {
+    return .{ .key = key, .anchor = .{ .x = x, .y = y, .w = 30, .h = 10 }, .width = 200, .height = 100, .grab = true, .margin = 25 };
+}
+
+fn tipAsk(key: u64, x: f32, y: f32) WindowFrame.Popup {
+    return .{ .key = key, .anchor = .{ .x = x, .y = y, .w = 30, .h = 10 }, .width = 80, .height = 20 };
+}
+
+/// Syncs `asks`, waits for the window's place on the root (a change
+/// heard), syncs again: the popups made.
+fn openPopups(f: *Fake, w: *Window, asks: []const WindowFrame.Popup) !void {
+    const changes = w.popup_changes;
+    try w.syncPopups(asks);
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try w.syncPopups(asks);
+    try f.waitSeq(w.conn.sent);
+}
+
+/// The XIDs of the popup windows made so far (CreateWindow after the
+/// window's own), in order.
+fn popupXids(f: *Fake, out: []u32) []u32 {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| if (r.opcode == 1 and r.data == 32 and n < out.len) {
+        out[n] = r.card32(4);
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// The last ChangeProperty of `atom` on `window`.
+fn propertyOn(f: *Fake, window: u32, atom: u32) ?test_server.Request {
+    var reqs: [1024]test_server.Request = undefined;
+    var found: ?test_server.Request = null;
+    for (f.requests(&reqs)) |r| if (r.opcode == 18 and r.card32(4) == window and r.card32(8) == atom) {
+        found = r;
+    };
+    return found;
+}
+
+/// Requests with `opcode` (and extension `minor`) whose first CARD32 is
+/// `window`.
+fn countOn(f: *Fake, opcode: u8, minor: ?u8, window: u32) usize {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| n += @intFromBool(r.opcode == opcode and (minor == null or r.data == minor.?) and r.card32(4) == window);
+    return n;
+}
+
+fn i16At(r: test_server.Request, at: usize) i16 {
+    return @bitCast(r.card16(at));
+}
+
+/// An UnmapNotify or DestroyNotify of `window` (test-only).
+fn structureEvent(code: u8, window: u32) [32]u8 {
+    return ev(code, &.{ .{ 4, window }, .{ 8, window } });
+}
+
+test "#793: popups of their own only with a compositing manager, an ARGB visual and the window mapped" {
+    for ([_]struct { test_server.Options, bool }{
+        .{ .{ .shm = false, .test_setup = .{ .argb = true } }, false },
+        .{ .{ .shm = false, .compositor = true }, false },
+        .{ with_compositor, true },
+    }) |c| {
+        const f = try Fake.start(c[0]);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expect(!w.canPopup()); // not mapped yet
+        try w.present(try w.frame(), null);
+        try testing.expectEqual(c[1], w.canPopup());
+        if (c[1]) continue;
+        // Asked all the same: nothing made, nothing asked.
+        try w.syncPopups(&.{menuAsk(1, 10, 20)});
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(40, null));
+        try testing.expectEqual(1, f.count(1, null));
+    }
+}
+
+test "#793: two popups: one TranslateCoordinates for both, depth-32 override-redirect windows typed POPUP_MENU and TOOLTIP, transient for the window, the pointer selected; destroyed newest first" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    const asks = [_]WindowFrame.Popup{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) };
+    const changes = w.popup_changes;
+    try w.syncPopups(&asks);
+    try w.syncPopups(&asks); // the place on its way: asked once
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(40, null));
+    const tc = f.nth(40, null, 0).?;
+    try testing.expectEqual([2]u32{ w.window, w.root }, [2]u32{ tc.card32(4), tc.card32(8) });
+    try testing.expectEqual([2]u16{ 0, 0 }, [2]u16{ tc.card16(12), tc.card16(14) });
+    try testing.expectEqual(1, f.count(1, null)); // nothing made yet
+    const none = try w.popupPlaces(gpa);
+    gpa.free(none);
+    try testing.expectEqual(0, none.len);
+    // Its answer is a change: the app builds again, and they're made.
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try testing.expect(w.popup_changes != changes);
+    const heard = w.popup_changes;
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(w.popup_changes != heard);
+    try testing.expectEqual(1, f.count(40, null));
+    try testing.expectEqual(3, f.count(1, null));
+    const menu = f.nth(1, null, 1).?;
+    const tip = f.nth(1, null, 2).?;
+    for ([_]test_server.Request{ menu, tip }) |r| {
+        try testing.expectEqual(32, r.data);
+        try testing.expectEqual(w.root, r.card32(8));
+        try testing.expectEqual(0x60, r.card32(24)); // the ARGB visual
+        try testing.expectEqual(0x2e19, r.card32(28));
+        try testing.expectEqual(1, r.card32(44)); // override-redirect
+    }
+    // On the root: the window at 100, 50; the menu below its anchor,
+    // the margin round it; the tooltip with none.
+    try testing.expectEqual([4]i32{ 85, 55, 250, 150 }, [4]i32{ i16At(menu, 12), i16At(menu, 14), menu.card16(16), menu.card16(18) });
+    try testing.expectEqual([4]i32{ 400, 100, 80, 20 }, [4]i32{ i16At(tip, 12), i16At(tip, 14), tip.card16(16), tip.card16(18) });
+    // A colormap on the ARGB visual and a GC, once, before they're used.
+    try testing.expectEqual(1, f.count(78, null));
+    const cm = f.nth(78, null, 0).?;
+    try testing.expectEqual([3]u32{ menu.card32(56), w.root, 0x60 }, [3]u32{ cm.card32(4), cm.card32(8), cm.card32(12) });
+    try testing.expect(cm.seq < menu.seq);
+    try testing.expectEqual(2, f.count(55, null));
+    try testing.expectEqual(menu.card32(4), f.nth(55, null, 1).?.card32(8));
+    // Typed for the compositor, transient for the window, the pointer's
+    // events selected.
+    const mx = menu.card32(4);
+    const tx = tip.card32(4);
+    try testing.expectEqual(f.atom("_NET_WM_WINDOW_TYPE_POPUP_MENU"), propertyOn(f, mx, f.atom("_NET_WM_WINDOW_TYPE")).?.card32(24));
+    try testing.expectEqual(f.atom("_NET_WM_WINDOW_TYPE_TOOLTIP"), propertyOn(f, tx, f.atom("_NET_WM_WINDOW_TYPE")).?.card32(24));
+    for ([_]u32{ mx, tx }) |x| {
+        const t = propertyOn(f, x, atom_names.predefined.wm_transient_for).?;
+        try testing.expectEqual([2]u32{ p.window, w.window }, [2]u32{ t.card32(12), t.card32(24) });
+        try testing.expectEqual(1, countOn(f, test_server.xi_major, xinput.op.select_events, x));
+    }
+    // Where they are, in the window's pixels.
+    const places = try w.popupPlaces(gpa);
+    defer gpa.free(places);
+    try testing.expectEqual(2, places.len);
+    try testing.expectEqual(WindowFrame.Place{ .key = 1, .box = .{ .x = 10, .y = 30, .w = 200, .h = 100 } }, places[0]);
+    try testing.expectEqual(WindowFrame.Place{ .key = 2, .box = .{ .x = 300, .y = 50, .w = 80, .h = 20 } }, places[1]);
+    // Gone: the tooltip first; opened again, the place asked again.
+    try w.syncPopups(&.{});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(4, null));
+    try testing.expectEqual(tx, f.nth(4, null, 0).?.card32(4));
+    try testing.expectEqual(mx, f.nth(4, null, 1).?.card32(4));
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(40, null));
+}
+
+test "#793: placed on the anchor's monitor (RandR's CRTCs): flipped above at its bottom, slid back from its edge; without RandR the screen's" {
+    {
+        var o = with_compositor;
+        o.crtcs = &.{ 0x41, 0x42 };
+        o.crtc_modes = &.{ 0x50, 0x50 };
+        o.crtc_rects = &.{ .{ 0, 0, 1920, 1080 }, .{ 1920, 0, 1280, 1024 } };
+        o.origin = .{ 1800, 900 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try popupWindow(f);
+        f.flusher = &w.conn; // moved: the copy's
+        defer w.close();
+        try openPopups(f, &w, &.{ menuAsk(1, 100, 150), menuAsk(2, 300, 0) });
+        const places = try w.popupPlaces(testing.allocator);
+        defer testing.allocator.free(places);
+        try testing.expectEqual(WindowFrame.Rect{ .x = -80, .y = 50, .w = 200, .h = 100 }, places[0].box.?);
+        try testing.expectEqual(WindowFrame.Rect{ .x = 300, .y = 10, .w = 200, .h = 100 }, places[1].box.?);
+        const first = f.nth(1, null, 1).?;
+        try testing.expectEqual([2]i32{ 1695, 925 }, [2]i32{ i16At(first, 12), i16At(first, 14) });
+    }
+    {
+        var o = with_compositor;
+        o.randr = false;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try popupWindow(f);
+        f.flusher = &w.conn; // moved: the copy's
+        defer w.close();
+        try openPopups(f, &w, &.{menuAsk(1, 900, 600)});
+        const places = try w.popupPlaces(testing.allocator);
+        defer testing.allocator.free(places);
+        try testing.expectEqual(WindowFrame.Rect{ .x = 700, .y = 500, .w = 200, .h = 100 }, places[0].box.?);
+    }
+}
+
+test "#793: a popup's frame: none before a frame knew its place; then its pixels, whole at first, mapped once, its damage after; Expose puts it back" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    try testing.expectEqual(null, try w.popupFrame(1));
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expectEqual([4]i32{ -15, 5, 250, 150 }, [4]i32{ pf.x, pf.y, pf.frame.width, pf.frame.height });
+    try testing.expect(pf.fresh);
+    try testing.expectEqual(1, pf.frame.scale);
+    @memset(pf.frame.pixels, 0x80112233);
+    try w.presentPopup(1, pf.frame, &.{.{ .x = 1, .y = 1, .width = 2, .height = 2 }});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 8, null, x));
+    const whole = f.nth(72, null, -1).?;
+    try testing.expectEqual(x, whole.card32(4));
+    try testing.expect(whole.card32(8) != w.gc);
+    try testing.expectEqual([5]u32{ 250, 150, 0, 0, 32 }, [5]u32{ whole.card16(12), whole.card16(14), whole.card16(16), whole.card16(18), whole.bytes[21] });
+    try testing.expectEqual(0x80112233, whole.card32(24));
+    const pf2 = (try w.popupFrame(1)).?;
+    try testing.expect(!pf2.fresh);
+    try w.presentPopup(1, pf2.frame, &.{.{ .x = 10, .y = 20, .width = 5, .height = 6 }});
+    try f.waitSeq(w.conn.sent);
+    const part = f.nth(72, null, -1).?;
+    try testing.expectEqual([4]u32{ 5, 6, 10, 20 }, [4]u32{ part.card16(12), part.card16(14), part.card16(16), part.card16(18) });
+    try sendWait(f, &w, &expose(x, 1, 2, 3, 4));
+    try f.waitSeq(w.conn.sent);
+    const back = f.nth(72, null, -1).?;
+    try testing.expectEqual([5]u32{ x, 3, 4, 1, 2 }, [5]u32{ back.card32(4), back.card16(12), back.card16(14), back.card16(16), back.card16(18) });
+    try testing.expectEqual(1, countOn(f, 8, null, x));
+    // Keys it doesn't have: nothing.
+    try testing.expectEqual(null, try w.popupFrame(9));
+    try w.presentPopup(9, pf2.frame, null);
+}
+
+test "#793: a menu grabs the pointer (XI2's device at the press's time) and the keyboard, owner events on; a tooltip doesn't; the last menu gone lets go, the pointer outside leaving" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 5, .y = 6, .time = 77 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 5, .y = 6, .time = 78 });
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    try testing.expectEqual(0, f.count(test_server.xi_major, xinput.op.grab_device) + f.count(31, null) + f.count(26, null));
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.grab_device));
+    const g = f.nth(test_server.xi_major, xinput.op.grab_device, 0).?;
+    try testing.expectEqual([3]u32{ w.window, 77, 2 }, [3]u32{ g.card32(4), g.card32(8), g.card16(16) });
+    try testing.expectEqual(1, g.bytes[20]); // owner events
+    const k = f.nth(31, null, 0).?;
+    try testing.expectEqual([5]u32{ 1, w.window, 77, 1, 1 }, [5]u32{ k.data, k.card32(4), k.card32(8), k.bytes[12], k.bytes[13] });
+    try settle(&w);
+    try w.syncPopups(&.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(31, null)); // held: not again
+    // The pointer goes outside while grabbed: the window's, outside it.
+    try sendXi(f, &w, .{ .x = -40, .y = 10 });
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try f.waitSeq(w.conn.sent);
+    const u = f.nth(test_server.xi_major, xinput.op.ungrab_device, -1).?;
+    try testing.expectEqual(2, u.card16(8));
+    try testing.expectEqual(1, f.count(32, null));
+    try testing.expectEqual(Event.pointer_leave, takeAll(&w, &evs)[0]);
+    // Without XI2: the core pointer's grab, let go at close.
+    var o = with_compositor;
+    o.xi = false;
+    const f2 = try Fake.start(o);
+    defer f2.stop();
+    var w2 = try popupWindow(f2);
+    f2.flusher = &w2.conn; // moved: the copy's
+    try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+    const cg = f2.nth(26, null, 0).?;
+    try testing.expectEqual([6]u32{ 1, w2.window, core_pointer >> 2 << 2, 1, 1, 0 }, [6]u32{ cg.data, cg.card32(4), cg.card16(8), cg.bytes[10], cg.bytes[11], cg.card32(12) });
+    try settle(&w2);
+    try f2.waitSeq(w2.conn.sent);
+    f2.flusher = null; // closed, the connection is gone
+    w2.close();
+    try f2.waitCount(27, null, 1);
+    try f2.waitCount(32, null, 1);
+    // XI2 without a device seen yet: the keyboard alone.
+    const f3 = try Fake.start(with_compositor);
+    defer f3.stop();
+    var w3 = try popupWindow(f3);
+    f3.flusher = &w3.conn; // moved: the copy's
+    defer w3.close();
+    try openPopups(f3, &w3, &.{menuAsk(1, 10, 20)});
+    try testing.expectEqual(0, f3.count(test_server.xi_major, xinput.op.grab_device) + f3.count(26, null));
+    try testing.expectEqual(1, f3.count(31, null));
+}
+
+test "#793: a grab the server refuses keeps the menu open, ungrabbed: not asked again, nothing let go" {
+    var o = with_compositor;
+    o.grab_status = 1; // AlreadyGrabbed
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .time = 9 });
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    for (0..3) |_| try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.grab_device));
+    try testing.expectEqual(1, f.count(31, null));
+    const places = try w.popupPlaces(testing.allocator);
+    defer testing.allocator.free(places);
+    try testing.expect(places.len == 1 and !places[0].done);
+    try w.syncPopups(&.{});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, f.count(test_server.xi_major, xinput.op.ungrab_device) + f.count(32, null) + f.count(27, null));
+}
+
+test "#793: input on a popup is the window's at the popup's place there, keys on it too; a key and a press in one read keep their order" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)}); // its window at -15, 5
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b: [512]u8 = undefined;
+    const press = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = x, .x = 30, .y = 40, .time = 5 });
+    var both: [600]u8 = undefined;
+    const key = keyEvent_(&w, true, tk.a, 0, 4);
+    @memcpy(both[0..32], &key);
+    @memcpy(both[32..][0..press.len], press);
+    try sendWait(f, &w, both[0 .. 32 + press.len]);
+    try sendXi(f, &w, .{ .window = x, .x = 5, .y = 6 });
+    var k2 = keyEvent_(&w, false, tk.a, 0, 6);
+    std.mem.writeInt(u32, k2[12..16], x, .little);
+    try sendWait(f, &w, &k2);
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(5, got.len);
+    try testing.expect(got[0].key.pressed);
+    try testing.expect(got[1] == .text);
+    try testing.expectEqual([2]f32{ 15, 45 }, [2]f32{ got[2].pointer_button.x, got[2].pointer_button.y });
+    try testing.expectEqual(Event.Point{ .x = -10, .y = 11 }, got[3].pointer_motion);
+    try testing.expect(!got[4].key.pressed);
+    // Another client's window: nothing.
+    try sendXi(f, &w, .{ .window = x + 0x1000, .x = 5, .y = 6 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    // Without XI2: the core events, the same way.
+    var o = with_compositor;
+    o.xi = false;
+    const f2 = try Fake.start(o);
+    defer f2.stop();
+    var w2 = try popupWindow(f2);
+    f2.flusher = &w2.conn; // moved: the copy's
+    defer w2.close();
+    try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+    const x2 = popupXids(f2, &xb)[0];
+    try testing.expectEqual(ExposureMask | StructureNotifyMask | core_pointer, f2.nth(1, null, 1).?.card32(52));
+    try sendWait(f2, &w2, &ev(7, &.{.{ 12, w2.window }})); // EnterNotify
+    _ = takeAll(&w2, &evs);
+    var cb = coreButton(&w2, 4, 1, 30, 40, 0);
+    std.mem.writeInt(u32, cb[12..16], x2, .little);
+    try sendWait(f2, &w2, &cb);
+    try testing.expectEqual([2]f32{ 15, 45 }, [2]f32{ takeAll(&w2, &evs)[0].pointer_button.x, evs[0].pointer_button.y });
+}
+
+test "#793: crossing from the window to a popup and back is a motion, not a leave and an enter; leaving for elsewhere still leaves, in order" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var both: [256]u8 = undefined;
+    const pair = struct {
+        fn of(out: []u8, a: []const u8, c: []const u8) []const u8 {
+            @memcpy(out[0..a.len], a);
+            @memcpy(out[a.len..][0..c.len], c);
+            return out[0 .. a.len + c.len];
+        }
+    };
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0));
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, w.window, 40, 50, 3), xinput.testCrossing(&b2, test_server.xi_major, xinput.ev.enter, x, 30, 40, 3)));
+    var got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(Event.Point{ .x = 1, .y = 2 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 15, .y = 45 }, got[1].pointer_motion);
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, x, 0, 0, 3), xinput.testCrossing(&b2, test_server.xi_major, xinput.ev.enter, w.window, 3, 4, 3)));
+    got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, got[0].pointer_motion);
+    const key = keyEvent_(&w, true, tk.a, 0, 4);
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, 3), &key));
+    got = takeAll(&w, &evs);
+    try testing.expectEqual(3, got.len); // the key's text too
+    try testing.expectEqual(Event.pointer_leave, got[0]);
+    try testing.expect(got[1].key.pressed);
+    // A leave alone, the last in its read: a leave.
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, x, 1, 1, 3));
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, x, 1, 1, 3));
+    const last = takeAll(&w, &evs);
+    try testing.expectEqual(Event.pointer_leave, last[last.len - 1]);
+}
+
+test "#793: repositioning: the same ask sends nothing, a moved one a ConfigureWindow; a submenu once its menu shows, an orphan never; past max_popups left out; done: a tooltip made again, a menu stays closed" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [32]u32 = undefined;
+    const mx = popupXids(f, &xb)[0];
+    gpa.free(try w.popupPlaces(gpa));
+    const sent = w.conn.sent;
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try testing.expectEqual(sent, w.conn.sent);
+    const changes = w.popup_changes;
+    try w.syncPopups(&.{menuAsk(1, 50, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(w.popup_changes != changes);
+    const cw = f.nth(12, null, -1).?;
+    try testing.expectEqual([5]u32{ mx, 0xf, 125, 55, 250 }, [5]u32{ cw.card32(4), cw.card16(8), cw.card32(12), cw.card32(16), cw.card32(20) });
+    try testing.expectEqual(2, f.count(1, null));
+    try testing.expectEqual(null, try w.popupFrame(1)); // its new place not built yet
+    gpa.free(try w.popupPlaces(gpa));
+    // A submenu: not before its menu shows; an orphan: never.
+    var sub = menuAsk(2, 60, 40);
+    sub.parent = 1;
+    sub.side = .right;
+    var orphan = tipAsk(3, 0, 0);
+    orphan.parent = 99;
+    const asks = [_]WindowFrame.Popup{ menuAsk(1, 50, 20), sub, orphan };
+    try w.syncPopups(&asks);
+    try testing.expectEqual(1, popupXids(f, &xb).len);
+    const pf = (try w.popupFrame(1)).?;
+    try w.presentPopup(1, pf.frame, null);
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, popupXids(f, &xb).len);
+    // More than max_popups: the rest left out.
+    var many: [max_popups + 3]WindowFrame.Popup = undefined;
+    for (&many, 0..) |*a, i| a.* = tipAsk(10 + i, 0, 0);
+    try w.syncPopups(&.{});
+    try w.syncPopups(&many);
+    for (0..200) |_| {
+        if (w.popups_len > 0) break;
+        _ = try w.wait(5);
+        try w.syncPopups(&many);
+    }
+    try testing.expectEqual(max_popups, w.popups_len);
+    // Unmapped by someone else: done. A tooltip asked again is made
+    // again; a menu stays closed.
+    try w.syncPopups(&.{});
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    const made = popupXids(f, &xb).len;
+    const menu = xb[made - 2];
+    const tip = xb[made - 1];
+    const ungrabs = f.count(32, null);
+    try sendWait(f, &w, &structureEvent(18, menu));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(ungrabs + 1, f.count(32, null)); // a done menu wants no grab
+    try sendWait(f, &w, &structureEvent(18, tip));
+    const places = try w.popupPlaces(gpa);
+    defer gpa.free(places);
+    try testing.expect(places[0].done and places[1].done);
+    try w.syncPopups(&.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(made + 1, popupXids(f, &xb).len);
+    try testing.expectEqual(1, countOn(f, 4, null, tip));
+    try testing.expectEqual(0, countOn(f, 4, null, menu));
+    const again = try w.popupPlaces(gpa);
+    defer gpa.free(again);
+    try testing.expect(again[0].done and !again[1].done);
+}
+
+test "#793: a hostile server and other clients: sent events ignored, a popup destroyed or unmapped by another done, its configure clamped, the window unmapped destroys them all; no place for the window ends popups of their own" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    var xb: [8]u32 = undefined;
+    const menu = popupXids(f, &xb)[0];
+    const tip = xb[1];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    // Sent by another client: nothing.
+    var sent_destroy = structureEvent(17, menu);
+    sent_destroy[0] |= 0x80;
+    var sent_conf = configure(menu, 5, 5);
+    sent_conf[0] |= 0x80;
+    var close_msg = ev(33, &.{ .{ 4, tip }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    close_msg[1] = 32;
+    try sendWait(f, &w, &(sent_destroy ++ sent_conf ++ close_msg));
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    var places = try w.popupPlaces(gpa);
+    try testing.expect(!places[0].done and !places[1].done);
+    try testing.expectEqual(@as(f32, 200), places[0].box.?.w);
+    gpa.free(places);
+    // The server's configure of a popup (another client moved it): its
+    // place; its size, 0 here, stays ours.
+    var conf = configure(menu, 0, 0);
+    std.mem.writeInt(i16, conf[16..18], -500, .little);
+    std.mem.writeInt(i16, conf[18..20], -9, .little);
+    const changes = w.popup_changes;
+    try sendWait(f, &w, &conf);
+    try testing.expect(w.popup_changes != changes);
+    places = try w.popupPlaces(gpa);
+    try testing.expectEqual(WindowFrame.Rect{ .x = -500 + 25 - 100, .y = -9 + 25 - 50, .w = 200, .h = 100 }, places[0].box.?);
+    gpa.free(places);
+    // Any size it says: still ours, so are the pixels.
+    std.mem.writeInt(u16, conf[20..22], 65535, .little);
+    std.mem.writeInt(u16, conf[22..24], 65535, .little);
+    try sendWait(f, &w, &conf);
+    places = try w.popupPlaces(gpa);
+    try testing.expectEqual(@as(f32, 200), places[0].box.?.w);
+    gpa.free(places);
+    try testing.expectEqual(250 * 150, (try w.popupFrame(1)).?.frame.pixels.len);
+    // Destroyed by another: done, never destroyed again by us.
+    try sendWait(f, &w, &structureEvent(17, tip));
+    places = try w.popupPlaces(gpa);
+    try testing.expect(places[1].done);
+    gpa.free(places);
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, countOn(f, 4, null, tip));
+    // The window unmapped (minimized): every popup destroyed.
+    try sendWait(f, &w, &structureEvent(18, w.window));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, w.popups_len);
+    try testing.expectEqual(1, countOn(f, 4, null, menu));
+    // A server that never says where the window is: nothing made, nothing
+    // waited for.
+    {
+        var o = with_compositor;
+        o.origin_reply = .silent;
+        const f2 = try Fake.start(o);
+        defer f2.stop();
+        var w2 = try popupWindow(f2);
+        f2.flusher = &w2.conn;
+        defer w2.close();
+        for (0..3) |_| {
+            try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+            _ = try w2.wait(5);
+        }
+        try f2.waitSeq(w2.conn.sent);
+        try testing.expectEqual(1, f2.count(40, null));
+        try testing.expectEqual(1, f2.count(1, null));
+        try testing.expectEqual(0, w2.popups_len);
+    }
+    // A server that can't say where the window is: popups stay in it.
+    for ([_]@TypeOf(with_compositor.origin_reply){ .err, .other_screen }) |r| {
+        var o = with_compositor;
+        o.origin_reply = r;
+        const f2 = try Fake.start(o);
+        defer f2.stop();
+        var w2 = try popupWindow(f2);
+        f2.flusher = &w2.conn; // moved: the copy's
+        defer w2.close();
+        try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+        try testing.expect(!w2.canPopup());
+        try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+        try f2.waitSeq(w2.conn.sent);
+        try testing.expectEqual(1, f2.count(1, null));
+        try testing.expectEqual(1, f2.count(40, null));
+    }
+}
+
+test "#793: close destroys the popups and lets go of the grabs, the popups' GC and colormap" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .time = 9 });
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try settle(&w);
+    var xb: [8]u32 = undefined;
+    const xs = popupXids(f, &xb);
+    const gc = f.nth(55, null, 1).?.card32(4);
+    const cm = f.nth(78, null, 0).?.card32(4);
+    const window = w.window;
+    try f.waitSeq(w.conn.sent);
+    f.flusher = null; // closed, the connection is gone
+    w.close();
+    try f.waitCount(79, null, 1);
+    try testing.expectEqual(cm, f.nth(79, null, 0).?.card32(4));
+    try testing.expectEqual(1, countOn(f, 60, null, gc));
+    for (xs) |x| try testing.expectEqual(1, countOn(f, 4, null, x));
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.ungrab_device));
+    try testing.expectEqual(1, f.count(32, null));
+    // The popups before the window.
+    try testing.expect(f.nth(4, null, -1).?.card32(4) == window);
+}
+
+test "#793: no memory for a popup's pixels: an error, nothing half made; the next frame has them" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    const real = w.gpa;
+    w.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, w.popupFrame(1));
+    w.gpa = real;
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expect(pf.fresh);
+    try testing.expectEqual(250 * 150, pf.frame.pixels.len);
+    var many: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, w.popupPlaces(many.allocator()));
+}
+
+test "#793: Ui.run: a menu on a popup window of its own, drawn there; a press outside the app closes it; without a compositing manager it stays in the window" {
+    const Ui = @import("../../core/Ui.zig");
+    const widgets = @import("../../widgets/widgets.zig");
+    for ([_]bool{ true, false }) |native| {
+        var o = with_compositor;
+        o.compositor = native;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.reduced_motion = true;
+        const App = struct {
+            fake: *Fake,
+            window: *Window,
+            native: bool,
+            open: bool = true,
+            frames: usize = 0,
+            pressed: bool = false,
+            after: usize = 0,
+            fn build(app: *@This(), fr: *Ui.Frame) !void {
+                app.frames += 1;
+                try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+                if (app.frames > 1) try testing.expectEqual(app.native, fr.popup_native);
+                if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |pop| try pop.end();
+                const shown = for (fr.popup_places) |pl| {
+                    if (pl.box != null) break true;
+                } else !app.native and app.frames > 3;
+                if (shown and !app.pressed and app.window.popups_len == @intFromBool(app.native)) {
+                    app.pressed = true;
+                    var b: [512]u8 = undefined;
+                    app.fake.send(xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = app.window.window, .x = -50, .y = -60, .time = 3 }));
+                }
+                // Closed: shown so, then the window goes.
+                if (!app.open) app.after += 1;
+                if (app.after > 2 or app.frames > 400) fr.closeWindow();
+                fr.redrawIn(10); // frames go on: a test that fails ends
+
+            }
+        };
+        var app: App = .{ .fake = f, .window = &w, .native = native };
+        try ui.run(testing.io, &w, &app, App.build);
+        try testing.expect(!app.open);
+        try testing.expectEqual(0, w.popups_len);
+        var xb: [4]u32 = undefined;
+        const xs = popupXids(f, &xb);
+        try testing.expectEqual(@as(usize, @intFromBool(native)), xs.len);
+        if (native) {
+            try f.waitSeq(w.conn.sent);
+            try testing.expectEqual(1, countOn(f, 8, null, xs[0]));
+            try testing.expect(countOn(f, 72, null, xs[0]) > 0);
+            try testing.expectEqual(1, countOn(f, 4, null, xs[0]));
+        }
+    }
+}
+
+test "#793: the window's cursor shows on its popups, as they open and when it changes" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    w.cursor_xid = 0x55;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    try w.defineCursor(0x66);
+    try f.waitSeq(w.conn.sent);
+    var shown: [2]u32 = .{ 0, 0 };
+    var n: usize = 0;
+    var reqs: [1024]test_server.Request = undefined;
+    for (f.requests(&reqs)) |r| if (r.opcode == 2 and r.card32(4) == x and n < 2) {
+        shown[n] = r.card32(12);
+        n += 1;
+    };
+    try testing.expectEqual([2]u32{ 0x55, 0x66 }, shown);
+}
+
+// #793's review.
+
+test "#793: a grab answered after its menu closed, another opened and closed meanwhile, isn't asked again: no grab outlives the last ungrab" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 5, .y = 6, .time = 77 });
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    // Within one round trip: closed, another opened, closed.
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try w.syncPopups(&.{ tipAsk(2, 300, 40), menuAsk(3, 10, 20) });
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(f.nth(31, null, -1).?.seq < f.nth(32, null, -1).?.seq);
+    try testing.expect(f.nth(test_server.xi_major, xinput.op.grab_device, -1).?.seq < f.nth(test_server.xi_major, xinput.op.ungrab_device, -1).?.seq);
+    try testing.expectEqual(Grab.none, w.grab_keyboard);
+    try testing.expectEqual(Grab.none, w.grab_pointer);
+}
+
+test "#793: grabbed, the pointer over another client's window: no motion or press reaches the window's widgets; a press there ends the menus" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 5, .y = 6, .time = 77 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 5, .y = 6, .time = 78 });
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try settle(&w);
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    // Out of the window, over another client's window that lies over
+    // it: the events come to the window, inside its rect.
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.leave, w.window, 40, 50, 3));
+    try testing.expectEqual(Event.pointer_leave, takeAll(&w, &evs)[0]);
+    try sendXi(f, &w, .{ .x = 10, .y = 10 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 10, .y = 10, .time = 79 });
+    const moved = try w.popupPlaces(testing.allocator);
+    try testing.expect(!moved[0].done); // a motion or a release doesn't end them
+    testing.allocator.free(moved);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 10, .time = 80 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    const places = try w.popupPlaces(testing.allocator);
+    defer testing.allocator.free(places);
+    try testing.expect(places[0].done and !places[1].done);
+    try testing.expectEqual(Grab.none, w.grab_pointer);
+    // Back in: heard again.
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 7, 8, 3));
+    try sendXi(f, &w, .{ .x = 9, .y = 9 });
+    try testing.expectEqual(2, takeAll(&w, &evs).len);
+}
+
+test "#793: a popup's strips that didn't fit go whole once the server read the rest; an opening put off for room asks for another sync" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    const pf = (try w.popupFrame(1)).?;
+    @memset(pf.frame.pixels, 0x80112233);
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued() + 64;
+    try w.presentPopup(1, pf.frame, null);
+    w.conn.out_limit = limit;
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, countOn(f, 72, null, x));
+    for (0..200) |_| {
+        if (countOn(f, 72, null, x) > 0 and !w.popups[0].stale) break;
+        _ = try w.wait(5);
+        try f.waitSeq(w.conn.sent);
+    }
+    try testing.expect(!w.popups[0].stale);
+    try testing.expect(countOn(f, 72, null, x) > 0);
+    // An opening put off: a change once there's room, then made.
+    try w.syncPopups(&.{});
+    const asks = [_]WindowFrame.Popup{menuAsk(4, 10, 20)};
+    try openPopups(f, &w, &asks); // made: the place known
+    const changes = w.popup_changes;
+    w.conn.out_limit = w.conn.queued();
+    try w.syncPopups(&.{ asks[0], tipAsk(5, 300, 40) });
+    w.conn.out_limit = limit;
+    try testing.expectEqual(1, w.popups_len);
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try testing.expect(w.popup_changes != changes);
+    try w.syncPopups(&.{ asks[0], tipAsk(5, 300, 40) });
+    try testing.expectEqual(2, w.popups_len);
+}
+
+test "#793: a full out buffer never ends the loop: a drop, a move, a map, a cursor and a grab wait for room, kept, and go at the next sync" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try settle(&w);
+    var xb: [8]u32 = undefined;
+    const menu = popupXids(f, &xb)[0];
+    const tip = xb[1];
+    const limit = w.conn.out_limit;
+    // A drop: the tip kept until its DestroyWindow goes.
+    w.conn.out_limit = w.conn.queued();
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    w.conn.out_limit = limit;
+    try testing.expectEqual(2, w.popups_len);
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, w.popups_len);
+    try testing.expectEqual(1, countOn(f, 4, null, tip));
+    // A move: where it was until its ConfigureWindow goes.
+    gpa.free(try w.popupPlaces(gpa));
+    w.conn.out_limit = w.conn.queued();
+    try w.syncPopups(&.{menuAsk(1, 50, 20)});
+    w.conn.out_limit = limit;
+    try testing.expectEqual(0, countOn(f, 12, null, menu));
+    try testing.expect(w.popups[0].reported);
+    try w.syncPopups(&.{menuAsk(1, 50, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 12, null, menu));
+    // A map: not mapped, a sync asked for once there's room.
+    gpa.free(try w.popupPlaces(gpa));
+    const pf = (try w.popupFrame(1)).?;
+    const changes = w.popup_changes;
+    w.conn.out_limit = w.conn.queued();
+    try w.presentPopup(1, pf.frame, null);
+    w.conn.out_limit = limit;
+    try testing.expect(!w.popups[0].mapped);
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try testing.expect(w.popup_changes != changes);
+    try w.presentPopup(1, (try w.popupFrame(1)).?.frame, null);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 8, null, menu));
+    // A cursor: the window's now, its popups' at the next sync (a
+    // server not reading, so the queue stays).
+    const cursors = countOn(f, 2, null, menu);
+    f.pause(true);
+    try w.present(try w.frame(), null);
+    try testing.expect(w.conn.wantsWrite());
+    const big = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued() + 16;
+    try w.defineCursor(0x66);
+    w.conn.out_limit = big;
+    try testing.expectEqual(0, w.popups[0].cursor);
+    f.pause(false);
+    for (0..400) |_| {
+        if (!w.conn.wantsWrite()) break;
+        _ = try w.wait(5);
+    }
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(cursors, countOn(f, 2, null, menu));
+    try w.syncPopups(&.{menuAsk(1, 50, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(cursors + 1, countOn(f, 2, null, menu));
+    // A grab: asked at the next sync.
+    var o = with_compositor;
+    o.grab_status = 0;
+    const f2 = try Fake.start(o);
+    defer f2.stop();
+    var w2 = try popupWindow(f2);
+    f2.flusher = &w2.conn; // moved: the copy's
+    defer w2.close();
+    try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)}); // no device seen: the keyboard's alone
+    try sendXi(f2, &w2, .{ .x = 5, .y = 6, .device = 2 });
+    w2.conn.out_limit = w2.conn.queued();
+    try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+    w2.conn.out_limit = limit;
+    try f2.waitSeq(w2.conn.sent);
+    try testing.expectEqual(0, f2.count(test_server.xi_major, xinput.op.grab_device));
+    try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f2.waitSeq(w2.conn.sent);
+    try testing.expectEqual(1, f2.count(test_server.xi_major, xinput.op.grab_device));
+    try settle(&w2);
+    // Letting go: the menu unmapped by another client, no room: at the
+    // next sync.
+    var xb2: [4]u32 = undefined;
+    const menu2 = popupXids(f2, &xb2)[0];
+    w2.conn.out_limit = w2.conn.queued();
+    try sendWait(f2, &w2, &structureEvent(18, menu2));
+    w2.conn.out_limit = limit;
+    try f2.waitSeq(w2.conn.sent);
+    try testing.expectEqual(0, f2.count(32, null));
+    try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f2.waitSeq(w2.conn.sent);
+    try testing.expectEqual(1, f2.count(32, null));
+    try testing.expectEqual(1, f2.count(test_server.xi_major, xinput.op.ungrab_device));
+}
+
+test "#793: a refused grab answered after its menu closed and another opened isn't taken: the grab asked again is, and is let go" {
+    var o = with_compositor;
+    o.grab_refusals = 1;
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try w.syncPopups(&.{ tipAsk(2, 300, 40), menuAsk(3, 10, 20) });
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(Grab.held, w.grab_keyboard);
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.nth(31, null, -1).?.seq < f.nth(32, null, -1).?.seq);
+}
+
+test "#793: the window unmapped (minimized) destroys its popups' windows; none made until it maps again" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xb: [8]u32 = undefined;
+    const tip = popupXids(f, &xb)[0];
+    try sendWait(f, &w, &structureEvent(18, w.window));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 4, null, tip));
+    try testing.expectEqual(0, w.popups_len);
+    try testing.expect(!w.canPopup());
+    for (0..3) |_| {
+        try w.syncPopups(&.{tipAsk(2, 300, 40)});
+        _ = try w.wait(5);
+    }
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, popupXids(f, &xb).len);
+    try sendWait(f, &w, &ev(19, &.{ .{ 4, w.window }, .{ 8, w.window } }));
+    try testing.expect(w.canPopup());
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    try testing.expectEqual(2, popupXids(f, &xb).len);
+}
+
+test "#793: a popup's configure answering an older move is passed over; a fresh opening asks the window's place afresh" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)}); // at 85, 55 on the root
+    var xb: [4]u32 = undefined;
+    const menu = popupXids(f, &xb)[0];
+    try w.syncPopups(&.{menuAsk(1, 50, 20)}); // to 125, 55
+    try f.waitSeq(w.conn.sent);
+    const moved = f.nth(12, null, -1).?.seq;
+    var old = configure(menu, 250, 150);
+    std.mem.writeInt(i16, old[16..18], 85, .little);
+    std.mem.writeInt(i16, old[18..20], 55, .little);
+    std.mem.writeInt(u16, old[2..4], @truncate(moved - 1), .little);
+    const changes = w.popup_changes;
+    try sendWait(f, &w, &old);
+    try testing.expectEqual(changes, w.popup_changes);
+    var places = try w.popupPlaces(gpa);
+    try testing.expectEqual(@as(f32, 50), places[0].box.?.x);
+    gpa.free(places);
+    // One after it: another client moved it.
+    std.mem.writeInt(i16, old[16..18], 300, .little);
+    std.mem.writeInt(u16, old[2..4], @truncate(moved), .little);
+    try sendWait(f, &w, &old);
+    places = try w.popupPlaces(gpa);
+    try testing.expectEqual(@as(f32, 300 + 25 - 100), places[0].box.?.x);
+    gpa.free(places);
+    // The last popup gone with the place on its way, the window moved:
+    // the next opening asks again and goes where it is now.
+    try w.syncPopups(&.{});
+    try w.syncPopups(&.{menuAsk(2, 10, 20)});
+    try w.syncPopups(&.{});
+    try f.waitSeq(w.conn.sent);
+    f.acquire();
+    f.opts.origin = .{ 300, 200 };
+    f.release();
+    try openPopups(f, &w, &.{menuAsk(3, 10, 20)});
+    const made = f.nth(1, null, -1).?;
+    try testing.expectEqual([2]i32{ 285, 205 }, [2]i32{ i16At(made, 12), i16At(made, 14) });
+    // The last one replaced by another in one sync: a new opening too.
+    const asked = f.count(40, null);
+    try w.syncPopups(&.{menuAsk(6, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(asked + 1, f.count(40, null));
+}
+
+test "#793: the compositing manager of the window's screen: _NET_WM_CM_S1 on screen 1" {
+    for ([_]struct { u8, bool }{ .{ 1, true }, .{ 0, false } }) |c| {
+        var o = with_compositor;
+        o.test_setup.screens = 2;
+        o.compositor_screen = c[0];
+        const f = try Fake.start(o);
+        defer f.stop();
+        const conn = try Connection.open(testing.allocator, f.takeClient(), null, 1, 1000);
+        var w = try open(testing.allocator, conn, "Hello");
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expectEqual(c[1], w.composited);
+    }
+}
+
+test "#793: no XID left for the popups' GC: nothing sent, no popup kept" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    for (0..200) |_| {
+        if (w.origin != null) break;
+        _ = try w.wait(5);
+    }
+    const sent = w.conn.sent;
+    w.conn.ids = w.conn.setup.resource_id_mask - 2; // a colormap's and a window's
+    try testing.expectError(error.OutOfIds, w.syncPopups(&.{menuAsk(1, 10, 20)}));
+    try testing.expectEqual(sent, w.conn.sent);
+    try testing.expectEqual(0, w.popups_len);
+}
+
+test "x11: review of #938: a key the input method gives back late keeps the latest input's time, not its own" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    w.input_time = 20; // a press after the key
+    var k = ev(2, &.{ .{ 4, 10 }, .{ 12, w.window } });
+    k[1] = 38;
+    imLocal(&w, &k);
+    try testing.expectEqual(20, w.input_time);
+}
+
+test "x11: review of #938: a wheel's emulated valuator motion scrolls nothing (its button did) but moves the baseline; the first notch after entering counts" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 0, 0, 0));
+    // The first notch: its motion sets the baseline, its emulated
+    // button is the notch.
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 10 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    // The next: its valuators, its emulated button passed over.
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 11 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    // Motion the server emulated from a wheel's button: no scroll.
+    try sendXi(f, &w, .{ .source = 6, .flags = xinput.pointer_emulated, .valuators = &.{.{ 2, 13 }} });
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 14 }} });
+    var evs: [32]Event = undefined;
+    var scrolls: [8]Event.Scroll = undefined;
+    var n: usize = 0;
+    for (takeAll(&w, &evs)) |e| if (e == .scroll) {
+        if (n < scrolls.len) scrolls[n] = e.scroll;
+        n += 1;
+    };
+    try testing.expectEqual(3, n);
+    for (scrolls[0..3]) |s| try testing.expectEqual(1, s.steps_y);
+}
+
+test "x11: review of #938: close frees popups' pixels though the out buffer can't take their DestroyWindow" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    _ = (try w.popupFrame(1)).?;
+    w.conn.out_limit = w.conn.queued();
+    w.close();
+}
+
+test "x11: review of #938: a popup bigger than the out buffer's limit raises it: its last rows go too" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setSize(4, 4);
+    try w.present(try w.frame(), null);
+    var big = menuAsk(1, 10, 20);
+    big.width = 700;
+    big.height = 500;
+    try openPopups(f, &w, &.{big});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expect(w.conn.out_limit >= pf.frame.pixels.len * 4);
+    // A frame of the window made again keeps it.
+    try w.setSize(5, 5);
+    _ = try w.frame();
+    try testing.expect(w.conn.out_limit >= pf.frame.pixels.len * 4);
+}

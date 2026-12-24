@@ -2702,8 +2702,10 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     // Portal dialogs this frame asks for open over its window
     // (xdg-foreign); none where the window can't say.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
-        const handle = if (@hasDecl(@TypeOf(window.*), "exportHandle")) window.exportHandle() catch null else null;
-        d.setParent(handle);
+        const W = @TypeOf(window.*);
+        const handle = if (@hasDecl(W, "exportHandle")) window.exportHandle() catch null else null;
+        // An X11 window's is its XID (`x11:`), Wayland's xdg-foreign's.
+        d.setParentIn(if (@hasDecl(W, "handle_kind")) W.handle_kind else "wayland", handle);
     };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
@@ -3104,11 +3106,29 @@ pub fn openWindow(ui: *Ui, opts: WindowOptions) error{ OutOfMemory, TooManyWindo
 /// The platform window of `id`, a window `run` opened, as type `W` (the
 /// type of the window `run` was given): to inject into it in tests, or
 /// call what zui doesn't (`setAppId`). Null for the main window (the
-/// app has it), one not open yet or closed, or another type.
-pub fn platformWindow(ui: *const Ui, comptime W: type, id: WindowId) ?*W {
+/// app has it), one not open yet or closed, or another type. For
+/// `zui.Window` (#789: Wayland's or X11's) a `zui.Window.Ref`, the
+/// backend's window.
+pub fn platformWindow(ui: *const Ui, comptime W: type, id: WindowId) ?PlatformRef(W) {
     const x = ui.windows.find(id) orelse return null;
+    if (comptime isSystemWindow(W)) {
+        const u = @typeInfo(W).@"union";
+        inline for (u.field_names, u.field_types) |name, T| {
+            if (x.kind == kindOf(T)) return @unionInit(W.Ref, name, @ptrCast(@alignCast(x.window)));
+        }
+        return null;
+    }
     if (x.kind != kindOf(W)) return null;
     return @ptrCast(@alignCast(x.window));
+}
+
+/// What `platformWindow` gives for `W`.
+fn PlatformRef(comptime W: type) type {
+    return if (isSystemWindow(W)) W.Ref else *W;
+}
+
+fn isSystemWindow(comptime W: type) bool {
+    return @typeInfo(W) == .@"union" and @hasDecl(W, "system_window");
 }
 
 /// Hands `p` (a worker's result) to the next frame (`Frame.posts`) and
@@ -3198,9 +3218,9 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// `build(ctx, *Frame)` whenever a new frame is needed. `io` times each
 /// frame for the `core` debug log.
 ///
-/// `window` is a pointer to a platform window: Wayland's
-/// (platform/wayland/Window.zig) or a headless one
-/// (platform/headless/Window.zig). This is the platform seam: any type
+/// `window` is a pointer to a platform window: `zui.Window` (Wayland's,
+/// platform/wayland/Window.zig, or X11's, platform/x11/Window.zig), one
+/// of those, or a headless one (platform/headless/Window.zig). This is the platform seam: any type
 /// with their methods (`nextEvent`, `frame`, `present`, `wait`, ...)
 /// works, checked at compile time.
 ///
@@ -3217,6 +3237,11 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// which closes them.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
+    // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
+    // what follows sees that type's own methods.
+    if (comptime isSystemWindow(W)) switch (window.*) {
+        inline else => |*b| return ui.run(io, b, ctx, build),
+    };
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
@@ -3631,8 +3656,12 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
 /// state changed: every window is built again.
 fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
     const W = @TypeOf(window.*);
-    if (!@hasDecl(W, "lock")) return false;
     const ws = &ui.windows;
+    if (!@hasDecl(W, "lock")) {
+        // Nothing to do it (X11): dropped, so it isn't asked every turn.
+        ws.lock_ask = null;
+        return false;
+    }
     const was = ws.lock_state;
     if (ws.lock_ask) |want| {
         ws.lock_ask = null;
@@ -6111,6 +6140,36 @@ test "#685: portal dialogs from a window's frames name that window as their pare
     defer w2.close();
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(0, d.parent_len);
+}
+
+test "#791: portal dialogs from an X11 window name it x11:<xid>" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const Connection = @import("../platform/dbus/Connection.zig");
+    const Fake = @import("../platform/x11/test_server.zig").Fake;
+    const X11 = @import("../platform/x11/Window.zig");
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    var bus: Connection = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') };
+    defer bus.deinit();
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try X11.open(testing.allocator, try @import("../platform/x11/Connection.zig").open(testing.allocator, f.takeClient(), null, 0, 1000), "t");
+    defer w.close();
+    f.flusher = &w.conn;
+    const App = struct {
+        fn build(_: *@This(), fr: *Frame) !void {
+            fr.closeWindow();
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    var want: [16]u8 = undefined;
+    const d = &ui.desktop.?;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "x11:{x}", .{w.window}), d.parent_buf[0..d.parent_len]);
 }
 
 test "the theme follows the desktop: a SettingChanged on the bus, and the next frame is dark" {
@@ -9212,6 +9271,18 @@ test "#808: where the session can't be locked, or the compositor ends the lock, 
     try ui.run(std.testing.io, &w, &app, LockApp.build);
     try testing.expectEqual(.none, app.state);
     try testing.expectEqual(0, app.lock_len);
+}
+
+test "#808: review of #938: a lock asked of a backend without session lock is dropped, not asked every turn" {
+    const NoLock = struct { x: u8 = 0 };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: NoLock = .{};
+    for ([_]bool{ true, false }) |want| {
+        ui.windows.lock_ask = want;
+        try testing.expect(!try ui.syncLock(&w));
+        try testing.expectEqual(null, ui.windows.lock_ask);
+    }
 }
 
 test "#808: the compositor's locked coming in a turn of its own: the app's frames see it" {

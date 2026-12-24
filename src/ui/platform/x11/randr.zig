@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: MIT
+
+//! The monitors' refresh rates through RandR (the X Resize, Rotate and
+//! Reflect Extension, version 1.3:
+//! https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/randrproto.txt):
+//! what an X11 window paces its frames by, as X has no frame callbacks.
+//! GetScreenResourcesCurrent lists the CRTCs (the scanouts) and the
+//! modes; GetCrtcInfo says which mode each CRTC shows (0: off); a mode's
+//! rate is its dot clock over its total size (§ "ModeInfo"), twice that
+//! interlaced, half that double-scanned. The fastest monitor on gives
+//! the frame time (`frameMs`).
+//!
+//! Every count and length the server sends is checked against the
+//! reply's bytes before it's read; past `max_crtcs` or `max_modes` the
+//! rest are left out.
+//!
+//! ponytail: frames to the fastest monitor's rate, not the one the
+//! window is on, and not in step with it (no vblank: the Present
+//! extension's CompleteNotify would be).
+//!
+//! Portable: no syscalls, so its tests run everywhere.
+
+const std = @import("std");
+const wire = @import("wire.zig");
+
+/// RandR's minor opcodes zui sends.
+pub const op = struct {
+    pub const query_version = 0;
+    pub const select_input = 4;
+    pub const get_crtc_info = 20;
+    pub const get_screen_resources_current = 25;
+};
+
+/// The events RandR numbers from its first event.
+pub const screen_change_notify = 0;
+pub const notify = 1;
+
+/// The most CRTCs and modes read from a reply.
+pub const max_crtcs = 16;
+pub const max_modes = 256;
+
+/// The frame time's range (ms): 500 Hz to 20 Hz.
+pub const min_frame_ms = 2;
+pub const max_frame_ms = 50;
+
+/// QueryVersion, asking for 1.3.
+pub fn queryVersion(buf: *[12]u8, major: u8) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.query_version);
+    w.card32(1);
+    w.card32(3);
+    return w.finish(3) catch unreachable;
+}
+
+/// Whether QueryVersion's reply says 1.3 or later.
+pub fn versionOk(reply: []const u8) bool {
+    if (reply.len < 32) return false;
+    const major = std.mem.readInt(u32, reply[8..12], .little);
+    const minor = std.mem.readInt(u32, reply[12..16], .little);
+    return major > 1 or (major == 1 and minor >= 3);
+}
+
+/// SelectInput on `window`: screen changes and CRTC changes.
+pub fn selectInput(buf: *[12]u8, major: u8, window: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.select_input);
+    w.card32(window);
+    w.card16(1 | 2); // ScreenChangeNotifyMask, CrtcChangeNotifyMask
+    w.skip(2);
+    return w.finish(3) catch unreachable;
+}
+
+/// GetScreenResourcesCurrent of `window`'s screen (no probing).
+pub fn getScreenResourcesCurrent(buf: *[8]u8, major: u8, window: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.get_screen_resources_current);
+    w.card32(window);
+    return w.finish(2) catch unreachable;
+}
+
+/// GetCrtcInfo of `crtc` as of the resources' `config_timestamp`.
+pub fn getCrtcInfo(buf: *[12]u8, major: u8, crtc: u32, config_timestamp: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.get_crtc_info);
+    w.card32(crtc);
+    w.card32(config_timestamp);
+    return w.finish(3) catch unreachable;
+}
+
+/// A mode and its rate in millihertz (0: none it can say).
+pub const Mode = struct { id: u32, mhz: u32 };
+
+/// What GetScreenResourcesCurrent says that zui uses.
+pub const Resources = struct {
+    config_timestamp: u32 = 0,
+    crtcs: [max_crtcs]u32 = undefined,
+    crtcs_len: usize = 0,
+    modes: [max_modes]Mode = undefined,
+    modes_len: usize = 0,
+
+    /// Mode `id`'s rate, 0 when it isn't listed.
+    pub fn rateOf(r: *const Resources, id: u32) u32 {
+        for (r.modes[0..r.modes_len]) |m| if (m.id == id) return m.mhz;
+        return 0;
+    }
+};
+
+/// Reads GetScreenResourcesCurrent's reply; `Malformed` when its counts
+/// don't fit its bytes.
+pub fn parseResources(reply: []const u8) error{Malformed}!Resources {
+    if (reply.len < 32) return error.Malformed;
+    const n_crtcs: usize = std.mem.readInt(u16, reply[16..18], .little);
+    const n_outputs: usize = std.mem.readInt(u16, reply[18..20], .little);
+    const n_modes: usize = std.mem.readInt(u16, reply[20..22], .little);
+    const n_names: usize = std.mem.readInt(u16, reply[22..24], .little);
+    if (32 + 4 * (n_crtcs + n_outputs) + 32 * n_modes + n_names > reply.len) return error.Malformed;
+    var r: Resources = .{ .config_timestamp = std.mem.readInt(u32, reply[12..16], .little) };
+    r.crtcs_len = @min(n_crtcs, max_crtcs);
+    for (r.crtcs[0..r.crtcs_len], 0..) |*c, i| c.* = std.mem.readInt(u32, reply[32 + 4 * i ..][0..4], .little);
+    const modes = reply[32 + 4 * (n_crtcs + n_outputs) ..];
+    r.modes_len = @min(n_modes, max_modes);
+    for (r.modes[0..r.modes_len], 0..) |*m, i| {
+        const b = modes[32 * i ..][0..32];
+        const rd = struct {
+            fn c16(x: *const [32]u8, at: usize) u16 {
+                return std.mem.readInt(u16, x[at..][0..2], .little);
+            }
+        };
+        m.* = .{
+            .id = std.mem.readInt(u32, b[0..4], .little),
+            .mhz = rateMilliHz(std.mem.readInt(u32, b[8..12], .little), rd.c16(b, 16), rd.c16(b, 24), std.mem.readInt(u32, b[28..32], .little)) orelse 0,
+        };
+    }
+    return r;
+}
+
+/// The mode GetCrtcInfo's reply says the CRTC shows (0: it's off), null
+/// when the reply is short or its status isn't Success.
+pub fn crtcMode(reply: []const u8) ?u32 {
+    if (reply.len < 32 or reply[1] != 0) return null;
+    return std.mem.readInt(u32, reply[20..24], .little);
+}
+
+/// #793: where GetCrtcInfo's reply says the CRTC is on the root
+/// (x, y, width, height: a monitor, where popups are kept); null when
+/// the reply is short, its status isn't Success, or it shows nothing
+/// (no mode, or a side of 0).
+pub fn crtcRect(reply: []const u8) ?[4]i32 {
+    if (reply.len < 32 or reply[1] != 0) return null;
+    if (std.mem.readInt(u32, reply[20..24], .little) == 0) return null;
+    const w = std.mem.readInt(u16, reply[16..18], .little);
+    const h = std.mem.readInt(u16, reply[18..20], .little);
+    if (w == 0 or h == 0) return null;
+    return .{ std.mem.readInt(i16, reply[12..14], .little), std.mem.readInt(i16, reply[14..16], .little), w, h };
+}
+
+/// ModeInfo's flags zui reads.
+pub const interlace = 0x10;
+pub const double_scan = 0x20;
+
+/// A mode's refresh rate in millihertz; null when its totals are 0 or
+/// it comes to nothing.
+pub fn rateMilliHz(dot_clock: u32, h_total: u16, v_total: u16, flags: u32) ?u32 {
+    if (h_total == 0 or v_total == 0) return null;
+    var pixels: u64 = @as(u64, h_total) * v_total;
+    var clock: u64 = @as(u64, dot_clock) * 1000;
+    if (flags & interlace != 0) clock *= 2;
+    if (flags & double_scan != 0) pixels *= 2;
+    const mhz = clock / pixels;
+    if (mhz == 0) return null;
+    return @intCast(@min(mhz, std.math.maxInt(u32)));
+}
+
+/// The frame time (ms) for a rate: a frame a refresh, rounded down, from
+/// `min_frame_ms` to `max_frame_ms`; null for no rate.
+pub fn frameMs(mhz: u32) ?i64 {
+    if (mhz == 0) return null;
+    return std.math.clamp(@as(i64, 1_000_000 / mhz), min_frame_ms, max_frame_ms);
+}
+
+const testing = std.testing;
+
+test "x11: RandR's modes read past the outputs listed before them" {
+    var buf: [256]u8 = undefined;
+    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }});
+    // Two outputs put in after the CRTC, as a real reply has them.
+    var with: [264]u8 = undefined;
+    @memcpy(with[0..36], good[0..36]);
+    @memset(with[36..44], 0x7f);
+    @memcpy(with[44..][0 .. good.len - 36], good[36..]);
+    std.mem.writeInt(u16, with[18..20], 2, .little);
+    std.mem.writeInt(u32, with[4..8], @intCast((good.len + 8 - 32) / 4), .little);
+    const r = try parseResources(with[0 .. good.len + 8]);
+    try testing.expectEqual(0x50, r.modes[0].id);
+    try testing.expectEqual(60_000, r.rateOf(0x50));
+}
+
+/// A GetScreenResourcesCurrent reply (test-only): `crtcs`, no outputs,
+/// `modes` as (id, dot clock, h total, v total, flags), named "m".
+pub fn testResources(buf: []u8, seq: u16, crtcs: []const u32, modes: []const [5]u32) []const u8 {
+    var n: usize = 32;
+    const put = struct {
+        fn c32(b: []u8, at: *usize, v: u32) void {
+            std.mem.writeInt(u32, b[at.*..][0..4], v, .little);
+            at.* += 4;
+        }
+        fn c16(b: []u8, at: *usize, v: u16) void {
+            std.mem.writeInt(u16, b[at.*..][0..2], v, .little);
+            at.* += 2;
+        }
+    };
+    @memset(buf[0..32], 0);
+    buf[0] = 1;
+    std.mem.writeInt(u16, buf[2..4], seq, .little);
+    std.mem.writeInt(u32, buf[8..12], 5, .little); // timestamp
+    std.mem.writeInt(u32, buf[12..16], 77, .little); // config timestamp
+    std.mem.writeInt(u16, buf[16..18], @intCast(crtcs.len), .little);
+    std.mem.writeInt(u16, buf[18..20], 0, .little);
+    std.mem.writeInt(u16, buf[20..22], @intCast(modes.len), .little);
+    std.mem.writeInt(u16, buf[22..24], @intCast(modes.len), .little); // a byte of name each
+    for (crtcs) |c| put.c32(buf, &n, c);
+    for (modes) |m| {
+        put.c32(buf, &n, m[0]);
+        put.c16(buf, &n, 1920);
+        put.c16(buf, &n, 1080);
+        put.c32(buf, &n, m[1]);
+        for ([_]u16{ 0, 0, @intCast(m[2]), 0, 0, 0, @intCast(m[3]), 1 }) |v| put.c16(buf, &n, v);
+        put.c32(buf, &n, m[4]);
+    }
+    for (modes) |_| {
+        buf[n] = 'm';
+        n += 1;
+    }
+    while (n % 4 != 0) : (n += 1) buf[n] = 0;
+    std.mem.writeInt(u32, buf[4..8], @intCast((n - 32) / 4), .little);
+    return buf[0..n];
+}
+
+/// A GetCrtcInfo reply showing `mode` (test-only).
+pub fn testCrtc(buf: *[32]u8, seq: u16, mode: u32) []const u8 {
+    return testCrtcAt(buf, seq, mode, .{ 0, 0, 1920, 1080 });
+}
+
+/// `testCrtc` at `rect` on the root (x, y, width, height).
+pub fn testCrtcAt(buf: *[32]u8, seq: u16, mode: u32, rect: [4]i32) []const u8 {
+    @memset(buf, 0);
+    buf[0] = 1;
+    std.mem.writeInt(u16, buf[2..4], seq, .little);
+    std.mem.writeInt(i16, buf[12..14], @intCast(rect[0]), .little);
+    std.mem.writeInt(i16, buf[14..16], @intCast(rect[1]), .little);
+    std.mem.writeInt(u16, buf[16..18], @intCast(rect[2]), .little);
+    std.mem.writeInt(u16, buf[18..20], @intCast(rect[3]), .little);
+    std.mem.writeInt(u32, buf[20..24], mode, .little);
+    return buf;
+}
+
+test "#793: a CRTC's place on the root: x and y signed, sides; off, short or failed none" {
+    var c: [32]u8 = undefined;
+    try testing.expectEqual([4]i32{ -1280, 40, 1280, 1024 }, crtcRect(testCrtcAt(&c, 1, 0x50, .{ -1280, 40, 1280, 1024 })).?);
+    try testing.expectEqual([4]i32{ 1920, 0, 2560, 1440 }, crtcRect(testCrtcAt(&c, 1, 0x51, .{ 1920, 0, 2560, 1440 })).?);
+    try testing.expectEqual(null, crtcRect(testCrtcAt(&c, 1, 0, .{ 0, 0, 1920, 1080 }))); // off
+    try testing.expectEqual(null, crtcRect(testCrtcAt(&c, 1, 0x50, .{ 0, 0, 0, 1080 })));
+    try testing.expectEqual(null, crtcRect(c[0..31]));
+    _ = testCrtcAt(&c, 1, 0x50, .{ 0, 0, 1920, 1080 });
+    c[1] = 1;
+    try testing.expectEqual(null, crtcRect(&c));
+}
+
+test "x11: RandR requests: version 1.3, screen and CRTC changes on the root, resources and CRTCs" {
+    var b12: [12]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 140, 0, 3, 0, 1, 0, 0, 0, 3, 0, 0, 0 }, queryVersion(&b12, 140));
+    try testing.expectEqualSlices(u8, &.{ 140, 4, 3, 0, 0, 1, 0, 0, 3, 0, 0, 0 }, selectInput(&b12, 140, 0x100));
+    var b8: [8]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 140, 25, 2, 0, 0, 1, 0, 0 }, getScreenResourcesCurrent(&b8, 140, 0x100));
+    try testing.expectEqualSlices(u8, &.{ 140, 20, 3, 0, 0x42, 0, 0, 0, 77, 0, 0, 0 }, getCrtcInfo(&b12, 140, 0x42, 77));
+    var v: [32]u8 = @splat(0);
+    v[0] = 1;
+    std.mem.writeInt(u32, v[8..12], 1, .little);
+    std.mem.writeInt(u32, v[12..16], 3, .little);
+    try testing.expect(versionOk(&v));
+    std.mem.writeInt(u32, v[12..16], 2, .little);
+    try testing.expect(!versionOk(&v));
+    std.mem.writeInt(u32, v[8..12], 2, .little);
+    std.mem.writeInt(u32, v[12..16], 0, .little);
+    try testing.expect(versionOk(&v));
+    try testing.expect(!versionOk(v[0..16]));
+}
+
+test "x11: a mode's rate and the frame time it gives" {
+    // 1920x1080 at 60 Hz (CEA: 148.5 MHz over 2200 x 1125).
+    try testing.expectEqual(60_000, rateMilliHz(148_500_000, 2200, 1125, 0).?);
+    try testing.expectEqual(120_000, rateMilliHz(148_500_000, 2200, 1125, interlace).?);
+    try testing.expectEqual(30_000, rateMilliHz(148_500_000, 2200, 1125, double_scan).?);
+    try testing.expectEqual(59_940, rateMilliHz(148_351_648, 2200, 1125, 0).?);
+    try testing.expectEqual(null, rateMilliHz(148_500_000, 0, 1125, 0));
+    try testing.expectEqual(null, rateMilliHz(148_500_000, 2200, 0, 0));
+    try testing.expectEqual(null, rateMilliHz(0, 2200, 1125, 0));
+    try testing.expectEqual(16, frameMs(60_000).?);
+    try testing.expectEqual(16, frameMs(59_940).?);
+    try testing.expectEqual(6, frameMs(144_000).?);
+    try testing.expectEqual(min_frame_ms, frameMs(1_000_000).?);
+    try testing.expectEqual(max_frame_ms, frameMs(1_000).?);
+    try testing.expectEqual(null, frameMs(0));
+}
+
+test "x11: RandR's resources and CRTCs read; counts that lie are Malformed, past the limits left out" {
+    var buf: [16384]u8 = undefined;
+    const r = try parseResources(testResources(&buf, 1, &.{ 0x41, 0x42 }, &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x51, 0, 0, 0, 0 } }));
+    try testing.expectEqual(77, r.config_timestamp);
+    try testing.expectEqualSlices(u32, &.{ 0x41, 0x42 }, r.crtcs[0..r.crtcs_len]);
+    try testing.expectEqual(60_000, r.rateOf(0x50));
+    try testing.expectEqual(0, r.rateOf(0x51));
+    try testing.expectEqual(0, r.rateOf(0x99));
+    var c: [32]u8 = undefined;
+    try testing.expectEqual(0x50, crtcMode(testCrtc(&c, 1, 0x50)).?);
+    try testing.expectEqual(0, crtcMode(testCrtc(&c, 1, 0)).?);
+    c[1] = 1; // InvalidConfigTime (2 is InvalidTime)
+    try testing.expectEqual(null, crtcMode(&c));
+    try testing.expectEqual(null, crtcMode(c[0..20]));
+    // Every prefix with its length saying so: Malformed or less.
+    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }});
+    var cut: [256]u8 = undefined;
+    var n: usize = 32;
+    while (n < good.len) : (n += 4) {
+        @memcpy(cut[0..n], good[0..n]);
+        std.mem.writeInt(u32, cut[4..8], @intCast((n - 32) / 4), .little);
+        try testing.expectError(error.Malformed, parseResources(cut[0..n]));
+    }
+    try testing.expectError(error.Malformed, parseResources(good[0..16]));
+    // Byte flips: an answer or Malformed, never a panic.
+    for (0..good.len) |i| for ([_]u8{ 0xff, 0x80, 0x01 }) |x| {
+        @memcpy(cut[0..good.len], good);
+        cut[i] ^= x;
+        _ = parseResources(cut[0..good.len]) catch {};
+        _ = crtcMode(cut[0..@min(good.len, 32)]);
+    };
+    // More than zui keeps: the first ones.
+    var many_crtcs: [max_crtcs + 3]u32 = undefined;
+    for (&many_crtcs, 0..) |*x, i| x.* = @intCast(0x100 + i);
+    var many_modes: [max_modes + 3][5]u32 = undefined;
+    for (&many_modes, 0..) |*m, i| m.* = .{ @intCast(0x1000 + i), 148_500_000, 2200, 1125, 0 };
+    const big = try parseResources(testResources(&buf, 1, &many_crtcs, &many_modes));
+    try testing.expectEqual(max_crtcs, big.crtcs_len);
+    try testing.expectEqual(max_modes, big.modes_len);
+}

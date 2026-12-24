@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+
+//! The atoms a window uses (X protocol § InternAtom), interned at once:
+//! every request sent, then every reply read, one round trip for all, as
+//! xcb's cookies allow. The names are ICCCM's
+//! (https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html,
+//! § 4.1.2.7 WM_PROTOCOLS) and EWMH's
+//! (https://specifications.freedesktop.org/wm-spec/latest/: _NET_WM_NAME,
+//! _NET_WM_PID, _NET_WM_PING, _NET_WM_WINDOW_TYPE; #791: _NET_WM_STATE,
+//! _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS, _NET_WM_MOVERESIZE,
+//! _NET_ACTIVE_WINDOW), Motif's _MOTIF_WM_HINTS and GTK's
+//! _GTK_SHOW_WINDOW_MENU; #792: ICCCM § 2's selections (CLIPBOARD,
+//! TARGETS, TIMESTAMP, INCR, TEXT) and the properties pastes are read
+//! through (ZUI_CLIPBOARD, ZUI_PRIMARY, and _2 of each after an INCR
+//! read cut short). The predefined atoms
+//! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
+//! `predefined`'s.
+//!
+//! Linux only (through `Connection`).
+
+const std = @import("std");
+const wire = @import("wire.zig");
+const Connection = @import("Connection.zig");
+
+/// The core protocol's own atoms (its "Predefined Atoms" appendix).
+pub const predefined = struct {
+    pub const primary = 1;
+    pub const atom = 4;
+    pub const cardinal = 6;
+    pub const integer = 19;
+    pub const string = 31;
+    pub const wm_hints = 35;
+    pub const wm_client_machine = 36;
+    pub const wm_name = 39;
+    pub const wm_normal_hints = 40;
+    pub const wm_size_hints = 41;
+    pub const wm_class = 67;
+    pub const resource_manager = 23;
+    pub const window = 33;
+    pub const wm_transient_for = 68;
+};
+
+/// The interned atoms, by their field names; `names` holds their X names.
+pub const Atoms = struct {
+    wm_protocols: u32,
+    wm_delete_window: u32,
+    net_wm_ping: u32,
+    net_wm_name: u32,
+    utf8_string: u32,
+    net_wm_pid: u32,
+    net_wm_window_type: u32,
+    net_wm_window_type_normal: u32,
+    net_supporting_wm_check: u32,
+    // #791: the window frame's state and requests.
+    net_supported: u32,
+    net_wm_state: u32,
+    net_wm_state_maximized_vert: u32,
+    net_wm_state_maximized_horz: u32,
+    net_wm_state_fullscreen: u32,
+    net_wm_allowed_actions: u32,
+    net_wm_action_maximize_horz: u32,
+    net_wm_action_maximize_vert: u32,
+    net_wm_action_fullscreen: u32,
+    net_wm_action_minimize: u32,
+    net_wm_moveresize: u32,
+    net_active_window: u32,
+    wm_change_state: u32,
+    motif_wm_hints: u32,
+    gtk_show_window_menu: u32,
+    // #792: selections.
+    clipboard: u32,
+    targets: u32,
+    timestamp: u32,
+    incr: u32,
+    text: u32,
+    zui_clipboard: u32,
+    zui_primary: u32,
+    // After an INCR read cut short, the next goes into these.
+    zui_clipboard_2: u32,
+    zui_primary_2: u32,
+    // #793: popups: the compositing manager's selection
+    // (_NET_WM_CM_S<n>, the connection's screen's: `intern` adds the
+    // number), a menu's and a tooltip's window types.
+    net_wm_cm_s: u32,
+    net_wm_window_type_popup_menu: u32,
+    net_wm_window_type_tooltip: u32,
+    // #794: XIM (the XIM Transport Specification's X transport): the
+    // root's list of servers, the connect and data messages, the
+    // properties zui sends long messages in.
+    xim_servers: u32,
+    xim_xconnect: u32,
+    xim_protocol: u32,
+    xim_moredata: u32,
+    zui_xim_0: u32,
+    zui_xim_1: u32,
+    zui_xim_2: u32,
+    zui_xim_3: u32,
+};
+
+/// Each field's atom name.
+pub const names = blk: {
+    @setEvalBranchQuota(10_000);
+    const fields = @typeInfo(Atoms).@"struct".field_names;
+    var out: [fields.len][]const u8 = undefined;
+    for (fields, &out) |f, *o| {
+        var up: [f.len]u8 = undefined;
+        for (&up, f) |*d, c| d.* = std.ascii.toUpper(c);
+        const n = up;
+        // net_wm_x → _NET_WM_X (motif_, gtk_ the same); the others as
+        // they are.
+        const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_") or
+            (std.mem.startsWith(u8, f, "xim_") and !std.mem.eql(u8, f, "xim_servers"));
+        o.* = if (private) "_" ++ &n else &n;
+    }
+    break :blk out;
+};
+
+/// Interns every atom in `Atoms`, waiting (until `deadline`) for the
+/// replies after sending all the requests. `Malformed` when a reply
+/// says atom 0 (None).
+pub fn intern(c: *Connection, deadline: i64) Connection.Error!Atoms {
+    var seqs: [names.len]u64 = undefined;
+    for (names, &seqs) |name, *s| {
+        var buf: [64]u8 = undefined;
+        var named: [32]u8 = undefined;
+        // The compositing manager's selection is the screen's (EWMH §
+        // Compositing Managers).
+        const full = if (std.mem.eql(u8, name, "_NET_WM_CM_S")) std.fmt.bufPrint(&named, "{s}{d}", .{ name, c.setup.screen_number }) catch unreachable else name;
+        var w = wire.Writer.begin(&buf, 16, 0); // InternAtom, only-if-exists false
+        w.card16(@intCast(full.len));
+        w.skip(2);
+        w.bytes(full);
+        s.* = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
+    }
+    var out: Atoms = undefined;
+    inline for (@typeInfo(Atoms).@"struct".field_names, seqs) |f, s| {
+        const reply = try c.awaitReply(s, deadline);
+        const a = std.mem.readInt(u32, reply[8..12], .little);
+        if (a == 0) return error.Malformed;
+        @field(out, f) = a;
+    }
+    return out;
+}
+
+const testing = std.testing;
+const Fake = @import("test_server.zig").Fake;
+
+test "x11: atom names are ICCCM's and EWMH's" {
+    try testing.expectEqualStrings("WM_PROTOCOLS", names[0]);
+    try testing.expectEqualStrings("_NET_WM_PING", names[2]);
+    try testing.expectEqualStrings("UTF8_STRING", names[4]);
+    try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", names[7]);
+    const want = .{
+        .{ "net_wm_state_maximized_vert", "_NET_WM_STATE_MAXIMIZED_VERT" },
+        .{ "wm_change_state", "WM_CHANGE_STATE" },
+        .{ "motif_wm_hints", "_MOTIF_WM_HINTS" },
+        .{ "gtk_show_window_menu", "_GTK_SHOW_WINDOW_MENU" },
+        .{ "net_active_window", "_NET_ACTIVE_WINDOW" },
+        .{ "net_wm_cm_s", "_NET_WM_CM_S" },
+        .{ "net_wm_window_type_popup_menu", "_NET_WM_WINDOW_TYPE_POPUP_MENU" },
+        .{ "net_wm_window_type_tooltip", "_NET_WM_WINDOW_TYPE_TOOLTIP" },
+        .{ "xim_servers", "XIM_SERVERS" },
+        .{ "xim_xconnect", "_XIM_XCONNECT" },
+        .{ "xim_moredata", "_XIM_MOREDATA" },
+        .{ "zui_xim_3", "ZUI_XIM_3" },
+    };
+    @setEvalBranchQuota(10_000);
+    inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
+}
+
+test "x11: atoms are interned in one round trip; None is Malformed" {
+    {
+        const f = try Fake.start(.{});
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        const a = try intern(&c, Connection.now() + 1000);
+        try testing.expectEqualStrings("WM_DELETE_WINDOW", f.atomName(a.wm_delete_window));
+        try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", f.atomName(a.net_wm_window_type_normal));
+        // One InternAtom each, numbered in order.
+        var reqs: [64]@import("test_server.zig").Request = undefined;
+        const got = f.requests(&reqs);
+        try testing.expectEqual(names.len, got.len);
+        for (got, 1..) |r, i| try testing.expectEqual(i, r.seq);
+    }
+    {
+        const f = try Fake.start(.{ .atom_zero = true });
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        try testing.expectError(error.Malformed, intern(&c, Connection.now() + 1000));
+    }
+    {
+        // The server goes away while the replies are awaited.
+        const f = try Fake.start(.{ .hang_up_at_intern = true });
+        defer f.stop();
+        var c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+        defer c.close();
+        try testing.expectError(error.Disconnected, intern(&c, Connection.now() + 1000));
+    }
+}

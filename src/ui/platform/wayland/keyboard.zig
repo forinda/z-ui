@@ -85,6 +85,13 @@ pub const Keyboard = struct {
         kb.keymap = parsed;
     }
 
+    /// Takes a keymap read elsewhere (X11's, `x11/xkb.zig`), the last one
+    /// freed.
+    pub fn useKeymap(kb: *Keyboard, km: xkb.Keymap) void {
+        if (kb.keymap) |*old| old.deinit();
+        kb.keymap = km;
+    }
+
     pub fn modifiers(kb: *Keyboard, depressed: u32, latched: u32, locked: u32, group: u32) void {
         kb.mods = @truncate(depressed | latched | locked);
         kb.group = group;
@@ -144,7 +151,13 @@ pub const Keyboard = struct {
     /// The modifiers held now, as key events carry them: for pointer
     /// buttons, which come without.
     pub fn currentMods(kb: *const Keyboard) keys.Mods {
-        return if (kb.keymap) |*m| m.modsOf(kb.mods) else standardMods(kb.mods);
+        return kb.modsOf(kb.mods);
+    }
+
+    /// Real modifier bits `mods` (an X11 pointer event's) as named
+    /// modifiers, through the keymap.
+    pub fn modsOf(kb: *const Keyboard, mods: u8) keys.Mods {
+        return if (kb.keymap) |*m| m.modsOf(mods) else standardMods(mods);
     }
 
     /// Pushes the key event for `code`, and on a press its text.

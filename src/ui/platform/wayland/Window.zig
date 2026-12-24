@@ -1651,23 +1651,10 @@ pub fn setAppId(w: *Window, id: []const u8) (Error || error{InvalidAppId})!void 
 /// strings are copied. Images already loaded are dropped.
 pub fn setCursorEnv(self: *Window, env: xcursor.Env) error{OutOfMemory}!void {
     const w = self.root(); // one pointer, one cursor
-    const gpa = w.keys.gpa;
-    const fields = .{ "theme", "size", "path", "home", "xdg_data_home", "xdg_data_dirs" };
-    var len: usize = 0;
-    inline for (fields) |name| if (@field(env, name)) |v| {
-        len += v.len;
-    };
-    const mem = try gpa.alloc(u8, len);
-    var copy: xcursor.Env = .{};
-    var at: usize = 0;
-    inline for (fields) |name| if (@field(env, name)) |v| {
-        @memcpy(mem[at..][0..v.len], v);
-        @field(copy, name) = mem[at..][0..v.len];
-        at += v.len;
-    };
-    gpa.free(w.cursor_env_mem);
-    w.cursor_env_mem = mem;
-    w.cursor_env = copy;
+    const copy = try xcursor.dupeEnv(w.keys.gpa, env);
+    w.keys.gpa.free(w.cursor_env_mem);
+    w.cursor_env_mem = copy.mem;
+    w.cursor_env = copy.env;
     w.dropCursorImages();
     w.cursor_sent = 0;
 }
@@ -6705,6 +6692,41 @@ test "#230: Ui.run opens a second toplevel, draws it on its own surface, and clo
     try testing.expectEqualStrings("second", (try r.string()).?);
     _ = f.find(title, app.surface, op.surface_attach).?; // its frame, on its surface
     try testing.expect(f.find(title, app.toplevel, op.toplevel_destroy).? < f.find(title, app.main_toplevel, op.toplevel_destroy).?);
+}
+
+test "#789: through zui.Window, Ui.run drives Wayland, and platformWindow gives another window's backend" {
+    const Ui = @import("../../core/Ui.zig");
+    const System = @import("../system_window.zig").Window;
+    var f: Fake = .{ .server = undefined, .client = undefined, .others_size = .{ 0, 0 } };
+    try f.init();
+    defer f.closePool();
+    var sw: System = .{ .wayland = try Window.open(testing.allocator, f.client, "main", null) };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main_toplevel: u32,
+        found: bool = false,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            try testing.expectEqual(null, app.ui.platformWindow(System, .main)); // the app has it
+            if (fr.window_id == .main) return;
+            const o = app.ui.platformWindow(System, fr.window_id).?.wayland;
+            try testing.expectEqual(app.ui.platformWindow(Window, fr.window_id).?, o);
+            if (!app.found) {
+                app.found = true;
+                try app.fake.server.request(o.toplevel, 1, .{}); // closed
+                try app.fake.server.request(app.main_toplevel, 1, .{}); // then the main one
+            }
+        }
+    };
+    var app: App = .{ .fake = &f, .ui = &ui, .main_toplevel = sw.wayland.toplevel };
+    _ = try ui.openWindow(.{ .title = "second", .width = 30, .height = 20 });
+    try ui.run(testing.io, &sw, &app, App.build);
+    try testing.expect(app.found);
+    sw.close();
+    f.join();
 }
 
 test "Ui.run with confirm_close: xdg_toplevel.close is asked; refused, it comes again, then answered" {
