@@ -533,6 +533,18 @@ pub const Selection = struct {
         return true;
     }
 
+    /// #933 review: gives the selection up (SetSelectionOwner None at
+    /// the copy's time, when the out buffer takes it) and forgets the
+    /// copy: a drag out ended, no client reads its data after. Answers
+    /// under way keep their own copies.
+    pub fn disown(s: *Selection, cx: Ctx) Connection.Error!void {
+        if (s.owned) {
+            var b16: [16]u8 = undefined;
+            _ = try put(cx, setOwner(&b16, 0, s.atom, s.owned_at));
+        }
+        s.dropItems();
+    }
+
     fn dropItems(s: *Selection) void {
         if (s.items) |it| it.deinit(s.gpa);
         s.items = null;
@@ -907,16 +919,20 @@ pub const Selection = struct {
         _ = try put(cx, deleteProperty(&b12, cx.window, s.property));
     }
 
-    /// The read cut short: what came is pasted (logged).
+    /// The read cut short: what came is pasted (logged); a drop's
+    /// (XdndSelection's) fails: part of a dropped file list or image is
+    /// no drop.
     fn cut(s: *Selection, cx: Ctx, why: []const u8) void {
-        log.warn("{t}: pasting what came of the owner's data ({s})", .{ s.which, why });
+        if (s.which == .xdnd) {
+            log.info("drag and drop: the drop's data cut short ({s}); refused", .{why});
+        } else log.warn("{t}: pasting what came of the owner's data ({s})", .{ s.which, why });
         // An INCR owner left mid-way may append to our property still:
         // the next read goes into the other.
         switch (s.read.stage) {
             .incr, .incr_get => s.property = if (s.property == s.properties[0]) s.properties[1] else s.properties[0],
             else => {},
         }
-        s.finish(cx, s.read.bytes.items.len > 0);
+        s.finish(cx, s.which != .xdnd and s.read.bytes.items.len > 0);
     }
 
     fn finish(s: *Selection, cx: Ctx, ok: bool) void {
@@ -1037,9 +1053,11 @@ pub const Selection = struct {
         const a = cx.atoms;
         var n: usize = 0;
         if (meta) for ([_]u32{ a.targets, a.timestamp, a.multiple }) |x| add(list, &n, x);
-        var types = s.items.?.types();
+        // #933 review: nothing copied (the selection lost): no types.
+        const items = s.items orelse return list[0..n];
+        var types = items.types();
         while (types.next()) |t| add(list, &n, cx.names.atomOf(t));
-        if (s.items.?.find(formats.text) != null) {
+        if (items.find(formats.text) != null) {
             add(list, &n, p.string);
             add(list, &n, a.text);
         }
@@ -1295,11 +1313,18 @@ pub const Selection = struct {
             2, 18, 19, 25 => {},
             else => return false,
         }
-        for (&s.transfers) |*t| if (t.requestor == window) try s.endTransfer(cx, t, false);
+        // #933 review: logged only when it was a requestor of ours (an
+        // XDND peer's window gone comes here too).
+        var hit = false;
+        for (&s.transfers) |*t| if (t.requestor == window) {
+            hit = true;
+            try s.endTransfer(cx, t, false);
+        };
         for (&s.unmask) |*u| if (u.* == window) {
+            hit = true;
             u.* = 0;
         };
-        log.info("{t}: a requestor's window is gone", .{s.which});
+        if (hit) log.info("{t}: a requestor's window is gone", .{s.which});
         return true;
     }
 

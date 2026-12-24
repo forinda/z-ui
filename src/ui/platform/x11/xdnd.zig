@@ -17,6 +17,15 @@
 //! checked, versions bounded (`min_version` to `version`), type lists at
 //! most `max_types` atoms of ATOM/32, None left out.
 //!
+//! XDND has no sender check: any client can SendEvent any message to a
+//! window. zui takes a Status or Finished only from the window it sent
+//! to, for its own drag (a Finished only after its Drop), holds the
+//! action named to what the drag allows (`allowedAction`: a spoofed
+//! move never deletes what was only lent as a copy), and gives up
+//! XdndSelection and its copy as the drag ends; a client faking an
+//! early Finished can still end a drag, which is as far as the protocol
+//! lets a source hold it.
+//!
 //! Portable: no syscalls, so its tests run everywhere.
 
 const std = @import("std");
@@ -38,6 +47,11 @@ pub const max_depth = 8;
 /// drop for XdndFinished (ms).
 pub const status_timeout_ms = 1000;
 pub const finish_timeout_ms = 5000;
+/// How long a drag over one of the app's windows lasts after the
+/// pointer's ungrab Enter (its source let go of the pointer) without an
+/// XdndDrop (ms): GTK ungrabs before it sends the drop; a source that
+/// died sends neither.
+pub const ungrab_timeout_ms = 300;
 
 /// The source starts a drag over `target`: its version and its first
 /// three types (`more`: the rest in its XdndTypeList).
@@ -250,16 +264,30 @@ pub fn actionAtom(act: Action, a: *const atom_names.Atoms) u32 {
     };
 }
 
+/// The action a target named (`atom`: its XdndStatus's or
+/// XdndFinished's) held to what the drag out allows: a move only when
+/// `allowed.move`, an ask only when `allowed.ask`, else a copy when
+/// `allowed.copy`; null when none of it is (the drop refused). A target
+/// can't make the app delete data it only let it copy.
+pub fn allowedAction(atom: u32, allowed: Event.DragActions, a: *const atom_names.Atoms) ?Action {
+    if (atom == a.xdnd_action_move and allowed.move) return .move;
+    if (atom == a.xdnd_action_ask and allowed.ask) return .ask;
+    if (allowed.copy) return .copy;
+    return null;
+}
+
 /// How a drag out dropped on a target of `peer_version` ended by its
-/// XdndFinished: version 5 says whether it took it and as what (a move,
-/// else a copy; not taken, cancelled); before 5 nothing, so the last
-/// XdndStatus's action says.
-pub fn ending(peer_version: u32, f: Finished, last_action: u32, a: *const atom_names.Atoms) Event.DragEnd {
-    if (peer_version >= 5) {
-        if (!f.accepted) return .cancelled;
-        return if (f.action == a.xdnd_action_move) .move else .copy;
-    }
-    return if (last_action == a.xdnd_action_move) .move else .copy;
+/// XdndFinished: version 5 says whether it took it and as what; before
+/// 5 nothing, so the last XdndStatus's action says. Either way held to
+/// `allowed` (`allowedAction`: an ask's answer a copy; nothing allowed,
+/// cancelled).
+pub fn ending(peer_version: u32, f: Finished, last_action: u32, allowed: Event.DragActions, a: *const atom_names.Atoms) Event.DragEnd {
+    if (peer_version >= 5 and !f.accepted) return .cancelled;
+    const atom = if (peer_version >= 5) f.action else last_action;
+    return switch (allowedAction(atom, allowed, a) orelse return .cancelled) {
+        .move => .move,
+        .copy, .ask => .copy,
+    };
 }
 
 const testing = std.testing;
@@ -400,10 +428,22 @@ test "xdnd: a drag out's action by the modifiers held, each only when allowed; h
     try testing.expectEqual(.move, chooseAction(.{ .copy = false, .move = true }, .{ .ctrl = true }));
     try testing.expectEqual(.ask, chooseAction(.{ .copy = false, .ask = true }, .{}));
     const a = testAtoms();
-    try testing.expectEqual(.move, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_move }, 0, &a));
-    try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, 0, &a));
-    try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = false, .action = a.xdnd_action_move }, 0, &a));
+    const both: Event.DragActions = .{ .copy = true, .move = true };
+    try testing.expectEqual(.move, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_move }, 0, both, &a));
+    try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, 0, both, &a));
+    try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = false, .action = a.xdnd_action_move }, 0, both, &a));
     // Version 4: the last status's action.
-    try testing.expectEqual(.move, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_move, &a));
-    try testing.expectEqual(.copy, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_copy, &a));
+    try testing.expectEqual(.move, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_move, both, &a));
+    try testing.expectEqual(.copy, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_copy, both, &a));
+    // Held to what's allowed: a move the drag doesn't allow a copy, or
+    // cancelled when a copy isn't allowed either; an ask's answer a copy.
+    try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_move }, 0, .{}, &a));
+    try testing.expectEqual(.copy, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_move, .{}, &a));
+    try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, 0, .{ .copy = false, .move = true }, &a));
+    try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_ask }, 0, .{ .ask = true }, &a));
+    try testing.expectEqual(.move, allowedAction(a.xdnd_action_move, both, &a).?);
+    try testing.expectEqual(.copy, allowedAction(a.xdnd_action_ask, both, &a).?);
+    try testing.expectEqual(.ask, allowedAction(a.xdnd_action_ask, .{ .ask = true }, &a).?);
+    try testing.expectEqual(.copy, allowedAction(0x9999, .{}, &a).?);
+    try testing.expectEqual(null, allowedAction(a.xdnd_action_copy, .{ .copy = false, .move = true }, &a));
 }
