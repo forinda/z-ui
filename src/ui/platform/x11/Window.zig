@@ -130,8 +130,7 @@
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
 //! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928).
-//! Of #931's: DESKTOP_STARTUP_ID stays in the environment children
-//! inherit; the "remove:" is about our own window, not a throwaway one;
+//! Of #931's: the "remove:" is about our own window, not a throwaway one;
 //! one `activate`'s remove owed at a time (a newer replaces it); only
 //! the first window carries _NET_STARTUP_ID; no "change:" or "new:"
 //! messages; no _NET_WM_USER_TIME_WINDOW (a ChangeProperty on the
@@ -9029,13 +9028,14 @@ test "#939: no room in the out buffer for the place, or for the rescale its answ
     try testing.expectEqual(240, w.scale120);
     // The answer lands with no room for the hints: owed, never Stalled.
     f.setOrigin(100, 50);
-    f.pause(true);
+    // Room for the place's question (`askPlace`'s 32 bytes) and never
+    // for the hints, whenever the answer lands.
+    w.conn.out_limit = w.conn.queued() + 32;
     try sendWait(f, &w, &configureAt(w.window, 100, 50, 1600, 1200, true));
-    w.conn.out_limit = w.conn.queued() + 16;
-    f.pause(false);
     for (0..20) |_| _ = try w.wait(5);
     try testing.expectEqual(240, w.scale120);
-    try testing.expect(w.place_owed);
+    // Owed, or asked again from the owed turn: never dropped.
+    try testing.expect(w.place_owed or w.asking(.place));
     w.conn.out_limit = limit;
     _ = try w.wait(10);
     try settle(&w);
