@@ -171,6 +171,10 @@ url_schemes: []const []const u8 = &.{},
 /// instance with the working folder by `claim` (`Ui.singleInstance`
 /// sets it); borrowed.
 hand_off_environ: []const []const u8 = &.{},
+/// #931: the launch's X11 startup id (`DESKTOP_STARTUP_ID`), handed to
+/// the running instance as `desktop-startup-id` by `claim`
+/// (`Ui.singleInstance` sets it); borrowed.
+hand_off_startup_id: []const u8 = "",
 /// The tray icon (`setTray`, `Frame.tray`): its item, whether a tray
 /// shows it, what the user did with it (`tray.events`).
 tray: TrayItem,
@@ -1226,7 +1230,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
     defer text.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     if (args.len == 0) {
-        try application.writePlatformDataWith(&w, .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ });
+        try application.writePlatformDataWith(&w, .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = d.hand_off_startup_id });
         var r = try d.conn.callWait(.{ .destination = method.destination, .path = method.path, .interface = method.interface, .member = "Activate" }, .{ .signature = "a{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         return;
@@ -1260,7 +1264,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         for (0..n) |k| uris[k] = text.items[if (k == 0) 0 else ends[k - 1]..ends[k]];
         body.clearRetainingCapacity();
         w = .init(d.gpa, &body);
-        try application.writeOpenWith(&w, uris[0..n], .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ });
+        try application.writeOpenWith(&w, uris[0..n], .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = d.hand_off_startup_id });
         var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         taken.* = i;
@@ -2307,6 +2311,7 @@ const Two = struct {
     bus2: Connection,
     result: ?error{OutOfMemory}!Instance = null,
     args: []const []const u8 = &.{},
+    token: []const u8 = "tok-2",
 
     fn init() !Two {
         var t: Two = .{ .first = try .init(), .second = undefined, .bus2 = undefined };
@@ -2318,7 +2323,7 @@ const Two = struct {
     }
 
     fn claimSecond(t: *Two) void {
-        t.result = t.second.claim("org.example.App", t.args, "/home/me", "tok-2");
+        t.result = t.second.claim("org.example.App", t.args, "/home/me", t.token);
     }
 
     fn deinit(t: *Two) void {
@@ -2398,6 +2403,32 @@ fn answerRequestName(bus: *Connection, name: []const u8, code: Connection.Reques
     var w: wire.Writer = .init(testing.allocator, &body);
     try w.uint32(@backingInt(code));
     try bus.reply(m.message, .{ .signature = "u", .bytes = body.items });
+}
+
+test "#931: a second X11 launch hands its startup id to the first, which hears it as the activation's token" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    t.first.desktop.exportApp("org.example.App");
+    t.token = "";
+    t.second.hand_off_startup_id = "launcher-2_TIME9";
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var relayed = try test_bus.waitMessage(&t.bus2);
+        defer relayed.deinit(testing.allocator);
+        const f = relayed.message.header.fields;
+        try testing.expectEqualStrings("Activate", f.member.?);
+        var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = relayed.message.body });
+        defer answer.deinit(testing.allocator);
+        try t.bus2.reply(relayed.message, .{});
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("launcher-2_TIME9", got[0].token);
 }
 
 test "a second instance hands its files to the first, which hears them in its next frame" {

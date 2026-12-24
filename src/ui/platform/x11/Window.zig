@@ -110,13 +110,26 @@
 //! commits and preedit come back as `text` and `preedit` events, and the
 //! server's repeats go through it in place of zui's.
 //!
+//! #931: startup notification (the freedesktop Startup Notification
+//! spec): `openFromEnv`'s `DESKTOP_STARTUP_ID` on the first window as
+//! _NET_STARTUP_ID before it maps, its `_TIME<n>` as _NET_WM_USER_TIME,
+//! and its "remove:" (`ewmh.startupChunks`) once it maps, so the
+//! launcher's busy cursor ends; an `activate` with another launch's
+//! startup id (`Ui.singleInstance` hands it over) sends that one's;
+//! _NET_WM_USER_TIME follows each window's latest press.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928);
-//! startup notification (#931). Of #929's: an XIM connection per window
+//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928).
+//! Of #931's: DESKTOP_STARTUP_ID stays in the environment children
+//! inherit; the "remove:" is about our own window, not a throwaway one;
+//! one `activate`'s remove owed at a time (a newer replaces it); only
+//! the first window carries _NET_STARTUP_ID; no "change:" or "new:"
+//! messages; no _NET_WM_USER_TIME_WINDOW (a ChangeProperty on the
+//! window itself, once a `dispatch`). Of #929's: an XIM connection per window
 //! (XIM's ICs could share one); one MIT-SHM error breaks every window's
 //! segment; no WM_CLIENT_LEADER or window group; one window's menus grab
 //! at a time; a retired first window stays an unmapped XID until its
@@ -130,7 +143,7 @@
 //! and the old size; popups at their window's scale; one cursor size for
 //! the connection; the cursor's resources read once; frames paced to
 //! the fastest monitor, no vsync and no _NET_WM_SYNC_REQUEST; no tiled
-//! state, no _NET_WM_FULLSCREEN_MONITORS, no _NET_WM_USER_TIME, no
+//! state, no _NET_WM_FULLSCREEN_MONITORS, no
 //! _GTK_FRAME_EXTENTS; _NET_SUPPORTED read once at `open`; a minimize
 //! before mapping dropped; an `activate` with no time in its token
 //! before any input sends time 0 (CurrentTime). `wait` is Wayland's, its
@@ -312,6 +325,18 @@ floating_size: ?[2]i32 = null,
 ungrab_enter: bool = false,
 /// An `activate` before mapping: the time sent once mapped.
 activate_at: ?u32 = null,
+/// #931: the launcher's startup id (`DESKTOP_STARTUP_ID`, the first
+/// window's) and its "remove:" owed until the window first maps
+/// (`startup_owed`); an `activate`'s startup id's owed (`remove_len`
+/// above 0; a newer one replaces it). Each sent whole or kept.
+startup_id: [ewmh.max_startup_id]u8 = undefined,
+startup_len: usize = 0,
+startup_owed: bool = false,
+remove_id: [ewmh.max_startup_id]u8 = undefined,
+remove_len: usize = 0,
+/// A key or button pressed on the window since its _NET_WM_USER_TIME
+/// was last set.
+user_time_owed: bool = false,
 /// The button press held: where a move, a resize or the window menu
 /// starts (null once released).
 press: ?Press = null,
@@ -583,7 +608,30 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
     w.zone_env = .init(gpa);
     for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    try w.startupFrom(env.get("DESKTOP_STARTUP_ID"));
     return w;
+}
+
+/// #931: the launcher's startup id (`DESKTOP_STARTUP_ID`): kept for the
+/// "remove:" sent as the window first maps, and on the window before it
+/// does, _NET_STARTUP_ID and, with a window manager, _NET_WM_USER_TIME
+/// at its `_TIME<n>` (focus-stealing prevention's time of the launch;
+/// none for 0). One `validStartupId` refuses is logged at info and
+/// ignored; an empty one is none.
+fn startupFrom(w: *Window, id: ?[]const u8) Error!void {
+    const s = id orelse return;
+    if (s.len == 0) return;
+    if (!ewmh.validStartupId(s)) {
+        log.info("DESKTOP_STARTUP_ID isn't a startup id zui passes on (printable ASCII, at most {d} bytes): ignored", .{ewmh.max_startup_id});
+        return;
+    }
+    @memcpy(w.startup_id[0..s.len], s);
+    w.startup_len = s.len;
+    w.startup_owed = true;
+    try w.changeProperty(w.atoms.net_startup_id, w.atoms.utf8_string, 8, s);
+    if (w.wm) if (ewmh.timeOfToken(s)) |t| if (t != 0) {
+        try w.changeProperty(w.atoms.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&t));
+    };
 }
 
 /// Creates a window on `conn` (which it takes: closed by `close`, or
@@ -653,7 +701,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
 }
 
 /// Bytes `createWindow` sends at most (its title twice).
-const create_bytes = 1024 + 2 * (24 + max_title + 8);
+const create_bytes = 1024 + 32 + 2 * (24 + max_title + 8);
 
 /// Makes the window (CreateWindow, its GC) and what a window manager
 /// reads of it, unmapped: WM_PROTOCOLS, its type, WM_HINTS,
@@ -699,6 +747,9 @@ fn createWindow(w: *Window, title: []const u8) Error!void {
     }
     const top = w.firstWindow();
     if (top.class_len > 0) try w.changeProperty(p.wm_class, p.string, 8, top.class[0..top.class_len]);
+    // #931: another window maps at the latest input's time (EWMH
+    // _NET_WM_USER_TIME), so the window manager may focus it.
+    if (w.wm and top.input_time != 0) try w.changeProperty(names.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&top.input_time));
     try w.normalHints();
     try w.setTitle(title);
 }
@@ -2038,17 +2089,67 @@ fn ungrab(w: *Window, held: Press) Error!void {
 /// id, `..._TIME<n>`), else the latest input's. The window manager
 /// decides; before the window maps, sent once it does; nothing without
 /// one.
+/// #931: a token that is a startup id (another launch's, handed over by
+/// `Ui.singleInstance`) also ends that launch's busy cursor: its
+/// "remove:" sent at once, mapped or not, window manager or not.
 // ponytail: with no time in the token and no input yet the time is 0
-// (CurrentTime), which focus-stealing prevention may refuse; a launcher's
-// DESKTOP_STARTUP_ID is #931.
+// (CurrentTime), which focus-stealing prevention may refuse.
 pub fn activate(w: *Window, token: []const u8) Error!void {
     if (w.orphaned) return;
-    const time = ewmh.timeOfToken(token) orelse w.firstWindow().input_time;
+    const top = w.firstWindow();
+    const time = ewmh.timeOfToken(token) orelse top.input_time;
     if (!w.mapped) {
         if (w.wm) w.activate_at = time;
+    } else try w.activeWindow(time);
+    if (ewmh.validStartupId(token)) {
+        @memcpy(top.remove_id[0..token.len], token);
+        top.remove_len = token.len;
+        try owedOk(top.sendStartup());
+    }
+}
+
+/// #931: the startup ids' "remove:" owed (the first window's own once
+/// it maps, an `activate`'s), each whole in the out buffer or kept
+/// (`Stalled`) for a later `wait` or `present`.
+fn sendStartup(self: *Window) Error!void {
+    const w = self.firstWindow();
+    if (w.gone or w.orphaned) return;
+    if (w.startup_owed and w.mapped) {
+        try w.startupRemove(w.startup_id[0..w.startup_len]);
+        w.startup_owed = false;
+    }
+    if (w.remove_len > 0) {
+        try w.startupRemove(w.remove_id[0..w.remove_len]);
+        w.remove_len = 0;
+    }
+}
+
+/// The "remove:" of `id` about the first window, its pieces all queued
+/// or (no room: `Stalled`) none.
+fn startupRemove(w: *Window, id: []const u8) Error!void {
+    var buf: [ewmh.max_startup_bytes]u8 = undefined;
+    const chunks = ewmh.startupChunks(&buf, id) orelse return;
+    const n = chunks.len * 44;
+    if (!w.conn.fits(n)) return error.Stalled;
+    try w.conn.reserve(n);
+    for (chunks, 0..) |*c, i| {
+        var piece: [44]u8 = undefined;
+        _ = try w.conn.send(ewmh.startupEvent(&piece, w.root, w.window, if (i == 0) w.atoms.net_startup_info_begin else w.atoms.net_startup_info, c), &.{});
+    }
+}
+
+/// The window's _NET_WM_USER_TIME at the latest press (EWMH), owed by
+/// a press (`user_time_owed`) until it fits the out buffer; with a
+/// window manager only.
+fn sendUserTime(w: *Window) Error!void {
+    if (!w.user_time_owed) return;
+    const top = w.firstWindow();
+    if (!w.wm or w.gone or top.input_time == 0) {
+        w.user_time_owed = false;
         return;
     }
-    try w.activeWindow(time);
+    try w.changeProperty(w.atoms.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&top.input_time));
+    w.user_time_owed = false;
 }
 
 /// `activate` at the latest input's time (#564: another window of the
@@ -2157,6 +2258,7 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
             w.activate_at = null;
             try w.activeWindow(time);
         }
+        try owedOk(w.sendStartup());
     }
     const t = Connection.now();
     const all = [_]Area{.{ .x = 0, .y = 0, .width = f.width, .height = f.height }};
@@ -2280,6 +2382,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
         try owedOk(x.sendDialog());
     }
     try owedOk(w.withdraw());
+    try owedOk(w.sendStartup());
     // #939: a place put off for room.
     it = w.each();
     while (it.next()) |x| if (x.place_owed and !x.gone) try owedOk(x.askPlace());
@@ -2353,6 +2456,8 @@ pub fn dispatch(self: *Window) Error!void {
     _ = w.announce();
     it = w.each();
     while (it.next()) |x| x.pushSize();
+    it = w.each();
+    while (it.next()) |x| try owedOk(x.sendUserTime());
     w.imRepeat();
 }
 
@@ -2569,7 +2674,10 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             const xid = card32(b, 12);
             const t = w.ownerOf(xid, true) orelse return;
             if (t.inputOffset(xid) == null or b[1] < 8) return;
-            if (b[0] == 2) w.input_time = card32(b, 4);
+            if (b[0] == 2) {
+                w.input_time = card32(b, 4);
+                t.user_time_owed = true;
+            }
             if (!try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
             try w.retryGrabs(card32(b, 4));
         },
@@ -2743,6 +2851,7 @@ fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../k
         .button => |which| {
             if (pressed) {
                 w.firstWindow().input_time = at.time;
+                w.user_time_owed = true;
                 w.press = at;
                 w.ungrab_enter = false;
             } else if (w.press) |held| if (held.button == detail) {
@@ -4221,9 +4330,15 @@ test "x11: openFromEnv reaches the server in its socket dir with the host's cook
     try env.put("DISPLAY", ":7");
     try env.put("XAUTHORITY", xauth);
     try env.put("TZ", "UTC");
+    try env.put("DESKTOP_STARTUP_ID", "launcher-1_TIME42");
     var w = try openFromEnvIn(testing.allocator, &env, "t", dir);
     defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
     try f.waitSetup();
+    try f.waitSeq(w.conn.sent);
+    const sid = propertyOn(f, w.window, f.atom("_NET_STARTUP_ID")).?;
+    try testing.expectEqualStrings("launcher-1_TIME42", sid.bytes[24..][0..sid.card32(20)]);
     try testing.expectEqualStrings("0123456789abcdef", f.cookie());
     try testing.expectEqualStrings("UTC", w.zoneEnv().?.get("TZ").?);
     try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
@@ -5640,9 +5755,10 @@ test "x11: raise and activate: _NET_ACTIVE_WINDOW at the token's time, else the 
         defer w.close();
         try w.present(try w.frame(), null);
         try w.raise();
-        try w.activate("x_TIME5");
+        try w.activate("no time");
         try f.waitSeq(w.conn.sent);
-        try testing.expectEqual(0, f.count(25, null));
+        var out: [1]Sent = undefined;
+        try testing.expectEqual(0, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out).len);
     }
 }
 
@@ -8778,4 +8894,260 @@ test "#939: out of memory anywhere opening with two monitors' sizes and the poin
             _ = try w.frame();
         }
     }.run, .{});
+}
+
+// #931: startup notification.
+
+/// The startup-info messages sent (#931), each put back together from
+/// its pieces up to its NUL, '|' between them; each a format-8
+/// ClientMessage to `root` with PropertyChangeMask about `window`, a
+/// _NET_STARTUP_INFO_BEGIN then _NET_STARTUP_INFO pieces (test-only).
+fn startupSent(f: *Fake, window: u32, root: u32, buf: []u8) ![]const u8 {
+    const begin_atom = f.atom("_NET_STARTUP_INFO_BEGIN");
+    const info_atom = f.atom("_NET_STARTUP_INFO");
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    var ended = true;
+    for (f.requests(&reqs)) |r| {
+        if (r.opcode != 25 or r.bytes[12] != 33) continue;
+        const t = r.card32(20);
+        const begin = t == begin_atom;
+        if (!begin and t != info_atom) continue;
+        try testing.expectEqual(8, r.bytes[13]);
+        try testing.expectEqual(root, r.card32(4));
+        try testing.expectEqual(1 << 22, r.card32(8));
+        try testing.expectEqual(window, r.card32(16));
+        if (begin) {
+            try testing.expect(ended);
+            if (n > 0) {
+                buf[n] = '|';
+                n += 1;
+            }
+            ended = false;
+        } else try testing.expect(!ended);
+        for (r.bytes[24..44]) |c| {
+            if (c == 0) {
+                ended = true;
+                break;
+            }
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    try testing.expect(ended);
+    return buf[0..n];
+}
+
+/// How many ChangeProperty of `atom` on `window` came (test-only).
+fn propertyCount(f: *Fake, window: u32, atom: u32) usize {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| n += @intFromBool(r.opcode == 18 and r.card32(4) == window and r.card32(8) == atom);
+    return n;
+}
+
+/// The last CARD32 `atom` was set to on `window`, null when it wasn't
+/// (test-only).
+fn card32Property(f: *Fake, window: u32, atom: u32) ?u32 {
+    const r = propertyOn(f, window, atom) orelse return null;
+    return r.card32(24);
+}
+
+test "x11: startup notification: _NET_STARTUP_ID and _NET_WM_USER_TIME before the window maps, the remove message once it does, once" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try w.startupFrom("launcher-1_TIME42");
+    _ = try w.wait(0); // not mapped yet: nothing
+    try f.waitSeq(w.conn.sent);
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings("", try startupSent(f, w.window, w.root, &buf));
+    const id = propertyOn(f, w.window, f.atom("_NET_STARTUP_ID")).?;
+    try testing.expectEqual(f.atom("UTF8_STRING"), id.card32(12));
+    try testing.expectEqual(8, id.bytes[16]);
+    try testing.expectEqualStrings("launcher-1_TIME42", id.bytes[24..][0..id.card32(20)]);
+    const ut = propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")).?;
+    try testing.expectEqual(p.cardinal, ut.card32(12));
+    try testing.expectEqual(32, ut.bytes[16]);
+    try testing.expectEqual(42, ut.card32(24));
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqualStrings("remove: ID=launcher-1_TIME42", try startupSent(f, w.window, w.root, &buf));
+    const map = f.nth(8, null, 0).?.seq;
+    try testing.expect(id.seq < map and ut.seq < map);
+    try testing.expect(map < f.nth(25, null, -1).?.seq);
+    try w.present(try w.frame(), null);
+    _ = try w.wait(0);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqualStrings("remove: ID=launcher-1_TIME42", try startupSent(f, w.window, w.root, &buf));
+}
+
+test "x11: startup notification: no id, an empty or hostile one: no property, no time, no message; a time of 0 none; without a window manager no time" {
+    var long: [ewmh.max_startup_id + 1]u8 = @splat('a');
+    for ([_]?[]const u8{ null, "", "a b", "\x01x_TIME5", "caf\xc3\xa9_TIME5", &long }) |id| {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try w.startupFrom(id);
+        try w.present(try w.frame(), null);
+        try f.waitSeq(w.conn.sent);
+        var buf: [1024]u8 = undefined;
+        try testing.expectEqualStrings("", try startupSent(f, w.window, w.root, &buf));
+        try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_STARTUP_ID")));
+        try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")));
+    }
+    for ([_]struct { bool, []const u8 }{ .{ true, "x_TIME0" }, .{ false, "x_TIME9" } }) |c| {
+        const f = try Fake.start(.{ .shm = false, .wm = c[0], .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try w.startupFrom(c[1]);
+        try w.present(try w.frame(), null);
+        try f.waitSeq(w.conn.sent);
+        var buf: [1024]u8 = undefined;
+        var want: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "remove: ID={s}", .{c[1]}), try startupSent(f, w.window, w.root, &buf));
+        try testing.expect(propertyOn(f, w.window, f.atom("_NET_STARTUP_ID")) != null);
+        try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")));
+    }
+}
+
+test "x11: activate with another launch's startup id: _NET_ACTIVE_WINDOW at its time and its remove; before mapping the remove at once; without a window manager the remove alone; an empty token neither" {
+    var buf: [1024]u8 = undefined;
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        defer f.flusher = null;
+        try w.activate("second_TIME77");
+        try w.activate("");
+        // Hostile: past the longest, a space.
+        const long: [ewmh.max_startup_id + 1]u8 = @splat('a');
+        try w.activate(&long);
+        try w.activate("a b_TIME3");
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+        try testing.expectEqual(4, got.len);
+        try testing.expectEqual(77, got[0].data[1]);
+        try testing.expectEqualStrings("remove: ID=second_TIME77", try startupSent(f, w.window, w.root, &buf));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try w.activate("pre_TIME5");
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(8, null));
+        try testing.expectEqualStrings("remove: ID=pre_TIME5", try startupSent(f, w.window, w.root, &buf));
+        try w.present(try w.frame(), null);
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        try testing.expectEqual(5, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out)[0].data[1]);
+        try testing.expectEqualStrings("remove: ID=pre_TIME5", try startupSent(f, w.window, w.root, &buf));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        defer f.flusher = null;
+        try w.activate("x_TIME5");
+        try w.activate("");
+        try f.waitSeq(w.conn.sent);
+        var out: [4]Sent = undefined;
+        try testing.expectEqual(0, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out).len);
+        try testing.expectEqualStrings("remove: ID=x_TIME5", try startupSent(f, w.window, w.root, &buf));
+    }
+}
+
+test "x11: startup notification with no room: nothing of it sent, all of it on the next turn, never Stalled" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try w.startupFrom("launcher-1_TIME42");
+    try f.waitSeq(w.conn.sent);
+    var buf: [1024]u8 = undefined;
+    const limit = w.conn.out_limit;
+    const fr = try w.frame();
+    // The map and one piece of two fit.
+    w.conn.out_limit = w.conn.queued() + 8 + 44;
+    try w.present(fr, null);
+    try w.activate("second_TIME77");
+    w.conn.out_limit = limit;
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(8, null));
+    try testing.expectEqualStrings("", try startupSent(f, w.window, w.root, &buf));
+    _ = try w.wait(0);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqualStrings("remove: ID=launcher-1_TIME42|remove: ID=second_TIME77", try startupSent(f, w.window, w.root, &buf));
+    _ = try w.wait(0);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqualStrings("remove: ID=launcher-1_TIME42|remove: ID=second_TIME77", try startupSent(f, w.window, w.root, &buf));
+}
+
+test "x11: _NET_WM_USER_TIME follows key and button presses on the window that took them; another window maps at the latest; none without a window manager" {
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        defer f.flusher = null;
+        const ut = f.atom("_NET_WM_USER_TIME");
+        try testing.expectEqual(null, card32Property(f, w.window, ut));
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 100));
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(100, card32Property(f, w.window, ut));
+        try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 120));
+        var b: [256]u8 = undefined;
+        try sendWait(f, &w, xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = w.window, .time = 150 }));
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(150, card32Property(f, w.window, ut));
+        // One a press, none for the release.
+        try testing.expectEqual(2, propertyCount(f, w.window, ut));
+        const o = try w.openWindow("Two", 300, 200);
+        defer o.close();
+        try o.present(try o.frame(), null);
+        try f.waitSeq(w.conn.sent);
+        // Opened after input: mapped at its time.
+        const at = propertyOn(f, o.window, ut).?;
+        try testing.expectEqual(150, at.card32(24));
+        try testing.expect(at.seq < f.nth(8, null, -1).?.seq);
+        try sendWait(f, &w, xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = o.window, .time = 200 }));
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(200, card32Property(f, o.window, ut));
+        try testing.expectEqual(150, card32Property(f, w.window, ut));
+        try sendWait(f, &w, &keyEvent_(o, true, tk.q, 0, 250));
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(250, card32Property(f, o.window, ut));
+        try testing.expectEqual(150, card32Property(f, w.window, ut));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        defer f.flusher = null;
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 100));
+        const o = try w.openWindow("Two", 300, 200);
+        defer o.close();
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")));
+        try testing.expectEqual(null, propertyOn(f, o.window, f.atom("_NET_WM_USER_TIME")));
+    }
 }

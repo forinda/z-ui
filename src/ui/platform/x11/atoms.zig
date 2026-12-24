@@ -15,7 +15,9 @@
 //! read cut short); #932: CLIPBOARD_MANAGER and SAVE_TARGETS
 //! (https://www.freedesktop.org/wiki/ClipboardManager/), MULTIPLE and
 //! ATOM_PAIR (§ 2.6.2); #936: _NET_WM_WINDOW_TYPE_DROPDOWN_MENU and
-//! _COMBO. The predefined atoms
+//! _COMBO; #931: _NET_STARTUP_ID, _NET_STARTUP_INFO(_BEGIN)
+//! (https://specifications.freedesktop.org/startup-notification-spec/latest/)
+//! and _NET_WM_USER_TIME. The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -110,6 +112,12 @@ pub const Atoms = struct {
     save_targets: u32,
     multiple: u32,
     atom_pair: u32,
+    // #931: startup notification (the freedesktop Startup Notification
+    // spec) and the time of the window's latest input (EWMH).
+    net_startup_id: u32,
+    net_startup_info: u32,
+    net_startup_info_begin: u32,
+    net_wm_user_time: u32,
 };
 
 /// Each field's atom name.
@@ -178,6 +186,8 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "xim_xconnect", "_XIM_XCONNECT" },
         .{ "xim_moredata", "_XIM_MOREDATA" },
         .{ "zui_xim_3", "ZUI_XIM_3" },
+        .{ "net_startup_info_begin", "_NET_STARTUP_INFO_BEGIN" },
+        .{ "net_wm_user_time", "_NET_WM_USER_TIME" },
     };
     @setEvalBranchQuota(10_000);
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);

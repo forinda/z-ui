@@ -2999,7 +2999,8 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 /// `Open` with the files (`Activate` with none) on the running one,
 /// arguments with the app's `url_schemes` as the URIs they are,
 /// with the launcher's xdg-activation token (`XDG_ACTIVATION_TOKEN` in
-/// `env`), and `handed_off`. No bus, an id that isn't one, or a running
+/// `env`) and X11 startup id (`DESKTOP_STARTUP_ID`, #931: the token when
+/// there's no xdg-activation one), and `handed_off`. No bus, an id that isn't one, or a running
 /// instance that doesn't answer: `first` (logged at info): the app runs
 /// on its own. Blocks while the bus answers, at most a few seconds.
 /// Off Linux: `first`.
@@ -3030,6 +3031,11 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
     defer arena.deinit();
     d.hand_off_environ = try handOffEnviron(ui, arena.allocator(), env);
     defer d.hand_off_environ = &.{};
+    // #931: an X11 launcher's startup id, GApplication's
+    // desktop-startup-id: the running window comes forward at its time
+    // and the launcher's busy cursor ends.
+    d.hand_off_startup_id = env.get("DESKTOP_STARTUP_ID") orelse "";
+    defer d.hand_off_startup_id = "";
     return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
 }
 
