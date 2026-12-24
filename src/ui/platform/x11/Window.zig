@@ -58,12 +58,19 @@
 //! (.client) takes the frame away with _MOTIF_WM_HINTS, as GTK.
 //! Without a window manager the requests do nothing.
 //!
+//! The clipboard and the primary selection (#792): CLIPBOARD and PRIMARY
+//! as the ICCCM's § 2 says, through `selection.zig` (`setClipboard`,
+//! `readClipboard` and the rest, Wayland's signatures): owned from the
+//! latest input's time, pastes answered (INCR past a request), another
+//! owner's data read into the window's property, a `paste` event when it
+//! is in.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); the clipboard (#792); popups
+//! touch, pens and gestures (#930); popups
 //! (#793); input methods (#794); TCP displays (#928); several windows
 //! (`openWindow`, #929); startup notification (#931). Of #791's: one
 //! scale per window, not per monitor, from exact `Xft.dpi` only (no
@@ -73,8 +80,9 @@
 //! state, no _NET_WM_FULLSCREEN_MONITORS, no _NET_WM_USER_TIME, no
 //! _GTK_FRAME_EXTENTS; _NET_SUPPORTED read once at `open`; a minimize
 //! before mapping dropped; an `activate` with no time in its token
-//! before any input sends time 0 (CurrentTime). `wait` is Wayland's, less its clipboard: one
-//! poll loop for both when they share more. No keysyms without XKEYBOARD
+//! before any input sends time 0 (CurrentTime). `wait` is Wayland's, its
+//! selections on the X connection (no pipes): one poll loop for both
+//! when they share more. No keysyms without XKEYBOARD
 //! (keys come by code alone, as Wayland's without a keymap); keycodes
 //! are taken as evdev's plus 8 (Xorg's evdev and libinput drivers,
 //! Xwayland); one master pointer and keyboard; without detectable
@@ -106,6 +114,8 @@ const randr = @import("randr.zig");
 const ewmh = @import("ewmh.zig");
 const resources = @import("resources.zig");
 const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
+const selection = @import("selection.zig");
+const formats = @import("../formats.zig");
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -258,6 +268,11 @@ rr_logged: bool = false,
 handle_buf: [8]u8 = undefined,
 /// `openFromEnv`'s copy of the zone and locale environment.
 zone_env: ?std.process.Environ.Map = null,
+/// #792: MIME names and their atoms; the clipboard and the primary
+/// selection (`selection.zig`).
+names: selection.Names = .{},
+clipboard: selection.Selection,
+primary: selection.Selection,
 /// The wall-clock timer (`setWallTimer`).
 wall: wall_timer.Timer = .{},
 /// Set by `Ui.run`: `wait` wakes when it's readable.
@@ -385,12 +400,14 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
 /// XInput 2 or RENDER it opens all the same (logged at info).
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
     const s = conn.setup.screen;
-    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa) };
+    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const deadline = Connection.now() + Connection.setup_timeout_ms;
     const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER", "RANDR" }, deadline);
     w.atoms = try atom_names.intern(&w.conn, deadline);
+    w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, w.atoms.zui_clipboard);
+    w.primary = .init(gpa, .primary, p.primary, w.atoms.zui_primary);
     w.shm = try present_.Shm.query(&w.conn, exts[0], deadline);
     try w.versions(exts[1..5].*, deadline);
     // The window manager, what it supports and the resources: asked at
@@ -794,6 +811,9 @@ const SubstructureRedirectMask = 1 << 20;
 
 /// Destroys the window and closes the connection.
 pub fn close(w: *Window) void {
+    const cx = w.selCtx();
+    w.clipboard.deinit(cx);
+    w.primary.deinit(cx);
     if (!w.gone) w.destroy() catch {};
     w.memory.free();
     w.gpa.free(w.scratch);
@@ -850,6 +870,73 @@ fn changeProperty(w: *Window, property: u32, @"type": u32, format: u8, data: []c
 /// `open`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return if (w.zone_env) |*m| m else null;
+}
+
+/// Puts `text` on the clipboard (plain text): the window owns CLIPBOARD
+/// from the latest input's time and answers pastes (`selection.zig`).
+/// False when it stays in the window: before any input (logged).
+pub fn setClipboard(w: *Window, text: []const u8) Error!bool {
+    return copyText(&w.clipboard, w.selCtx(), text);
+}
+
+fn copyText(s: *selection.Selection, cx: selection.Ctx, text: []const u8) Error!bool {
+    return s.copy(cx, &.{.{ .mime = formats.text, .data = text }}) catch |err| switch (err) {
+        error.InvalidFormat => unreachable, // formats.text is valid
+        else => |e| e,
+    };
+}
+
+/// What the selections' calls need of the window.
+fn selCtx(w: *Window) selection.Ctx {
+    return .{ .conn = &w.conn, .window = w.window, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now() };
+}
+
+/// The clipboard's text, in a new allocation; null when it holds none,
+/// and while another client's text is read (the first call starts it; a
+/// `paste` event says it is in, then this returns it).
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.clipboard.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// Puts the same thing on the clipboard in several formats (`items`:
+/// MIME type and bytes each, copied), as `setClipboard`.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) (Error || formats.Error)!bool {
+    return w.clipboard.copy(w.selCtx(), items);
+}
+
+/// The clipboard's data in the first of `wanted` (best first; plain
+/// text's names stand for each other) it has, in a new allocation; null
+/// when it has none of them, and while another client's is read (a
+/// `paste` event says it is in). Asking for another type while one is
+/// read gives null until that read is in.
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
+    return w.clipboard.paste(w.selCtx(), gpa, wanted);
+}
+
+/// Makes `text` the primary selection (PRIMARY), as `setClipboard`.
+pub fn setPrimary(w: *Window, text: []const u8) Error!bool {
+    return copyText(&w.primary, w.selCtx(), text);
+}
+
+/// The primary selection's text, as `readClipboard`.
+pub fn readPrimary(w: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
+    return if (try w.primary.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// The selections' deadlines and owed chunks, then a `paste` event for
+/// each read finished; true when one was.
+fn tickSelections(w: *Window) Error!bool {
+    const cx = w.selCtx();
+    try w.clipboard.tick(cx);
+    try w.primary.tick(cx);
+    return w.announce();
+}
+
+fn announce(w: *Window) bool {
+    const a = w.clipboard.announce();
+    const b = w.primary.announce();
+    if (a or b) w.push(.paste);
+    return a or b;
 }
 
 /// Arms the wall-clock timer for `at` (ns since 1970), or disarms it.
@@ -1299,6 +1386,10 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     }
+    for ([_]?i64{ w.clipboard.timeout(t), w.primary.timeout(t) }) |due_ms| if (due_ms) |ms| {
+        const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
+        timeout = if (timeout < 0) soon else @min(timeout, soon);
+    };
     // Messages read last turn and not handled yet: no waiting.
     if (w.conn.ready()) timeout = 0;
     while (true) {
@@ -1320,7 +1411,8 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     const repeated = w.keys.tick(&w.events, Connection.now());
-    return readable or woken or repeated;
+    const pasted = try w.tickSelections();
+    return readable or woken or repeated or pasted;
 }
 
 /// Reads what the server sent, without blocking, and handles it: at
@@ -1332,6 +1424,7 @@ pub fn dispatch(w: *Window) Error!void {
         handled += try w.drain(max_messages - handled);
         if (handled == max_messages or !try w.conn.receive()) break;
     }
+    _ = w.announce();
     w.pushSize();
 }
 
@@ -1345,7 +1438,11 @@ fn drain(w: *Window, most: usize) Error!usize {
                 try w.handleGeneric(m.bytes);
             } else if (m.bytes.len == 32) try w.handleEvent(m.bytes[0..32]),
             .err => try w.handleError(m.bytes, m.seq),
-            .reply => if (w.answered(m.seq)) |a| try w.take(a, m.bytes),
+            .reply => if (w.answered(m.seq)) |a| {
+                try w.take(a, m.bytes);
+            } else if (!w.names.reply(m.seq, m.bytes)) {
+                if (!try w.clipboard.reply(w.selCtx(), m.seq, m.bytes)) _ = try w.primary.reply(w.selCtx(), m.seq, m.bytes);
+            },
         }
     }
     return n;
@@ -1422,6 +1519,17 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (what == w.atoms.net_wm_ping) try w.pong(b);
         },
         28 => try w.propertyNotify(b), // PropertyNotify
+        // Selections (ICCCM § 2): requests and clears only from the
+        // server; a SelectionNotify is the owner's SendEvent.
+        29 => if (!w.clipboard.clear(w.selCtx(), b)) {
+            _ = w.primary.clear(w.selCtx(), b);
+        },
+        30 => if (!try w.clipboard.request(w.selCtx(), b)) {
+            _ = try w.primary.request(w.selCtx(), b);
+        },
+        31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b)) {
+            _ = try w.primary.notify(w.selCtx(), b);
+        },
         2, 3 => if (card32(b, 12) == w.window) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
         // the keyboard is grabbed; the pointer's window's under
@@ -1439,6 +1547,9 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
 fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
     const window = card32(b, 4);
     const atom = card32(b, 8);
+    // A paste's chunks on our property, a requestor's deletes on its own.
+    const cx = w.selCtx();
+    if (try w.clipboard.propertyChanged(cx, window, atom, b[16]) or try w.primary.propertyChanged(cx, window, atom, b[16])) return;
     if (window == w.root and atom == p.resource_manager) return w.ask(.resources);
     if (window != w.window or !w.mapped) return;
     if (atom == w.atoms.net_wm_state) return if (w.wm_mapped) w.ask(.net_state);
@@ -1612,6 +1723,10 @@ fn pong(w: *Window, b: *const [32]u8) Error!void {
 
 fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
     if (w.answered(seq)) |a| return w.take(a, null);
+    if (w.names.failed(seq)) return;
+    // Both: a requestor gone may have had an answer from each.
+    const clip = try w.clipboard.failed(w.selCtx(), seq, b);
+    if (try w.primary.failed(w.selCtx(), seq, b) or clip) return;
     if (w.render) |*r| if (r.failed(b) or (b[10] == 53 and r.refuse(b))) {
         // Cursors made may not be: the window manager's again.
         if (!w.gone) try w.defineCursor(0);

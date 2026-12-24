@@ -369,6 +369,85 @@ test "x11: Ui.run hears the X server's keys and focus through zui.Window" {
     try testing.expect(app.unfocused_first and app.focused);
 }
 
+test "x11: Ui.run copies to CLIPBOARD and answers a paster, then pastes another client's text, through zui.Window" {
+    const T = @import("x11/test_server.zig");
+    const Connection = @import("x11/Connection.zig");
+    const Ui = @import("../core/Ui.zig");
+    const f = try T.Fake.start(.{ .shm = false, .offer = "from the owner" });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    f.flusher = &w.x11.conn;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *T.Fake,
+        x: *X11,
+        frames: u32 = 0,
+        copied: ?Ui.Clipboard.Copied = null,
+        pasted: bool = false,
+        started: std.Io.Timestamp = .zero,
+        fn key(app: *@This(), code: u8, time: u32) void {
+            var b: [32]u8 = @splat(0);
+            b[0] = code;
+            b[1] = 38; // a
+            std.mem.writeInt(u32, b[4..8], time, .little);
+            std.mem.writeInt(u32, b[12..16], app.x.window, .little);
+            app.fake.send(&b);
+        }
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            app.frames += 1;
+            if (app.frames == 1) {
+                app.key(2, 500);
+                // A second's frames at most (a paste that never comes).
+                app.started = std.Io.Clock.awake.now(testing.io);
+                return;
+            }
+            if (app.started.untilNow(testing.io, .awake).toMilliseconds() > 2000) return app.close();
+            fr.redrawIn(50);
+            var typed = false;
+            for (fr.events) |e| typed = typed or e == .text;
+            if (typed and app.copied == null) {
+                app.copied = try fr.copy("from zui");
+                const a = app.x.atoms;
+                const utf8 = app.fake.atom("UTF8_STRING");
+                // A paster asks; then another client copies, and a key
+                // asks the frame that pastes.
+                // (After the server has our SetSelectionOwner, as a
+                // paster's request comes.)
+                try app.fake.waitSeq(app.x.conn.sent);
+                app.fake.send(&T.selectionRequest(600, app.x.window, 0x777, a.clipboard, utf8, 0x500));
+                app.fake.send(&T.selectionClear(700, app.x.window, a.clipboard));
+                app.fake.setOwner(a.clipboard, 0x888);
+                app.key(3, 750);
+                app.key(2, 800);
+                return;
+            }
+            if (app.copied == null or app.pasted) return;
+            const got = try fr.paste() orelse return;
+            if (!std.mem.eql(u8, got, "from the owner")) return;
+            app.pasted = true;
+            app.close();
+        }
+        fn close(app: *@This()) void {
+            var del: [32]u8 = @splat(0);
+            del[0] = 33;
+            del[1] = 32;
+            std.mem.writeInt(u32, del[4..8], app.x.window, .little);
+            std.mem.writeInt(u32, del[8..12], app.fake.atom("WM_PROTOCOLS"), .little);
+            std.mem.writeInt(u32, del[12..16], app.fake.atom("WM_DELETE_WINDOW"), .little);
+            app.fake.send(&del);
+        }
+    };
+    var app: App = .{ .fake = f, .x = &w.x11 };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(Ui.Clipboard.Copied.published, app.copied.?);
+    try testing.expect(app.pasted);
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("from zui", f.property(0x777, 0x500, &buf).?.data);
+}
+
 test "x11: Ui.run with the app's title bar: the window manager's frame gone, a drag on the bar a move the window manager does" {
     const T = @import("x11/test_server.zig");
     const xinput = @import("x11/xinput.zig");

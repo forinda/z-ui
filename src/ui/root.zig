@@ -520,6 +520,7 @@ test {
         _ = @import("platform/x11/present.zig");
         _ = @import("platform/x11/cursor.zig");
         _ = @import("platform/x11/Window.zig");
+        _ = @import("platform/x11/selection.zig");
         _ = @import("platform/system_window.zig");
         _ = @import("platform/x11/test_server.zig");
         _ = @import("platform/dbus/address.zig");

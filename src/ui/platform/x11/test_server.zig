@@ -12,6 +12,14 @@
 //! "us,ru" keymap of `xkb.testMap`), XInputExtension (XIQueryVersion,
 //! XIQueryDevice: `xinput.testDevices`) and RENDER (QueryVersion,
 //! QueryPictFormats), each offered or not as told.
+//! #792: selections as a server keeps them (ICCCM § 2): owners
+//! (SetSelectionOwner, GetSelectionOwner; `Options.steal_selection`),
+//! ConvertSelection with no owner a SelectionNotify of None, to the
+//! client's own window a SelectionRequest, to the test's (`setOwner`)
+//! only logged; properties the client writes on other clients' windows
+//! kept (ChangeProperty Replace and Append, DeleteProperty), GetProperty
+//! with an offset and delete; windows gone (`goneWindow`) answering
+//! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`.
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -115,18 +123,29 @@ pub const Options = struct {
     crtc_modes: []const u32 = &.{0x50},
     modes: []const [5]u32 = &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }},
     crtc_fails: bool = false,
+    /// GetSelectionOwner says another client's window owns it (a newer
+    /// owner took it meanwhile).
+    steal_selection: bool = false,
+    /// The test's owner (`setOwner`) answers ConvertSelection itself:
+    /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
+    offer: ?[]const u8 = null,
 };
 
-/// A property the test set on a window (`setProperty`).
+/// A property the test set on a window (`setProperty`), or the client
+/// on another client's (ChangeProperty).
 pub const Prop = struct {
-    pub const max = 4096;
     window: u32 = 0,
     atom: u32 = 0,
     type: u32 = 0,
     format: u8 = 0,
-    len: usize = 0,
-    data: [max]u8 = undefined,
+    data: std.ArrayList(u8) = .empty,
 };
+
+/// The client's windows: XIDs of `wire.TestSetup`'s base and mask.
+fn clients(window: u32) bool {
+    const o: wire.TestSetup = .{};
+    return window & ~o.mask == o.base;
+}
 
 /// A request as it came (its first `Request.kept` bytes).
 pub const Request = struct {
@@ -156,14 +175,18 @@ pub const Fake = struct {
     server: linux.fd_t,
     thread: std.Thread,
     lock: std.atomic.Value(bool) = .init(false),
+    /// Held while writing to the socket, `lock` let go meanwhile: a test
+    /// thread waiting for the fake isn't stuck behind a large reply the
+    /// client hasn't read yet.
+    wlock: std.atomic.Value(bool) = .init(false),
     setup_done: bool = false,
     cookie_buf: [wire.max_auth]u8 = undefined,
     cookie_len: usize = 0,
     log: [1024]Request = undefined,
     log_len: usize = 0,
     seq: u64 = 0,
-    atom_names: [64][32]u8 = undefined,
-    atom_lens: [64]usize = @splat(0),
+    atom_names: [256][256]u8 = undefined,
+    atom_lens: [256]usize = @splat(0),
     atoms: usize = 0,
     /// The fd the last ShmAttachFd brought (closed by `stop`).
     shm_fd: linux.fd_t = -1,
@@ -183,7 +206,11 @@ pub const Fake = struct {
     /// GetMaps answered so far.
     maps: usize = 0,
     /// Properties set by the test, answered by GetProperty.
-    props: [16]Prop = @splat(.{}),
+    props: [32]Prop = @splat(.{}),
+    /// Selection owners: selection atom, window.
+    owners: [8][2]u32 = @splat(.{ 0, 0 }),
+    /// Windows that are gone: requests on them are BadWindow.
+    gone: [4]u32 = @splat(0),
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -249,6 +276,7 @@ pub const Fake = struct {
         if (f.client >= 0) _ = linux.close(f.client);
         if (f.shm_fd >= 0) _ = linux.close(f.shm_fd);
         for (f.fds[0..f.fds_len]) |fd| _ = linux.close(fd);
+        for (&f.props) |*q| q.data.deinit(std.heap.page_allocator);
         testing.allocator.destroy(f);
     }
 
@@ -266,7 +294,18 @@ pub const Fake = struct {
         f.write(bytes);
     }
 
+    /// Writes `bytes` (called with `lock` held, let go while writing).
     fn write(f: *Fake, bytes: []const u8) void {
+        while (f.wlock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            f.release();
+            std.atomic.spinLoopHint();
+            f.acquire();
+        }
+        f.release();
+        defer {
+            f.wlock.store(false, .release);
+            f.acquire();
+        }
         var done: usize = 0;
         while (done < bytes.len) {
             const rc = linux.sendto(f.server, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
@@ -281,12 +320,97 @@ pub const Fake = struct {
     pub fn setProperty(f: *Fake, window: u32, name: u32, @"type": u32, format: u8, data: []const u8, notify: bool) void {
         f.acquire();
         defer f.release();
-        const slot = for (&f.props) |*q| {
-            if (q.atom == 0 or (q.window == window and q.atom == name)) break q;
-        } else unreachable;
-        slot.* = .{ .window = window, .atom = name, .type = @"type", .format = format, .len = data.len };
-        @memcpy(slot.data[0..data.len], data);
+        f.change(window, name, @"type", format, data, false);
         if (notify) f.write(&propertyNotify(window, name, false));
+    }
+
+    /// `setProperty`, appending (ChangeProperty Append).
+    pub fn appendProperty(f: *Fake, window: u32, name: u32, @"type": u32, format: u8, data: []const u8, notify: bool) void {
+        f.acquire();
+        defer f.release();
+        f.change(window, name, @"type", format, data, true);
+        if (notify) f.write(&propertyNotify(window, name, false));
+    }
+
+    fn slotOf(f: *Fake, window: u32, name: u32) ?*Prop {
+        for (&f.props) |*q| if (q.atom == name and q.window == window) return q;
+        return null;
+    }
+
+    fn change(f: *Fake, window: u32, name: u32, @"type": u32, format: u8, data: []const u8, append: bool) void {
+        const slot = f.slotOf(window, name) orelse for (&f.props) |*q| {
+            if (q.atom == 0) break q;
+        } else unreachable;
+        if (!append) slot.data.clearRetainingCapacity();
+        slot.window = window;
+        slot.atom = name;
+        slot.type = @"type";
+        slot.format = format;
+        slot.data.appendSlice(std.heap.page_allocator, data) catch unreachable;
+    }
+
+    fn remove(f: *Fake, window: u32, name: u32) bool {
+        const q = f.slotOf(window, name) orelse return false;
+        q.data.deinit(std.heap.page_allocator);
+        q.* = .{};
+        return true;
+    }
+
+    /// Property `name` of `window` (its type, format and bytes copied
+    /// into `out`, cut to it), as the test reads it; null when it isn't
+    /// there.
+    pub fn property(f: *Fake, window: u32, name: u32, out: []u8) ?struct { type: u32, format: u8, len: usize, data: []u8 } {
+        f.acquire();
+        defer f.release();
+        const q = f.slotOf(window, name) orelse return null;
+        const n = @min(out.len, q.data.items.len);
+        @memcpy(out[0..n], q.data.items[0..n]);
+        return .{ .type = q.type, .format = q.format, .len = q.data.items.len, .data = out[0..n] };
+    }
+
+    /// Deletes property `name` of `window`, as the client that has it
+    /// would; `notify`: a PropertyNotify Deleted follows (to a client
+    /// that selected PropertyChangeMask on it).
+    pub fn deleteProperty(f: *Fake, window: u32, name: u32, notify: bool) void {
+        f.acquire();
+        defer f.release();
+        _ = f.remove(window, name);
+        if (notify) f.write(&propertyNotify(window, name, true));
+    }
+
+    /// Makes `window` the owner of `selection` (another client's).
+    pub fn setOwner(f: *Fake, selection: u32, window: u32) void {
+        f.acquire();
+        defer f.release();
+        f.own(selection, window);
+    }
+
+    fn own(f: *Fake, selection: u32, window: u32) void {
+        const slot = for (&f.owners) |*o| {
+            if (o[0] == selection or o[0] == 0) break o;
+        } else unreachable;
+        slot.* = .{ selection, window };
+    }
+
+    fn ownerOf(f: *Fake, selection: u32) u32 {
+        for (f.owners) |o| if (o[0] == selection) return o[1];
+        return 0;
+    }
+
+    /// Makes `window` gone: requests on it are answered with BadWindow.
+    pub fn goneWindow(f: *Fake, window: u32) void {
+        f.acquire();
+        defer f.release();
+        for (&f.gone) |*g| if (g.* == 0) {
+            g.* = window;
+            return;
+        };
+        unreachable;
+    }
+
+    fn isGone(f: *Fake, window: u32) bool {
+        for (f.gone) |g| if (g != 0 and g == window) return true;
+        return false;
     }
 
     /// Hangs up on the client.
@@ -329,6 +453,14 @@ pub const Fake = struct {
             std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
         }
         return error.Timeout;
+    }
+
+    /// Whether the fake has read request `seq` and written all it
+    /// answered so far.
+    pub fn answeredUpTo(f: *Fake, seq: u64) bool {
+        f.acquire();
+        defer f.release();
+        return f.seq >= seq and !f.wlock.load(.acquire);
     }
 
     /// Waits until the server has read request `seq` (and those before).
@@ -502,14 +634,62 @@ pub const Fake = struct {
             16 => { // InternAtom
                 if (f.opts.hang_up_at_intern) return f.hangUp();
                 const n = std.mem.readInt(u16, req[4..6], .little);
-                const i = f.atoms;
-                f.atoms += 1;
-                @memcpy(f.atom_names[i][0..n], req[8..][0..n]);
-                f.atom_lens[i] = n;
+                const name = req[8..][0..n];
+                const i = for (0..f.atoms) |k| {
+                    if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], name)) break k;
+                } else blk: {
+                    const k = f.atoms;
+                    f.atoms += 1;
+                    @memcpy(f.atom_names[k][0..n], name);
+                    f.atom_lens[k] = n;
+                    break :blk k;
+                };
                 std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else @intCast(0x100 + i), .little);
                 f.write(&out);
             },
-            20 => f.getProperty(req, seq16), // GetProperty
+            2, 18, 19, 20, 25 => {
+                const window = std.mem.readInt(u32, req[4..8], .little);
+                if (f.isGone(window)) return f.badWindow(seq16, req[0], window);
+                switch (req[0]) {
+                    18 => if (!clients(window)) { // ChangeProperty on another client's window
+                        const format = req[16];
+                        const n = @as(usize, std.mem.readInt(u32, req[20..24], .little)) * (format / 8);
+                        f.change(window, std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[12..16], .little), format, req[24..][0..n], req[1] == 2);
+                    },
+                    19 => _ = f.remove(window, std.mem.readInt(u32, req[8..12], .little)), // DeleteProperty
+                    20 => f.getProperty(req, seq16),
+                    else => {},
+                }
+            },
+            22 => f.own(std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[4..8], .little)), // SetSelectionOwner
+            23 => { // GetSelectionOwner
+                const owner = if (f.opts.steal_selection) 0x999 else f.ownerOf(std.mem.readInt(u32, req[4..8], .little));
+                std.mem.writeInt(u32, out[8..12], owner, .little);
+                f.write(&out);
+            },
+            24 => { // ConvertSelection
+                const requestor = std.mem.readInt(u32, req[4..8], .little);
+                const sel = std.mem.readInt(u32, req[8..12], .little);
+                const target = std.mem.readInt(u32, req[12..16], .little);
+                const prop = std.mem.readInt(u32, req[16..20], .little);
+                const time = std.mem.readInt(u32, req[20..24], .little);
+                const owner = f.ownerOf(sel);
+                if (owner == 0) {
+                    f.write(&selectionNotify(time, requestor, sel, target, 0, false));
+                } else if (clients(owner)) {
+                    f.write(&selectionRequest(time, owner, requestor, sel, target, prop));
+                } else if (f.opts.offer) |text| {
+                    const utf8 = for (0..f.atoms) |k| {
+                        if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], "UTF8_STRING")) break @as(u32, @intCast(0x100 + k));
+                    } else 0;
+                    if (f.isAtom(target, "TARGETS")) {
+                        f.change(requestor, prop, 4, 32, std.mem.asBytes(&utf8), false);
+                    } else if (target == utf8) {
+                        f.change(requestor, prop, utf8, 8, text, false);
+                    } else return f.write(&selectionNotify(time, requestor, sel, target, 0, true));
+                    f.write(&selectionNotify(time, requestor, sel, target, prop, true));
+                }
+            },
             53 => if (f.opts.pixmap_fails and req[1] == 32) { // CreatePixmap
                 var e: [32]u8 = @splat(0);
                 e[1] = 2; // BadValue
@@ -670,6 +850,7 @@ pub const Fake = struct {
         const window = std.mem.readInt(u32, req[4..8], .little);
         const which = std.mem.readInt(u32, req[8..12], .little);
         const want_type = std.mem.readInt(u32, req[12..16], .little);
+        const offset = @as(usize, std.mem.readInt(u32, req[16..20], .little)) * 4;
         const units = std.mem.readInt(u32, req[20..24], .little);
         var value: []const u8 = "";
         var @"type": u32 = 0;
@@ -695,11 +876,12 @@ pub const Fake = struct {
             @"type" = 31;
             format = 8;
         }
-        for (&f.props) |*q| if (q.atom == which and q.window == window) {
-            value = q.data[0..q.len];
+        const stored = f.slotOf(window, which);
+        if (stored) |q| {
+            value = q.data.items;
             @"type" = q.type;
             format = q.format;
-        };
+        }
         var head: [32]u8 = @splat(0);
         head[0] = 1;
         std.mem.writeInt(u16, head[2..4], seq16, .little);
@@ -710,6 +892,8 @@ pub const Fake = struct {
             std.mem.writeInt(u32, head[12..16], @intCast(value.len), .little);
             return f.write(&head);
         }
+        if (offset > value.len) return f.writeError(2, seq16, 0); // BadValue
+        value = value[offset..];
         // A hostile server answers with more than it was asked for.
         const n = if (f.opts.supported_overlong > 0 and f.isAtom(which, "_NET_SUPPORTED")) value.len else @min(value.len, @as(usize, units) * 4);
         std.mem.writeInt(u32, head[4..8], @intCast(wire.pad4(n) / 4), .little);
@@ -718,6 +902,17 @@ pub const Fake = struct {
         f.write(&head);
         f.write(value[0..n]);
         f.write((&[_]u8{ 0, 0, 0 })[0 .. wire.pad4(n) - n]);
+        // Deleted once all of it was read (X protocol § GetProperty).
+        if (req[1] != 0 and n == value.len and stored != null) _ = f.remove(window, which);
+    }
+
+    fn badWindow(f: *Fake, seq16: u16, major: u8, window: u32) void {
+        var e: [32]u8 = @splat(0);
+        e[1] = 3; // BadWindow
+        std.mem.writeInt(u16, e[2..4], seq16, .little);
+        std.mem.writeInt(u32, e[4..8], window, .little);
+        e[10] = major;
+        f.write(&e);
     }
 
     fn isAtom(f: *Fake, a: u32, name: []const u8) bool {
@@ -752,5 +947,30 @@ pub fn propertyNotify(window: u32, atom: u32, deleted: bool) [32]u8 {
     std.mem.writeInt(u32, b[4..8], window, .little);
     std.mem.writeInt(u32, b[8..12], atom, .little);
     b[16] = @intFromBool(deleted);
+    return b;
+}
+
+/// A SelectionRequest (test-only), as the server sends an owner.
+pub fn selectionRequest(time: u32, owner: u32, requestor: u32, selection: u32, target: u32, prop: u32) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = 30;
+    for ([_]u32{ time, owner, requestor, selection, target, prop }, 0..) |v, i| std.mem.writeInt(u32, b[4 + 4 * i ..][0..4], v, .little);
+    return b;
+}
+
+/// A SelectionNotify (test-only): the server's (property None, no
+/// owner) or an owner's through SendEvent (`sent`).
+pub fn selectionNotify(time: u32, requestor: u32, selection: u32, target: u32, prop: u32, sent: bool) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = if (sent) 31 | 0x80 else 31;
+    for ([_]u32{ time, requestor, selection, target, prop }, 0..) |v, i| std.mem.writeInt(u32, b[4 + 4 * i ..][0..4], v, .little);
+    return b;
+}
+
+/// A SelectionClear (test-only): `owner` lost `selection` at `time`.
+pub fn selectionClear(time: u32, owner: u32, selection: u32) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = 29;
+    for ([_]u32{ time, owner, selection }, 0..) |v, i| std.mem.writeInt(u32, b[4 + 4 * i ..][0..4], v, .little);
     return b;
 }

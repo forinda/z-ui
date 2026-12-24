@@ -9,7 +9,9 @@
 //! _NET_WM_PID, _NET_WM_PING, _NET_WM_WINDOW_TYPE; #791: _NET_WM_STATE,
 //! _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS, _NET_WM_MOVERESIZE,
 //! _NET_ACTIVE_WINDOW), Motif's _MOTIF_WM_HINTS and GTK's
-//! _GTK_SHOW_WINDOW_MENU. The predefined atoms
+//! _GTK_SHOW_WINDOW_MENU; #792: ICCCM § 2's selections (CLIPBOARD,
+//! TARGETS, TIMESTAMP, INCR, TEXT) and the properties pastes are read
+//! through (ZUI_CLIPBOARD, ZUI_PRIMARY). The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -21,8 +23,10 @@ const Connection = @import("Connection.zig");
 
 /// The core protocol's own atoms (its "Predefined Atoms" appendix).
 pub const predefined = struct {
+    pub const primary = 1;
     pub const atom = 4;
     pub const cardinal = 6;
+    pub const integer = 19;
     pub const string = 31;
     pub const wm_hints = 35;
     pub const wm_client_machine = 36;
@@ -61,6 +65,14 @@ pub const Atoms = struct {
     wm_change_state: u32,
     motif_wm_hints: u32,
     gtk_show_window_menu: u32,
+    // #792: selections.
+    clipboard: u32,
+    targets: u32,
+    timestamp: u32,
+    incr: u32,
+    text: u32,
+    zui_clipboard: u32,
+    zui_primary: u32,
 };
 
 /// Each field's atom name.
