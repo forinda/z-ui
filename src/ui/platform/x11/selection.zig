@@ -19,7 +19,10 @@
 //! types wanted it lists, reads the property (GetProperty with delete,
 //! in steps while bytes remain) or, when it says INCR, each chunk as it
 //! is appended (§ 2.7.2), and queues a `paste` event; the read is kept
-//! for `reuse_ms` so the paste asked again then gets it. MIME names and
+//! for `reuse_ms` so the paste asked again then gets it, its TARGETS
+//! too: a type they lack is null at once, as a Wayland offer's types. An
+//! INCR read cut short leaves its owner writing: the next read goes into
+//! the other of two properties. MIME names and
 //! atoms are kept in `Names`, interned without waiting: their replies
 //! come before the events that need them (the server answers requests
 //! in order).
@@ -38,7 +41,8 @@
 //! read is reused for `reuse_ms`, not until the owner changes; TARGETS
 //! refused: UTF8_STRING asked alone; no clipboard manager at exit
 //! (#932); no XDND (#933); INCR answers copy their data, at most
-//! `max_transfers`; one read at a time; a copy before any input stays in
+//! `max_transfers`; one read at a time, one read's data kept (an app
+//! pasting two offered types each frame reads them in turn); a copy before any input stays in
 //! the window; a requestor gone is seen by BadWindow or the timeout;
 //! `Names` holds `Names.max` names, then refuses more; one window owns
 //! (#929); a small fast INCR read is bounded by `max_read` only.
@@ -246,6 +250,14 @@ pub const Names = struct {
         return n.len - 1;
     }
 
+    /// The bytes `intern(text)` would send: 0 when it's held already,
+    /// refused or past `max`.
+    pub fn cost(n: *const Names, text: []const u8) usize {
+        if (!formats.valid(text) or n.len == max) return 0;
+        for (n.entries[0..n.len]) |*e| if (std.mem.eql(u8, e.name[0..e.len], text)) return 0;
+        return 8 + wire.pad4(text.len);
+    }
+
     /// An entry's name.
     pub fn nameAt(n: *const Names, i: usize) []const u8 {
         return n.entries[i].name[0..n.entries[i].len];
@@ -308,6 +320,10 @@ pub const Ctx = struct {
     time: u32,
     /// The monotonic clock (ms).
     now: i64,
+    /// Every selection's answers (the clipboard's and the primary's): a
+    /// requestor's mask goes back only when none of them still goes to
+    /// it.
+    answers: [2]?*const [max_transfers]Transfer = .{ null, null },
 };
 
 /// An INCR answer going to a requestor.
@@ -342,6 +358,9 @@ const Read = struct {
     offset: u32 = 0,
     deadline: i64 = 0,
     bytes: std.ArrayList(u8) = .empty,
+    /// The owner's TARGETS, when it answered them (`offered_len`).
+    offered: [max_targets]u32 = undefined,
+    offered_len: ?usize = null,
     /// Done with data, and when.
     ok: bool = false,
     finished: i64 = 0,
@@ -353,9 +372,12 @@ const Read = struct {
 pub const Selection = struct {
     gpa: std.mem.Allocator,
     which: Which,
-    /// The selection's atom, and the window's property pastes come in.
+    /// The selection's atom, and the window's property pastes come in:
+    /// one of `properties`, the other after an INCR read cut short (its
+    /// owner may still write the first).
     atom: u32,
     property: u32,
+    properties: [2]u32,
     /// What was copied (kept also when it stayed in the window).
     items: ?formats.Items = null,
     /// Whether the window owns the selection (and since when).
@@ -373,9 +395,9 @@ pub const Selection = struct {
     read_limit: usize = max_read,
 
     /// A selection of atom `selection`, its pastes read into the
-    /// window's `property`.
-    pub fn init(gpa: std.mem.Allocator, which: Which, selection: u32, property: u32) Selection {
-        return .{ .gpa = gpa, .which = which, .atom = selection, .property = property };
+    /// window's `properties`, in turn.
+    pub fn init(gpa: std.mem.Allocator, which: Which, selection: u32, properties: [2]u32) Selection {
+        return .{ .gpa = gpa, .which = which, .atom = selection, .property = properties[0], .properties = properties };
     }
 
     /// Frees it all, putting back the event masks set on requestors
@@ -392,17 +414,33 @@ pub const Selection = struct {
 
     /// Puts `items` on the selection, owning it from the latest input's
     /// time; false (kept in the window, logged) before any input.
+    /// `Stalled` (or out of memory) when the out buffer can't take all
+    /// its requests: nothing sent, the last copy kept.
     pub fn copy(s: *Selection, cx: Ctx, items: []const formats.Item) (Connection.Error || formats.Error)!bool {
         const owned = try formats.Items.init(s.gpa, items);
-        s.dropItems();
-        s.items = owned;
         if (cx.time == 0) {
+            s.dropItems();
+            s.items = owned;
             log.info("{t}: a copy before any input stays in the window (the X server needs an input's time)", .{s.which});
             return false;
         }
+        // All of it or none: the server's owner and ours never differ.
+        var need: usize = 16 + 8;
+        var types = owned.types();
+        while (types.next()) |t| need += cx.names.cost(t);
+        if (!cx.conn.fits(need)) {
+            owned.deinit(s.gpa);
+            return error.Stalled;
+        }
+        cx.conn.reserve(need) catch |e| {
+            owned.deinit(s.gpa);
+            return e;
+        };
+        s.dropItems();
+        s.items = owned;
         // Each type's atom asked before the server makes us the owner: a
         // request comes after those replies.
-        var types = owned.types();
+        types = owned.types();
         while (types.next()) |t| _ = try cx.names.intern(cx.conn, t);
         var b16: [16]u8 = undefined;
         _ = try cx.conn.send(setOwner(&b16, cx.window, s.atom, cx.time), &.{});
@@ -432,9 +470,25 @@ pub const Selection = struct {
         switch (rd.stage) {
             .idle => {},
             .done => if (cx.now - rd.finished < s.reuse) {
-                if (!rd.ok) return null;
-                const name = cx.names.nameAt(rd.chosen);
-                for (wanted) |w| if (formats.matches(w, name)) return .{ .mime = w, .data = try gpa.dupe(u8, rd.bytes.items) };
+                if (rd.ok) {
+                    const name = cx.names.nameAt(rd.chosen);
+                    for (wanted) |w| if (formats.matches(w, name)) return .{ .mime = w, .data = try gpa.dupe(u8, rd.bytes.items) };
+                }
+                // What the owner offered answers the rest, as a Wayland
+                // offer's types: none of them, null at once; the type
+                // this read failed on, null; another, read.
+                // ponytail: one read's data kept; an app pasting two
+                // offered types each frame reads them in turn.
+                const list = rd.offered[0 .. rd.offered_len orelse {
+                    if (!rd.ok) return null;
+                    try s.start(cx, wanted);
+                    return null;
+                }];
+                switch (s.best(cx, list, wanted)) {
+                    .none => return null,
+                    .unknown => {},
+                    .atom => |a| if (a == rd.target and !rd.ok) return null,
+                }
             },
             // One read at a time.
             else => return null,
@@ -443,27 +497,44 @@ pub const Selection = struct {
         return null;
     }
 
-    /// Asks the owner for TARGETS, the wanted types' atoms first.
+    /// Asks the owner for TARGETS, the wanted types' atoms first. When
+    /// the out buffer can't take a request now, nothing more: the next
+    /// paste tries again.
     fn start(s: *Selection, cx: Ctx, wanted: []const []const u8) Connection.Error!void {
         const rd = &s.read;
         rd.bytes.deinit(s.gpa);
         rd.* = .{};
         var text = false;
+        var want_len: usize = 0;
         for (wanted) |name| {
-            if (rd.want_len == max_wanted) break;
-            const i = try cx.names.intern(cx.conn, name) orelse continue;
-            rd.want[rd.want_len] = @intCast(i);
-            rd.want_len += 1;
+            if (want_len == max_wanted) break;
+            const i = try internNow(cx, name) orelse continue;
+            if (i == none) return;
+            rd.want[want_len] = @intCast(i);
+            want_len += 1;
             text = text or formats.isText(name);
         }
-        if (rd.want_len == 0) return;
+        if (want_len == 0) return;
         if (text) for (formats.text_types) |t| {
-            _ = try cx.names.intern(cx.conn, t);
+            if (try internNow(cx, t) == none) return;
         };
         var b24: [24]u8 = undefined;
-        rd.seq = try cx.conn.send(convert(&b24, cx.window, s.atom, cx.atoms.targets, s.property, cx.time), &.{});
+        rd.seq = try put(cx, convert(&b24, cx.window, s.atom, cx.atoms.targets, s.property, cx.time)) orelse return;
+        rd.want_len = want_len;
         rd.stage = .targets;
         rd.deadline = cx.now + s.read_timeout;
+    }
+
+    /// `internNow`'s answer when the out buffer can't take it now.
+    const none = std.math.maxInt(usize);
+
+    /// `Names.intern`, `none` when the out buffer can't take it now (or
+    /// has no memory for it).
+    fn internNow(cx: Ctx, name: []const u8) Connection.Error!?usize {
+        return cx.names.intern(cx.conn, name) catch |e| switch (e) {
+            error.Stalled, error.OutOfMemory => none,
+            else => e,
+        };
     }
 
     /// Whether a finished read waits for its `paste` event (queued once).
@@ -547,12 +618,31 @@ pub const Selection = struct {
         const rd = &s.read;
         for (rd.want[0..rd.want_len]) |i| {
             if (formats.isText(cx.names.nameAt(i))) {
-                const order = [_]u32{ cx.names.atomOf("UTF8_STRING"), cx.names.atomOf(formats.text), cx.names.atomOf("text/plain") };
+                const order = [_]u32{ cx.atoms.utf8_string, cx.names.atomOf(formats.text), cx.names.atomOf("text/plain") };
                 for (order) |a| if (has(offered, a)) return .{ .target = a, .chosen = i, .latin1 = false };
                 if (has(offered, p.string)) return .{ .target = p.string, .chosen = i, .latin1 = true };
             } else if (has(offered, cx.names.atomAt(i))) return .{ .target = cx.names.atomAt(i), .chosen = i, .latin1 = false };
         }
         return null;
+    }
+
+    /// The target `pick` would ask of `offered` (atoms) for `wanted`:
+    /// none, or unknown while a wanted name has no atom yet.
+    fn best(s: *const Selection, cx: Ctx, offered: []const u32, wanted: []const []const u8) union(enum) { none, unknown, atom: u32 } {
+        _ = s;
+        const bytes = std.mem.sliceAsBytes(offered);
+        for (wanted) |name| {
+            if (formats.isText(name)) {
+                const order = [_]u32{ cx.atoms.utf8_string, cx.names.atomOf(formats.text), cx.names.atomOf("text/plain"), p.string };
+                for (order) |a| if (has(bytes, a)) return .{ .atom = a };
+                for (order) |a| if (a == 0) return .unknown;
+            } else {
+                const a = cx.names.atomOf(name);
+                if (a == 0) return .unknown;
+                if (has(bytes, a)) return .{ .atom = a };
+            }
+        }
+        return .none;
     }
 
     fn has(offered: []const u8, a: u32) bool {
@@ -592,7 +682,10 @@ pub const Selection = struct {
                     s.finish(cx, false);
                     return true;
                 }
-                const got = s.pick(cx, v.value[0 .. @as(usize, @min(v.value.len / 4, max_targets)) * 4]) orelse {
+                const offered = v.value[0 .. @as(usize, @min(v.value.len / 4, max_targets)) * 4];
+                for (rd.offered[0 .. offered.len / 4], 0..) |*a, i| a.* = std.mem.readInt(u32, offered[4 * i ..][0..4], .little);
+                rd.offered_len = offered.len / 4;
+                const got = s.pick(cx, offered) orelse {
                     s.finish(cx, false);
                     return true;
                 };
@@ -665,6 +758,12 @@ pub const Selection = struct {
     /// The read cut short: what came is pasted (logged).
     fn cut(s: *Selection, cx: Ctx, why: []const u8) void {
         log.warn("{t}: pasting what came of the owner's data ({s})", .{ s.which, why });
+        // An INCR owner left mid-way may append to our property still:
+        // the next read goes into the other.
+        switch (s.read.stage) {
+            .incr, .incr_get => s.property = if (s.property == s.properties[0]) s.properties[1] else s.properties[0],
+            else => {},
+        }
         s.finish(cx, s.read.bytes.items.len > 0);
     }
 
@@ -693,7 +792,9 @@ pub const Selection = struct {
     /// INCR read, a requestor's deleted in an INCR answer. False when it
     /// isn't one of ours.
     pub fn propertyChanged(s: *Selection, cx: Ctx, window: u32, property: u32, state: u8) Connection.Error!bool {
-        if (window == cx.window and property == s.property) {
+        if (window == cx.window and (property == s.properties[0] or property == s.properties[1])) {
+            // The other one's: an old INCR owner's, nothing to read.
+            if (property != s.property) return true;
             // While a GetProperty is on its way a new value is stray: it
             // reads what's there.
             if (state == new_value and s.read.stage == .incr) {
@@ -725,6 +826,9 @@ pub const Selection = struct {
         // its properties and, for INCR, set then clear its event mask,
         // which is ours: any client could deafen us so. Dropped unanswered.
         if (r.requestor == cx.window or r.requestor == cx.root) return;
+        // A new request for a property an answer still goes to: that
+        // answer is over (the requestor asked again).
+        for (&s.transfers) |*t| if (t.requestor == r.requestor and t.property == prop) try s.endTransfer(cx, t, true);
         const it = s.items orelse return s.refuse(cx, r);
         if (r.owner != cx.window or !s.owned or (r.time != 0 and r.time < s.owned_at)) return s.refuse(cx, r);
         const a = cx.atoms;
@@ -850,6 +954,7 @@ pub const Selection = struct {
         t.* = .{};
         if (!restore) return;
         for (s.transfers) |o| if (o.requestor == window) return;
+        for (cx.answers) |list| if (list) |l| for (l) |o| if (o.requestor == window) return;
         var b16: [16]u8 = undefined;
         _ = try put(cx, eventMask(&b16, window, 0));
     }
@@ -1398,8 +1503,8 @@ test "x11 clipboard: SelectionClear from the server at or after our time drops t
 /// The owner's (the test's) answer: `data` into the window's property
 /// and a SelectionNotify sent (test-only).
 fn offer(f: *Fake, w: *const Window, target: u32, @"type": u32, format: u8, data: []const u8) void {
-    f.setProperty(w.window, w.atoms.zui_clipboard, @"type", format, data, false);
-    f.send(&test_server.selectionNotify(70, w.window, w.atoms.clipboard, target, w.atoms.zui_clipboard, true));
+    f.setProperty(w.window, w.clipboard.property, @"type", format, data, false);
+    f.send(&test_server.selectionNotify(70, w.window, w.atoms.clipboard, target, w.clipboard.property, true));
 }
 
 /// TARGETS as an owner sends them (test-only).
@@ -1861,4 +1966,246 @@ test "x11 clipboard: closed mid-INCR: our mask on the requestor put back, everyt
     try f.waitCount(4, null, 1); // DestroyWindow
     try testing.expectEqual(2, countOn(f, 2, other));
     try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+/// Stops the fake reading and fills the socket until requests wait in
+/// the out buffer (test-only): the out buffer's room is the test's to
+/// set from `queued()`.
+fn fill(f: *Fake, w: *Window) !void {
+    f.pause(true);
+    var buf: [16 << 10]u8 = undefined;
+    const size = @min(buf.len, @as(usize, w.conn.setup.maximum_request_length) * 4);
+    var r = wire.Writer.begin(&buf, 127, 0); // NoOperation
+    r.skip(size - 4);
+    const noop = try r.finish(w.conn.setup.maximum_request_length);
+    // The fake may be in one last read as it pauses: filled until the
+    // socket stays full.
+    while (true) {
+        while (w.conn.queued() == 0) _ = try w.conn.send(noop, &.{});
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+        try w.conn.flush();
+        if (w.conn.queued() > 0) return;
+    }
+}
+
+/// Lets the fake read again, the out buffer's room back (test-only).
+fn drain(f: *Fake, w: *Window) !void {
+    w.conn.out_limit = Connection.default_out_limit;
+    f.pause(false);
+    for (0..50) |_| {
+        _ = try w.wait(5);
+        if (!w.conn.wantsWrite()) break;
+    }
+    try turns(f, w, 2);
+}
+
+/// Reads INCR chunks of `prop` on `other` until the zero-length end
+/// (test-only).
+fn readIncr(f: *Fake, w: *Window, prop: u32, out: *std.ArrayList(u8)) !void {
+    var buf: [8192]u8 = undefined;
+    while (true) {
+        f.deleteProperty(other, prop, true);
+        try turns(f, w, 2);
+        const c = f.property(other, prop, &buf) orelse return error.TestUnexpectedResult;
+        if (c.len == 0) return;
+        try out.appendSlice(testing.allocator, c.data);
+    }
+}
+
+test "x11 clipboard: INCR answers to one requestor from both selections: our mask on it stays until both are done" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    _ = try w.setPrimary(pattern(&big));
+    try turns(f, &w, 3);
+    const utf8_string = f.atom("UTF8_STRING");
+    f.send(&ask_(&w, utf8_string, 0x500, 60));
+    f.send(&test_server.selectionRequest(60, w.window, other, p.primary, utf8_string, 0x501));
+    try turns(f, &w, 2);
+    const sets = countOn(f, 2, other);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    try readIncr(f, &w, 0x500, &got);
+    try testing.expectEqualSlices(u8, &big, got.items);
+    // The clipboard's done; the primary's still going: the mask stays.
+    try testing.expectEqual(sets, countOn(f, 2, other));
+    got.clearRetainingCapacity();
+    try readIncr(f, &w, 0x501, &got);
+    try testing.expectEqualSlices(u8, &big, got.items);
+    try testing.expectEqual(sets + 1, countOn(f, 2, other));
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11 clipboard: a second INCR request for the same requestor and property ends the first; one answer, whole" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    try turns(f, &w, 3);
+    const utf8_string = f.atom("UTF8_STRING");
+    f.send(&ask_(&w, utf8_string, 0x500, 60));
+    try turns(f, &w, 2);
+    f.deleteProperty(other, 0x500, true); // a chunk of the first sent
+    try turns(f, &w, 2);
+    f.send(&ask_(&w, utf8_string, 0x500, 61));
+    try turns(f, &w, 2);
+    var n: usize = 0;
+    for (w.clipboard.transfers) |t| n += @intFromBool(t.requestor == other);
+    try testing.expectEqual(1, n);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    try readIncr(f, &w, 0x500, &got);
+    try testing.expectEqualSlices(u8, &big, got.items);
+    for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11 clipboard: a type the last TARGETS lacked is null at once; a type it had but wasn't read starts a read" {
+    const f = try Fake.start(.{ .offer = "text only" });
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    w.clipboard.reuse = reuse_ms;
+    const gpa = testing.allocator;
+    // One frame: an image, then text.
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{"image/png"}));
+    try testing.expectEqual(null, try w.readClipboard(gpa));
+    try turns(f, &w, 6);
+    try testing.expect(pastes(&w) >= 1);
+    // The next frame: the image null without asking; the text read.
+    const asked = f.count(24, null);
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{"image/png"}));
+    try turns(f, &w, 1);
+    try testing.expectEqual(asked, f.count(24, null));
+    var text = try w.readClipboard(gpa);
+    if (text == null) {
+        try turns(f, &w, 6);
+        try testing.expectEqual(1, pastes(&w));
+        text = try w.readClipboard(gpa);
+    }
+    defer if (text) |t| gpa.free(t);
+    try testing.expectEqualStrings("text only", text orelse "(none)");
+    // The image still null at once.
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{"image/png"}));
+}
+
+test "x11 clipboard: a copy the out buffer can't take whole is refused before anything is sent; the last copy kept" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    try testing.expect(try w.setClipboard("first"));
+    try turns(f, &w, 3);
+    const owners = f.count(22, null);
+    try fill(f, &w);
+    const gpa = testing.allocator;
+    // Room for SetSelectionOwner, not GetSelectionOwner.
+    w.input_time = 60;
+    w.conn.out_limit = w.conn.queued() + 16;
+    const sent = w.conn.sent;
+    try testing.expectError(error.Stalled, w.setClipboard("second"));
+    try testing.expectEqual(sent, w.conn.sent);
+    // Room for those two, not a new type's InternAtom.
+    w.conn.out_limit = w.conn.queued() + 24;
+    try testing.expectError(error.Stalled, w.setClipboardData(&.{.{ .mime = "text/x-new", .data = "third" }}));
+    try testing.expectEqual(sent, w.conn.sent);
+    try testing.expect(w.clipboard.owned);
+    try testing.expectEqual(50, w.clipboard.owned_at);
+    const kept = (try w.readClipboard(gpa)).?;
+    defer gpa.free(kept);
+    try testing.expectEqualStrings("first", kept);
+    try drain(f, &w);
+    try testing.expectEqual(owners, f.count(22, null));
+}
+
+test "x11 clipboard: a paste the out buffer can't take now is null, no error; it goes once there's room" {
+    const f = try Fake.start(.{ .offer = "later" });
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    try fill(f, &w);
+    w.conn.out_limit = w.conn.queued() + 4;
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    // Room for one type's InternAtom and a ConvertSelection, not the
+    // next type's: no read of a part of what's wanted.
+    w.conn.out_limit = w.conn.queued() + 12 + 24;
+    try testing.expectEqual(null, try w.readClipboardData(testing.allocator, &.{ "a/b", "image/x-a-much-longer-name" }));
+    try drain(f, &w);
+    try testing.expectEqual(0, f.count(24, null));
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    try turns(f, &w, 6);
+    try testing.expectEqual(1, pastes(&w));
+    try testing.expect(f.count(24, null) >= 1);
+}
+
+test "x11 clipboard: after an INCR read cut short the next reads into another property; the old owner's late chunk never reaches it" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    w.clipboard.read_timeout = 20;
+    const utf8_string = f.atom("UTF8_STRING");
+    try startText(f, &w, 1, .{utf8_string});
+    offer(f, &w, utf8_string, w.atoms.incr, 32, std.mem.asBytes(&@as(u32, 100)));
+    try turns(f, &w, 3);
+    const old = w.clipboard.property;
+    std.Io.sleep(testing.io, .fromMilliseconds(30), .awake) catch {};
+    try turns(f, &w, 2);
+    try testing.expectEqual(1, pastes(&w));
+    w.clipboard.read_timeout = 10_000;
+    try startText(f, &w, 1, .{utf8_string});
+    const now = w.clipboard.property;
+    try testing.expect(now != old);
+    try testing.expectEqual(now, f.nth(24, null, -1).?.card32(16));
+    // The new owner's INCR, and the old one's next chunk where it wrote:
+    // nothing read for that.
+    offer(f, &w, utf8_string, w.atoms.incr, 32, std.mem.asBytes(&@as(u32, 5)));
+    try turns(f, &w, 3);
+    const gets = f.count(20, null);
+    f.appendProperty(w.window, old, utf8_string, 8, "stale", true);
+    try turns(f, &w, 2);
+    try testing.expectEqual(gets, f.count(20, null));
+    f.appendProperty(w.window, now, utf8_string, 8, "fresh", true);
+    try turns(f, &w, 3);
+    f.setProperty(w.window, now, utf8_string, 8, "", true);
+    try turns(f, &w, 3);
+    try testing.expectEqual(1, pastes(&w));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("fresh", try pastedText(&w, &buf));
+}
+
+test "x11 clipboard: the last TARGETS: a text name the window doesn't know yet is read; the type a read failed on null at once" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    w.clipboard.reuse = reuse_ms;
+    const gpa = testing.allocator;
+    const tp = f.intern("text/plain");
+    // An image wanted; the owner offers text/plain alone.
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{"image/png"}));
+    try turns(f, &w, 2);
+    offer(f, &w, w.atoms.targets, p.atom, 32, &targetsOf(1, .{tp}));
+    try turns(f, &w, 3);
+    try testing.expectEqual(1, pastes(&w));
+    // Text: text/plain has no atom here yet; read.
+    try startText(f, &w, 1, .{tp});
+    try testing.expectEqual(tp, f.nth(24, null, -1).?.card32(12));
+    // Refused by the owner: text null at once, not asked again.
+    f.send(&test_server.selectionNotify(70, w.window, w.atoms.clipboard, tp, 0, true));
+    try turns(f, &w, 2);
+    try testing.expectEqual(1, pastes(&w));
+    const asked = f.count(24, null);
+    try testing.expectEqual(null, try w.readClipboard(gpa));
+    try turns(f, &w, 2);
+    try testing.expectEqual(asked, f.count(24, null));
 }

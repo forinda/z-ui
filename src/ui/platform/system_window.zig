@@ -446,6 +446,8 @@ test "x11: Ui.run copies to CLIPBOARD and answers a paster, then pastes another 
     try testing.expect(app.pasted);
     var buf: [32]u8 = undefined;
     try testing.expectEqualStrings("from zui", f.property(0x777, 0x500, &buf).?.data);
+    // Frames built twice (input) start one read: TARGETS, UTF8_STRING.
+    try testing.expectEqual(2, f.count(24, null));
 }
 
 test "x11: Ui.run with the app's title bar: the window manager's frame gone, a drag on the bar a move the window manager does" {

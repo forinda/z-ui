@@ -11,7 +11,8 @@
 //! _NET_ACTIVE_WINDOW), Motif's _MOTIF_WM_HINTS and GTK's
 //! _GTK_SHOW_WINDOW_MENU; #792: ICCCM § 2's selections (CLIPBOARD,
 //! TARGETS, TIMESTAMP, INCR, TEXT) and the properties pastes are read
-//! through (ZUI_CLIPBOARD, ZUI_PRIMARY). The predefined atoms
+//! through (ZUI_CLIPBOARD, ZUI_PRIMARY, and _2 of each after an INCR
+//! read cut short). The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -73,6 +74,9 @@ pub const Atoms = struct {
     text: u32,
     zui_clipboard: u32,
     zui_primary: u32,
+    // After an INCR read cut short, the next goes into these.
+    zui_clipboard_2: u32,
+    zui_primary_2: u32,
 };
 
 /// Each field's atom name.

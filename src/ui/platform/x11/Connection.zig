@@ -350,7 +350,9 @@ pub fn flush(c: *Connection) Error!void {
 }
 
 /// Room for `n` more bytes in the out buffer.
-fn reserve(c: *Connection, n: usize) Error!void {
+/// Room in the out buffer's memory for `n` more bytes, so the sends
+/// that fill them (each `fits`) can't fail for memory.
+pub fn reserve(c: *Connection, n: usize) Error!void {
     if (c.out_len + n <= c.out.len) return;
     if (c.out_sent > 0) {
         std.mem.copyForwards(u8, c.out[0 .. c.out_len - c.out_sent], c.out[c.out_sent..c.out_len]);

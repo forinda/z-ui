@@ -529,6 +529,27 @@ pub const Fake = struct {
         return 0;
     }
 
+    /// `name`'s atom, interned as another client would (before the
+    /// window asks).
+    pub fn intern(f: *Fake, name: []const u8) u32 {
+        f.acquire();
+        defer f.release();
+        return f.internLocked(name);
+    }
+
+    fn internLocked(f: *Fake, name: []const u8) u32 {
+        const i = for (0..f.atoms) |k| {
+            if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], name)) break k;
+        } else blk: {
+            const k = f.atoms;
+            f.atoms += 1;
+            @memcpy(f.atom_names[k][0..name.len], name);
+            f.atom_lens[k] = @intCast(name.len);
+            break :blk k;
+        };
+        return @intCast(0x100 + i);
+    }
+
     fn run(f: *Fake) void {
         f.serve() catch {};
     }
@@ -635,16 +656,8 @@ pub const Fake = struct {
                 if (f.opts.hang_up_at_intern) return f.hangUp();
                 const n = std.mem.readInt(u16, req[4..6], .little);
                 const name = req[8..][0..n];
-                const i = for (0..f.atoms) |k| {
-                    if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], name)) break k;
-                } else blk: {
-                    const k = f.atoms;
-                    f.atoms += 1;
-                    @memcpy(f.atom_names[k][0..n], name);
-                    f.atom_lens[k] = n;
-                    break :blk k;
-                };
-                std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else @intCast(0x100 + i), .little);
+                const a = f.internLocked(name);
+                std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else a, .little);
                 f.write(&out);
             },
             2, 18, 19, 20, 25 => {

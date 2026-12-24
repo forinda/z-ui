@@ -406,8 +406,8 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     const deadline = Connection.now() + Connection.setup_timeout_ms;
     const exts = try w.conn.queryExtensions(&.{ "MIT-SHM", "XKEYBOARD", "XInputExtension", "RENDER", "RANDR" }, deadline);
     w.atoms = try atom_names.intern(&w.conn, deadline);
-    w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, w.atoms.zui_clipboard);
-    w.primary = .init(gpa, .primary, p.primary, w.atoms.zui_primary);
+    w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, .{ w.atoms.zui_clipboard, w.atoms.zui_clipboard_2 });
+    w.primary = .init(gpa, .primary, p.primary, .{ w.atoms.zui_primary, w.atoms.zui_primary_2 });
     w.shm = try present_.Shm.query(&w.conn, exts[0], deadline);
     try w.versions(exts[1..5].*, deadline);
     // The window manager, what it supports and the resources: asked at
@@ -888,7 +888,7 @@ fn copyText(s: *selection.Selection, cx: selection.Ctx, text: []const u8) Error!
 
 /// What the selections' calls need of the window.
 fn selCtx(w: *Window) selection.Ctx {
-    return .{ .conn = &w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now() };
+    return .{ .conn = &w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers } };
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none,
