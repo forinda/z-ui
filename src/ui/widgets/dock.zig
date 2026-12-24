@@ -172,9 +172,11 @@ fn partOf(e: ?Edge) usize {
 
 /// What a dock keeps across frames.
 const State = struct {
-    /// Each part's rect last frame (pixels: the center, then each area),
-    /// to tell which the focus is in.
-    last: [4]Rect = @splat(zero),
+    /// Where each part's (the center, then each area) input regions started and ended last frame
+    /// (`DockView.from`, `to`): which part a widget was in, so one built
+    /// outside the dock over an area's place is none of its.
+    last_from: [4]usize = @splat(0),
+    last_to: [4]usize = @splat(0),
     /// Where the focus was when `Dock.focus` took it into an area.
     back: Id = .none,
     /// The part to hand the focus to as it's built.
@@ -359,16 +361,10 @@ fn partAt(st: *const State, f: *const Ui.Frame, w: Id) ?usize {
     if (w == .none) return null;
     if (w == st.popup_focus) return st.popup_part;
     const in = f.input orelse return null;
-    for (in.regions.items) |reg| if (reg.id == w) {
-        const cx = reg.rect.x + reg.rect.w / 2;
-        const cy = reg.rect.y + reg.rect.h / 2;
-        var k: usize = 4;
-        while (k > 0) {
-            k -= 1;
-            const r = st.last[k];
-            if (cx >= r.x and cx < r.x + r.w and cy >= r.y and cy < r.y + r.h) return k;
-        }
-        return null;
+    // Popups' regions come after the base's (`Frame.end`): only the
+    // base's indexes are the ones the parts were built at.
+    for (in.regions.items, 0..) |reg, i| if (reg.id == w) {
+        for (0..4) |k| if (i >= st.last_from[k] and i < st.last_to[k]) return k;
     };
     return null;
 }
@@ -539,8 +535,8 @@ fn endDock(f: *Ui.Frame, v: *DockView) !void {
             break e;
         }
     } else null;
-    st.last[0] = v.center;
-    for (std.enums.values(Edge)) |e| st.last[partOf(e)] = v.rects.get(e) orelse zero;
+    st.last_from = v.from;
+    st.last_to = v.to;
     for (std.enums.values(Edge)) |e| if (v.rects.get(e) == null) {
         st.had[partOf(e)] = .none;
     };
@@ -1674,7 +1670,7 @@ test "review of #949: Ctrl+PageDown from a strip action's dropdown hands the foc
     try testing.expectEqualStrings("problems", s.focused());
 }
 
-test "review of #949: a widget built after the dock over an area's place keeps the focus" {
+test "review of #949: a widget built after the dock over an area's place keeps the focus, held by no area" {
     var s: Scene = undefined;
     try s.init();
     defer s.deinit();
@@ -1685,6 +1681,10 @@ test "review of #949: a widget built after the dock over an area's place keeps t
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("Toolbar", s.focused());
+    // Not the dock's: no area holds it, as `beginDock` leaves it too
+    // (review of #949, second round).
+    try testing.expectEqual(null, s.held);
+    try testing.expectEqual(null, s.d.holding);
 }
 
 test "review of #949: Dock.show of a panel limited to other edges shows it on its first; one restored there shown keeps showing" {

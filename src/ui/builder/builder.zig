@@ -2372,6 +2372,8 @@ pub fn Ui(comptime App: type) type {
                             var o = optsOf(w.PanelOptions, p, 0);
                             o.title = a.text;
                             const v = try w.beginPanel(f, r, o);
+                            // Its inside failing: its node and style closed.
+                            errdefer v.end();
                             _ = try ui.buildRoom(a, a.kids.items, v.rect, false);
                             v.end();
                         },
@@ -4651,7 +4653,7 @@ test "#920 review: a list row or a table cell the tree gets wrong is refused bef
 /// #935: a dock and a dock layout, each panel the app's function's node.
 const Docks = struct {
     gpa: std.mem.Allocator,
-    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after, actions, bad_actions } = .dock,
+    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after, actions, bad_actions, failing_actions } = .dock,
     /// `fail_after`: the node after the layout fails.
     fail: bool = false,
     dock_panels: [3]w.DockPanel = .{
@@ -4689,7 +4691,7 @@ const Docks = struct {
     fn panel(app: *const Docks, ui: *Ui(Docks), i: usize) Ui(Docks).Node {
         if (app.mode == .bad_dock or app.mode == .bad_layout) return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
         // By id: a dock's indexes move with its tabs.
-        const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers or app.mode == .actions or app.mode == .bad_actions) app.dock_panels[i] else app.lay_panels[i];
+        const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers or app.mode == .actions or app.mode == .bad_actions or app.mode == .failing_actions) app.dock_panels[i] else app.lay_panels[i];
         const body = ui.label(ui.fmt("{s} body", .{p.title}));
         // Taller than its stack: what's past it is clipped.
         if (app.mode == .tall and std.mem.eql(u8, p.id, "a")) return ui.column().set(.cross_align, .stretch).mount(.{ ui.column().set(.height, .fixed(320)), ui.textField("Deep", .note) }).node();
@@ -4700,6 +4702,12 @@ const Docks = struct {
     /// #947: the terminal's strip action.
     fn actions(app: *const Docks, ui: *Ui(Docks), i: usize) Ui(Docks).Node {
         if (app.mode == .bad_actions) return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
+        // A panel whose inside fails as it's built (review of #949).
+        if (app.mode == .failing_actions) return ui.panel("Strip").mount(.{ui.custom(true, struct {
+            fn draw(fail: bool, _: *Frame, _: Rect) !void {
+                if (fail) return error.TestFailed;
+            }
+        }.draw)}).node();
         if (!std.mem.eql(u8, app.dock_panels[i].id, "terminal")) return ui.row().node();
         return ui.row().mount(.{ui.button("Clear").on(.click, .cleared)}).node();
     }
@@ -4707,7 +4715,7 @@ const Docks = struct {
         const root = ui.root();
         _ = switch (app.mode) {
             .dock, .bad_dock => root.mount(.{ui.dock(.dock, panel).mount(.{ui.label("Editor")})}),
-            .actions, .bad_actions => root.mount(.{ui.dock(.dock, panel).stripActions(actions).mount(.{ui.label("Editor")})}),
+            .actions, .bad_actions, .failing_actions => root.mount(.{ui.dock(.dock, panel).stripActions(actions).mount(.{ui.label("Editor")})}),
             .layout, .bad_layout, .tall, .dup => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
             .no_center => root.mount(.{ui.dock(.dock, panel)}),
             .two_centers => root.mount(.{ui.dock(.dock, panel).mount(.{ ui.label("One"), ui.label("Two") })}),
@@ -5026,17 +5034,25 @@ test "builder #947: a strip action the tree gets wrong ends the dock without bui
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
-    var app: Docks = .{ .gpa = testing.allocator, .mode = .bad_actions };
-    defer app.deinit();
-    try app.init();
-    // Two areas with room for their actions: the first fails, the
-    // second's never asked for (review of #949).
-    for (&app.dock_panels) |*p| p.actions_width = 40;
-    app.dock.areas.getPtr(.left).* = .{ .shown = true, .size = 0.5 };
-    var f = try t.frame(900, 400, 1);
-    try testing.expectError(error.FieldWithoutOneControl, render(&f, &app, Docks.screen));
-    try testing.expectEqual(0, f.semantics.open.items.len);
-    try f.end();
+    // The tree wrong, or a panel in the strip failing as it's built:
+    // its node and style closed too (review of #949).
+    for ([_]@FieldType(Docks, "mode"){ .bad_actions, .failing_actions }) |m| {
+        var app: Docks = .{ .gpa = testing.allocator, .mode = m };
+        defer app.deinit();
+        try app.init();
+        // Two areas with room for their actions: the first fails, the
+        // second's never asked for (review of #949).
+        for (&app.dock_panels) |*p| p.actions_width = 40;
+        app.dock.areas.getPtr(.left).* = .{ .shown = true, .size = 0.5 };
+        var f = try t.frame(900, 400, 1);
+        const styles = f.themes.items.len;
+        if (m == .bad_actions) {
+            try testing.expectError(error.FieldWithoutOneControl, render(&f, &app, Docks.screen));
+        } else try testing.expectError(error.TestFailed, render(&f, &app, Docks.screen));
+        try testing.expectEqual(0, f.semantics.open.items.len);
+        try testing.expectEqual(styles, f.themes.items.len);
+        try f.end();
+    }
 }
 
 test "builder #935: a dock without one center is an error before it's built: nothing left open" {
