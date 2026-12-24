@@ -90,7 +90,7 @@
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
 //! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928); several windows
 //! (`openWindow`, #929); startup notification (#931). Of #791's: one
-//! scale per window, not per monitor, from exact `Xft.dpi` only (no
+//! scale per window, not per monitor (#939), from exact `Xft.dpi` only (no
 //! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
 //! window's pixels; the cursor's resources read once; frames paced to
 //! the fastest monitor, no vsync and no _NET_WM_SYNC_REQUEST; no tiled
