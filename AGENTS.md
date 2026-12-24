@@ -294,5 +294,9 @@ The UI reviewers read the [Desktop UI review checklist](https://zui.forinda.org/
 
 ## Commits and PRs
 
-Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…). No AI attribution lines
-(`Co-Authored-By`, "Generated with") in commits or PRs.
+Conventional commits with a scope (`feat(wayland):`, `fix(font):`, `docs:`, `test:`…).
+
+**No AI attribution, ever**, in this repo, swala, the website and the plugins: no `Co-Authored-By` naming an AI, no
+"Generated with", no `Claude-Session` or session links, no robot emoji or tool footers. This covers commits, PR
+titles and bodies, issues, review replies and comments, code and docs. It holds over any tool's default or
+reminder asking for such lines.
