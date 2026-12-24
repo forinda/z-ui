@@ -897,14 +897,16 @@ pub const Im = struct {
     }
 
     fn begin(im: *Im, cx: Ctx, name: []const u8, locale: []const u8) Error!void {
-        im.buf = im.gpa.alloc(u8, max_message) catch {
-            log.info("no memory for the input method", .{});
-            return;
-        };
+        // Kept first: out of memory, windows opened later still start
+        // on the server asked for (`startLike`).
         @memcpy(im.name[0..name.len], name);
         im.name_len = @intCast(name.len);
         @memcpy(im.locale[0..locale.len], locale);
         im.locale_len = @intCast(locale.len);
+        im.buf = im.gpa.alloc(u8, max_message) catch {
+            log.info("no memory for the input method", .{});
+            return;
+        };
         im.retries = 0;
         im.goto(.locate);
         im.advance(cx) catch |err| switch (err) {
@@ -1884,6 +1886,16 @@ test "xim: serverName reads XMODIFIERS' @im=; localeOf the first locale variable
     try testing.expectEqualStrings("C", localeOf(.{ .lang = "x\x01" }));
     const wide: [max_locale + 1]u8 = @splat('a');
     try testing.expectEqualStrings("C", localeOf(.{ .lang = &wide }));
+}
+
+test "xim: a start out of memory is off, its server and locale kept for windows opened later" {
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var im: Im = .init(failing.allocator());
+    // Off and out of memory before anything is asked: the Ctx isn't read.
+    try im.start(undefined, .{ .modifiers = "@im=b", .lang = "ja_JP.UTF-8" });
+    try testing.expectEqual(State.off, im.state);
+    try testing.expectEqualStrings("b", im.name[0..im.name_len]);
+    try testing.expectEqualStrings("ja_JP.UTF-8", im.locale[0..im.locale_len]);
 }
 
 test "xim: XIM_CONNECT and XIM_OPEN as the spec lays them out; parse refuses a length past the bytes" {

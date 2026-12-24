@@ -342,8 +342,10 @@ startup_owed: bool = false,
 remove_id: [ewmh.max_startup_id]u8 = undefined,
 remove_len: usize = 0,
 /// A key or button pressed on the window since its _NET_WM_USER_TIME
-/// was last set.
+/// was last set, and the latest one's time (#940 review: the window's
+/// own, not the connection's latest input).
 user_time_owed: bool = false,
+user_time: u32 = 0,
 /// The button press held: where a move, a resize or the window menu
 /// starts (null once released).
 press: ?Press = null,
@@ -476,10 +478,11 @@ orphaned: bool = false,
 /// The first window's own window withdrawn while others stay (`retire`).
 retired: bool = false,
 /// The first's: the window with the keyboard focus (FocusIn), the one
-/// whose menus hold the grabs, the one the latest paste was asked from.
+/// whose menus hold the grabs, and per selection (clipboard, primary)
+/// the windows waiting on its read (#940 review: each told).
 focus_on: ?*Window = null,
 grabber: ?*Window = null,
-paste_to: ?*Window = null,
+paste_to: [2][max_paste_to]?*Window = @splat(@splat(null)),
 /// WM_CLASS as `setAppId` set it, for the windows opened after.
 class: [2 * (app_id.max_len + 1)]u8 = undefined,
 class_len: usize = 0,
@@ -897,7 +900,7 @@ pub fn retire(w: *Window) void {
     w.withdraw_owed = true;
     w.withdraw() catch {}; // no room: `wait` sends it once there is
     if (w.focus_on == w) w.loseFocus();
-    if (w.paste_to == w) w.paste_to = null;
+    w.forgetPastes();
     w.activated = false;
     w.memory.free();
     w.memory_width = 0;
@@ -958,7 +961,8 @@ fn withdraw(w: *Window) Error!void {
 /// latest.
 pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
     if (w.gone or w.orphaned) return;
-    w.dialog_parent = if (parent) |pw| pw.window else 0;
+    // The first retired: for the root, as `retire` makes its dialogs.
+    w.dialog_parent = if (parent) |pw| (if (pw.retired) pw.root else pw.window) else 0;
     w.dialog_modal = modal and parent != null;
     w.dialog_owed = true;
     return w.sendDialog();
@@ -1626,6 +1630,12 @@ pub fn close(w: *Window) void {
 /// its.
 fn teardown(w: *Window) void {
     const top = w.firstWindow();
+    // Its requests go whatever the out buffer holds (#940 review): once,
+    // past the limit by at most `teardown_room`; left unsent, another
+    // window's would stay on the server for the connection's life.
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = @max(limit, w.conn.queued() + teardown_room);
+    defer w.conn.out_limit = limit;
     w.asks_owed = .empty;
     // Its questions on their way: answered for nobody.
     if (top != w) for (w.pending[0..w.pending_len]) |q| {
@@ -1642,8 +1652,38 @@ fn teardown(w: *Window) void {
     w.freePopupResources() catch {};
     if (!w.gone) w.destroy() catch {};
     if (top.focus_on == w) w.loseFocus();
-    if (top.paste_to == w) top.paste_to = null;
+    w.forgetPastes();
 }
+
+/// `w` waits on no paste (closed or retired).
+fn forgetPastes(w: *Window) void {
+    for (&w.firstWindow().paste_to) |*list| for (list) |*x| if (x.* == w) {
+        x.* = null;
+    };
+}
+
+/// The most windows told of one selection's read; past it the latest
+/// isn't (`announce`: the focused, else the first heard, when none is).
+const max_paste_to = 16;
+
+/// `w` waits on `which`'s read (0 the clipboard, 1 primary), when one
+/// goes on after its paste; a paste answered at once waits on nothing.
+fn awaitPaste(w: *Window, which: u1) void {
+    const top = w.firstWindow();
+    const s = if (which == 0) &top.clipboard else &top.primary;
+    if (w.retired or !s.reading()) return;
+    const list = &top.paste_to[which];
+    for (list) |x| if (x == w) return;
+    for (list) |*x| if (x.* == null) {
+        x.* = w;
+        return;
+    };
+}
+
+/// The most `teardown` sends: the input method's leaving, each popup's
+/// DestroyWindow, the ungrabs, the popups' GC and colormap, the segment,
+/// GC and window.
+const teardown_room = 1024 + max_popups * 8;
 
 /// The keyboard focus gone with a window that had it: keys held and
 /// repeating end, their events nobody's.
@@ -1805,15 +1845,10 @@ fn selCtx(w: *Window) selection.Ctx {
 /// `paste` event says it is in, then this returns it).
 pub fn readClipboard(self: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     if (self.orphaned) return null;
-    const w = self.pasteFrom();
-    return if (try w.clipboard.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
-}
-
-/// The first window, a paste's `paste` event to go to `w` (#929).
-fn pasteFrom(w: *Window) *Window {
-    const top = w.firstWindow();
-    top.paste_to = if (w.retired) null else w;
-    return top;
+    const w = self.firstWindow();
+    const d = try w.clipboard.paste(w.selCtx(), gpa, &.{formats.text});
+    self.awaitPaste(0);
+    return if (d) |x| x.data else null;
 }
 
 /// Puts the same thing on the clipboard in several formats (`items`:
@@ -1831,8 +1866,10 @@ pub fn setClipboardData(self: *Window, items: []const formats.Item) (Error || fo
 /// read gives null until that read is in.
 pub fn readClipboardData(self: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) Error!?formats.Data {
     if (self.orphaned) return null;
-    const w = self.pasteFrom();
-    return w.clipboard.paste(w.selCtx(), gpa, wanted);
+    const w = self.firstWindow();
+    const d = try w.clipboard.paste(w.selCtx(), gpa, wanted);
+    self.awaitPaste(0);
+    return d;
 }
 
 /// Makes `text` the primary selection (PRIMARY), as `setClipboard`.
@@ -1845,8 +1882,10 @@ pub fn setPrimary(self: *Window, text: []const u8) Error!bool {
 /// The primary selection's text, as `readClipboard`.
 pub fn readPrimary(self: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
     if (self.orphaned) return null;
-    const w = self.pasteFrom();
-    return if (try w.primary.paste(w.selCtx(), gpa, &.{formats.text})) |d| d.data else null;
+    const w = self.firstWindow();
+    const d = try w.primary.paste(w.selCtx(), gpa, &.{formats.text});
+    self.awaitPaste(1);
+    return if (d) |x| x.data else null;
 }
 
 /// The selections' deadlines and owed chunks, then a `paste` event for
@@ -1859,14 +1898,29 @@ fn tickSelections(w: *Window) Error!bool {
 }
 
 fn announce(w: *Window) bool {
-    const a = w.clipboard.announce();
-    const b = w.primary.announce();
-    // To the window the paste was asked from (#929), else the focused,
-    // else the first still heard (never a retired first's queue).
+    const done = [2]bool{ w.clipboard.announce(), w.primary.announce() };
+    if (!done[0] and !done[1]) return false;
+    // To each window waiting on a read finished (#929, #940 review),
+    // once; none: the focused, else the first still heard (never a
+    // retired first's queue).
+    var told = false;
     var it = w.each();
-    const to: ?*Window = w.paste_to orelse w.focus_on orelse it.next();
-    if (a or b) if (to) |t| t.push(.paste);
-    return a or b;
+    while (it.next()) |x| {
+        const asked = for (done, &w.paste_to) |d, *list| {
+            if (d and std.mem.indexOfScalar(?*Window, list, x) != null) break true;
+        } else false;
+        if (!asked) continue;
+        x.push(.paste);
+        told = true;
+    }
+    for (done, &w.paste_to) |d, *list| if (d) {
+        list.* = @splat(null);
+    };
+    if (!told) {
+        it = w.each();
+        if (w.focus_on orelse it.next()) |t| t.push(.paste);
+    }
+    return true;
 }
 
 /// Arms the wall-clock timer for `at` (ns since 1970), or disarms it.
@@ -2241,12 +2295,11 @@ fn startupRemove(w: *Window, id: []const u8) Error!void {
 /// window manager only.
 fn sendUserTime(w: *Window) Error!void {
     if (!w.user_time_owed) return;
-    const top = w.firstWindow();
-    if (!w.wm or w.gone or top.input_time == 0) {
+    if (!w.wm or w.gone or w.user_time == 0) {
         w.user_time_owed = false;
         return;
     }
-    try w.changeProperty(w.atoms.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&top.input_time));
+    try w.changeProperty(w.atoms.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&w.user_time));
     w.user_time_owed = false;
 }
 
@@ -2481,12 +2534,20 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     }
     try owedOk(w.withdraw());
     try owedOk(w.sendStartup());
-    // #939: a place and questions put off for room.
+    // #939: a place and questions put off for room; so too a user time
+    // (#940 review: the server may send nothing to dispatch).
     it = w.each();
     while (it.next()) |x| if (!x.gone) {
         if (x.place_owed) try owedOk(x.askPlace());
         try owedOk(x.askOwed());
+        try owedOk(x.sendUserTime());
     };
+    // Retired, the first still asks the connection's questions (the
+    // keymap, devices, monitors, resources): its window's go with it.
+    if (w.retired) {
+        for ([_]Ask{ .net_state, .allowed, .origin, .place, .grab_pointer, .grab_keyboard }) |a| w.asks_owed.remove(a);
+        try owedOk(w.askOwed());
+    }
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     // Held keys repeat into the window with the keyboard.
@@ -2777,6 +2838,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (t.inputOffset(xid) == null or b[1] < 8) return;
             if (b[0] == 2) {
                 w.input_time = card32(b, 4);
+                t.user_time = w.input_time;
                 t.user_time_owed = true;
             }
             if (!try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
@@ -2952,6 +3014,7 @@ fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../k
         .button => |which| {
             if (pressed) {
                 w.firstWindow().input_time = at.time;
+                w.user_time = at.time;
                 w.user_time_owed = true;
                 w.press = at;
                 w.ungrab_enter = false;
@@ -9690,4 +9753,134 @@ test "x11: _NET_WM_USER_TIME follows key and button presses on the window that t
         try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")));
         try testing.expectEqual(null, propertyOn(f, o.window, f.atom("_NET_WM_USER_TIME")));
     }
+}
+
+test "x11: #940 review: a dialog of the first set after it retired is transient for the root" {
+    const f = try Fake.start(.{ .shm = false, .wm = true });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    w.retire();
+    try o.setDialog(&w, false);
+    try f.waitSeq(w.conn.sent);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    try testing.expectEqual(w.root, std.mem.readInt(u32, dataOf(propertyOn(f, o.window, p.wm_transient_for).?, &pb)[0..4], .little));
+}
+
+test "x11: #940 review: a second window closed with the out buffer full is still destroyed, its GC freed" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    const o = try w.openWindow("Two", 30, 20);
+    const xid = o.window;
+    const gc = o.gc;
+    try f.waitSeq(w.conn.sent);
+    w.conn.out_limit = w.conn.queued();
+    o.close();
+    for (0..5) |_| _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 4, null, xid)); // DestroyWindow
+    try testing.expectEqual(1, countOn(f, 60, null, gc)); // FreeGC
+}
+
+test "x11: #940 review: a paste is heard by every window that waits on its read; another selection's read in memory takes none of it" {
+    const f = try Fake.start(.{ .shm = false, .offer = "theirs" });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    try sendWait(f, &w, &focusEvent_(o, true, 3));
+    try sendWait(f, &w, &keyEvent_(o, true, tk.a, 0, 500));
+    try testing.expect(try o.setPrimary("ours"));
+    f.setOwner(w.atoms.clipboard, 0x888);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    // The primary selection in memory: answered at once, no read waited
+    // on; then the clipboard's read, on its way, waited on too.
+    const mine = (try o.readPrimary(testing.allocator)).?;
+    testing.allocator.free(mine);
+    try testing.expectEqual(null, try o.readClipboard(testing.allocator));
+    var evs: [16]Event = undefined;
+    var first = false;
+    var second = false;
+    for (0..200) |_| {
+        _ = try w.wait(10);
+        for (takeAll(&w, &evs)) |e| first = first or e == .paste;
+        for (takeAll(o, &evs)) |e| second = second or e == .paste;
+        if (first and second) break;
+    }
+    try testing.expect(first and second);
+    // A primary read the first alone waits on: the second (focused, its
+    // own primary read answered from memory before) hears none of it.
+    f.send(&test_server.selectionClear(700, w.window, p.primary));
+    f.setOwner(p.primary, 0x888);
+    try sendWait(f, &w, &keyEvent_(o, true, tk.e, 0, 800));
+    try testing.expectEqual(null, try w.readPrimary(testing.allocator));
+    first = false;
+    second = false;
+    for (0..200) |_| {
+        _ = try w.wait(10);
+        for (takeAll(&w, &evs)) |e| first = first or e == .paste;
+        for (takeAll(o, &evs)) |e| second = second or e == .paste;
+        if (first) break;
+    }
+    try testing.expect(first and !second);
+}
+
+test "x11: #940 review: presses on two windows in one read: each window's _NET_WM_USER_TIME its own press's; one the out buffer couldn't take sent once it can, with nothing more from the server" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    const ut = f.atom("_NET_WM_USER_TIME");
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    try o.present(try o.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    try sendWait(f, &w, &(keyEvent_(&w, true, tk.a, 0, 100) ++ keyEvent_(o, true, tk.q, 0, 200)));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(100, card32Property(f, w.window, ut));
+    try testing.expectEqual(200, card32Property(f, o.window, ut));
+    // No room: owed; room again, the next wait sends it.
+    const limit = w.conn.out_limit;
+    f.send(&keyEvent_(o, true, tk.e, 0, 300));
+    for (0..200) |_| {
+        if (w.conn.ready()) break;
+        _ = try w.conn.receive();
+    }
+    w.conn.out_limit = w.conn.queued();
+    try w.dispatch();
+    try testing.expect(o.user_time_owed);
+    w.conn.out_limit = limit;
+    _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(300, card32Property(f, o.window, ut));
+}
+
+test "x11: #940 review: retired, the first's connection-wide questions owed for room are still asked" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    w.retire();
+    try f.waitSeq(w.conn.sent);
+    const before = f.count(test_server.xkb_major, xkb.op.get_map);
+    w.asks_owed.insert(.map);
+    _ = try o.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(before + 1, f.count(test_server.xkb_major, xkb.op.get_map));
 }

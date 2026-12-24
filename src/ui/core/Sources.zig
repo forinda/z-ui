@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const files = @import("../platform/wayland/files.zig");
+const log = std.log.scoped(.core);
 
 const Sources = @This();
 
@@ -87,7 +88,8 @@ pub const SpawnOptions = struct {
     /// #931: the child's environment; null, the app's. Either way
     /// without `DESKTOP_STARTUP_ID`: a launcher's startup notification
     /// is the app's alone (the spec: a launchee unsets it), so a child
-    /// that opens a window never ends or takes it over.
+    /// that opens a window never ends or takes it over. Null where the
+    /// app's can't be read (no /proc, past 1 MiB): `SpawnFailed`.
     environ: ?*const std.process.Environ.Map = null,
 };
 
@@ -323,7 +325,7 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
     }
     try s.procs.ensureUnusedCapacity(s.gpa, 1);
     try s.watches.ensureUnusedCapacity(s.gpa, 2);
-    var own = try childEnviron(s.gpa, opts.environ);
+    var own = try childEnviron(s.gpa, opts.environ, "/proc/self/environ");
     defer if (own) |*m| m.deinit();
     const child = std.process.spawn(io, .{
         .argv = argv,
@@ -675,20 +677,29 @@ const startup_key = "DESKTOP_STARTUP_ID";
 /// The environment a child starts with (#931): `given` or the app's,
 /// without `startup_key`; null when that's `given` (or the app's) as it
 /// is. The app's is read from /proc/self/environ (what the process
-/// started with), past `max_environ_bytes` or unreadable taken as it is.
+/// started with); past `max_environ_bytes` or unreadable `SpawnFailed`,
+/// so a startup id never goes on unchecked.
 // ponytail: /proc holds the environment the process started with; a
 // libc app's setenv after that is lost for a child, only when the
 // launch had a startup id.
-fn childEnviron(gpa: std.mem.Allocator, given: ?*const std.process.Environ.Map) error{OutOfMemory}!?std.process.Environ.Map {
+fn childEnviron(gpa: std.mem.Allocator, given: ?*const std.process.Environ.Map, path: [:0]const u8) error{ OutOfMemory, SpawnFailed }!?std.process.Environ.Map {
     if (given) |g| {
         if (!g.contains(startup_key)) return null;
         var m = try g.clone(gpa);
         _ = m.swapRemove(startup_key);
         return m;
     }
-    const block = try files.read(gpa, "/proc/self/environ", max_environ_bytes + 1) orelse return null;
+    // Unread, it may hold a startup id: no child rather than one taking
+    // the launcher's notification over (pass `environ` then).
+    const block = try files.read(gpa, path, max_environ_bytes + 1) orelse {
+        log.info("spawn: the app's environment can't be read; pass SpawnOptions.environ", .{});
+        return error.SpawnFailed;
+    };
     defer gpa.free(block);
-    if (block.len > max_environ_bytes) return null; // cut: never a part of it
+    if (block.len > max_environ_bytes) {
+        log.info("spawn: the app's environment is past {d} bytes; pass SpawnOptions.environ", .{max_environ_bytes});
+        return error.SpawnFailed;
+    }
     return withoutStartupId(gpa, block);
 }
 
@@ -1043,6 +1054,24 @@ test "#931: a child's environment never holds DESKTOP_STARTUP_ID, the rest as gi
     try testing.expectEqualStrings("1", m.get("A").?);
     try testing.expectEqualStrings("2=3", m.get("B").?);
     try testing.expectEqual(null, try withoutStartupId(testing.allocator, "A=1\x00XDESKTOP_STARTUP_ID=x\x00DESKTOP_STARTUP_IDX=y\x00"));
+}
+
+test "#931: the app's environment unread (no /proc, past its bound): no spawn, never one with DESKTOP_STARTUP_ID unchecked; a given one still goes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectError(error.SpawnFailed, childEnviron(testing.allocator, null, "/nonexistent/zui/environ"));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const big = try testing.allocator.alloc(u8, max_environ_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "environ", .data = big });
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/environ", .{tmp.sub_path}, 0);
+    try testing.expectError(error.SpawnFailed, childEnviron(testing.allocator, null, path));
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("FOO", "bar");
+    try testing.expectEqual(null, try childEnviron(testing.allocator, &env, "/nonexistent/zui/environ"));
 }
 
 test "#633: an exit code and a signal; a write to a child that's gone is BrokenPipe, no SIGPIPE" {

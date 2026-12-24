@@ -88,6 +88,8 @@ pub const max_read = 64 << 20;
 pub const max_wanted = 16;
 /// The most (target, property) pairs a MULTIPLE request is read for.
 pub const max_pairs = 64;
+/// MULTIPLE requests kept while one's list is read; more refused.
+pub const max_multiple_queued = 4;
 /// How long `close` waits for a clipboard manager after its last
 /// request or chunk (ms), and at most in all: zui's own bounds (the
 /// spec names none), so a silent manager holds an exit a second.
@@ -452,6 +454,10 @@ pub const Selection = struct {
     /// A MULTIPLE request whose pairs' GetProperty is on its way (one at
     /// a time).
     multiple: ?struct { r: Request, seq: u64 } = null,
+    /// MULTIPLE requests come while one's list is read, answered after
+    /// it in turn.
+    multiple_queue: [max_multiple_queued]Request = undefined,
+    multiple_queued: usize = 0,
 
     /// A selection of atom `selection`, its pastes read into the
     /// window's `properties`, in turn.
@@ -619,6 +625,15 @@ pub const Selection = struct {
         };
     }
 
+    /// Whether a read goes on, or finished without its `paste` event yet.
+    pub fn reading(s: *const Selection) bool {
+        return switch (s.read.stage) {
+            .idle => false,
+            .done => !s.read.announced,
+            else => true,
+        };
+    }
+
     /// Whether a finished read waits for its `paste` event (queued once).
     pub fn announce(s: *Selection) bool {
         if (s.read.stage != .done or s.read.announced) return false;
@@ -639,14 +654,13 @@ pub const Selection = struct {
     /// False when it isn't this selection's to us.
     pub fn notify(s: *Selection, cx: Ctx, b: *const [32]u8) Connection.Error!bool {
         const n = parseNotify(b);
-        // The clipboard manager's answer to `save`: the server's None
-        // (no manager) at once; the owner's (§ 2.2: any client can send
-        // it) only once the manager asked for something, so another
-        // client can't end the wait before it began. None: it didn't
-        // take the copy.
+        // The clipboard manager's answer to `save`. None (the server's:
+        // no manager; the manager's: it refuses, asked anything or not)
+        // at once; a success (§ 2.2: any client can send it) only once
+        // the manager asked for something: it can't have saved what it
+        // never read, so another client can't fake one.
         if (s.which == .clipboard and n.requestor == cx.window and n.selection == cx.atoms.clipboard_manager) {
-            const servers = b[0] & 0x80 == 0;
-            if (n.target == cx.atoms.save_targets and s.saved == .waiting and (s.save_asked or (servers and n.property == 0))) {
+            if (n.target == cx.atoms.save_targets and s.saved == .waiting and (s.save_asked or n.property == 0)) {
                 s.saved = if (n.property == 0) .refused else .done;
                 if (n.property == 0) log.info("clipboard: no clipboard manager took the copy; it goes with the app", .{});
             }
@@ -761,6 +775,7 @@ pub const Selection = struct {
         if (s.multiple) |m| if (seq == m.seq) {
             s.multiple = null;
             try s.multiplePairs(cx, m.r, bytes);
+            try s.nextMultiple(cx);
             return true;
         };
         const rd = &s.read;
@@ -996,11 +1011,31 @@ pub const Selection = struct {
 
     /// MULTIPLE (§ 2.6.2): its (target, property) pairs read from the
     /// requestor's property, answered once they come (`multiplePairs`).
+    /// One read at a time: those come meanwhile queued, so answers keep
+    /// the order asked (§ 2.2).
+    // ponytail: past `max_multiple_queued` refused at once, ahead of the
+    // queued ones' answers (a requestor flooding us).
     fn startMultiple(s: *Selection, cx: Ctx, r: Request) Connection.Error!void {
-        if (r.property == 0 or s.multiple != null or !s.mayAnswer(cx, r)) return s.refuse(cx, r);
+        if (s.multiple != null) {
+            if (s.multiple_queued == max_multiple_queued) return s.refuse(cx, r);
+            s.multiple_queue[s.multiple_queued] = r;
+            s.multiple_queued += 1;
+            return;
+        }
+        if (r.property == 0 or !s.mayAnswer(cx, r)) return s.refuse(cx, r);
         var b24: [24]u8 = undefined;
         const seq = try put(cx, getPropertyAt(&b24, r.requestor, r.property, 0, 2 * max_pairs, false)) orelse return s.refuse(cx, r);
         s.multiple = .{ .r = r, .seq = seq };
+    }
+
+    /// The first MULTIPLE queued started, once the one before is done.
+    fn nextMultiple(s: *Selection, cx: Ctx) Connection.Error!void {
+        while (s.multiple == null and s.multiple_queued > 0) {
+            const r = s.multiple_queue[0];
+            std.mem.copyForwards(Request, s.multiple_queue[0 .. s.multiple_queued - 1], s.multiple_queue[1..s.multiple_queued]);
+            s.multiple_queued -= 1;
+            try s.startMultiple(cx, r);
+        }
     }
 
     /// The pairs of a MULTIPLE request (GetProperty's reply): each
@@ -1031,6 +1066,10 @@ pub const Selection = struct {
                 changed = true;
             }
         }
+        // ponytail: a pair is done once its ChangeProperty is queued; a
+        // BadAlloc for it (ICCCM § 2.5) isn't tied back to the pair, so
+        // the notify still names it (single conversions alike). The
+        // notify after a round trip (GetInputFocus) would catch it.
         // The list and the notify, or neither: refused, the INCR
         // answers its pairs began ended (nothing would read them).
         if (!cx.conn.fits(@as(usize, if (changed) 24 + 4 * pairs.len else 0) + 44)) return s.refuseMultiple(cx, r, pairs);
@@ -1209,6 +1248,7 @@ pub const Selection = struct {
         if (s.multiple) |m| if (seq == m.seq) {
             s.multiple = null;
             if (b.len < 2 or b[1] != BadWindow) try s.refuse(cx, m.r);
+            try s.nextMultiple(cx);
             return true;
         };
         if (b.len < 11 or b[1] != BadWindow) return false;
@@ -2681,7 +2721,7 @@ test "x11 clipboard: #932: MULTIPLE: each pair answered into its property, one n
     try testing.expect(hasAtom(atomsOf(f.property(other, 0x620, &buf).?.data, &list), w.atoms.multiple));
 }
 
-test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs, odd, past max_pairs, a second while one is read, the copy lost meanwhile; a nested MULTIPLE pair None; BadWindow quiet" {
+test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs, odd, past max_pairs, a second while one is read answered after it, past the queue refused, the copy lost meanwhile; a nested MULTIPLE pair None; BadWindow quiet" {
     const f = try Fake.start(.{});
     defer f.stop();
     var w = try openOn(f);
@@ -2690,7 +2730,7 @@ test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs,
     _ = try w.setClipboard("x");
     try turns(f, &w, 3);
     const utf8_string = f.atom("UTF8_STRING");
-    var ns: [4]Notify = undefined;
+    var ns: [max_multiple_queued + 2]Notify = undefined;
     var buf: [1024]u8 = undefined;
     // Property None.
     f.send(&ask_(&w, w.atoms.multiple, 0, 60));
@@ -2714,15 +2754,27 @@ test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs,
         try testing.expectEqual(0, notifies(f, l.who, &ns)[0].property);
         try testing.expectEqual(0, countOn(f, 18, l.who));
     }
-    // Two in one read: the second refused, the first answered; a pair
-    // naming MULTIPLE None.
+    // Two in one read: each answered in turn, the second once the
+    // first's list came (ICCCM § 2.2: answers in the order asked); a
+    // pair naming MULTIPLE None.
     f.setProperty(0x784, 0x700, w.atoms.atom_pair, 32, &targetsOf(4, .{ utf8_string, 0x701, w.atoms.multiple, 0x702 }), false);
     f.setProperty(0x785, 0x700, w.atoms.atom_pair, 32, &targetsOf(2, .{ utf8_string, 0x701 }), false);
     f.send(&(test_server.selectionRequest(60, w.window, 0x784, w.atoms.clipboard, w.atoms.multiple, 0x700) ++
         test_server.selectionRequest(60, w.window, 0x785, w.atoms.clipboard, w.atoms.multiple, 0x700)));
-    try turns(f, &w, 3);
+    try turns(f, &w, 4);
     try testing.expectEqual(0x700, notifies(f, 0x784, &ns)[0].property);
-    try testing.expectEqual(0, notifies(f, 0x785, &ns)[0].property);
+    try testing.expectEqual(0x700, notifies(f, 0x785, &ns)[0].property);
+    // The same requestor twice, then past the queue: those queued
+    // answered in order, one more refused at once.
+    f.setProperty(0x78a, 0x700, w.atoms.atom_pair, 32, &targetsOf(2, .{ utf8_string, 0x701 }), false);
+    var many_asks: [(max_multiple_queued + 2) * 32]u8 = undefined;
+    for (0..max_multiple_queued + 2) |k| many_asks[32 * k ..][0..32].* = test_server.selectionRequest(60, w.window, 0x78a, w.atoms.clipboard, w.atoms.multiple, 0x700);
+    f.send(&many_asks);
+    try turns(f, &w, 3 + 2 * max_multiple_queued);
+    const got = notifies(f, 0x78a, &ns);
+    try testing.expectEqual(max_multiple_queued + 2, got.len);
+    try testing.expectEqual(0, got[0].property); // past the queue: at once
+    for (got[1..]) |g| try testing.expectEqual(0x700, g.property);
     var list: [8]u32 = undefined;
     try testing.expectEqualSlices(u32, &.{ utf8_string, 0x701, w.atoms.multiple, 0 }, atomsOf(f.property(0x784, 0x700, &buf).?.data, &list));
     try testing.expectEqual(null, f.property(0x784, 0x702, &buf));
@@ -2736,14 +2788,19 @@ test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs,
     askMultiple(f, &w, 0x787, 0x700, &targetsOf(2, .{ utf8_string, 0x701 }), 60);
     try turns(f, &w, 3);
     try testing.expectEqual(0x700, notifies(f, 0x787, &ns)[0].property);
-    // Another error for its GetProperty (BadAtom): refused.
+    // Another error for its GetProperty (BadAtom): refused, the one
+    // queued behind it answered next.
     w.clipboard.multiple = .{ .r = parseRequest(&test_server.selectionRequest(60, w.window, 0x789, w.atoms.clipboard, w.atoms.multiple, 0x700)), .seq = 12345 };
+    f.setProperty(0x78b, 0x700, w.atoms.atom_pair, 32, &targetsOf(2, .{ utf8_string, 0x701 }), false);
+    w.clipboard.multiple_queue[0] = parseRequest(&test_server.selectionRequest(60, w.window, 0x78b, w.atoms.clipboard, w.atoms.multiple, 0x700));
+    w.clipboard.multiple_queued = 1;
     var bad_atom: [32]u8 = @splat(0);
     bad_atom[1] = 5;
     try testing.expect(try w.clipboard.failed(ctxOf(&w), 12345, &bad_atom));
-    try testing.expectEqual(null, w.clipboard.multiple);
-    try turns(f, &w, 2);
+    try testing.expectEqual(0, w.clipboard.multiple_queued);
+    try turns(f, &w, 3);
     try testing.expectEqual(0, notifies(f, 0x789, &ns)[0].property);
+    try testing.expectEqual(0x700, notifies(f, 0x78b, &ns)[0].property);
     // The copy lost while its list is read: refused.
     f.setProperty(0x788, 0x700, w.atoms.atom_pair, 32, &targetsOf(2, .{ utf8_string, 0x701 }), false);
     f.send(&(test_server.selectionRequest(60, w.window, 0x788, w.atoms.clipboard, w.atoms.multiple, 0x700) ++
@@ -3131,7 +3188,7 @@ test "x11 clipboard: #932: a MULTIPLE whose list and notify no longer fit after 
     try testing.expectEqualSlices(Notify, &.{.{ .time = 60, .requestor = other, .selection = w.atoms.clipboard, .target = w.atoms.multiple, .property = 0 }}, notifies(f, other, &ns));
 }
 
-test "x11 clipboard: #932: save: the copy taken by another client while waiting ends it; a notify from a client counts only once the manager asked, the server's None at once" {
+test "x11 clipboard: #932: save: the copy taken by another client while waiting ends it; a client's success counts only once the manager asked, a None (the server's or a client's) at once" {
     const f = try Fake.start(.{});
     defer f.stop();
     var w = try openOn(f);
@@ -3142,14 +3199,19 @@ test "x11 clipboard: #932: save: the copy taken by another client while waiting 
     w.input_time = 50;
     _ = try w.setClipboard("kept");
     try turns(f, &w, 3);
-    // A client's notify before the manager asked anything: passed over,
-    // a success or a None.
+    // A client's success before the manager asked anything: passed
+    // over (it can't have saved what it never read).
     try testing.expect(try c.save(ctxOf(&w)));
     f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, a.save_targets, true));
-    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, true));
     try turns(f, &w, 2);
     try testing.expectEqual(Saved.waiting, c.saved);
+    // Its None, though, is a refusal before asking (a manager may refuse
+    // without reading): refused at once, not at the bound.
+    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, true));
+    try turns(f, &w, 2);
+    try testing.expectEqual(Saved.refused, c.saved);
     // The server's None (no owner): refused at once.
+    try testing.expect(try c.save(ctxOf(&w)));
     f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, false));
     try turns(f, &w, 2);
     try testing.expectEqual(Saved.refused, c.saved);
