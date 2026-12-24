@@ -33,8 +33,8 @@
 //! (`xfixes_refused`, `xfixes_version`); a DestroyWindow of the window
 //! the pointer is in (`pointerIn`) answered as a server does.
 //! #939: each CRTC's output and its millimetres (`output_mm`, GetCrtcInfo
-//! listing output crtc + 0x100, GetOutputInfo answering), its rotation
-//! (`crtc_rotations`), GetOutputInfo refused or never answered;
+//! listing output crtc + 0x100, GetOutputInfo answering), each mode's
+//! size (`mode_sizes`), GetOutputInfo refused or never answered;
 //! QueryPointer (`pointer`); TranslateCoordinates per window
 //! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
@@ -142,6 +142,8 @@ pub const Options = struct {
     crtcs: []const u32 = &.{0x41},
     crtc_modes: []const u32 = &.{0x50},
     modes: []const [5]u32 = &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }},
+    /// #939: each mode's size, in `modes`' order; past them 1920 × 1080.
+    mode_sizes: []const [2]u16 = &.{},
     crtc_fails: bool = false,
     /// GetSelectionOwner says another client's window owns it (a newer
     /// owner took it meanwhile).
@@ -179,11 +181,9 @@ pub const Options = struct {
     xfixes_version: u32 = 5,
     xfixes_refused: bool = false,
     /// #939: each CRTC's output's size in millimetres, in `crtcs`' order
-    /// (its output crtc + 0x100; past them, no output listed), and its
-    /// rotation (1: none; past them none); GetOutputInfo answered with
-    /// BadOutput, or never.
+    /// (its output crtc + 0x100; past them, no output listed);
+    /// GetOutputInfo answered with BadOutput, or never.
     output_mm: []const [2]u32 = &.{},
-    crtc_rotations: []const u16 = &.{},
     output_fails: bool = false,
     output_unanswered: bool = false,
     /// #939: QueryPointer's answer: the pointer on the root.
@@ -1039,7 +1039,7 @@ pub const Fake = struct {
                 },
                 randr.op.get_screen_resources_current => {
                     var b: [16384]u8 = undefined;
-                    f.write(randr.testResources(&b, seq16, f.opts.crtcs, f.opts.modes));
+                    f.write(randr.testResources(&b, seq16, f.opts.crtcs, f.opts.modes, f.opts.mode_sizes));
                 },
                 randr.op.get_crtc_info => {
                     if (f.opts.crtc_fails) return f.extError(seq16, randr_major, randr.op.get_crtc_info);
@@ -1047,15 +1047,13 @@ pub const Fake = struct {
                     var mode: u32 = 0;
                     var rect: [4]i32 = .{ 0, 0, 1920, 1080 };
                     var output: u32 = 0;
-                    var rotation: u16 = 1;
                     for (f.opts.crtcs, 0..) |c, i| if (c == crtc) {
                         if (i < f.opts.crtc_modes.len) mode = f.opts.crtc_modes[i];
                         if (i < f.opts.crtc_rects.len) rect = f.opts.crtc_rects[i];
                         if (i < f.opts.output_mm.len) output = c + 0x100;
-                        if (i < f.opts.crtc_rotations.len) rotation = f.opts.crtc_rotations[i];
                     };
                     var b: [40]u8 = undefined;
-                    f.write(randr.testCrtcWith(&b, seq16, mode, rect, output, rotation));
+                    f.write(randr.testCrtcWith(&b, seq16, mode, rect, output));
                 },
                 randr.op.get_output_info => {
                     if (f.opts.output_unanswered) return;

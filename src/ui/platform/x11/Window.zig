@@ -50,12 +50,16 @@
 //! `restore_*` are logical, the window, frames and hints pixels. #939:
 //! without `Xft.dpi`, each window takes the scale of the monitor holding
 //! more than half of it at the size it would have there (RandR's CRTCs
-//! and their outputs' millimetres, `randr.monitorScale`; the window's
-//! place asked on each ConfigureNotify once the server mapped it, and
-//! at each monitor change); none holding it, it stays. Before it maps,
+//! modes and their outputs' millimetres, `randr.monitorScale`; the
+//! window's place asked on each ConfigureNotify once the server mapped
+//! it while a monitor is at another scale than the window's, and at
+//! each monitor change); none holding it, or its place unknown, it
+//! stays (an `Xft.dpi` gone: 1 until its place says). Before it maps,
 //! the pointer's monitor's (QueryPointer). A move to another scale keeps
 //! a floating window's logical size (the hints, then a ConfigureWindow),
 //! a maximized or fullscreen one's pixels, as an `Xft.dpi` change does.
+//! A question the out buffer has no room for is asked at the next turn
+//! (`asks_owed`), never `Stalled` out of `dispatch`.
 //! With an
 //! EWMH window manager (https://specifications.freedesktop.org/wm-spec/latest/)
 //! `request` maximizes and fullscreens through _NET_WM_STATE, minimizes
@@ -279,6 +283,8 @@ controls: ?xkb.Controls = null,
 pending: [max_pending]Pending = undefined,
 pending_len: usize = 0,
 again: std.EnumSet(Ask) = .empty,
+/// Those the out buffer had no room for: asked at the next turn.
+asks_owed: std.EnumSet(Ask) = .empty,
 /// Keymaps that ran out of memory since the last that read.
 map_retries: u8 = 0,
 /// XI2's devices (their scroll valuators) and smooth scrolling.
@@ -393,17 +399,21 @@ monitors_next: [randr.max_crtcs][4]i32 = undefined,
 monitors_next_len: usize = 0,
 /// #939: each monitor's scale from its size (`randr.monitorScale`, 1x
 /// when it says nothing), beside `monitors`; the output a sweep asks
-/// the size of, and whether its CRTC is turned a quarter; a size that
-/// said nothing logged.
+/// the size of, and its CRTC's mode's size (the output's pixels, not
+/// the CRTC's: `xrandr --scale`, rotations); a size that said nothing
+/// logged.
 monitor_scales: [randr.max_crtcs]u32 = undefined,
 monitor_scales_next: [randr.max_crtcs]u32 = undefined,
 rr_output: u32 = 0,
-rr_turned: bool = false,
+rr_mode_px: [2]u32 = .{ 0, 0 },
 mm_logged: bool = false,
 /// #939: the window's place on the root as last asked (TranslateCoordinates
 /// on each ConfigureNotify once the server mapped it, never waited for):
 /// which monitor's scale it takes.
 place: ?[2]i32 = null,
+/// #939 review: the place asked as `Xft.dpi` went: its answer's scale
+/// keeps the pixels (`rescale`), not the logical size.
+place_for_setting: bool = false,
 /// The pointer and keyboard grabs a menu takes, and the XI2 device the
 /// pointer's was asked for (null: the core pointer's); the master
 /// pointer XI2's events came from.
@@ -1111,13 +1121,20 @@ fn selectInput(w: *Window) Error!void {
     }
 }
 
-/// Sends `a`'s request, unless one is on its way: then it's asked again
-/// once that one lands.
+/// Sends `a`'s request, unless one is on its way (a sweep of the CRTCs
+/// for the resources, owed too): then it's asked again once that one
+/// lands; or, owed for room, at the next turn.
 fn ask(w: *Window, a: Ask) Error!void {
+    if (w.asks_owed.contains(a)) return;
+    const sweeping = w.asks_owed.contains(.crtc) or w.asks_owed.contains(.output);
     for (w.pending[0..w.pending_len]) |q| if (q.ask == a or (a == .screen and (q.ask == .crtc or q.ask == .output))) {
         w.again.insert(a);
         return;
     };
+    if (a == .screen and sweeping) {
+        w.again.insert(a);
+        return;
+    }
     var buf: [28]u8 = undefined;
     const req = switch (a) {
         .flags => xkb.perClientFlags(&buf, w.xkb_ext.?.major),
@@ -1136,11 +1153,26 @@ fn ask(w: *Window, a: Ask) Error!void {
         .grab_pointer => if (w.grab_device) |dev| xinput.grabDevice(buf[0..28], w.xi.?.major, w.window, w.firstWindow().input_time, dev) else grabPointer(buf[0..24], w.window, w.firstWindow().input_time),
         .grab_keyboard => grabKeyboard(buf[0..16], w.window, w.firstWindow().input_time),
     };
-    const seq = try w.conn.send(req, &.{});
+    // No room in the out buffer (#939 review): owed to the next turn
+    // (`askOwed`), never `Stalled` out of a reply's handling.
+    const seq = w.conn.send(req, &.{}) catch |e| {
+        if (e != error.Stalled) return e;
+        w.asks_owed.insert(a);
+        return;
+    };
     w.pending[w.pending_len] = .{ .seq = seq, .ask = a };
     w.pending_len += 1;
     if (a == .origin) w.origin_asked = w.origin_epoch;
     if (a == .grab_pointer) w.grab_asked_xi = w.grab_device != null;
+}
+
+/// The questions the out buffer had no room for, asked again.
+fn askOwed(w: *Window) Error!void {
+    var it = w.asks_owed.iterator();
+    while (it.next()) |a| {
+        w.asks_owed.remove(a);
+        try w.ask(a);
+    }
 }
 
 /// Whether `a` is on its way.
@@ -1210,12 +1242,31 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             while (it.next()) |x| try x.applyCursor();
         },
         .resources => {
+            // No room for every window's hints: read again at the next
+            // turn (#939 review), never `Stalled`.
+            if (!w.conn.fits(rescale_bytes * (1 + w.others.items.len))) {
+                w.asks_owed.insert(.resources);
+                return w.askAgain(a);
+            }
+            const had_dpi = w.res.dpi != null;
             w.readResources(b);
             // `Xft.dpi` every window's scale; none (#939): each its
-            // monitor's, else 1. Either way the pixels kept.
+            // monitor's; none known or holding it, its own, unless that
+            // was `Xft.dpi`'s: 1 then, and its place asked. Either way
+            // the pixels kept.
             const s120 = resources.scaleOf(w.res.dpi);
             var it = w.each();
-            while (it.next()) |x| try x.rescale(if (w.res.dpi != null) s120 else x.monitorScale() orelse 120);
+            while (it.next()) |x| {
+                if (w.res.dpi != null) {
+                    try x.rescale(s120);
+                    continue;
+                }
+                try x.rescale(x.monitorScale() orelse if (had_dpi) 120 else x.scale120);
+                if (had_dpi and x.place == null) {
+                    x.place_for_setting = true;
+                    try x.askPlace();
+                }
+            }
             if (w.retired) w.scale120 = s120;
         },
         .net_state => {
@@ -1260,7 +1311,20 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
         // #939: where the window is, and so its monitor's scale.
         .place => if (b[1] == 1) {
             w.place = .{ std.mem.readInt(i16, b[12..14], .little), std.mem.readInt(i16, b[14..16], .little) };
-            try w.pickScale();
+            // Asked as `Xft.dpi` went (`place_for_setting`): its
+            // monitor's scale, the pixels kept as a setting's change
+            // keeps them; else the scale picked for a move.
+            const s120 = w.monitorScale() orelse w.scale120;
+            if (!w.place_for_setting) {
+                try w.pickScale();
+            } else if (s120 == w.scale120 or w.firstWindow().res.dpi != null) {
+                w.place_for_setting = false;
+            } else if (!w.conn.fits(rescale_bytes)) {
+                w.place_owed = true;
+            } else {
+                w.place_for_setting = false;
+                try w.rescale(s120);
+            }
         },
         // #939: before it maps, the monitor under the pointer's scale
         // (the window manager may place it there).
@@ -1269,7 +1333,14 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             const top = w.firstWindow();
             for (top.monitors[0..top.monitors_len], top.monitor_scales[0..top.monitors_len]) |m, s120| {
                 if (at[0] < m[0] or at[1] < m[1] or at[0] >= m[0] + m[2] or at[1] >= m[1] + m[3]) continue;
-                if (s120 != w.scale120 and w.conn.fits(rescale_bytes)) try w.moveRescale(s120);
+                if (s120 == w.scale120) break;
+                // No room for the rescale: the pointer asked again at
+                // the next turn.
+                if (!w.conn.fits(rescale_bytes)) {
+                    w.asks_owed.insert(.pointer);
+                    break;
+                }
+                try w.moveRescale(s120);
                 break;
             }
         },
@@ -1297,11 +1368,11 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
         w.monitors_next[w.monitors_next_len] = r;
         w.monitor_scales_next[w.monitors_next_len] = 120;
         w.monitors_next_len += 1;
-        if (randr.crtcOutput(b)) |out| {
+        if (randr.crtcOutput(b)) |out| if (w.rr.sizeOf(randr.crtcMode(b) orelse 0)) |px| {
             w.rr_output = out;
-            w.rr_turned = randr.crtcQuarterTurned(b);
+            w.rr_mode_px = px;
             return w.ask(.output);
-        }
+        };
     };
     return w.nextCrtc();
 }
@@ -1311,9 +1382,8 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
 fn takeOutput(w: *Window, bytes: ?[]const u8) Error!void {
     if (w.monitors_next_len == 0) return w.nextCrtc();
     const i = w.monitors_next_len - 1;
-    const m = w.monitors_next[i];
     const mm = if (bytes) |b| randr.outputMm(b) else null;
-    if (mm) |size| if (randr.monitorScale(.{ @intCast(m[2]), @intCast(m[3]) }, size, w.rr_turned)) |s120| {
+    if (mm) |size| if (randr.monitorScale(w.rr_mode_px, size)) |s120| {
         w.monitor_scales_next[i] = s120;
     } else if (!w.mm_logged) {
         w.mm_logged = true;
@@ -1335,7 +1405,7 @@ fn nextCrtc(w: *Window) Error!void {
     w.pace();
     var it = w.each();
     while (it.next()) |x| {
-        if (x.place != null) try x.pickScale();
+        if (x.place != null) try x.pickScale() else try x.askPlace();
         if (x.pointerMatters()) try x.ask(.pointer);
     }
     try w.askAgain(.screen);
@@ -1361,10 +1431,16 @@ fn monitorScale(w: *const Window) ?u32 {
 }
 
 /// #939: whether, not mapped yet, where the pointer is may change the
-/// window's scale: no `Xft.dpi`, and a monitor at another scale.
+/// window's scale.
 fn pointerMatters(w: *const Window) bool {
+    return !w.mapped and w.otherScale();
+}
+
+/// #939: whether where the window is may change its scale: no
+/// `Xft.dpi`, and a monitor at another scale.
+fn otherScale(w: *const Window) bool {
     const top = w.firstWindow();
-    if (w.mapped or top.res.dpi != null) return false;
+    if (top.res.dpi != null) return false;
     for (top.monitor_scales[0..top.monitors_len]) |s120| if (s120 != w.scale120) return true;
     return false;
 }
@@ -2383,9 +2459,12 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     }
     try owedOk(w.withdraw());
     try owedOk(w.sendStartup());
-    // #939: a place put off for room.
+    // #939: a place and questions put off for room.
     it = w.each();
-    while (it.next()) |x| if (x.place_owed and !x.gone) try owedOk(x.askPlace());
+    while (it.next()) |x| if (!x.gone) {
+        if (x.place_owed) try owedOk(x.askPlace());
+        try owedOk(x.askOwed());
+    };
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     // Held keys repeat into the window with the keyboard.
@@ -3427,7 +3506,9 @@ fn compositorChanged(w: *Window, b: *const [32]u8) void {
 /// with no room in the out buffer, owed to the next sync or turn.
 fn askPlace(w: *Window) Error!void {
     const popups = w.popups_len > 0 and !w.native_off;
-    const scaled = w.wm_mapped and w.firstWindow().randr_ext != null;
+    const scaled = w.wm_mapped and w.firstWindow().randr_ext != null and w.otherScale();
+    // Not asked: not known (asked when a monitor or the setting changes).
+    if (!scaled) w.place = null;
     if (!popups and !scaled) return;
     if (!w.room(32)) {
         w.place_owed = true;
@@ -8502,7 +8583,9 @@ test "#936 review: a popup's opening with WM_CLASS waits whole for room in the o
 const two_monitors: test_server.Options = .{
     .shm = false,
     .crtcs = &.{ 0x41, 0x42 },
-    .crtc_modes = &.{ 0x50, 0x50 },
+    .modes = &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x52, 594_000_000, 4400, 2250, 0 } },
+    .mode_sizes = &.{ .{ 1920, 1080 }, .{ 3840, 2160 } },
+    .crtc_modes = &.{ 0x50, 0x52 },
     .crtc_rects = &.{ .{ 0, 0, 1920, 1080 }, .{ 1920, 0, 3840, 2160 } },
     .output_mm = &.{ .{ 508, 286 }, .{ 508, 285 } },
 };
@@ -8633,6 +8716,7 @@ test "#939: a monitor unplugged: a window now on the one left takes its scale; o
     // The 1x one gone, the 2x one moved to 0, 0, under the window.
     f.acquire();
     f.opts.crtcs = &.{0x42};
+    f.opts.crtc_modes = &.{0x52};
     f.opts.crtc_rects = &.{.{ 0, 0, 3840, 2160 }};
     f.opts.output_mm = &.{.{ 508, 285 }};
     f.release();
@@ -8642,6 +8726,7 @@ test "#939: a monitor unplugged: a window now on the one left takes its scale; o
     // Only one far away left: the window on none keeps 2.
     f.acquire();
     f.opts.crtcs = &.{0x41};
+    f.opts.crtc_modes = &.{0x50};
     f.opts.crtc_rects = &.{.{ 5000, 0, 1920, 1080 }};
     f.opts.output_mm = &.{.{ 508, 286 }};
     f.release();
@@ -8894,6 +8979,329 @@ test "#939: out of memory anywhere opening with two monitors' sizes and the poin
             _ = try w.frame();
         }
     }.run, .{});
+}
+
+test "#939 review: RESOURCE_MANAGER changed without Xft.dpi: a window whose place isn't known, or that no monitor holds, keeps its scale" {
+    {
+        // Not mapped, at the pointer's 2x monitor's scale.
+        var o = two_monitors;
+        o.pointer = .{ 2500, 300 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+        f.setProperty(w.root, p.resource_manager, p.string, 8, "Xcursor.size: 24\n", true);
+        _ = try w.wait(1000);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+        try testing.expectEqual([2]i32{ 1600, 1200 }, [2]i32{ w.width, w.height });
+    }
+    {
+        // 2x left, 1x right; mapped across them, held by neither at its
+        // scale there: it keeps the 2x it mapped at.
+        var o = two_monitors;
+        o.crtc_rects = &.{ .{ 3840, 0, 1920, 1080 }, .{ 0, 0, 3840, 2160 } };
+        o.pointer = .{ 1000, 100 };
+        o.origin = .{ 3400, 100 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+        try w.present(try w.frame(), null);
+        try sendWait(f, &w, &mapNotify(w.window));
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+        f.setProperty(w.root, p.resource_manager, p.string, 8, "Xcursor.size: 24\n", true);
+        _ = try w.wait(1000);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+    }
+}
+
+test "#939 review: no place asked on a ConfigureNotify while it can't change the scale (Xft.dpi set, every monitor at the window's); a monitor at another asks it" {
+    {
+        var o = two_monitors;
+        o.resources = "Xft.dpi: 144\n";
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        const asked = f.count(40, null);
+        for (0..10) |_| try sendWait(f, &w, &configureAt(w.window, 2000, 100, 1200, 900, true));
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(asked, f.count(40, null));
+        try testing.expectEqual(180, w.scale120);
+    }
+    {
+        // Both monitors 96 dpi: nothing to ask; the second then 2x.
+        var o = two_monitors;
+        o.output_mm = &.{ .{ 508, 286 }, .{ 1016, 571 } };
+        o.origin = .{ 2000, 100 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        const asked = f.count(40, null);
+        for (0..10) |_| try sendWait(f, &w, &configureAt(w.window, 2000, 100, 800, 600, true));
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(asked, f.count(40, null));
+        try testing.expectEqual(120, w.scale120);
+        f.acquire();
+        f.opts.output_mm = &.{ .{ 508, 286 }, .{ 508, 285 } };
+        f.release();
+        try sendWait(f, &w, &rrNotify());
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(asked + 1, f.count(40, null));
+        try testing.expectEqual(240, w.scale120);
+    }
+}
+
+test "#939 review: a place known while it couldn't change the scale is forgotten: a monitor changing later asks it, not an old one" {
+    var o = two_monitors;
+    o.origin = .{ 2000, 100 };
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer {
+        f.flusher = null;
+        w.close();
+    }
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(240, w.scale120);
+    // The 2x monitor now 1x: the window too; then moved onto the other.
+    f.acquire();
+    f.opts.output_mm = &.{ .{ 508, 286 }, .{ 1016, 571 } };
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+    f.setOrigin(100, 50);
+    try sendWait(f, &w, &configureAt(w.window, 100, 50, 800, 600, true));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    const configures = f.count(12, null);
+    // 2x again: the window, on the 1x one, stays.
+    f.acquire();
+    f.opts.output_mm = &.{ .{ 508, 286 }, .{ 508, 285 } };
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+    try testing.expectEqual(configures, f.count(12, null));
+}
+
+test "#939 review: no room in the out buffer for an output's size or the pointer a sweep asks: owed to the next turn, never Stalled" {
+    {
+        const f = try Fake.start(two_monitors);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        const outputs = f.count(test_server.randr_major, randr.op.get_output_info);
+        // A sweep's first CRTC answered with no room for its output's
+        // question.
+        const limit = w.conn.out_limit;
+        w.conn.out_limit = w.conn.queued();
+        w.rr_at = 0;
+        w.monitors_next_len = 0;
+        var c: [40]u8 = undefined;
+        try w.take(.crtc, randr.testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141));
+        // The monitors change meanwhile: asked again once this sweep ends.
+        const sweeps = f.count(test_server.randr_major, randr.op.get_screen_resources_current);
+        w.conn.out_limit = limit;
+        try sendWait(f, &w, &rrNotify());
+        _ = try w.wait(10);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(outputs + 4, f.count(test_server.randr_major, randr.op.get_output_info));
+        try testing.expectEqual(sweeps + 1, f.count(test_server.randr_major, randr.op.get_screen_resources_current));
+        try testing.expectEqualSlices(u32, &.{ 120, 240 }, w.monitor_scales[0..w.monitors_len]);
+    }
+    {
+        var o = two_monitors;
+        o.pointer = .{ 2500, 300 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer {
+            f.flusher = null;
+            w.close();
+        }
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try settle(&w);
+        try testing.expectEqual(240, w.scale120);
+        const pointers = f.count(38, null);
+        // A sweep's end with no room for the pointer's question.
+        const limit = w.conn.out_limit;
+        w.conn.out_limit = w.conn.queued();
+        w.rr_at = w.rr.crtcs_len - 1;
+        try w.nextCrtc();
+        w.conn.out_limit = limit;
+        // Another sweep ends before the next turn: still one question.
+        w.rr_at = w.rr.crtcs_len - 1;
+        try w.nextCrtc();
+        _ = try w.wait(10);
+        try settle(&w);
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+        try testing.expectEqual(pointers + 1, f.count(38, null));
+    }
+}
+
+test "#939 review: the pointer's answer with no room for the rescale it asks: the pointer asked again at a later turn" {
+    const f = try Fake.start(two_monitors);
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer {
+        f.flusher = null;
+        w.close();
+    }
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120); // the pointer on the 1x one
+    f.acquire();
+    f.opts.pointer = .{ 2500, 300 };
+    f.release();
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued() + 16;
+    try w.ask(.pointer);
+    for (0..10) |_| _ = try w.wait(5);
+    try testing.expectEqual(120, w.scale120);
+    w.conn.out_limit = limit;
+    for (0..10) |_| _ = try w.wait(5);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(240, w.scale120);
+}
+
+test "#939 review: no room for the hints as Xft.dpi goes, or as its place's answer lands: each owed, the pixels kept once there's room; never Stalled" {
+    var o = two_monitors;
+    o.resources = "Xft.dpi: 144\n";
+    o.origin = .{ 2000, 100 };
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer {
+        f.flusher = null;
+        w.close();
+    }
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(180, w.scale120);
+    const size: [2]i32 = .{ w.width, w.height };
+    const limit = w.conn.out_limit;
+    // RESOURCE_MANAGER's answer with no room for the hints: read again.
+    f.setProperty(w.root, p.resource_manager, 0, 0, "", false);
+    f.pause(true);
+    try sendWait(f, &w, &test_server.propertyNotify(w.root, p.resource_manager, true));
+    w.conn.out_limit = w.conn.queued() + 40;
+    f.pause(false);
+    for (0..20) |_| _ = try w.wait(5);
+    try testing.expectEqual(180, w.scale120);
+    w.conn.out_limit = limit;
+    for (0..10) |_| _ = try w.wait(5);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(240, w.scale120);
+    try testing.expectEqual(size, [2]i32{ w.width, w.height });
+    // The place asked as it went answered with no room: asked again.
+    w.place_for_setting = true;
+    f.setOrigin(100, 50);
+    var reply: [32]u8 = @splat(0);
+    reply[0] = 1;
+    reply[1] = 1;
+    std.mem.writeInt(i16, reply[12..14], 100, .little);
+    std.mem.writeInt(i16, reply[14..16], 50, .little);
+    w.conn.out_limit = w.conn.queued() + 40;
+    try w.take(.place, &reply);
+    try testing.expect(w.place_owed and w.place_for_setting);
+    try testing.expectEqual(240, w.scale120);
+    w.conn.out_limit = limit;
+    for (0..10) |_| _ = try w.wait(5);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(120, w.scale120);
+    try testing.expectEqual(size, [2]i32{ w.width, w.height });
+    try testing.expect(!w.place_for_setting);
+}
+
+test "#939 review: a CRTC enlarged by xrandr --scale: its mode's pixels say the density, not the CRTC's size" {
+    var o = two_monitors;
+    o.crtc_modes = &.{ 0x50, 0x50 }; // the second a 1920 × 1080 mode shown at 3840 × 2160
+    o.origin = .{ 2000, 100 };
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer {
+        f.flusher = null;
+        w.close();
+    }
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqualSlices(u32, &.{ 120, 120 }, w.monitor_scales[0..w.monitors_len]);
+    try testing.expectEqual(120, w.scale120);
 }
 
 // #931: startup notification.

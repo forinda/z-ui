@@ -16,10 +16,12 @@
 //!
 //! #939: each monitor's scale from its size: GetCrtcInfo names the
 //! outputs a CRTC drives, GetOutputInfo the first one's physical size
-//! (`mm_width`, `mm_height`, as the EDID says; swapped when the CRTC is
-//! turned a quarter). Its density per axis is pixels over inches, the
-//! smaller of the two taken, and the scale that over 96 dpi rounded
-//! down to a quarter, 1 to 4 (`monitorScale`: 157 dpi is 1.5). A size
+//! (`mm_width`, `mm_height`, as the EDID says). Its density per axis is
+//! its mode's pixels (not the CRTC's size, which `xrandr --scale` and
+//! rotations change; both the mode and the millimetres go the output's
+//! way) over inches, the smaller of the two taken, and the scale that
+//! over 96 dpi rounded down to a quarter, 1 to 4, under 1.5 kept at 1
+//! as GNOME, KDE and Qt do (`monitorScale`: 141 dpi is 1, 157 is 1.5). A size
 //! that says nothing is 1: a side of 0 mm, a density outside
 //! `resources.min_dpi`..`max_dpi`, axes more than 1.25 apart, or one of
 //! the sizes projectors and some monitors give for their aspect ratio
@@ -118,13 +120,6 @@ pub fn crtcOutput(reply: []const u8) ?u32 {
     return std.mem.readInt(u32, reply[32..36], .little);
 }
 
-/// #939: whether GetCrtcInfo's reply says the CRTC is turned a quarter
-/// (Rotate_90 or Rotate_270): its outputs' millimetres go the other way.
-pub fn crtcQuarterTurned(reply: []const u8) bool {
-    if (reply.len < 32) return false;
-    return std.mem.readInt(u16, reply[24..26], .little) & (2 | 8) != 0;
-}
-
 /// #939: GetOutputInfo's physical size (millimetres wide, high); null
 /// when the reply is short or its status isn't Success.
 pub fn outputMm(reply: []const u8) ?[2]u32 {
@@ -136,12 +131,11 @@ pub fn outputMm(reply: []const u8) ?[2]u32 {
 /// ratio, not their size (mutter's list, meta-monitor.c).
 const aspect_sizes = [_][2]u32{ .{ 1600, 900 }, .{ 1600, 1000 }, .{ 160, 90 }, .{ 160, 100 }, .{ 16, 9 }, .{ 16, 10 } };
 
-/// #939: a monitor's scale in 1/120ths from its size in pixels and in
-/// millimetres (`turned`: the millimetres swapped first): the smaller
-/// axis' density over 96 dpi, rounded down to a quarter, 1 to 4; null
+/// #939: a monitor's scale in 1/120ths from its mode's size in pixels
+/// and its output's in millimetres: the smaller axis' density over 96
+/// dpi, rounded down to a quarter, 1 to 4, under 1.5 kept at 1; null
 /// when the size says nothing (the header's rule).
-pub fn monitorScale(px: [2]u32, mm_given: [2]u32, turned: bool) ?u32 {
-    const mm: [2]u32 = if (turned) .{ mm_given[1], mm_given[0] } else mm_given;
+pub fn monitorScale(px: [2]u32, mm: [2]u32) ?u32 {
     if (mm[0] == 0 or mm[1] == 0 or px[0] == 0 or px[1] == 0) return null;
     for (aspect_sizes) |a| if (mm[0] == a[0] and mm[1] == a[1]) return null;
     // dpi = px · 25.4 / mm: in tenths, px · 254 / mm; checked across.
@@ -156,11 +150,13 @@ pub fn monitorScale(px: [2]u32, mm_given: [2]u32, turned: bool) ?u32 {
     // Quarter steps of 96 dpi: dpi / 24, the smaller axis.
     var steps: u128 = std.math.maxInt(u128);
     for (0..2) |i| steps = @min(steps, @as(u128, px[i]) * 254 / (@as(u128, mm[i]) * 240));
-    return @intCast(std.math.clamp(steps, 4, 16) * 30);
+    // Under 1.5 (a 141 dpi laptop, a 122 dpi 1440p monitor): 1.
+    const quarters: u32 = if (steps < 6) 4 else @intCast(@min(steps, 16));
+    return quarters * 30;
 }
 
-/// A mode and its rate in millihertz (0: none it can say).
-pub const Mode = struct { id: u32, mhz: u32 };
+/// A mode, its rate in millihertz (0: none it can say) and its size.
+pub const Mode = struct { id: u32, mhz: u32, size: [2]u16 = .{ 0, 0 } };
 
 /// What GetScreenResourcesCurrent says that zui uses.
 pub const Resources = struct {
@@ -174,6 +170,12 @@ pub const Resources = struct {
     pub fn rateOf(r: *const Resources, id: u32) u32 {
         for (r.modes[0..r.modes_len]) |m| if (m.id == id) return m.mhz;
         return 0;
+    }
+
+    /// #939: mode `id`'s size in pixels, null when it isn't listed.
+    pub fn sizeOf(r: *const Resources, id: u32) ?[2]u32 {
+        for (r.modes[0..r.modes_len]) |m| if (m.id == id) return .{ m.size[0], m.size[1] };
+        return null;
     }
 };
 
@@ -201,6 +203,7 @@ pub fn parseResources(reply: []const u8) error{Malformed}!Resources {
         m.* = .{
             .id = std.mem.readInt(u32, b[0..4], .little),
             .mhz = rateMilliHz(std.mem.readInt(u32, b[8..12], .little), rd.c16(b, 16), rd.c16(b, 24), std.mem.readInt(u32, b[28..32], .little)) orelse 0,
+            .size = .{ rd.c16(b, 4), rd.c16(b, 6) },
         };
     }
     return r;
@@ -254,7 +257,7 @@ const testing = std.testing;
 
 test "x11: RandR's modes read past the outputs listed before them" {
     var buf: [256]u8 = undefined;
-    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }});
+    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }}, &.{});
     // Two outputs put in after the CRTC, as a real reply has them.
     var with: [264]u8 = undefined;
     @memcpy(with[0..36], good[0..36]);
@@ -268,8 +271,9 @@ test "x11: RandR's modes read past the outputs listed before them" {
 }
 
 /// A GetScreenResourcesCurrent reply (test-only): `crtcs`, no outputs,
-/// `modes` as (id, dot clock, h total, v total, flags), named "m".
-pub fn testResources(buf: []u8, seq: u16, crtcs: []const u32, modes: []const [5]u32) []const u8 {
+/// `modes` as (id, dot clock, h total, v total, flags), named "m", each
+/// `sizes`' (past them 1920 × 1080).
+pub fn testResources(buf: []u8, seq: u16, crtcs: []const u32, modes: []const [5]u32, sizes: []const [2]u16) []const u8 {
     var n: usize = 32;
     const put = struct {
         fn c32(b: []u8, at: *usize, v: u32) void {
@@ -291,10 +295,11 @@ pub fn testResources(buf: []u8, seq: u16, crtcs: []const u32, modes: []const [5]
     std.mem.writeInt(u16, buf[20..22], @intCast(modes.len), .little);
     std.mem.writeInt(u16, buf[22..24], @intCast(modes.len), .little); // a byte of name each
     for (crtcs) |c| put.c32(buf, &n, c);
-    for (modes) |m| {
+    for (modes, 0..) |m, i| {
+        const size: [2]u16 = if (i < sizes.len) sizes[i] else .{ 1920, 1080 };
         put.c32(buf, &n, m[0]);
-        put.c16(buf, &n, 1920);
-        put.c16(buf, &n, 1080);
+        put.c16(buf, &n, size[0]);
+        put.c16(buf, &n, size[1]);
         put.c32(buf, &n, m[1]);
         for ([_]u16{ 0, 0, @intCast(m[2]), 0, 0, 0, @intCast(m[3]), 1 }) |v| put.c16(buf, &n, v);
         put.c32(buf, &n, m[4]);
@@ -313,11 +318,10 @@ pub fn testCrtc(buf: *[32]u8, seq: u16, mode: u32) []const u8 {
     return testCrtcAt(buf, seq, mode, .{ 0, 0, 1920, 1080 });
 }
 
-/// #939: `testCrtcAt` driving `output` (0: none listed) with `rotation`
-/// (1: none, 2: 90°, 4: 180°, 8: 270°).
-pub fn testCrtcWith(buf: *[40]u8, seq: u16, mode: u32, rect: [4]i32, output: u32, rotation: u16) []const u8 {
+/// #939: `testCrtcAt` driving `output` (0: none listed), not turned.
+pub fn testCrtcWith(buf: *[40]u8, seq: u16, mode: u32, rect: [4]i32, output: u32) []const u8 {
     _ = testCrtcAt(buf[0..32], seq, mode, rect);
-    std.mem.writeInt(u16, buf[24..26], rotation, .little);
+    std.mem.writeInt(u16, buf[24..26], 1, .little);
     std.mem.writeInt(u16, buf[26..28], 0xf, .little);
     if (output == 0) return buf[0..32];
     std.mem.writeInt(u32, buf[4..8], 1, .little);
@@ -351,7 +355,7 @@ pub fn testCrtcAt(buf: *[32]u8, seq: u16, mode: u32, rect: [4]i32) []const u8 {
     return buf;
 }
 
-test "#939: GetOutputInfo's bytes; an output's millimetres, none short or failed; a CRTC's first output and quarter turns" {
+test "#939: GetOutputInfo's bytes; an output's millimetres, none short or failed; a CRTC's first output" {
     var b12: [12]u8 = undefined;
     try testing.expectEqualSlices(u8, &.{ 140, 9, 3, 0, 0x41, 1, 0, 0, 77, 0, 0, 0 }, getOutputInfo(&b12, 140, 0x141, 77));
     var o: [40]u8 = undefined;
@@ -360,34 +364,25 @@ test "#939: GetOutputInfo's bytes; an output's millimetres, none short or failed
     o[1] = 1; // InvalidConfigTime
     try testing.expectEqual(null, outputMm(&o));
     var c: [40]u8 = undefined;
-    try testing.expectEqual(0x141, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1)).?);
-    try testing.expect(!crtcQuarterTurned(&c));
-    try testing.expectEqual(null, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0, 1))); // none listed
-    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 2);
-    try testing.expect(crtcQuarterTurned(&c));
-    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 8);
-    try testing.expect(crtcQuarterTurned(&c));
-    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 4);
-    try testing.expect(!crtcQuarterTurned(&c));
+    try testing.expectEqual(0x141, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141)).?);
+    try testing.expectEqual(null, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0))); // none listed
     // A count past the bytes: none.
-    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141);
     std.mem.writeInt(u16, c[28..30], 2, .little);
     try testing.expectEqual(null, crtcOutput(c[0..36]));
     try testing.expectEqual(null, crtcOutput(c[0..32]));
     std.mem.writeInt(u16, c[28..30], 1, .little);
     std.mem.writeInt(u16, c[30..32], 1, .little); // a possible output past them
     try testing.expectEqual(null, crtcOutput(c[0..36]));
-    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141);
     c[1] = 1;
     try testing.expectEqual(null, crtcOutput(c[0..36]));
-    try testing.expect(!crtcQuarterTurned(c[0..20]));
     // Every prefix and byte flip: an answer or none, never a panic.
-    const good_c = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    const good_c = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141);
     const good_o = testOutput(&o, 1, .{ 344, 194 });
     var cut: [40]u8 = undefined;
     for (0..good_c.len + 1) |n| {
         _ = crtcOutput(good_c[0..n]);
-        _ = crtcQuarterTurned(good_c[0..n]);
         _ = outputMm(good_o[0..@min(n, good_o.len)]);
     }
     for (0..good_c.len) |i| for ([_]u8{ 0xff, 0x80, 0x01 }) |x| {
@@ -396,38 +391,40 @@ test "#939: GetOutputInfo's bytes; an output's millimetres, none short or failed
         _ = crtcOutput(cut[0..good_c.len]);
         @memcpy(cut[0..good_o.len], good_o);
         cut[i] ^= x;
-        if (outputMm(cut[0..good_o.len])) |mm| _ = monitorScale(.{ 1920, 1080 }, mm, false);
+        if (outputMm(cut[0..good_o.len])) |mm| _ = monitorScale(.{ 1920, 1080 }, mm);
     };
 }
 
 test "#939: a monitor's scale from its size: quarter steps down, 1 to 4, the smaller axis; sizes that say nothing none" {
     // 96 dpi: 1920 px in 508 mm.
-    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 508, 286 }, false).?);
-    try testing.expectEqual(240, monitorScale(.{ 3840, 2160 }, .{ 508, 285 }, false).?);
+    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 508, 286 }).?);
+    try testing.expectEqual(240, monitorScale(.{ 3840, 2160 }, .{ 508, 285 }).?);
     // 157 dpi (a 14" 2560 × 1440 panel): 1.5; 283 dpi: 2.75.
-    try testing.expectEqual(180, monitorScale(.{ 2560, 1440 }, .{ 414, 233 }, false).?);
-    try testing.expectEqual(330, monitorScale(.{ 3840, 2160 }, .{ 345, 194 }, false).?);
+    try testing.expectEqual(180, monitorScale(.{ 2560, 1440 }, .{ 414, 233 }).?);
+    try testing.expectEqual(330, monitorScale(.{ 3840, 2160 }, .{ 345, 194 }).?);
     // Under 96: 1. Past 4: 4.
-    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 531, 299 }, false).?);
-    try testing.expectEqual(480, monitorScale(.{ 7680, 4320 }, .{ 330, 186 }, false).?);
+    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 531, 299 }).?);
+    try testing.expectEqual(480, monitorScale(.{ 7680, 4320 }, .{ 330, 186 }).?);
     // The smaller axis: 192 dpi across, 170 down: 1.75.
-    try testing.expectEqual(210, monitorScale(.{ 3840, 1920 }, .{ 508, 287 }, false).?);
-    try testing.expectEqual(210, monitorScale(.{ 1920, 3840 }, .{ 287, 508 }, false).?);
-    // Turned a quarter: the millimetres swapped (a portrait panel).
-    try testing.expectEqual(240, monitorScale(.{ 2160, 3840 }, .{ 508, 285 }, true).?);
-    try testing.expectEqual(null, monitorScale(.{ 2160, 3840 }, .{ 508, 285 }, false));
+    try testing.expectEqual(210, monitorScale(.{ 3840, 1920 }, .{ 508, 287 }).?);
+    try testing.expectEqual(210, monitorScale(.{ 1920, 3840 }, .{ 287, 508 }).?);
+    // Under 1.5: 1 (a 141 dpi 14" 1080p laptop, a 122 dpi 27" 1440p);
+    // 144 dpi: 1.5.
+    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 344, 194 }).?);
+    try testing.expectEqual(120, monitorScale(.{ 2560, 1440 }, .{ 533, 300 }).?);
+    try testing.expectEqual(180, monitorScale(.{ 1920, 1080 }, .{ 338, 190 }).?);
     // Sizes that say nothing.
-    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 0, 286 }, false));
-    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 0 }, false));
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 0, 286 }));
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 0 }));
     for ([_][2]u32{ .{ 160, 90 }, .{ 160, 100 }, .{ 16, 9 }, .{ 16, 10 }, .{ 1600, 900 }, .{ 1600, 1000 } }) |mm|
-        try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, mm, false));
-    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 190 }, false)); // axes 1.5 apart
-    try testing.expectEqual(null, monitorScale(.{ 7680, 4320 }, .{ 100, 56 }, false)); // past 960 dpi
-    try testing.expectEqual(null, monitorScale(.{ 640, 480 }, .{ 1000, 750 }, false)); // under 48 dpi
-    try testing.expectEqual(null, monitorScale(.{ 0, 0 }, .{ 508, 286 }, false));
+        try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, mm));
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 190 })); // axes 1.5 apart
+    try testing.expectEqual(null, monitorScale(.{ 7680, 4320 }, .{ 100, 56 })); // past 960 dpi
+    try testing.expectEqual(null, monitorScale(.{ 640, 480 }, .{ 1000, 750 })); // under 48 dpi
+    try testing.expectEqual(null, monitorScale(.{ 0, 0 }, .{ 508, 286 }));
     // Hostile sizes never overflow.
-    _ = monitorScale(.{ std.math.maxInt(u32), std.math.maxInt(u32) }, .{ 1, 1 }, false);
-    _ = monitorScale(.{ 1, 1 }, .{ std.math.maxInt(u32), std.math.maxInt(u32) }, true);
+    _ = monitorScale(.{ std.math.maxInt(u32), std.math.maxInt(u32) }, .{ 1, 1 });
+    _ = monitorScale(.{ 1, 1 }, .{ std.math.maxInt(u32), std.math.maxInt(u32) });
 }
 
 test "#793: a CRTC's place on the root: x and y signed, sides; off, short or failed none" {
@@ -481,12 +478,16 @@ test "x11: a mode's rate and the frame time it gives" {
 
 test "x11: RandR's resources and CRTCs read; counts that lie are Malformed, past the limits left out" {
     var buf: [16384]u8 = undefined;
-    const r = try parseResources(testResources(&buf, 1, &.{ 0x41, 0x42 }, &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x51, 0, 0, 0, 0 } }));
+    const r = try parseResources(testResources(&buf, 1, &.{ 0x41, 0x42 }, &.{ .{ 0x50, 148_500_000, 2200, 1125, 0 }, .{ 0x51, 0, 0, 0, 0 } }, &.{ .{ 3840, 2160 }, .{ 0, 1080 } }));
     try testing.expectEqual(77, r.config_timestamp);
     try testing.expectEqualSlices(u32, &.{ 0x41, 0x42 }, r.crtcs[0..r.crtcs_len]);
     try testing.expectEqual(60_000, r.rateOf(0x50));
     try testing.expectEqual(0, r.rateOf(0x51));
     try testing.expectEqual(0, r.rateOf(0x99));
+    // #939: a mode's size; a mode not listed none.
+    try testing.expectEqual([2]u32{ 3840, 2160 }, r.sizeOf(0x50).?);
+    try testing.expectEqual([2]u32{ 0, 1080 }, r.sizeOf(0x51).?);
+    try testing.expectEqual(null, r.sizeOf(0x99));
     var c: [32]u8 = undefined;
     try testing.expectEqual(0x50, crtcMode(testCrtc(&c, 1, 0x50)).?);
     try testing.expectEqual(0, crtcMode(testCrtc(&c, 1, 0)).?);
@@ -494,7 +495,7 @@ test "x11: RandR's resources and CRTCs read; counts that lie are Malformed, past
     try testing.expectEqual(null, crtcMode(&c));
     try testing.expectEqual(null, crtcMode(c[0..20]));
     // Every prefix with its length saying so: Malformed or less.
-    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }});
+    const good = testResources(&buf, 1, &.{0x41}, &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }}, &.{});
     var cut: [256]u8 = undefined;
     var n: usize = 32;
     while (n < good.len) : (n += 4) {
@@ -515,7 +516,7 @@ test "x11: RandR's resources and CRTCs read; counts that lie are Malformed, past
     for (&many_crtcs, 0..) |*x, i| x.* = @intCast(0x100 + i);
     var many_modes: [max_modes + 3][5]u32 = undefined;
     for (&many_modes, 0..) |*m, i| m.* = .{ @intCast(0x1000 + i), 148_500_000, 2200, 1125, 0 };
-    const big = try parseResources(testResources(&buf, 1, &many_crtcs, &many_modes));
+    const big = try parseResources(testResources(&buf, 1, &many_crtcs, &many_modes, &.{}));
     try testing.expectEqual(max_crtcs, big.crtcs_len);
     try testing.expectEqual(max_modes, big.modes_len);
 }
