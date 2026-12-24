@@ -322,6 +322,12 @@ pub const Fake = struct {
 
     /// Writes `bytes` (called with `lock` held, let go while writing).
     fn write(f: *Fake, bytes: []const u8) void {
+        f.writeParts(&.{bytes});
+    }
+
+    /// Writes `parts` in turn, nothing else between them (a reply's head
+    /// and value: a `send` meanwhile waits); as `write`.
+    fn writeParts(f: *Fake, parts: []const []const u8) void {
         while (f.wlock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
             f.release();
             std.atomic.spinLoopHint();
@@ -332,11 +338,13 @@ pub const Fake = struct {
             f.wlock.store(false, .release);
             f.acquire();
         }
-        var done: usize = 0;
-        while (done < bytes.len) {
-            const rc = linux.sendto(f.server, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
-            if (linux.errno(rc) != .SUCCESS) return;
-            done += rc;
+        for (parts) |bytes| {
+            var done: usize = 0;
+            while (done < bytes.len) {
+                const rc = linux.sendto(f.server, bytes[done..].ptr, bytes.len - done, linux.MSG.NOSIGNAL, null, 0);
+                if (linux.errno(rc) != .SUCCESS) return;
+                done += rc;
+            }
         }
     }
 
@@ -988,9 +996,7 @@ pub const Fake = struct {
         std.mem.writeInt(u32, head[4..8], @intCast(wire.pad4(n) / 4), .little);
         std.mem.writeInt(u32, head[12..16], @intCast(value.len - n), .little);
         std.mem.writeInt(u32, head[16..20], @intCast(n / (format / 8)), .little);
-        f.write(&head);
-        f.write(value[0..n]);
-        f.write((&[_]u8{ 0, 0, 0 })[0 .. wire.pad4(n) - n]);
+        f.writeParts(&.{ &head, value[0..n], (&[_]u8{ 0, 0, 0 })[0 .. wire.pad4(n) - n] });
         // Deleted once all of it was read (X protocol § GetProperty).
         if (req[1] != 0 and n == value.len and stored != null) _ = f.remove(window, which);
     }

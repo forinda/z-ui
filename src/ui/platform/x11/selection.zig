@@ -127,6 +127,12 @@ pub const Request = struct { time: u32, owner: u32, requestor: u32, selection: u
 /// A SelectionNotify's fields.
 pub const Notify = struct { time: u32, requestor: u32, selection: u32, target: u32, property: u32 };
 
+/// Whether server time `a` is at or after `b`: times wrap, and the half
+/// of the space after `b` is later (X protocol § 2, "TIMESTAMP").
+fn atOrAfter(a: u32, b: u32) bool {
+    return @as(i32, @bitCast(a -% b)) >= 0;
+}
+
 fn card32(b: *const [32]u8, at: usize) u32 {
     return std.mem.readInt(u32, b[at..][0..4], .little);
 }
@@ -221,7 +227,10 @@ pub fn changeProperty(buf: []u8, max_units: u32, window: u32, property: u32, @"t
 }
 
 /// MIME names and their atoms, interned as they're first needed
-/// (InternAtom, not waited for: `reply` takes the answer).
+/// (InternAtom, not waited for: `reply` takes the answer). MIME types
+/// (a name with a `/`) are held and interned lowercased, as they're case
+/// aside (`formats.matches`) and X atoms aren't: `TEXT/HTML` is
+/// `text/html`'s atom; other names (`UTF8_STRING`) as written.
 pub const Names = struct {
     /// The most names held.
     pub const max = 64;
@@ -235,26 +244,40 @@ pub const Names = struct {
     /// `formats.valid` refuses, and once `max` are held.
     pub fn intern(n: *Names, c: *Connection, text: []const u8) Connection.Error!?usize {
         if (!formats.valid(text)) return null;
-        for (n.entries[0..n.len], 0..) |*e, i| if (std.mem.eql(u8, e.name[0..e.len], text)) return i;
+        if (n.find(text)) |i| return i;
         if (n.len == max) return null;
+        var lower: [formats.max_mime_len]u8 = undefined;
+        const name = if (isMime(text)) std.ascii.lowerString(&lower, text) else text;
         var buf: [8 + formats.max_mime_len + 1]u8 = undefined;
         var r = wire.Writer.begin(&buf, 16, 0); // InternAtom, only-if-exists false
-        r.card16(@intCast(text.len));
+        r.card16(@intCast(name.len));
         r.skip(2);
-        r.bytes(text);
+        r.bytes(name);
         const seq = try c.send(r.finish(0xffff) catch unreachable, &.{});
         const e = &n.entries[n.len];
-        e.* = .{ .name = undefined, .len = @intCast(text.len), .atom = 0, .seq = seq };
-        @memcpy(e.name[0..text.len], text);
+        e.* = .{ .name = undefined, .len = @intCast(name.len), .atom = 0, .seq = seq };
+        @memcpy(e.name[0..name.len], name);
         n.len += 1;
         return n.len - 1;
+    }
+
+    fn isMime(text: []const u8) bool {
+        return std.mem.indexOfScalar(u8, text, '/') != null;
+    }
+
+    fn find(n: *const Names, text: []const u8) ?usize {
+        const mime = isMime(text);
+        for (n.entries[0..n.len], 0..) |*e, i| {
+            const held = e.name[0..e.len];
+            if (if (mime) std.ascii.eqlIgnoreCase(held, text) else std.mem.eql(u8, held, text)) return i;
+        }
+        return null;
     }
 
     /// The bytes `intern(text)` would send: 0 when it's held already,
     /// refused or past `max`.
     pub fn cost(n: *const Names, text: []const u8) usize {
-        if (!formats.valid(text) or n.len == max) return 0;
-        for (n.entries[0..n.len]) |*e| if (std.mem.eql(u8, e.name[0..e.len], text)) return 0;
+        if (!formats.valid(text) or n.len == max or n.find(text) != null) return 0;
         return 8 + wire.pad4(text.len);
     }
 
@@ -268,10 +291,9 @@ pub const Names = struct {
         return n.entries[i].atom;
     }
 
-    /// The atom of `name`, 0 when it isn't known.
+    /// The atom of `name` (case aside), 0 when it isn't known.
     pub fn atomOf(n: *const Names, text: []const u8) u32 {
-        for (n.entries[0..n.len]) |*e| if (std.mem.eql(u8, e.name[0..e.len], text)) return e.atom;
-        return 0;
+        return if (n.find(text)) |i| n.entries[i].atom else 0;
     }
 
     /// The name of atom `a`, null when it isn't one held.
@@ -386,6 +408,9 @@ pub const Selection = struct {
     /// GetSelectionOwner on its way after a copy.
     owner_seq: u64 = 0,
     transfers: [max_transfers]Transfer = @splat(.{}),
+    /// Requestors whose event mask is owed back (the out buffer had no
+    /// room as their answer ended): sent by `tick` (0: a free slot).
+    unmask: [2 * max_transfers]u32 = @splat(0),
     read: Read = .{},
     /// `paste_timeout_ms`, `transfer_timeout_ms`, `reuse_ms`, `max_read`
     /// (tests shorten them).
@@ -407,6 +432,7 @@ pub const Selection = struct {
             if (cx) |c| s.endTransfer(c, t, true) catch {} else s.gpa.free(t.data);
             t.* = .{};
         };
+        if (cx) |c| s.unmaskOwed(c) catch {};
         if (s.items) |it| it.deinit(s.gpa);
         s.items = null;
         s.read.bytes.deinit(s.gpa);
@@ -426,8 +452,20 @@ pub const Selection = struct {
         }
         // All of it or none: the server's owner and ours never differ.
         var need: usize = 16 + 8;
+        var new: usize = 0;
         var types = owned.types();
-        while (types.next()) |t| need += cx.names.cost(t);
+        while (types.next()) |t| {
+            need += cx.names.cost(t);
+            new += @intFromBool(cx.names.find(t) == null);
+        }
+        // A type `Names` can't hold would be copied but never offered.
+        // (Two spellings of one new type count twice: refused a little
+        // early at the edge.)
+        if (cx.names.len + new > Names.max) {
+            owned.deinit(s.gpa);
+            log.info("{t}: {d} MIME types named already; a copy of another refused", .{ s.which, Names.max });
+            return error.InvalidFormat;
+        }
         if (!cx.conn.fits(need)) {
             owned.deinit(s.gpa);
             return error.Stalled;
@@ -470,30 +508,40 @@ pub const Selection = struct {
         switch (rd.stage) {
             .idle => {},
             .done => if (cx.now - rd.finished < s.reuse) {
-                if (rd.ok) {
-                    const name = cx.names.nameAt(rd.chosen);
-                    for (wanted) |w| if (formats.matches(w, name)) return .{ .mime = w, .data = try gpa.dupe(u8, rd.bytes.items) };
-                }
-                // What the owner offered answers the rest, as a Wayland
-                // offer's types: none of them, null at once; the type
-                // this read failed on, null; another, read.
+                // What the owner offered answers, as a Wayland offer's
+                // types: none of them, null at once; the best of them
+                // the one read, its data (or null when it failed);
+                // another, read. TARGETS refused: the read's type if
+                // wanted.
                 // ponytail: one read's data kept; an app pasting two
                 // offered types each frame reads them in turn.
                 const list = rd.offered[0 .. rd.offered_len orelse {
                     if (!rd.ok) return null;
+                    if (try s.cached(cx, gpa, wanted)) |d| return d;
                     try s.start(cx, wanted);
                     return null;
                 }];
                 switch (s.best(cx, list, wanted)) {
                     .none => return null,
                     .unknown => {},
-                    .atom => |a| if (a == rd.target and !rd.ok) return null,
+                    .atom => |a| if (a == rd.target) {
+                        if (!rd.ok) return null;
+                        if (try s.cached(cx, gpa, wanted)) |d| return d;
+                    },
                 }
             },
             // One read at a time.
             else => return null,
         }
         try s.start(cx, wanted);
+        return null;
+    }
+
+    /// The finished read's data as the first of `wanted` it matches,
+    /// null when none.
+    fn cached(s: *const Selection, cx: Ctx, gpa: std.mem.Allocator, wanted: []const []const u8) error{OutOfMemory}!?formats.Data {
+        const name = cx.names.nameAt(s.read.chosen);
+        for (wanted) |w| if (formats.matches(w, name)) return .{ .mime = w, .data = try gpa.dupe(u8, s.read.bytes.items) };
         return null;
     }
 
@@ -822,15 +870,16 @@ pub const Selection = struct {
     fn answer(s: *Selection, cx: Ctx, r: Request) Connection.Error!void {
         // An obsolete requestor's None: the target's name (§ 2.2).
         const prop = if (r.property == 0) r.target else r.property;
-        // Our own window or the root as requestor: answering would write
-        // its properties and, for INCR, set then clear its event mask,
-        // which is ours: any client could deafen us so. Dropped unanswered.
-        if (r.requestor == cx.window or r.requestor == cx.root) return;
+        // One of our own windows (the main one, a popup's...) or the root
+        // as requestor: answering would write its properties and, for
+        // INCR, set then clear its event mask, which is ours: any client
+        // could deafen us so. Dropped unanswered.
+        if (cx.conn.owns(r.requestor) or r.requestor == cx.root) return;
         // A new request for a property an answer still goes to: that
         // answer is over (the requestor asked again).
         for (&s.transfers) |*t| if (t.requestor == r.requestor and t.property == prop) try s.endTransfer(cx, t, true);
         const it = s.items orelse return s.refuse(cx, r);
-        if (r.owner != cx.window or !s.owned or (r.time != 0 and r.time < s.owned_at)) return s.refuse(cx, r);
+        if (r.owner != cx.window or !s.owned or (r.time != 0 and !atOrAfter(r.time, s.owned_at))) return s.refuse(cx, r);
         const a = cx.atoms;
         if (r.target == a.targets) {
             var list: [max_targets]u32 = undefined;
@@ -907,6 +956,9 @@ pub const Selection = struct {
             s.gpa.free(own);
             return;
         };
+        for (&s.unmask) |*u| if (u.* == r.requestor) {
+            u.* = 0;
+        };
         var b28: [28]u8 = undefined;
         const size: u32 = @intCast(@min(own.len, std.math.maxInt(u32)));
         _ = try put(cx, changeProperty(&b28, units, r.requestor, prop, cx.atoms.incr, 32, false, std.mem.asBytes(&size)) catch unreachable) orelse {
@@ -953,17 +1005,42 @@ pub const Selection = struct {
         s.gpa.free(t.data);
         t.* = .{};
         if (!restore) return;
-        for (s.transfers) |o| if (o.requestor == window) return;
-        for (cx.answers) |list| if (list) |l| for (l) |o| if (o.requestor == window) return;
+        if (s.answering(cx, window)) return;
         var b16: [16]u8 = undefined;
-        _ = try put(cx, eventMask(&b16, window, 0));
+        if (try put(cx, eventMask(&b16, window, 0)) != null) return;
+        for (&s.unmask) |*u| if (u.* == 0 or u.* == window) {
+            u.* = window;
+            return;
+        };
+        // ponytail: past 2 * max_transfers owed, the mask stays on that
+        // requestor (we hear its property changes, nothing more).
+        log.info("{t}: too many requestors' masks owed; one left", .{s.which});
+    }
+
+    /// Whether an answer of either selection still goes to `window`.
+    fn answering(s: *const Selection, cx: Ctx, window: u32) bool {
+        for (s.transfers) |o| if (o.requestor == window) return true;
+        for (cx.answers) |list| if (list) |l| for (l) |o| if (o.requestor == window) return true;
+        return false;
+    }
+
+    /// The masks owed back, as the out buffer takes them; those a new
+    /// answer goes to meanwhile dropped (it puts its mask back).
+    fn unmaskOwed(s: *Selection, cx: Ctx) Connection.Error!void {
+        for (&s.unmask) |*u| if (u.* != 0) {
+            if (!s.answering(cx, u.*)) {
+                var b16: [16]u8 = undefined;
+                _ = try put(cx, eventMask(&b16, u.*, 0)) orelse return;
+            }
+            u.* = 0;
+        };
     }
 
     /// A SelectionClear from the server: another client owns it since
     /// `time` (at or after ours: an older one is for an earlier copy).
     pub fn clear(s: *Selection, cx: Ctx, b: *const [32]u8) bool {
         if (card32(b, 12) != s.atom) return false;
-        if (card32(b, 8) == cx.window and s.owned and card32(b, 4) >= s.owned_at) s.dropItems();
+        if (card32(b, 8) == cx.window and s.owned and atOrAfter(card32(b, 4), s.owned_at)) s.dropItems();
         return true;
     }
 
@@ -988,6 +1065,9 @@ pub const Selection = struct {
             else => return false,
         }
         for (&s.transfers) |*t| if (t.requestor == window) try s.endTransfer(cx, t, false);
+        for (&s.unmask) |*u| if (u.* == window) {
+            u.* = 0;
+        };
         log.info("{t}: a requestor's window is gone", .{s.which});
         return true;
     }
@@ -1011,6 +1091,7 @@ pub const Selection = struct {
                 try s.endTransfer(cx, t, true);
             }
         };
+        try s.unmaskOwed(cx);
     }
 
     /// Milliseconds until `tick` gives up on something, if anything waits.
@@ -2208,4 +2289,153 @@ test "x11 clipboard: the last TARGETS: a text name the window doesn't know yet i
     try testing.expectEqual(null, try w.readClipboard(gpa));
     try turns(f, &w, 2);
     try testing.expectEqual(asked, f.count(24, null));
+}
+
+test "x11 clipboard: a copy of a type the names table has no room for is refused; the last copy kept and answered" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    try testing.expect(try w.setClipboard("first"));
+    try turns(f, &w, 3);
+    var name_buf: [16]u8 = undefined;
+    while (w.names.len < Names.max) _ = try w.names.intern(&w.conn, try std.fmt.bufPrint(&name_buf, "x/{d}", .{w.names.len}));
+    try turns(f, &w, 2);
+    const owners = f.count(22, null);
+    w.input_time = 60;
+    try testing.expectError(error.InvalidFormat, w.setClipboardData(&.{.{ .mime = "text/x-new", .data = "second" }}));
+    try turns(f, &w, 2);
+    try testing.expectEqual(owners, f.count(22, null));
+    try testing.expect(w.clipboard.owned);
+    try testing.expectEqual(50, w.clipboard.owned_at);
+    const kept = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(kept);
+    try testing.expectEqualStrings("first", kept);
+    // Types it holds already still go.
+    try testing.expect(try w.setClipboard("third"));
+}
+
+test "x11 clipboard: a finished read answers only when it's the best wanted type the owner offered; a better one is read" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    const gpa = testing.allocator;
+    _ = try w.names.intern(&w.conn, "text/html");
+    try turns(f, &w, 2);
+    const html = f.atom("text/html");
+    const utf8_string = f.atom("UTF8_STRING");
+    try startText(f, &w, 2, .{ utf8_string, html });
+    offer(f, &w, utf8_string, utf8_string, 8, "plain");
+    try turns(f, &w, 3);
+    try testing.expectEqual(1, pastes(&w));
+    w.clipboard.reuse = reuse_ms;
+    // Text alone: the read's.
+    const text = (try w.readClipboard(gpa)).?;
+    defer gpa.free(text);
+    try testing.expectEqualStrings("plain", text);
+    // HTML first: offered, so read, not the text.
+    const asked = f.count(24, null);
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{ "text/html", formats.text }));
+    try turns(f, &w, 2);
+    try testing.expectEqual(asked + 1, f.count(24, null));
+}
+
+test "x11 clipboard: MIME names case aside: a wanted TEXT/HTML reads the owner's text/html; a copied one is offered as text/html" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openPasting(f);
+    defer w.close();
+    const gpa = testing.allocator;
+    const html = f.intern("text/html");
+    try testing.expectEqual(null, try w.readClipboardData(gpa, &.{"TEXT/HTML"}));
+    try turns(f, &w, 2);
+    offer(f, &w, w.atoms.targets, p.atom, 32, &targetsOf(1, .{html}));
+    try turns(f, &w, 3);
+    try testing.expectEqual(html, f.nth(24, null, -1).?.card32(12));
+    offer(f, &w, html, html, 8, "<b>x</b>");
+    try turns(f, &w, 3);
+    try testing.expectEqual(1, pastes(&w));
+    w.clipboard.reuse = reuse_ms;
+    const got = (try w.readClipboardData(gpa, &.{"text/HTML"})).?;
+    defer gpa.free(got.data);
+    try testing.expectEqualStrings("<b>x</b>", got.data);
+    try testing.expectEqualStrings("text/HTML", got.mime);
+    // Ours: TARGETS lists text/html, and it's answered.
+    w.input_time = 80;
+    try testing.expect(try w.setClipboardData(&.{.{ .mime = "TEXT/HTML", .data = "<i>y</i>" }}));
+    try turns(f, &w, 3);
+    f.send(&ask_(&w, w.atoms.targets, 0x500, 90));
+    f.send(&ask_(&w, html, 0x501, 90));
+    try turns(f, &w, 2);
+    var buf: [1024]u8 = undefined;
+    var list: [64]u32 = undefined;
+    try testing.expect(hasAtom(atomsOf(f.property(other, 0x500, &buf).?.data, &list), html));
+    try testing.expectEqualStrings("<i>y</i>", f.property(other, 0x501, &buf).?.data);
+}
+
+test "x11 clipboard: a request naming any of our own resources (a popup's window) as requestor is refused, nothing touched" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    try turns(f, &w, 3);
+    const ours = w.conn.setup.resource_id_base | 0x7777;
+    try testing.expect(ours != w.window);
+    const before = f.count(2, null);
+    f.send(&test_server.selectionRequest(60, w.window, ours, w.atoms.clipboard, f.atom("UTF8_STRING"), 0x500));
+    try turns(f, &w, 2);
+    try testing.expectEqual(before, f.count(2, null));
+    var buf: [64]u8 = undefined;
+    try testing.expect(f.property(ours, 0x500, &buf) == null);
+    for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+}
+
+test "x11 clipboard: an INCR answer given up on while the out buffer is full puts our mask on the requestor back once there's room" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    try turns(f, &w, 3);
+    w.clipboard.serve_timeout = 20;
+    f.send(&ask_(&w, f.atom("UTF8_STRING"), 0x500, 60));
+    try turns(f, &w, 2);
+    try testing.expectEqual(1, countOn(f, 2, other));
+    try fill(f, &w);
+    w.conn.out_limit = w.conn.queued();
+    std.Io.sleep(testing.io, .fromMilliseconds(40), .awake) catch {};
+    for (0..3) |_| _ = try w.wait(0);
+    for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+    try drain(f, &w);
+    try turns(f, &w, 2);
+    try testing.expectEqual(2, countOn(f, 2, other));
+    try testing.expectEqual(0, f.nth(2, null, -1).?.card32(12));
+}
+
+test "x11 clipboard: server times wrap: a request and a clear just past 0xffffffff are after a copy just before it" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 0xfffffff0;
+    _ = try w.setClipboard("mine");
+    try turns(f, &w, 3);
+    f.send(&ask_(&w, f.atom("UTF8_STRING"), 0x500, 0x10));
+    try turns(f, &w, 2);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("mine", f.property(other, 0x500, &buf).?.data);
+    // One before ours (wrapped the other way) changes nothing.
+    f.send(&test_server.selectionClear(0xffffff00, w.window, w.atoms.clipboard));
+    try turns(f, &w, 2);
+    try testing.expect(w.clipboard.owned);
+    f.send(&test_server.selectionClear(0x10, w.window, w.atoms.clipboard));
+    try turns(f, &w, 2);
+    try testing.expect(!w.clipboard.owned);
 }
