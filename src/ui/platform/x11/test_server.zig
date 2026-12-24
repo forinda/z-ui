@@ -143,8 +143,9 @@ pub const Options = struct {
     /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
     offer: ?[]const u8 = null,
     /// #932: the test's owner of CLIPBOARD_MANAGER (`setOwner`) answers
-    /// a ConvertSelection of SAVE_TARGETS at once, with its property: a
-    /// clipboard manager that saved.
+    /// a ConvertSelection of SAVE_TARGETS at once: a SelectionRequest of
+    /// the text (into its window's 0x501), then the notify with its
+    /// property: a clipboard manager that saved.
     save_answer: bool = false,
     /// #793: a compositing manager owns _NET_WM_CM_S<n> of screen
     /// `compositor_screen`.
@@ -810,6 +811,8 @@ pub const Fake = struct {
                 } else if (clients(owner)) {
                     f.write(&selectionRequest(time, owner, requestor, sel, target, prop));
                 } else if (f.opts.save_answer and f.isAtom(target, "SAVE_TARGETS")) {
+                    // Asks for the text first, as a manager does.
+                    f.write(&selectionRequest(time, requestor, owner, f.internLocked("CLIPBOARD"), f.internLocked("UTF8_STRING"), 0x501));
                     f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 } else if (f.opts.offer) |text| {
                     const utf8 = for (0..f.atoms) |k| {

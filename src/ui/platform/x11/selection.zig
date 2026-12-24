@@ -89,7 +89,8 @@ pub const max_wanted = 16;
 /// The most (target, property) pairs a MULTIPLE request is read for.
 pub const max_pairs = 64;
 /// How long `close` waits for a clipboard manager after its last
-/// request or chunk (ms; GTK's wait), and at most in all.
+/// request or chunk (ms), and at most in all: zui's own bounds (the
+/// spec names none), so a silent manager holds an exit a second.
 pub const save_idle_ms = 1000;
 /// See `save_idle_ms`.
 pub const save_total_ms = 5000;
@@ -444,6 +445,8 @@ pub const Selection = struct {
     saved: Saved = .none,
     save_started: i64 = 0,
     save_heard: i64 = 0,
+    /// A request or chunk heard since `save` (the manager at work).
+    save_asked: bool = false,
     save_idle: i64 = save_idle_ms,
     save_total: i64 = save_total_ms,
     /// A MULTIPLE request whose pairs' GetProperty is on its way (one at
@@ -636,10 +639,14 @@ pub const Selection = struct {
     /// False when it isn't this selection's to us.
     pub fn notify(s: *Selection, cx: Ctx, b: *const [32]u8) Connection.Error!bool {
         const n = parseNotify(b);
-        // The clipboard manager's answer to `save` (from anyone, as the
-        // owner sends it, § 2.2): None, it didn't take the copy.
+        // The clipboard manager's answer to `save`: the server's None
+        // (no manager) at once; the owner's (§ 2.2: any client can send
+        // it) only once the manager asked for something, so another
+        // client can't end the wait before it began. None: it didn't
+        // take the copy.
         if (s.which == .clipboard and n.requestor == cx.window and n.selection == cx.atoms.clipboard_manager) {
-            if (n.target == cx.atoms.save_targets and s.saved == .waiting) {
+            const servers = b[0] & 0x80 == 0;
+            if (n.target == cx.atoms.save_targets and s.saved == .waiting and (s.save_asked or (servers and n.property == 0))) {
                 s.saved = if (n.property == 0) .refused else .done;
                 if (n.property == 0) log.info("clipboard: no clipboard manager took the copy; it goes with the app", .{});
             }
@@ -898,7 +905,7 @@ pub const Selection = struct {
         }
         for (&s.transfers) |*t| if (t.requestor != 0 and t.requestor == window and t.property == property) {
             if (state == deleted) {
-                if (s.saved == .waiting) s.save_heard = cx.now;
+                s.heard(cx);
                 try s.step(cx, t);
             }
             return true;
@@ -911,9 +918,16 @@ pub const Selection = struct {
     pub fn request(s: *Selection, cx: Ctx, b: *const [32]u8) Connection.Error!bool {
         const r = parseRequest(b);
         if (r.selection != s.atom) return false;
-        if (s.saved == .waiting) s.save_heard = cx.now;
+        s.heard(cx);
         try s.answer(cx, r);
         return true;
+    }
+
+    /// A request or chunk while `save` waits: the manager at work.
+    fn heard(s: *Selection, cx: Ctx) void {
+        if (s.saved != .waiting) return;
+        s.save_heard = cx.now;
+        s.save_asked = true;
     }
 
     fn answer(s: *Selection, cx: Ctx, r: Request) Connection.Error!void {
@@ -999,8 +1013,9 @@ pub const Selection = struct {
         if (!s.mayAnswer(cx, r)) return s.refuse(cx, r);
         const v = wire.propertyValue(bytes) catch return s.refuse(cx, r);
         var list: [2 * max_pairs]u32 = undefined;
-        if (v.type != a.atom_pair or v.format != 32 or v.bytes_after != 0 or v.value.len == 0 or v.value.len % 8 != 0 or v.value.len > 4 * list.len) {
-            log.info("{t}: a MULTIPLE request's pairs aren't ATOM_PAIR within {d}; refused", .{ s.which, max_pairs });
+        // ATOM_PAIR as § 2.6.2 says; ATOM too, as GTK takes it.
+        if ((v.type != a.atom_pair and v.type != p.atom) or v.format != 32 or v.bytes_after != 0 or v.value.len == 0 or v.value.len % 8 != 0 or v.value.len > 4 * list.len) {
+            log.info("{t}: a MULTIPLE request's pairs aren't atom pairs within {d}; refused", .{ s.which, max_pairs });
             return s.refuse(cx, r);
         }
         const pairs = list[0 .. v.value.len / 4];
@@ -1016,12 +1031,24 @@ pub const Selection = struct {
                 changed = true;
             }
         }
+        // The list and the notify, or neither: refused, the INCR
+        // answers its pairs began ended (nothing would read them).
+        if (!cx.conn.fits(@as(usize, if (changed) 24 + 4 * pairs.len else 0) + 44)) return s.refuseMultiple(cx, r, pairs);
         if (changed) {
-            if (!cx.conn.fits(24 + 4 * pairs.len + 44)) return s.refuse(cx, r);
-            const req = changeProperty(cx.scratch, cx.conn.setup.maximum_request_length, r.requestor, r.property, a.atom_pair, 32, false, std.mem.sliceAsBytes(pairs)) catch return s.refuse(cx, r);
-            _ = try put(cx, req) orelse return s.refuse(cx, r);
+            const req = changeProperty(cx.scratch, cx.conn.setup.maximum_request_length, r.requestor, r.property, a.atom_pair, 32, false, std.mem.sliceAsBytes(pairs)) catch return s.refuseMultiple(cx, r, pairs);
+            _ = try put(cx, req) orelse return s.refuseMultiple(cx, r, pairs);
         }
         try s.notifyRequestor(cx, r, r.property);
+    }
+
+    /// A MULTIPLE refused after its pairs were converted: the answers
+    /// they began by INCR ended.
+    fn refuseMultiple(s: *Selection, cx: Ctx, r: Request, pairs: []const u32) Connection.Error!void {
+        try s.refuse(cx, r);
+        var i: usize = 1;
+        while (i < pairs.len) : (i += 2) if (pairs[i] != 0) {
+            for (&s.transfers) |*t| if (t.requestor == r.requestor and t.property == pairs[i]) try s.endTransfer(cx, t, true);
+        };
     }
 
     fn add(list: *[max_targets]u32, n: *usize, a: u32) void {
@@ -1154,7 +1181,13 @@ pub const Selection = struct {
     /// `time` (at or after ours: an older one is for an earlier copy).
     pub fn clear(s: *Selection, cx: Ctx, b: *const [32]u8) bool {
         if (card32(b, 12) != s.atom) return false;
-        if (card32(b, 8) == cx.window and s.owned and atOrAfter(card32(b, 4), s.owned_at)) s.dropItems();
+        if (card32(b, 8) == cx.window and s.owned and atOrAfter(card32(b, 4), s.owned_at)) {
+            s.dropItems();
+            // While `save` waits, nothing left to hand over: done when
+            // the manager asked (managers own the clipboard once they
+            // have it), else refused.
+            if (s.saved == .waiting) s.saved = if (s.save_asked) .done else .refused;
+        }
         return true;
     }
 
@@ -1236,6 +1269,7 @@ pub const Selection = struct {
         s.saved = .waiting;
         s.save_started = cx.now;
         s.save_heard = cx.now;
+        s.save_asked = false;
         return true;
     }
 
@@ -2647,7 +2681,7 @@ test "x11 clipboard: #932: MULTIPLE: each pair answered into its property, one n
     try testing.expect(hasAtom(atomsOf(f.property(other, 0x620, &buf).?.data, &list), w.atoms.multiple));
 }
 
-test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not ATOM_PAIR, odd, past max_pairs, a second while one is read, the copy lost meanwhile; a nested MULTIPLE pair None; BadWindow quiet" {
+test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not atom pairs, odd, past max_pairs, a second while one is read, the copy lost meanwhile; a nested MULTIPLE pair None; BadWindow quiet" {
     const f = try Fake.start(.{});
     defer f.stop();
     var w = try openOn(f);
@@ -2663,12 +2697,12 @@ test "x11 clipboard: #932: MULTIPLE refused or cut: no property, not ATOM_PAIR, 
     try turns(f, &w, 2);
     try testing.expectEqual(0, notifies(f, other, &ns)[0].property);
     try testing.expectEqual(null, f.property(other, w.atoms.multiple, &buf));
-    // Hostile lists: ATOM, an odd count, too many pairs; each refused,
+    // Hostile lists: INTEGER, an odd count, too many pairs; each refused,
     // nothing converted.
     var many: [2 * max_pairs + 2]u32 = undefined;
     for (&many, 0..) |*a, i| a.* = if (i % 2 == 0) utf8_string else @intCast(0x700 + i);
     const lists = [_]struct { type: u32, data: []const u8, who: u32 }{
-        .{ .type = p.atom, .data = &targetsOf(2, .{ utf8_string, 0x701 }), .who = 0x780 },
+        .{ .type = p.integer, .data = &targetsOf(2, .{ utf8_string, 0x701 }), .who = 0x780 },
         .{ .type = w.atoms.atom_pair, .data = &targetsOf(3, .{ utf8_string, 0x701, utf8_string }), .who = 0x781 },
         .{ .type = w.atoms.atom_pair, .data = std.mem.sliceAsBytes(&many), .who = 0x782 },
         .{ .type = w.atoms.atom_pair, .data = "", .who = 0x783 },
@@ -2800,9 +2834,9 @@ test "x11 clipboard: #932: save: SAVE_TARGETS (the types copied) on the window, 
     try turns(f, &w, 2);
     try testing.expectEqual(Saved.done, c.saved);
     try testing.expectEqual(null, c.saving(Connection.now()));
-    // Refused (None): refused.
+    // Refused (the server's None): refused.
     try testing.expect(try c.save(ctxOf(&w)));
-    f.send(&test_server.selectionNotify(70, w.window, w.atoms.clipboard_manager, w.atoms.save_targets, 0, true));
+    f.send(&test_server.selectionNotify(70, w.window, w.atoms.clipboard_manager, w.atoms.save_targets, 0, false));
     try turns(f, &w, 2);
     try testing.expectEqual(Saved.refused, c.saved);
     // Silent: past the idle bound, or the total one however busy.
@@ -2894,4 +2928,250 @@ test "x11 clipboard: #932: close hands the clipboard over: no manager at once, o
         try f.waitCount(4, null, 1);
         try testing.expectEqual(0, f.count(24, null));
     }
+}
+
+test "x11 clipboard: #932: close's hand-over waits on the server alone: a wake or a closed watched fd doesn't end its wait" {
+    const linux = std.os.linux;
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    const wake: linux.fd_t = @intCast(linux.eventfd(1, linux.EFD.CLOEXEC));
+    defer _ = linux.close(wake);
+    const closed: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC));
+    _ = linux.close(closed);
+    w.wake_fd = wake;
+    w.watch_fds[0] = closed;
+    defer {
+        w.wake_fd = -1;
+        w.watch_fds[0] = -1;
+    }
+    const t = Connection.now();
+    try w.waitServer(80);
+    try testing.expect(Connection.now() - t >= 70);
+}
+
+/// `close` on a thread of its own, the test playing the clipboard
+/// manager meanwhile (test-only).
+const Closer = struct {
+    w: *Window,
+    took: i64 = 0,
+    thread: std.Thread = undefined,
+
+    fn run(c: *Closer) void {
+        const t = Connection.now();
+        c.w.close();
+        c.took = Connection.now() - t;
+    }
+
+    fn start(c: *Closer) !void {
+        c.thread = try std.Thread.spawn(.{}, run, .{c});
+    }
+};
+
+/// Waits (5 s at most) until `n` requests with `opcode` went to `window`.
+fn waitOn(f: *Fake, opcode: u8, window: u32, n: usize) !void {
+    for (0..5000) |_| {
+        if (countOn(f, opcode, window) >= n) return;
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    }
+    return error.Timeout;
+}
+
+/// A window owning the clipboard (10,000 bytes of text, a little HTML)
+/// on `f`, max_request 1024, its manager `manager`; closing on a
+/// thread, the manager's MULTIPLE (UTF8_STRING into 0x601, text/html
+/// into 0x602) answered. Its atoms copied (test-only).
+fn closeToManager(f: *Fake, c: *Closer, w: *Window, big: []u8, idle_ms: i64) !atom_names.Atoms {
+    const manager = 0x888;
+    f.setOwner(f.intern("CLIPBOARD_MANAGER"), manager);
+    w.input_time = 50;
+    _ = try w.setClipboardData(&.{ .{ .mime = formats.text, .data = pattern(big) }, .{ .mime = "text/html", .data = "<b>kept</b>" } });
+    try turns(f, w, 3);
+    const a = w.atoms;
+    const win = w.window;
+    w.clipboard.save_idle = idle_ms;
+    f.flusher = null;
+    c.* = .{ .w = w };
+    try c.start();
+    // The manager: CLIPBOARD_MANAGER converted, SAVE_TARGETS read (what
+    // the window wrote on itself), then MULTIPLE of what it lists.
+    try f.waitCount(24, null, 1);
+    const cs = f.nth(24, null, -1).?;
+    try testing.expectEqual([3]u32{ win, a.clipboard_manager, a.save_targets }, [3]u32{ cs.card32(4), cs.card32(8), cs.card32(12) });
+    var reqs: [1024]test_server.Request = undefined;
+    var listed: [32]u32 = undefined;
+    var saved: []u32 = &.{};
+    for (f.requests(&reqs)) |r| if (r.opcode == 18 and r.card32(4) == win and r.card32(8) == a.save_targets) {
+        saved = atomsOf(r.bytes[24..][0 .. 4 * r.card32(20)], &listed);
+    };
+    const utf8_string = f.atom("UTF8_STRING");
+    const html = f.atom("text/html");
+    try testing.expect(hasAtom(saved, utf8_string) and hasAtom(saved, html));
+    f.setProperty(manager, 0x600, a.atom_pair, 32, &targetsOf(4, .{ utf8_string, 0x601, html, 0x602 }), false);
+    f.send(&test_server.selectionRequest(60, win, manager, a.clipboard, a.multiple, 0x600));
+    try waitOn(f, 25, manager, 1);
+    var ns: [2]Notify = undefined;
+    try testing.expectEqual(0x600, notifies(f, manager, &ns)[0].property);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("<b>kept</b>", f.property(manager, 0x602, &buf).?.data);
+    const incr = f.property(manager, 0x601, &buf).?;
+    try testing.expectEqual(a.incr, incr.type);
+    try testing.expectEqual(big.len, std.mem.readInt(u32, incr.data[0..4], .little));
+    return a;
+}
+
+/// The manager's next INCR chunk of 0x601: its delete, the chunk after
+/// (test-only).
+fn nextChunk(f: *Fake, out: *std.ArrayList(u8)) !usize {
+    const manager = 0x888;
+    const before = countOn(f, 18, manager);
+    f.deleteProperty(manager, 0x601, true);
+    try waitOn(f, 18, manager, before + 1);
+    var buf: [8192]u8 = undefined;
+    const got = f.property(manager, 0x601, &buf) orelse return error.TestUnexpectedResult;
+    try out.appendSlice(testing.allocator, got.data);
+    return got.len;
+}
+
+test "x11 clipboard: #932: close with a clipboard manager: SAVE_TARGETS, MULTIPLE of ATOM_PAIR, a pair by INCR chunk by chunk past the idle bound (each delete heard), then its notify ends the wait" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    var c: Closer = undefined;
+    var big: [10_000]u8 = undefined;
+    const win = w.window;
+    const a = try closeToManager(f, &c, &w, &big, 300);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    // Slower than the idle bound in all, each chunk within it.
+    while (true) {
+        std.Io.sleep(testing.io, .fromMilliseconds(120), .awake) catch {};
+        if (try nextChunk(f, &got) == 0) break;
+    }
+    try testing.expectEqualSlices(u8, &big, got.items);
+    try testing.expectEqual(0, f.count(4, null)); // still waiting
+    const t = Connection.now();
+    f.send(&test_server.selectionNotify(70, win, a.clipboard_manager, a.save_targets, a.save_targets, true));
+    c.thread.join();
+    try testing.expect(Connection.now() - t < 250); // the notify, not the bound
+    try testing.expect(c.took >= 400);
+    try testing.expectEqual(1, f.count(4, null));
+}
+
+test "x11 clipboard: #932: close with a clipboard manager that dies mid-INCR: BadWindow ends its answer, the idle bound the wait" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    var c: Closer = undefined;
+    var big: [10_000]u8 = undefined;
+    _ = try closeToManager(f, &c, &w, &big, 200);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    try testing.expect(try nextChunk(f, &got) > 0);
+    // Gone: the next chunk's ChangeProperty a BadWindow, nothing more to it.
+    f.goneWindow(0x888);
+    const t = Connection.now();
+    const before = countOn(f, 18, 0x888);
+    f.deleteProperty(0x888, 0x601, true);
+    try waitOn(f, 18, 0x888, before + 1);
+    c.thread.join();
+    const after = Connection.now() - t;
+    try testing.expect(after >= 150 and after < 1500);
+    try testing.expectEqual(before + 1, countOn(f, 18, 0x888));
+    try testing.expectEqual(1, countOn(f, 2, 0x888)); // its mask not put back on a window gone
+    try testing.expectEqual(1, f.count(4, null));
+}
+
+test "x11 clipboard: #932: a MULTIPLE list typed ATOM answered as ATOM_PAIR's" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    _ = try w.setClipboard("atoms");
+    try turns(f, &w, 3);
+    f.setProperty(other, 0x600, p.atom, 32, &targetsOf(2, .{ f.atom("UTF8_STRING"), 0x601 }), false);
+    f.send(&test_server.selectionRequest(60, w.window, other, w.atoms.clipboard, w.atoms.multiple, 0x600));
+    try turns(f, &w, 3);
+    var ns: [2]Notify = undefined;
+    try testing.expectEqual(0x600, notifies(f, other, &ns)[0].property);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("atoms", f.property(other, 0x601, &buf).?.data);
+}
+
+test "x11 clipboard: #932: a MULTIPLE whose list and notify no longer fit after its pairs: refused, the INCR answers it began ended" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    try turns(f, &w, 3);
+    const r = parseRequest(&test_server.selectionRequest(60, w.window, other, w.atoms.clipboard, w.atoms.multiple, 0x600));
+    var reply: [64]u8 = undefined;
+    // UTF8_STRING by INCR (its mask and size: 44 bytes, room for 88
+    // asked), a type not copied (None: the list written back, 84 bytes).
+    const bytes = wire.testProperty(&reply, 0, w.atoms.atom_pair, 32, &targetsOf(4, .{ f.atom("UTF8_STRING"), 0x601, f.intern("image/png"), 0x602 }), 0);
+    // The server stops reading: requests wait in the out buffer.
+    f.pause(true);
+    var noop: [128 << 10]u8 = undefined;
+    var nw = wire.Writer.begin(&noop, 127, 0); // NoOperation
+    nw.skip(noop.len - 4);
+    const filler = try nw.finish(1 << 20);
+    while (!w.conn.wantsWrite()) _ = try w.conn.send(filler, &.{});
+    w.conn.out_limit = w.conn.queued() + 88 + 20;
+    try w.clipboard.multiplePairs(ctxOf(&w), r, bytes);
+    w.conn.out_limit = Connection.default_out_limit;
+    for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+    f.pause(false);
+    try turns(f, &w, 3);
+    var ns: [2]Notify = undefined;
+    try testing.expectEqualSlices(Notify, &.{.{ .time = 60, .requestor = other, .selection = w.atoms.clipboard, .target = w.atoms.multiple, .property = 0 }}, notifies(f, other, &ns));
+}
+
+test "x11 clipboard: #932: save: the copy taken by another client while waiting ends it; a notify from a client counts only once the manager asked, the server's None at once" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.setOwner(w.atoms.clipboard_manager, 0x888);
+    const c = &w.clipboard;
+    const a = w.atoms;
+    w.input_time = 50;
+    _ = try w.setClipboard("kept");
+    try turns(f, &w, 3);
+    // A client's notify before the manager asked anything: passed over,
+    // a success or a None.
+    try testing.expect(try c.save(ctxOf(&w)));
+    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, a.save_targets, true));
+    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, true));
+    try turns(f, &w, 2);
+    try testing.expectEqual(Saved.waiting, c.saved);
+    // The server's None (no owner): refused at once.
+    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, false));
+    try turns(f, &w, 2);
+    try testing.expectEqual(Saved.refused, c.saved);
+    // Once it asked, its None refuses too.
+    try testing.expect(try c.save(ctxOf(&w)));
+    f.send(&test_server.selectionRequest(60, w.window, 0x888, a.clipboard, f.atom("UTF8_STRING"), 0x500));
+    f.send(&test_server.selectionNotify(70, w.window, a.clipboard_manager, a.save_targets, 0, true));
+    try turns(f, &w, 3);
+    try testing.expectEqual(Saved.refused, c.saved);
+    // The copy taken meanwhile: nothing left to hand over, the wait ends
+    // (refused before the manager asked, done after: managers take the
+    // clipboard once they have it).
+    try testing.expect(try c.save(ctxOf(&w)));
+    f.send(&test_server.selectionClear(80, w.window, a.clipboard));
+    try turns(f, &w, 2);
+    try testing.expectEqual(Saved.refused, c.saved);
+    w.input_time = 90;
+    _ = try w.setClipboard("again");
+    try turns(f, &w, 3);
+    try testing.expect(try c.save(ctxOf(&w)));
+    f.send(&test_server.selectionRequest(95, w.window, 0x888, a.clipboard, f.atom("UTF8_STRING"), 0x500));
+    f.send(&test_server.selectionClear(100, w.window, a.clipboard));
+    try turns(f, &w, 3);
+    try testing.expectEqual(Saved.done, c.saved);
 }

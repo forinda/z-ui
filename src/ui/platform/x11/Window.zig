@@ -1307,7 +1307,7 @@ pub fn close(w: *Window) void {
     if (!w.gone and w.clipboard.owned) {
         if (!w.retired) w.retire();
         if (w.clipboard.save(w.selCtx()) catch false) while (w.clipboard.saving(Connection.now())) |ms| {
-            _ = w.wait(@intCast(@min(ms, std.math.maxInt(i32)))) catch break;
+            w.waitServer(@intCast(@min(ms, std.math.maxInt(i32)))) catch break;
         };
     }
     w.teardown();
@@ -2126,6 +2126,32 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     while (it.next()) |x| typed = try x.xim.tick(x.imCtx()) or typed;
     w.imRepeat();
     return readable or woken or repeated or pasted or typed;
+}
+
+/// #932: `wait` for `close`'s hand-over of the clipboard: the server
+/// alone, up to `timeout_ms` (cut to the selections' deadlines): its
+/// requests written, what it sent handled, the selections ticked. The
+/// wake, watched, wall-timer and app fds aren't polled: nothing drains
+/// them now, and after `Ui.deinit` they may be closed (POLLNVAL).
+pub fn waitServer(w: *Window, timeout_ms: i32) Error!void {
+    var timeout = timeout_ms;
+    for ([_]?i64{ w.clipboard.timeout(Connection.now()), w.primary.timeout(Connection.now()) }) |due| if (due) |ms| {
+        timeout = soonest(timeout, ms);
+    };
+    if (w.conn.ready()) timeout = 0;
+    var fds = [1]linux.pollfd{.{ .fd = w.conn.fd, .events = if (w.conn.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, .revents = 0 }};
+    while (true) {
+        const rc = linux.poll(&fds, 1, timeout);
+        switch (linux.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
+    if (fds[0].revents & linux.POLL.OUT != 0) try w.conn.flush();
+    if (fds[0].revents & ~@as(i16, linux.POLL.OUT) != 0 or w.conn.ready()) try w.dispatch();
+    try owedOk(w.withdraw());
+    _ = try w.tickSelections();
 }
 
 /// A request owed again (`Stalled`, out of memory): kept for a later
