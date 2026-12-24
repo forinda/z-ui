@@ -415,6 +415,7 @@ test {
     _ = @import("platform/x11/randr.zig");
     _ = @import("platform/x11/ewmh.zig");
     _ = @import("platform/x11/popup.zig");
+    _ = @import("platform/x11/xim.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");
@@ -524,6 +525,7 @@ test {
         _ = @import("platform/x11/selection.zig");
         _ = @import("platform/system_window.zig");
         _ = @import("platform/x11/test_server.zig");
+        _ = @import("platform/x11/test_xim.zig");
         _ = @import("platform/dbus/address.zig");
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");

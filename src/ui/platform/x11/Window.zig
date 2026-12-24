@@ -77,12 +77,18 @@
 //! crossings say the pointer is in) and closes it. Their requests wait
 //! for room in the out buffer. Otherwise popups stay in the window.
 //!
+//! #794: input methods through XIM (`xim.zig`): `$XMODIFIERS`' server,
+//! started at `openFromEnv` (`setImEnv`); `setTextInput` gives it the
+//! caret; while its input context has the focus, keys go to it, its
+//! commits and preedit come back as `text` and `preedit` events, and the
+//! server's repeats go through it in place of zui's.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); input methods (#794); TCP displays (#928); several windows
+//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928); several windows
 //! (`openWindow`, #929); startup notification (#931). Of #791's: one
 //! scale per window, not per monitor, from exact `Xft.dpi` only (no
 //! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
@@ -128,6 +134,7 @@ const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
 const selection = @import("selection.zig");
 const formats = @import("../formats.zig");
 const popup = @import("popup.zig");
+const xim_ = @import("xim.zig");
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -352,6 +359,10 @@ origin_asked: u32 = 0,
 grab_asked_xi: bool = false,
 /// The sequence number of the event being handled.
 event_seq: u64 = 0,
+/// #794: the input method (XIM, `xim.zig`), and whether zui's own key
+/// repeat is off for it (the server's repeats go through it).
+xim: xim_.Im,
+xim_repeat: bool = false,
 
 /// What a window's calls fail with: the connection's, or a system
 /// resource refused (a memfd).
@@ -468,6 +479,7 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
     });
     w.zone_env = .init(gpa);
     for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
     return w;
 }
 
@@ -479,7 +491,7 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
 /// XInput 2 or RENDER it opens all the same (logged at info).
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
     const s = conn.setup.screen;
-    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined, .argb_visual = s.argb_visual };
+    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined, .argb_visual = s.argb_visual, .xim = .init(gpa) };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const deadline = Connection.now() + Connection.setup_timeout_ms;
@@ -892,8 +904,10 @@ fn askAgain(w: *Window, a: Ask) Error!void {
 /// The keyboard's repeat as the server says: its controls' delay and rate
 /// (and per-key bits) when it detects autorepeat, else none (its own).
 fn applyRepeat(w: *Window) void {
-    const ctl = w.controls orelse return w.keys.repeatInfo(if (w.detectable) 25 else 0, w.keys.delay);
-    w.keys.repeatInfo(if (w.detectable) ctl.rate() else 0, ctl.delay);
+    // Through an input method the server's repeats are the keys'.
+    const ours = w.detectable and !w.xim_repeat;
+    const ctl = w.controls orelse return w.keys.repeatInfo(if (ours) 25 else 0, w.keys.delay);
+    w.keys.repeatInfo(if (ours) ctl.rate() else 0, ctl.delay);
     if (w.keys.keymap) |*km| xkb.applyRepeats(km, &ctl);
 }
 
@@ -912,6 +926,7 @@ const SubstructureRedirectMask = 1 << 20;
 
 /// Destroys the window and closes the connection.
 pub fn close(w: *Window) void {
+    w.xim.stop(w.imCtx());
     w.closePopups() catch {};
     w.freePopupResources() catch {};
     const cx = w.selCtx();
@@ -989,6 +1004,48 @@ fn changePropertyOn(w: *Window, window: u32, property: u32, @"type": u32, format
 /// `open`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return if (w.zone_env) |*m| m else null;
+}
+
+/// Starts the input method `env` names (`XMODIFIERS`' `@im=`, as
+/// Xlib; `openFromEnv` passes the process's): its server looked for at
+/// once, nothing waited for (`xim.zig`). None named: keys as they are.
+/// The strings are copied.
+pub fn setImEnv(w: *Window, env: xim_.Env) Error!void {
+    try w.xim.start(w.imCtx(), env);
+    w.imRepeat();
+}
+
+/// Says where the app's caret is (pixels), for input methods, or null
+/// when nothing takes text (Wayland's `setTextInput`): with the keyboard
+/// focus, keys go through the input method, its windows placed there.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    try w.xim.want(w.imCtx(), area, w.activated);
+    w.imRepeat();
+}
+
+/// What the input method's calls need of the window (tests call it too).
+pub fn imCtx(w: *Window) xim_.Ctx {
+    return .{ .conn = &w.conn, .root = w.root, .window = w.window, .atoms = &w.atoms, .now = Connection.now(), .event_seq = w.event_seq, .owner = w, .local = imLocal, .push = imPush };
+}
+
+/// A key the input method gave back, or kept from it: handled as the
+/// server's (on the window or one of its popups).
+fn imLocal(owner: *anyopaque, b: *const [32]u8) void {
+    const w: *Window = @ptrCast(@alignCast(owner));
+    if (w.inputOffset(card32(b, 12)) != null) w.keyEvent(b, b[0] & 0x7f == 2);
+}
+
+fn imPush(owner: *anyopaque, e: Event) void {
+    const w: *Window = @ptrCast(@alignCast(owner));
+    w.push(e);
+}
+
+/// zui's key repeat off while keys go through the input method (the
+/// server's repeats go through it), back once they don't.
+fn imRepeat(w: *Window) void {
+    if (w.xim.focused() == w.xim_repeat) return;
+    w.xim_repeat = !w.xim_repeat;
+    w.applyRepeat();
 }
 
 /// Puts `text` on the clipboard (plain text): the window owns CLIPBOARD
@@ -1516,7 +1573,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     }
-    for ([_]?i64{ w.clipboard.timeout(t), w.primary.timeout(t) }) |due_ms| if (due_ms) |ms| {
+    for ([_]?i64{ w.clipboard.timeout(t), w.primary.timeout(t), w.xim.timeout(t) }) |due_ms| if (due_ms) |ms| {
         const soon: i32 = @intCast(@min(ms, std.math.maxInt(i32)));
         timeout = if (timeout < 0) soon else @min(timeout, soon);
     };
@@ -1556,7 +1613,9 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     const repeated = w.keys.tick(&w.events, Connection.now());
     const pasted = try w.tickSelections();
-    return readable or woken or repeated or pasted;
+    const typed = try w.xim.tick(w.imCtx());
+    w.imRepeat();
+    return readable or woken or repeated or pasted or typed;
 }
 
 /// Reads what the server sent, without blocking, and handles it: at
@@ -1571,6 +1630,7 @@ pub fn dispatch(w: *Window) Error!void {
     w.flushLeave();
     _ = w.announce();
     w.pushSize();
+    w.imRepeat();
 }
 
 /// Handles at most `most` whole messages read; how many it did.
@@ -1589,7 +1649,7 @@ fn drain(w: *Window, most: usize) Error!usize {
                 try w.handleEvent(m.bytes[0..32]);
             },
             .err => try w.handleError(m.bytes, m.seq),
-            .reply => if (w.answered(m.seq)) |a| {
+            .reply => if (try w.xim.reply(w.imCtx(), m.seq, m.bytes)) {} else if (w.answered(m.seq)) |a| {
                 try w.take(a, m.bytes);
             } else if (!w.names.reply(m.seq, m.bytes)) {
                 if (!try w.clipboard.reply(w.selCtx(), m.seq, m.bytes)) _ = try w.primary.reply(w.selCtx(), m.seq, m.bytes);
@@ -1672,7 +1732,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
                 try w.ask(.net_state);
             }
         },
-        17 => if (w.popupByXid(card32(b, 8))) |pp| { // DestroyNotify
+        17 => if (try w.xim.destroyed(w.imCtx(), b)) {} else if (w.popupByXid(card32(b, 8))) |pp| { // DestroyNotify
             // Another client destroyed a popup: done, its XID not ours.
             pp.destroyed = true;
             try w.endPopup(pp);
@@ -1691,7 +1751,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             w.popup_changes +%= 1;
             try w.closePopups();
         },
-        33, 33 | 0x80 => if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
+        33, 33 | 0x80 => if (try w.xim.clientMessage(w.imCtx(), b)) {} else if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
             const what = card32(b, 12);
             if (what == w.atoms.wm_delete_window) w.push(.close);
             if (what == w.atoms.net_wm_ping) try w.pong(b);
@@ -1708,12 +1768,16 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b)) {
             _ = try w.primary.notify(w.selCtx(), b);
         },
-        2, 3 => if (w.inputOffset(card32(b, 12)) != null) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
+        // KeyPress, KeyRelease: through the input method when it takes them.
+        2, 3 => if (w.inputOffset(card32(b, 12)) != null and b[1] >= 8) {
+            if (b[0] == 2) w.input_time = card32(b, 4);
+            if (!try w.xim.key(w.imCtx(), b)) w.keyEvent(b, b[0] == 2);
+        },
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
         // the keyboard is grabbed; the pointer's window's under
         // PointerRoot focus (NotifyPointer) is only without a window
         // manager (GTK's rule).
-        9, 10 => if (card32(b, 4) == w.window and b[1] != notify_inferior and (b[1] != notify_pointer or !w.wm) and b[8] != notify_while_grabbed) w.focus(b[0] == 9),
+        9, 10 => if (card32(b, 4) == w.window and b[1] != notify_inferior and (b[1] != notify_pointer or !w.wm) and b[8] != notify_while_grabbed) try w.focus(b[0] == 9),
         4, 5, 6, 7, 8 => if (w.xi == null) if (w.inputOffset(card32(b, 12))) |off| try w.corePointer(b, off),
         else => {},
     }
@@ -1728,6 +1792,8 @@ fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
     // A paste's chunks on our property, a requestor's deletes on its own.
     const cx = w.selCtx();
     if (try w.clipboard.propertyChanged(cx, window, atom, b[16]) or try w.primary.propertyChanged(cx, window, atom, b[16])) return;
+    // The input method's properties, and the root's list of servers.
+    if (try w.xim.propertyChanged(w.imCtx(), window, atom, b[16])) return;
     if (window == w.root and atom == p.resource_manager) return w.ask(.resources);
     if (window != w.window or !w.mapped) return;
     if (atom == w.atoms.net_wm_state) return if (w.wm_mapped) w.ask(.net_state);
@@ -1755,7 +1821,8 @@ fn keyEvent(w: *Window, b: *const [32]u8, pressed: bool) void {
     w.keys.modifiers(state & 0xff, 0, 0, (state >> 13) & 3);
     if (pressed) {
         w.input_time = card32(b, 4);
-        if (w.down.isSet(code) and w.detectable) return;
+        // Through an input method the server's repeats are the keys'.
+        if (w.down.isSet(code) and w.detectable and !w.xim_repeat) return;
         w.down.set(code);
     } else w.down.unset(code);
     w.pushSize();
@@ -1763,14 +1830,18 @@ fn keyEvent(w: *Window, b: *const [32]u8, pressed: bool) void {
 }
 
 /// The keyboard focus coming or going: an enter or leave when it changes.
-fn focus(w: *Window, in: bool) void {
+fn focus(w: *Window, in: bool) Error!void {
     if (in == w.activated) return;
     w.activated = in;
+    // Keys the input method holds come before the leave.
+    if (!in) try w.xim.want(w.imCtx(), w.xim.area, false);
     w.pushSize();
     if (in) w.keys.enter(&w.events) else {
         w.keys.leave(&w.events);
         w.down = .empty;
     }
+    if (in) try w.xim.want(w.imCtx(), w.xim.area, true);
+    w.imRepeat();
 }
 
 /// XKB's events: the keymap or controls asked again, the modifiers and
@@ -1914,6 +1985,7 @@ fn pong(w: *Window, b: *const [32]u8) Error!void {
 }
 
 fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
+    if (try w.xim.failed(w.imCtx(), seq, b)) return;
     if (w.answered(seq)) |a| return w.take(a, null);
     if (w.names.failed(seq)) return;
     // Both: a requestor gone may have had an answer from each.

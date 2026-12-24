@@ -24,6 +24,7 @@
 //! TranslateCoordinates as told (`origin`, `origin_reply`), the grabs
 //! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
 //! `grab_status` (the first `grab_refusals` refused), each CRTC's place (`crtc_rects`).
+//! #794: InternAtom's only-if-exists (None for a name nobody interned).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -512,6 +513,14 @@ pub const Fake = struct {
 
     /// The `i`th request with `opcode` (and `minor`), from the last when
     /// `i` is negative.
+    /// Forgets the requests logged so far (the log keeps 1024), so a
+    /// test sending many can go on watching (#794).
+    pub fn forget(f: *Fake) void {
+        f.acquire();
+        defer f.release();
+        f.log_len = 0;
+    }
+
     pub fn nth(f: *Fake, opcode: u8, minor: ?u8, i: isize) ?Request {
         f.acquire();
         defer f.release();
@@ -679,7 +688,11 @@ pub const Fake = struct {
                 if (f.opts.hang_up_at_intern) return f.hangUp();
                 const n = std.mem.readInt(u16, req[4..6], .little);
                 const name = req[8..][0..n];
-                const a = f.internLocked(name);
+                // only-if-exists: None for a name nobody interned.
+                const known = for (0..f.atoms) |k| {
+                    if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], name)) break true;
+                } else false;
+                const a = if (req[1] != 0 and !known) 0 else f.internLocked(name);
                 std.mem.writeInt(u32, out[8..12], if (f.opts.atom_zero) 0 else a, .little);
                 f.write(&out);
             },

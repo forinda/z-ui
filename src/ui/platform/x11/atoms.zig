@@ -84,6 +84,17 @@ pub const Atoms = struct {
     net_wm_cm_s: u32,
     net_wm_window_type_popup_menu: u32,
     net_wm_window_type_tooltip: u32,
+    // #794: XIM (the XIM Transport Specification's X transport): the
+    // root's list of servers, the connect and data messages, the
+    // properties zui sends long messages in.
+    xim_servers: u32,
+    xim_xconnect: u32,
+    xim_protocol: u32,
+    xim_moredata: u32,
+    zui_xim_0: u32,
+    zui_xim_1: u32,
+    zui_xim_2: u32,
+    zui_xim_3: u32,
 };
 
 /// Each field's atom name.
@@ -97,7 +108,8 @@ pub const names = blk: {
         const n = up;
         // net_wm_x → _NET_WM_X (motif_, gtk_ the same); the others as
         // they are.
-        const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_");
+        const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_") or
+            (std.mem.startsWith(u8, f, "xim_") and !std.mem.eql(u8, f, "xim_servers"));
         o.* = if (private) "_" ++ &n else &n;
     }
     break :blk out;
@@ -147,7 +159,12 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "net_wm_cm_s", "_NET_WM_CM_S" },
         .{ "net_wm_window_type_popup_menu", "_NET_WM_WINDOW_TYPE_POPUP_MENU" },
         .{ "net_wm_window_type_tooltip", "_NET_WM_WINDOW_TYPE_TOOLTIP" },
+        .{ "xim_servers", "XIM_SERVERS" },
+        .{ "xim_xconnect", "_XIM_XCONNECT" },
+        .{ "xim_moredata", "_XIM_MOREDATA" },
+        .{ "zui_xim_3", "ZUI_XIM_3" },
     };
+    @setEvalBranchQuota(10_000);
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
 }
 
