@@ -35,13 +35,23 @@
 //! keys the app's, keys plain (`gone`); it coming back makes the IC
 //! again, the focus and caret sent again.
 //!
-//! Untrusted: replies and signals count only from the unique name that
-//! answered `CreateInputContext` (on IBus's own bus: none, or
-//! `org.freedesktop.IBus`, which only the daemon can be there), on our
+//! Untrusted: IBus's own bus is taken only when its address file's
+//! daemon (`IBUS_DAEMON_PID`) is alive, the socket's peer is this user
+//! or root (`SO_PEERCRED`, before a byte is sent: an abstract name
+//! anyone may bind) and the server's guid is the address's; replies and
+//! signals count only from the unique name that answered
+//! `CreateInputContext` (on IBus's own bus: none, or
+//! `org.freedesktop.IBus`, which only the daemon, our peer, can be
+//! there), errors also from the bus (`org.freedesktop.DBus`), on our
 //! IC's path and interface, with their exact signatures; owners only
 //! from the bus's `NameOwnerChanged`; text cleaned (`xim.cleanText`),
 //! commits cut at `max_commit`, preedit segments at `ime.max_segments`,
-//! held keys at `max_held`.
+//! held keys at `max_held` (past it a key is dropped).
+//!
+//! Windows taking turns: the old one's preedit cleared, the IC's `Reset`
+//! asked with an answer, and what the IM sends until it's answered (a
+//! commit of the old field's text) goes to the old window; held keys
+//! settle to the window they came from.
 //!
 //! ponytail: `open` blocks at most `connect_timeout_ms` (before the
 //! first frame); IBus's own bus hanging up (`ibus restart`) leaves keys
@@ -55,7 +65,9 @@
 //! per restart); a service gone for good leaves keys plain, XIM not
 //! started then (only one never ready falls back); a caret after a
 //! focus-in goes at the window's last known place, then where it is
-//! once asked.
+//! once asked; windows switched twice before the first `Reset` is
+//! answered send the first's late commits to the second (one window
+//! waited on); a `Reset` unanswered `answer_ms` ends the wait.
 //!
 //! Spec: https://dbus.freedesktop.org/doc/dbus-specification.html;
 //! fcitx5's dbusfrontend and fcitx5-gtk's fcitxgclient.c; IBus's
@@ -64,6 +76,9 @@
 const std = @import("std");
 const linux = std.os.linux;
 const Connection = @import("Connection.zig");
+const address = @import("address.zig");
+const auth = @import("auth.zig");
+const x11 = @import("../x11/Connection.zig");
 const wire = @import("wire.zig");
 const ime = @import("ime.zig");
 const files = @import("../wayland/files.zig");
@@ -187,6 +202,20 @@ keys_len: usize = 0,
 /// Keys are the app's until the IM says anything (`answer_ms`).
 stalled: bool = false,
 preedit_shown: bool = false,
+/// IBus's preedit as last updated (shown or not): `ShowPreeditText`
+/// shows it again.
+ibus_text: [max_preedit]u8 = undefined,
+ibus_len: usize = 0,
+ibus_caret: ?usize = null,
+/// The window the IM's commits and given-back keys go to until the
+/// `Reset` sent as the focus left it is answered (`leave_serial`; null
+/// with `leave_pending`: it closed, they're dropped).
+leaving: ?*anyopaque = null,
+leave_pending: bool = false,
+leave_serial: u32 = 0,
+leave_at: i64 = 0,
+/// A key past `max_held` was dropped: the rest aren't logged.
+dropped: bool = false,
 /// Events given the app (`poll`, `tick` say whether any were).
 pushed: u32 = 0,
 /// A stranger's message was logged: the rest aren't.
@@ -214,7 +243,7 @@ pub fn open(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, now: i6
                 return null;
             };
             defer gpa.free(addr);
-            break :blk Connection.openAddress(gpa, addr, connect_timeout_ms);
+            break :blk (openOwnBus(gpa, addr, linux.getuid()) catch |e| break :blk e) orelse return null;
         },
     } catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -258,10 +287,41 @@ fn ibusAddress(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) erro
     return null;
 }
 
+/// The address in IBus's file at `path`, null when its daemon
+/// (`IBUS_DAEMON_PID`) isn't a live process of ours: a file left by an
+/// IBus that died names a socket anyone may bind since.
 fn addressIn(gpa: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}!?[]u8 {
     const text = (try files.read(gpa, path, 4096)) orelse return null;
     defer gpa.free(text);
+    if (ime.ibusPidOf(text)) |pid| {
+        // No such process (ESRCH), or another user's (EPERM): stale.
+        if (pid <= 0 or linux.errno(linux.kill(pid, @fromBackingInt(@intCast(0)))) != .SUCCESS) {
+            log.info("IBus's address file names a daemon that isn't running: ignored", .{});
+            return null;
+        }
+    }
     return try gpa.dupe(u8, ime.ibusAddressOf(text) orelse return null);
+}
+
+/// IBus's own bus at `addr`: connected, its peer checked (root or `uid`)
+/// before anything is sent, then the handshake, its guid the address's.
+/// Null (logged at info) when either check fails; within
+/// `connect_timeout_ms`.
+fn openOwnBus(gpa: std.mem.Allocator, addr: []const u8, uid: u32) Connection.OpenError!?Connection {
+    const deadline = auth.nowMs() + connect_timeout_ms;
+    const sock = try address.connectAddress(addr, connect_timeout_ms);
+    if (!x11.peerIs(sock, uid)) {
+        _ = linux.close(sock);
+        log.info("IBus's bus is another user's: XIM", .{});
+        return null;
+    }
+    var conn = try Connection.fromFd(gpa, sock, @intCast(@max(1, deadline - auth.nowMs())));
+    if (!ime.guidsMatch(addr, &conn.guid)) {
+        conn.deinit();
+        log.info("IBus's bus isn't the server its address names: XIM", .{});
+        return null;
+    }
+    return conn;
 }
 
 /// The process's name (`/proc/self/comm`, cleaned), else "zui": what
@@ -332,6 +392,12 @@ pub fn owner(im: *const InputMethod) []const u8 {
 /// when it moves between windows).
 pub fn want(im: *InputMethod, cx: Ctx, area: ?Event.Area, active: bool, place: ?[2]i32) error{OutOfMemory}!void {
     if (!active and im.target != null and im.target != cx.owner) return;
+    if (im.target) |old| if (old != cx.owner and im.preedit_shown) {
+        im.preedit_shown = false;
+        im.pushed +%= 1;
+        cx.push(old, .{ .preedit = .{} });
+    };
+    if (im.target != cx.owner) im.ibus_len = 0;
     im.target = cx.owner;
     im.area = area;
     im.active = active;
@@ -344,8 +410,12 @@ pub fn want(im: *InputMethod, cx: Ctx, area: ?Event.Area, active: bool, place: ?
 pub fn key(im: *InputMethod, cx: Ctx, k: Key) error{OutOfMemory}!bool {
     if (!im.focused() or im.focus_target != cx.owner) return false;
     if (im.keys_len == max_held) {
-        im.endKeys(cx);
-        return false;
+        // ponytail: dropped, not the app's: the IM may still answer the
+        // held ones (typed twice, out of order); a queue of the app's
+        // keys behind them if 64 in flight is ever reached by a live IM.
+        if (!im.dropped) log.info("input method: {d} keys unanswered, one dropped (and any more)", .{max_held});
+        im.dropped = true;
+        return true;
     }
     const serial = im.sendKey(k) catch |e| {
         try im.lose(cx, e);
@@ -365,6 +435,7 @@ pub fn forget(im: *InputMethod, cx: Ctx) error{OutOfMemory}!void {
         n += 1;
     };
     im.keys_len = n;
+    if (im.leaving == cx.owner) im.leaving = null;
     if (im.focus_target == cx.owner and !im.focus_sent) im.focus_target = null;
     if (im.target != cx.owner) return;
     im.preedit_shown = false;
@@ -405,6 +476,7 @@ pub fn tick(im: *InputMethod, cx: Ctx) error{OutOfMemory}!bool {
         log.info("input method {s}: no input context made in time", .{im.service.names[im.name_index]});
         try im.createFailed(cx);
     }
+    if (im.leave_pending and cx.now >= im.leave_at + answer_ms) im.endLeave();
     if (im.keys_len > 0 and cx.now >= im.keys[0].at + answer_ms) {
         log.info("input method {s}: no answer, keys typed without it", .{im.service.names[im.name_index]});
         im.endKeys(cx);
@@ -417,6 +489,7 @@ pub fn tick(im: *InputMethod, cx: Ctx) error{OutOfMemory}!bool {
 pub fn timeout(im: *const InputMethod, now: i64) ?i64 {
     var due: ?i64 = null;
     if (im.state == .creating) due = im.deadline;
+    if (im.leave_pending) due = if (due) |d| @min(d, im.leave_at + answer_ms) else im.leave_at + answer_ms;
     if (im.keys_len > 0) {
         const k = im.keys[0].at + answer_ms;
         due = if (due) |d| @min(d, k) else k;
@@ -433,8 +506,12 @@ fn take(im: *InputMethod, cx: Ctx, m: wire.Message) error{OutOfMemory}!void {
         .method_return, .@"error" => {
             const serial = f.reply_serial orelse return;
             if (im.state == .creating and serial == im.create_serial) return im.created(cx, m);
-            if (!im.fromIm(f.sender)) return;
-            im.stalled = false;
+            // The bus's error for a call of ours (the IM gone: no
+            // answer, ServiceUnknown): settles it as unanswered.
+            const from_bus = h.kind == .@"error" and std.mem.eql(u8, f.sender orelse "", "org.freedesktop.DBus");
+            if (!from_bus and !im.fromIm(f.sender)) return;
+            if (!from_bus) im.stalled = false;
+            if (im.leave_pending and serial == im.leave_serial) return im.endLeave();
             for (im.keys[0..im.keys_len]) |*k| if (k.serial == serial) {
                 k.answer = h.kind == .method_return and std.mem.eql(u8, f.signature, "b") and blk: {
                     var r = m.reader();
@@ -482,6 +559,10 @@ fn fromIm(im: *const InputMethod, sender: ?[]const u8) bool {
 /// `CreateInputContext`'s answer.
 fn created(im: *InputMethod, cx: Ctx, m: wire.Message) error{OutOfMemory}!void {
     const f = m.header.fields;
+    if (m.header.kind == .@"error" and std.mem.eql(u8, f.sender orelse "", "org.freedesktop.DBus")) {
+        log.info("input method {s}: {s}", .{ im.service.names[im.name_index], f.error_name orelse "an error" });
+        return im.createFailed(cx);
+    }
     if (im.service.own_bus) {
         if (!im.fromIm(f.sender)) return;
     } else {
@@ -559,17 +640,17 @@ fn createFailed(im: *InputMethod, cx: Ctx) error{OutOfMemory}!void {
 /// The service's owner changed: gone when it left, the IC made again
 /// when it came.
 fn ownerChanged(im: *InputMethod, cx: Ctx, old: []const u8, new: []const u8) error{OutOfMemory}!void {
-    if (new.len == 0) {
-        if (im.state != .ready or !std.mem.eql(u8, old, im.owner())) return;
+    // Left, or handed straight to another (`replace`): gone, then back.
+    if (im.state == .ready and std.mem.eql(u8, old, im.owner())) {
         log.info("input method {s} left: keys typed without it", .{im.service.names[im.name_index]});
         im.endKeys(cx);
-        im.clearPreedit(cx);
+        im.forgetPreedit(cx);
+        im.endLeave();
         im.state = .gone;
         im.focus_sent = false;
         im.owner_len = 0;
-        return;
     }
-    if (im.state != .gone) return;
+    if (new.len == 0 or im.state != .gone) return;
     im.owner_len = 0;
     im.create(cx.now, false) catch |e| try im.lose(cx, e);
 }
@@ -596,8 +677,16 @@ fn signal(im: *InputMethod, cx: Ctx, m: wire.Message) wire.Error!void {
         .ibus => if (std.mem.eql(u8, member, "CommitText")) {
             im.commit(cx, try ime.ibusCommit(m, &buf));
         } else if (std.mem.eql(u8, member, "UpdatePreeditText")) {
-            im.preedit(cx, try ime.ibusPreedit(m, buf[0..max_preedit]));
+            const p = try ime.ibusPreedit(m, buf[0..max_preedit]);
+            @memcpy(im.ibus_text[0..p.text.len], p.text);
+            im.ibus_len = p.text.len;
+            im.ibus_caret = p.caret;
+            if (p.visible) im.preedit(cx, p) else im.clearPreedit(cx);
+        } else if (std.mem.eql(u8, member, "ShowPreeditText")) {
+            if (sig.len != 0) return error.Malformed;
+            im.preedit(cx, .{ .text = im.ibus_text[0..im.ibus_len], .caret = im.ibus_caret });
         } else if (std.mem.eql(u8, member, "HidePreeditText")) {
+            if (sig.len != 0) return error.Malformed;
             im.clearPreedit(cx);
         } else if (std.mem.eql(u8, member, "ForwardKeyEvent")) {
             if (!std.mem.eql(u8, sig, "uuu")) return error.Malformed;
@@ -612,17 +701,20 @@ fn signal(im: *InputMethod, cx: Ctx, m: wire.Message) wire.Error!void {
 
 fn commit(im: *InputMethod, cx: Ctx, text: []const u8) void {
     if (text.len == 0) return;
-    im.clearPreedit(cx);
+    if (!im.leave_pending) im.clearPreedit(cx);
     var i: usize = 0;
     while (i < text.len) {
         var n = @min(text.len - i, Event.Text.max_text);
         while (i + n < text.len and text[i + n] & 0xc0 == 0x80) n -= 1;
-        im.push(cx, .{ .text = .init(text[i..][0..n]) });
+        im.pushOut(cx, .{ .text = .init(text[i..][0..n]) });
         i += n;
     }
 }
 
+/// A preedit for the window the IM is for; while the old one's `Reset`
+/// waits, the old field's: dropped (its preedit was cleared).
 fn preedit(im: *InputMethod, cx: Ctx, p: ime.Preedit) void {
+    if (im.leave_pending) return;
     if (p.text.len == 0 and !im.preedit_shown) return;
     im.preedit_shown = p.text.len > 0;
     im.push(cx, .{ .preedit = .init(p.text, p.caret) });
@@ -634,9 +726,15 @@ fn clearPreedit(im: *InputMethod, cx: Ctx) void {
     im.push(cx, .{ .preedit = .{} });
 }
 
+/// The preedit cleared and IBus's forgotten: the focus left.
+fn forgetPreedit(im: *InputMethod, cx: Ctx) void {
+    im.clearPreedit(cx);
+    im.ibus_len = 0;
+}
+
 fn forward(im: *InputMethod, cx: Ctx, f: ime.Forwarded) void {
-    im.push(cx, .{ .key = f.key });
-    if (f.text) |t| im.push(cx, .{ .text = t });
+    im.pushOut(cx, .{ .key = f.key });
+    if (f.text) |t| im.pushOut(cx, .{ .text = t });
 }
 
 /// To the window the IM is for, if any.
@@ -644,6 +742,20 @@ fn push(im: *InputMethod, cx: Ctx, e: Event) void {
     const t = im.target orelse return;
     im.pushed +%= 1;
     cx.push(t, e);
+}
+
+/// A commit or given-back key: to the window the focus left while its
+/// `Reset` waits (none once it closed), else as `push`.
+fn pushOut(im: *InputMethod, cx: Ctx, e: Event) void {
+    if (!im.leave_pending) return im.push(cx, e);
+    const t = im.leaving orelse return;
+    im.pushed +%= 1;
+    cx.push(t, e);
+}
+
+fn endLeave(im: *InputMethod) void {
+    im.leave_pending = false;
+    im.leaving = null;
 }
 
 /// Answered keys from the first: those the IM left the app's.
@@ -680,13 +792,21 @@ fn apply(im: *InputMethod, cx: Ctx) error{OutOfMemory}!void {
 fn applyCalls(im: *InputMethod, cx: Ctx) (Connection.Error || error{OutOfMemory})!void {
     const on = im.active and im.area != null and im.target != null;
     if (im.focus_sent and (!on or im.focus_target != im.target)) {
-        im.endKeys(cx);
+        // Held keys stay: their answers settle them to their window.
+        if (im.focus_target == im.target) im.forgetPreedit(cx);
         _ = try im.icCall("FocusOut", "", "");
         im.focus_sent = false;
     }
     if (!on) return;
     if (!im.focus_sent) {
-        if (im.focus_target != null and im.focus_target != im.target) _ = try im.icCall("Reset", "", "");
+        if (im.focus_target != null and im.focus_target != im.target) {
+            // What answers the old focus (its commit) is the old
+            // window's until this is answered (messages keep order).
+            im.leave_serial = try im.icCallReply("Reset", "", "");
+            im.leaving = im.focus_target;
+            im.leave_pending = true;
+            im.leave_at = cx.now;
+        }
         _ = try im.icCall("FocusIn", "", "");
         im.focus_sent = true;
         im.focus_target = im.target;
@@ -791,7 +911,8 @@ fn lose(im: *InputMethod, cx: Ctx, e: anyerror) error{OutOfMemory}!void {
     if (e == error.OutOfMemory) return error.OutOfMemory;
     log.info("the input method's bus is gone ({t}): keys typed without it", .{e});
     im.endKeys(cx);
-    im.clearPreedit(cx);
+    im.forgetPreedit(cx);
+    im.endLeave();
     im.state = if (im.ever_ready) .gone else .failed;
     im.focus_sent = false;
     if (!im.hung) im.conn.deinit();
@@ -979,6 +1100,24 @@ const Pair = struct {
         var cr = cap.message.reader();
         try testing.expectEqual(fcitx_capabilities, try cr.uint64());
         try p.skipCall("AddMatch", "/org/freedesktop/DBus");
+    }
+
+    /// IBus's handshake: CreateInputContext answered by `sender`,
+    /// SetCapabilities (and the IC's AddMatch on a session bus).
+    fn ibusReady(p: *Pair, rec: *Rec, sender: ?[]const u8) !void {
+        const session = !p.im.service.own_bus;
+        if (session) try p.skipCall("AddMatch", "/org/freedesktop/DBus");
+        var c = try p.expectCall("CreateInputContext", "/org/freedesktop/IBus");
+        defer c.deinit(testing.allocator);
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try w.objectPath(ibus_ic);
+        try p.replyFrom(sender, c.message, "o", body.items);
+        _ = try p.im.poll(rec.cx(0));
+        try testing.expectEqual(State.ready, p.im.state);
+        try p.skipCall("SetCapabilities", ibus_ic);
+        if (session) try p.skipCall("AddMatch", "/org/freedesktop/DBus");
     }
 
     /// An fcitx IM made and ready (test-only).
@@ -1169,7 +1308,8 @@ test "dbus input method: no IC within setup_ms or an error: the next name, then 
     var c2 = try p.expectCall("CreateInputContext", fcitx.path);
     defer c2.deinit(testing.allocator);
     try testing.expectEqualStrings("org.freedesktop.portal.Fcitx", c2.message.header.fields.destination.?);
-    try p.errorFrom(":1.9", c2.message, "org.freedesktop.DBus.Error.ServiceUnknown");
+    // The bus's own error (nobody owns the name), not the IM's.
+    try p.errorFrom("org.freedesktop.DBus", c2.message, "org.freedesktop.DBus.Error.ServiceUnknown");
     _ = try p.im.poll(rec.cx(setup_ms + 1));
     try testing.expect(p.im.failed());
     // A late answer from the first changes nothing.
@@ -1262,21 +1402,23 @@ test "dbus input method: strangers' signals and answers, other paths, interfaces
     try testing.expect(p.im.focused());
 }
 
-test "dbus input method: max_held keys, then all the app's; a commit past max_commit cut" {
+test "dbus input method: past max_held keys a key is dropped; a commit past max_commit cut" {
     var rec: Rec = .{};
     var p: Pair = try .init(testing.allocator, &fcitx);
     defer p.deinit();
     try p.fcitxReady(&rec, "org.fcitx.Fcitx5", ":1.5");
     try p.focusIn(&rec, ic_path, "SetCursorRect");
     for (0..max_held) |_| try testing.expect(try p.im.key(rec.cx(0), testKey(38, 'a', false)));
-    try testing.expect(!try p.im.key(rec.cx(0), testKey(39, 's', false)));
-    const got = rec.take();
-    try testing.expectEqual(max_held, std.mem.count(u8, got, "local 38\n"));
-    try testing.expectEqual(@as(usize, 0), p.im.keys_len);
+    // One more: dropped, the held ones still the IM's.
+    try testing.expect(try p.im.key(rec.cx(0), testKey(39, 's', false)));
+    try testing.expectEqualStrings("", rec.take());
+    try testing.expectEqual(@as(usize, max_held), p.im.keys_len);
     for (0..max_held) |_| {
         var k = try p.takeKey(ic_path);
-        k.deinit(testing.allocator);
+        try p.answer(":1.5", &k, true);
     }
+    _ = try p.im.poll(rec.cx(0));
+    try testing.expectEqual(@as(usize, 0), p.im.keys_len);
     var big: [5000]u8 = @splat('x');
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(testing.allocator);
@@ -1432,20 +1574,24 @@ test "dbus input method: windows taking turns: FocusOut, Reset, FocusIn; a close
     var k = try p.takeKey(ic_path);
     // Keys from a window the IM isn't for are its own.
     try testing.expect(!try p.im.key(b.cx(0), testKey(39, 's', false)));
+    // A's held key stays the IM's as A loses the keyboard.
     try p.im.want(a.cx(0), caret_area, false, .{ 0, 0 });
-    try testing.expectEqualStrings("local 38\n", a.take());
+    try testing.expectEqualStrings("", a.take());
     try p.skipCall("FocusOut", ic_path);
     try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
-    try p.skipCall("Reset", ic_path);
+    var reset = try p.expectCall("Reset", ic_path);
+    try testing.expect(!reset.message.header.flags.no_reply_expected);
     try p.skipCall("FocusIn", ic_path);
     try p.skipCall("SetCursorRect", ic_path);
     // A's late unfocus (another window losing what it lost) changes nothing.
     try p.im.want(a.cx(0), null, false, .{ 0, 0 });
     try testing.expect(p.im.focused());
-    // Its late answer is dropped (the key went to A already).
+    // Its answer settles it to A.
     try p.answer(":1.5", &k, false);
+    try p.replyFrom(":1.5", reset.message, "", "");
+    reset.deinit(testing.allocator);
     _ = try p.im.poll(b.cx(0));
-    try testing.expectEqualStrings("", a.take());
+    try testing.expectEqualStrings("local 38\n", a.take());
     try testing.expect(try p.im.key(b.cx(0), testKey(39, 's', false)));
     var k2 = try p.takeKey(ic_path);
     // B closes: its key dropped, the IM let go.
@@ -1455,6 +1601,255 @@ test "dbus input method: windows taking turns: FocusOut, Reset, FocusIn; a close
     _ = try p.im.poll(a.cx(0));
     try testing.expectEqualStrings("", b.take());
     try testing.expect(p.im.target == null);
+}
+
+fn fcitxPreeditBody(out: *std.ArrayList(u8), text: []const u8) !void {
+    var w: wire.Writer = .init(testing.allocator, out);
+    const a = try w.beginArray('(');
+    try w.structure();
+    try w.string(text);
+    try w.int32(0);
+    try w.endArray(a);
+    try w.int32(@intCast(text.len));
+}
+
+test "dbus input method: #937 review: a window switch: the old preedit cleared, the IM's answer to the old focus the old window's until Reset is answered" {
+    var a: Rec = .{};
+    var b: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.deinit();
+    try p.fcitxReady(&a, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&a, ic_path, "SetCursorRect");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try fcitxPreeditBody(&body, "ka");
+    try p.fcitxSignal(":1.5", "UpdateFormattedPreedit", "a(si)i", body.items);
+    _ = try p.im.poll(a.cx(0));
+    try testing.expectEqualStrings("preedit ka|2\n", a.take());
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    try testing.expectEqualStrings("preedit |null\n", a.take());
+    try p.skipCall("FocusOut", ic_path);
+    var reset = try p.expectCall("Reset", ic_path);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    // The IM commits A's text as its focus goes; a preedit meanwhile
+    // dropped; once Reset is answered, B's.
+    body.clearRetainingCapacity();
+    try stringBody("か", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    body.clearRetainingCapacity();
+    try fcitxPreeditBody(&body, "x");
+    try p.fcitxSignal(":1.5", "UpdateFormattedPreedit", "a(si)i", body.items);
+    try p.replyFrom(":1.5", reset.message, "", "");
+    reset.deinit(testing.allocator);
+    body.clearRetainingCapacity();
+    try stringBody("B", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(b.cx(0));
+    try testing.expectEqualStrings("text か\n", a.take());
+    try testing.expectEqualStrings("text B\n", b.take());
+    // Back to A, Reset never answered: B's until answer_ms, then A's.
+    try p.im.want(a.cx(10), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r2 = try p.expectCall("Reset", ic_path);
+    r2.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try testing.expectEqual(@as(?i64, answer_ms), p.im.timeout(10));
+    _ = try p.im.tick(a.cx(10 + answer_ms));
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(a.cx(10 + answer_ms));
+    try testing.expectEqualStrings("text B\n", a.take());
+    try testing.expectEqualStrings("", b.take());
+    // A losing the keyboard: its preedit cleared.
+    body.clearRetainingCapacity();
+    try fcitxPreeditBody(&body, "ka");
+    try p.fcitxSignal(":1.5", "UpdateFormattedPreedit", "a(si)i", body.items);
+    _ = try p.im.poll(a.cx(0));
+    _ = a.take();
+    try p.im.want(a.cx(0), caret_area, false, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    try testing.expectEqualStrings("preedit |null\n", a.take());
+    // B takes it, then A closes before its Reset is answered: what
+    // answers A's focus goes nowhere, not to B.
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    var r3 = try p.expectCall("Reset", ic_path);
+    r3.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try p.im.forget(a.cx(0));
+    body.clearRetainingCapacity();
+    try stringBody("A", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(b.cx(0));
+    try testing.expectEqualStrings("", a.take());
+    try testing.expectEqualStrings("", b.take());
+}
+
+test "dbus input method: #937 review: the bus's error for a key settles it; the name handed straight to another makes the IC again" {
+    var rec: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.deinit();
+    try p.fcitxReady(&rec, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&rec, ic_path, "SetCursorRect");
+    try testing.expect(try p.im.key(rec.cx(0), testKey(38, 'a', false)));
+    var k = try p.takeKey(ic_path);
+    try p.errorFrom("org.freedesktop.DBus", k.message, "org.freedesktop.DBus.Error.NoReply");
+    k.deinit(testing.allocator);
+    _ = try p.im.poll(rec.cx(0));
+    try testing.expectEqualStrings("local 38\n", rec.take());
+    try testing.expectEqual(@as(usize, 0), p.im.keys_len);
+    try p.ownerChanged("org.fcitx.Fcitx5", ":1.5", ":1.8");
+    _ = try p.im.poll(rec.cx(0));
+    try testing.expect(!p.im.focused());
+    var c = try p.expectCall("CreateInputContext", fcitx.path);
+    defer c.deinit(testing.allocator);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.objectPath(ic_path);
+    const ay = try w.beginArray('y');
+    try w.endArray(ay);
+    try p.replyFrom(":1.8", c.message, "oay", body.items);
+    _ = try p.im.poll(rec.cx(0));
+    try p.skipCall("SetCapability", ic_path);
+    try p.skipCall("AddMatch", "/org/freedesktop/DBus");
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try testing.expect(p.im.focused());
+    try testing.expectEqualStrings(":1.8", p.im.owner());
+}
+
+fn ibusPreeditBody(out: *std.ArrayList(u8), text: []const u8, visible: bool) !void {
+    var w: wire.Writer = .init(testing.allocator, out);
+    try ime.writeIbusText(&w, text);
+    try w.uint32(1);
+    try w.boolean(visible);
+}
+
+test "dbus input method ibus: #937 review: a hidden preedit kept, ShowPreeditText shows it, Hide hides it" {
+    var rec: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &ibus);
+    defer p.deinit();
+    try p.ibusReady(&rec, null);
+    try p.focusIn(&rec, ibus_ic, "SetCursorLocation");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try ibusPreeditBody(&body, "かな", false);
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "UpdatePreeditText", "vub", body.items);
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "ShowPreeditText", "", "");
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "HidePreeditText", "", "");
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "ShowPreeditText", "", "");
+    // Another signature: ignored.
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "HidePreeditText", "u", "\x01\x00\x00\x00");
+    body.clearRetainingCapacity();
+    try ibusPreeditBody(&body, "か", true);
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "UpdatePreeditText", "vub", body.items);
+    _ = try p.im.poll(rec.cx(0));
+    try testing.expectEqualStrings("preedit かな|3\npreedit |null\npreedit かな|3\npreedit か|3\n", rec.take());
+    // Hidden, then another window takes the IC: what was hidden isn't
+    // shown there.
+    body.clearRetainingCapacity();
+    try ibusPreeditBody(&body, "x", false);
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "UpdatePreeditText", "vub", body.items);
+    _ = try p.im.poll(rec.cx(0));
+    try testing.expectEqualStrings("preedit |null\n", rec.take());
+    var other: Rec = .{};
+    try p.im.want(other.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ibus_ic);
+    var reset = try p.expectCall("Reset", ibus_ic);
+    try p.replyFrom(null, reset.message, "", "");
+    reset.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ibus_ic);
+    try p.skipCall("SetCursorLocation", ibus_ic);
+    try p.signalFrom(null, ibus_ic, ibus.ic_interface, "ShowPreeditText", "", "");
+    _ = try p.im.poll(other.cx(0));
+    try testing.expectEqualStrings("", other.take());
+}
+
+/// Accepts one client on `listener` and plays the bus until it hangs up.
+fn serveOnce(listener: linux.fd_t) void {
+    const sock = test_bus.accept(listener) catch return;
+    var bus = test_bus.serve(testing.allocator, sock, true) catch return;
+    defer bus.deinit();
+    while (true) {
+        var m = test_bus.waitMessage(&bus) catch return;
+        m.deinit(testing.allocator);
+    }
+}
+
+test "dbus input method ibus: #937 review: its own bus only when the peer is this user and the guid the address's" {
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "zui-ibus-test-{d}", .{linux.getpid()});
+    const listener = try test_bus.listenAbstract(name);
+    defer _ = linux.close(listener);
+    var addr_buf: [160]u8 = undefined;
+    const ours = try std.fmt.bufPrint(&addr_buf, "unix:abstract={s},guid=" ++ test_bus.guid, .{name});
+    {
+        const t = try std.Thread.spawn(.{}, serveOnce, .{listener});
+        defer t.join();
+        var c = (try openOwnBus(testing.allocator, ours, linux.getuid())) orelse return error.TestExpectedConnection;
+        c.deinit();
+    }
+    // A server whose guid isn't the address's (another bus at the name).
+    var other_buf: [160]u8 = undefined;
+    const other = try std.fmt.bufPrint(&other_buf, "unix:abstract={s},guid=ffffffffffffffffffffffffffffffff", .{name});
+    {
+        const t = try std.Thread.spawn(.{}, serveOnce, .{listener});
+        defer t.join();
+        if (try openOwnBus(testing.allocator, other, linux.getuid())) |c| {
+            var x = c;
+            x.deinit();
+            return error.TestUnexpectedConnection;
+        }
+    }
+    // Another user's (root's is taken: as root this can't be told).
+    if (linux.getuid() != 0) {
+        const t = try std.Thread.spawn(.{}, serveOnce, .{listener});
+        defer t.join();
+        if (try openOwnBus(testing.allocator, ours, linux.getuid() + 1)) |c| {
+            var x = c;
+            x.deinit();
+            return error.TestUnexpectedConnection;
+        }
+    }
+}
+
+test "dbus input method ibus: #937 review: its address from IBUS_ADDRESS, else the file, a dead daemon's ignored" {
+    const gpa = testing.allocator;
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("IBUS_ADDRESS", "unix:abstract=/tmp/ibus-x");
+    {
+        const a = (try ibusAddress(gpa, &env)).?;
+        defer gpa.free(a);
+        try testing.expectEqualStrings("unix:abstract=/tmp/ibus-x", a);
+    }
+    _ = env.swapRemove("IBUS_ADDRESS");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [256]u8 = undefined;
+    try env.put("IBUS_ADDRESS_FILE", try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/bus", .{tmp.sub_path}));
+    var text_buf: [256]u8 = undefined;
+    for ([_]struct { []const u8, bool }{
+        .{ "", true }, // no pid line: taken
+        .{ "IBUS_DAEMON_PID=self", true },
+        .{ "IBUS_DAEMON_PID=2147483646", false }, // no such process
+        .{ "IBUS_DAEMON_PID=0", false },
+        .{ "IBUS_DAEMON_PID=-1", false },
+    }) |c| {
+        const pid_line, const taken = c;
+        var own: [32]u8 = undefined;
+        const line = if (std.mem.eql(u8, pid_line, "IBUS_DAEMON_PID=self")) try std.fmt.bufPrint(&own, "IBUS_DAEMON_PID={d}", .{linux.getpid()}) else pid_line;
+        const text = try std.fmt.bufPrint(&text_buf, "# ibus\nIBUS_ADDRESS=unix:abstract=/tmp/ibus-y,guid=01\n{s}\n", .{line});
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "bus", .data = text });
+        const a = try ibusAddress(gpa, &env);
+        defer if (a) |x| gpa.free(x);
+        if (taken) try testing.expectEqualStrings("unix:abstract=/tmp/ibus-y,guid=01", a.?) else try testing.expectEqual(null, a);
+    }
+    // No file there: none.
+    try env.put("IBUS_ADDRESS_FILE", "/nonexistent-zui/ibus-bus");
+    try testing.expectEqual(null, try ibusAddress(gpa, &env));
 }
 
 test "dbus input method: open with none named, or no bus, is null" {
@@ -1489,4 +1884,39 @@ fn oomScenario(gpa: std.mem.Allocator) !void {
 
 test "dbus input method: out of memory anywhere leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, oomScenario, .{});
+}
+
+fn oomIbus(gpa: std.mem.Allocator, service: *const Service) !void {
+    var a: Rec = .{};
+    var b: Rec = .{};
+    var p: Pair = try .init(gpa, service);
+    defer p.deinit();
+    const sender: ?[]const u8 = if (service.own_bus) null else ":1.4";
+    try p.ibusReady(&a, sender);
+    try p.focusIn(&a, ibus_ic, "SetCursorLocation");
+    _ = try p.im.key(a.cx(0), testKey(38, 'a', false));
+    var k = try p.takeKey(ibus_ic);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try ibusPreeditBody(&body, "字", false);
+    try p.signalFrom(sender, ibus_ic, ibus.ic_interface, "UpdatePreeditText", "vub", body.items);
+    try p.signalFrom(sender, ibus_ic, ibus.ic_interface, "ShowPreeditText", "", "");
+    body.clearRetainingCapacity();
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try ime.writeIbusText(&w, "字");
+    try p.signalFrom(sender, ibus_ic, ibus.ic_interface, "CommitText", "v", body.items);
+    try p.answer(sender, &k, false);
+    _ = try p.im.poll(a.cx(0));
+    // Another window takes it: Reset with its answer.
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ibus_ic);
+    var reset = try p.expectCall("Reset", ibus_ic);
+    defer reset.deinit(testing.allocator);
+    try p.replyFrom(sender, reset.message, "", "");
+    _ = try p.im.poll(b.cx(0));
+}
+
+test "dbus input method ibus: #937 review: out of memory on its own bus or the portal leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, oomIbus, .{&ibus});
+    try testing.checkAllAllocationFailures(testing.allocator, oomIbus, .{&ibus_portal});
 }

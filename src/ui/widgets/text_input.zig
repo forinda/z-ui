@@ -52,9 +52,11 @@
 // ponytail: arrows move in logical order and the field lays out left to
 // right (right-to-left text shows right, but Left moves back in memory);
 // a field direction option and visual moves come with swala's #272.
-// ponytail: a password field doesn't tell the input method it is one
-// (zwp_text_input_v3 content purpose `password`); its preedit is
-// dropped instead. Send the purpose when `Frame.text_area` carries one.
+// ponytail: a password field sets no `Frame.text_area`, so no input
+// method takes its keys (none can type CJK into it), rather than being
+// told it's one (zwp_text_input_v3 content purpose `password`, IBus's
+// and fcitx's password purpose); its preedit is dropped too. Send the
+// purpose when `Frame.text_area` carries one.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -459,7 +461,10 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const caret: Rect = .{ .x = @round(ox + cx), .y = top, .w = caret_w, .h = glyphs_h };
     if (i.focused and st.blink.shown(f, caret_in != anchor_in)) try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
     try f.draw(.pop_clip);
-    if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+    // #937 review: a password's keys go to no input method (as GTK's
+    // and Qt's IM modules go direct for a password purpose): none is told
+    // it has a caret, so Wayland's text-input, XIM and fcitx/IBus leave it.
+    if (i.focused and !opts.password) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
 }
 
 /// The edits one frame's keys and text make.
@@ -1385,6 +1390,8 @@ test "a password field shows no input method composing, but takes what it commit
     defer fd.deinit();
     fd.opts.password = true;
     try fd.frame();
+    // Focused, it tells no input method of a caret: none takes its keys.
+    try testing.expect(fd.f.text_area == null);
     fd.t.ui.addEvent(.{ .preedit = .init("ka", 2) });
     try fd.frame();
     try testing.expectEqual(0, t_ui.glyphs(&fd.f));

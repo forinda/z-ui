@@ -219,7 +219,7 @@ fn connectAs(dir: []const u8, number: u32, deadline: i64, uid: u32) ConnectError
 const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
 /// Whether the peer on `fd` is root or `uid`.
-fn peerIs(fd: linux.fd_t, uid: u32) bool {
+pub fn peerIs(fd: linux.fd_t, uid: u32) bool {
     var cred: Ucred = undefined;
     var len: linux.socklen_t = @sizeOf(Ucred);
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS) return false;

@@ -48,11 +48,17 @@ pub fn kindOf(name: []const u8) ?Kind {
 
 /// The framework the environment names: the first of `GTK_IM_MODULE`
 /// (a `:` list, as GTK 3 reads it), `QT_IM_MODULE` and `XMODIFIERS`'
-/// `@im=` naming fcitx or IBus; null for none (XIM, or nothing).
+/// `@im=` that names a module decides (Wayland's modules passed over:
+/// not used on X11); fcitx or IBus, else null (`xim`, `uim`, `simple`:
+/// XIM, or nothing).
 pub fn pick(env: Env) ?Kind {
     for ([_]?[]const u8{ env.gtk_im_module, env.qt_im_module }) |v| {
         var it = std.mem.splitScalar(u8, v orelse continue, ':');
-        while (it.next()) |part| if (kindOf(std.mem.trim(u8, part, " \t"))) |k| return k;
+        while (it.next()) |raw| {
+            const part = std.mem.trim(u8, raw, " \t");
+            if (part.len == 0 or std.mem.eql(u8, part, "wayland") or std.mem.eql(u8, part, "waylandgtk")) continue;
+            return kindOf(part);
+        }
     }
     return kindOf(xim.serverName(env.xmodifiers) orelse return null);
 }
@@ -106,9 +112,36 @@ pub fn ibusAddressOf(text: []const u8) ?[]const u8 {
     return null;
 }
 
-/// A preedit read: its text (in the caller's buffer) and its caret's
-/// byte offset, null to hide it.
-pub const Preedit = struct { text: []u8, caret: ?usize };
+/// The `IBUS_DAEMON_PID=` line of IBus's file: null when there is none;
+/// one that isn't a positive decimal pid 0 (never a live process).
+pub fn ibusPidOf(text: []const u8) ?i32 {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "IBUS_DAEMON_PID=")) continue;
+        const v = std.mem.trim(u8, line["IBUS_DAEMON_PID=".len..], " \t\r");
+        const pid = std.fmt.parseInt(i32, v, 10) catch return 0;
+        return if (pid > 0 and v[0] != '+') pid else 0;
+    }
+    return null;
+}
+
+/// Whether every `guid=` in a D-Bus address is `guid` (the server's, from
+/// the handshake): an address naming another server's is refused.
+pub fn guidsMatch(address: []const u8, guid: []const u8) bool {
+    var entries = std.mem.splitScalar(u8, address, ';');
+    while (entries.next()) |entry| {
+        const colon = std.mem.indexOfScalar(u8, entry, ':') orelse continue;
+        var pairs = std.mem.splitScalar(u8, entry[colon + 1 ..], ',');
+        while (pairs.next()) |pair| {
+            if (std.mem.startsWith(u8, pair, "guid=") and !std.ascii.eqlIgnoreCase(pair["guid=".len..], guid)) return false;
+        }
+    }
+    return true;
+}
+
+/// A preedit read: its text (in the caller's buffer), its caret's byte
+/// offset (null: none shown), whether it shows (IBus's `visible`).
+pub const Preedit = struct { text: []u8, caret: ?usize, visible: bool = true };
 
 /// fcitx's `UpdateFormattedPreedit` (`a(si)i`): the segments' texts one
 /// after the other (their formats unread), the caret in bytes of them
@@ -168,20 +201,20 @@ pub fn ibusCommit(m: wire.Message, out: []u8) wire.Error![]u8 {
 }
 
 /// IBus's `UpdatePreeditText` (`vub`): the text and its caret (in
-/// characters, past the end the end) cleaned into `out`; not visible:
-/// empty, no caret.
+/// characters, past the end the end) cleaned into `out`, and whether it
+/// shows (hidden text is kept: `ShowPreeditText` shows it).
 pub fn ibusPreedit(m: wire.Message, out: []u8) wire.Error!Preedit {
     if (!std.mem.eql(u8, m.header.fields.signature, "vub")) return error.Malformed;
     var r = m.reader();
     const text = try ibusText(&r);
     const cursor = try r.uint32();
-    if (!try r.boolean()) return .{ .text = out[0..0], .caret = null };
+    const visible = try r.boolean();
     var i: usize = 0;
     var c: usize = 0;
     while (c < cursor and i < text.len) : (c += 1) i += utf8.decode(text[i..]).len;
     const caret = xim.cleanText(text[0..i], out).len;
     const cleaned = xim.cleanText(text, out);
-    return .{ .text = cleaned, .caret = @min(caret, cleaned.len) };
+    return .{ .text = cleaned, .caret = @min(caret, cleaned.len), .visible = visible };
 }
 
 /// X's core modifier bits (Shift, Lock, Control, Mod1 Alt, Mod2 Num
@@ -220,10 +253,14 @@ test "ime pick: GTK's module, then Qt's, then XMODIFIERS; fcitx or IBus, else no
     try testing.expectEqual(null, pick(.{}));
     try testing.expectEqual(Kind.fcitx, pick(.{ .gtk_im_module = "fcitx" }));
     try testing.expectEqual(Kind.fcitx, pick(.{ .gtk_im_module = "fcitx5", .qt_im_module = "ibus" }));
-    try testing.expectEqual(Kind.ibus, pick(.{ .gtk_im_module = "xim", .qt_im_module = "ibus" }));
     try testing.expectEqual(Kind.ibus, pick(.{ .gtk_im_module = "wayland:ibus" }));
+    try testing.expectEqual(Kind.ibus, pick(.{ .gtk_im_module = "", .qt_im_module = "ibus" }));
     try testing.expectEqual(Kind.fcitx, pick(.{ .xmodifiers = "@im=fcitx" }));
-    try testing.expectEqual(Kind.ibus, pick(.{ .qt_im_module = "xim", .xmodifiers = "@im=ibus" }));
+    // Another module named first decides: XIM, not a later variable's.
+    try testing.expectEqual(null, pick(.{ .gtk_im_module = "xim", .qt_im_module = "ibus" }));
+    try testing.expectEqual(null, pick(.{ .qt_im_module = "xim", .xmodifiers = "@im=ibus" }));
+    try testing.expectEqual(null, pick(.{ .gtk_im_module = "uim", .xmodifiers = "@im=fcitx" }));
+    try testing.expectEqual(null, pick(.{ .gtk_im_module = "xim:ibus" }));
     try testing.expectEqual(null, pick(.{ .gtk_im_module = "xim", .xmodifiers = "@im=uim" }));
     try testing.expectEqual(null, pick(.{ .gtk_im_module = "Fcitx", .xmodifiers = "@im=none" }));
 }
@@ -243,6 +280,19 @@ test "ime ibusBusFile: as ibus_get_socket_path names it" {
     try testing.expectEqual(null, ibusBusFile(&buf, .{ .home = "/h", .display = "/tmp/x:0" }, "m"));
     try testing.expectEqual(null, ibusBusFile(&buf, .{ .home = "/h", .display = ":0/../x" }, "m"));
     try testing.expectEqual(null, ibusBusFile(buf[0..10], .{ .home = "/h", .display = ":0" }, "m"));
+}
+
+test "ime ibusPidOf and guidsMatch: the daemon's pid, the address's server" {
+    try testing.expectEqual(@as(?i32, 1234), ibusPidOf("IBUS_ADDRESS=x\nIBUS_DAEMON_PID=1234\r\n"));
+    try testing.expectEqual(null, ibusPidOf("IBUS_ADDRESS=x\n# IBUS_DAEMON_PID=1\n"));
+    for ([_][]const u8{ "IBUS_DAEMON_PID=0", "IBUS_DAEMON_PID=-1", "IBUS_DAEMON_PID=+5", "IBUS_DAEMON_PID=", "IBUS_DAEMON_PID=12x", "IBUS_DAEMON_PID=99999999999" }) |t|
+        try testing.expectEqual(@as(?i32, 0), ibusPidOf(t));
+    const g = "0123456789abcdef0123456789abcdef";
+    try testing.expect(guidsMatch("unix:abstract=/tmp/x", g));
+    try testing.expect(guidsMatch("unix:abstract=/tmp/x,guid=0123456789ABCDEF0123456789abcdef", g));
+    try testing.expect(guidsMatch("unix:path=/a,guid=" ++ g ++ ";unix:path=/b", g));
+    try testing.expect(!guidsMatch("unix:abstract=/tmp/x,guid=ffff", g));
+    try testing.expect(!guidsMatch("unix:path=/a;unix:path=/b,guid=ffffffffffffffffffffffffffffffff", g));
 }
 
 test "ime ibusAddressOf: the IBUS_ADDRESS line" {
@@ -350,14 +400,15 @@ test "ime ibusPreedit and ibusCommit: an IBusText, the caret in characters" {
     var p = try ibusPreedit(testMessage("vub", body.items), &out);
     try testing.expectEqualStrings("你好a", p.text);
     try testing.expectEqual(@as(?usize, 6), p.caret);
-    // Past the end: the end. Hidden: empty.
+    try testing.expect(p.visible);
+    // Past the end: the end. Hidden: the text kept, not visible.
     body.items[body.items.len - 8] = 9;
     p = try ibusPreedit(testMessage("vub", body.items), &out);
     try testing.expectEqual(@as(?usize, 7), p.caret);
     body.items[body.items.len - 4] = 0;
     p = try ibusPreedit(testMessage("vub", body.items), &out);
-    try testing.expectEqualStrings("", p.text);
-    try testing.expectEqual(null, p.caret);
+    try testing.expectEqualStrings("你好a", p.text);
+    try testing.expect(!p.visible);
     try testing.expectError(error.Malformed, ibusPreedit(testMessage("vu", body.items), &out));
 
     body.clearRetainingCapacity();

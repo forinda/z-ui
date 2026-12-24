@@ -1901,6 +1901,8 @@ pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
 fn ximFromEnv(w: *Window) Error!void {
     const env = if (w.zone_env) |*m| m else return;
     try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    // Retired: no IM of its own, its server and locale kept for the rest.
+    if (w.retired) w.xim.stop(w.imCtx());
     var it = w.each();
     while (it.next()) |x| if (x != w) x.xim.startLike(x.imCtx(), &w.xim) catch {};
 }
@@ -1929,7 +1931,8 @@ fn dbusCtx(w: *Window) InputMethod.Ctx {
 fn dbusKey(w: *Window, b: *const [32]u8) Error!bool {
     const top = w.firstWindow();
     const im = if (top.dbus_im) |*m| m else return false;
-    if (!im.focused()) return false;
+    // No keymap yet: no keysym to give it, the key the app's.
+    if (!im.focused() or top.keys.keymap == null) return false;
     const state = card16(b, 28);
     const sym = top.keys.keysymOf(b[1] - 8, @truncate(state), (state >> 13) & 3);
     return im.key(w.dbusCtx(), .{ .sym = sym, .code = b[1], .state = state, .release = b[0] & 0x7f == 3, .time = card32(b, 4), .raw = b.* });
@@ -3600,7 +3603,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
         if (im.failed()) {
             im.deinit();
             w.dbus_im = null;
-            if (!w.retired) try w.ximFromEnv();
+            try w.ximFromEnv();
         }
     }
     w.imRepeat();
@@ -13173,6 +13176,68 @@ test "x11: #937: a D-Bus input method that never gets ready: XIM instead, from t
     var evs: [8]Event = undefined;
     var tb: [8]u8 = undefined;
     try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: #937 review: the first window retired, a D-Bus input method that never gets ready: XIM for the others" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    w.zone_env = .init(testing.allocator);
+    try w.zone_env.?.put("XMODIFIERS", "@im=test");
+    var bus: InputMethod.TestPair = try .init(testing.allocator, &InputMethod.fcitx);
+    w.dbus_im = bus.im;
+    bus.im = undefined;
+    defer bus.bus.deinit();
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    w.retire();
+    for (0..2) |_| {
+        try bus.skipCall("AddMatch", "/org/freedesktop/DBus");
+        var c = try bus.expectCall("CreateInputContext", InputMethod.fcitx.path);
+        defer c.deinit(testing.allocator);
+        try bus.errorFrom("org.freedesktop.DBus", c.message, "org.freedesktop.DBus.Error.ServiceUnknown");
+        try imTurns(&w, 10);
+    }
+    try testing.expect(w.dbus_im == null);
+    try testing.expect(o.xim.name_len > 0 and o.xim.state != .off);
+    try testing.expect(w.xim.state == .off);
+}
+
+test "x11: #937 review: no keymap yet, or nothing taking text (a password field): keys the app's, not the D-Bus input method's" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    const km = w.keys.keymap;
+    w.keys.keymap = null;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    w.keys.keymap = km;
+    var evs: [8]Event = undefined;
+    var keyed = false;
+    for (takeAll(&w, &evs)) |e| keyed = keyed or e == .key;
+    try testing.expect(keyed);
+    // A field that gives no caret: FocusOut, its keys never sent.
+    try w.setTextInput(null);
+    try bus.skipCall("FocusOut", ic);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 12));
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+    // Nothing more went to the IM: the next call is the caret's once a
+    // field takes text again.
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
 }
 
 test "x11: #937: another window closed with keys the D-Bus input method holds: dropped, the first's keys still go" {
