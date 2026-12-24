@@ -129,6 +129,7 @@ pub const Dock = struct {
     /// Opens panel `i` and shows it in its area.
     pub fn show(d: *Dock, i: usize) void {
         d.panels[i].closed = false;
+        d.panels[i].edge = edgeFor(d.panels[i]);
         const a = d.areas.getPtr(d.panels[i].edge);
         a.shown = true;
         a.active = i;
@@ -181,9 +182,10 @@ const State = struct {
     /// The focused widget each part's regions held last frame, if any.
     had: [4]Id = @splat(.none),
     divider: [3]Divider = @splat(.{}),
-    /// The focused widget in a popup an area opened last frame (its
-    /// menu, a strip action's dropdown), and that area's part: popups
-    /// aren't inside the area's rect, so `partAt` can't place them.
+    /// The focused widget in a popup an area or the center opened last
+    /// frame (its menu, a strip action's dropdown), and that part:
+    /// popups aren't inside the part's rect, so `partAt` can't place
+    /// them.
     popup_focus: Id = .none,
     popup_part: usize = 0,
 };
@@ -210,7 +212,7 @@ pub const DockView = struct {
     /// Where each part's input regions start and end, this frame.
     from: [4]usize = @splat(0),
     to: [4]usize = @splat(0),
-    /// Where each area's popup layers (`Frame.layers`) start and end,
+    /// Where each part's popup layers (`Frame.layers`) start and end,
     /// this frame.
     layers_from: [4]usize = @splat(0),
     layers_to: [4]usize = @splat(0),
@@ -229,7 +231,10 @@ pub const DockView = struct {
     pub fn next(v: *DockView) !?Shown {
         try v.close();
         const f = v.f;
-        if (v.step == 0) v.to[0] = regions(f);
+        if (v.step == 0) {
+            v.to[0] = regions(f);
+            v.layers_to[0] = f.layers.items.len;
+        }
         while (v.step < 3) {
             const e: Edge = @fromBackingInt(@intCast(v.step));
             v.step += 1;
@@ -407,8 +412,18 @@ pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     var v: DockView = .{ .f = f, .id = id, .d = d, .st = st, .center = rect, .actions = opts.strip_actions };
-    // A panel on an edge it doesn't allow (a saved state): its first.
-    for (d.panels) |*p| p.edge = edgeFor(p.*);
+    // A panel on an edge it doesn't allow (a saved state): its first,
+    // shown there when its area showed it and that one isn't shown.
+    for (d.panels, 0..) |*p, i| {
+        const was = p.edge;
+        p.edge = edgeFor(p.*);
+        const old = d.areas.get(was);
+        const new = d.areas.getPtr(p.edge);
+        if (p.edge != was and old.shown and old.active == i and !p.closed and !new.shown) {
+            new.shown = true;
+            new.active = i;
+        }
+    }
     // Each area's panel: one open on its edge, or none (not shown).
     for (std.enums.values(Edge)) |e| {
         const a = d.areas.getPtr(e);
@@ -467,6 +482,7 @@ pub fn beginDock(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     }
     if (maxed == null) v.center = room;
     v.from[0] = regions(f);
+    v.layers_from[0] = f.layers.items.len;
     return v;
 }
 
@@ -501,9 +517,19 @@ fn endDock(f: *Ui.Frame, v: *DockView) !void {
         if (lost) |k| hand(v, k) else if (partAt(st, f, focused)) |k| if (k > 0 and v.rects.get(@fromBackingInt(@intCast(k - 1))) == null) {
             if (st.back != .none) f.focus(st.back) else _ = handTo(f, v.from[0], v.to[0]);
             st.back = .none;
+        } else if (k > 0 and focused == st.popup_focus and !popupHolds(f, 0, f.layers.items.len)) {
+            // Its area's popup gone with the panel that opened it
+            // (Ctrl+PageDown from a strip action's dropdown): the
+            // panel shown takes it.
+            hand(v, k);
         };
     }
     st.popup_focus = .none;
+    // A popup the center opened is the center's, wherever it lies.
+    if (popupHolds(f, v.layers_from[0], v.layers_to[0])) {
+        st.popup_focus = focused;
+        st.popup_part = 0;
+    }
     v.d.holding = for (std.enums.values(Edge)) |e| {
         const k = partOf(e);
         if (holdsFocus(f, v.from[k], v.to[k])) break e;
@@ -870,6 +896,9 @@ const Scene = struct {
     choice: usize = 0,
     /// `Dock.holding` as `beginDock` left it.
     held: ?Edge = null,
+    /// A dropdown in the center at its foot, its list opening over the
+    /// bottom area.
+    center_dropdown: bool = false,
 
     fn stripActions(ctx: *anyopaque, f: *Ui.Frame, i: usize, rect: Rect) anyerror!void {
         const s: *Scene = @ptrCast(@alignCast(ctx));
@@ -900,6 +929,7 @@ const Scene = struct {
         s.held = s.d.holding;
         s.center = v.center;
         _ = try button.button(&s.f, @src(), .{ .x = v.center.x + 10, .y = v.center.y + 10, .w = 80, .h = 24 }, "Editor", .{});
+        if (s.center_dropdown) _ = try menu.dropdown(&s.f, @src(), .{ .x = v.center.x + 10, .y = v.center.y + v.center.h - 30, .w = 200, .h = 24 }, &.{ "Zig", "Text" }, &s.choice, .{});
         s.count = 0;
         while (try v.next()) |p| {
             s.shown[s.count] = p;
@@ -1619,6 +1649,111 @@ test "review of #947: the focus in an area's popups (its Panel Options menu, a s
     try testing.expectEqual(.bottom, s.d.holding);
     try s.frame();
     try testing.expectEqual(.bottom, s.held);
+}
+
+test "review of #949: Ctrl+PageDown from a strip action's dropdown hands the focus to the next panel, its dropdown gone" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.actions = true;
+    s.dropdown = true;
+    s.panels[0].actions_width = 80;
+    try s.frame();
+    for (s.f.semantics.nodes.items) |n| if (n.role == .combobox) {
+        s.t.ui.input.focused = n.id;
+    };
+    try s.frame();
+    t_ui.key(&s.t.ui, .down);
+    try s.frame();
+    try s.frame();
+    try testing.expect(s.node(.menuitem, "Errors") != null);
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(1, s.d.areas.get(.bottom).active);
+    try testing.expectEqualStrings("problems", s.focused());
+}
+
+test "review of #949: a widget built after the dock over an area's place keeps the focus" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.panels[2].edge = .right;
+    s.d.show(2);
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "Toolbar").?.id;
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Toolbar", s.focused());
+}
+
+test "review of #949: Dock.show of a panel limited to other edges shows it on its first; one restored there shown keeps showing" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.d.areas.getPtr(.bottom).shown = false;
+    s.panels[0].edges = .initOne(.right);
+    s.d.show(0);
+    try s.frame();
+    try testing.expectEqual(0, s.area(.right).?.panel);
+    // Its edge's area showing another panel: it's shown there.
+    s.panels[2].edge = .right;
+    s.d.areas.getPtr(.right).active = 2;
+    s.panels[0].edge = .bottom;
+    try s.frame();
+    try testing.expectEqual(2, s.area(.right).?.panel);
+    s.panels[0].edge = .bottom;
+    s.d.show(0);
+    try s.frame();
+    try testing.expectEqual(0, s.area(.right).?.panel);
+    s.panels[2].edge = .left;
+    // Shown on the bottom (a saved state), allowed only on the left.
+    s.d.areas.getPtr(.right).shown = false;
+    s.panels[0].edges = .initOne(.left);
+    s.panels[0].edge = .bottom;
+    s.d.areas.getPtr(.bottom).* = .{ .shown = true, .active = 0 };
+    try s.frame();
+    try testing.expectEqual(0, s.area(.left).?.panel);
+    // Its new area shown with a panel of its own: that one stays.
+    s.panels[0].edge = .bottom;
+    s.d.areas.getPtr(.bottom).* = .{ .shown = true, .active = 0 };
+    s.d.areas.getPtr(.left).active = 2;
+    try s.frame();
+    try testing.expectEqual(2, s.area(.left).?.panel);
+}
+
+test "review of #949: a popup the center opens over an area keeps the focus the center's, across frames" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    // An area's popup first: its part isn't kept for the center's.
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "Panel Options").?.id;
+    try s.frame();
+    t_ui.key(&s.t.ui, .down);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(.bottom, s.d.holding);
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.frame();
+    s.center_dropdown = true;
+    try s.frame();
+    for (s.f.semantics.nodes.items) |n| if (n.role == .combobox) {
+        s.t.ui.input.focused = n.id;
+    };
+    try s.frame();
+    t_ui.key(&s.t.ui, .down);
+    try s.frame();
+    try s.frame();
+    const item = s.node(.menuitem, "Text").?;
+    // Over the bottom area.
+    try testing.expect(item.bounds.y > s.center.y + s.center.h);
+    try testing.expect(s.t.ui.input.focused != .none);
+    try testing.expectEqual(null, s.d.holding);
+    try s.frame();
+    try testing.expectEqual(null, s.held);
+    try testing.expectEqual(null, s.d.holding);
 }
 
 test "golden: dock areas (bottom and left, a badge, the divider), dark, light and both high contrasts" {
