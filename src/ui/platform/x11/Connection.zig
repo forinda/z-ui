@@ -367,7 +367,7 @@ fn onThisMachine(peer: Host, local: Host) bool {
 /// (`onThisMachine`: fail closed, logged), yes elsewhere (another
 /// machine's server, as xcb).
 fn serverTrusted(peer: End, local: End, owners: Owners) bool {
-    const here = onThisMachine(peer.host, local.host);
+    var here = onThisMachine(peer.host, local.host);
     // An IPv4 connection is listed in tcp, or in tcp6 mapped when a
     // dual-stack listener took it.
     var found = false;
@@ -398,6 +398,8 @@ fn serverTrusted(peer: End, local: End, owners: Owners) bool {
             },
             .unix, .localhost => return false,
         };
+        // The server's end listed here: it's on this machine.
+        if (scan.conn != .none and scan.conn != .unreadable) here = true;
         const seen = scan.decide();
         switch (seen) {
             .foreign => return false,
@@ -1442,6 +1444,13 @@ test "x11: a connection listed with no socket file is decided by every listener 
         try put(tmp, "tcp6", header ++ tw6);
         try testing.expect(!serverTrusted(server6, us6, owners));
     }
+    // The server's end listed here proves it's on this machine, whatever
+    // the addresses say: an orphan with no listener known refused.
+    const lan: End = .{ .host = .{ .ip4 = .{ 10, 0, 0, 5 } }, .port = 6010 };
+    const lan_us: End = .{ .host = .{ .ip4 = .{ 10, 0, 0, 6 } }, .port = 0xb4c2 };
+    try put(tmp, "tcp6", header);
+    try put(tmp, "tcp", try std.fmt.bufPrint(&text, header ++ tw, .{ std.mem.readInt(u32, &lan.host.ip4, e), std.mem.readInt(u32, &lan_us.host.ip4, e) }));
+    try testing.expect(!serverTrusted(lan, lan_us, owners));
 }
 
 test "x11: a server at our own end's address is on this machine: checked and failing closed as loopback" {
