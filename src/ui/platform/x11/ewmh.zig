@@ -94,8 +94,8 @@ pub fn stateOf(value: []const u8, a: anytype) WindowFrame.State {
 }
 
 /// The _NET_WM_STATE atoms for a window to map with: both maximized
-/// ones, fullscreen.
-pub fn stateAtoms(buf: *[3]u32, maximized: bool, fullscreen: bool, a: anytype) []const u32 {
+/// ones, fullscreen, modal (#929: a dialog modal to its parent).
+pub fn stateAtoms(buf: *[4]u32, maximized: bool, fullscreen: bool, modal: bool, a: anytype) []const u32 {
     var n: usize = 0;
     if (maximized) {
         buf[0] = a.net_wm_state_maximized_vert;
@@ -104,6 +104,10 @@ pub fn stateAtoms(buf: *[3]u32, maximized: bool, fullscreen: bool, a: anytype) [
     }
     if (fullscreen) {
         buf[n] = a.net_wm_state_fullscreen;
+        n += 1;
+    }
+    if (modal) {
+        buf[n] = a.net_wm_state_modal;
         n += 1;
     }
     return buf[0..n];
@@ -168,6 +172,7 @@ const TestAtoms = struct {
     net_wm_action_maximize_vert: u32 = 16,
     net_wm_action_fullscreen: u32 = 17,
     net_wm_action_minimize: u32 = 18,
+    net_wm_state_modal: u32 = 19,
 };
 
 fn bytesOf(comptime atoms: []const u32) []const u8 {
@@ -187,10 +192,12 @@ test "x11: EWMH: client messages to the root, the state's atoms, move and resize
     try testing.expectEqual(WindowFrame.State{ .fullscreen = true }, stateOf(bytesOf(&.{12}), a));
     // A part of an atom at the end is none.
     try testing.expectEqual(WindowFrame.State{}, stateOf(bytesOf(&.{11})[0..4] ++ [_]u8{ 10, 0, 0 }, a));
-    var three: [3]u32 = undefined;
-    try testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, stateAtoms(&three, true, true, a));
-    try testing.expectEqualSlices(u32, &.{12}, stateAtoms(&three, false, true, a));
-    try testing.expectEqualSlices(u32, &.{}, stateAtoms(&three, false, false, a));
+    var four: [4]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, stateAtoms(&four, true, true, false, a));
+    try testing.expectEqualSlices(u32, &.{12}, stateAtoms(&four, false, true, false, a));
+    try testing.expectEqualSlices(u32, &.{}, stateAtoms(&four, false, false, false, a));
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 19 }, stateAtoms(&four, true, true, true, a));
+    try testing.expectEqualSlices(u32, &.{19}, stateAtoms(&four, false, false, true, a));
 
     try testing.expectEqual(8, direction(.move).?);
     for ([_]struct { WindowFrame.Edges, u32 }{

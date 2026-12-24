@@ -1229,7 +1229,7 @@ fn openOn(f: *Fake) !Window {
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w = try Window.open(testing.allocator, c, "Hello");
     errdefer w.close();
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     try turns(f, &w, 5);
     return w;
 }
@@ -2300,7 +2300,7 @@ test "x11 clipboard: a copy of a type the names table has no room for is refused
     try testing.expect(try w.setClipboard("first"));
     try turns(f, &w, 3);
     var name_buf: [16]u8 = undefined;
-    while (w.names.len < Names.max) _ = try w.names.intern(&w.conn, try std.fmt.bufPrint(&name_buf, "x/{d}", .{w.names.len}));
+    while (w.names.len < Names.max) _ = try w.names.intern(w.conn, try std.fmt.bufPrint(&name_buf, "x/{d}", .{w.names.len}));
     try turns(f, &w, 2);
     const owners = f.count(22, null);
     w.input_time = 60;
@@ -2322,7 +2322,7 @@ test "x11 clipboard: a finished read answers only when it's the best wanted type
     var w = try openPasting(f);
     defer w.close();
     const gpa = testing.allocator;
-    _ = try w.names.intern(&w.conn, "text/html");
+    _ = try w.names.intern(w.conn, "text/html");
     try turns(f, &w, 2);
     const html = f.atom("text/html");
     const utf8_string = f.atom("UTF8_STRING");

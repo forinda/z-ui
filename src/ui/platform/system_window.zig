@@ -15,6 +15,12 @@
 //! `request`, `activate`, `setComposeEnv`. Code reaching for a backend's
 //! own fields or methods switches on the union (`.wayland`, `.x11`).
 //!
+//! Several windows (#929 on X11) are the backend's own: `Ui.run` opens
+//! them with the backend's `openWindow` (another window on the same
+//! connection), makes dialogs with its `setDialog` and, when the main
+//! window closes first, keeps the connection for the others with its
+//! `retire`; `Ui.platformWindow` gives one as a `Ref`.
+//!
 //! Linux only: elsewhere `zui.Window` is another type (root.zig).
 
 const std = @import("std");
@@ -254,7 +260,7 @@ test "x11: the union forwards what apps call, and WindowState reads through it" 
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     try testing.expectEqual(.x11, w.backend());
     try w.setAppId("org.example.T");
     try w.setTitle("Two");
@@ -281,7 +287,7 @@ test "x11: Ui.run draws on the X server through zui.Window and ends at WM_DELETE
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     try w.setAppId("org.example.Run");
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -324,7 +330,7 @@ test "x11: Ui.run hears the X server's keys and focus through zui.Window" {
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     const App = struct {
@@ -378,7 +384,7 @@ test "x11: Ui.run copies to CLIPBOARD and answers a paster, then pastes another 
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     const App = struct {
@@ -461,7 +467,7 @@ test "x11: Ui.run with the app's title bar: the window manager's frame gone, a d
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
     ui.title_bar = .app;
@@ -534,7 +540,7 @@ test "x11: WindowState through zui.Window at scale 2 with a window manager: the 
     const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
     var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
     defer w.close();
-    f.flusher = &w.x11.conn;
+    f.flusher = w.x11.conn;
     try WindowState.apply(.{ .width = 300, .height = 200, .maximized = true }, &w);
     try testing.expectEqual(WindowState{ .width = 300, .height = 200, .maximized = false }, WindowState.of(&w));
     try f.waitSeq(w.x11.conn.sent);
@@ -549,4 +555,73 @@ test "x11: WindowState through zui.Window at scale 2 with a window manager: the 
     const data = state.?.bytes[24..];
     try testing.expectEqual(f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), std.mem.readInt(u32, data[0..4], .little));
     try testing.expectEqual(f.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), std.mem.readInt(u32, data[4..8], .little));
+}
+
+test "x11: #929: Ui.run opens a modal dialog window on the connection; the main one closed first is withdrawn, its XID kept, while the dialog stays" {
+    const Fake = @import("x11/test_server.zig").Fake;
+    const Connection = @import("x11/Connection.zig");
+    const Ui = @import("../core/Ui.zig");
+    const f = try Fake.start(.{ .shm = false, .wm = true });
+    defer f.stop();
+    const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
+    var w: Window = .{ .x11 = try X11.open(testing.allocator, c, "t") };
+    defer w.close();
+    f.flusher = w.x11.conn;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main: u32,
+        dialog: ?Ui.WindowId = null,
+        dialog_xid: u32 = 0,
+        main_frames: u32 = 0,
+        dialog_frames: u32 = 0,
+        main_closed: bool = false,
+        fn close(app: *@This(), xid: u32) void {
+            var del: [32]u8 = @splat(0);
+            del[0] = 33;
+            del[1] = 32;
+            std.mem.writeInt(u32, del[4..8], xid, .little);
+            std.mem.writeInt(u32, del[8..12], app.fake.atom("WM_PROTOCOLS"), .little);
+            std.mem.writeInt(u32, del[12..16], app.fake.atom("WM_DELETE_WINDOW"), .little);
+            app.fake.send(&del);
+        }
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            if (fr.window_id == .main) {
+                app.main_frames += 1;
+                if (app.main_frames == 1) app.dialog = try fr.openWindow(.{ .title = "Dialog", .width = 40, .height = 30, .parent = .main, .modal = true });
+                return;
+            }
+            app.dialog_frames += 1;
+            if (app.dialog_frames < 3) fr.redrawIn(1);
+            if (app.dialog_frames == 1) {
+                app.dialog_xid = app.ui.platformWindow(Window, app.dialog.?).?.x11.window;
+                app.close(app.main); // the main window first
+            } else if (app.dialog_frames == 3) app.close(app.dialog_xid);
+        }
+    };
+    var app: App = .{ .fake = f, .ui = &ui, .main = w.x11.window };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.dialog_frames >= 3);
+    try f.waitSeq(w.x11.conn.sent);
+    const dialog = app.dialog_xid;
+    try testing.expect(dialog != 0 and dialog != app.main);
+    // The dialog: WM_TRANSIENT_FOR the main window, modal as it mapped.
+    var reqs: [1024]@import("x11/test_server.zig").Request = undefined;
+    var transient = false;
+    var unmapped = false;
+    var withdrawn = false;
+    var destroyed: [2]bool = .{ false, false };
+    for (f.requests(&reqs)) |r| {
+        if (r.opcode == 18 and r.card32(4) == dialog and r.card32(8) == 68) transient = r.card32(24) == app.main;
+        if (r.opcode == 10 and r.card32(4) == app.main) unmapped = true;
+        if (r.opcode == 25 and r.bytes[12] == 18 and r.card32(20) == app.main) withdrawn = true;
+        if (r.opcode == 4 and r.card32(4) == app.main) destroyed[0] = true;
+        if (r.opcode == 4 and r.card32(4) == dialog) destroyed[1] = true;
+    }
+    try testing.expect(transient and unmapped and withdrawn);
+    // The dialog destroyed; the main window's XID kept till its close.
+    try testing.expectEqual([2]bool{ false, true }, destroyed);
 }

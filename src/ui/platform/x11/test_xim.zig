@@ -425,7 +425,7 @@ test "xim: without XMODIFIERS naming a server, no XIM request; @im=test looks fo
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     const before = w.conn.sent;
     try w.setImEnv(.{});
@@ -449,7 +449,7 @@ test "xim: an _XIM_XCONNECT answer naming one of our own windows (the main one, 
         const f = try Fake.start(.{ .shm = false });
         defer f.stop();
         var w = try openOn(f);
-        f.flusher = &w.conn;
+        f.flusher = w.conn;
         defer w.close();
         var fi: FakeIm = .{ .f = f, .w = &w };
         fi.serve(false);
@@ -474,7 +474,7 @@ test "xim: the server looked for: XIM_SERVERS must list it and someone own @serv
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try w.setImEnv(.{ .modifiers = "@im=test" });
@@ -501,7 +501,7 @@ test "xim: messages taken whole from a ClientMessage, _XIM_MOREDATA chunks or a 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -527,7 +527,7 @@ test "xim: the handshake: CONNECT, OPEN, ENCODING_NEGOTIATION and GET_IM_VALUES,
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -582,7 +582,7 @@ test "xim: setTextInput: the IC focused only with a caret and the keyboard focus
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -624,7 +624,7 @@ test "xim: keys: none forwarded before XIM_SET_EVENT_MASK; then those in it, a s
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = null });
@@ -668,7 +668,7 @@ test "xim: two in one read keep their order: a key given back then SYNC_REPLY; a
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press, key_press } });
@@ -727,7 +727,7 @@ test "xim: the preedit: START answered, DRAW and CARET as preedit events (CARET 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .styles = &.{ pos_style, cb_style } });
@@ -762,7 +762,7 @@ test "xim: COMPOUND_TEXT agreed: commits and preedits read as it" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .index = 1, .styles = &.{nothing_style} });
@@ -785,7 +785,7 @@ test "xim: an IM that never answers: after answer_ms the keys are the app's in o
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -869,7 +869,7 @@ test "xim: an answer for a key the app was given doesn't end a later key's wait"
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press, key_press } });
@@ -902,7 +902,7 @@ test "xim: a reply to a locating request that's cut short: idle; a late BadWindo
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -924,7 +924,7 @@ test "xim: a key the mask leaves out waits behind one the IM has: a release neve
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press, 0 } });
@@ -945,7 +945,7 @@ test "xim: XIM_ERROR answers what it comes in turn for: a key's wait ended, a sp
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press | key_release, key_press } });
@@ -979,7 +979,7 @@ test "xim: XIM_SERVERS changing during a handshake that then gives up: looked fo
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -996,7 +996,7 @@ test "xim: a key given back takes its own modifiers, then the keyboard's are as 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press, 0 } });
@@ -1016,7 +1016,7 @@ test "xim: XIM_SET_EVENT_MASK for the whole IM before the IC is made counts for 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = null, .early_mask = .{ key_press, 0 } });
@@ -1029,7 +1029,7 @@ test "xim: a refused property frees its slot" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1051,7 +1051,7 @@ test "xim: the IM gone: DestroyNotify (not another client's) or BadWindow: the p
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1085,7 +1085,7 @@ test "xim: a server sending what doesn't read is left, at most max_retries times
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -1119,7 +1119,7 @@ test "xim: strangers: ClientMessages to other windows, before connecting or of o
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -1182,7 +1182,7 @@ test "xim: hostile messages: every prefix and byte flip of each, never a panic; 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1286,7 +1286,7 @@ test "xim: a server that never finishes the handshake is left after setup_ms, it
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -1315,7 +1315,7 @@ test "xim: the out buffer full: a key the app's at once; a message and its prope
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1348,7 +1348,7 @@ test "xim: out of memory starting: XIM off, keys as they are; never a leak" {
         var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
         const c = Connection.open(fa.allocator(), f.takeClient(), null, 0, 1000) catch continue;
         var w = Window.open(fa.allocator(), c, "t") catch continue;
-        f.flusher = &w.conn;
+        f.flusher = w.conn;
         defer w.close();
         try w.setImEnv(.{ .modifiers = "@im=test" });
         if (!fa.has_induced_failure) {
@@ -1365,7 +1365,7 @@ test "xim: while the IC has focus the server's repeats go through the IM and zui
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1394,7 +1394,7 @@ test "xim: close with a key forwarded: XIM_DISCONNECT and the comm window destro
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{ .mask = .{ key_press, key_press } });
     try fi.focusIn();
@@ -1420,7 +1420,7 @@ test "xim: Ui.run: 日本 committed in UTF-8 reaches the app as text; the caret 
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1460,7 +1460,7 @@ test "xim: review of #938: a key the IM gave back, its answer never coming, isn'
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1482,7 +1482,7 @@ test "xim: review of #938: the longest locale's XIM_OPEN goes in a property" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     fi.serve(false);
@@ -1501,7 +1501,7 @@ test "xim: review of #938: a key the IM answers with XIM_ERROR is the app's, onc
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     defer w.close();
     var fi: FakeIm = .{ .f = f, .w = &w };
     try fi.handshake(.{});
@@ -1518,4 +1518,34 @@ test "xim: review of #938: a key the IM answers with XIM_ERROR is the app's, onc
     fi.sendForward(&a, false);
     _ = try w.wait(50);
     try testing.expectEqualStrings("", Got.of(&w).line(&lb));
+}
+
+test "xim: #929: a second window has an IM connection of its own: its handshake, its IC focused with its keyboard focus, its keys forwarded and given back to it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    const o = try w.openWindow("Two", 40, 30);
+    defer o.close();
+    try testing.expect(o.xim.state != .off); // started as the first's
+    var fo: FakeIm = .{ .f = f, .w = o, .seen_owner = fi.seen_owner, .seen_im = fi.seen_im, .im_id = 8, .ic_id = 4 };
+    try fo.handshake(.{ .serve = false });
+    try testing.expect(fo.comm != fi.comm);
+    try fo.focusIn();
+    try testing.expect(o.xim.focused() and !w.xim.focused());
+    var lb: [256]u8 = undefined;
+    const press = keyEv(o, true, tk.a, 10);
+    f.send(&press);
+    const fwd = try fo.expect(op.forward_event);
+    try testing.expectEqual(8, std.mem.readInt(u16, fwd.bytes[4..6], .little)); // its own IM
+    try testing.expectEqualStrings("", try lineOf(o, &lb));
+    fo.sendForward(&press, false);
+    try testing.expectEqualStrings("k+30 t:a", try lineOf(o, &lb));
+    try testing.expectEqualStrings("", try lineOf(&w, &lb));
+    // A commit to it.
+    fo.sendCommit("x", false, .cm);
+    try testing.expectEqualStrings("p:|null t:x", try lineOf(o, &lb));
 }

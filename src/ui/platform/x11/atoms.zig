@@ -95,6 +95,9 @@ pub const Atoms = struct {
     zui_xim_1: u32,
     zui_xim_2: u32,
     zui_xim_3: u32,
+    // #929: a dialog window (`setDialog`) and its modal state.
+    net_wm_window_type_dialog: u32,
+    net_wm_state_modal: u32,
 };
 
 /// Each field's atom name.

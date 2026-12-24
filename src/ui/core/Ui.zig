@@ -6159,7 +6159,7 @@ test "#791: portal dialogs from an X11 window name it x11:<xid>" {
     defer f.stop();
     var w = try X11.open(testing.allocator, try @import("../platform/x11/Connection.zig").open(testing.allocator, f.takeClient(), null, 0, 1000), "t");
     defer w.close();
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     const App = struct {
         fn build(_: *@This(), fr: *Frame) !void {
             fr.closeWindow();

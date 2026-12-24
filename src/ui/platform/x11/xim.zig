@@ -882,7 +882,18 @@ pub const Im = struct {
     pub fn start(im: *Im, cx: Ctx, env: Env) Error!void {
         im.stop(cx);
         const name = serverName(env.modifiers) orelse return;
-        const locale = localeOf(env);
+        try im.begin(cx, name, localeOf(env));
+    }
+
+    /// Starts on the server and locale `from` was started on (#929:
+    /// another window's), nothing when it was started on none.
+    pub fn startLike(im: *Im, cx: Ctx, from: *const Im) Error!void {
+        im.stop(cx);
+        if (from.name_len == 0) return;
+        try im.begin(cx, from.name[0..from.name_len], from.locale[0..from.locale_len]);
+    }
+
+    fn begin(im: *Im, cx: Ctx, name: []const u8, locale: []const u8) Error!void {
         im.buf = im.gpa.alloc(u8, max_message) catch {
             log.info("no memory for the input method", .{});
             return;
