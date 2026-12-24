@@ -10,6 +10,129 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+### Added
+
+- **x11:** startup notification: the launcher's busy cursor ends as the window shows, a second launch's startup id raises the first, the user time follows input ([#931](https://github.com/forinda/z-ui/pull/931))
+- **x11:** a scale per monitor from RandR's physical sizes when Xft.dpi is unset, following the monitor that holds the window ([#939](https://github.com/forinda/z-ui/pull/939))
+- **x11:** popups follow the compositor (XFIXES) and the window's moves, carry WM_CLASS and their menu kind, grab before any pointer event and again when refused ([#936](https://github.com/forinda/z-ui/pull/936))
+- **x11:** the clipboard handed to a clipboard manager at quit, MULTIPLE answered (#932); review of #929: every window's frame fits the out buffer, withdraw and dialogs never half sent, input methods after the main window closes
+- **x11:** several windows on one connection: dialogs, modal ones, and the main window closed first ([#929](https://github.com/forinda/z-ui/pull/929))
+- **builder:** docks: dock areas around a center and dock layouts of splits and tab stacks, panels made by a function and kept by id ([#935](https://github.com/forinda/z-ui/pull/935))
+- **x11:** input methods through XIM: on-the-spot preedit at the caret, never blocking the frame loop ([#794](https://github.com/forinda/z-ui/pull/794))
+- **x11:** popups, tooltips and menus as override-redirect windows on composited desktops ([#793](https://github.com/forinda/z-ui/pull/793))
+- **x11:** clipboard and primary selection ([#792](https://github.com/forinda/z-ui/pull/792))
+- **widgets:** menuBar's Options.f10 leaves F10 to the app while Alt and Alt+letter still reach the bar ([#934](https://github.com/forinda/z-ui/pull/934))
+- **x11:** scale from Xft.dpi, maximize, fullscreen, minimize and zui's own title bar through the window manager, frames at the monitor's rate ([#791](https://github.com/forinda/z-ui/pull/791))
+- **x11:** keyboard through XKB, pointer through XInput 2, themed cursors ([#790](https://github.com/forinda/z-ui/pull/790))
+- **media:** JPEG 2000 images, in PDFs (JPXDecode) and as files ([#800](https://github.com/forinda/z-ui/pull/800))
+- **wayland:** lock the session with a lock surface on every output ([#808](https://github.com/forinda/z-ui/pull/808))
+- **wayland:** panels, docks and on-screen displays as layer surfaces ([#807](https://github.com/forinda/z-ui/pull/807))
+- **net:** WebSockets from frames: Frame.socket, sendSocket, closeSocket and socket_events ([#804](https://github.com/forinda/z-ui/pull/804))
+- **wayland:** docks and task bars list other apps' windows and focus one ([#810](https://github.com/forinda/z-ui/pull/810))
+- **portal:** an app's shortcuts work system wide through the GlobalShortcuts portal ([#809](https://github.com/forinda/z-ui/pull/809))
+- **builder:** a screen file is read again when it changes, the last good one kept with its error shown ([#919](https://github.com/forinda/z-ui/pull/919))
+- **widgets:** find through a whole PDF, step from match to match ([#917](https://github.com/forinda/z-ui/pull/917))
+- **net:** retries for idempotent requests: jittered backoff, Retry-After ([#915](https://github.com/forinda/z-ui/pull/915))
+- **widgets:** select and copy a PDF page's text ([#916](https://github.com/forinda/z-ui/pull/916))
+- **net:** Server-Sent Events: listen and reconnect with Last-Event-ID ([#912](https://github.com/forinda/z-ui/pull/912))
+- **widgets:** preview shows any file in the viewer for what it turned out to be ([#918](https://github.com/forinda/z-ui/pull/918))
+- **net:** streamed responses: a body read into frames as it arrives ([#908](https://github.com/forinda/z-ui/pull/908))
+- **media:** PDF scans draw: CCITTFaxDecode (Group 3, Group 4) and JBIG2Decode generic regions ([#910](https://github.com/forinda/z-ui/pull/910))
+- **render:** pdf_writer writes draw lists as PDF pages, text in embedded font subsets ([#909](https://github.com/forinda/z-ui/pull/909))
+- **widgets:** a PDF view reads its pages off the frame's thread under run, a blank busy sheet until each is in ([#906](https://github.com/forinda/z-ui/pull/906))
+- **builder:** picture, imageView and pdfView from an asset, in chains and screen files ([#899](https://github.com/forinda/z-ui/pull/899))
+- **build:** assetSet: a folder of media built into an app, each file checked at build time ([#898](https://github.com/forinda/z-ui/pull/898))
+- **core:** assets: media by name, loaded once off the frame thread and shared ([#897](https://github.com/forinda/z-ui/pull/897))
+- **media:** sniff and load any image, animation, SVG or PDF in one call ([#896](https://github.com/forinda/z-ui/pull/896))
+- **theme:** a control height token, for roomier controls ([#894](https://github.com/forinda/z-ui/pull/894))
+- **widgets:** preference groups laid out flat, without the card ([#893](https://github.com/forinda/z-ui/pull/893))
+- **widgets:** a palette opens with text typed and matches after a prefix ([#892](https://github.com/forinda/z-ui/pull/892))
+- **font:** text by default: zui's bundled sans when the app sets no fonts ([#889](https://github.com/forinda/z-ui/pull/889))
+
+### Changed
+
+- **Breaking:** **X11**: a zui app opens on an X server when there's no Wayland (an X session, `ZUI_BACKEND=x11` to force it, `wayland` the other way). `zui.Window` on Linux is now a union of the two backends, `.wayland` and `.x11`; `openFromEnv`, `close`, `setAppId`, `setTitle`, `setSize`, `setLimits`, `request`, `activate` and `setComposeEnv` work on it as before, and `Ui.run` and `WindowState` take it. Code that read Wayland's own fields or called its other methods on `zui.Window` (`window.width`, `window.setCursorEnv`...) switches on it: `switch (window) { .wayland => |*w| ..., .x11 => |*w| ... }`, or `if (window == .wayland)` and `window.wayland` (or take `zui.wayland.Window` directly, as before). `ui.platformWindow(zui.Window, id)` gives a `zui.Window.Ref` (`.wayland` or `.x11`, a pointer to that backend's window): write `ui.platformWindow(zui.Window, id).?.wayland` where you used the pointer, or ask for `zui.wayland.Window` as before. ([#789](https://github.com/forinda/z-ui/pull/789))
+- **Breaking:** **Open, drop and paste a person's file** into `Ui.assets`: `Frame.openMedia`, `Frame.dropMedia`, `Frame.pasteMedia`. `Assets.Asset.failed` now holds an `Assets.Failure` (the error and the format the bytes were in, `{f}` in words) instead of an error: write `.failed => |fl| fl.err` where you matched the error, or print `fl` for a message. ([#914](https://github.com/forinda/z-ui/pull/914))
+- **media:** the MQ arithmetic decoder in media/mq.zig, shared by JBIG2 and JPEG 2000 ([#800](https://github.com/forinda/z-ui/pull/800))
+
+### Fixed
+
+- **x11:** review of #940: pastes reach every window waiting, each window's own user time, a retired main window's shared questions retried, a second window's close never lost to a full buffer, MULTIPLEs answered in order, a manager's refusal taken
+- **widgets:** review of #940: a cleared detach heard again and only once delivered, focus handoffs yield to a focus asked later, an inner scroll view's hidden controls stay Tab stops in a dock
+- **x11:** review of #931: a bad startup id no longer breaks the hand-off, both ids reach the window, the remove goes as any window shows, children don't inherit DESKTOP_STARTUP_ID; a grab owed past its menu never sent
+- **x11:** review of #939: monitors under 1.5x stay 1x, density from the mode not the CRTC, no scale lost to a resource change, questions owed instead of Stalled
+- **x11:** review of #936: a popup destroyed under the pointer is one motion as a real server sends it, refused grabs asked again at that input's time, submenus plain popup menus
+- **x11:** review of #932: the quit's hand-over waits on the server alone, MULTIPLE lists typed ATOM taken, a refused MULTIPLE ends what it began, only the manager's answer ends the wait
+- **widgets:** review of #935: docked panels clipped and keep the focus when moved, a maximized area's center not built, each detach heard once, the focus handed to what's left
+- **x11:** review of #794: a key the input method answers with XIM_ERROR goes to the app, once
+- **x11:** review of #793/#794: popups placed whole on their monitor and sent whole, no busy poll for an unsupported lock, SHM never reused past a timeout, input methods never replay a key
+- **x11:** review of #792: clipboard type names case aside and within the table, our windows never requestors, owed masks put back, wrapping server times
+- **x11:** an _XIM_XCONNECT answer naming one of our own windows or the root is refused ([#794](https://github.com/forinda/z-ui/pull/794))
+- **x11:** review of #794: input methods never lose, reorder or swallow keys
+- **x11:** review of #793: no grab left held, clicks over other apps close menus, popups never stall the loop
+- **x11:** review of #792: both selections' answers share their requestors' masks, a failed read doesn't block other types, copies all or nothing
+- **x11:** a selection request naming our own window or the root as requestor is dropped, so no client can clear our event masks ([#792](https://github.com/forinda/z-ui/pull/792))
+- **x11:** review of #791: the restore size kept when mapping maximized, our own state not read as the WM's, the pointer back after a move
+- **x11:** review of #790: touchscreen taps click, focus without a window manager, grab crossings ignored
+- **x11:** the X socket file is checked for its owner too, and a full or failing abstract socket gives way to the file ([#789](https://github.com/forinda/z-ui/pull/789))
+- **x11:** review of #789: no cookie to a squatted socket, writes never block the frame loop, synthetic events ignored
+- **portal:** review of #922: a portal closing the shortcuts session builds a frame to bind again, an unanswered call wakes the loop to log it, and closing or hidden frames start the window list (#809, #810)
+- **media:** review of #922: JPX colours aren't premultiplied twice by a Mask or a premultiplied cdef, and a PDF ColorSpace overrides a file's CMYK colr ([#800](https://github.com/forinda/z-ui/pull/800))
+- **portal:** review of #922: global shortcuts ask again after a failed rebind, close an unanswered CreateSession's Request, and log a portal that never answers ([#809](https://github.com/forinda/z-ui/pull/809))
+- **wayland:** review of #922: layer and lock surfaces report their size once configured, lose activation with the keyboard, and close for good when ended (#807, #808, #810)
+- **net:** review of #922: WebSockets settle when stopped, read with max_unread 0, never open after a close, wake on a protocol failure, always answer a ping, and refuse non-minimal lengths ([#804](https://github.com/forinda/z-ui/pull/804))
+- **media:** a JPEG 2000 tile's budget is given back only where its memory goes back, not into the caller's arena ([#800](https://github.com/forinda/z-ui/pull/800))
+- **net:** a WebSocket's reader stops at max_unread within one read, not only between reads ([#804](https://github.com/forinda/z-ui/pull/804))
+- **media:** review of #800: JPEG 2000 decodes held to memory and work bounds that fit real files
+- **media:** JPEG 2000 RLCP packet order in O(resolutions), palette and DWT offsets widened before adding ([#800](https://github.com/forinda/z-ui/pull/800))
+- **wayland:** the exit waits for an unlock poll the compositor alone, to a clock deadline ([#808](https://github.com/forinda/z-ui/pull/808))
+- **wayland:** a lock surface draws only once configured, ends even with confirm_close, and an unanswered withdrawal is answered before exit ([#808](https://github.com/forinda/z-ui/pull/808))
+- **wayland:** sync an unlock before any window is torn down, not after ([#808](https://github.com/forinda/z-ui/pull/808))
+- **wayland:** review of #808: a session lock that can't kill the connection or stay locked by mistake
+- **wayland:** review of #807: a layer surface closed before its first configure fails to open instead of hanging
+- **wayland:** a layer surface the compositor closed is destroyed, as wlr-layer-shell asks ([#807](https://github.com/forinda/z-ui/pull/807))
+- **net:** empty WebSocket messages count against max_unread too ([#804](https://github.com/forinda/z-ui/pull/804))
+- **widgets:** review of #920: a find step made before the page with its match is read waits for it
+- **widgets:** review of #920: a PDF view's Ctrl+A selects the page in view as it was pressed; a selection scrolled out of view stays the view's text and caret
+- **widgets:** review of #920: a link cut off with the rest of a capped info bar message is no Tab stop
+- **render:** review of #920: a PDF's gradient through a transform with no inverse fills with its last stop; a fallback's bounds hold a path's implicit start
+- **render:** review of #920: a glyph a PDF draws as an image is drawn as far as its outline reaches
+- **net:** review of #920: a request timing out while it waits to be tried again wakes the loop for its answer
+- **net:** review of #920: a server event whose line began in an earlier chunk has room for its text
+- **media:** review of #920: a PDF text box runs to where each glyph ends, wide ones before a step back and mirrored ones leftward
+- **media:** review of #920: a JBIG2 image's coded data has room for its segments' headers past a scan's
+- **media:** review of #920: a PDF page's text alone counts blended, masked and faded objects' groups as drawing does
+- **core:** review of #920: an image under a modal's focus trap isn't offered to screen readers as focusable
+- **builder:** review of #920: a file turned unreadable after a closed error is still confirmed and shown
+- **builder:** review of #920: a closed error bar stays closed while its file is still unreadable, and a changed file's error shows again whatever its words
+- **media:** review of #920: JBIG2 globals behind an image filter of their own are held to the globals' size too
+- **builder:** review of #920: a live screen's error bar keeps its Close inside its cap and closed while the same failure is read again, drawn the frame after a draw failure; an asset file read to its end off Linux; a PDF's last caret ends a glyph cut part way, hits on sheared text measured across its slant, boxes over carets that go back
+- **atspi:** review of #920: an image is focusable for screen readers only where its widget takes the focus, not for having an id
+- **render:** review of #920: PDF export fits a border's corners as drawn, draws no zero-width stroke, rasterizes groups clipped by a stroke, isolates groups, fills degenerate gradients with their last stop, pulls a radial focus inside its circle, bounds strokes by their longest stretch, and embeds a collection's parsed face's own tables
+- **net:** review of #920: a listen's headers held to the room beside zui's, a reconnection sends the last dispatched event's ID, an ID or event without memory dropped and counted, a stream's bytes taken only once their events have room, the whole request's time across its tries, and the loop woken for a cancelled retry and a finished stream's rest
+- **media:** review of #920: JBIG2 regions combine by the page's operator unless its flags let theirs override it
+- **media:** review of #920: a scan's coded data held to its size straight from the file too, a predictor's copy refused before it's made past the budget; a PDF view keeps its page pointers through the frame, takes several steps in order, gives the selection as the caller's own and counts texts that land late
+- **media:** review of #920: text alone counts glyphs and images as drawn, TJ spaces and carets keep to the text budget, mirrored text's up carried, hits by nearest caret; a PDF view offers a reselection again and walks matches with pieces
+- **builder:** review of #920: an update's errors told from the screen's, list rows and table cells checked and ended, the error bar cut to its height, unreadable screen files read again; Assets retire without allocating and read real bytes off Linux
+- **test:** the consumer's asset test reads a failure's error as Assets now gives it
+- **widgets:** preview's tests name an asset's failure as Assets now gives it
+- **media:** every load numbers its media, so a PDF view sees an app's own document replaced at the same address ([#903](https://github.com/forinda/z-ui/pull/903))
+- **widgets:** a date field's calendar button is a 24 px target at scale 1 ([#895](https://github.com/forinda/z-ui/pull/895))
+- **widgets:** a combobox opened without typing lists every option, its current one active ([#891](https://github.com/forinda/z-ui/pull/891))
+- **core:** what a scroll view scrolls out of sight takes no click ([#887](https://github.com/forinda/z-ui/pull/887))
+- **widgets:** toastsIn places toasts in an area's corner; the tasks example keeps them clear of its drawer
+- **widgets:** a list first laid out with no height scrolls to its selection once it has room
+- **widgets:** a date field's calendar button stays inside a field narrower than its target
+- **widgets:** a combobox pressed and typed into in one frame lists what the typing matches
+- **atspi:** DoAction on a node half scrolled out clicks the middle of its shown part
+- **core:** assets: files looked at again off the frame thread, budget kept once a frame stops drawing, a refused file not read again until it changes
+- **builder:** PDF views sharing a binding agree on its state; two documents through one binding are an error, not freed pages
+- **widgets:** an animation on screen keeps playing after a picture scrolled out of view
+- **build:** an asset named zui.png no longer clashes with the generated module's own import
+- **builder:** a screen file's slider and number field bounds reach the widget again
+
 ## [0.12.0] - 2026-12-22
 
 ### Added
@@ -459,7 +582,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/forinda/z-ui/releases/tag/v0.13.0
 [0.12.0]: https://github.com/forinda/z-ui/releases/tag/v0.12.0
 [0.11.0]: https://github.com/forinda/z-ui/releases/tag/v0.11.0
 [0.10.0]: https://github.com/forinda/z-ui/releases/tag/v0.10.0
