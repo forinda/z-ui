@@ -1496,3 +1496,26 @@ test "xim: review of #938: the longest locale's XIM_OPEN goes in a property" {
     const o = try fi.expect(op.open);
     try testing.expectEqualStrings(long, o.bytes[5..][0..o.bytes[4]]);
 }
+
+test "xim: review of #938: a key the IM answers with XIM_ERROR is the app's, once" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    try fi.focusIn();
+    fi.sendIds(op.set_ic_values_reply);
+    var lb: [512]u8 = undefined;
+    const a = keyEv(&w, true, tk.a, 40);
+    f.send(&a);
+    _ = try fi.expect(op.forward_event);
+    _ = try fi.expect(op.sync);
+    fi.sendError();
+    try testing.expectEqualStrings("k+30 t:a", try lineOf(&w, &lb));
+    // Given back after all: not the app's again.
+    fi.sendForward(&a, false);
+    _ = try w.wait(50);
+    try testing.expectEqualStrings("", Got.of(&w).line(&lb));
+}

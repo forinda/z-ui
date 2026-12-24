@@ -1342,18 +1342,24 @@ pub const Im = struct {
                 continue;
             }
             if (k.kind != .held) {
-                if (im.given_len == max_held) {
-                    std.mem.copyForwards(Given, im.given[0 .. max_held - 1], im.given[1..max_held]);
-                    im.given_len -= 1;
-                }
-                im.given[im.given_len] = .{ .kind = k.ev[0] & 0x7f, .code = k.ev[1], .time = card32(&k.ev, 4) };
-                im.given_len += 1;
+                im.remember(&k.ev);
                 if (k.kind != .sent) im.stale_keys +|= 1;
                 if (k.kind == .probe and stall) im.probing = false;
             }
             im.local(cx, &k.ev);
         }
         if (stall and n > 0) im.stalled = true;
+    }
+
+    /// `ev`, a key the IM has, is the app's now: one given back later is
+    /// dropped (`wasGiven`).
+    fn remember(im: *Im, ev: *const [32]u8) void {
+        if (im.given_len == max_held) {
+            std.mem.copyForwards(Given, im.given[0 .. max_held - 1], im.given[1..max_held]);
+            im.given_len -= 1;
+        }
+        im.given[im.given_len] = .{ .kind = ev[0] & 0x7f, .code = ev[1], .time = card32(ev, 4) };
+        im.given_len += 1;
     }
 
     /// The IM gave back `ev`, a key it has whose answer is owed: the
@@ -1409,6 +1415,21 @@ pub const Im = struct {
         if (im.stale_keys > 0) {
             im.stale_keys -= 1;
         } else if (im.keys_len > 0 and im.keys[0].kind != .held) im.remove(0);
+    }
+
+    /// An XIM_ERROR answering a key: the IM didn't take it, so a key it
+    /// never gave back is the app's (not lost), once.
+    fn keyRefused(im: *Im, cx: Ctx) void {
+        if (im.stale_keys > 0) {
+            im.stale_keys -= 1;
+            return;
+        }
+        if (im.keys_len == 0 or im.keys[0].kind == .held) return;
+        const k = im.keys[0];
+        im.remove(0);
+        if (k.given) return;
+        im.remember(&k.ev);
+        im.local(cx, &k.ev);
     }
 
     /// The IM said something for our IC: not stalled, and keys sent
@@ -1488,10 +1509,11 @@ pub const Im = struct {
             if ((flag & 1 != 0 and im_id != im.im_id) or (flag & 2 != 0 and ic_id != im.ic_id)) return;
             im.heard();
             // It answers what was asked first: a spot refused isn't sent
-            // again, a key's wait ends (as Xlib's _XimSyncCheck).
+            // again, a key's wait ends (as Xlib's _XimSyncCheck) and the key,
+            // unless given back, is the app's.
             if (im.answered(null)) |w| switch (w) {
                 .set => im.spot_off = true,
-                .key => im.keyAnswered(),
+                .key => im.keyRefused(cx),
             };
             return im.sendHeld(cx);
         }
