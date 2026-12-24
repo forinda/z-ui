@@ -432,6 +432,8 @@ pub const Selection = struct {
     /// Whether the window owns the selection (and since when).
     owned: bool = false,
     owned_at: u32 = 0,
+    /// `disown`'s SetSelectionOwner None (at this copy's time) owed.
+    relinquish: ?u32 = null,
     /// GetSelectionOwner on its way after a copy.
     owner_seq: u64 = 0,
     transfers: [max_transfers]Transfer = @splat(.{}),
@@ -530,6 +532,7 @@ pub const Selection = struct {
         s.owner_seq = try cx.conn.send(getOwner(&b8, s.atom), &.{});
         s.owned = true;
         s.owned_at = cx.time;
+        s.relinquish = null;
         return true;
     }
 
@@ -537,12 +540,20 @@ pub const Selection = struct {
     /// the copy's time, when the out buffer takes it) and forgets the
     /// copy: a drag out ended, no client reads its data after. Answers
     /// under way keep their own copies.
+    /// #949 review: one the out buffer can't take now (no room, no
+    /// memory) owed (`relinquish`), sent by `tick`.
     pub fn disown(s: *Selection, cx: Ctx) Connection.Error!void {
         if (s.owned) {
-            var b16: [16]u8 = undefined;
-            _ = try put(cx, setOwner(&b16, 0, s.atom, s.owned_at));
+            s.relinquish = s.owned_at;
+            try s.relinquishOwed(cx);
         }
         s.dropItems();
+    }
+
+    fn relinquishOwed(s: *Selection, cx: Ctx) Connection.Error!void {
+        const at = s.relinquish orelse return;
+        var b16: [16]u8 = undefined;
+        if (try put(cx, setOwner(&b16, 0, s.atom, at)) != null) s.relinquish = null;
     }
 
     fn dropItems(s: *Selection) void {
@@ -1348,6 +1359,7 @@ pub const Selection = struct {
             }
         };
         try s.unmaskOwed(cx);
+        try s.relinquishOwed(cx);
     }
 
     /// Hands the copy to a clipboard manager, so it outlives the app
@@ -2498,6 +2510,30 @@ test "x11 clipboard: a copy the out buffer can't take whole is refused before an
     try testing.expectEqualStrings("first", kept);
     try drain(f, &w);
     try testing.expectEqual(owners, f.count(22, null));
+}
+
+test "x11 clipboard: #949 review: given up with no room in the out buffer: SetSelectionOwner None owed, sent once there's room" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    w.input_time = 50;
+    try testing.expect(try w.setClipboard("gone"));
+    try turns(f, &w, 3);
+    const owners = f.count(22, null);
+    try fill(f, &w);
+    w.conn.out_limit = w.conn.queued();
+    try w.clipboard.disown(ctxOf(&w));
+    try testing.expect(!w.clipboard.owned);
+    try testing.expectEqual(null, w.clipboard.items);
+    try drain(f, &w);
+    try testing.expectEqual(owners + 1, f.count(22, null));
+    const so = f.nth(22, null, -1).?;
+    try testing.expectEqual([3]u32{ 0, f.atom("CLIPBOARD"), 50 }, [3]u32{ so.card32(4), so.card32(8), so.card32(12) });
+    // Once.
+    try turns(f, &w, 3);
+    try testing.expectEqual(owners + 1, f.count(22, null));
 }
 
 test "x11 clipboard: a paste the out buffer can't take now is null, no error; it goes once there's room" {

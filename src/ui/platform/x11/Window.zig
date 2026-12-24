@@ -2206,7 +2206,11 @@ pub fn acceptDrag(self: *Window, kind: ?[]const u8) Error!void {
         // Kept across frames: the kind's own name, not the caller's slice.
         const k = event.dropKind(kind orelse "");
         out.own_kind = if (k.len == 0) null else k;
-        return top.dndShowCursor();
+        top.dndShowCursor();
+        const owed = out.status_owed;
+        out.status_owed = false;
+        if (owed and out.released) try top.dndDecide();
+        return;
     }
     const in = &top.dnd_in;
     if (in.on != self or in.source == 0 or in.dropped) return;
@@ -2671,7 +2675,13 @@ fn dndEnterTarget(top: *Window) Error!void {
     out.own_kind = null;
     switch (out.target) {
         .none => {},
-        .ours => |o| o.w.push(.{ .drag_enter = top.dndKinds(o.at.x, o.at.y) }),
+        .ours => |o| {
+            o.w.push(.{ .drag_enter = top.dndKinds(o.at.x, o.at.y) });
+            // #949 review: its frame says whether it takes it
+            // (`acceptDrag`): a drop waits for that, or the Status time.
+            out.status_owed = true;
+            out.deadline = Connection.now() + top.dnd_status_ms;
+        },
         .peer => |pr| {
             var list: [selection.max_targets]u32 = undefined;
             const types = top.dnd.targetList(top.selCtx(), &list, false);
@@ -2770,6 +2780,10 @@ fn dndPointer(top: *Window, motion_: bool, pressed: bool, detail: u32, root_x: f
     if (motion_) return top.dndLook();
     if (pressed or detail != out.button) return;
     out.released = true;
+    // #949 review: the press it began from let go (`startDrag` reads it).
+    if (out.from) |from| if (from.press) |held| if (held.button == detail) {
+        from.press = null;
+    };
     // A look on its way or owed, or the pointer moved since the last:
     // the drop waits for the look at the release's point (`dndFound`).
     if (out.walk.left != 0) {
@@ -2792,6 +2806,7 @@ fn dndDecide(top: *Window) Error!void {
     switch (out.target) {
         .none => top.dndEnd(.cancelled),
         .ours => |o| {
+            if (out.status_owed) return; // its frame's answer first, or its time
             const kind = out.own_kind orelse {
                 o.w.push(.drag_leave);
                 return top.dndEnd(.cancelled);
@@ -4430,6 +4445,8 @@ fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
     // alone, on every window and popup.
     if (w.xi) |x| if (b.len >= 11 and b[10] == x.major and std.mem.readInt(u16, b[8..10], .little) == xinput.op.select_events and (b[1] == bad_value or b[1] == bad_access) and w.xi_minor >= 2) {
         log.info("the X server refused touch and gesture events (error {d}): the pointer alone", .{b[1]});
+        // #949 review: those going on end first: no more of their events.
+        w.firstWindow().cancelTouches();
         var all = w.everyWindow();
         while (all.next()) |o| o.xi_minor = 0;
         const top = w.firstWindow();
@@ -4579,7 +4596,8 @@ pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
     const wanted = for (asks) |a| {
         if (a.key != 0) break true;
     } else false;
-    if (!wanted and w.popups_len == 0) w.forgetOrigin();
+    // #949 review: not while the D-Bus input method waits for it.
+    if (!wanted and w.popups_len == 0 and !w.wantsOrigin()) w.forgetOrigin();
     for (asks) |a| {
         if (a.key == 0) continue;
         if (w.popupOf(a.key)) |pp| {
@@ -4755,7 +4773,7 @@ fn dropPopup(w: *Window, i: usize) Error!bool {
     w.popups_len -= 1;
     w.gpa.free(pp.pixels);
     w.popup_changes +%= 1;
-    if (w.popups_len == 0) w.forgetOrigin();
+    if (w.popups_len == 0 and !w.wantsOrigin()) w.forgetOrigin();
     w.fingersGone(pp.xid);
     // Ours: the server's UnmapNotify, the crossings, then DestroyNotify.
     if (!pp.destroyed and w.pointer_in == pp.xid) {
@@ -4953,7 +4971,12 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             if (status == 0 and g.* == .none and !w.grabbedElsewhere(a)) try owedOk(w.releaseGrab(a));
             // Asked again meanwhile: the next answer is the grab's.
             if (g.* == .asked and !w.again.contains(a)) {
-                if (status == 0) g.* = .held else {
+                if (status == 0) {
+                    // #949 review: the fingers down since it was asked
+                    // are the menu's no more (their ends dropped now).
+                    if (a == .grab_pointer) w.firstWindow().cancelTouches();
+                    g.* = .held;
+                } else {
                     // Asked again at the next input (`retryGrabs`), a
                     // few times an opening.
                     if (w.grab_tries >= max_grab_retries and !w.grab_logged) log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
@@ -13275,4 +13298,164 @@ test "x11: #937: another window closed with keys the D-Bus input method holds: d
     try imTurns(&w, 10);
     var tb: [8]u8 = undefined;
     try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: #949 review: popups synced empty while the D-Bus input method waits for the window's place: the place still lands, the caret sent" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try testing.expect(w.canPopup());
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    // The frame's popups synced (none) before the place's answer.
+    try w.syncPopups(&.{});
+    try w.syncPopups(&.{});
+    try imTurns(&w, 20);
+    var rect = try bus.expectCall("SetCursorRect", ic);
+    defer rect.deinit(testing.allocator);
+    var r = rect.message.reader();
+    try testing.expectEqual(@as(i32, 130), try r.int32());
+}
+
+test "x11: #949 review: a drag out let go during a look that finds another of the app's windows: dropped once it takes it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.setStack(0x100, o.window, 0, 0);
+    f.setStack(o.window, 0, 400, 100);
+    try w.dndPointer(true, false, 0, 410, 110, 560, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 561, 0);
+    try dndPump(f, &w);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    try testing.expectEqual(null, endOf(&w));
+    // Its next frame takes it: the drop.
+    try o.acceptDrag("text/plain");
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drop = .{ .x = 10, .y = 10 } }, takeAll(o, &evs)[0]);
+    try testing.expectEqualStrings("hi", o.dropData().?.data);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    // Refused by its frame: a leave, cancelled.
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    try w.dndPointer(true, false, 0, 410, 110, 570, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 571, 0);
+    try dndPump(f, &w);
+    _ = takeAll(o, &evs);
+    try o.acceptDrag(null);
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    // Never answered: cancelled past the Status time.
+    w.dnd_status_ms = 300;
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    try w.dndPointer(true, false, 0, 410, 110, 580, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 581, 0);
+    try dndPump(f, &w);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    try testing.expectEqual(null, endOf(&w));
+    std.Io.sleep(testing.io, .fromMilliseconds(320), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #949 review: the release ending a drag out lets go of the press it began from: no drag out after without a button held" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    try dragOver(f, &w, 5, .{});
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(null, w.press);
+    w.cancelDrag();
+    _ = endOf(&w);
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    try testing.expect(!try w.startDrag(&items, .{}, null));
+}
+
+test "x11: #949 review: touches and gestures refused after they began (another window's selection): the fingers down and the gesture cancelled first" {
+    var opts: test_server.Options = .{ .shm = false };
+    opts.xi_minor = 4;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual(4, w.xi_minor);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    var gb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .fingers = 3, .window = w.window }));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    f.acquire();
+    f.opts.xi_select_refused = true;
+    f.release();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    for (0..5) |_| {
+        try f.waitSeq(w.conn.sent);
+        _ = try w.wait(5);
+    }
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 2, .phase = .cancel, .x = 9, .y = 9 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .cancel, .fingers = 3 } },
+    }, takeAll(&w, &evs));
+}
+
+test "x11: #949 review: a menu's pointer grab held only once asked again: the fingers down since cancelled then" {
+    var opts = with_compositor;
+    opts.xi_minor = 4;
+    opts.grab_refusals = 2;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.refused, w.grab_pointer);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+    // A key asks again: granted, the finger cancelled.
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 4));
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.held, w.grab_pointer);
+    var cancelled = false;
+    for (takeAll(&w, &evs)) |e| if (e == .touch) {
+        try testing.expectEqual(Event.Touch.Phase.cancel, e.touch.phase);
+        cancelled = true;
+    };
+    try testing.expect(cancelled);
 }

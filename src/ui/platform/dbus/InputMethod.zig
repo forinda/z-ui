@@ -135,6 +135,9 @@ pub const setup_ms = 2000;
 pub const answer_ms = 1000;
 /// The most keys held for answers.
 pub const max_held = 64;
+/// #949 review: the most focus switches whose `Reset` waits at once
+/// (more: the oldest's answers go to the window after it).
+pub const max_leaves = 8;
 /// The most UTF-8 a commit gives the app.
 pub const max_commit = 4096;
 /// The most UTF-8 a preedit holds before `Event.Preedit` cuts it.
@@ -165,6 +168,8 @@ pub const Ctx = struct {
 /// A key for the IM: its keysym, X keycode, X state, whether released,
 /// its time and the X event itself (the app's if the IM leaves it).
 pub const Key = struct { sym: u32, code: u8, state: u16, release: bool, time: u32, raw: [32]u8 };
+
+const Leave = struct { window: ?*anyopaque, serial: u32, at: i64 };
 
 const Held = struct { raw: [32]u8, owner: *anyopaque, serial: u32, at: i64, answer: ?bool = null };
 
@@ -207,13 +212,12 @@ preedit_shown: bool = false,
 ibus_text: [max_preedit]u8 = undefined,
 ibus_len: usize = 0,
 ibus_caret: ?usize = null,
-/// The window the IM's commits and given-back keys go to until the
-/// `Reset` sent as the focus left it is answered (`leave_serial`; null
-/// with `leave_pending`: it closed, they're dropped).
-leaving: ?*anyopaque = null,
-leave_pending: bool = false,
-leave_serial: u32 = 0,
-leave_at: i64 = 0,
+/// The focus switches whose `Reset` waits, oldest first: the IM's
+/// commits and given-back keys go to the first's window (null: it
+/// closed, they're dropped) until its `Reset` is answered (#949 review:
+/// each its own, so A, B, C before the first answer keeps each window's).
+leaves: [max_leaves]Leave = undefined,
+leaves_len: usize = 0,
 /// A key past `max_held` was dropped: the rest aren't logged.
 dropped: bool = false,
 /// Events given the app (`poll`, `tick` say whether any were).
@@ -435,7 +439,9 @@ pub fn forget(im: *InputMethod, cx: Ctx) error{OutOfMemory}!void {
         n += 1;
     };
     im.keys_len = n;
-    if (im.leaving == cx.owner) im.leaving = null;
+    for (im.leaves[0..im.leaves_len]) |*l| if (l.window == cx.owner) {
+        l.window = null;
+    };
     if (im.focus_target == cx.owner and !im.focus_sent) im.focus_target = null;
     if (im.target != cx.owner) return;
     im.preedit_shown = false;
@@ -476,7 +482,7 @@ pub fn tick(im: *InputMethod, cx: Ctx) error{OutOfMemory}!bool {
         log.info("input method {s}: no input context made in time", .{im.service.names[im.name_index]});
         try im.createFailed(cx);
     }
-    if (im.leave_pending and cx.now >= im.leave_at + answer_ms) im.endLeave();
+    while (im.leaves_len > 0 and cx.now >= im.leaves[0].at + answer_ms) im.dropLeaves(1);
     if (im.keys_len > 0 and cx.now >= im.keys[0].at + answer_ms) {
         log.info("input method {s}: no answer, keys typed without it", .{im.service.names[im.name_index]});
         im.endKeys(cx);
@@ -489,7 +495,10 @@ pub fn tick(im: *InputMethod, cx: Ctx) error{OutOfMemory}!bool {
 pub fn timeout(im: *const InputMethod, now: i64) ?i64 {
     var due: ?i64 = null;
     if (im.state == .creating) due = im.deadline;
-    if (im.leave_pending) due = if (due) |d| @min(d, im.leave_at + answer_ms) else im.leave_at + answer_ms;
+    if (im.leaves_len > 0) {
+        const l = im.leaves[0].at + answer_ms;
+        due = if (due) |d| @min(d, l) else l;
+    }
     if (im.keys_len > 0) {
         const k = im.keys[0].at + answer_ms;
         due = if (due) |d| @min(d, k) else k;
@@ -511,7 +520,8 @@ fn take(im: *InputMethod, cx: Ctx, m: wire.Message) error{OutOfMemory}!void {
             const from_bus = h.kind == .@"error" and std.mem.eql(u8, f.sender orelse "", "org.freedesktop.DBus");
             if (!from_bus and !im.fromIm(f.sender)) return;
             if (!from_bus) im.stalled = false;
-            if (im.leave_pending and serial == im.leave_serial) return im.endLeave();
+            // Answers keep order: those before it are answered too.
+            for (im.leaves[0..im.leaves_len], 1..) |l, n| if (l.serial == serial) return im.dropLeaves(n);
             for (im.keys[0..im.keys_len]) |*k| if (k.serial == serial) {
                 k.answer = h.kind == .method_return and std.mem.eql(u8, f.signature, "b") and blk: {
                     var r = m.reader();
@@ -701,7 +711,7 @@ fn signal(im: *InputMethod, cx: Ctx, m: wire.Message) wire.Error!void {
 
 fn commit(im: *InputMethod, cx: Ctx, text: []const u8) void {
     if (text.len == 0) return;
-    if (!im.leave_pending) im.clearPreedit(cx);
+    if (im.leaves_len == 0) im.clearPreedit(cx);
     var i: usize = 0;
     while (i < text.len) {
         var n = @min(text.len - i, Event.Text.max_text);
@@ -713,8 +723,9 @@ fn commit(im: *InputMethod, cx: Ctx, text: []const u8) void {
 
 /// A preedit for the window the IM is for; while the old one's `Reset`
 /// waits, the old field's: dropped (its preedit was cleared).
+/// None while nothing takes text (`live`).
 fn preedit(im: *InputMethod, cx: Ctx, p: ime.Preedit) void {
-    if (im.leave_pending) return;
+    if (im.leaves_len > 0 or !im.live()) return;
     if (p.text.len == 0 and !im.preedit_shown) return;
     im.preedit_shown = p.text.len > 0;
     im.push(cx, .{ .preedit = .init(p.text, p.caret) });
@@ -745,17 +756,32 @@ fn push(im: *InputMethod, cx: Ctx, e: Event) void {
 }
 
 /// A commit or given-back key: to the window the focus left while its
-/// `Reset` waits (none once it closed), else as `push`.
+/// `Reset` waits (none once it closed), else as `push` while something
+/// takes text (#949 review: a late one after the focus went to a
+/// password field, or nowhere, dropped).
 fn pushOut(im: *InputMethod, cx: Ctx, e: Event) void {
-    if (!im.leave_pending) return im.push(cx, e);
-    const t = im.leaving orelse return;
+    if (im.leaves_len == 0) {
+        if (im.live()) im.push(cx, e);
+        return;
+    }
+    const t = im.leaves[0].window orelse return;
     im.pushed +%= 1;
     cx.push(t, e);
 }
 
+/// The IM told the focus is in the window it's for.
+fn live(im: *const InputMethod) bool {
+    return im.focus_sent and im.focus_target == im.target;
+}
+
+/// The first `n` switches' `Reset`s answered (or given up on).
+fn dropLeaves(im: *InputMethod, n: usize) void {
+    std.mem.copyForwards(Leave, im.leaves[0 .. im.leaves_len - n], im.leaves[n..im.leaves_len]);
+    im.leaves_len -= n;
+}
+
 fn endLeave(im: *InputMethod) void {
-    im.leave_pending = false;
-    im.leaving = null;
+    im.leaves_len = 0;
 }
 
 /// Answered keys from the first: those the IM left the app's.
@@ -802,10 +828,13 @@ fn applyCalls(im: *InputMethod, cx: Ctx) (Connection.Error || error{OutOfMemory}
         if (im.focus_target != null and im.focus_target != im.target) {
             // What answers the old focus (its commit) is the old
             // window's until this is answered (messages keep order).
-            im.leave_serial = try im.icCallReply("Reset", "", "");
-            im.leaving = im.focus_target;
-            im.leave_pending = true;
-            im.leave_at = cx.now;
+            const serial = try im.icCallReply("Reset", "", "");
+            // ponytail: past max_leaves the oldest's answers go to the
+            // window after it; a queue as long as max_held if a live IM
+            // is ever that slow.
+            if (im.leaves_len == max_leaves) im.dropLeaves(1);
+            im.leaves[im.leaves_len] = .{ .window = im.focus_target, .serial = serial, .at = cx.now };
+            im.leaves_len += 1;
         }
         _ = try im.icCall("FocusIn", "", "");
         im.focus_sent = true;
@@ -1684,6 +1713,115 @@ test "dbus input method: #937 review: a window switch: the old preedit cleared, 
     _ = try p.im.poll(b.cx(0));
     try testing.expectEqualStrings("", a.take());
     try testing.expectEqualStrings("", b.take());
+}
+
+test "dbus input method: #949 review: nothing taking text (a password field): a late commit, preedit or forwarded key dropped" {
+    var a: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.deinit();
+    try p.fcitxReady(&a, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&a, ic_path, "SetCursorRect");
+    // To a password field in the same window: no caret, FocusOut.
+    try p.im.want(a.cx(0), null, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try stringBody("secret", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    body.clearRetainingCapacity();
+    try fcitxPreeditBody(&body, "ka");
+    try p.fcitxSignal(":1.5", "UpdateFormattedPreedit", "a(si)i", body.items);
+    try p.fcitxSignal(":1.5", "ForwardKey", "uub", "\x78\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+    _ = try p.im.poll(a.cx(0));
+    try testing.expectEqualStrings("", a.take());
+    // Back to a field: the IM's again.
+    try p.im.want(a.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    body.clearRetainingCapacity();
+    try stringBody("ok", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(a.cx(0));
+    try testing.expectEqualStrings("text ok\n", a.take());
+}
+
+test "dbus input method: #949 review: A, B, C before the first Reset is answered: each Reset's commits its own window's" {
+    var a: Rec = .{};
+    var b: Rec = .{};
+    var c: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.deinit();
+    try p.fcitxReady(&a, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&a, ic_path, "SetCursorRect");
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r1 = try p.expectCall("Reset", ic_path);
+    defer r1.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try p.im.want(c.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r2 = try p.expectCall("Reset", ic_path);
+    defer r2.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for ([_][]const u8{ "A", "", "B", "", "C" }, 0..) |t, i| {
+        body.clearRetainingCapacity();
+        if (t.len == 0) {
+            try p.replyFrom(":1.5", (if (i == 1) r1 else r2).message, "", "");
+            continue;
+        }
+        try stringBody(t, &body);
+        try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    }
+    _ = try p.im.poll(c.cx(0));
+    try testing.expectEqualStrings("text A\n", a.take());
+    try testing.expectEqualStrings("text B\n", b.take());
+    try testing.expectEqualStrings("text C\n", c.take());
+    // C to A to B to C again, B closing meanwhile: what answers its
+    // focus nowhere; a stale answer changes nothing.
+    try p.im.want(a.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r3 = try p.expectCall("Reset", ic_path);
+    defer r3.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r4 = try p.expectCall("Reset", ic_path);
+    defer r4.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try p.im.want(c.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusOut", ic_path);
+    var r5 = try p.expectCall("Reset", ic_path);
+    r5.deinit(testing.allocator);
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    try p.im.forget(b.cx(0));
+    try p.replyFrom(":1.5", r1.message, "", "");
+    for ([_][]const u8{ "C", "", "A", "", "B" }, 0..) |t, i| {
+        body.clearRetainingCapacity();
+        if (t.len == 0) {
+            try p.replyFrom(":1.5", (if (i == 1) r3 else r4).message, "", "");
+            continue;
+        }
+        try stringBody(t, &body);
+        try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    }
+    _ = try p.im.poll(c.cx(0));
+    try testing.expectEqualStrings("text C\n", c.take());
+    try testing.expectEqualStrings("text A\n", a.take());
+    try testing.expectEqualStrings("", b.take());
+    // The last Reset never answered: past answer_ms, C's.
+    _ = try p.im.tick(c.cx(answer_ms));
+    body.clearRetainingCapacity();
+    try stringBody("D", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(c.cx(answer_ms));
+    try testing.expectEqualStrings("text D\n", c.take());
 }
 
 test "dbus input method: #937 review: the bus's error for a key settles it; the name handed straight to another makes the IC again" {

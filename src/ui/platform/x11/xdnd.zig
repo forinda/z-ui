@@ -280,9 +280,11 @@ pub fn allowedAction(atom: u32, allowed: Event.DragActions, a: *const atom_names
 /// XdndFinished: version 5 says whether it took it and as what; before
 /// 5 nothing, so the last XdndStatus's action says. Either way held to
 /// `allowed` (`allowedAction`: an ask's answer a copy; nothing allowed,
-/// cancelled).
+/// cancelled). A copy answering an Ask the target agreed to (the user's
+/// choice) is a copy, though the drag allows only the ask.
 pub fn ending(peer_version: u32, f: Finished, last_action: u32, allowed: Event.DragActions, a: *const atom_names.Atoms) Event.DragEnd {
     if (peer_version >= 5 and !f.accepted) return .cancelled;
+    if (peer_version >= 5 and allowed.ask and last_action == a.xdnd_action_ask and f.action == a.xdnd_action_copy) return .copy;
     const atom = if (peer_version >= 5) f.action else last_action;
     return switch (allowedAction(atom, allowed, a) orelse return .cancelled) {
         .move => .move,
@@ -441,6 +443,12 @@ test "xdnd: a drag out's action by the modifiers held, each only when allowed; h
     try testing.expectEqual(.copy, ending(4, .{ .target = 0, .to = 0, .accepted = false, .action = 0 }, a.xdnd_action_move, .{}, &a));
     try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, 0, .{ .copy = false, .move = true }, &a));
     try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_ask }, 0, .{ .ask = true }, &a));
+    // A v5 Finished copy after a negotiated Ask on an ask-only drag:
+    // the user chose Copy; a move still not allowed.
+    const ask_only: Event.DragActions = .{ .copy = false, .ask = true };
+    try testing.expectEqual(.copy, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, a.xdnd_action_ask, ask_only, &a));
+    try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_move }, a.xdnd_action_ask, ask_only, &a));
+    try testing.expectEqual(.cancelled, ending(5, .{ .target = 0, .to = 0, .accepted = true, .action = a.xdnd_action_copy }, a.xdnd_action_copy, ask_only, &a));
     try testing.expectEqual(.move, allowedAction(a.xdnd_action_move, both, &a).?);
     try testing.expectEqual(.copy, allowedAction(a.xdnd_action_ask, both, &a).?);
     try testing.expectEqual(.ask, allowedAction(a.xdnd_action_ask, .{ .ask = true }, &a).?);
