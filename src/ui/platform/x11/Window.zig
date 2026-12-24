@@ -1032,7 +1032,14 @@ pub fn imCtx(w: *Window) xim_.Ctx {
 /// server's (on the window or one of its popups).
 fn imLocal(owner: *anyopaque, b: *const [32]u8) void {
     const w: *Window = @ptrCast(@alignCast(owner));
-    if (w.inputOffset(card32(b, 12)) != null) w.keyEvent(b, b[0] & 0x7f == 2);
+    if (w.inputOffset(card32(b, 12)) == null) return;
+    // Its own modifiers for it, late as it may come; the keyboard's
+    // (XKB's StateNotify, the latest key's) back after it.
+    const mods = w.keys.mods;
+    const group = w.keys.group;
+    w.keyEvent(b, b[0] & 0x7f == 2);
+    w.keys.mods = mods;
+    w.keys.group = group;
 }
 
 fn imPush(owner: *anyopaque, e: Event) void {

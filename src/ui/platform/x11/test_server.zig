@@ -235,6 +235,8 @@ pub const Fake = struct {
     owners: [8][2]u32 = @splat(.{ 0, 0 }),
     /// Windows that are gone: requests on them are BadWindow.
     gone: [4]u32 = @splat(0),
+    /// A property ChangeProperty refuses (`refuseProperty`).
+    refused_property: u32 = 0,
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -421,6 +423,14 @@ pub const Fake = struct {
         return 0;
     }
 
+    /// Makes ChangeProperty of `property` on another client's window
+    /// fail (BadAlloc, #794).
+    pub fn refuseProperty(f: *Fake, name: u32) void {
+        f.acquire();
+        defer f.release();
+        f.refused_property = name;
+    }
+
     /// Makes `window` gone: requests on it are answered with BadWindow.
     pub fn goneWindow(f: *Fake, window: u32) void {
         f.acquire();
@@ -511,8 +521,6 @@ pub const Fake = struct {
         return n;
     }
 
-    /// The `i`th request with `opcode` (and `minor`), from the last when
-    /// `i` is negative.
     /// Forgets the requests logged so far (the log keeps 1024), so a
     /// test sending many can go on watching (#794).
     pub fn forget(f: *Fake) void {
@@ -521,6 +529,8 @@ pub const Fake = struct {
         f.log_len = 0;
     }
 
+    /// The `i`th request with `opcode` (and `minor`), from the last when
+    /// `i` is negative.
     pub fn nth(f: *Fake, opcode: u8, minor: ?u8, i: isize) ?Request {
         f.acquire();
         defer f.release();
@@ -701,6 +711,13 @@ pub const Fake = struct {
                 if (f.isGone(window)) return f.badWindow(seq16, req[0], window);
                 switch (req[0]) {
                     18 => if (!clients(window)) { // ChangeProperty on another client's window
+                        if (f.refused_property != 0 and std.mem.readInt(u32, req[8..12], .little) == f.refused_property) {
+                            var e: [32]u8 = @splat(0);
+                            e[1] = 11; // BadAlloc
+                            std.mem.writeInt(u16, e[2..4], seq16, .little);
+                            e[10] = 18;
+                            return f.write(&e);
+                        }
                         const format = req[16];
                         const n = @as(usize, std.mem.readInt(u32, req[20..24], .little)) * (format / 8);
                         f.change(window, std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[12..16], .little), format, req[24..][0..n], req[1] == 2);

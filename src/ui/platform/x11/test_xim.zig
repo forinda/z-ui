@@ -295,6 +295,9 @@ const FakeIm = struct {
         serve: bool = true,
         /// The client's _XIM_XCONNECT already taken.
         xconnect_taken: bool = false,
+        /// XIM_SET_EVENT_MASK for the whole IM (ic 0) right after
+        /// XIM_OPEN_REPLY.
+        early_mask: ?[2]u32 = null,
     };
 
     /// Connects the window to the IM, each step answered.
@@ -308,6 +311,10 @@ const FakeIm = struct {
         _ = try fi.expect(op.open);
         var ob: [256]u8 = undefined;
         fi.send(op.open_reply, xim.testOpenReply(&ob, fi.im_id), .moredata);
+        if (o.early_mask) |m| {
+            var e: Body = .{};
+            fi.send(op.set_event_mask, e.c16(fi.im_id).c16(0).c32(m[0]).c32(m[1]).bytes(), .auto);
+        }
         _ = try fi.expect(op.encoding_negotiation);
         _ = try fi.expect(op.get_im_values);
         var b: Body = .{};
@@ -748,7 +755,7 @@ test "xim: COMPOUND_TEXT agreed: commits and preedits read as it" {
     try testing.expectEqualStrings("", try lineOf(&w, &lb));
 }
 
-test "xim: an IM that never answers: after answer_ms the keys are the app's in order, stalled until it says anything; a late key given back dropped; an unanswered probe stops probing" {
+test "xim: an IM that never answers: after answer_ms the keys are the app's in order, stalled until it says anything; a key given back that the app had dropped once, others not; a second hang and a kill lose none" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
     var w = try openOn(f);
@@ -782,15 +789,237 @@ test "xim: an IM that never answers: after answer_ms the keys are the app's in o
     try fi.expectNothing();
     f.send(&(keyEv(&w, false, tk.a, 32) ++ keyEv(&w, false, tk.q, 32)));
     try testing.expectEqualStrings("k-30 k-16", try lineOf(&w, &lb));
-    // A late a given back: dropped; but the IM spoke: keys go to it, no
-    // probe after them.
+    // A late a given back: dropped, once; but the IM spoke: keys go to it.
     fi.sendForward(&a, false);
     try testing.expectEqualStrings("", try lineOf(&w, &lb));
     try testing.expect(w.xim.focused());
+    // Its own keys, at CurrentTime or earlier than those it kept, the app's.
+    // (Each let go too, so nothing repeats.)
+    fi.sendForward(&keyEv(&w, true, tk.e, 0), false);
+    fi.sendForward(&keyEv(&w, false, tk.e, 0), false);
+    try testing.expectEqualStrings("k+18 t:e k-18", try lineOf(&w, &lb));
+    fi.sendForward(&keyEv(&w, true, tk.q, 5), false);
+    fi.sendForward(&keyEv(&w, false, tk.q, 5), false);
+    try testing.expectEqualStrings("k+16 t:q k-16", try lineOf(&w, &lb));
+    fi.sendForward(&a, false);
+    fi.sendForward(&keyEv(&w, false, tk.a, 5), false);
+    try testing.expectEqualStrings("k+30 t:a k-30", try lineOf(&w, &lb));
+    // A second hang: no probe since the first went unanswered, but the
+    // key still the app's after answer_ms.
+    const t1 = Connection.now();
     f.send(&keyEv(&w, true, tk.one, 33));
     _ = try fi.expect(op.forward_event);
+    got = .{};
+    while (got.len == 0 and Connection.now() - t1 < 3 * xim.answer_ms) {
+        _ = try w.wait(null);
+        got = Got.of(&w);
+    }
+    try testing.expect(Connection.now() - t1 >= xim.answer_ms - 50);
+    try testing.expectEqualStrings("k+2 t:1", got.line(&lb));
+    // It speaks again, then dies with a key: the key the app's.
+    fi.sendIds(op.sync_reply);
+    _ = try lineOf(&w, &lb);
+    try testing.expect(w.xim.focused());
+    // A key it takes into text: done with once it says anything, never
+    // the app's too.
+    f.send(&keyEv(&w, true, tk.e, 35));
+    _ = try fi.expect(op.forward_event);
+    fi.sendCommit("x", false, .cm);
+    try testing.expectEqualStrings("p:|null t:x", try lineOf(&w, &lb));
+    const t2 = Connection.now();
+    while (Connection.now() - t2 < xim.answer_ms + 200) _ = try w.wait(50);
+    try testing.expectEqualStrings("", Got.of(&w).line(&lb));
+    f.send(&keyEv(&w, false, tk.one, 34));
+    _ = try fi.expect(op.forward_event);
+    var destroy: [32]u8 = @splat(0);
+    destroy[0] = 17;
+    std.mem.writeInt(u32, destroy[4..8], im_window, .little);
+    std.mem.writeInt(u32, destroy[8..12], im_window, .little);
+    f.send(&destroy);
+    try testing.expectEqualStrings("k-2", try lineOf(&w, &lb));
+}
+
+test "xim: an answer for a key the app was given doesn't end a later key's wait" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{ .mask = .{ key_press, key_press } });
+    try fi.focusIn();
+    var lb: [512]u8 = undefined;
+    f.send(&keyEv(&w, true, tk.a, 80));
+    _ = try fi.expect(op.forward_event);
+    const t0 = Connection.now();
+    var got: Got = .{};
+    while (got.len == 0 and Connection.now() - t0 < 3 * xim.answer_ms) {
+        _ = try w.wait(null);
+        got = Got.of(&w);
+    }
+    try testing.expectEqualStrings("k+30 t:a", got.line(&lb));
+    // It speaks again; q goes, e waits behind it.
+    fi.sendCommit("", false, .cm);
+    _ = try lineOf(&w, &lb);
+    f.send(&keyEv(&w, true, tk.q, 81));
+    _ = try fi.expect(op.forward_event);
+    f.send(&keyEv(&w, true, tk.e, 82));
+    try fi.expectNothing();
+    // a's late answer: e still waits; q's: e goes.
+    fi.sendIds(op.sync_reply);
+    try fi.expectNothing();
+    fi.sendIds(op.sync_reply);
+    _ = try fi.expect(op.forward_event);
+}
+
+test "xim: a reply to a locating request that's cut short: idle; a late BadWindow for our old window quiet" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    const old = w.xim.comm;
+    // A message that doesn't read: left, and looked for again.
+    try w.xim.message(w.imCtx(), &.{ 1, 2 });
+    try testing.expectEqual(.locate, w.xim.state);
+    var e: [32]u8 = @splat(0);
+    e[1] = 3;
+    std.mem.writeInt(u32, e[4..8], old, .little);
+    try testing.expect(try w.xim.failed(w.imCtx(), 0, &e));
+    // A short reply to its InternAtom.
+    try testing.expect(w.xim.ask != 0);
+    try testing.expect(try w.xim.reply(w.imCtx(), w.xim.ask, &@as([8]u8, @splat(1))));
+    try testing.expectEqual(.idle, w.xim.state);
+}
+
+test "xim: a key the mask leaves out waits behind one the IM has: a release never overtakes its press" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{ .mask = .{ key_press, 0 } });
+    try fi.focusIn();
+    var lb: [512]u8 = undefined;
+    const a = keyEv(&w, true, tk.a, 40);
+    f.send(&a);
+    _ = try fi.expect(op.forward_event);
+    _ = try fi.expect(op.sync);
+    f.send(&keyEv(&w, false, tk.a, 41));
+    try testing.expectEqualStrings("", try lineOf(&w, &lb));
+    fi.sendForward(&a, false);
+    fi.sendIds(op.sync_reply);
+    try testing.expectEqualStrings("k+30 t:a k-30", try lineOf(&w, &lb));
+}
+
+test "xim: XIM_ERROR answers what it comes in turn for: a key's wait ended, a spot refused not sent again; another IC's nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{ .mask = .{ key_press | key_release, key_press } });
+    try fi.focusIn();
+    // The spot set by focusIn answered.
+    fi.sendIds(op.set_ic_values_reply);
+    var lb: [512]u8 = undefined;
+    f.send(&keyEv(&w, true, tk.a, 50));
+    _ = try fi.expect(op.forward_event);
+    f.send(&keyEv(&w, false, tk.a, 51));
+    try fi.expectNothing();
+    // Another IC's error: nothing; ours ends the press's wait.
+    fi.ic_id = 9;
+    fi.sendError();
+    fi.ic_id = 3;
+    try fi.expectNothing();
+    fi.sendError();
+    _ = try fi.expect(op.forward_event);
+    _ = try fi.expect(op.sync);
+    fi.sendIds(op.sync_reply);
+    // The spot still sent; refused, not again.
+    try w.setTextInput(.{ .x = 70, .y = 40, .w = 2, .h = 16 });
+    _ = try fi.expect(op.set_ic_values);
+    fi.sendError();
+    _ = try lineOf(&w, &lb);
+    try w.setTextInput(.{ .x = 90, .y = 40, .w = 2, .h = 16 });
     try fi.expectNothing();
 }
+
+test "xim: XIM_SERVERS changing during a handshake that then gives up: looked for again" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    fi.serve(false);
+    try w.setImEnv(.{ .modifiers = "@im=test" });
+    try fi.takeConnect();
+    fi.serve(true); // changed while connecting
+    _ = try w.wait(50);
+    // Another transport: given up, then looked for again.
+    fi.f.send(&fi.cm(32, f.atom("_XIM_XCONNECT"), std.mem.asBytes(&[5]u32{ im_window, 1, 0, 20, 0 })));
+    try fi.takeConnect();
+}
+
+test "xim: a key given back takes its own modifiers, then the keyboard's are as they were" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{ .mask = .{ key_press, 0 } });
+    try fi.focusIn();
+    var lb: [512]u8 = undefined;
+    var a = keyEv(&w, true, tk.a, 60);
+    std.mem.writeInt(u16, a[28..30], 1, .little); // Shift
+    f.send(&a);
+    _ = try fi.expect(op.forward_event);
+    w.keys.mods = 0; // Shift let go meanwhile (XKB's StateNotify)
+    fi.sendForward(&a, false);
+    try testing.expectEqualStrings("k+30 t:A", try lineOf(&w, &lb));
+    try testing.expectEqual(0, w.keys.mods);
+}
+
+test "xim: XIM_SET_EVENT_MASK for the whole IM before the IC is made counts for it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{ .mask = null, .early_mask = .{ key_press, 0 } });
+    try fi.focusIn();
+    f.send(&keyEv(&w, true, tk.a, 70));
+    _ = try fi.expect(op.forward_event);
+}
+
+test "xim: a refused property frees its slot" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    f.refuseProperty(f.atom("ZUI_XIM_0"));
+    try f.waitSeq(w.conn.sent);
+    const before = f.count(18, null);
+    // Never deleted by the IM: only refusals free a slot.
+    for (0..slots_plus) |i| {
+        try w.setTextInput(.{ .x = @floatFromInt(100 + i), .y = 40, .w = 2, .h = 16 });
+        for (0..10) |_| _ = try w.wait(5);
+    }
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(slots_plus, f.count(18, null) - before);
+}
+
+const slots_plus = xim.slots + 2;
 
 test "xim: the IM gone: DestroyNotify (not another client's) or BadWindow: the preedit cleared, keys the app's, connected anew with the caret kept; XIM_SERVERS changing looks again after max_retries" {
     const f = try Fake.start(.{ .shm = false });
@@ -910,6 +1139,19 @@ test "xim: strangers: ClientMessages to other windows, before connecting or of o
     try testing.expect(w.xim.state != .ready);
 }
 
+/// After a hostile message: still connected, or left and looking for it
+/// again (or not), with no key kept from the app.
+fn expectSettled(w: *const Window) !void {
+    try testing.expectEqual(0, w.xim.keys_len);
+    switch (w.xim.state) {
+        .ready, .idle, .locate, .servers, .owner, .xconnect => {},
+        else => |s| {
+            std.debug.print("left in {t}\n", .{s});
+            return error.TestUnexpected;
+        },
+    }
+}
+
 test "xim: hostile messages: every prefix and byte flip of each, never a panic; one past max_message or a property longer than it said" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();
@@ -963,6 +1205,7 @@ test "xim: hostile messages: every prefix and byte flip of each, never a panic; 
             w.xim = ready;
             try w.xim.message(cx, m[0..cut]);
             try drain(&w);
+            try expectSettled(&w);
         }
         for (0..m.len) |i| for ([_]u8{ 0x01, 0x80, 0xff }) |flip| {
             var copy = bodies[0];
@@ -971,6 +1214,7 @@ test "xim: hostile messages: every prefix and byte flip of each, never a panic; 
             w.xim = ready;
             try w.xim.message(cx, copy[0..m.len]);
             try drain(&w);
+            try expectSettled(&w);
         };
     }
     w.xim = ready;
@@ -1023,12 +1267,13 @@ test "xim: a server that never finishes the handshake is left after setup_ms, it
     try w.setImEnv(.{ .modifiers = "@im=test" });
     try fi.takeConnect();
     const first = fi.comm;
+    // Before XIM_CONNECT is sent: its deadline later.
+    const t0 = Connection.now();
     fi.sendConnect();
     _ = try fi.expect(op.connect);
     var lb: [256]u8 = undefined;
     f.send(&keyEv(&w, true, tk.a, 60));
     try testing.expectEqualStrings("k+30 t:a", try lineOf(&w, &lb));
-    const t0 = Connection.now();
     while (fi.comm == first and Connection.now() - t0 < 3 * xim.setup_ms) {
         _ = try w.wait(null);
         if (try fi.nextTo(owner_window, &fi.seen_owner, 1)) |r| fi.comm = r.card32(24);

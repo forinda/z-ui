@@ -26,9 +26,15 @@
 //! all of a step fits, else on a later turn; replies and errors by
 //! sequence. The IM's messages are untrusted: each length, count and id
 //! checked, sizes capped (`max_message`, `max_held`...); one that
-//! doesn't read leaves the IM. An IM that doesn't answer a key within
+//! doesn't read leaves the IM. ClientMessages are only heard on our own
+//! window while a step waits for them, but any client can send one there
+//! (SendEvent, as it can type keys through XTEST): what such a client
+//! could do is what the IM could. An IM that doesn't answer a key within
 //! `answer_ms` has its keys handed to the app, in order, until it sends
-//! anything again; a handshake step unanswered for `setup_ms` is given
+//! anything again (a key it gives back later dropped once); after an
+//! XIM_SYNC that went unanswered asynchronous keys go without one, each
+//! waiting for anything the IM says; an XIM_ERROR answers the first
+//! request owed an answer; a handshake step unanswered for `setup_ms` is given
 //! up, the server looked for again at most `max_retries` times in a row
 //! (until XIM_SERVERS changes). Its window gone (DestroyNotify, a
 //! BadWindow): the preedit cleared, keys the app's, looked for again.
@@ -740,7 +746,18 @@ pub const State = enum { off, idle, locate, servers, owner, xconnect, connect, o
 /// its turn; `sync` was forwarded synchronously and `probe`
 /// asynchronously with an XIM_SYNC after it, each waiting for its
 /// XIM_SYNC_REPLY.
-const Key = struct { ev: [32]u8, at: i64, kind: enum { held, sync, probe } };
+/// A key on its way through the IM: `held` not sent yet, `sync` sent
+/// synchronously, `probe` sent with an XIM_SYNC after it, `sent` sent
+/// with neither (its wait ended by anything the IM says); `seq` the
+/// server's sequence it came with.
+const Key = struct { ev: [32]u8, at: i64, seq: u64, kind: enum { held, sync, probe, sent } };
+
+/// A key `bypass` gave the app that the IM has: its type, keycode and
+/// time, dropped once when the IM gives it back.
+const Given = struct { kind: u8, code: u8, time: u32 };
+
+/// What an answer owed to us is for (`Im.waits`).
+const Wait = enum(u1) { key, set };
 
 /// A short message owed to the server (a reply the out buffer had no
 /// room for).
@@ -786,8 +803,12 @@ pub const Im = struct {
     /// Our communication window, and the IM's.
     comm: u32 = 0,
     im_window: u32 = 0,
-    /// The IM's window last left (its late errors quiet).
+    /// The IM's window last left, and our window then (their late
+    /// errors quiet).
     gone_window: u32 = 0,
+    gone_comm: u32 = 0,
+    /// XIM_SERVERS changed while busy: looked at again once idle.
+    servers_changed: bool = false,
     /// A DestroyWindow of a communication window owed for room.
     owed_destroy: u32 = 0,
     im_id: u16 = 0,
@@ -805,21 +826,30 @@ pub const Im = struct {
     mask: ?[2]u32 = null,
     focus_sent: bool = false,
     spot_sent: ?[2]i16 = null,
-    /// SET_IC_VALUES on their way, and whether the IM refused one.
-    sets_pending: u8 = 0,
+    /// Answers owed to us in the order asked, bit i the i-th: 1 a
+    /// SET_IC_VALUES', 0 a key's (XIM_SYNC_REPLY); an XIM_ERROR answers
+    /// the first. At most 128, the oldest forgotten past them.
+    waits: u128 = 0,
+    waits_len: u8 = 0,
+    /// Key answers owed for keys `bypass` gave the app: dropped as they
+    /// come.
+    stale_keys: u8 = 0,
+    /// The IM refused a spot: not sent again.
     spot_off: bool = false,
     /// The IM didn't answer within `answer_ms`: keys the app's until it
     /// sends anything.
     stalled: bool = false,
     /// XIM_SYNC sent after asynchronous forwards (off once one went
-    /// unanswered).
+    /// unanswered; those keys then wait for anything the IM says).
     probing: bool = true,
-    /// The latest key time handed to the app instead (a key forwarded
-    /// back at or before it already happened).
-    local_until: ?u32 = null,
+    /// Keys `bypass` gave the app that the IM may still give back.
+    given: [max_held]Given = undefined,
+    given_len: usize = 0,
     keys: [max_held]Key = undefined,
     keys_len: usize = 0,
     slot_busy: [slots]bool = @splat(false),
+    /// Each slot's ChangeProperty (its error frees the slot).
+    slot_seq: [slots]u64 = @splat(0),
     owed: [max_owed]Small = undefined,
     owed_len: usize = 0,
 
@@ -875,9 +905,11 @@ pub const Im = struct {
         im.gpa.free(im.buf);
         const area = im.area;
         const active = im.active;
+        const owed = im.owed_destroy;
         im.* = .init(im.gpa);
         im.area = area;
         im.active = active;
+        im.owed_destroy = owed;
     }
 
     /// Whether keys go through the input method now.
@@ -945,7 +977,7 @@ pub const Im = struct {
         }
         if (seq != im.ask) return false;
         im.ask = 0;
-        if (bytes.len < 32) return true;
+        if (bytes.len < 32) return im.idle("a reply that doesn't read");
         switch (im.state) {
             .locate => {
                 im.server_atom = card32(bytes, 8);
@@ -993,6 +1025,14 @@ pub const Im = struct {
             try im.fail(cx, "its message can't be read", true);
             return true;
         }
+        if (seq != 0) for (&im.slot_seq, 0..) |*s, i| if (s.* == seq) {
+            // That message lost: the IM reads nothing there.
+            log.info("input method {s}: a message's property refused", .{im.name[0..im.name_len]});
+            s.* = 0;
+            im.slot_busy[i] = false;
+            try im.retry(cx);
+            return true;
+        };
         if (b[1] != bad_window) return false;
         const resource = card32(b, 4);
         if (resource == 0) return false;
@@ -1000,7 +1040,7 @@ pub const Im = struct {
             try im.leave(cx, "gone");
             return true;
         }
-        return resource == im.gone_window or resource == im.comm;
+        return resource == im.gone_window or resource == im.gone_comm or resource == im.comm;
     }
 
     /// A DestroyNotify (the server's): true when it was the IM's window.
@@ -1019,12 +1059,13 @@ pub const Im = struct {
                 im.retries = 0;
                 im.goto(.locate);
                 try im.advance(cx);
-            }
+            } else im.servers_changed = true;
             return true;
         }
         if (im.im_window == 0 or window != im.im_window) return false;
         if (state == 1) for (0..slots) |i| if (atom == slotAtom(cx, i)) {
             im.slot_busy[i] = false;
+            im.slot_seq[i] = 0;
         };
         try im.retry(cx);
         return true;
@@ -1041,7 +1082,7 @@ pub const Im = struct {
         }
         // Nothing ahead of it and no room now: the app's at once.
         if (im.keys_len == 0 and im.owed_len == 0 and im.freeSlot() != null and !cx.conn.fits(forward_cost + 44)) return false;
-        im.keys[im.keys_len] = .{ .ev = b.*, .at = cx.now, .kind = .held };
+        im.keys[im.keys_len] = .{ .ev = b.*, .at = cx.now, .seq = cx.event_seq, .kind = .held };
         im.keys_len += 1;
         try im.sendHeld(cx);
         return true;
@@ -1055,7 +1096,14 @@ pub const Im = struct {
     /// Each turn: deadlines, then what waited for room. True when the
     /// app got events.
     pub fn tick(im: *Im, cx: Ctx) Error!bool {
-        if (im.state == .off) return false;
+        if (im.state == .off) {
+            // A window `stop` couldn't destroy for room.
+            if (im.owed_destroy != 0 and cx.conn.fits(8)) {
+                try destroyWindow(cx, im.owed_destroy);
+                im.owed_destroy = 0;
+            }
+            return false;
+        }
         const before = im.pushed;
         if (im.handshaking() and im.sent and cx.now >= im.deadline) {
             try im.fail(cx, "no answer", true);
@@ -1088,6 +1136,11 @@ pub const Im = struct {
 
     /// What waited for room or a slot, in order.
     fn retry(im: *Im, cx: Ctx) Error!void {
+        if (im.state == .idle and im.servers_changed) {
+            im.servers_changed = false;
+            im.retries = 0;
+            im.goto(.locate);
+        }
         if (im.owed_destroy != 0 and cx.conn.fits(8)) {
             try destroyWindow(cx, im.owed_destroy);
             im.owed_destroy = 0;
@@ -1194,6 +1247,11 @@ pub const Im = struct {
     /// there's room.
     fn apply(im: *Im, cx: Ctx) Error!void {
         if (im.state != .ready) return;
+        const on = im.area != null and im.active;
+        // Keys back to the app before the leave, whatever waits.
+        if (!on and im.focus_sent) im.bypass(cx, false);
+        // Replies owed go first.
+        if (im.owed_len > 0) return;
         if (spotted(im.input_style) and !im.spot_off) if (im.area) |a| {
             const spot = spotOf(a);
             const same = if (im.spot_sent) |s| s[0] == spot[0] and s[1] == spot[1] else false;
@@ -1201,21 +1259,20 @@ pub const Im = struct {
                 var m: [32]u8 = undefined;
                 if (writeSetIcValues(&m, im.im_id, im.ic_id, im.attrs, spot)) |msg| {
                     if (!try im.sendMsg(cx, msg)) return;
-                    im.sets_pending +|= 1;
+                    im.expect(.set);
                 }
                 im.spot_sent = spot;
             }
         };
-        const on = im.area != null and im.active;
         if (on == im.focus_sent) return;
-        if (!on) im.bypass(cx, false);
         var m: [8]u8 = undefined;
         if (!try im.sendMsg(cx, writeIcFocus(&m, im.im_id, im.ic_id, on))) return;
         im.focus_sent = on;
     }
 
     /// Forwards held keys in order while nothing synchronous is on its
-    /// way; those the IM's mask leaves out the app's at their turn.
+    /// way; those the IM's mask leaves out the app's at their turn, once
+    /// no key ahead is with the IM.
     fn sendHeld(im: *Im, cx: Ctx) Error!void {
         if (im.state != .ready) return;
         while (true) {
@@ -1226,6 +1283,7 @@ pub const Im = struct {
             if (i == im.keys_len) return;
             const k = &im.keys[i];
             if (!im.wants(&k.ev)) {
+                if (i > 0) return;
                 const ev = k.ev;
                 im.remove(i);
                 im.local(cx, &ev);
@@ -1237,18 +1295,20 @@ pub const Im = struct {
             if (im.owed_len > 0 or im.freeSlot() == null or !cx.conn.fits(n)) return;
             try cx.conn.reserve(n);
             var f: [44]u8 = undefined;
-            const serial: u16 = @truncate(cx.event_seq >> 16);
+            const serial: u16 = @truncate(k.seq >> 16);
             if (!try im.sendMsg(cx, writeForwardEvent(&f, im.im_id, im.ic_id, sync, serial, &k.ev))) unreachable;
             k.at = cx.now;
             if (sync) {
                 k.kind = .sync;
+                im.expect(.key);
                 return;
             }
             if (probe) {
                 var s: [8]u8 = undefined;
                 if (!try im.sendMsg(cx, writeSync(&s, im.im_id, im.ic_id))) unreachable;
                 k.kind = .probe;
-            } else im.remove(i);
+                im.expect(.key);
+            } else k.kind = .sent;
         }
     }
 
@@ -1258,20 +1318,82 @@ pub const Im = struct {
     }
 
     /// Every key the IM has or would have: the app's, in order; those it
-    /// may still give back dropped when they come (`local_until`). With
-    /// `stall`, keys stay the app's until the IM sends anything.
+    /// may still give back dropped, once each, when they come (`given`),
+    /// their answers too (`stale_keys`). With `stall`, keys stay the
+    /// app's until the IM sends anything.
     fn bypass(im: *Im, cx: Ctx, stall: bool) void {
         const n = im.keys_len;
         im.keys_len = 0;
         for (im.keys[0..n]) |*k| {
             if (k.kind != .held) {
-                const t = card32(&k.ev, 4);
-                im.local_until = if (im.local_until) |u| (if (later(t, u)) t else u) else t;
+                if (im.given_len == max_held) {
+                    std.mem.copyForwards(Given, im.given[0 .. max_held - 1], im.given[1..max_held]);
+                    im.given_len -= 1;
+                }
+                im.given[im.given_len] = .{ .kind = k.ev[0] & 0x7f, .code = k.ev[1], .time = card32(&k.ev, 4) };
+                im.given_len += 1;
+                if (k.kind != .sent) im.stale_keys +|= 1;
                 if (k.kind == .probe and stall) im.probing = false;
             }
             im.local(cx, &k.ev);
         }
         if (stall and n > 0) im.stalled = true;
+    }
+
+    /// Whether the IM gave back a key `bypass` gave the app (then
+    /// forgotten).
+    fn wasGiven(im: *Im, ev: *const [32]u8) bool {
+        for (im.given[0..im.given_len], 0..) |g, i| {
+            if (g.kind != ev[0] & 0x7f or g.code != ev[1] or g.time != card32(ev, 4)) continue;
+            std.mem.copyForwards(Given, im.given[i .. im.given_len - 1], im.given[i + 1 .. im.given_len]);
+            im.given_len -= 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// An answer now owed to us.
+    fn expect(im: *Im, w: Wait) void {
+        if (im.waits_len == 128) {
+            im.waits >>= 1;
+            im.waits_len -= 1;
+        }
+        im.waits |= @as(u128, @backingInt(w)) << @intCast(im.waits_len);
+        im.waits_len += 1;
+    }
+
+    /// Takes the first answer owed of `w` (any: null): what it was for.
+    fn answered(im: *Im, w: ?Wait) ?Wait {
+        for (0..im.waits_len) |i| {
+            const kind: Wait = @fromBackingInt(@intCast(@as(u1, @truncate(im.waits >> @intCast(i)))));
+            if (w != null and kind != w.?) continue;
+            const low = im.waits & ((@as(u128, 1) << @intCast(i)) - 1);
+            const high = if (i == 127) 0 else (im.waits >> @intCast(i + 1)) << @intCast(i);
+            im.waits = low | high;
+            im.waits_len -= 1;
+            return kind;
+        }
+        return null;
+    }
+
+    /// A key's answer: the first key the IM has done with (the next
+    /// sent), unless it was for one `bypass` gave the app.
+    fn keyAnswered(im: *Im) void {
+        if (im.stale_keys > 0) {
+            im.stale_keys -= 1;
+        } else if (im.keys_len > 0 and im.keys[0].kind != .held) im.remove(0);
+    }
+
+    /// The IM said something for our IC: not stalled, and keys sent
+    /// without an answer to wait for done with.
+    fn heard(im: *Im) void {
+        im.stalled = false;
+        var n: usize = 0;
+        for (im.keys[0..im.keys_len]) |k| if (k.kind != .sent) {
+            im.keys[n] = k;
+            n += 1;
+        };
+        im.keys_len = n;
     }
 
     fn local(im: *Im, cx: Ctx, ev: *const [32]u8) void {
@@ -1331,14 +1453,20 @@ pub const Im = struct {
 
     fn handle(im: *Im, cx: Ctx, m: Message) Error!void {
         if (m.major == op.@"error") {
-            if (im.state == .ready) {
-                // A spot it refused: not sent again.
-                if (im.sets_pending > 0) im.spot_off = true;
-                im.sets_pending = 0;
-                im.stalled = false;
-                return;
-            }
-            return im.fail(cx, "refused", false);
+            if (im.state != .ready) return im.fail(cx, "refused", false);
+            var r: In = .{ .b = m.body };
+            const im_id = try r.c16();
+            const ic_id = try r.c16();
+            const flag = try r.c16();
+            if ((flag & 1 != 0 and im_id != im.im_id) or (flag & 2 != 0 and ic_id != im.ic_id)) return;
+            im.heard();
+            // It answers what was asked first: a spot refused isn't sent
+            // again, a key's wait ends (as Xlib's _XimSyncCheck).
+            if (im.answered(null)) |w| switch (w) {
+                .set => im.spot_off = true,
+                .key => im.keyAnswered(),
+            };
+            return im.sendHeld(cx);
         }
         switch (im.state) {
             .connect => if (m.major == op.connect_reply) {
@@ -1358,6 +1486,7 @@ pub const Im = struct {
                 try im.advance(cx);
             },
             .negotiate => switch (m.major) {
+                op.set_event_mask => try im.setMask(m.body, false),
                 op.encoding_negotiation_reply => {
                     var r: In = .{ .b = m.body };
                     if (try r.c16() != im.im_id) return;
@@ -1382,6 +1511,7 @@ pub const Im = struct {
                     im.ic_id = try r.c16();
                     im.goto(.ready);
                     im.retries = 0;
+                    im.servers_changed = false;
                     try im.retry(cx);
                 },
                 op.set_event_mask => try im.setMask(m.body, true),
@@ -1411,13 +1541,16 @@ pub const Im = struct {
         if (m.major == op.set_event_mask) return im.setMask(m.body, false);
         var r: In = .{ .b = m.body };
         if (try r.c16() != im.im_id or try r.c16() != im.ic_id) return;
-        im.stalled = false;
+        im.heard();
+        try im.fromIc(cx, m, &r);
+        // Keys behind those it's done with.
+        try im.sendHeld(cx);
+    }
+
+    fn fromIc(im: *Im, cx: Ctx, m: Message, r: *In) Error!void {
         switch (m.major) {
-            op.set_ic_values_reply => im.sets_pending -|= 1,
-            op.sync_reply => if (im.keys_len > 0 and im.keys[0].kind != .held) {
-                im.remove(0);
-                try im.sendHeld(cx);
-            },
+            op.set_ic_values_reply => _ = im.answered(.set),
+            op.sync_reply => if (im.answered(.key) != null) im.keyAnswered(),
             op.sync => try im.sendSmall(cx, op.sync_reply, null),
             op.forward_event => {
                 const flag = try r.c16();
@@ -1426,7 +1559,7 @@ pub const Im = struct {
                 if (flag & 1 != 0) try im.sendSmall(cx, op.sync_reply, null);
                 const kind = ev[0] & 0x7f;
                 if (kind != 2 and kind != 3) return;
-                if (im.local_until) |u| if (!later(card32(ev, 4), u)) return;
+                if (im.wasGiven(ev)) return;
                 im.local(cx, ev);
             },
             op.commit => {
@@ -1544,7 +1677,7 @@ pub const Im = struct {
         const atom = slotAtom(cx, slot);
         const change = selection.changeProperty(&p, @intCast(c.maxRequest() / 4), im.im_window, atom, 31, 8, false, msg) catch return false;
         try c.reserve(msgCost(msg.len));
-        _ = try c.send(change, &.{});
+        im.slot_seq[slot] = try c.send(change, &.{});
         var ev = clientEvent(im.im_window, cx.atoms.xim_protocol, 32);
         std.mem.writeInt(u32, ev[12..16], @intCast(msg.len), .little);
         std.mem.writeInt(u32, ev[16..20], atom, .little);
@@ -1593,6 +1726,7 @@ pub const Im = struct {
             }
         }
         if (im.im_window != 0) im.gone_window = im.im_window;
+        if (im.comm != 0) im.gone_comm = im.comm;
         if (im.owed_destroy != 0 and c.fits(8)) {
             try destroyWindow(cx, im.owed_destroy);
             im.owed_destroy = 0;
@@ -1612,8 +1746,9 @@ pub const Im = struct {
         fresh.active = im.active;
         fresh.retries = im.retries;
         fresh.gone_window = im.gone_window;
+        fresh.gone_comm = im.gone_comm;
+        fresh.servers_changed = im.servers_changed;
         fresh.owed_destroy = im.owed_destroy;
-        fresh.local_until = im.local_until;
         fresh.warned_ct = im.warned_ct;
         fresh.pushed = im.pushed;
         fresh.state = .idle;
@@ -1663,11 +1798,6 @@ fn clientEvent(window: u32, kind: u32, format: u8) [32]u8 {
 
 fn card32(b: []const u8, at: usize) u32 {
     return std.mem.readInt(u32, b[at..][0..4], .little);
-}
-
-/// Whether X time `a` is after `b` (wrapping, as the protocol says).
-fn later(a: u32, b: u32) bool {
-    return @as(i32, @bitCast(a -% b)) > 0;
 }
 
 const testing = std.testing;
