@@ -117,9 +117,11 @@
 //! #931: startup notification (the freedesktop Startup Notification
 //! spec): `openFromEnv`'s `DESKTOP_STARTUP_ID` on the first window as
 //! _NET_STARTUP_ID before it maps, its `_TIME<n>` as _NET_WM_USER_TIME,
-//! and its "remove:" (`ewmh.startupChunks`) once it maps, so the
-//! launcher's busy cursor ends; an `activate` with another launch's
-//! startup id (`Ui.singleInstance` hands it over) sends that one's;
+//! and its "remove:" (`ewmh.startupChunks`) once any of the app's
+//! windows maps (or the first is retired), so the launcher's busy
+//! cursor ends; `activateLaunch` with another launch's startup id
+//! (`Ui.singleInstance` hands it over, beside any xdg token) sends that
+//! one's;
 //! _NET_WM_USER_TIME follows each window's latest press.
 //!
 //! The server's messages are untrusted: framing is `Connection`'s, each
@@ -1171,6 +1173,9 @@ fn askOwed(w: *Window) Error!void {
     var it = w.asks_owed.iterator();
     while (it.next()) |a| {
         w.asks_owed.remove(a);
+        // A grab its menu no longer wants: never sent.
+        if (a == .grab_pointer and w.grab_pointer != .asked) continue;
+        if (a == .grab_keyboard and w.grab_keyboard != .asked) continue;
         try w.ask(a);
     }
 }
@@ -1622,6 +1627,7 @@ pub fn close(w: *Window) void {
 /// its.
 fn teardown(w: *Window) void {
     const top = w.firstWindow();
+    w.asks_owed = .empty;
     // Its questions on their way: answered for nobody.
     if (top != w) for (w.pending[0..w.pending_len]) |q| {
         top.dropped[top.dropped_at] = q.seq;
@@ -2171,26 +2177,43 @@ fn ungrab(w: *Window, held: Press) Error!void {
 // ponytail: with no time in the token and no input yet the time is 0
 // (CurrentTime), which focus-stealing prevention may refuse.
 pub fn activate(w: *Window, token: []const u8) Error!void {
+    return w.activateBy(token, true);
+}
+
+fn activateBy(w: *Window, token: []const u8, startup: bool) Error!void {
     if (w.orphaned) return;
     const top = w.firstWindow();
     const time = ewmh.timeOfToken(token) orelse top.input_time;
     if (!w.mapped) {
         if (w.wm) w.activate_at = time;
     } else try w.activeWindow(time);
-    if (ewmh.validStartupId(token)) {
+    if (startup and ewmh.validStartupId(token)) {
         @memcpy(top.remove_id[0..token.len], token);
         top.remove_len = token.len;
         try owedOk(top.sendStartup());
     }
 }
 
-/// #931: the startup ids' "remove:" owed (the first window's own once
-/// it maps, an `activate`'s), each whole in the out buffer or kept
+/// #931: another launch's activation (`Ui.singleInstance`): its startup
+/// id when it has one (its `_TIME<n>` and "remove:"), else, for an
+/// xdg-activation token (nothing to X11), the latest input's time and
+/// no "remove:".
+pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) Error!void {
+    if (startup_id.len > 0) return w.activateBy(startup_id, true);
+    if (token.len > 0) try w.activateBy("", false);
+}
+
+/// #931: the startup ids' "remove:" owed (the launch's own once any of
+/// the app's windows maps, or the first is retired: the app shows what
+/// it will; an `activate`'s), each whole in the out buffer or kept
 /// (`Stalled`) for a later `wait` or `present`.
 fn sendStartup(self: *Window) Error!void {
     const w = self.firstWindow();
     if (w.gone or w.orphaned) return;
-    if (w.startup_owed and w.mapped) {
+    const shown = w.retired or for (w.others.items) |o| {
+        if (o.mapped) break true;
+    } else w.mapped;
+    if (w.startup_owed and shown) {
         try w.startupRemove(w.startup_id[0..w.startup_len]);
         w.startup_owed = false;
     }
@@ -3429,7 +3452,6 @@ fn grabs(w: *Window) Error!void {
         }
         return;
     }
-    const max = w.conn.setup.maximum_request_length;
     const pointer = w.grab_pointer == .asked or w.grab_pointer == .held;
     const keyboard = w.grab_keyboard == .asked or w.grab_keyboard == .held;
     // The next opening tries afresh.
@@ -3437,10 +3459,33 @@ fn grabs(w: *Window) Error!void {
     w.grab_logged = false;
     if ((pointer or keyboard) and !w.room(12 + 8)) return;
     if (top.grabber == w) top.grabber = null;
-    // Grabs asked again while one was on its way: not now.
+    // Grabs asked again while one was on its way, or owed for room:
+    // not now.
     w.again.remove(.grab_pointer);
     w.again.remove(.grab_keyboard);
-    if (pointer) {
+    w.asks_owed.remove(.grab_pointer);
+    w.asks_owed.remove(.grab_keyboard);
+    if (pointer) try w.releaseGrab(.grab_pointer);
+    w.grab_pointer = .none;
+    if (keyboard) try w.releaseGrab(.grab_keyboard);
+    w.grab_keyboard = .none;
+    // Grabbed, the pointer outside came to the window: it's gone (a
+    // leave held already: owed once).
+    if (pointer and !w.held_leave) if (w.pointer_at) |at| if (at.x < 0 or at.y < 0 or at.x >= @as(f32, @floatFromInt(w.width)) or at.y >= @as(f32, @floatFromInt(w.height))) w.leave();
+}
+
+/// Whether another of the app's windows has `a`'s grab asked or held.
+fn grabbedElsewhere(w: *Window, a: Ask) bool {
+    var it = w.each();
+    while (it.next()) |x| if (x != w and (if (a == .grab_pointer) x.grab_pointer else x.grab_keyboard) != .none) return true;
+    return false;
+}
+
+/// Lets the pointer's (XI2's device, else the core's) or the keyboard's
+/// grab go, at CurrentTime.
+fn releaseGrab(w: *Window, a: Ask) Error!void {
+    const max = w.conn.setup.maximum_request_length;
+    if (a == .grab_pointer) {
         var buf: [12]u8 = undefined;
         if (w.grab_device) |dev| {
             _ = try w.conn.send(xinput.ungrabDevice(&buf, w.xi.?.major, dev, 0), &.{});
@@ -3449,18 +3494,12 @@ fn grabs(w: *Window) Error!void {
             r.card32(0);
             _ = try w.conn.send(try r.finish(max), &.{});
         }
+        return;
     }
-    w.grab_pointer = .none;
-    if (keyboard) {
-        var buf: [8]u8 = undefined;
-        var r = wire.Writer.begin(&buf, 32, 0); // UngrabKeyboard, CurrentTime
-        r.card32(0);
-        _ = try w.conn.send(try r.finish(max), &.{});
-    }
-    w.grab_keyboard = .none;
-    // Grabbed, the pointer outside came to the window: it's gone (a
-    // leave held already: owed once).
-    if (pointer and !w.held_leave) if (w.pointer_at) |at| if (at.x < 0 or at.y < 0 or at.x >= @as(f32, @floatFromInt(w.width)) or at.y >= @as(f32, @floatFromInt(w.height))) w.leave();
+    var buf: [8]u8 = undefined;
+    var r = wire.Writer.begin(&buf, 32, 0); // UngrabKeyboard, CurrentTime
+    r.card32(0);
+    _ = try w.conn.send(try r.finish(max), &.{});
 }
 
 /// A key or a button (pressed or let go) at server `time`: the grabs
@@ -3535,6 +3574,10 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
         .grab_pointer, .grab_keyboard => {
             const g = if (a == .grab_pointer) &w.grab_pointer else &w.grab_keyboard;
             const status: u8 = if (bytes) |b| (if (a == .grab_pointer and w.grab_asked_xi) xinput.grabStatus(b) else b[1]) else 255;
+            // Granted with nothing wanting it (its menu closed and no
+            // ungrab after it): let go, unless another of the app's
+            // windows grabs now (the grab is the client's: it moved).
+            if (status == 0 and g.* == .none and !w.grabbedElsewhere(a)) try owedOk(w.releaseGrab(a));
             // Asked again meanwhile: the next answer is the grab's.
             if (g.* == .asked and !w.again.contains(a)) {
                 if (status == 0) g.* = .held else {
@@ -6883,6 +6926,41 @@ test "#793: a grab answered after its menu closed, another opened and closed mea
     try testing.expectEqual(Grab.none, w.grab_pointer);
 }
 
+test "review of #939: a grab owed for room when its menu closes is never sent; a grab answered once nothing wants it is let go" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = w.conn; // moved: the copy's
+    defer w.close();
+    defer f.flusher = null;
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 5, .y = 6, .time = 77 });
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try testing.expectEqual(Grab.held, w.grab_keyboard);
+    // Both grabs asked again with no room: owed.
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued();
+    try w.ask(.grab_keyboard);
+    try w.ask(.grab_pointer);
+    w.conn.out_limit = limit;
+    try testing.expect(w.asks_owed.contains(.grab_keyboard) and w.asks_owed.contains(.grab_pointer));
+    try w.syncPopups(&.{});
+    _ = try w.wait(0);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(f.nth(31, null, -1).?.seq < f.nth(32, null, -1).?.seq);
+    try testing.expect(f.nth(test_server.xi_major, xinput.op.grab_device, -1).?.seq < f.nth(test_server.xi_major, xinput.op.ungrab_device, -1).?.seq);
+    try testing.expectEqual(Grab.none, w.grab_keyboard);
+    // A grab of the keyboard granted while no menu wants one: let go.
+    try w.ask(.grab_keyboard);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.nth(31, null, -1).?.seq < f.nth(32, null, -1).?.seq);
+    try testing.expectEqual(Grab.none, w.grab_keyboard);
+}
+
 test "#793: grabbed, the pointer over another client's window: no motion or press reaches the window's widgets; a press there ends the menus" {
     const f = try Fake.start(with_compositor);
     defer f.stop();
@@ -9478,6 +9556,60 @@ test "x11: activate with another launch's startup id: _NET_ACTIVE_WINDOW at its 
         var out: [4]Sent = undefined;
         try testing.expectEqual(0, sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out).len);
         try testing.expectEqualStrings("remove: ID=x_TIME5", try startupSent(f, w.window, w.root, &buf));
+    }
+}
+
+test "x11: #931: another launch with both an xdg token and a startup id: the startup id's time and remove; with a token alone the latest input's time, no remove" {
+    var buf: [1024]u8 = undefined;
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    try w.activateLaunch("xdg-tok", "second_TIME77");
+    try w.activateLaunch("xdg-tok", "");
+    try w.activateLaunch("", "");
+    try f.waitSeq(w.conn.sent);
+    var out: [4]Sent = undefined;
+    const got = sentOfType(f, f.atom("_NET_ACTIVE_WINDOW"), &out);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(77, got[0].data[1]);
+    try testing.expectEqual(w.input_time, got[1].data[1]);
+    try testing.expectEqualStrings("remove: ID=second_TIME77", try startupSent(f, w.window, w.root, &buf));
+}
+
+test "x11: #931: the launch's remove goes as any window first maps, or as the first is retired unmapped, once" {
+    var buf: [1024]u8 = undefined;
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer w.close();
+        defer f.flusher = null;
+        try w.startupFrom("launcher-1_TIME42");
+        const o = try w.openWindow("Two", 30, 20);
+        defer o.close();
+        try o.present(try o.frame(), null);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualStrings("remove: ID=launcher-1_TIME42", try startupSent(f, w.window, w.root, &buf));
+        try w.present(try w.frame(), null);
+        _ = try w.wait(0);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualStrings("remove: ID=launcher-1_TIME42", try startupSent(f, w.window, w.root, &buf));
+    }
+    {
+        const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer w.close();
+        defer f.flusher = null;
+        try w.startupFrom("launcher-1_TIME42");
+        w.retire();
+        _ = try w.wait(0);
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqualStrings("remove: ID=launcher-1_TIME42", try startupSent(f, w.window, w.root, &buf));
     }
 }
 

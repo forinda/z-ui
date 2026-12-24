@@ -164,6 +164,18 @@ pub const Window = union(enum) {
         }
     }
 
+    /// #931: to the front for another launch: a backend telling a
+    /// startup id from a token picks (X11: the startup id, its time and
+    /// "remove:"), else `activate` with the token.
+    pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) !void {
+        switch (w.*) {
+            inline else => |*b| if (@hasDecl(@TypeOf(b.*), "activateLaunch"))
+                try b.activateLaunch(token, startup_id)
+            else if (token.len > 0 and @hasDecl(@TypeOf(b.*), "activate"))
+                try b.activate(token),
+        }
+    }
+
     /// Where Compose sequences are read from; nothing on X11 yet (#790).
     pub fn setComposeEnv(w: *Window, env: @import("wayland/compose.zig").Env) void {
         switch (w.*) {

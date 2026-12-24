@@ -1221,7 +1221,11 @@ fn exportApp(d: *Desktop, id: []const u8) void {
 // slow, not gone), and D-Bus can't tell: a first batch then opens here
 // too (twice rather than lost); a later one is logged as maybe not
 // handed on. An owner that answers with what it opened would settle it.
-fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, token: []const u8, taken: *usize) Connection.Error!void {
+fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u8, launch_token: []const u8, taken: *usize) Connection.Error!void {
+    // #931: a token or startup id the owner wouldn't take (not ASCII, a
+    // space: not even a D-Bus string) left out, not the whole hand-off.
+    const token = if (application.passable(launch_token)) launch_token else "";
+    const startup_id = if (application.passable(d.hand_off_startup_id)) d.hand_off_startup_id else "";
     var path_buf: [application.max_path]u8 = undefined;
     const method: Connection.Method = .{ .destination = id, .path = application.objectPath(id, &path_buf), .interface = application.interface, .member = "Open" };
     var body: std.ArrayList(u8) = .empty;
@@ -1230,7 +1234,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
     defer text.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     if (args.len == 0) {
-        try application.writePlatformDataWith(&w, .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = d.hand_off_startup_id });
+        try application.writePlatformDataWith(&w, .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = startup_id });
         var r = try d.conn.callWait(.{ .destination = method.destination, .path = method.path, .interface = method.interface, .member = "Activate" }, .{ .signature = "a{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         return;
@@ -1264,7 +1268,7 @@ fn handOff(d: *Desktop, id: []const u8, args: []const []const u8, cwd: []const u
         for (0..n) |k| uris[k] = text.items[if (k == 0) 0 else ends[k - 1]..ends[k]];
         body.clearRetainingCapacity();
         w = .init(d.gpa, &body);
-        try application.writeOpenWith(&w, uris[0..n], .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = d.hand_off_startup_id });
+        try application.writeOpenWith(&w, uris[0..n], .{ .token = token, .cwd = cwd, .environ = d.hand_off_environ, .startup_id = startup_id });
         var r = try d.conn.callWait(method, .{ .signature = "asa{sv}", .bytes = body.items }, claim_timeout_ms);
         r.deinit(d.gpa);
         taken.* = i;
@@ -2429,6 +2433,42 @@ test "#931: a second X11 launch hands its startup id to the first, which hears i
     const got = t.first.desktop.activations.items;
     try testing.expectEqual(1, got.len);
     try testing.expectEqualStrings("launcher-2_TIME9", got[0].token);
+}
+
+/// The next message on `c`, null when none comes within `ms`.
+fn messageWithin(c: *Connection, ms: i64) !?Connection.Received {
+    const end = nowMs() + ms;
+    while (nowMs() < end) {
+        if (try c.next()) |m| return m;
+        try c.receive();
+    }
+    return null;
+}
+
+test "#931: a launch whose token and startup id the owner wouldn't take still hands off, without them" {
+    var t: Two = try .init();
+    defer t.deinit();
+    var read = try t.first.takeCalls();
+    defer read.deinit(testing.allocator);
+    t.first.desktop.exportApp("org.example.App");
+    t.token = "tok\xff";
+    t.second.hand_off_startup_id = "caf\xc3_TIME9";
+    {
+        const thread = try std.Thread.spawn(.{}, Two.claimSecond, .{&t});
+        defer thread.join();
+        try answerRequestName(&t.bus2, "org.example.App", .exists);
+        var relayed = (try messageWithin(&t.bus2, 2000)) orelse return error.NothingHandedOff;
+        defer relayed.deinit(testing.allocator);
+        const f = relayed.message.header.fields;
+        var answer = try callApp(&t.first, f.path.?, f.interface.?, f.member.?, .{ .signature = f.signature, .bytes = relayed.message.body });
+        defer answer.deinit(testing.allocator);
+        try t.bus2.reply(relayed.message, .{});
+    }
+    try testing.expectEqual(.handed_off, try t.result.?);
+    const got = t.first.desktop.activations.items;
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqualStrings("", got[0].token);
+    try testing.expectEqualStrings("", got[0].startup_id);
 }
 
 test "a second instance hands its files to the first, which hears them in its next frame" {

@@ -90,6 +90,11 @@ pub const Activation = struct {
     /// The launcher's xdg-activation token: what lets the window take
     /// focus (`Ui.run` hands it to the window). Empty for none.
     token: []const u8 = "",
+    /// #931: the launcher's X11 startup id (`desktop-startup-id`) as it
+    /// came, also when an xdg-activation `token` came beside it: what an
+    /// X11 window comes forward with (its time) and ends the launch's
+    /// busy cursor by. Empty for none.
+    startup_id: []const u8 = "",
     /// #666: the folder the launch ran in (absolute), empty when not
     /// said: what a second launch's relative paths and a per-project
     /// tool meant.
@@ -117,6 +122,8 @@ pub const Activation = struct {
         errdefer if (parameter) |p| gpa.free(p);
         const token = try gpa.dupe(u8, a.token);
         errdefer gpa.free(token);
+        const startup_id = try gpa.dupe(u8, a.startup_id);
+        errdefer gpa.free(startup_id);
         const cwd = try gpa.dupe(u8, a.cwd);
         errdefer gpa.free(cwd);
         const environ = try gpa.alloc([]const u8, a.environ.len);
@@ -133,6 +140,7 @@ pub const Activation = struct {
             .action = action,
             .parameter = parameter,
             .token = token,
+            .startup_id = startup_id,
             .cwd = cwd,
             .environ = environ,
         };
@@ -390,6 +398,15 @@ fn readFiles(arena: std.mem.Allocator, r: *wire.Reader, schemes: []const []const
     return files.items;
 }
 
+/// Whether `t` is an activation token or startup id zui passes on: 1 to
+/// `max_token` bytes of printable ASCII, no space. What a launch sends
+/// and what the running instance takes.
+pub fn passable(t: []const u8) bool {
+    if (t.len == 0 or t.len > max_token) return false;
+    for (t) |c| if (c <= ' ' or c >= 0x7f) return false;
+    return true;
+}
+
 /// The platform data that ends every call: the `activation-token`
 /// (empty when there's none or it isn't a token we'd pass on; #931: none,
 /// the `desktop-startup-id`), `cwd`
@@ -409,12 +426,11 @@ fn readPlatformData(arena: std.mem.Allocator, r: *wire.Reader, a: *Activation) E
         if (is_token or std.mem.eql(u8, key, "desktop-startup-id")) {
             if (v.peek() != 's') continue;
             const t = v.string() catch return error.Invalid;
-            if (t.len == 0 or t.len > max_token) continue;
-            const printable = for (t) |c| {
-                if (c <= ' ' or c >= 0x7f) break false;
-            } else true;
-            if (!printable or (activation and !is_token)) continue;
-            a.token = try arena.dupe(u8, t);
+            if (!passable(t)) continue;
+            const copy = try arena.dupe(u8, t);
+            if (!is_token) a.startup_id = copy;
+            if (activation and !is_token) continue;
+            a.token = copy;
             activation = activation or is_token;
         } else if (std.mem.eql(u8, key, "cwd")) {
             if (!std.mem.eql(u8, v.sig, "ay")) continue;
@@ -616,10 +632,11 @@ fn dupeFree(gpa: std.mem.Allocator, a: Activation) !void {
     gpa.free(d.action);
     if (d.parameter) |p| gpa.free(p);
     gpa.free(d.token);
+    gpa.free(d.startup_id);
 }
 
 test "Activation.dupe frees what it copied when an allocation fails" {
-    const a: Activation = .{ .kind = .action, .files = &.{ "/a", "https://b" }, .action = "x", .parameter = "p", .token = "t" };
+    const a: Activation = .{ .kind = .action, .files = &.{ "/a", "https://b" }, .action = "x", .parameter = "p", .token = "t", .startup_id = "s_TIME1" };
     try testing.checkAllAllocationFailures(testing.allocator, dupeFree, .{a});
 }
 
@@ -708,20 +725,22 @@ test "#931: an X11 launch's desktop-startup-id is the token when there's no acti
     defer arena.deinit();
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(testing.allocator);
-    const Case = struct { PlatformData, []const u8 };
+    // The token, then the startup id kept beside it.
+    const Case = struct { PlatformData, []const u8, []const u8 };
     for ([_]Case{
-        .{ .{ .startup_id = "launcher-2_TIME9" }, "launcher-2_TIME9" },
-        .{ .{ .token = "xdg-tok", .startup_id = "launcher-2_TIME9" }, "xdg-tok" },
-        .{ .{ .startup_id = "has space" }, "" },
-        .{ .{ .startup_id = "\x01" }, "" },
-        .{ .{ .token = "xdg-tok", .startup_id = "bad one" }, "xdg-tok" },
-        .{ .{}, "" },
+        .{ .{ .startup_id = "launcher-2_TIME9" }, "launcher-2_TIME9", "launcher-2_TIME9" },
+        .{ .{ .token = "xdg-tok", .startup_id = "launcher-2_TIME9" }, "xdg-tok", "launcher-2_TIME9" },
+        .{ .{ .startup_id = "has space" }, "", "" },
+        .{ .{ .startup_id = "\x01" }, "", "" },
+        .{ .{ .token = "xdg-tok", .startup_id = "bad one" }, "xdg-tok", "" },
+        .{ .{}, "", "" },
     }) |c| {
         body.clearRetainingCapacity();
         var w: wire.Writer = .init(testing.allocator, &body);
         try writePlatformDataWith(&w, c[0]);
         const a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Activate", .signature = "a{sv}" } }, .body = body.items });
         try testing.expectEqualStrings(c[1], a.token);
+        try testing.expectEqualStrings(c[2], a.startup_id);
     }
     // The startup id first, the activation-token after it: still the
     // activation-token.
@@ -737,4 +756,21 @@ test "#931: an X11 launch's desktop-startup-id is the token when there's no acti
     try w.endArray(d);
     const a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Activate", .signature = "a{sv}" } }, .body = body.items });
     try testing.expectEqualStrings("xdg-tok", a.token);
+    try testing.expectEqualStrings("y_TIME2", a.startup_id);
+}
+
+fn readStartup(gpa: std.mem.Allocator, body: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = try read(arena.allocator(), .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .member = "Activate", .signature = "a{sv}" } }, .body = body });
+    try testing.expectEqualStrings("xdg-tok", a.token);
+    try testing.expectEqualStrings("launcher-2_TIME9", a.startup_id);
+}
+
+test "#931: reading a desktop-startup-id beside a token: an allocation failing is OutOfMemory, never a half-read activation" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try writePlatformDataWith(&w, .{ .token = "xdg-tok", .startup_id = "launcher-2_TIME9", .cwd = "/home/me" });
+    try testing.checkAllAllocationFailures(testing.allocator, readStartup, .{body.items});
 }

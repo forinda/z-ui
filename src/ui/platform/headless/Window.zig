@@ -87,6 +87,9 @@ titles_set: u32 = 0,
 /// The activation token last given (`activationToken`).
 token_buf: [256]u8 = undefined,
 token_len: usize = 0,
+/// #931: the X11 startup id last given beside it (`startupId`).
+startup_buf: [256]u8 = undefined,
+startup_len: usize = 0,
 /// The app id set (`appId()`).
 app_id_buf: [app_id.max_len]u8 = undefined,
 app_id_len: ?usize = null,
@@ -531,6 +534,15 @@ pub fn activate(w: *Window, token: []const u8) Error!void {
     @memcpy(w.token_buf[0..w.token_len], token[0..w.token_len]);
 }
 
+/// #931: another launch's activation: its token kept as `activate`
+/// keeps it (a Wayland window's pick), its X11 startup id beside it
+/// (`startupId`, what an X11 window would pick), cut at 256 bytes.
+pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) Error!void {
+    if (token.len > 0) try w.activate(token);
+    w.startup_len = @min(startup_id.len, w.startup_buf.len);
+    @memcpy(w.startup_buf[0..w.startup_len], startup_id[0..w.startup_len]);
+}
+
 /// Keeps what a Wayland window would tell the compositor: a dialog of
 /// `parent` (`dialog_of`), `modal` to it.
 pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
@@ -651,6 +663,11 @@ pub fn activateForeign(w: *Window, id: WindowFrame.ForeignWindow.Id) Error!bool 
 /// compositor to bring it to the front.
 pub fn raise(w: *Window) Error!void {
     w.raises += 1;
+}
+
+/// #931: the startup id last given to `activateLaunch`, if any.
+pub fn startupId(w: *const Window) ?[]const u8 {
+    return if (w.startup_len == 0) null else w.startup_buf[0..w.startup_len];
 }
 
 /// The token last given to `activate`, if any.
