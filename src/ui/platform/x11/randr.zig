@@ -14,19 +14,34 @@
 //! reply's bytes before it's read; past `max_crtcs` or `max_modes` the
 //! rest are left out.
 //!
+//! #939: each monitor's scale from its size: GetCrtcInfo names the
+//! outputs a CRTC drives, GetOutputInfo the first one's physical size
+//! (`mm_width`, `mm_height`, as the EDID says; swapped when the CRTC is
+//! turned a quarter). Its density per axis is pixels over inches, the
+//! smaller of the two taken, and the scale that over 96 dpi rounded
+//! down to a quarter, 1 to 4 (`monitorScale`: 157 dpi is 1.5). A size
+//! that says nothing is 1: a side of 0 mm, a density outside
+//! `resources.min_dpi`..`max_dpi`, axes more than 1.25 apart, or one of
+//! the sizes projectors and some monitors give for their aspect ratio
+//! (mutter's list: 160 × 90, 1600 × 900...).
+//!
 //! ponytail: frames to the fastest monitor's rate, not the one the
 //! window is on, and not in step with it (no vblank: the Present
-//! extension's CompleteNotify would be).
+//! extension's CompleteNotify would be). A mirrored CRTC is sized by
+//! its first output; RandR 1.5's GetMonitors (monitors made of several
+//! CRTCs) isn't read.
 //!
 //! Portable: no syscalls, so its tests run everywhere.
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const resources = @import("resources.zig");
 
 /// RandR's minor opcodes zui sends.
 pub const op = struct {
     pub const query_version = 0;
     pub const select_input = 4;
+    pub const get_output_info = 9;
     pub const get_crtc_info = 20;
     pub const get_screen_resources_current = 25;
 };
@@ -81,6 +96,67 @@ pub fn getCrtcInfo(buf: *[12]u8, major: u8, crtc: u32, config_timestamp: u32) []
     w.card32(crtc);
     w.card32(config_timestamp);
     return w.finish(3) catch unreachable;
+}
+
+/// #939: GetOutputInfo of `output` as of the resources'
+/// `config_timestamp`: its physical size.
+pub fn getOutputInfo(buf: *[12]u8, major: u8, output: u32, config_timestamp: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.get_output_info);
+    w.card32(output);
+    w.card32(config_timestamp);
+    return w.finish(3) catch unreachable;
+}
+
+/// #939: the first output GetCrtcInfo's reply says the CRTC drives;
+/// null when it lists none, its list passes the reply's bytes, or its
+/// status isn't Success.
+pub fn crtcOutput(reply: []const u8) ?u32 {
+    if (reply.len < 36 or reply[1] != 0) return null;
+    const n_outputs: usize = std.mem.readInt(u16, reply[28..30], .little);
+    const n_possible: usize = std.mem.readInt(u16, reply[30..32], .little);
+    if (n_outputs == 0 or 32 + 4 * (n_outputs + n_possible) > reply.len) return null;
+    return std.mem.readInt(u32, reply[32..36], .little);
+}
+
+/// #939: whether GetCrtcInfo's reply says the CRTC is turned a quarter
+/// (Rotate_90 or Rotate_270): its outputs' millimetres go the other way.
+pub fn crtcQuarterTurned(reply: []const u8) bool {
+    if (reply.len < 32) return false;
+    return std.mem.readInt(u16, reply[24..26], .little) & (2 | 8) != 0;
+}
+
+/// #939: GetOutputInfo's physical size (millimetres wide, high); null
+/// when the reply is short or its status isn't Success.
+pub fn outputMm(reply: []const u8) ?[2]u32 {
+    if (reply.len < 36 or reply[1] != 0) return null;
+    return .{ std.mem.readInt(u32, reply[16..20], .little), std.mem.readInt(u32, reply[20..24], .little) };
+}
+
+/// The sizes (mm) some monitors and projectors give for their aspect
+/// ratio, not their size (mutter's list, meta-monitor.c).
+const aspect_sizes = [_][2]u32{ .{ 1600, 900 }, .{ 1600, 1000 }, .{ 160, 90 }, .{ 160, 100 }, .{ 16, 9 }, .{ 16, 10 } };
+
+/// #939: a monitor's scale in 1/120ths from its size in pixels and in
+/// millimetres (`turned`: the millimetres swapped first): the smaller
+/// axis' density over 96 dpi, rounded down to a quarter, 1 to 4; null
+/// when the size says nothing (the header's rule).
+pub fn monitorScale(px: [2]u32, mm_given: [2]u32, turned: bool) ?u32 {
+    const mm: [2]u32 = if (turned) .{ mm_given[1], mm_given[0] } else mm_given;
+    if (mm[0] == 0 or mm[1] == 0 or px[0] == 0 or px[1] == 0) return null;
+    for (aspect_sizes) |a| if (mm[0] == a[0] and mm[1] == a[1]) return null;
+    // dpi = px · 25.4 / mm: in tenths, px · 254 / mm; checked across.
+    for (0..2) |i| {
+        const d: u128 = @as(u128, px[i]) * 254;
+        if (d < @as(u128, resources.min_dpi) * 10 * mm[i] or d > @as(u128, resources.max_dpi) * 10 * mm[i]) return null;
+    }
+    // Axes more than 1.25 apart: px0/mm0 · 4 > px1/mm1 · 5, either way.
+    const a: u128 = @as(u128, px[0]) * mm[1];
+    const b: u128 = @as(u128, px[1]) * mm[0];
+    if (a * 4 > b * 5 or b * 4 > a * 5) return null;
+    // Quarter steps of 96 dpi: dpi / 24, the smaller axis.
+    var steps: u128 = std.math.maxInt(u128);
+    for (0..2) |i| steps = @min(steps, @as(u128, px[i]) * 254 / (@as(u128, mm[i]) * 240));
+    return @intCast(std.math.clamp(steps, 4, 16) * 30);
 }
 
 /// A mode and its rate in millihertz (0: none it can say).
@@ -237,6 +313,31 @@ pub fn testCrtc(buf: *[32]u8, seq: u16, mode: u32) []const u8 {
     return testCrtcAt(buf, seq, mode, .{ 0, 0, 1920, 1080 });
 }
 
+/// #939: `testCrtcAt` driving `output` (0: none listed) with `rotation`
+/// (1: none, 2: 90°, 4: 180°, 8: 270°).
+pub fn testCrtcWith(buf: *[40]u8, seq: u16, mode: u32, rect: [4]i32, output: u32, rotation: u16) []const u8 {
+    _ = testCrtcAt(buf[0..32], seq, mode, rect);
+    std.mem.writeInt(u16, buf[24..26], rotation, .little);
+    std.mem.writeInt(u16, buf[26..28], 0xf, .little);
+    if (output == 0) return buf[0..32];
+    std.mem.writeInt(u32, buf[4..8], 1, .little);
+    std.mem.writeInt(u16, buf[28..30], 1, .little);
+    std.mem.writeInt(u32, buf[32..36], output, .little);
+    return buf[0..36];
+}
+
+/// #939: a GetOutputInfo reply (test-only): connected, `mm` in size,
+/// no CRTCs, modes or name listed.
+pub fn testOutput(buf: *[40]u8, seq: u16, mm: [2]u32) []const u8 {
+    @memset(buf, 0);
+    buf[0] = 1;
+    std.mem.writeInt(u16, buf[2..4], seq, .little);
+    std.mem.writeInt(u32, buf[4..8], 2, .little);
+    std.mem.writeInt(u32, buf[16..20], mm[0], .little);
+    std.mem.writeInt(u32, buf[20..24], mm[1], .little);
+    return buf[0..40];
+}
+
 /// `testCrtc` at `rect` on the root (x, y, width, height).
 pub fn testCrtcAt(buf: *[32]u8, seq: u16, mode: u32, rect: [4]i32) []const u8 {
     @memset(buf, 0);
@@ -248,6 +349,85 @@ pub fn testCrtcAt(buf: *[32]u8, seq: u16, mode: u32, rect: [4]i32) []const u8 {
     std.mem.writeInt(u16, buf[18..20], @intCast(rect[3]), .little);
     std.mem.writeInt(u32, buf[20..24], mode, .little);
     return buf;
+}
+
+test "#939: GetOutputInfo's bytes; an output's millimetres, none short or failed; a CRTC's first output and quarter turns" {
+    var b12: [12]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 140, 9, 3, 0, 0x41, 1, 0, 0, 77, 0, 0, 0 }, getOutputInfo(&b12, 140, 0x141, 77));
+    var o: [40]u8 = undefined;
+    try testing.expectEqual([2]u32{ 344, 194 }, outputMm(testOutput(&o, 1, .{ 344, 194 })).?);
+    try testing.expectEqual(null, outputMm(o[0..35]));
+    o[1] = 1; // InvalidConfigTime
+    try testing.expectEqual(null, outputMm(&o));
+    var c: [40]u8 = undefined;
+    try testing.expectEqual(0x141, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1)).?);
+    try testing.expect(!crtcQuarterTurned(&c));
+    try testing.expectEqual(null, crtcOutput(testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0, 1))); // none listed
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 2);
+    try testing.expect(crtcQuarterTurned(&c));
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 8);
+    try testing.expect(crtcQuarterTurned(&c));
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 4);
+    try testing.expect(!crtcQuarterTurned(&c));
+    // A count past the bytes: none.
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    std.mem.writeInt(u16, c[28..30], 2, .little);
+    try testing.expectEqual(null, crtcOutput(c[0..36]));
+    try testing.expectEqual(null, crtcOutput(c[0..32]));
+    std.mem.writeInt(u16, c[28..30], 1, .little);
+    std.mem.writeInt(u16, c[30..32], 1, .little); // a possible output past them
+    try testing.expectEqual(null, crtcOutput(c[0..36]));
+    _ = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    c[1] = 1;
+    try testing.expectEqual(null, crtcOutput(c[0..36]));
+    try testing.expect(!crtcQuarterTurned(c[0..20]));
+    // Every prefix and byte flip: an answer or none, never a panic.
+    const good_c = testCrtcWith(&c, 1, 0x50, .{ 0, 0, 1920, 1080 }, 0x141, 1);
+    const good_o = testOutput(&o, 1, .{ 344, 194 });
+    var cut: [40]u8 = undefined;
+    for (0..good_c.len + 1) |n| {
+        _ = crtcOutput(good_c[0..n]);
+        _ = crtcQuarterTurned(good_c[0..n]);
+        _ = outputMm(good_o[0..@min(n, good_o.len)]);
+    }
+    for (0..good_c.len) |i| for ([_]u8{ 0xff, 0x80, 0x01 }) |x| {
+        @memcpy(cut[0..good_c.len], good_c);
+        cut[i] ^= x;
+        _ = crtcOutput(cut[0..good_c.len]);
+        @memcpy(cut[0..good_o.len], good_o);
+        cut[i] ^= x;
+        if (outputMm(cut[0..good_o.len])) |mm| _ = monitorScale(.{ 1920, 1080 }, mm, false);
+    };
+}
+
+test "#939: a monitor's scale from its size: quarter steps down, 1 to 4, the smaller axis; sizes that say nothing none" {
+    // 96 dpi: 1920 px in 508 mm.
+    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 508, 286 }, false).?);
+    try testing.expectEqual(240, monitorScale(.{ 3840, 2160 }, .{ 508, 285 }, false).?);
+    // 157 dpi (a 14" 2560 × 1440 panel): 1.5; 283 dpi: 2.75.
+    try testing.expectEqual(180, monitorScale(.{ 2560, 1440 }, .{ 414, 233 }, false).?);
+    try testing.expectEqual(330, monitorScale(.{ 3840, 2160 }, .{ 345, 194 }, false).?);
+    // Under 96: 1. Past 4: 4.
+    try testing.expectEqual(120, monitorScale(.{ 1920, 1080 }, .{ 531, 299 }, false).?);
+    try testing.expectEqual(480, monitorScale(.{ 7680, 4320 }, .{ 330, 186 }, false).?);
+    // The smaller axis: 192 dpi across, 170 down: 1.75.
+    try testing.expectEqual(210, monitorScale(.{ 3840, 1920 }, .{ 508, 287 }, false).?);
+    try testing.expectEqual(210, monitorScale(.{ 1920, 3840 }, .{ 287, 508 }, false).?);
+    // Turned a quarter: the millimetres swapped (a portrait panel).
+    try testing.expectEqual(240, monitorScale(.{ 2160, 3840 }, .{ 508, 285 }, true).?);
+    try testing.expectEqual(null, monitorScale(.{ 2160, 3840 }, .{ 508, 285 }, false));
+    // Sizes that say nothing.
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 0, 286 }, false));
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 0 }, false));
+    for ([_][2]u32{ .{ 160, 90 }, .{ 160, 100 }, .{ 16, 9 }, .{ 16, 10 }, .{ 1600, 900 }, .{ 1600, 1000 } }) |mm|
+        try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, mm, false));
+    try testing.expectEqual(null, monitorScale(.{ 1920, 1080 }, .{ 508, 190 }, false)); // axes 1.5 apart
+    try testing.expectEqual(null, monitorScale(.{ 7680, 4320 }, .{ 100, 56 }, false)); // past 960 dpi
+    try testing.expectEqual(null, monitorScale(.{ 640, 480 }, .{ 1000, 750 }, false)); // under 48 dpi
+    try testing.expectEqual(null, monitorScale(.{ 0, 0 }, .{ 508, 286 }, false));
+    // Hostile sizes never overflow.
+    _ = monitorScale(.{ std.math.maxInt(u32), std.math.maxInt(u32) }, .{ 1, 1 }, false);
+    _ = monitorScale(.{ 1, 1 }, .{ std.math.maxInt(u32), std.math.maxInt(u32) }, true);
 }
 
 test "#793: a CRTC's place on the root: x and y signed, sides; off, short or failed none" {

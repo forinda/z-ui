@@ -32,6 +32,11 @@
 //! pointer (`no_master_pointer`); XFIXES' version refused or as told
 //! (`xfixes_refused`, `xfixes_version`); a DestroyWindow of the window
 //! the pointer is in (`pointerIn`) answered as a server does.
+//! #939: each CRTC's output and its millimetres (`output_mm`, GetCrtcInfo
+//! listing output crtc + 0x100, GetOutputInfo answering), its rotation
+//! (`crtc_rotations`), GetOutputInfo refused or never answered;
+//! QueryPointer (`pointer`); TranslateCoordinates per window
+//! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -173,6 +178,19 @@ pub const Options = struct {
     /// XFixesQueryVersion's major version, or refused (BadImplementation).
     xfixes_version: u32 = 5,
     xfixes_refused: bool = false,
+    /// #939: each CRTC's output's size in millimetres, in `crtcs`' order
+    /// (its output crtc + 0x100; past them, no output listed), and its
+    /// rotation (1: none; past them none); GetOutputInfo answered with
+    /// BadOutput, or never.
+    output_mm: []const [2]u32 = &.{},
+    crtc_rotations: []const u16 = &.{},
+    output_fails: bool = false,
+    output_unanswered: bool = false,
+    /// #939: QueryPointer's answer: the pointer on the root.
+    pointer: [2]i16 = .{ 10, 10 },
+    /// #939: TranslateCoordinates' answer for these windows (XID, x, y),
+    /// before `origin`.
+    window_origins: []const [3]i32 = &.{},
     /// #936: XIQueryDevice lists no master pointer (the virtual core
     /// pointer listed as a slave).
     no_master_pointer: bool = false,
@@ -886,11 +904,22 @@ pub const Fake = struct {
                     f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 }
             },
+            38 => { // QueryPointer
+                out[1] = 1;
+                std.mem.writeInt(u32, out[8..12], 0x100, .little);
+                std.mem.writeInt(i16, out[16..18], f.opts.pointer[0], .little);
+                std.mem.writeInt(i16, out[18..20], f.opts.pointer[1], .little);
+                f.write(&out);
+            },
             40 => switch (f.opts.origin_reply) { // TranslateCoordinates
                 .ok, .other_screen => {
                     out[1] = @intFromBool(f.opts.origin_reply == .ok);
-                    std.mem.writeInt(i16, out[12..14], f.opts.origin[0], .little);
-                    std.mem.writeInt(i16, out[14..16], f.opts.origin[1], .little);
+                    var at: [2]i32 = .{ f.opts.origin[0], f.opts.origin[1] };
+                    for (f.opts.window_origins) |o| if (o[0] == std.mem.readInt(u32, req[4..8], .little)) {
+                        at = .{ o[1], o[2] };
+                    };
+                    std.mem.writeInt(i16, out[12..14], @intCast(at[0]), .little);
+                    std.mem.writeInt(i16, out[14..16], @intCast(at[1]), .little);
                     f.write(&out);
                 },
                 .err => f.badWindow(seq16, 40, std.mem.readInt(u32, req[4..8], .little)),
@@ -1017,12 +1046,27 @@ pub const Fake = struct {
                     const crtc = std.mem.readInt(u32, req[4..8], .little);
                     var mode: u32 = 0;
                     var rect: [4]i32 = .{ 0, 0, 1920, 1080 };
+                    var output: u32 = 0;
+                    var rotation: u16 = 1;
                     for (f.opts.crtcs, 0..) |c, i| if (c == crtc) {
                         if (i < f.opts.crtc_modes.len) mode = f.opts.crtc_modes[i];
                         if (i < f.opts.crtc_rects.len) rect = f.opts.crtc_rects[i];
+                        if (i < f.opts.output_mm.len) output = c + 0x100;
+                        if (i < f.opts.crtc_rotations.len) rotation = f.opts.crtc_rotations[i];
                     };
-                    var b: [32]u8 = undefined;
-                    f.write(randr.testCrtcAt(&b, seq16, mode, rect));
+                    var b: [40]u8 = undefined;
+                    f.write(randr.testCrtcWith(&b, seq16, mode, rect, output, rotation));
+                },
+                randr.op.get_output_info => {
+                    if (f.opts.output_unanswered) return;
+                    if (f.opts.output_fails) return f.extError(seq16, randr_major, randr.op.get_output_info);
+                    const output = std.mem.readInt(u32, req[4..8], .little);
+                    var mm: [2]u32 = .{ 0, 0 };
+                    for (f.opts.crtcs, 0..) |c, i| if (c + 0x100 == output and i < f.opts.output_mm.len) {
+                        mm = f.opts.output_mm[i];
+                    };
+                    var b: [40]u8 = undefined;
+                    f.write(randr.testOutput(&b, seq16, mm));
                 },
                 else => {},
             },
