@@ -442,14 +442,19 @@ pub fn forget(im: *InputMethod, cx: Ctx) error{OutOfMemory}!void {
     for (im.leaves[0..im.leaves_len]) |*l| if (l.window == cx.owner) {
         l.window = null;
     };
-    if (im.focus_target == cx.owner and !im.focus_sent) im.focus_target = null;
-    if (im.target != cx.owner) return;
-    im.preedit_shown = false;
-    im.target = null;
-    im.area = null;
-    im.active = false;
-    try im.apply(cx);
-    if (im.focus_target == cx.owner) im.focus_target = null;
+    if (im.target == cx.owner) {
+        im.preedit_shown = false;
+        im.target = null;
+        im.area = null;
+        im.active = false;
+        try im.apply(cx);
+    }
+    if (im.focus_target != cx.owner) return;
+    im.focus_target = null;
+    // #949 review: what the IM still sends for its focus (a commit as
+    // it went) goes nowhere, not to the next window focused, until a
+    // `Reset` asked now is answered.
+    if (im.state == .ready and !im.hung) im.leave(cx, null) catch |e| try im.lose(cx, e);
 }
 
 /// Reads what came, without blocking. True when the app got events.
@@ -461,7 +466,12 @@ pub fn poll(im: *InputMethod, cx: Ctx) error{OutOfMemory}!bool {
         error.Disconnected => hung_up = true,
         else => try im.lose(cx, e),
     };
-    if (!im.hung and im.conn.wantsWrite()) im.conn.flush() catch |e| try im.lose(cx, e);
+    // #949 review: a hang-up seen writing waits, as one seen reading,
+    // for what came before it to be read.
+    if (!im.hung and im.conn.wantsWrite()) im.conn.flush() catch |e| switch (e) {
+        error.Disconnected => hung_up = true,
+        else => try im.lose(cx, e),
+    };
     while (!im.hung) {
         var m = (im.conn.next() catch |e| {
             try im.lose(cx, e);
@@ -828,13 +838,7 @@ fn applyCalls(im: *InputMethod, cx: Ctx) (Connection.Error || error{OutOfMemory}
         if (im.focus_target != null and im.focus_target != im.target) {
             // What answers the old focus (its commit) is the old
             // window's until this is answered (messages keep order).
-            const serial = try im.icCallReply("Reset", "", "");
-            // ponytail: past max_leaves the oldest's answers go to the
-            // window after it; a queue as long as max_held if a live IM
-            // is ever that slow.
-            if (im.leaves_len == max_leaves) im.dropLeaves(1);
-            im.leaves[im.leaves_len] = .{ .window = im.focus_target, .serial = serial, .at = cx.now };
-            im.leaves_len += 1;
+            try im.leave(cx, im.focus_target);
         }
         _ = try im.icCall("FocusIn", "", "");
         im.focus_sent = true;
@@ -851,6 +855,18 @@ fn applyCalls(im: *InputMethod, cx: Ctx) (Connection.Error || error{OutOfMemory}
     for (rect) |v| try w.int32(v);
     _ = try im.icCall(if (im.service.kind == .fcitx) "SetCursorRect" else "SetCursorLocation", "iiii", body.items);
     im.rect_sent = rect;
+}
+
+/// A `Reset` asked: until it's answered what the IM sends is
+/// `window`'s (null: nobody's).
+fn leave(im: *InputMethod, cx: Ctx, window: ?*anyopaque) (Connection.Error || error{OutOfMemory})!void {
+    const serial = try im.icCallReply("Reset", "", "");
+    // ponytail: past max_leaves the oldest's answers go to the window
+    // after it; a queue as long as max_held if a live IM is ever that
+    // slow.
+    if (im.leaves_len == max_leaves) im.dropLeaves(1);
+    im.leaves[im.leaves_len] = .{ .window = window, .serial = serial, .at = cx.now };
+    im.leaves_len += 1;
 }
 
 fn toInt(v: f32) i32 {
@@ -1822,6 +1838,54 @@ test "dbus input method: #949 review: A, B, C before the first Reset is answered
     try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
     _ = try p.im.poll(c.cx(answer_ms));
     try testing.expectEqualStrings("text D\n", c.take());
+}
+
+test "dbus input method: #949 review: the focused window closing, another focused before the IM's last commit is read: that commit nowhere" {
+    var a: Rec = .{};
+    var b: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.deinit();
+    try p.fcitxReady(&a, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&a, ic_path, "SetCursorRect");
+    try p.im.forget(a.cx(0));
+    try p.skipCall("FocusOut", ic_path);
+    var reset = try p.expectCall("Reset", ic_path);
+    try p.im.want(b.cx(0), caret_area, true, .{ 0, 0 });
+    try p.skipCall("FocusIn", ic_path);
+    try p.skipCall("SetCursorRect", ic_path);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try stringBody("A", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    try p.replyFrom(":1.5", reset.message, "", "");
+    reset.deinit(testing.allocator);
+    body.clearRetainingCapacity();
+    try stringBody("B", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    _ = try p.im.poll(b.cx(0));
+    try testing.expectEqualStrings("", a.take());
+    try testing.expectEqualStrings("text B\n", b.take());
+}
+
+test "dbus input method: #949 review: the bus hanging up while calls wait to go out: what it sent before read first" {
+    var rec: Rec = .{};
+    var p: Pair = try .init(testing.allocator, &fcitx);
+    defer p.im.deinit();
+    try p.fcitxReady(&rec, "org.fcitx.Fcitx5", ":1.5");
+    try p.focusIn(&rec, ic_path, "SetCursorRect");
+    try testing.expect(try p.im.key(rec.cx(0), testKey(38, 'a', false)));
+    var k = try p.takeKey(ic_path);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try stringBody("x", &body);
+    try p.fcitxSignal(":1.5", "CommitString", "s", body.items);
+    try p.answer(":1.5", &k, true);
+    p.bus.deinit();
+    // A call still waiting to be sent: its write fails first.
+    try p.im.conn.out.append(p.im.gpa, 0);
+    try testing.expect(try p.im.poll(rec.cx(0)));
+    try testing.expectEqualStrings("text x\n", rec.take());
+    try testing.expectEqual(State.gone, p.im.state);
 }
 
 test "dbus input method: #937 review: the bus's error for a key settles it; the name handed straight to another makes the IC again" {

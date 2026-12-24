@@ -995,6 +995,12 @@ pub fn retire(w: *Window) void {
     if (w.focus_on == w) w.loseFocus();
     w.forgetPastes();
     w.dndForget(); // #933: its drags and drops, as a closed window's
+    // #949 review: its fingers and gesture, as a closed window's: the
+    // others' touches keep their slots.
+    for (&w.touches) |*slot| if (slot.*) |t| if (t.on == w) {
+        slot.* = null;
+    };
+    if (w.gesture_on == w) w.gesture_on = null;
     w.activated = false;
     w.memory.free();
     w.memory_width = 0;
@@ -13283,6 +13289,9 @@ test "x11: #937: another window closed with keys the D-Bus input method holds: d
     var k1 = try bus.takeKey(ic);
     o.close();
     try bus.skipCall("FocusOut", ic);
+    // #949 review: what answers its focus nobody's until this is answered.
+    var reset = try bus.expectCall("Reset", ic);
+    reset.deinit(testing.allocator);
     try bus.answer(":1.5", &k1, false);
     try imTurns(&w, 10);
     var evs: [8]Event = undefined;
@@ -13391,6 +13400,25 @@ test "x11: #949 review: the release ending a drag out lets go of the press it be
     _ = endOf(&w);
     const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
     try testing.expect(!try w.startDrag(&items, .{}, null));
+}
+
+test "x11: #949 review: the first window retired with fingers down on it: they're forgotten, the others' touches heard" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try f.waitSeq(w.conn.sent);
+    for (0..max_touches) |i| try sendTouch(f, &w, xinput.ev.touch_begin, @intCast(i), 1, 1, 1);
+    var evs: [16]Event = undefined;
+    try testing.expectEqual(max_touches, takeAll(&w, &evs).len);
+    w.retire();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 20, .source = 8, .window = o.window, .x = 7, .y = 8 });
+    try testing.expectEqualSlices(Event, &.{.{ .touch = .{ .id = 20, .phase = .down, .x = 7, .y = 8 } }}, takeAll(o, &evs));
 }
 
 test "x11: #949 review: touches and gestures refused after they began (another window's selection): the fingers down and the gesture cancelled first" {
