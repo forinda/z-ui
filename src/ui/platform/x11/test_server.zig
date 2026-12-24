@@ -39,6 +39,9 @@
 //! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
+//! #933: TranslateCoordinates from the root through a stack of windows
+//! (`setStack`): a drag out's look for its target.
+//! #928: one listening on TCP (`startTcp`, `tcpListener`, `localPort`).
 //!
 //! Linux only.
 
@@ -50,6 +53,7 @@ const xkb = @import("xkb.zig");
 const xinput = @import("xinput.zig");
 const cursor = @import("cursor.zig");
 const randr = @import("randr.zig");
+const Connection = @import("Connection.zig");
 
 /// MIT-SHM's numbers here.
 pub const shm_major = 130;
@@ -191,6 +195,9 @@ pub const Options = struct {
     /// #939: TranslateCoordinates' answer for these windows (XID, x, y),
     /// before `origin`.
     window_origins: []const [3]i32 = &.{},
+    /// #930: XISelectEvents of anything past the pointer's events
+    /// (touches, gestures) answered with BadValue.
+    xi_select_refused: bool = false,
     /// #936: XIQueryDevice lists no master pointer (the virtual core
     /// pointer listed as a slave).
     no_master_pointer: bool = false,
@@ -269,9 +276,11 @@ pub const Fake = struct {
     /// The client's connection, flushed while `waitCount` and `waitSeq`
     /// wait (on the test's thread): its requests go out as they would
     /// in `Window.wait`.
-    flusher: ?*@import("Connection.zig") = null,
+    flusher: ?*Connection = null,
     /// `startAt`'s listener, closed once it accepted.
     listener: linux.fd_t = -1,
+    /// `startTcp`'s port.
+    port: u16 = 0,
     /// GetMaps answered so far.
     maps: usize = 0,
     /// Properties set by the test, answered by GetProperty.
@@ -285,6 +294,10 @@ pub const Fake = struct {
     /// The window the pointer is in and the one under it (`pointerIn`).
     pointer_in: u32 = 0,
     pointer_under: u32 = 0,
+    /// #933: windows TranslateCoordinates from the root finds
+    /// (`setStack`): XID, its child under any point, its place on the
+    /// root.
+    stack: [8][4]i32 = @splat(.{ 0, 0, 0, 0 }),
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -305,6 +318,22 @@ pub const Fake = struct {
         try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 1)));
         const f = try testing.allocator.create(Fake);
         f.* = .{ .opts = opts, .client = -1, .server = -1, .thread = undefined, .listener = l };
+        f.thread = try std.Thread.spawn(.{}, runAccepting, .{f});
+        return f;
+    }
+
+    /// #928: a server listening on TCP at `ip` (`ip4` or `ip6`; tests
+    /// use 127.0.0.x and ::1), port 0 (the kernel's pick, in `port`),
+    /// taking one client: for `openFromEnv` with `DISPLAY` at
+    /// `port - 6000`. `SkipZigTest` when the address can't be bound (no
+    /// IPv6) or the port is under 6000.
+    pub fn startTcp(opts: Options, ip: Connection.Host) !*Fake {
+        const l = try tcpListener(ip, 0, true);
+        errdefer _ = linux.close(l);
+        const port = try localPort(l);
+        if (port < Connection.tcp_port) return error.SkipZigTest;
+        const f = try testing.allocator.create(Fake);
+        f.* = .{ .opts = opts, .client = -1, .server = -1, .thread = undefined, .listener = l, .port = port };
         f.thread = try std.Thread.spawn(.{}, runAccepting, .{f});
         return f;
     }
@@ -524,6 +553,20 @@ pub const Fake = struct {
         f.acquire();
         defer f.release();
         f.opts.origin = .{ x, y };
+    }
+
+    /// #933: TranslateCoordinates from the root into `window` answers
+    /// `child` (0: none) as the child under the point, and the point less
+    /// `x`, `y` (the window's place on the root); the root's own entry
+    /// names the top-level window under the pointer.
+    pub fn setStack(f: *Fake, window: u32, child: u32, x: i32, y: i32) void {
+        f.acquire();
+        defer f.release();
+        for (&f.stack) |*e| if (e[0] == 0 or e[0] == @as(i32, @bitCast(window))) {
+            e.* = .{ @bitCast(window), @bitCast(child), x, y };
+            return;
+        };
+        unreachable;
     }
 
     /// #936: the pointer is in window `xid` (mapped), over `under` (0:
@@ -926,6 +969,16 @@ pub const Fake = struct {
             },
             40 => switch (f.opts.origin_reply) { // TranslateCoordinates
                 .ok, .other_screen => {
+                    // #933: from the root into a window of the stack.
+                    const src = std.mem.readInt(u32, req[4..8], .little);
+                    const dst = std.mem.readInt(u32, req[8..12], .little);
+                    if (src == 0x100) for (f.stack) |e| if (e[0] != 0 and @as(u32, @bitCast(e[0])) == dst) {
+                        out[1] = 1;
+                        std.mem.writeInt(u32, out[8..12], @bitCast(e[1]), .little);
+                        std.mem.writeInt(i16, out[12..14], @intCast(std.mem.readInt(i16, req[12..14], .little) - e[2]), .little);
+                        std.mem.writeInt(i16, out[14..16], @intCast(std.mem.readInt(i16, req[14..16], .little) - e[3]), .little);
+                        return f.write(&out);
+                    };
                     out[1] = @intFromBool(f.opts.origin_reply == .ok);
                     var at: [2]i32 = .{ f.opts.origin[0], f.opts.origin[1] };
                     for (f.opts.window_origins) |o| if (o[0] == std.mem.readInt(u32, req[4..8], .little)) {
@@ -1011,8 +1064,8 @@ pub const Fake = struct {
                 },
                 xinput.op.query_device => {
                     if (f.opts.unanswered) return;
-                    var b: [1024]u8 = undefined;
-                    const devs = xinput.testDevices(&b, seq16);
+                    var b: [2048]u8 = undefined;
+                    const devs = xinput.testDevices(&b, seq16, .{ .pressure = f.internLocked("Abs Pressure"), .tilt_x = f.internLocked("Abs Tilt X"), .tilt_y = f.internLocked("Abs Tilt Y") });
                     // The first device's use: a slave pointer.
                     if (f.opts.no_master_pointer) std.mem.writeInt(u16, b[34..36], 3, .little);
                     f.write(devs);
@@ -1020,6 +1073,24 @@ pub const Fake = struct {
                 xinput.op.grab_device => {
                     out[8] = f.grabStatus();
                     f.write(&out);
+                },
+                // #930: a mask past the pointer's (touches, gestures)
+                // refused, as a server that won't take them.
+                xinput.op.select_events => if (f.opts.xi_select_refused and req.len >= 16) {
+                    const units = std.mem.readInt(u16, req[14..16], .little);
+                    const mask = req[16..@min(req.len, 16 + @as(usize, units) * 4)];
+                    var past = false;
+                    for (mask, 0..) |m, i| if (i >= 3 or (i == 2 and m & 0xfc != 0)) {
+                        if (m != 0) past = true;
+                    };
+                    if (past) {
+                        var e: [32]u8 = @splat(0);
+                        e[1] = 2; // BadValue
+                        std.mem.writeInt(u16, e[2..4], seq16, .little);
+                        std.mem.writeInt(u16, e[8..10], xinput.op.select_events, .little);
+                        e[10] = xi_major;
+                        f.write(&e);
+                    }
                 },
                 else => {},
             },
@@ -1260,4 +1331,37 @@ pub fn selectionClear(time: u32, owner: u32, selection: u32) [32]u8 {
     b[0] = 29;
     for ([_]u32{ time, owner, selection }, 0..) |v, i| std.mem.writeInt(u32, b[4 + 4 * i ..][0..4], v, .little);
     return b;
+}
+
+/// A TCP socket bound to `ip`:`port` (test-only; 0: the kernel's pick),
+/// listening (backlog 1) when `listening`. `SkipZigTest` when the
+/// address can't be bound (no IPv6 here, the port taken).
+pub fn tcpListener(ip: Connection.Host, port: u16, listening: bool) !linux.fd_t {
+    const family: u32 = if (ip == .ip6) linux.AF.INET6 else linux.AF.INET;
+    const rc = linux.socket(family, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const fd: linux.fd_t = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    const bound = switch (ip) {
+        .ip4 => |a| b: {
+            const sa: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = @bitCast(a) };
+            break :b linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in));
+        },
+        .ip6 => |a| b: {
+            const sa: linux.sockaddr.in6 = .{ .port = std.mem.nativeToBig(u16, port), .flowinfo = 0, .addr = a, .scope_id = 0 };
+            break :b linux.bind(fd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in6));
+        },
+        else => unreachable,
+    };
+    if (linux.errno(bound) != .SUCCESS) return error.SkipZigTest;
+    if (listening) try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(fd, 1)));
+    return fd;
+}
+
+/// The port `fd` is bound to (test-only).
+pub fn localPort(fd: linux.fd_t) !u16 {
+    var sa: linux.sockaddr.in6 = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in6);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.getsockname(fd, @ptrCast(&sa), &len)));
+    return std.mem.bigToNative(u16, sa.port);
 }

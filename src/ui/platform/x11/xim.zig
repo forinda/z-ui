@@ -39,7 +39,8 @@
 //! (until XIM_SERVERS changes). Its window gone (DestroyNotify, a
 //! BadWindow): the preedit cleared, keys the app's, looked for again.
 //!
-//! ponytail: XIM only (D-Bus input methods: #937); COMPOUND_TEXT read as
+//! ponytail: what fcitx5 and IBus offer over D-Bus is preferred (#937,
+//! `dbus/InputMethod.zig`), XIM the fallback; COMPOUND_TEXT read as
 //! ASCII, Latin-1 and its UTF-8 segment only; transport major 0 alone,
 //! no TRANSPORT or LOCALES conversions, no trigger keys, QUERY_EXTENSION,
 //! string conversion, geometry, status, RESET_IC or authentication;

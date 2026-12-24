@@ -35,7 +35,12 @@
 //! are dropped) at GetControls' delay and rate; focus from FocusIn and
 //! FocusOut (`activated`). The pointer through XInput 2 (`xinput.zig`):
 //! buttons, motion, crossings and smooth scrolling of the master
-//! pointer; without XI2, core pointer events. Cursors from the Xcursor
+//! pointer; without XI2, core pointer events. #930: a touchscreen's
+//! touches (XI 2.2) as `touch` events, its emulated pointer passed over;
+//! tablet tools (a valuator labelled "Abs Pressure") as `pen` events;
+//! touchpad pinches and swipes (XI 2.4) as `gesture` events; each
+//! selected only at the version the server agreed, the pointer's alone
+//! once it refuses them. Cursors from the Xcursor
 //! theme through RENDER (`cursor.zig`). The keymap, the controls and the
 //! device list are asked again when the server says they changed
 //! (MapNotify, NewKeyboardNotify, ControlsNotify, HierarchyChanged),
@@ -129,7 +134,15 @@
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928).
+//! D-Bus input methods (#937); TCP displays (#928). Of #930's: no
+//! TouchOwnership (touches heard once the server gives them to us), a
+//! touchpad's own touches left to its pointer, at most `max_touches`
+//! fingers; an eraser told by its name, every other tool a pen, no pen
+//! distance, rotation or slider (X labels none the drivers agree on);
+//! no proximity events (XI 2.2 has none: a pen enters at its first
+//! event and leaves with the pointer, another device, or unplugged);
+//! gestures' deltas accelerated, no hold gestures; a menu's grab takes
+//! the pointer's events only (touches emulated as clicks meanwhile).
 //! Of #931's: the "remove:" is about our own window, not a throwaway one;
 //! one `activate`'s remove owed at a time (a newer replaces it); only
 //! the first window carries _NET_STARTUP_ID; no "change:" or "new:"
@@ -189,6 +202,10 @@ const selection = @import("selection.zig");
 const formats = @import("../formats.zig");
 const popup = @import("popup.zig");
 const xim_ = @import("xim.zig");
+const InputMethod = @import("../dbus/InputMethod.zig");
+const xdnd = @import("xdnd.zig");
+const Bitmap = @import("../../render/Bitmap.zig");
+const Mods = @import("../key.zig").Mods;
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -291,6 +308,25 @@ map_retries: u8 = 0,
 /// XI2's devices (their scroll valuators) and smooth scrolling.
 devices: xinput.Devices = .{},
 scroller: xinput.Scroller = .{},
+/// #930: the XI2 minor version the server agreed (touches from 2,
+/// gestures from 4), what `selectWindow` asks for; 0 once the server
+/// refused those (`handleError`).
+xi_minor: u16 = 0,
+/// #930 review (the first's): the pointer's events alone owed to every
+/// window and popup (`selectPointers`), the reselection having run out
+/// of memory.
+select_owed: bool = false,
+/// #930 (the first's): the fingers down on a touchscreen, each with the
+/// window it touched and where it last was there; the touchpad gesture
+/// going on, the window it began on.
+touches: [max_touches]?Finger = @splat(null),
+gesture_on: ?*Window = null,
+gesture_kind: Event.Gesture.Kind = .swipe,
+gesture_fingers: u32 = 0,
+gesture_scale: f32 = 1,
+/// #930: the tablet tool near the window (its slave device), as it
+/// last said.
+pen: ?PenNear = null,
 /// The pointer's last position pushed (a motion that only scrolls
 /// pushes none).
 pointer_at: ?Event.Point = null,
@@ -466,6 +502,14 @@ event_seq: u64 = 0,
 /// repeat is off for it (the server's repeats go through it).
 xim: xim_.Im,
 xim_repeat: bool = false,
+/// #937: the input method over D-Bus (fcitx5, IBus:
+/// `dbus/InputMethod.zig`), the first window's for every window:
+/// preferred over XIM, which starts only if it never gets ready.
+dbus_im: ?InputMethod = null,
+/// #937: the caret `setTextInput` last gave (pixels), for it; and the
+/// window's place on the root not to be had (another screen, an error).
+text_area: ?Event.Area = null,
+origin_failed: bool = false,
 /// #929: several windows on one connection. One `openWindow` opened
 /// names the first (`parent`), which lists them (`others`), reads the
 /// socket for all (`wait`) and routes each event by the window it names.
@@ -501,14 +545,35 @@ withdraw_owed: bool = false,
 /// their way: their answers and errors dropped quietly.
 dropped: [max_dropped]u64 = @splat(0),
 dropped_at: usize = 0,
+/// #933: drag and drop (XDND, `xdnd.zig`), the first's: XdndSelection
+/// (a drop's data read, a drag out's served), the drag from another
+/// client over one of the app's windows, the app's own drag out, the
+/// drops read and not yet taken (each with its window), an old peer's
+/// version logged; the timeouts (`xdnd`'s, tests shorten them).
+dnd: selection.Selection = undefined,
+dnd_in: DndIn = .{},
+dnd_out: DndOut = .{},
+drops: [event.max_drops]Drop = undefined,
+drops_len: usize = 0,
+dnd_logged: bool = false,
+dnd_status_ms: i64 = xdnd.status_timeout_ms,
+dnd_finish_ms: i64 = xdnd.finish_timeout_ms,
+dnd_ungrab_ms: i64 = xdnd.ungrab_timeout_ms,
+/// The pointer's last place on the root (pixels): where a drag out
+/// starts looking for its target.
+pointer_root: [2]f32 = .{ 0, 0 },
+/// The cursor a drag out shows over the window it started from (its
+/// implicit grab's; null: the app's).
+dnd_cursor: ?Cursor = null,
 
 /// What a window's calls fail with: the connection's, or a system
 /// resource refused (a memfd).
 pub const Error = Connection.Error || error{SystemResources};
 
 /// What opening one fails with beyond `Error`: no `$DISPLAY`
-/// (`NoDisplay`), one zui can't read (`InvalidDisplay`) or on another
-/// machine (`RemoteDisplay`, #928), nothing at its socket
+/// (`NoDisplay`), one zui can't read (`InvalidDisplay`) or whose host
+/// is a name zui doesn't look up (`RemoteDisplay`; addresses and
+/// `localhost` go over TCP, #928), nothing at its socket or port
 /// (`ConnectionRefused`), one the app may not open (`AccessDenied`), the
 /// server saying no (`Refused`), a visual zui can't draw in
 /// (`Unsupported`).
@@ -563,6 +628,11 @@ pub const max_states = 64;
 const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, output, origin, grab_pointer, grab_keyboard, place, pointer };
 /// A button press held (pixels in the window and on the root).
 const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
+/// #930: the most fingers followed at once (more are dropped, as
+/// Wayland's `max_touches`).
+pub const max_touches = 10;
+const Finger = struct { id: u32, source: u16, on: *Window, surface: u32, x: f32, y: f32 };
+const PenNear = struct { source: u16, tool: Event.Pen.Tool, down: bool = false, x: f32 = 0, y: f32 = 0, values: xinput.PenValues = .{} };
 const Pending = struct { seq: u64, ask: Ask };
 const max_pending = @typeInfo(Ask).@"enum".field_names.len;
 const max_dropped = 2 * max_pending;
@@ -593,22 +663,30 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
 pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, dir: []const u8) OpenError!Window {
     const text = env.get("DISPLAY") orelse return error.NoDisplay;
     if (text.len == 0) return error.NoDisplay;
-    const d = try Connection.parseDisplay(text);
+    const d = Connection.parseDisplay(text) catch |e| {
+        if (e == error.RemoteDisplay) log.info("$DISPLAY names its host, which zui doesn't look up: give its address (127.0.0.1:10) or localhost", .{});
+        return e;
+    };
     const deadline = Connection.now() + Connection.setup_timeout_ms;
-    const fd = try Connection.connectIn(dir, d.number, deadline);
+    // #928: a host is TCP's; the cookie is filed under the address that
+    // answered.
+    const tcp: ?Connection.Tcp = if (d.host == .unix) null else try Connection.connectTcp(d.host, d.number, deadline);
+    const fd = if (tcp) |t| t.fd else try Connection.connectIn(dir, d.number, deadline);
     var host: linux.utsname = undefined;
     const named = linux.errno(linux.uname(&host)) == .SUCCESS;
     var path_buf: [4096]u8 = undefined;
     var cookie: ?auth.Cookie = null;
     defer if (cookie) |*k| std.crypto.secureZero(u8, &k.buf);
     if (auth.path(&path_buf, env.get("XAUTHORITY"), env.get("HOME"))) |file| {
-        cookie = auth.load(gpa, file, if (named) std.mem.sliceTo(&host.nodename, 0) else "", d.numberText()) catch |e| {
+        const address = Connection.authAddress(if (tcp) |t| t.peer else .unix, if (named) std.mem.sliceTo(&host.nodename, 0) else "");
+        cookie = auth.load(gpa, file, address, d.numberText()) catch |e| {
             _ = linux.close(fd);
             return e;
         };
     }
     const left: u32 = @intCast(std.math.clamp(deadline - Connection.now(), 1, Connection.setup_timeout_ms));
-    const conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
+    var conn = try Connection.open(gpa, fd, if (cookie) |*k| k.data() else null, d.screen, left);
+    if (tcp != null) conn.transport = .tcp;
     var w = try open(gpa, conn, title);
     errdefer w.close();
     try w.setCursorEnv(.{
@@ -620,8 +698,11 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
     w.zone_env = .init(gpa);
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
-    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    // XMODIFIERS and LC_CTYPE too: XIM's, should D-Bus's fail (#937).
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "XMODIFIERS", "LC_CTYPE" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    // #937: fcitx5 or IBus over D-Bus when named, else XIM.
+    w.dbus_im = try InputMethod.open(gpa, env, Connection.now());
+    if (w.dbus_im == null) try w.ximFromEnv();
     try w.startupFrom(env.get("DESKTOP_STARTUP_ID"));
     return w;
 }
@@ -671,7 +752,9 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.atoms = try atom_names.intern(w.conn, deadline);
     w.clipboard = .init(gpa, .clipboard, w.atoms.clipboard, .{ w.atoms.zui_clipboard, w.atoms.zui_clipboard_2 });
     w.primary = .init(gpa, .primary, p.primary, .{ w.atoms.zui_primary, w.atoms.zui_primary_2 });
-    w.shm = try present_.Shm.query(w.conn, exts[0], deadline);
+    w.dnd = .init(gpa, .xdnd, w.atoms.xdnd_selection, .{ w.atoms.zui_xdnd, w.atoms.zui_xdnd_2 });
+    // #928: no fds cross TCP, so no shared memory: strips.
+    w.shm = if (w.conn.transport == .tcp) noShm() else try present_.Shm.query(w.conn, exts[0], deadline);
     try w.versions(exts[1..6].*, deadline);
     // The window manager, what it supports and the resources: asked at
     // once, then each answer taken.
@@ -714,6 +797,11 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     return w;
 }
 
+fn noShm() ?present_.Shm {
+    log.info("the X server is over TCP: no MIT-SHM (shared memory doesn't cross the network), frames go in PutImage strips", .{});
+    return null;
+}
+
 /// Bytes `createWindow` sends at most (its title twice).
 const create_bytes = 1024 + 32 + 2 * (24 + max_title + 8);
 
@@ -751,6 +839,8 @@ fn createWindow(w: *Window, title: []const u8) Error!void {
 
     try w.changeProperty(names.wm_protocols, p.atom, 32, std.mem.sliceAsBytes(&[_]u32{ names.wm_delete_window, names.net_wm_ping }));
     try w.changeProperty(names.net_wm_window_type, p.atom, 32, std.mem.asBytes(&names.net_wm_window_type_normal));
+    // #933: drops from other clients, XDND version 5.
+    try w.changeProperty(names.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, xdnd.version)));
     // WM_HINTS: the input field, so the window manager gives it the keys.
     try w.changeProperty(p.wm_hints, p.wm_hints, 32, std.mem.sliceAsBytes(&[9]u32{ 1, 1, 0, 0, 0, 0, 0, 0, 0 }));
     var host: linux.utsname = undefined;
@@ -851,6 +941,7 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
         .wm = w.wm,
         .xkb_ext = w.xkb_ext,
         .xi = w.xi,
+        .xi_minor = w.xi_minor,
         .randr_ext = w.randr_ext,
         .supported_len = w.supported_len,
         .moveresize = w.moveresize,
@@ -870,8 +961,8 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
     errdefer c.ids = ids;
     try o.createWindow(title);
     if (w.xi) |x| {
-        var b: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b, x.major, o.window), &.{});
+        var b: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, o.window, o.xi_minor), &.{});
     }
     o.pushSize();
     w.others.appendAssumeCapacity(o);
@@ -897,10 +988,19 @@ pub fn retire(w: *Window) void {
     w.retired = true;
     // Its server and locale kept: windows opened later start on them.
     w.xim.stop(w.imCtx());
+    // #937: the D-Bus input method stays the others' (the first's).
+    if (w.dbus_im) |*im| im.forget(w.dbusCtx()) catch {};
     w.withdraw_owed = true;
     w.withdraw() catch {}; // no room: `wait` sends it once there is
     if (w.focus_on == w) w.loseFocus();
     w.forgetPastes();
+    w.dndForget(); // #933: its drags and drops, as a closed window's
+    // #949 review: its fingers and gesture, as a closed window's: the
+    // others' touches keep their slots.
+    for (&w.touches) |*slot| if (slot.*) |t| if (t.on == w) {
+        slot.* = null;
+    };
+    if (w.gesture_on == w) w.gesture_on = null;
     w.activated = false;
     w.memory.free();
     w.memory_width = 0;
@@ -1082,6 +1182,7 @@ fn versions(w: *Window, exts: [5]?Connection.Extension, deadline: i64) Error!voi
             } else log.info("the X server's XKEYBOARD won't speak 1.0: keys come without names or text", .{}),
             1 => if (xinput.versionOf(r)) |v| if (v[0] >= 2) {
                 w.xi = e;
+                w.xi_minor = if (v[0] == 2) v[1] else 0;
             } else log.info("the X server's XInput is {d}.{d}, before XI2: core pointer events", .{ v[0], v[1] }),
             2 => w.render = cursor_.Render.ofVersion(e, r),
             4 => if (r.len >= 16 and std.mem.readInt(u32, r[8..12], .little) >= 1 and e.first_event >= 64 and e.first_event <= 127) {
@@ -1107,8 +1208,8 @@ fn selectInput(w: *Window) Error!void {
         try w.ask(.map);
     }
     if (w.xi) |x| {
-        var b: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b, x.major, w.window), &.{});
+        var b: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, w.window, w.xi_minor), &.{});
         _ = try c.send(xinput.selectRoot(&b, x.major, w.root), &.{});
         try w.ask(.devices);
     }
@@ -1232,11 +1333,19 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             } else log.warn("the X server's keymap didn't read ({t}): {s}", .{ e, if (w.keys.keymap == null) "keys come without names or text" else "keeping the last one" });
         },
         .devices => {
-            w.devices = xinput.parseDevices(b) catch blk: {
-                log.info("the X server's input devices didn't read: no smooth scrolling", .{});
+            w.devices = xinput.parseDevices(b, .{ .pressure = w.atoms.abs_pressure, .tilt_x = w.atoms.abs_tilt_x, .tilt_y = w.atoms.abs_tilt_y }) catch blk: {
+                log.info("the X server's input devices didn't read: no smooth scrolling, touches or pens", .{});
                 break :blk .{};
             };
             w.scroller.reset();
+            // #930: a touchscreen gone: its fingers cancelled.
+            for (&w.touches) |*slot| if (slot.*) |t| if (w.devices.find(t.source) == null) {
+                t.on.push(.{ .touch = .{ .id = @bitCast(t.id), .phase = .cancel, .x = t.x, .y = t.y } });
+                slot.* = null;
+            };
+            // #930 review: a pen unplugged while near: it leaves.
+            var near = w.each();
+            while (near.next()) |x| if (x.pen) |pn| if (w.devices.find(pn.source) == null) x.leave();
             // #936: a menu's pointer grab before any XI2 event named
             // the master pointer: the first one listed.
             if (w.pointer_device == null) {
@@ -1613,12 +1722,17 @@ pub fn close(w: *Window) void {
     const cx = w.selCtx();
     w.clipboard.deinit(cx);
     w.primary.deinit(cx);
+    w.dnd.deinit(cx);
+    for (w.drops[0..w.drops_len]) |d| w.gpa.free(d.data);
+    w.drops_len = 0;
     w.freeCursors() catch {};
     w.memory.free();
     w.gpa.free(w.scratch);
     w.gpa.free(w.cursor_env_mem);
     w.keys.deinit();
     if (w.zone_env) |*m| m.deinit();
+    if (w.dbus_im) |*im| im.deinit();
+    w.dbus_im = null;
     w.wall.deinit();
     w.conn.close();
     w.gpa.destroy(w.conn);
@@ -1644,11 +1758,19 @@ fn teardown(w: *Window) void {
     };
     w.pending_len = 0;
     w.xim.stop(w.imCtx());
+    // #937: its held keys and its focus forgotten by the D-Bus input method.
+    if (top.dbus_im) |*im| im.forget(w.dbusCtx()) catch {};
     w.closePopups() catch {};
     // Those the out buffer couldn't destroy: the connection's end does.
     for (w.popups[0..w.popups_len]) |pp| w.gpa.free(pp.pixels);
     w.popups_len = 0;
     if (top.grabber == w) top.grabber = null;
+    // #930: its fingers and gesture forgotten.
+    for (&top.touches) |*slot| if (slot.*) |t| if (t.on == w) {
+        slot.* = null;
+    };
+    if (top.gesture_on == w) top.gesture_on = null;
+    w.dndForget();
     w.freePopupResources() catch {};
     if (!w.gone) w.destroy() catch {};
     if (top.focus_on == w) w.loseFocus();
@@ -1773,8 +1895,53 @@ pub fn setImEnv(w: *Window, env: xim_.Env) Error!void {
 /// focus, keys go through the input method, its windows placed there.
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
     if (w.orphaned or w.retired) return;
+    w.text_area = area;
     try w.xim.want(w.imCtx(), area, w.activated);
+    try w.dbusWant();
     w.imRepeat();
+}
+
+/// #937: XIM started from `openFromEnv`'s environment (kept in
+/// `zone_env`), for every window: no D-Bus input method, or one that
+/// never got ready.
+fn ximFromEnv(w: *Window) Error!void {
+    const env = if (w.zone_env) |*m| m else return;
+    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    // Retired: no IM of its own, its server and locale kept for the rest.
+    if (w.retired) w.xim.stop(w.imCtx());
+    var it = w.each();
+    while (it.next()) |x| if (x != w) x.xim.startLike(x.imCtx(), &w.xim) catch {};
+}
+
+/// #937: the caret, the focus and the window's place on the root as the
+/// D-Bus input method takes them (its caret is the root's); the place
+/// asked while unknown.
+fn dbusWant(w: *Window) Error!void {
+    const top = w.firstWindow();
+    const im = if (top.dbus_im) |*m| m else return;
+    try im.want(w.dbusCtx(), w.text_area, w.activated and !w.retired, w.origin);
+    if (w.origin == null and w.wantsOrigin() and !w.asking(.origin)) try w.askPlace();
+}
+
+/// #937: the D-Bus input method wants this window's place on the root.
+fn wantsOrigin(w: *const Window) bool {
+    return w.firstWindow().dbus_im != null and w.activated and w.text_area != null and !w.origin_failed;
+}
+
+fn dbusCtx(w: *Window) InputMethod.Ctx {
+    return .{ .now = Connection.now(), .owner = w, .local = imLocal, .push = imPush };
+}
+
+/// #937: a key for the D-Bus input method, its keysym through the
+/// keymap at the key's state: true when it has it.
+fn dbusKey(w: *Window, b: *const [32]u8) Error!bool {
+    const top = w.firstWindow();
+    const im = if (top.dbus_im) |*m| m else return false;
+    // No keymap yet: no keysym to give it, the key the app's.
+    if (!im.focused() or top.keys.keymap == null) return false;
+    const state = card16(b, 28);
+    const sym = top.keys.keysymOf(b[1] - 8, @truncate(state), (state >> 13) & 3);
+    return im.key(w.dbusCtx(), .{ .sym = sym, .code = b[1], .state = state, .release = b[0] & 0x7f == 3, .time = card32(b, 4), .raw = b.* });
 }
 
 /// What the input method's calls need of the window (tests call it too).
@@ -1812,6 +1979,7 @@ fn imRepeat(self: *Window) void {
     var focused = false;
     var it = w.each();
     while (it.next()) |x| focused = focused or x.xim.focused();
+    if (w.dbus_im) |*im| focused = focused or im.focused();
     if (focused == w.xim_repeat) return;
     w.xim_repeat = focused;
     w.applyRepeat();
@@ -1837,7 +2005,7 @@ fn copyText(s: *selection.Selection, cx: selection.Ctx, text: []const u8) Error!
 /// them and whose properties pastes are read into (#929: every window's
 /// copies and pastes are its).
 fn selCtx(w: *Window) selection.Ctx {
-    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers } };
+    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers, &w.dnd.transfers } };
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none,
@@ -1921,6 +2089,891 @@ fn announce(w: *Window) bool {
         if (w.focus_on orelse it.next()) |t| t.push(.paste);
     }
     return true;
+}
+
+// #933: drag and drop (XDND).
+
+/// A drag from another client over one of the app's windows.
+const DndIn = struct {
+    /// The source's window (0: none), the version spoken, the XID it
+    /// named as target, the window that is.
+    source: u32 = 0,
+    version: u32 = 0,
+    xid: u32 = 0,
+    on: ?*Window = null,
+    /// What it offers zui takes; its XdndTypeList on its way.
+    kinds: xdnd.Kinds = .{},
+    types_seq: u64 = 0,
+    /// Its last position on the root; its place in the window answered
+    /// once; the TranslateCoordinates on its way, another owed after it.
+    root: [2]u16 = .{ 0, 0 },
+    placed: bool = false,
+    translate_seq: u64 = 0,
+    translate_owed: bool = false,
+    /// Where it is in `on` (pixels), its `drag_enter` pushed, what the
+    /// app takes it as.
+    at: Event.Point = .{ .x = 0, .y = 0 },
+    entered: bool = false,
+    accepted: ?Taken = null,
+    /// Dropped: its data being read through XdndSelection.
+    dropped: bool = false,
+    /// The pointer's ungrab Enter came: over by then without a drop
+    /// (0: none).
+    ungrab_deadline: i64 = 0,
+};
+
+/// What a drop is read as: the type asked, Latin-1 to widen, the kind
+/// the app gets (`event.dropKind`'s).
+const Taken = struct { atom: u32, latin1: bool, kind: []const u8 };
+
+/// A drop read and not yet taken by the app (`dropData`).
+const Drop = struct { kind: []const u8, data: []u8, to: *Window };
+
+/// The app's drag out (`startDrag`).
+const DndOut = struct {
+    /// The window it started from (null: none going), what it allows,
+    /// the button held.
+    from: ?*Window = null,
+    actions: Event.DragActions = .{},
+    button: u32 = 0,
+    /// The pointer on the root, its time and the modifiers held; where
+    /// the target was last found (its Positions' point).
+    root: [2]i32 = .{ 0, 0 },
+    found_root: [2]i32 = .{ 0, 0 },
+    time: u32 = 0,
+    mods: Mods = .{},
+    /// The look for the window under the pointer, one at a time; the
+    /// pointer moved since it began.
+    walk: Walk = .{},
+    walk_owed: bool = false,
+    /// What it's over, its Enter (or `drag_enter`) sent.
+    target: Target = .none,
+    entered: bool = false,
+    /// An XdndPosition waiting for its XdndStatus (until `deadline`), and
+    /// one owed after it; what the last Status said.
+    status_owed: bool = false,
+    position_owed: bool = false,
+    deadline: i64 = 0,
+    accepted: bool = false,
+    action: u32 = 0,
+    /// The kind one of the app's windows takes it as (`acceptDrag`).
+    own_kind: ?[]const u8 = null,
+    /// The button let go; XdndDrop sent (XdndFinished waited for until
+    /// `deadline`).
+    released: bool = false,
+    dropped: bool = false,
+    /// The keyboard grabbed for it (Escape, wherever the focus is), its
+    /// GrabKeyboard's answer on its way.
+    keyboard: bool = false,
+    keyboard_seq: u64 = 0,
+};
+
+const Target = union(enum) {
+    none,
+    /// One of the app's windows, at a point in it.
+    ours: struct { w: *Window, at: Event.Point },
+    /// Another client's aware window (`xid`), its messages to `dest`
+    /// (its proxy, else itself), at `version`.
+    peer: struct { xid: u32, dest: u32, version: u32 },
+};
+
+/// One step of the look for a drag out's target: `window` asked where
+/// the pointer is in it and its child there, its XdndAware and XdndProxy
+/// (`seqs`, `left` of them on their way); `proxy_for`: `window` is that
+/// window's proxy, its own XdndAware kept.
+const Walk = struct {
+    window: u32 = 0,
+    depth: u8 = 0,
+    root: [2]i32 = .{ 0, 0 },
+    seqs: [3]u64 = @splat(0),
+    left: u8 = 0,
+    ours: ?*Window = null,
+    child: u32 = 0,
+    at: [2]i16 = .{ 0, 0 },
+    aware: ?u32 = null,
+    proxy: ?u32 = null,
+    proxy_for: u32 = 0,
+    own_aware: ?u32 = null,
+    failed: bool = false,
+    /// The root's XdndProxy (a desktop's), the target when nothing aware
+    /// is under the pointer (0: none, or tried).
+    root_proxy: u32 = 0,
+};
+
+/// Tells the client dragging over the window whether its drop would be
+/// taken, and as what kind (`text/uri-list`, `text/plain`, `image/png`,
+/// `image/jpeg`; null: not here): a fresh XdndStatus when it changes.
+/// Only the window the drag is over says.
+pub fn acceptDrag(self: *Window, kind: ?[]const u8) Error!void {
+    if (self.orphaned) return;
+    const top = self.firstWindow();
+    const out = &top.dnd_out;
+    if (out.from != null and out.target == .ours and out.target.ours.w == self) {
+        // Kept across frames: the kind's own name, not the caller's slice.
+        const k = event.dropKind(kind orelse "");
+        out.own_kind = if (k.len == 0) null else k;
+        top.dndShowCursor();
+        const owed = out.status_owed;
+        out.status_owed = false;
+        if (owed and out.released) try top.dndDecide();
+        return;
+    }
+    const in = &top.dnd_in;
+    if (in.on != self or in.source == 0 or in.dropped) return;
+    const taken = if (kind) |k| in.kinds.typeFor(k) else null;
+    const was: u32 = if (in.accepted) |a| a.atom else 0;
+    const now: u32 = if (taken) |t| t.atom else 0;
+    if (was == now) return;
+    in.accepted = if (taken) |t| .{ .atom = t.atom, .latin1 = t.latin1, .kind = t.kind } else null;
+    if (in.placed) try owedOk(top.dndStatusTo(in.source, in.xid, in.entered and in.accepted != null));
+}
+
+/// The oldest drop on the window by another client (or another of the
+/// app's windows) the app hasn't taken (`takeDrop`), once its `drop`
+/// event came.
+pub fn dropData(self: *Window) ?event.Dropped {
+    if (self.orphaned) return null;
+    const top = self.firstWindow();
+    for (top.drops[0..top.drops_len]) |d| if (d.to == self) return .{ .kind = d.kind, .data = d.data };
+    return null;
+}
+
+/// Forgets the oldest drop on the window: the app has it.
+pub fn takeDrop(self: *Window) void {
+    if (self.orphaned) return;
+    const top = self.firstWindow();
+    for (top.drops[0..top.drops_len], 0..) |d, i| if (d.to == self) return top.dropDrop(i);
+}
+
+/// Hands a drag to other clients (XDND), from the button press held:
+/// `items` its formats, `actions` what they may do with it. How it
+/// ends comes as a `drag_end` event; brought back over the app's windows
+/// it comes as a drag there. False, nothing sent, with no button held.
+pub fn startDrag(self: *Window, items: []const formats.Item, actions: Event.DragActions, icon: ?Bitmap) (Error || formats.Error)!bool {
+    // ponytail: no drag icon (an ARGB override-redirect window of type
+    // _NET_WM_WINDOW_TYPE_DND, its input shaped away); the cursor shows
+    // the drag. Add it with SHAPE when an app needs the picture.
+    _ = icon;
+    if (self.orphaned or self.gone or self.retired) return false;
+    const top = self.firstWindow();
+    const press = self.press orelse {
+        log.info("drag and drop: a drag out needs a button held (the X server's implicit grab)", .{});
+        return false;
+    };
+    if (top.dnd_out.from != null) top.dndCancel();
+    var cx = top.selCtx();
+    cx.time = press.time;
+    if (!(top.dnd.copy(cx, items) catch |e| switch (e) {
+        error.Stalled => false,
+        else => |x| return x,
+    })) return false;
+    top.dnd_out = .{ .from = self, .actions = actions, .button = press.button, .time = press.time, .root = .{ @intFromFloat(top.pointer_root[0]), @intFromFloat(top.pointer_root[1]) } };
+    self.leave();
+    self.setDndCursor(.no_drop);
+    try owedOk(top.dndGrabKeyboard(self, press.time));
+    try owedOk(top.dndLook());
+    return true;
+}
+
+/// The keyboard grabbed for a drag out from `from` at `time` (owner
+/// events: the app's windows hear their keys as ever), so Escape cancels
+/// it wherever the focus is (GTK, Qt); not while a menu's grab holds it.
+fn dndGrabKeyboard(top: *Window, from: *Window, time: u32) Error!void {
+    var it = top.everyWindow();
+    while (it.next()) |x| if (x.grab_keyboard != .none) return;
+    var buf: [16]u8 = undefined;
+    top.dnd_out.keyboard_seq = try top.conn.send(grabKeyboard(&buf, from.window, time), &.{});
+    top.dnd_out.keyboard = true;
+}
+
+/// Cancels the drag out, if one is going (Escape): no `drag_end` comes.
+pub fn cancelDrag(self: *Window) void {
+    if (self.orphaned) return;
+    const top = self.firstWindow();
+    if (top.dnd_out.from != null) top.dndCancel();
+}
+
+/// A drop kept for the app, the oldest going when they're full.
+fn keepDrop(top: *Window, to: *Window, kind: []const u8, data: []u8) void {
+    if (top.drops_len == top.drops.len) top.dropDrop(0);
+    top.drops[top.drops_len] = .{ .kind = kind, .data = data, .to = to };
+    top.drops_len += 1;
+}
+
+fn dropDrop(top: *Window, i: usize) void {
+    top.gpa.free(top.drops[i].data);
+    std.mem.copyForwards(Drop, top.drops[i .. top.drops_len - 1], top.drops[i + 1 .. top.drops_len]);
+    top.drops_len -= 1;
+}
+
+/// Sends an XDND message to `dest` (its window field `window`). The
+/// out buffer's limit is passed by a message's size at most: a peer
+/// waits for each (a Status, a Finished), and each answers one of its
+/// own or the user's moves, so they never pile up.
+fn dndSend(top: *Window, dest: u32, window: u32, @"type": u32, data: [5]u32) Error!void {
+    var buf: [44]u8 = undefined;
+    const limit = top.conn.out_limit;
+    top.conn.out_limit = @max(limit, top.conn.queued() + buf.len);
+    defer top.conn.out_limit = limit;
+    _ = try top.conn.send(xdnd.message(&buf, dest, window, @"type", data), &.{});
+}
+
+/// XdndStatus to `source` from our window `xid`: taken (as a copy) or
+/// not; positions wanted all the time (no rectangle).
+fn dndStatusTo(top: *Window, source: u32, xid: u32, accept: bool) Error!void {
+    try top.dndSend(source, source, top.atoms.xdnd_status, .{ xid, @as(u32, 2) | @intFromBool(accept), 0, 0, if (accept) top.atoms.xdnd_action_copy else 0 });
+}
+
+fn dndFinishedTo(top: *Window, source: u32, xid: u32, accept: bool) Error!void {
+    try top.dndSend(source, source, top.atoms.xdnd_finished, .{ xid, @intFromBool(accept), if (accept) top.atoms.xdnd_action_copy else 0, 0, 0 });
+}
+
+/// An XDND message (the first window's).
+fn dndMessage(top: *Window, m: xdnd.Message) Error!void {
+    switch (m) {
+        .enter => |e| try top.dndEnter(e),
+        .position => |pos| try top.dndPosition(pos),
+        .leave => |l| {
+            const in = &top.dnd_in;
+            if (l.source != 0 and l.source == in.source and l.target == in.xid and !in.dropped) top.dndInEnd();
+        },
+        .drop => |d| try top.dndDrop(d),
+        .status => |s| try top.dndStatus(s),
+        .finished => |f| {
+            const out = &top.dnd_out;
+            if (out.from == null or !out.dropped or f.to != top.window) return;
+            const peer = if (out.target == .peer) out.target.peer else return;
+            if (f.target != peer.xid and f.target != peer.dest) return;
+            top.dndEnd(xdnd.ending(peer.version, f, out.action, out.actions, &top.atoms));
+        },
+    }
+}
+
+/// XdndEnter: a drag from `e.source` over one of our windows (a version
+/// before 3 not followed; while a drop is read, another drag isn't).
+fn dndEnter(top: *Window, e: xdnd.Enter) Error!void {
+    const t = top.ownerOf(e.target, false) orelse return;
+    if (e.source == 0 or e.source == top.window) return;
+    if (e.version < xdnd.min_version) {
+        if (!top.dnd_logged) log.info("drag and drop: a drag of XDND version {d} not followed (3 or later)", .{e.version});
+        top.dnd_logged = true;
+        return;
+    }
+    if (top.dnd_in.dropped) return;
+    if (top.dnd_in.source != 0) top.dndInEnd();
+    top.dnd_in = .{ .source = e.source, .version = @min(e.version, xdnd.version), .xid = e.target, .on = t, .kinds = .of(&e.types, &top.atoms) };
+    if (!e.more) return;
+    var buf: [24]u8 = undefined;
+    top.dnd_in.types_seq = top.conn.send(wire.getProperty(&buf, e.source, top.atoms.xdnd_type_list, p.atom, xdnd.max_types), &.{}) catch |x| switch (x) {
+        // Its list unread: its first three types stand.
+        error.Stalled, error.OutOfMemory => 0,
+        else => |y| return y,
+    };
+}
+
+/// XdndPosition: where the drag is (its place in the window asked, one
+/// at a time, the latest kept); one from a drag we don't follow refused.
+fn dndPosition(top: *Window, pos: xdnd.Position) Error!void {
+    if (pos.source == 0) return;
+    _ = top.ownerOf(pos.target, false) orelse return;
+    const in = &top.dnd_in;
+    if (pos.source != in.source or pos.target != in.xid or in.dropped) {
+        if (top.conn.fits(44)) try owedOk(top.dndStatusTo(pos.source, pos.target, false));
+        return;
+    }
+    in.root = .{ pos.x, pos.y };
+    in.ungrab_deadline = 0; // the source is at it still
+    if (in.translate_seq != 0) {
+        in.translate_owed = true;
+        return;
+    }
+    try owedOk(top.dndTranslate());
+}
+
+fn dndTranslate(top: *Window) Error!void {
+    const in = &top.dnd_in;
+    in.translate_owed = true;
+    var buf: [16]u8 = undefined;
+    in.translate_seq = try top.conn.send(xdnd.translate(&buf, top.root, in.xid, in.root[0], in.root[1]), &.{});
+    in.translate_owed = false;
+}
+
+/// The drag's place in its window, or its types, came: its `drag_enter`
+/// once both are in (only when it offers something zui takes), a motion
+/// after; the Status it's owed.
+fn dndInPlaced(top: *Window) Error!void {
+    const in = &top.dnd_in;
+    // Its types (asked first) are in by its place's answer.
+    if (!in.placed) return;
+    const on = in.on orelse return;
+    if (!in.entered and in.kinds.any()) {
+        in.entered = true;
+        on.push(.{ .drag_enter = in.kinds.enter(in.at.x, in.at.y) });
+    } else if (in.entered) on.push(.{ .drag_motion = in.at });
+    try owedOk(top.dndStatusTo(in.source, in.xid, in.entered and in.accepted != null));
+}
+
+/// The drag over us ended (left, cancelled, its drop done): a leave
+/// when the window heard it come.
+fn dndInEnd(top: *Window) void {
+    const in = &top.dnd_in;
+    if (in.entered) if (in.on) |on| on.push(.drag_leave);
+    in.* = .{};
+}
+
+/// XdndDrop: taken, its data read as the type the app took it as at
+/// the drop's time; else refused at once.
+fn dndDrop(top: *Window, d: xdnd.Drop) Error!void {
+    const in = &top.dnd_in;
+    if (d.source == 0 or d.source != in.source or d.target != in.xid or in.dropped) return;
+    const acc = in.accepted orelse return top.dndRefuse();
+    if (!in.entered or in.on == null) return top.dndRefuse();
+    var cx = top.selCtx();
+    cx.time = d.time;
+    if (!try top.dnd.readAs(cx, acc.atom, acc.latin1)) return top.dndRefuse();
+    in.dropped = true;
+}
+
+/// The drop not taken: a leave, XdndFinished saying so.
+fn dndRefuse(top: *Window) Error!void {
+    const source = top.dnd_in.source;
+    const xid = top.dnd_in.xid;
+    top.dndInEnd();
+    try owedOk(top.dndFinishedTo(source, xid, false));
+}
+
+/// A drop's read finished: the drop for the window (its data kept for
+/// `dropData`), XdndFinished.
+fn dndRead(top: *Window) Error!void {
+    const r = top.dnd.takeRead() orelse return;
+    const in = &top.dnd_in;
+    if (!in.dropped) {
+        if (r.ok) top.gpa.free(r.data);
+        return;
+    }
+    const on = in.on orelse {
+        if (r.ok) top.gpa.free(r.data);
+        return top.dndRefuse();
+    };
+    if (!r.ok) return top.dndRefuse();
+    top.keepDrop(on, in.accepted.?.kind, r.data);
+    on.push(.{ .drop = in.at });
+    const source = in.source;
+    const xid = in.xid;
+    in.* = .{};
+    try owedOk(top.dndFinishedTo(source, xid, true));
+}
+
+/// A reply (null: an error) to one of XDND's questions; false when it
+/// isn't one.
+fn dndReply(top: *Window, seq: u64, bytes: ?[]const u8) Error!bool {
+    const in = &top.dnd_in;
+    if (seq != 0 and seq == in.types_seq) {
+        in.types_seq = 0;
+        var list: [xdnd.max_types]u32 = undefined;
+        // An XdndTypeList replaces the Enter's three; none (or another
+        // type) leaves them.
+        if (bytes) |b| if (wire.propertyValue(b)) |v| {
+            if (v.type == p.atom and v.format == 32) in.kinds = .of(xdnd.typeList(v, &list), &top.atoms);
+        } else |_| {};
+        try top.dndInPlaced();
+        return true;
+    }
+    if (seq != 0 and seq == in.translate_seq) {
+        in.translate_seq = 0;
+        const r = if (bytes) |b| xdnd.translated(b) else null;
+        if (r) |at| {
+            in.at = .{ .x = @floatFromInt(at.x), .y = @floatFromInt(at.y) };
+            in.placed = true;
+            try top.dndInPlaced();
+        } else if (in.source != 0) {
+            // Its place unknown (an error, another screen): its Position
+            // still answered, refused.
+            try owedOk(top.dndStatusTo(in.source, in.xid, false));
+        }
+        if (in.translate_owed and in.source != 0) try owedOk(top.dndTranslate());
+        return true;
+    }
+    if (seq != 0 and seq == top.dnd_out.keyboard_seq) {
+        top.dnd_out.keyboard_seq = 0;
+        // Refused (another client's grab): Escape where the focus is.
+        if (bytes == null or bytes.?[1] != 0) top.dnd_out.keyboard = false;
+        return true;
+    }
+    const walk = &top.dnd_out.walk;
+    const i = for (walk.seqs[0..walk.left], 0..) |s, k| {
+        if (s != 0 and s == seq) break k;
+    } else return false;
+    walk.seqs[i] = 0;
+    if (bytes) |b| switch (i) {
+        0 => if (walk.proxy_for != 0) {
+            walk.proxy = if (wire.propertyValue(b)) |v| xdnd.proxyOf(v) else |_| null;
+        } else if (xdnd.translated(b)) |r| {
+            walk.child = r.child;
+            walk.at = .{ r.x, r.y };
+        } else {
+            walk.failed = true;
+        },
+        1 => walk.aware = if (wire.propertyValue(b)) |v| xdnd.awareVersion(v) else |_| null,
+        else => walk.proxy = if (wire.propertyValue(b)) |v| xdnd.proxyOf(v) else |_| null,
+    } else if (i == 0 and walk.proxy_for == 0) walk.failed = true;
+    for (walk.seqs[0..walk.left]) |s| if (s != 0) return true;
+    try owedOk(top.dndStep());
+    return true;
+}
+
+/// Starts looking for the window under the pointer (a drag out's
+/// target), unless a look goes on: one owed after it then.
+fn dndLook(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    // Dropped: the target is decided.
+    if (out.from == null or out.dropped) return;
+    if (out.walk.left != 0) {
+        out.walk_owed = true;
+        return;
+    }
+    out.walk = .{ .window = top.root, .root = out.root };
+    out.walk_owed = true;
+    if (!top.conn.fits(16 + 24)) return;
+    var buf: [16]u8 = undefined;
+    out.walk.seqs[0] = try top.conn.send(xdnd.translate(&buf, top.root, top.root, out.root[0], out.root[1]), &.{});
+    // The root's XdndProxy too (a desktop's): the target over nothing
+    // else.
+    var b24: [24]u8 = undefined;
+    out.walk.seqs[2] = try top.conn.send(wire.getProperty(&b24, top.root, top.atoms.xdnd_proxy, p.window, 1), &.{});
+    out.walk.left = 3;
+    out.walk_owed = false;
+}
+
+/// Asks of window `c` (a step down): where the pointer is in it and its
+/// child there; another client's also its XdndAware and XdndProxy.
+fn dndAsk(top: *Window, c: u32) Error!void {
+    const walk = &top.dnd_out.walk;
+    const ours = top.ownerOf(c, false);
+    const root = walk.root;
+    walk.* = .{ .window = c, .depth = walk.depth + 1, .root = root, .ours = ours, .root_proxy = walk.root_proxy };
+    if (!top.conn.fits(16 + 2 * 24)) {
+        walk.* = .{};
+        top.dnd_out.walk_owed = true;
+        return;
+    }
+    var b16: [16]u8 = undefined;
+    walk.seqs[0] = try top.conn.send(xdnd.translate(&b16, top.root, c, root[0], root[1]), &.{});
+    walk.left = 1;
+    if (ours != null) return;
+    var b24: [24]u8 = undefined;
+    walk.seqs[1] = try top.conn.send(wire.getProperty(&b24, c, top.atoms.xdnd_aware, p.atom, 1), &.{});
+    walk.seqs[2] = try top.conn.send(wire.getProperty(&b24, c, top.atoms.xdnd_proxy, p.window, 1), &.{});
+    walk.left = 3;
+}
+
+/// A step of the look answered: down to the child, to the proxy, or the
+/// target found (XDND § Finding the target: the first aware window from
+/// the top, its XdndProxy if that names itself too).
+fn dndStep(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    const walk = out.walk;
+    out.walk.left = 0;
+    if (out.from == null or out.dropped) return;
+    if (walk.failed) return top.dndFound(.none, walk);
+    if (walk.proxy_for != 0) {
+        // The proxy names itself and is aware: messages to it.
+        if (walk.proxy == walk.window) if (walk.aware) |v| if (v >= xdnd.min_version) {
+            return top.dndFound(.{ .peer = .{ .xid = walk.proxy_for, .dest = walk.window, .version = @min(v, xdnd.version) } }, walk);
+        };
+        if (walk.own_aware) |v| if (v >= xdnd.min_version) {
+            return top.dndFound(.{ .peer = .{ .xid = walk.proxy_for, .dest = walk.proxy_for, .version = @min(v, xdnd.version) } }, walk);
+        };
+        return top.dndDown(walk.child, walk);
+    }
+    if (walk.window == top.root) {
+        var next = walk;
+        next.root_proxy = if (walk.proxy) |px| if (px != top.root) px else 0 else 0;
+        return top.dndDown(walk.child, next);
+    }
+    if (walk.ours) |w| return top.dndFound(.{ .ours = .{ .w = w, .at = .{ .x = @floatFromInt(walk.at[0]), .y = @floatFromInt(walk.at[1]) } } }, walk);
+    if (walk.proxy) |px| if (px != walk.window) return top.dndProxyStep(px, walk.window, walk.aware, walk);
+    if (walk.aware) |v| if (v >= xdnd.min_version) {
+        return top.dndFound(.{ .peer = .{ .xid = walk.window, .dest = walk.window, .version = @min(v, xdnd.version) } }, walk);
+    };
+    return top.dndDown(walk.child, walk);
+}
+
+fn dndDown(top: *Window, child: u32, walk: Walk) Error!void {
+    if (child == 0 or walk.depth >= xdnd.max_depth) {
+        // Nothing aware under the pointer: the root's proxy, as Qt.
+        if (walk.root_proxy != 0) {
+            var last = walk;
+            last.child = 0;
+            last.root_proxy = 0;
+            return top.dndProxyStep(walk.root_proxy, top.root, null, last);
+        }
+        return top.dndFound(.none, walk);
+    }
+    try top.dndAsk(child);
+}
+
+/// Asks of `px`, window `of`'s XdndProxy (its own XdndAware `aware`
+/// kept), its own XdndProxy and XdndAware: whether it names itself.
+fn dndProxyStep(top: *Window, px: u32, of: u32, aware: ?u32, walk: Walk) Error!void {
+    const out = &top.dnd_out;
+    if (!top.conn.fits(2 * 24)) {
+        out.walk_owed = true;
+        return;
+    }
+    var b24: [24]u8 = undefined;
+    out.walk = .{ .window = px, .depth = walk.depth, .root = walk.root, .proxy_for = of, .own_aware = aware, .child = walk.child, .at = walk.at, .root_proxy = walk.root_proxy };
+    out.walk.seqs[0] = try top.conn.send(wire.getProperty(&b24, px, top.atoms.xdnd_proxy, p.window, 1), &.{});
+    out.walk.seqs[1] = try top.conn.send(wire.getProperty(&b24, px, top.atoms.xdnd_aware, p.atom, 1), &.{});
+    out.walk.left = 2;
+}
+
+/// The window under the pointer found: a Leave to the one before, an
+/// Enter to this one, its position.
+fn dndFound(top: *Window, t: Target, walk: Walk) Error!void {
+    const out = &top.dnd_out;
+    if (out.dropped) return;
+    // Its Positions say the point it was found at; the pointer's latest
+    // (`out.root`) is the next look's.
+    out.found_root = walk.root;
+    const same = switch (t) {
+        .none => out.target == .none,
+        .ours => |o| out.target == .ours and out.target.ours.w == o.w,
+        .peer => |pr| out.target == .peer and out.target.peer.xid == pr.xid and out.target.peer.dest == pr.dest,
+    };
+    if (!same) {
+        try top.dndLeaveTarget();
+        out.target = t;
+        try top.dndEnterTarget();
+    } else if (t == .ours) {
+        out.target = t;
+        t.ours.w.push(.{ .drag_motion = t.ours.at });
+    }
+    if (out.target == .peer) try top.dndPositionOut();
+    if (out.walk_owed) {
+        out.walk_owed = false;
+        return top.dndLook();
+    }
+    // The look at the release's point done: the drop.
+    if (out.released) try top.dndDecide();
+}
+
+/// What the drag out offers, as one of our windows hears it.
+fn dndKinds(top: *const Window, x: f32, y: f32) Event.DragEnter {
+    var e: Event.DragEnter = .{ .x = x, .y = y };
+    const items = top.dnd.items orelse return e;
+    for (items.list) |it| {
+        const k = event.dropKind(it.mime);
+        if (std.mem.eql(u8, k, "text/plain")) e.text = true;
+        if (std.mem.eql(u8, k, "text/uri-list")) e.uris = true;
+        if (std.mem.eql(u8, k, "image/png")) e.png = true;
+        if (std.mem.eql(u8, k, "image/jpeg")) e.jpeg = true;
+    }
+    return e;
+}
+
+fn dndEnterTarget(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    out.accepted = false;
+    out.action = 0;
+    out.status_owed = false;
+    out.position_owed = false;
+    out.own_kind = null;
+    switch (out.target) {
+        .none => {},
+        .ours => |o| {
+            o.w.push(.{ .drag_enter = top.dndKinds(o.at.x, o.at.y) });
+            // #949 review: its frame says whether it takes it
+            // (`acceptDrag`): a drop waits for that, or the Status time.
+            out.status_owed = true;
+            out.deadline = Connection.now() + top.dnd_status_ms;
+        },
+        .peer => |pr| {
+            var list: [selection.max_targets]u32 = undefined;
+            const types = top.dnd.targetList(top.selCtx(), &list, false);
+            // Its properties and its Enter go together, never half
+            // (passing the limit by these few bytes, as `dndSend`).
+            const limit = top.conn.out_limit;
+            top.conn.out_limit = @max(limit, top.conn.queued() + 3 * 32 + 4 * list.len + 16 + 44);
+            defer top.conn.out_limit = limit;
+            const more = types.len > 3;
+            if (more) try top.changeProperty(top.atoms.xdnd_type_list, p.atom, 32, std.mem.sliceAsBytes(types));
+            if (out.actions.ask) {
+                const acts = [_]u32{ top.atoms.xdnd_action_copy, top.atoms.xdnd_action_move };
+                try top.changeProperty(top.atoms.xdnd_action_list, p.atom, 32, std.mem.sliceAsBytes(&acts));
+                try top.changeProperty(top.atoms.xdnd_action_description, p.string, 8, "Copy\x00Move\x00");
+            }
+            var first: [3]u32 = @splat(0);
+            for (types[0..@min(3, types.len)], 0..) |x, i| first[i] = x;
+            try top.dndSend(pr.dest, pr.xid, top.atoms.xdnd_enter, .{ top.window, pr.version << 24 | @intFromBool(more), first[0], first[1], first[2] });
+        },
+    }
+    out.entered = out.target != .none;
+    top.dndShowCursor();
+}
+
+fn dndLeaveTarget(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    defer out.entered = false;
+    if (!out.entered) return;
+    switch (out.target) {
+        .none => {},
+        .ours => |o| o.w.push(.drag_leave),
+        .peer => |pr| try top.dndSend(pr.dest, pr.xid, top.atoms.xdnd_leave, .{ top.window, 0, 0, 0, 0 }),
+    }
+}
+
+/// XdndPosition to the target (one waiting for its Status at a time).
+fn dndPositionOut(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    const pr = if (out.target == .peer) out.target.peer else return;
+    if (out.status_owed) {
+        out.position_owed = true;
+        return;
+    }
+    const act = xdnd.actionAtom(xdnd.chooseAction(out.actions, out.mods), &top.atoms);
+    try top.dndSend(pr.dest, pr.xid, top.atoms.xdnd_position, .{ top.window, 0, xdnd.packPoint(out.found_root[0], out.found_root[1]), out.time, act });
+    out.status_owed = true;
+    out.position_owed = false;
+    out.deadline = Connection.now() + top.dnd_status_ms;
+}
+
+/// XdndStatus from the target.
+fn dndStatus(top: *Window, s: xdnd.Status) Error!void {
+    const out = &top.dnd_out;
+    if (out.from == null or s.to != top.window or out.dropped) return;
+    const pr = if (out.target == .peer) out.target.peer else return;
+    if (s.target != pr.xid and s.target != pr.dest) return;
+    out.status_owed = false;
+    // Its action held to what the drag allows (`xdnd.allowedAction`):
+    // none of it, not taken.
+    const act = if (s.accept) xdnd.allowedAction(s.action, out.actions, &top.atoms) else null;
+    out.accepted = act != null;
+    out.action = if (act) |x| xdnd.actionAtom(x, &top.atoms) else 0;
+    top.dndShowCursor();
+    // A Position owed (the release's point) first; the drop after its
+    // Status.
+    if (out.position_owed) try top.dndPositionOut();
+    if (out.released) try top.dndDecide();
+}
+
+/// The cursor over the window the drag came from: what the target says.
+fn dndShowCursor(top: *Window) void {
+    const out = &top.dnd_out;
+    const from = out.from orelse return;
+    const c: Cursor = switch (out.target) {
+        .none => .no_drop,
+        .ours => if (out.own_kind != null) .copy else .no_drop,
+        .peer => if (!out.accepted) .no_drop else if (out.action == top.atoms.xdnd_action_move) .move else .copy,
+    };
+    from.setDndCursor(c);
+}
+
+fn setDndCursor(w: *Window, c: ?Cursor) void {
+    w.dnd_cursor = c;
+    owedOk(w.applyCursor()) catch {};
+}
+
+/// The pointer during a drag out (the window's implicit grab: its
+/// motion and buttons are the drag's, not the app's).
+fn dndPointer(top: *Window, motion_: bool, pressed: bool, detail: u32, root_x: f32, root_y: f32, time: u32, mods: u8) Error!void {
+    const out = &top.dnd_out;
+    // Let go: the release's point and time are the drop's.
+    if (out.released) return;
+    out.root = .{ @intFromFloat(@round(root_x)), @intFromFloat(@round(root_y)) };
+    out.time = time;
+    out.mods = top.keys.modsOf(mods);
+    if (motion_) return top.dndLook();
+    if (pressed or detail != out.button) return;
+    out.released = true;
+    // #949 review: the press it began from let go (`startDrag` reads it).
+    if (out.from) |from| if (from.press) |held| if (held.button == detail) {
+        from.press = null;
+    };
+    // A look on its way or owed, or the pointer moved since the last:
+    // the drop waits for the look at the release's point (`dndFound`).
+    if (out.walk.left != 0) {
+        if (!std.meta.eql(out.walk.root, out.root)) out.walk_owed = true;
+        return;
+    }
+    if (out.walk_owed) return;
+    if (!std.meta.eql(out.root, out.found_root)) return top.dndLook();
+    try top.dndDecide();
+}
+
+/// The button let go: dropped where the target took it, else refused.
+fn dndDecide(top: *Window) Error!void {
+    const out = &top.dnd_out;
+    // Once, and only once the look at the release's point is done
+    // (`dndFound` decides then): a Status of the old target meanwhile
+    // doesn't drop on it.
+    if (out.dropped or out.walk.left != 0 or out.walk_owed) return;
+    if (top.dnd.items == null) return top.dndLost();
+    switch (out.target) {
+        .none => top.dndEnd(.cancelled),
+        .ours => |o| {
+            if (out.status_owed) return; // its frame's answer first, or its time
+            const kind = out.own_kind orelse {
+                o.w.push(.drag_leave);
+                return top.dndEnd(.cancelled);
+            };
+            if (o.w != out.from.?) if (top.dnd.items) |items| if (items.pick(&.{kind})) |it| {
+                const copy = top.gpa.dupe(u8, it.data) catch {
+                    o.w.push(.drag_leave);
+                    return top.dndEnd(.cancelled);
+                };
+                top.keepDrop(o.w, event.dropKind(kind), copy);
+            };
+            o.w.push(.{ .drop = o.at });
+            top.dndEnd(if (out.actions.copy) .copy else .move);
+        },
+        .peer => |pr| {
+            if (out.status_owed) return; // its Status first, or its time
+            if (!out.accepted) {
+                try owedOk(top.dndSend(pr.dest, pr.xid, top.atoms.xdnd_leave, .{ top.window, 0, 0, 0, 0 }));
+                return top.dndEnd(.cancelled);
+            }
+            try owedOk(top.dndSend(pr.dest, pr.xid, top.atoms.xdnd_drop, .{ top.window, 0, out.time, 0, 0 }));
+            out.dropped = true;
+            out.deadline = Connection.now() + top.dnd_finish_ms;
+        },
+    }
+}
+
+/// The drag out ended: its window hears how.
+fn dndEnd(top: *Window, outcome: Event.DragEnd) void {
+    const from = top.dnd_out.from orelse return;
+    from.push(.{ .drag_end = outcome });
+    top.dndLetGo();
+    from.setDndCursor(null);
+}
+
+/// The drag out cancelled (Escape, its window closed): a Leave to the
+/// target, no `drag_end`.
+fn dndCancel(top: *Window) void {
+    owedOk(top.dndLeaveTarget()) catch {};
+    const from = top.dnd_out.from;
+    top.dndLetGo();
+    if (from) |w| w.setDndCursor(null);
+}
+
+/// A drag out over: the keyboard let go, XdndSelection given up and its
+/// copy dropped (no client reads the dragged data after: XDND trusts any
+/// client sending a Finished, so this is as far as zui can hold it).
+fn dndLetGo(top: *Window) void {
+    // Both always go (passing the limit by their few bytes, as `dndSend`):
+    // a keyboard left grabbed is the user's whole desktop.
+    const limit = top.conn.out_limit;
+    top.conn.out_limit = @max(limit, top.conn.queued() + 8 + 16);
+    defer top.conn.out_limit = limit;
+    if (top.dnd_out.keyboard) owedOk(top.releaseGrab(.grab_keyboard)) catch {};
+    top.dnd.disown(top.selCtx()) catch {};
+    top.dnd_out = .{};
+}
+
+/// XdndSelection lost mid-drag (another client took it): nothing left
+/// to give, so the drag out ends, a Leave to its target unless dropped.
+fn dndLost(top: *Window) void {
+    const out = &top.dnd_out;
+    if (out.from == null or top.dnd.items != null) return;
+    log.info("drag and drop: another client took XdndSelection; the drag out is cancelled", .{});
+    if (!out.dropped) owedOk(top.dndLeaveTarget()) catch {};
+    top.dndEnd(.cancelled);
+}
+
+/// A peer's window gone (BadWindow on a message to it, no Status or
+/// Finished to come): a drag out over it is over it no more (cancelled
+/// once let go), a drag from it over the app's window over.
+fn dndGone(top: *Window, xid: u32) void {
+    if (xid == 0) return;
+    const out = &top.dnd_out;
+    if (out.from != null and out.target == .peer and (out.target.peer.dest == xid or out.target.peer.xid == xid)) {
+        out.entered = false;
+        if (out.released) return top.dndEnd(.cancelled);
+        out.target = .none;
+        out.status_owed = false;
+        out.position_owed = false;
+        out.accepted = false;
+        out.action = 0;
+        top.dndShowCursor();
+    }
+    if (top.dnd_in.source == xid and !top.dnd_in.dropped) top.dndInEnd();
+}
+
+/// XDND's deadlines (ms from `now`), for `wait`.
+fn dndTimeout(top: *const Window, now: i64) ?i64 {
+    const out = &top.dnd_out;
+    var due: ?i64 = top.dnd.timeout(now);
+    if (out.from != null and (out.status_owed or out.dropped)) due = @min(due orelse std.math.maxInt(i64), @max(0, out.deadline - now));
+    const in = &top.dnd_in;
+    if (in.ungrab_deadline != 0 and !in.dropped) due = @min(due orelse std.math.maxInt(i64), @max(0, in.ungrab_deadline - now));
+    // A look or a place owed is sent by the next turn: owed for a reply
+    // on its way, or for room (the socket's POLLOUT wakes `wait`).
+    return due;
+}
+
+/// Each turn: the drop's read and its deadline, a drag out's Status or
+/// Finished not come in time, a look or a place owed for room.
+fn tickDnd(top: *Window) Error!void {
+    try top.dnd.tick(top.selCtx());
+    try top.dndRead();
+    top.dndLost();
+    const out = &top.dnd_out;
+    const now = Connection.now();
+    if (out.from != null and now >= out.deadline) {
+        if (out.dropped) {
+            top.dndEnd(.cancelled);
+        } else if (out.status_owed) {
+            out.status_owed = false;
+            out.accepted = false;
+            top.dndShowCursor();
+            if (out.position_owed) try owedOk(top.dndPositionOut());
+            if (out.released) try top.dndDecide();
+        }
+    }
+    const in = &top.dnd_in;
+    if (in.ungrab_deadline != 0 and !in.dropped and now >= in.ungrab_deadline) top.dndInEnd();
+    if (out.walk_owed and out.walk.left == 0) try owedOk(top.dndLook());
+    if (top.dnd_in.translate_owed and top.dnd_in.translate_seq == 0 and top.dnd_in.source != 0) try owedOk(top.dndTranslate());
+}
+
+/// The pointer came into `w` (`mode`: the crossing's): a drag from
+/// another client over it is over, its source holding the pointer while
+/// it drags (a source that died sends no XdndLeave). An ungrab's Enter
+/// gives it `dnd_ungrab_ms`: GTK lets go of the pointer before it sends
+/// its XdndDrop. A grab's (or one while grabbed) says nothing.
+fn dndPointerIn(top: *Window, w: *Window, mode: u8) void {
+    const in = &top.dnd_in;
+    if (in.on != w or in.dropped) return;
+    switch (mode) {
+        notify_normal => top.dndInEnd(),
+        notify_ungrab, xi_passive_ungrab => if (in.ungrab_deadline == 0) {
+            in.ungrab_deadline = Connection.now() + top.dnd_ungrab_ms;
+        },
+        else => {},
+    }
+}
+
+/// A window closing: the drag over it forgotten (a drop being read for
+/// it refused when its read ends), its drops freed, a drag out it began
+/// cancelled, one over it no longer.
+fn dndForget(w: *Window) void {
+    const top = w.firstWindow();
+    if (top.dnd_in.on == w) {
+        if (top.dnd_in.dropped) top.dnd_in.on = null else top.dnd_in = .{};
+    }
+    var i: usize = 0;
+    while (i < top.drops_len) {
+        if (top.drops[i].to == w) top.dropDrop(i) else i += 1;
+    }
+    const out = &top.dnd_out;
+    if (out.from == w) {
+        top.dndCancel();
+    } else if (out.target == .ours and out.target.ours.w == w) {
+        out.target = .none;
+        out.entered = false;
+    }
+    if (out.walk.ours == w) out.walk.ours = null;
 }
 
 /// Arms the wall-clock timer for `at` (ns since 1970), or disarms it.
@@ -2069,18 +3122,19 @@ pub fn setComposeEnv(w: *Window, env: @import("../wayland/compose.zig").Env) voi
 /// Sets the wanted cursor on the window once RENDER's formats are in;
 /// an image the out buffer has no room for now waits for the next call.
 fn applyCursor(w: *Window) Error!void {
-    if (w.cursor_shown == w.cursor or w.gone or w.orphaned or w.retired) return;
+    const want = w.dnd_cursor orelse w.cursor;
+    if (w.cursor_shown == want or w.gone or w.orphaned or w.retired) return;
     // The cursors made are the connection's, the first window's.
     const top = w.firstWindow();
     const r = if (top.render) |*x| x else return;
     if (!r.ready()) return;
-    const slot = top.cursors.getPtr(w.cursor);
+    const slot = top.cursors.getPtr(want);
     if (slot.* == .untried) {
         // A cursor is cosmetic: failing to load one keeps the window
         // manager's, it never stops the window.
         const env = top.cursor_env orelse return;
-        var loaded = (xcursor.load(w.gpa, env, w.cursor, xcursor.size(env)) catch null) orelse {
-            log.info("no themed cursor for {t}: the window manager's stays", .{w.cursor});
+        var loaded = (xcursor.load(w.gpa, env, want, xcursor.size(env)) catch null) orelse {
+            log.info("no themed cursor for {t}: the window manager's stays", .{want});
             slot.* = .missing;
             return w.defineCursor(0);
         };
@@ -2094,7 +3148,7 @@ fn applyCursor(w: *Window) Error!void {
 /// ChangeWindowAttributes' cursor: `xid`, or 0 for the parent's.
 fn defineCursor(w: *Window, xid: u32) Error!void {
     try w.cursorOn(w.window, xid);
-    w.cursor_shown = w.cursor;
+    w.cursor_shown = w.dnd_cursor orelse w.cursor;
     w.cursor_xid = xid;
     // Popups show the window's cursor (those the out buffer can't take
     // now at the next sync).
@@ -2472,7 +3526,9 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     if (self.orphaned) return false;
     const w = self.firstWindow();
     const timer = 2 + max_watched;
-    const app = timer + 1;
+    // #937: the D-Bus input method's bus.
+    const ime = timer + 1;
+    const app = timer + 2;
     var all: [app + max_app_fds]linux.pollfd = undefined;
     const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
     @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
@@ -2480,6 +3536,8 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..timer], w.watch_fds) |*f, fd| f.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     fds[timer] = .{ .fd = w.wall.fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[ime] = .{ .fd = -1, .events = linux.POLL.IN, .revents = 0 };
+    if (w.dbus_im) |*im| fds[ime] = .{ .fd = im.fd(), .events = if (im.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, .revents = 0 };
     var timeout: i32 = timeout_ms orelse -1;
     const t = Connection.now();
     // Each window's next frame, a completion owed and its input method.
@@ -2493,7 +3551,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
         if (due > t) timeout = soonest(timeout, due - t);
         if (x.xim.timeout(t)) |ms| timeout = soonest(timeout, ms);
     }
-    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t), w.primary.timeout(t) }) |due_ms| if (due_ms) |ms| {
+    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t), w.primary.timeout(t), w.dndTimeout(t), if (w.dbus_im) |*im| im.timeout(t) else null }) |due_ms| if (due_ms) |ms| {
         timeout = soonest(timeout, ms);
     };
     // Messages read last turn and not handled yet: no waiting.
@@ -2534,6 +3592,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     }
     try owedOk(w.withdraw());
     try owedOk(w.sendStartup());
+    try owedOk(w.selectPointers());
     // #939: a place and questions put off for room; so too a user time
     // (#940 review: the server may send nothing to dispatch).
     it = w.each();
@@ -2553,9 +3612,21 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     // Held keys repeat into the window with the keyboard.
     const repeated = w.keys.tick(&(w.focus_on orelse w).events, Connection.now());
     const pasted = try w.tickSelections();
+    try w.tickDnd();
     var typed = false;
     it = w.each();
     while (it.next()) |x| typed = try x.xim.tick(x.imCtx()) or typed;
+    // #937: what the D-Bus input method sent (to the window it's for)
+    // and its deadlines; never ready: XIM instead.
+    if (w.dbus_im) |*im| {
+        typed = try im.poll(w.dbusCtx()) or typed;
+        typed = try im.tick(w.dbusCtx()) or typed;
+        if (im.failed()) {
+            im.deinit();
+            w.dbus_im = null;
+            try w.ximFromEnv();
+        }
+    }
     w.imRepeat();
     return readable or woken or repeated or pasted or typed;
 }
@@ -2664,7 +3735,8 @@ fn handleReply(w: *Window, seq: u64, bytes: []const u8) Error!void {
     if (w.answeredBy(seq)) |a| return a[0].take(a[1], bytes);
     if (w.wasDropped(seq)) return;
     if (w.names.reply(seq, bytes)) return;
-    if (!try w.clipboard.reply(w.selCtx(), seq, bytes)) _ = try w.primary.reply(w.selCtx(), seq, bytes);
+    if (try w.dndReply(seq, bytes)) return;
+    if (!try w.clipboard.reply(w.selCtx(), seq, bytes) and !try w.primary.reply(w.selCtx(), seq, bytes)) _ = try w.dnd.reply(w.selCtx(), seq, bytes);
 }
 
 /// The window whose question `seq` answers (a retired first's too), and
@@ -2786,6 +3858,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (t.popupByXid(xid)) |pp| {
                 // Another client destroyed a popup: done, its XID not ours.
                 t.leftDestroyed(xid);
+                t.fingersGone(xid);
                 pp.destroyed = true;
                 try t.endPopup(pp);
             } else if (!t.gone) {
@@ -2811,6 +3884,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         33, 33 | 0x80 => { // ClientMessage
             var it = w.each();
             while (it.next()) |x| if (try x.xim.clientMessage(x.imCtx(), b)) return;
+            if (xdnd.parse(b, &w.atoms)) |m| return w.dndMessage(m);
             const t = w.ownerOf(card32(b, 4), false) orelse return;
             if (b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) {
                 const what = card32(b, 12);
@@ -2821,14 +3895,14 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         28 => try w.propertyNotify(b), // PropertyNotify
         // Selections (ICCCM § 2): requests and clears only from the
         // server; a SelectionNotify is the owner's SendEvent.
-        29 => if (!w.clipboard.clear(w.selCtx(), b)) {
-            _ = w.primary.clear(w.selCtx(), b);
+        29 => if (!w.clipboard.clear(w.selCtx(), b) and !w.primary.clear(w.selCtx(), b)) {
+            _ = w.dnd.clear(w.selCtx(), b);
         },
-        30 => if (!try w.clipboard.request(w.selCtx(), b)) {
-            _ = try w.primary.request(w.selCtx(), b);
+        30 => if (!try w.clipboard.request(w.selCtx(), b) and !try w.primary.request(w.selCtx(), b)) {
+            _ = try w.dnd.request(w.selCtx(), b);
         },
-        31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b)) {
-            _ = try w.primary.notify(w.selCtx(), b);
+        31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b) and !try w.primary.notify(w.selCtx(), b)) {
+            _ = try w.dnd.notify(w.selCtx(), b);
         },
         // KeyPress, KeyRelease: through the window's input method when it
         // takes them.
@@ -2841,7 +3915,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
                 t.user_time = w.input_time;
                 t.user_time_owed = true;
             }
-            if (!try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
+            if (!try t.dbusKey(b) and !try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
             try w.retryGrabs(card32(b, 4));
         },
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
@@ -2888,7 +3962,7 @@ fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
     const atom = card32(b, 8);
     // A paste's chunks on our property, a requestor's deletes on its own.
     const cx = w.selCtx();
-    if (try w.clipboard.propertyChanged(cx, window, atom, b[16]) or try w.primary.propertyChanged(cx, window, atom, b[16])) return;
+    if (try w.clipboard.propertyChanged(cx, window, atom, b[16]) or try w.primary.propertyChanged(cx, window, atom, b[16]) or try w.dnd.propertyChanged(cx, window, atom, b[16])) return;
     // The input methods' properties; the root's list of servers is
     // every one's.
     var claimed = false;
@@ -2911,11 +3985,16 @@ const notify_inferior = 2;
 const notify_pointer = 5;
 /// The X error for a window that isn't there.
 const bad_window = 3;
+const bad_value = 2;
+const bad_access = 10;
 /// A crossing or focus change's mode: not of a grab, and a focus change
 /// while the keyboard is grabbed.
 const notify_normal = 0;
 const notify_ungrab = 2;
 const notify_while_grabbed = 3;
+/// XI2's crossing of a passive grab let go (XI2proto.h's
+/// XINotifyPassiveUngrab).
+const xi_passive_ungrab = 5;
 
 /// A key from the server for this window: the modifiers and group its
 /// state says, then the key through the keymap (the first window's). A
@@ -2947,6 +4026,7 @@ fn focus(w: *Window, in: bool) Error!void {
     w.activated = in;
     // Keys the input method holds come before the leave.
     if (!in) try w.xim.want(w.imCtx(), w.xim.area, false);
+    if (!in) try w.dbusWant();
     w.pushSize();
     if (in) {
         top.keys.enter(&w.events);
@@ -2957,6 +4037,9 @@ fn focus(w: *Window, in: bool) Error!void {
         if (top.focus_on == w) top.focus_on = null;
     }
     if (in) try w.xim.want(w.imCtx(), w.xim.area, true);
+    // #937: its place on the root asked again (it may have moved).
+    if (in and w.wantsOrigin() and !w.asking(.origin)) try w.askPlace();
+    if (in) try w.dbusWant();
     w.imRepeat();
 }
 
@@ -2992,6 +4075,13 @@ fn grabTakes(w: *Window, is_button: bool, pressed: bool, detail: u32) Error!bool
 /// A button, motion or crossing without XI2 (core events: X protocol
 /// § Events, ButtonPress).
 fn corePointer(w: *Window, b: *const [32]u8, off: [2]f32) Error!void {
+    const top = w.firstWindow();
+    if (b[0] >= 4 and b[0] <= 6) {
+        const rx: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 20))));
+        const ry: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 22))));
+        top.pointer_root = .{ rx, ry };
+        if (top.dnd_out.from != null) return top.dndPointer(b[0] == 6, b[0] == 4, b[1], rx, ry, card32(b, 4), @truncate(card16(b, 28)));
+    }
     if (b[0] >= 4 and b[0] <= 6 and try w.grabTakes(true, b[0] == 4, b[1])) return;
     const x = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 24))))) + off[0];
     const y = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 26))))) + off[1];
@@ -2999,7 +4089,10 @@ fn corePointer(w: *Window, b: *const [32]u8, off: [2]f32) Error!void {
     switch (b[0]) {
         4, 5 => w.button(b[1], b[0] == 4, .{ .x = x, .y = y, .root_x = @floatFromInt(@as(i16, @bitCast(card16(b, 20)))), .root_y = @floatFromInt(@as(i16, @bitCast(card16(b, 22)))), .button = b[1], .time = card32(b, 4), .device = null }, mods),
         6 => w.motion(x, y),
-        7 => if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.crossIn(card32(b, 12), x, y),
+        7 => {
+            top.dndPointerIn(w, b[30]);
+            if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.crossIn(card32(b, 12), x, y);
+        },
         else => if (b[1] != notify_inferior and b[30] == notify_normal) {
             w.leftSurface(card32(b, 12));
         },
@@ -3012,18 +4105,25 @@ fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../k
     switch (xinput.press(detail)) {
         .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
         .button => |which| {
-            if (pressed) {
-                w.firstWindow().input_time = at.time;
-                w.user_time = at.time;
-                w.user_time_owed = true;
-                w.press = at;
-                w.ungrab_enter = false;
-            } else if (w.press) |held| if (held.button == detail) {
-                w.press = null;
-            };
+            w.notePress(at, pressed);
             w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = at.x, .y = at.y, .time = at.time, .mods = mods } });
         },
     }
+}
+
+/// A button (or a pen's tip, #930) pressed or released: the latest
+/// input's time, the window's user time, the press held for a move or
+/// the window menu.
+fn notePress(w: *Window, at: Press, pressed: bool) void {
+    if (pressed) {
+        w.firstWindow().input_time = at.time;
+        w.user_time = at.time;
+        w.user_time_owed = true;
+        w.press = at;
+        w.ungrab_enter = false;
+    } else if (w.press) |held| if (held.button == at.button) {
+        w.press = null;
+    };
 }
 
 fn motion(w: *Window, x: f32, y: f32) void {
@@ -3042,15 +4142,171 @@ fn takeUngrabEnter(w: *Window, ungrab_enter: bool) bool {
 
 fn enter(w: *Window, x: f32, y: f32) void {
     w.outside = false;
+    w.pen = null;
     w.firstWindow().scroller.reset();
     w.pointer_at = .{ .x = x, .y = y };
     w.push(.{ .pointer_enter = .{ .x = x, .y = y } });
 }
 
+/// The pointer left; a pen near (#930) leaves (`Ui` follows it with the
+/// pointer's leave).
 fn leave(w: *Window) void {
     w.outside = true;
     w.pointer_at = null;
-    w.push(.pointer_leave);
+    if (w.pen) |pn| {
+        w.pen = null;
+        w.push(.{ .pen = .{ .tool = pn.tool, .phase = .leave, .x = pn.x, .y = pn.y, .pressure = pn.values.pressure, .tilt_x = pn.values.tilt_x, .tilt_y = pn.values.tilt_y } });
+    } else w.push(.pointer_leave);
+}
+
+/// #930: a tablet tool's button or motion `d` (in the window's pixels)
+/// as `pen` events (`Ui` follows each with the pointer event it means):
+/// the first from a tool since the pointer came in, or after another
+/// tool, enters (another tool there leaves first); its tip (button 1)
+/// is `down`/`up`, its stylus buttons (3, 2) BTN_STYLUS and
+/// BTN_STYLUS2; others nothing.
+fn penEvent(w: *Window, d: *const xinput.Pointer, pen: *const xinput.Pen, mods: @import("../key.zig").Mods) void {
+    const near = if (w.pen) |pn| pn.source == d.sourceid else false;
+    if (!near) {
+        if (w.pen != null) w.leave();
+        w.outside = false;
+        w.pen = .{ .source = d.sourceid, .tool = if (pen.eraser) .eraser else .pen };
+    }
+    const pn = &w.pen.?;
+    pn.values = xinput.penValues(pen, d, pn.values);
+    pn.x = d.x;
+    pn.y = d.y;
+    w.pointer_at = .{ .x = d.x, .y = d.y };
+    var step: Event.Pen = .{ .tool = pn.tool, .phase = .motion, .x = d.x, .y = d.y, .pressure = pn.values.pressure, .tilt_x = pn.values.tilt_x, .tilt_y = pn.values.tilt_y, .down = pn.down, .time = d.time, .mods = mods };
+    if (!near) {
+        step.phase = .enter;
+        w.push(.{ .pen = step });
+    }
+    if (d.evtype == xinput.ev.motion) {
+        if (near) w.push(.{ .pen = step });
+        return;
+    }
+    const pressed = d.evtype == xinput.ev.button_press;
+    switch (d.detail) {
+        1 => {
+            w.notePress(.{ .x = d.x, .y = d.y, .root_x = d.root_x, .root_y = d.root_y, .button = 1, .time = d.time, .device = d.deviceid }, pressed);
+            pn.down = pressed;
+            step.down = pressed;
+            step.phase = if (pressed) .down else .up;
+        },
+        2, 3 => {
+            step.phase = .button;
+            step.button = if (d.detail == 3) 0x14b else 0x14c;
+            step.pressed = pressed;
+        },
+        else => return,
+    }
+    w.push(.{ .pen = step });
+}
+
+/// #930: every finger down cancelled (a menu grabs), and the gesture
+/// going on.
+fn cancelTouches(w: *Window) void {
+    for (&w.touches) |*slot| if (slot.*) |t| {
+        t.on.push(.{ .touch = .{ .id = @bitCast(t.id), .phase = .cancel, .x = t.x, .y = t.y } });
+        slot.* = null;
+    };
+    if (w.gesture_on) |to| to.push(.{ .gesture = .{ .kind = w.gesture_kind, .phase = .cancel, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+    w.gesture_on = null;
+}
+
+/// #930 review: surface `xid` (a popup) destroyed: the fingers that
+/// began on it cancelled (the server sends them no more).
+fn fingersGone(w: *Window, xid: u32) void {
+    const top = w.firstWindow();
+    for (&top.touches) |*slot| if (slot.*) |t| if (t.surface == xid) {
+        t.on.push(.{ .touch = .{ .id = @bitCast(t.id), .phase = .cancel, .x = t.x, .y = t.y } });
+        slot.* = null;
+    };
+}
+
+/// #930 review: whether a menu's pointer grab is held (granted): only
+/// then do touches come emulated, as clicks. Asked, refused or given
+/// up, they still come as touches.
+fn menuGrabsTouches(w: *Window) bool {
+    const g = w.firstWindow().grabber orelse return false;
+    return g.grab_pointer == .held;
+}
+
+/// #930: a touch (XI 2.2), the first window's: a finger's begin, update
+/// or end in the window it touched, each finger by its touch id and
+/// source. A touchpad's (dependent touch) passed over: the pointer is
+/// its; while a menu's grab is held, too (its taps come emulated, as
+/// clicks); a popup destroyed cancels the fingers on it (`fingersGone`);
+/// past `max_touches` fingers, and updates of fingers not down, too.
+fn touchEvent(w: *Window, b: []const u8) void {
+    var d = xinput.deviceEvent(b) orelse return;
+    if (w.menuGrabsTouches()) return;
+    if (w.devices.find(d.sourceid)) |dev| if (dev.touch == .dependent) return;
+    const t = w.ownerOf(d.event, true) orelse return;
+    const off = t.inputOffset(d.event) orelse return;
+    d.x += off[0];
+    d.y += off[1];
+    const slot = for (&w.touches) |*sl| {
+        if (sl.*) |f| if (f.id == d.detail and f.source == d.sourceid) break sl;
+    } else null;
+    switch (d.evtype) {
+        xinput.ev.touch_begin => {
+            if (slot != null) return; // a begin twice: the first stands
+            const free = for (&w.touches) |*sl| {
+                if (sl.* == null) break sl;
+            } else return;
+            free.* = .{ .id = d.detail, .source = d.sourceid, .on = t, .surface = d.event, .x = d.x, .y = d.y };
+            // A tap's time is the latest input's (copies, popups' grabs).
+            w.input_time = d.time;
+            t.user_time = d.time;
+            t.user_time_owed = true;
+            t.push(.{ .touch = .{ .id = @bitCast(d.detail), .phase = .down, .x = d.x, .y = d.y, .time = d.time } });
+        },
+        else => {
+            const sl = slot orelse return;
+            const f = &sl.*.?;
+            if (f.on != t) return;
+            f.x = d.x;
+            f.y = d.y;
+            const up = d.evtype == xinput.ev.touch_end;
+            t.push(.{ .touch = .{ .id = @bitCast(d.detail), .phase = if (up) .up else .motion, .x = d.x, .y = d.y, .time = d.time } });
+            if (up) sl.* = null;
+        },
+    }
+}
+
+/// #930: a pinch or swipe (XI 2.4), the first window's: its begin to
+/// the window it's over, its updates and end there. Begun while a menu's
+/// grab is held: passed over. A scale that isn't a size keeps the last
+/// (16.16 values are always finite).
+fn gestureEvent(w: *Window, b: []const u8) void {
+    const g = xinput.gestureEvent(b) orelse return;
+    const kind: Event.Gesture.Kind = if (g.pinch()) .pinch else .swipe;
+    const step = g.evtype - @as(u16, if (g.pinch()) xinput.ev.pinch_begin else xinput.ev.swipe_begin);
+    if (step == 0) {
+        if (w.menuGrabsTouches()) return;
+        const t = w.ownerOf(g.event, true) orelse return;
+        if (w.gesture_on) |to| to.push(.{ .gesture = .{ .kind = w.gesture_kind, .phase = .cancel, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+        w.gesture_on = t;
+        w.gesture_kind = kind;
+        w.gesture_fingers = g.fingers;
+        w.gesture_scale = 1;
+        return t.push(.{ .gesture = .{ .kind = kind, .phase = .begin, .fingers = g.fingers } });
+    }
+    const to = w.gesture_on orelse return;
+    if (kind != w.gesture_kind) return;
+    if (step == 2) {
+        w.gesture_on = null;
+        return to.push(.{ .gesture = .{ .kind = kind, .phase = if (g.flags & xinput.gesture_cancelled != 0) .cancel else .end, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+    }
+    var e: Event.Gesture = .{ .kind = kind, .phase = .update, .fingers = w.gesture_fingers, .dx = g.dx, .dy = g.dy };
+    if (kind == .pinch) {
+        if (g.scale > 0) w.gesture_scale = g.scale;
+        e.rotation = g.angle;
+    }
+    e.scale = w.gesture_scale;
+    to.push(.{ .gesture = e });
 }
 
 /// An XI2 event (a GenericEvent of XInputExtension's, from the server):
@@ -3063,14 +4319,27 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
     switch (xinput.evtypeOf(b) orelse return) {
         xinput.ev.button_press, xinput.ev.button_release, xinput.ev.motion => {
             var d = xinput.deviceEvent(b) orelse return;
+            const dev = w.devices.find(d.sourceid);
+            // #930: a touchscreen's emulated pointer: its touches are
+            // heard instead, but while a menu's grab is held (its taps click).
+            if (d.flags & xinput.pointer_emulated != 0 and w.xi_minor >= 2 and !w.menuGrabsTouches()) if (dev) |dv| if (dv.touch == .direct) return;
             const t = w.ownerOf(d.event, true) orelse return;
             const off = t.inputOffset(d.event) orelse return;
             d.x += off[0];
             d.y += off[1];
             w.pointer_device = d.deviceid;
+            w.pointer_root = .{ d.root_x, d.root_y };
+            if (w.dnd_out.from != null) return w.dndPointer(d.evtype == xinput.ev.motion, d.evtype == xinput.ev.button_press, d.detail, d.root_x, d.root_y, d.time, d.mods);
             const taken = try t.grabTakes(d.evtype != xinput.ev.motion, d.evtype == xinput.ev.button_press, d.detail);
             if (d.evtype != xinput.ev.motion) try w.retryGrabs(d.time);
             if (taken) return;
+            if (dev) |dv| if (dv.pen) |*pen| return t.penEvent(&d, pen, w.keys.modsOf(d.mods));
+            // Another device after a pen: the pen left, the pointer
+            // comes in where this one is.
+            if (t.pen != null) {
+                t.leave();
+                t.enter(d.x, d.y);
+            }
             if (d.evtype == xinput.ev.motion) {
                 t.motion(d.x, d.y);
                 // A wheel's emulated valuators: its button scrolled
@@ -3098,6 +4367,7 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             // click-to-focus) isn't the pointer leaving, as Qt takes it.
             const t = w.ownerOf(c.event, true) orelse return;
             const off = t.inputOffset(c.event) orelse return;
+            if (c.evtype == xinput.ev.enter) w.dndPointerIn(t, c.mode);
             if (c.detail == notify_inferior) return;
             if (c.mode != notify_normal and !t.takeUngrabEnter(c.evtype == xinput.ev.enter and c.mode == notify_ungrab)) return;
             // Out of the window into a popup (or back): a motion, once
@@ -3109,6 +4379,8 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             if (b[20] == 2) try w.ask(.devices); // XIDeviceChange: its classes changed
         },
         xinput.ev.hierarchy => try w.ask(.devices),
+        xinput.ev.touch_begin, xinput.ev.touch_update, xinput.ev.touch_end => if (w.xi_minor >= 2) w.touchEvent(b),
+        xinput.ev.pinch_begin...xinput.ev.swipe_end => if (w.xi_minor >= 4) w.gestureEvent(b),
         else => {},
     }
 }
@@ -3143,9 +4415,16 @@ fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
     if (w.answeredBy(seq)) |a| return a[0].take(a[1], null);
     if (w.wasDropped(seq)) return;
     if (w.names.failed(seq)) return;
-    // Both: a requestor gone may have had an answer from each.
+    // #933: a peer gone mid-drag (its window, a property's): quiet.
+    if (try w.dndReply(seq, null)) return;
+    // SendEvent to a window gone: an XDND peer's ends its drag; a
+    // requestor's its answers (the selections'), else quiet.
+    const bad_send = b.len >= 11 and b[1] == bad_window and b[10] == 25;
+    if (bad_send) w.dndGone(std.mem.readInt(u32, b[4..8], .little));
+    // Each: a requestor gone may have had an answer from each.
     const clip = try w.clipboard.failed(w.selCtx(), seq, b);
-    if (try w.primary.failed(w.selCtx(), seq, b) or clip) return;
+    const prim = try w.primary.failed(w.selCtx(), seq, b);
+    if (try w.dnd.failed(w.selCtx(), seq, b) or prim or clip or bad_send) return;
     if (w.render) |*r| if (r.failed(b) or (b[10] == 53 and r.refuse(b))) {
         // Cursors made may not be: the window manager's again.
         it = w.each();
@@ -3167,9 +4446,53 @@ fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
         while (all.next()) |x| try x.shmFailed(b, x == mine);
         return;
     };
+    // #930: touches and gestures refused (a server that won't take
+    // them, or one of their selections another client's): the pointer
+    // alone, on every window and popup.
+    if (w.xi) |x| if (b.len >= 11 and b[10] == x.major and std.mem.readInt(u16, b[8..10], .little) == xinput.op.select_events and (b[1] == bad_value or b[1] == bad_access) and w.xi_minor >= 2) {
+        log.info("the X server refused touch and gesture events (error {d}): the pointer alone", .{b[1]});
+        // #949 review: those going on end first: no more of their events.
+        w.firstWindow().cancelTouches();
+        var all = w.everyWindow();
+        while (all.next()) |o| o.xi_minor = 0;
+        const top = w.firstWindow();
+        top.select_owed = true;
+        return owedOk(top.selectPointers());
+    };
     if (w.logged.isSet(b[1])) return;
     w.logged.set(b[1]);
     log.warn("X error {d} for request {d}.{d}", .{ b[1], b[10], std.mem.readInt(u16, b[8..10], .little) });
+}
+
+/// #930: XISelectEvents of the pointer's events alone on every window
+/// and popup, after the server refused more (`select_owed`, the
+/// first's): all of them or, out of memory, none, owed to the next
+/// `wait`; sent whatever the out buffer holds (a few requests past its
+/// limit: left unsent, a window would hear no pointer).
+fn selectPointers(w: *Window) Error!void {
+    if (!w.select_owed) return;
+    const x = w.xi orelse return;
+    var n: usize = 0;
+    var all = w.everyWindow();
+    while (all.next()) |o| if (!o.gone and o.window != 0) {
+        n += 24;
+        for (o.popups[0..o.popups_len]) |*pp| if (pp.xid != 0 and !pp.destroyed) {
+            n += 24;
+        };
+    };
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = @max(limit, w.conn.queued() + n);
+    defer w.conn.out_limit = limit;
+    try w.conn.reserve(n);
+    w.select_owed = false;
+    var b: [24]u8 = undefined;
+    all = w.everyWindow();
+    while (all.next()) |o| if (!o.gone and o.window != 0) {
+        _ = try w.conn.send(xinput.selectWindow(&b, x.major, o.window, 0), &.{});
+        for (o.popups[0..o.popups_len]) |*pp| if (pp.xid != 0 and !pp.destroyed) {
+            _ = try w.conn.send(xinput.selectWindow(&b, x.major, pp.xid, 0), &.{});
+        };
+    };
 }
 
 /// Every window, a retired first too.
@@ -3279,7 +4602,8 @@ pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
     const wanted = for (asks) |a| {
         if (a.key != 0) break true;
     } else false;
-    if (!wanted and w.popups_len == 0) w.forgetOrigin();
+    // #949 review: not while the D-Bus input method waits for it.
+    if (!wanted and w.popups_len == 0 and !w.wantsOrigin()) w.forgetOrigin();
     for (asks) |a| {
         if (a.key == 0) continue;
         if (w.popupOf(a.key)) |pp| {
@@ -3391,8 +4715,8 @@ fn openPopup(w: *Window, a: WindowFrame.Popup) Error!void {
     try w.changePropertyOn(xid, p.wm_transient_for, p.window, 32, std.mem.asBytes(&w.window));
     if (top.class_len > 0) try w.changePropertyOn(xid, p.wm_class, p.string, 8, top.class[0..top.class_len]);
     if (w.xi) |x| {
-        var b20: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b20, x.major, xid), &.{});
+        var b24: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b24, x.major, xid, w.xi_minor), &.{});
     }
     if (w.cursor_xid != 0) try w.cursorOn(xid, w.cursor_xid);
 }
@@ -3455,7 +4779,8 @@ fn dropPopup(w: *Window, i: usize) Error!bool {
     w.popups_len -= 1;
     w.gpa.free(pp.pixels);
     w.popup_changes +%= 1;
-    if (w.popups_len == 0) w.forgetOrigin();
+    if (w.popups_len == 0 and !w.wantsOrigin()) w.forgetOrigin();
+    w.fingersGone(pp.xid);
     // Ours: the server's UnmapNotify, the crossings, then DestroyNotify.
     if (!pp.destroyed and w.pointer_in == pp.xid) {
         w.leftDestroyed(pp.xid);
@@ -3499,6 +4824,8 @@ fn grabs(w: *Window) Error!void {
             for (g.popups[0..g.popups_len]) |*pp| if (pp.ask.grab) try g.endPopup(pp);
             if (top.grabber == g) return; // its ungrabs didn't fit yet
         };
+        // #930: the fingers down are the menu's no more.
+        if (top.grabber == null) top.cancelTouches();
         top.grabber = w;
         const keyboard = w.grab_keyboard == .none;
         const pointer = w.grab_pointer == .none and (w.xi == null or top.pointer_device != null);
@@ -3606,7 +4933,8 @@ fn compositorChanged(w: *Window, b: *const [32]u8) void {
 /// once the server mapped it with RandR there, for its monitor's scale;
 /// with no room in the out buffer, owed to the next sync or turn.
 fn askPlace(w: *Window) Error!void {
-    const popups = w.popups_len > 0 and !w.native_off;
+    // #937: so too while the D-Bus input method has its caret.
+    const popups = (w.popups_len > 0 and !w.native_off) or w.wantsOrigin();
     const scaled = w.wm_mapped and w.firstWindow().randr_ext != null and w.otherScale();
     // Not asked: not known (asked when a monitor or the setting changes).
     if (!scaled) w.place = null;
@@ -3632,7 +4960,14 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             const at: [2]i32 = .{ std.mem.readInt(i16, b[12..14], .little), std.mem.readInt(i16, b[14..16], .little) };
             if (w.origin == null or !std.mem.eql(i32, &w.origin.?, &at)) w.popup_changes +%= 1;
             w.origin = at;
-        } else try w.endNative("the window is on another screen") else try w.endNative("the X server couldn't say where the window is"),
+            try w.dbusWant();
+        } else {
+            w.origin_failed = true;
+            try w.endNative("the window is on another screen");
+        } else {
+            w.origin_failed = true;
+            try w.endNative("the X server couldn't say where the window is");
+        },
         .grab_pointer, .grab_keyboard => {
             const g = if (a == .grab_pointer) &w.grab_pointer else &w.grab_keyboard;
             const status: u8 = if (bytes) |b| (if (a == .grab_pointer and w.grab_asked_xi) xinput.grabStatus(b) else b[1]) else 255;
@@ -3642,7 +4977,12 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             if (status == 0 and g.* == .none and !w.grabbedElsewhere(a)) try owedOk(w.releaseGrab(a));
             // Asked again meanwhile: the next answer is the grab's.
             if (g.* == .asked and !w.again.contains(a)) {
-                if (status == 0) g.* = .held else {
+                if (status == 0) {
+                    // #949 review: the fingers down since it was asked
+                    // are the menu's no more (their ends dropped now).
+                    if (a == .grab_pointer) w.firstWindow().cancelTouches();
+                    g.* = .held;
+                } else {
                     // Asked again at the next input (`retryGrabs`), a
                     // few times an opening.
                     if (w.grab_tries >= max_grab_retries and !w.grab_logged) log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
@@ -4246,7 +5586,7 @@ test "x11: titles cut on a character; WM_NORMAL_HINTS carry the size asked and t
     var long: [max_title + 1]u8 = @splat('a');
     @memcpy(long[max_title - 1 ..][0..2], "é");
     try w.setTitle(&long);
-    try f.waitCount(18, null, 10);
+    try f.waitCount(18, null, 11); // #933: XdndAware too
     try testing.expectEqual(max_title - 1, findProperty(f, p.wm_name).?.card32(20));
 
     try w.setLimits(.{ .min_width = 200, .min_height = 100 });
@@ -4272,7 +5612,7 @@ test "x11: titles cut on a character; WM_NORMAL_HINTS carry the size asked and t
     try testing.expectEqual(max_pixels, f.nth(12, null, 1).?.card32(12));
     try testing.expectEqual(640, w.width);
     try w.setLimits(.{ .max_width = 900 });
-    try f.waitCount(18, null, 13);
+    try f.waitSeq(w.conn.sent);
     hints = propertyData(f, p.wm_normal_hints, &pb);
     try testing.expectEqual(2 | 8 | 32, std.mem.readInt(u32, hints[0..4], .little));
     try testing.expectEqual([2]u32{ 900, max_pixels }, [2]u32{ std.mem.readInt(u32, hints[28..32], .little), std.mem.readInt(u32, hints[32..36], .little) });
@@ -4530,6 +5870,144 @@ test "x11: openFromEnv reaches the server in its socket dir with the host's cook
     try testing.expectError(error.ConnectionRefused, openFromEnvIn(testing.allocator, &env, "t", "/nonexistent"));
 }
 
+/// An Xauthority entry (test-only).
+const XauthEntry = struct { family: u16, address: []const u8, number: []const u8, data: []const u8 };
+
+/// An Xauthority file of `entries` in `tmp`, its path in `buf`
+/// (test-only).
+fn writeXauth(tmp: *testing.TmpDir, entries: []const XauthEntry, buf: []u8) ![]const u8 {
+    var xa: std.ArrayList(u8) = .empty;
+    defer xa.deinit(testing.allocator);
+    for (entries) |e| {
+        try xa.appendSlice(testing.allocator, &.{ @intCast(e.family >> 8), @truncate(e.family) });
+        for ([_][]const u8{ e.address, e.number, auth.name, e.data }) |part| {
+            try xa.appendSlice(testing.allocator, &.{ @intCast(part.len >> 8), @truncate(part.len) });
+            try xa.appendSlice(testing.allocator, part);
+        }
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "xauth", .data = xa.items });
+    return std.fmt.bufPrint(buf, ".zig-cache/tmp/{s}/xauth", .{tmp.sub_path});
+}
+
+/// This host's name (test-only).
+fn hostName(buf: *linux.utsname) []const u8 {
+    _ = linux.uname(buf);
+    return std.mem.sliceTo(&buf.nodename, 0);
+}
+
+/// Opens a window from `$DISPLAY` = `host`:`f.port - 6000` with the
+/// Xauthority file at `xauth`, settled (test-only).
+fn openTcp(f: *Fake, host: []const u8, xauth: []const u8, gpa: std.mem.Allocator) !Window {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var buf: [80]u8 = undefined;
+    try env.put("DISPLAY", try std.fmt.bufPrint(&buf, "{s}:{d}", .{ host, f.port - Connection.tcp_port }));
+    try env.put("XAUTHORITY", xauth);
+    return openFromEnvIn(gpa, &env, "t", "/nonexistent");
+}
+
+test "x11: a display over TCP (#928): 127.0.0.1's cookie is this host's, no MIT-SHM asked, frames in strips, no fds" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 1 } });
+    defer f.stop();
+    var uts: linux.utsname = undefined;
+    var num: [8]u8 = undefined;
+    const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+    var path_buf: [128]u8 = undefined;
+    // xcb's rule: loopback is this host's FamilyLocal entry, not an
+    // Internet one for 127.0.0.1.
+    const xauth = try writeXauth(&tmp, &.{
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 1 }, .number = n, .data = "internet-loopbak" },
+        .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "0123456789abcdef" },
+    }, &path_buf);
+    var w = try openTcp(f, "127.0.0.1", xauth, testing.allocator);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(Connection.Transport.tcp, w.conn.transport);
+    try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    try testing.expectEqual(null, w.shm);
+    try testing.expectEqual(0, f.count(test_server.shm_major, null));
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(f.count(72, null) > 0);
+    try testing.expectEqual(0, f.fdsReceived());
+}
+
+test "x11: over TCP to 127.0.0.2 the FamilyInternet entry is the cookie, this host's passed over" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 2 } });
+    defer f.stop();
+    var uts: linux.utsname = undefined;
+    var num: [8]u8 = undefined;
+    const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+    var path_buf: [128]u8 = undefined;
+    const xauth = try writeXauth(&tmp, &.{
+        .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "local-decoy-0000" },
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 3 }, .number = n, .data = "another-address0" },
+        .{ .family = auth.family_internet, .address = &.{ 127, 0, 0, 2 }, .number = n, .data = "fedcba9876543210" },
+    }, &path_buf);
+    var w = try openTcp(f, "127.0.0.2", xauth, testing.allocator);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqualStrings("fedcba9876543210", f.cookie());
+}
+
+test "x11: over TCP to [::1], and localhost to ::1 when 127.0.0.1 refuses" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var v6: [16]u8 = @splat(0);
+    v6[15] = 1;
+    var uts: linux.utsname = undefined;
+    var path_buf: [128]u8 = undefined;
+    for ([_][]const u8{ "[::1]", "localhost" }) |host| {
+        const f = try Fake.startTcp(.{}, .{ .ip6 = v6 });
+        defer f.stop();
+        // The same port on 127.0.0.1 bound, not listening: refused.
+        const v4 = try test_server.tcpListener(.{ .ip4 = .{ 127, 0, 0, 1 } }, f.port, false);
+        defer _ = linux.close(v4);
+        var num: [8]u8 = undefined;
+        const n = try std.fmt.bufPrint(&num, "{d}", .{f.port - Connection.tcp_port});
+        const xauth = try writeXauth(&tmp, &.{
+            .{ .family = auth.family_local, .address = hostName(&uts), .number = n, .data = "0123456789abcdef" },
+        }, &path_buf);
+        var w = try openTcp(f, host, xauth, testing.allocator);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try settle(&w);
+        try settle(&w);
+        try testing.expectEqual(Connection.Transport.tcp, w.conn.transport);
+        try testing.expectEqualStrings("0123456789abcdef", f.cookie());
+    }
+}
+
+test "x11: out of memory opening a display over TCP fails cleanly at every allocation" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const xauth = try writeXauth(&tmp, &.{.{ .family = auth.family_wild, .address = "", .number = "", .data = "0123456789abcdef" }}, &path_buf);
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const f = try Fake.startTcp(.{}, .{ .ip4 = .{ 127, 0, 0, 1 } });
+        defer f.stop();
+        var w = openTcp(f, "127.0.0.1", xauth, failing.allocator()) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        w.close();
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
+}
+
 /// A core KeyPress or KeyRelease for `w` (test-only).
 fn keyEvent_(w: *const Window, pressed: bool, keycode: u8, state: u16, time: u32) [32]u8 {
     var b = ev(if (pressed) 2 else 3, &.{ .{ 4, time }, .{ 12, w.window } });
@@ -4590,7 +6068,7 @@ test "x11: open asks XKB, XI2 and RENDER, the keymap and devices after startup, 
     try testing.expect(w.keys.keymap != null);
     try testing.expect(w.detectable);
     try testing.expectEqual(0x31, w.render.?.format);
-    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(7, w.devices.len);
     try testing.expectEqual(400, w.keys.delay);
     try testing.expectEqual(25, w.keys.rate);
 }
@@ -4905,7 +6383,7 @@ test "x11: a new device hierarchy asks the devices again" {
     try settle(&w);
     try f.waitSeq(w.conn.sent);
     try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.query_device));
-    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(7, w.devices.len);
 }
 
 /// A core pointer event (test-only).
@@ -9883,4 +11361,2129 @@ test "x11: #940 review: retired, the first's connection-wide questions owed for 
     _ = try o.wait(10);
     try f.waitSeq(w.conn.sent);
     try testing.expectEqual(before + 1, f.count(test_server.xkb_major, xkb.op.get_map));
+}
+
+/// #930: XI2 events joined, to come in one read (test-only).
+fn joined(out: []u8, parts: []const []const u8) []const u8 {
+    var n: usize = 0;
+    for (parts) |x| {
+        @memcpy(out[n..][0..x.len], x);
+        n += x.len;
+    }
+    return out[0..n];
+}
+
+/// #930: a touch event of the touchscreen (8) for `w` (test-only).
+fn sendTouch(f: *Fake, w: *Window, evtype: u16, id: u32, x: f32, y: f32, time: u32) !void {
+    try sendXi(f, w, .{ .evtype = evtype, .detail = id, .source = 8, .x = x, .y = y, .time = time });
+}
+
+/// #930: the last XISelectEvents on `window`'s mask's first unit and,
+/// past it, its second (0: none).
+fn xiMaskOn(f: *Fake, window: u32) [2]u32 {
+    var reqs: [1024]test_server.Request = undefined;
+    var mask: [2]u32 = .{ 0, 0 };
+    for (f.requests(&reqs)) |r| if (r.opcode == test_server.xi_major and r.data == xinput.op.select_events and r.card32(4) == window) {
+        mask = .{ r.card32(16), if (r.card16(14) == 2) r.card32(20) else 0 };
+    };
+    return mask;
+}
+
+test "#930: touches at XI 2.2: selected with the pointer's events; down, motion, up where they are, the latest input's time; the touchscreen's emulated pointer in the same read, a touchpad's touches passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual(2, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, w.window));
+    var b: [6][512]u8 = undefined;
+    var all: [4096]u8 = undefined;
+    const win = w.window;
+    try sendWait(f, &w, joined(&all, &.{
+        xinput.testPointer(&b[0], test_server.xi_major, .{ .evtype = xinput.ev.touch_begin, .detail = 1, .source = 8, .window = win, .x = 10, .y = 20.5, .time = 5 }),
+        // What the server makes of it for clients without touches.
+        xinput.testPointer(&b[1], test_server.xi_major, .{ .evtype = xinput.ev.motion, .source = 8, .window = win, .x = 10, .y = 20.5, .flags = xinput.pointer_emulated }),
+        xinput.testPointer(&b[2], test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 8, .window = win, .x = 10, .y = 20.5, .flags = xinput.pointer_emulated }),
+        xinput.testPointer(&b[3], test_server.xi_major, .{ .evtype = xinput.ev.touch_update, .detail = 1, .source = 8, .window = win, .x = 12, .y = 22, .time = 6 }),
+        // A touchpad's fingers: its pointer's.
+        xinput.testPointer(&b[4], test_server.xi_major, .{ .evtype = xinput.ev.touch_begin, .detail = 2, .source = 7, .window = win, .x = 1, .y = 1, .time = 6 }),
+        xinput.testPointer(&b[5], test_server.xi_major, .{ .evtype = xinput.ev.touch_end, .detail = 1, .source = 8, .window = win, .x = 13, .y = 23, .time = 7 }),
+    }));
+    // A touch id past i32's: as the server numbers it.
+    try sendTouch(f, &w, xinput.ev.touch_begin, 0xffffffff, 3, 4, 8);
+    try sendTouch(f, &w, xinput.ev.touch_end, 0xffffffff, 3, 4, 9);
+    var evs: [16]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 1, .phase = .down, .x = 10, .y = 20.5, .time = 5 } },
+        .{ .touch = .{ .id = 1, .phase = .motion, .x = 12, .y = 22, .time = 6 } },
+        .{ .touch = .{ .id = 1, .phase = .up, .x = 13, .y = 23, .time = 7 } },
+        .{ .touch = .{ .id = -1, .phase = .down, .x = 3, .y = 4, .time = 8 } },
+        .{ .touch = .{ .id = -1, .phase = .up, .x = 3, .y = 4, .time = 9 } },
+    }, got);
+    try testing.expectEqual(8, w.input_time);
+    try testing.expect(w.user_time_owed or w.user_time == 8);
+    // A mouse's emulated buttons (no touch) still click.
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 6, .flags = xinput.pointer_emulated });
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+}
+
+test "#930: at most max_touches fingers: more dropped with their updates; a finger never down, or down twice, as it was; cut-short touches nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    for (0..max_touches + 1) |i| try sendTouch(f, &w, xinput.ev.touch_begin, @intCast(i), 1, 1, 1);
+    try sendTouch(f, &w, xinput.ev.touch_update, max_touches, 2, 2, 2);
+    try sendTouch(f, &w, xinput.ev.touch_end, max_touches, 2, 2, 2);
+    try sendTouch(f, &w, xinput.ev.touch_update, 99, 2, 2, 2);
+    // A slot free again; a finger still down beginning again: as it was.
+    try sendTouch(f, &w, xinput.ev.touch_end, 9, 1, 1, 3);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 0, 5, 5, 3);
+    var tb: [512]u8 = undefined;
+    const good = xinput.testPointer(&tb, test_server.xi_major, .{ .evtype = xinput.ev.touch_end, .detail = 0, .source = 8, .window = w.window, .x = 4, .y = 4 });
+    for ([_]usize{ 32, 79 }) |n| {
+        var cut: [512]u8 = undefined;
+        @memcpy(cut[0..n], good[0..n]);
+        std.mem.writeInt(u32, cut[4..8], @intCast((n - 32) / 4), .little);
+        try sendWait(f, &w, cut[0 .. 32 + (n - 32) / 4 * 4]);
+    }
+    try sendWait(f, &w, good);
+    var evs: [32]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(max_touches + 2, got.len);
+    for (got[0..max_touches], 0..) |e, i| try testing.expectEqual(Event.Touch{ .id = @intCast(i), .phase = .down, .x = 1, .y = 1, .time = 1 }, e.touch);
+    try testing.expectEqual(Event.Touch{ .id = 9, .phase = .up, .x = 1, .y = 1, .time = 3 }, got[max_touches].touch);
+    try testing.expectEqual(Event.Touch{ .id = 0, .phase = .up, .x = 4, .y = 4 }, got[max_touches + 1].touch);
+}
+
+test "#930: a tooltip's and a second window's touches go to the window touched, at their place there; a window closed forgets its fingers" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    const tip = popupXids(f, &xs)[0];
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, tip));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 3, .source = 8, .window = tip, .x = 1, .y = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 3, .source = 8, .window = tip, .x = 1, .y = 2 });
+    var evs: [8]Event = undefined;
+    // On the root: the window at 100, 50, the tooltip at 400, 100.
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 3, .phase = .down, .x = 301, .y = 52 } },
+        .{ .touch = .{ .id = 3, .phase = .up, .x = 301, .y = 52 } },
+    }, takeAll(&w, &evs));
+    const o = try w.openWindow("Two", 30, 20);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, o.window));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 4, .source = 8, .window = o.window, .x = 7, .y = 8 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try testing.expectEqual(Event.Touch{ .id = 4, .phase = .down, .x = 7, .y = 8 }, takeAll(o, &evs)[0].touch);
+    o.close();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 4, .source = 8, .window = w.window, .x = 7, .y = 8 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    for (w.touches) |t| try testing.expectEqual(null, t);
+}
+
+test "#930: a menu's grab cancels the fingers down and the gesture going on; while it grabs, touches dropped and a touchscreen's emulated taps click" {
+    var opts = with_compositor;
+    opts.xi_minor = 4;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendTouch(f, &w, xinput.ev.touch_begin, 1, 5, 6, 1);
+    try sendTouch(f, &w, xinput.ev.touch_update, 1, 7, 8, 2);
+    var gb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.pinch_begin, .window = w.window }));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 1, .phase = .cancel, .x = 7, .y = 8 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .cancel, .fingers = 2 } },
+    }, takeAll(&w, &evs));
+    try sendTouch(f, &w, xinput.ev.touch_update, 1, 9, 9, 3);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window }));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 8, .x = 9, .y = 9, .flags = xinput.pointer_emulated, .time = 4 });
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expect(got[0].pointer_button.pressed);
+}
+
+test "#930: a touchscreen gone (the devices asked again without it) cancels its fingers" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 5, 1, 2, 1);
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b: [2048]u8 = undefined;
+    const list = xinput.testDevices(&b, 0, .{});
+    try w.take(.devices, list);
+    try testing.expectEqual(0, takeAll(&w, &evs).len); // still there
+    std.mem.writeInt(u16, b[8..10], 4, .little); // the touchscreen and pens not listed
+    try w.take(.devices, list);
+    try testing.expectEqualSlices(Event, &.{.{ .touch = .{ .id = 5, .phase = .cancel, .x = 1, .y = 2 } }}, takeAll(&w, &evs));
+    try sendTouch(f, &w, xinput.ev.touch_end, 5, 1, 2, 2);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+}
+
+test "#930: a pen: enters at its first event, moves with pressure and tilt, its tip down and up (the latest input, the press held), stylus buttons; an eraser after it leaves it first; the mouse after: the pen leaves, the pointer comes in; the pointer's leave leaves" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expect(w.devices.find(9).?.pen != null);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 1, 1, 0));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    const vals: []const struct { u16, f64 } = &.{ .{ 2, 65535.0 / 2.0 }, .{ 3, 20 }, .{ 4, -10 } };
+    try sendXi(f, &w, .{ .source = 9, .x = 3, .y = 4, .time = 10, .valuators = vals });
+    try sendXi(f, &w, .{ .source = 9, .x = 5, .y = 6, .time = 11, .valuators = &.{.{ 2, 0 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 9, .x = 5, .y = 6, .time = 12, .mods = 1 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3, .source = 9, .x = 5, .y = 6, .time = 13 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 3, .source = 9, .x = 5, .y = 6, .time = 14 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 2, .source = 9, .x = 5, .y = 6, .time = 15 });
+    try testing.expectEqual(12, w.input_time);
+    try testing.expectEqual(1, w.press.?.button);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .source = 9, .x = 5, .y = 6, .time = 16 });
+    try testing.expectEqual(null, w.press);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 8, .source = 9, .x = 5, .y = 6, .time = 17 });
+    const half: f32 = @floatCast((65535.0 / 2.0) / 65535.0);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .pen, .phase = .enter, .x = 3, .y = 4, .pressure = half, .tilt_x = 20, .tilt_y = -10, .time = 10 } },
+        .{ .pen = .{ .tool = .pen, .phase = .motion, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .time = 11 } },
+        .{ .pen = .{ .tool = .pen, .phase = .down, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .time = 12, .mods = .{ .shift = true } } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14b, .pressed = true, .time = 13 } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14b, .time = 14 } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14c, .pressed = true, .time = 15 } },
+        .{ .pen = .{ .tool = .pen, .phase = .up, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .time = 16 } },
+    }, takeAll(&w, &evs));
+    // The eraser: the pen leaves first.
+    try sendXi(f, &w, .{ .source = 10, .x = 7, .y = 8, .time = 20 });
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .pen, .phase = .leave, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10 } },
+        .{ .pen = .{ .tool = .eraser, .phase = .enter, .x = 7, .y = 8, .time = 20 } },
+    }, takeAll(&w, &evs));
+    // The mouse: the eraser leaves, the pointer comes in where it is.
+    try sendXi(f, &w, .{ .source = 6, .x = 9, .y = 9 });
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .eraser, .phase = .leave, .x = 7, .y = 8 } },
+        .{ .pointer_enter = .{ .x = 9, .y = 9 } },
+    }, takeAll(&w, &evs));
+    // The pen again, then the pointer leaving the window: a pen leave.
+    try sendXi(f, &w, .{ .source = 9, .x = 2, .y = 2 });
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.leave, w.window, 2, 2, 0));
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(.enter, got[0].pen.phase);
+    try testing.expectEqual(.leave, got[1].pen.phase);
+    try testing.expectEqual(null, w.pen);
+}
+
+test "#930: gestures at XI 2.4: selected (a mask of two units); a pinch's begin, updates (a scale that isn't a size keeps the last), end; a swipe cancelled; updates of none, or of the other kind, nothing" {
+    const f = try Fake.start(.{ .shm = false, .xi_minor = 4 });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual([2]u32{ 0xf81c01f2, 1 }, xiMaskOn(f, w.window));
+    var gb: [128]u8 = undefined;
+    const g = struct {
+        fn send(fk: *Fake, win: *Window, buf: []u8, t: xinput.TestGesture) !void {
+            var q = t;
+            q.window = win.window;
+            try sendWait(fk, win, xinput.testGesture(buf, test_server.xi_major, q));
+        }
+    };
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .dx = 1 }); // none begun
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_begin, .fingers = 2, .scale = 1 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .dx = 1.5, .dy = -2, .scale = 1.25, .angle = 3 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .scale = 0, .angle = -1 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .scale = -2 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_update, .dx = 9 }); // the other kind
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_end, .scale = 1.5 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_begin, .fingers = 3 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_update, .fingers = 3, .dx = 4, .dy = 5 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_end, .fingers = 3, .flags = xinput.gesture_cancelled });
+    // Cut short: nothing.
+    const whole = xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window });
+    std.mem.writeInt(u32, gb[4..8], 14, .little);
+    try sendWait(f, &w, whole[0..88]);
+    var evs: [16]Event = undefined;
+    try testing.expectEqualSlices(Event, &.{
+        .{ .gesture = .{ .kind = .pinch, .phase = .begin, .fingers = 2 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .dx = 1.5, .dy = -2, .scale = 1.25, .rotation = 3 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .scale = 1.25, .rotation = -1 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .scale = 1.25 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .end, .fingers = 2, .scale = 1.25 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .begin, .fingers = 3 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .update, .fingers = 3, .dx = 4, .dy = 5 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .cancel, .fingers = 3 } },
+    }, takeAll(&w, &evs));
+}
+
+test "#930: below 2.4 no gestures, below 2.2 no touches: neither selected nor heard" {
+    for ([_]u16{ 0, 2 }) |minor| {
+        const f = try Fake.start(.{ .shm = false, .xi_minor = minor });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try settle(&w);
+        try testing.expectEqual([2]u32{ if (minor == 0) 0x1f2 else 0x1c01f2, 0 }, xiMaskOn(f, w.window));
+        var gb: [128]u8 = undefined;
+        try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window }));
+        try sendTouch(f, &w, xinput.ev.touch_begin, 1, 1, 1, 1);
+        var evs: [4]Event = undefined;
+        try testing.expectEqual(@as(usize, if (minor == 0) 0 else 1), takeAll(&w, &evs).len);
+    }
+}
+
+test "#930: touches and gestures refused (BadValue): the pointer's events alone selected again on every window and popup, once" {
+    var opts = with_compositor;
+    opts.xi_select_refused = true;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, w.window));
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, o.window));
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, popupXids(f, &xs)[0]));
+    // A popup opened before the refusal came (as if it hadn't yet):
+    // selected again too.
+    w.xi_minor = 4;
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), tipAsk(3, 300, 80) });
+    try settle(&w);
+    _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, popupXids(f, &xs)[1]));
+    try sendTouch(f, &w, xinput.ev.touch_begin, 1, 1, 1, 1);
+    var evs: [4]Event = undefined;
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+}
+
+test "#930 review: a finger on a popup destroyed (closed by the app, or by another client) cancelled; its later events nothing" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), tipAsk(3, 300, 80) });
+    var xs: [4]u32 = undefined;
+    const tips = popupXids(f, &xs);
+    const first = tips[0];
+    const second = tips[1];
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 3, .source = 8, .window = first, .x = 1, .y = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 4, .source = 8, .window = second, .x = 1, .y = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 5, .source = 8, .window = w.window, .x = 1, .y = 2 });
+    var evs: [8]Event = undefined;
+    try testing.expectEqual(3, takeAll(&w, &evs).len);
+    // The app closes the first: its finger cancelled where it last was.
+    try w.syncPopups(&.{tipAsk(3, 300, 80)});
+    try testing.expectEqualSlices(Event, &.{.{ .touch = .{ .id = 3, .phase = .cancel, .x = 301, .y = 52 } }}, takeAll(&w, &evs));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 3, .source = 8, .window = first, .x = 1, .y = 2 });
+    // Another client destroys the second.
+    try sendWait(f, &w, &structureEvent(17, second));
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(4, got[0].touch.id);
+    try testing.expectEqual(.cancel, got[0].touch.phase);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 4, .source = 8, .window = second, .x = 1, .y = 2 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    // The window's finger still down, the others' slots free.
+    var down: usize = 0;
+    for (w.touches) |t| down += @intFromBool(t != null);
+    try testing.expectEqual(1, down);
+}
+
+test "#930 review: a menu's grab refused: touches and gestures still heard, a touchscreen's emulated taps passed over; held: touches dropped, the taps click" {
+    var opts = with_compositor;
+    opts.xi_minor = 4;
+    opts.grab_status = 1; // AlreadyGrabbed, every time
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.refused, w.grab_pointer);
+    _ = takeAll(&w, &evs);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.motion, .source = 8, .x = 9, .y = 9, .flags = xinput.pointer_emulated, .time = 3 });
+    var gb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .fingers = 3, .window = w.window }));
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 2, .phase = .down, .x = 9, .y = 9, .time = 3 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .begin, .fingers = 3 } },
+    }, takeAll(&w, &evs));
+    // Held: touches dropped, the emulated tap clicks.
+    w.grab_pointer = .held;
+    try sendTouch(f, &w, xinput.ev.touch_begin, 6, 9, 9, 5);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 8, .x = 9, .y = 9, .flags = xinput.pointer_emulated, .time = 6 });
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expect(got[0].pointer_button.pressed);
+}
+
+test "#930 review: a pen unplugged while near leaves" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 1, 1, 0));
+    try sendXi(f, &w, .{ .source = 9, .x = 3, .y = 4, .time = 10 });
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b: [2048]u8 = undefined;
+    const list = xinput.testDevices(&b, 0, .{});
+    try w.take(.devices, list);
+    try testing.expectEqual(0, takeAll(&w, &evs).len); // still there
+    std.mem.writeInt(u16, b[8..10], 4, .little); // the touchscreen and pens not listed
+    try w.take(.devices, list);
+    try testing.expectEqualSlices(Event, &.{.{ .pen = .{ .tool = .pen, .phase = .leave, .x = 3, .y = 4 } }}, takeAll(&w, &evs));
+    try testing.expectEqual(null, w.pen);
+}
+
+/// #930 review: the server's refusal of an XISelectEvents with touches
+/// (test-only).
+fn refuseTouches(w: *Window) !void {
+    var err: [32]u8 = @splat(0);
+    err[1] = bad_value;
+    err[10] = test_server.xi_major;
+    std.mem.writeInt(u16, err[8..10], xinput.op.select_events, .little);
+    try w.handleError(&err, w.conn.sent + 1000);
+}
+
+test "#930 review: the pointer's events alone selected again with the out buffer at its limit and the server reading nothing" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    const tip = popupXids(f, &xs)[0];
+    f.flusher = null;
+    f.pause(true);
+    const limit = w.conn.out_limit;
+    const at = w.conn.queued();
+    w.conn.out_limit = at;
+    const sent = w.conn.sent;
+    try refuseTouches(&w);
+    try testing.expectEqual(sent + 3, w.conn.sent); // sent past it
+    try testing.expectEqual(at, w.conn.out_limit); // the limit put back
+    w.conn.out_limit = limit;
+    f.flusher = w.conn;
+    f.pause(false);
+    try f.waitSeq(w.conn.sent);
+    for ([_]u32{ w.window, o.window, tip }) |x| try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, x));
+}
+
+test "#930 review: out of memory selecting the pointer's events alone: none sent, every window's owed to the next wait" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    const tip = popupXids(f, &xs)[0];
+    try f.waitSeq(w.conn.sent);
+    try w.conn.flush();
+    try testing.expectEqual(0, w.conn.queued());
+    // An empty out buffer that must grow, and no memory to grow it.
+    const c = w.conn;
+    c.out_len = 0;
+    c.out_sent = 0;
+    c.out = try c.gpa.realloc(c.out, 0);
+    const gpa = c.gpa;
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    c.gpa = failing.allocator();
+    const sent = c.sent;
+    try refuseTouches(&w);
+    c.gpa = gpa;
+    try testing.expectEqual(sent, c.sent);
+    try testing.expect(w.select_owed);
+    try testing.expectEqual(0, o.xi_minor);
+    _ = try w.wait(10);
+    try testing.expect(!w.select_owed);
+    try testing.expect(c.sent >= sent + 3);
+    try f.waitSeq(c.sent);
+    for ([_]u32{ w.window, o.window, tip }) |x| try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, x));
+}
+
+// #933: drag and drop (XDND).
+
+/// Rounds of the window's requests read by the fake and its answers
+/// handled (test-only).
+fn dndPump(f: *Fake, w: *Window) !void {
+    for (0..6) |_| {
+        try f.waitSeq(w.conn.sent);
+        for (0..3) |_| _ = try w.wait(2);
+    }
+}
+
+/// An XDND message from a peer, as its SendEvent comes (test-only).
+fn xdndMsg(window: u32, t: u32, l: [5]u32) [32]u8 {
+    var b: [32]u8 = @splat(0);
+    b[0] = 33 | 0x80;
+    b[1] = 32;
+    std.mem.writeInt(u32, b[4..8], window, .little);
+    std.mem.writeInt(u32, b[8..12], t, .little);
+    for (l, 0..) |x, i| std.mem.writeInt(u32, b[12 + 4 * i ..][0..4], x, .little);
+    return b;
+}
+
+/// An XDND message the window sent: SendEvent's destination, the
+/// event's window and data.
+const SentMsg = struct { dest: u32, window: u32, l: [5]u32 };
+
+/// The messages of `type` the window sent, in order (test-only).
+fn sentMsgs(f: *Fake, @"type": u32, out: []SentMsg) []SentMsg {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| if (r.opcode == 25 and r.card32(12 + 8) == @"type" and n < out.len) {
+        var l: [5]u32 = undefined;
+        for (&l, 0..) |*x, i| x.* = r.card32(12 + 12 + 4 * i);
+        out[n] = .{ .dest = r.card32(4), .window = r.card32(12 + 4), .l = l };
+        n += 1;
+    };
+    return out[0..n];
+}
+
+fn lastMsg(f: *Fake, @"type": u32) ?SentMsg {
+    var out: [64]SentMsg = undefined;
+    const got = sentMsgs(f, @"type", &out);
+    return if (got.len == 0) null else got[got.len - 1];
+}
+
+/// A window on the fake with a drag from peer 0x777 over it at root
+/// 110, 70 (the window at 10, 20 on the root), offering `types`, its
+/// first position answered (test-only).
+fn dragIn(f: *Fake, w: *Window, types: [3]u32) !void {
+    f.setStack(w.window, 0, 10, 20);
+    f.setOwner(w.atoms.xdnd_selection, 0x777);
+    f.send(&xdndMsg(w.window, w.atoms.xdnd_enter, .{ 0x777, 5 << 24, types[0], types[1], types[2] }));
+    f.send(&xdndMsg(w.window, w.atoms.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, w.atoms.xdnd_action_copy }));
+    try dndPump(f, w);
+}
+
+test "x11: #933: XdndAware (version 5) on every top-level window, not on popups' windows" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    for ([_]u32{ w.window, o.window }) |x| {
+        const r = propertyOn(f, x, w.atoms.xdnd_aware) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(p.atom, r.card32(12));
+        try testing.expectEqual(5, r.card32(24));
+    }
+    var xs: [4]u32 = undefined;
+    try testing.expectEqual(null, propertyOn(f, popupXids(f, &xs)[0], w.atoms.xdnd_aware));
+}
+
+test "x11: #933: a drop from another client: drag_enter at its place, Status refusing until the app takes it, the data read as the type taken at the drop's time, the drop, Finished" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragIn(f, &w, .{ a.mime_text, a.mime_uri_list, 0 });
+    var evs: [8]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 100, .y = 50, .text = true, .uris = true } }, got[0]);
+    const s0 = lastMsg(f, a.xdnd_status) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x777, s0.dest);
+    try testing.expectEqual(w.window, s0.l[0]);
+    try testing.expectEqual(0, s0.l[1] & 1);
+    // The app takes text: a fresh Status, accepting a copy; the same
+    // again sends nothing.
+    try w.acceptDrag("text/plain");
+    try w.acceptDrag("text/plain");
+    try dndPump(f, &w);
+    var out: [16]SentMsg = undefined;
+    try testing.expectEqual(2, sentMsgs(f, a.xdnd_status, &out).len);
+    const s1 = lastMsg(f, a.xdnd_status).?;
+    try testing.expectEqual(1, s1.l[1] & 1);
+    try testing.expectEqual(a.xdnd_action_copy, s1.l[4]);
+    // A stranger's drop, and one for another window: not taken.
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x778, 0, 1234, 0, 0 }));
+    f.send(&xdndMsg(0x5555, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    // Two motions at once: the second's place asked once the first's is
+    // in; then the drop.
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 115 << 16 | 75, 1001, a.xdnd_action_copy }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 120 << 16 | 75, 1001, a.xdnd_action_copy }));
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    const moved = takeAll(&w, &evs);
+    try testing.expectEqual(Event{ .drag_motion = .{ .x = 110, .y = 55 } }, moved[moved.len - 1]);
+    try testing.expectEqual(1, f.count(24, null));
+    const cs = f.nth(24, null, -1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(w.window, cs.card32(4));
+    try testing.expectEqual(a.xdnd_selection, cs.card32(8));
+    try testing.expectEqual(a.mime_text, cs.card32(12));
+    try testing.expectEqual(a.zui_xdnd, cs.card32(16));
+    try testing.expectEqual(1234, cs.card32(20));
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_finished));
+    f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+    f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drop = .{ .x = 110, .y = 55 } }, takeAll(&w, &evs)[0]);
+    const d = w.dropData() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("text/plain", d.kind);
+    try testing.expectEqualStrings("hello", d.data);
+    w.takeDrop();
+    try testing.expectEqual(null, w.dropData());
+    const fin = lastMsg(f, a.xdnd_finished) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x777, fin.dest);
+    try testing.expectEqual(w.window, fin.l[0]);
+    try testing.expectEqual(1, fin.l[1]);
+    try testing.expectEqual(a.xdnd_action_copy, fin.l[2]);
+}
+
+test "x11: #933: more than three types come from the source's XdndTypeList (bounded, ATOM/32 only); one of no type zui takes: no drag_enter, refused" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var list: [xdnd.max_types + 8]u32 = @splat(0x9999);
+    list[list.len - 1] = a.mime_png; // past max_types: not read
+    list[3] = a.mime_jpeg;
+    f.setProperty(0x777, a.xdnd_type_list, p.atom, 32, std.mem.sliceAsBytes(&list), false);
+    f.setStack(w.window, 0, 10, 20);
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24 | 1, 0x9999, 0x9999, 0x9999 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    var evs: [8]Event = undefined;
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 100, .y = 50, .jpeg = true } }, takeAll(&w, &evs)[0]);
+    f.send(&xdndMsg(w.window, a.xdnd_leave, .{ 0x777, 0, 0, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(&w, &evs)[0]);
+    // A type list that isn't atoms: nothing it offers is taken.
+    f.setProperty(0x777, a.xdnd_type_list, p.string, 8, "text/plain", false);
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24 | 1, 0, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try testing.expectEqual(0, lastMsg(f, a.xdnd_status).?.l[1] & 1);
+}
+
+test "x11: #933: hostile peers: an old version ignored, a stranger's position refused, messages for windows not ours or sources of 0 passed over, a drop never taken refused" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [8]Event = undefined;
+    // Version 2: not followed.
+    f.setStack(w.window, 0, 10, 20);
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 2 << 24, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, 0 }));
+    // A window not ours, a source of 0.
+    f.send(&xdndMsg(0x5555, a.xdnd_enter, .{ 0x778, 5 << 24, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0, 5 << 24, a.mime_text, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    // The stranger's position got a refusal (it doesn't wait for one).
+    const s = lastMsg(f, a.xdnd_status) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x777, s.dest);
+    try testing.expectEqual(0, s.l[1] & 1);
+    // A drag the app never takes, dropped: a leave, Finished not taken,
+    // nothing read.
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    _ = takeAll(&w, &evs);
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(0, lastMsg(f, a.xdnd_finished).?.l[1]);
+    try testing.expectEqual(0, f.count(24, null));
+    // Hostile bytes: every field of each message flipped, never a panic.
+    for ([_]u32{ a.xdnd_enter, a.xdnd_position, a.xdnd_drop, a.xdnd_leave, a.xdnd_status, a.xdnd_finished }) |t| for (0..5) |i| {
+        var l: [5]u32 = .{ 0x777, 5 << 24 | 1, 0xffffffff, 0, 0 };
+        l[i] ^= 0xdeadbeef;
+        f.send(&xdndMsg(w.window, t, l));
+    };
+    try dndPump(f, &w);
+}
+
+test "x11: #933: a drop whose data never comes or is refused: a leave and Finished not taken; a drag entering while a drop is read refused" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [8]Event = undefined;
+    w.dnd.read_timeout = 400;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try w.acceptDrag("text/plain");
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    _ = takeAll(&w, &evs);
+    // Another drag meanwhile: its position refused, nothing heard.
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x778, 5 << 24, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x778, 0, 110 << 16 | 70, 1000, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try testing.expectEqual(0x778, lastMsg(f, a.xdnd_status).?.dest);
+    // The owner never answers.
+    std.Io.sleep(testing.io, .fromMilliseconds(420), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(0, lastMsg(f, a.xdnd_finished).?.l[1]);
+    try testing.expectEqual(null, w.dropData());
+    // The owner refuses (property None).
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try w.acceptDrag("text/plain");
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1300, 0, 0 }));
+    try dndPump(f, &w);
+    f.send(&test_server.selectionNotify(1300, w.window, a.xdnd_selection, a.mime_text, 0, true));
+    try dndPump(f, &w);
+    var saw_leave = false;
+    for (takeAll(&w, &evs)) |e| saw_leave = saw_leave or e == .drag_leave;
+    try testing.expect(saw_leave);
+    try testing.expectEqual(2, blk: {
+        var out: [8]SentMsg = undefined;
+        break :blk sentMsgs(f, a.xdnd_finished, &out).len;
+    });
+}
+
+test "x11: #933: two windows: a drag goes to the one it names, its drop kept for it alone" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const a = w.atoms;
+    var evs: [8]Event = undefined;
+    try dragIn(f, o, .{ a.mime_uri_list, 0, 0 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    // The first's frame says nothing: only the window it's over does.
+    try w.acceptDrag("text/uri-list");
+    try testing.expectEqual(0, lastMsg(f, a.xdnd_status).?.l[1] & 1);
+    try o.acceptDrag("text/uri-list");
+    f.send(&xdndMsg(o.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    f.setProperty(w.window, a.zui_xdnd, a.mime_uri_list, 8, "file:///a\r\n", false);
+    f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_uri_list, a.zui_xdnd, true));
+    try dndPump(f, &w);
+    try testing.expectEqual(null, w.dropData());
+    try testing.expectEqualStrings("file:///a\r\n", o.dropData().?.data);
+    try testing.expectEqual(o.window, lastMsg(f, a.xdnd_finished).?.l[0]);
+}
+
+/// The fake's stack for a drag out (test-only): the root's child the
+/// frame 0x500 at 300, 0, holding peer 0x600 at 300, 20, XdndAware at
+/// `version` (none: not aware).
+fn peerStack(f: *Fake, w: *const Window, version: ?u32) void {
+    f.setStack(0x100, 0x500, 0, 0);
+    f.setStack(0x500, 0x600, 300, 0);
+    f.setStack(0x600, 0, 300, 20);
+    if (version) |v| f.setProperty(0x600, w.atoms.xdnd_aware, p.atom, 32, std.mem.asBytes(&v), false);
+}
+
+/// A left press held on `w` at 10, 10 (the root's 110, 60), time 500
+/// (test-only).
+fn holdPress(f: *Fake, w: *Window) !void {
+    try sendXi(f, w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 10, .y = 10, .root = .{ 110, 60 }, .time = 500 });
+}
+
+/// The pointer moved to the root's `x`, `y` (test-only).
+fn moveTo(f: *Fake, w: *Window, x: f32, y: f32, mods: u8) !void {
+    try sendXi(f, w, .{ .x = x - 100, .y = y - 50, .root = .{ x, y }, .time = 550, .mods = mods });
+    try dndPump(f, w);
+}
+
+fn releaseAt(f: *Fake, w: *Window, x: f32, y: f32) !void {
+    try sendXi(f, w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = x - 100, .y = y - 50, .root = .{ x, y }, .time = 600 });
+    try dndPump(f, w);
+}
+
+fn endOf(w: *Window) ?Event.DragEnd {
+    var evs: [16]Event = undefined;
+    var found: ?Event.DragEnd = null;
+    for (takeAll(w, &evs)) |e| if (e == .drag_end) {
+        found = e.drag_end;
+    };
+    return found;
+}
+
+test "x11: #933: a drag out: no button held is false; held, XdndSelection owned, the aware window under the pointer found through the frame, Enter, Position, Status, Drop at the release's time, Finished's move" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    try testing.expect(!try w.startDrag(&items, .{ .copy = true, .move = true }, null));
+    peerStack(f, &w, 5);
+    try holdPress(f, &w);
+    // Out of the window (where Ui hands the drag over).
+    try moveTo(f, &w, 500, 140, 0);
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try testing.expect(try w.startDrag(&items, .{ .copy = true, .move = true }, null));
+    try dndPump(f, &w);
+    const own = f.nth(22, null, -1) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(a.xdnd_selection, own.card32(8));
+    try testing.expectEqual(500, own.card32(12));
+    // The window hears the pointer leave, nothing of its moves after.
+    try moveTo(f, &w, 500, 140, 0);
+    const heard = takeAll(&w, &evs);
+    try testing.expect(heard.len >= 1 and heard[heard.len - 1] == .pointer_leave);
+    for (heard) |e| try testing.expect(e != .pointer_motion or e.pointer_motion.x < 900);
+    const ent = lastMsg(f, a.xdnd_enter) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x600, ent.dest);
+    try testing.expectEqual(0x600, ent.window);
+    try testing.expectEqual(w.window, ent.l[0]);
+    try testing.expectEqual(5, ent.l[1] >> 24);
+    // Plain text goes by more than three names: the rest in XdndTypeList.
+    try testing.expectEqual(1, ent.l[1] & 1);
+    try testing.expect(propertyOn(f, w.window, a.xdnd_type_list) != null);
+    const pos = lastMsg(f, a.xdnd_position) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(500 << 16 | 140, pos.l[2]);
+    try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);
+    // A Status from another window, or to another: passed over.
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x999, 1, 0, 0, a.xdnd_action_copy }));
+    f.send(&xdndMsg(0x5555, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expect(w.dnd_out.status_owed and !w.dnd_out.accepted);
+    try testing.expectEqual(a.xdnd_action_copy, pos.l[4]);
+    // Another motion while its Status is owed: held, sent after it.
+    try moveTo(f, &w, 510, 140, 0);
+    var out: [8]SentMsg = undefined;
+    try testing.expectEqual(1, sentMsgs(f, a.xdnd_position, &out).len);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(2, sentMsgs(f, a.xdnd_position, &out).len);
+    try testing.expectEqual(Cursor.copy, w.dnd_cursor.?);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try releaseAt(f, &w, 510, 140);
+    const drop = lastMsg(f, a.xdnd_drop) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(600, drop.l[2]);
+    try testing.expectEqual(null, endOf(&w));
+    // The peer reads the data, then says it moved it.
+    f.send(&test_server.selectionRequest(600, w.window, 0x601, a.xdnd_selection, a.utf8_string, 0x50));
+    try dndPump(f, &w);
+    var pb: [16]u8 = undefined;
+    try testing.expectEqualStrings("hi", f.property(0x601, 0x50, &pb).?.data);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 1, a.xdnd_action_move, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.move, endOf(&w).?);
+    try testing.expectEqual(null, w.dnd_cursor);
+}
+
+/// A drag out of text from `w` over the peer, its Enter and Position
+/// sent (test-only).
+fn dragOver(f: *Fake, w: *Window, version: ?u32, actions: Event.DragActions) !void {
+    peerStack(f, w, version);
+    try holdPress(f, w);
+    try moveTo(f, w, 500, 140, 0);
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    try testing.expect(try w.startDrag(&items, actions, null));
+    try dndPump(f, w);
+}
+
+test "x11: #933: drag out endings: version 4's last Status action, a refusal (Leave), no Finished in time, no Status in time, cancelDrag, nothing under the pointer" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    // Version 4: Finished says nothing; the last Status's move.
+    try dragOver(f, &w, 4, .{ .copy = true, .move = true });
+    try testing.expectEqual(4, lastMsg(f, a.xdnd_enter).?.l[1] >> 24);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_move }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Cursor.move, w.dnd_cursor.?);
+    // Another button let go: still dragging.
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 3, .x = 400, .y = 90, .root = .{ 500, 140 }, .time = 590 });
+    try dndPump(f, &w);
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_drop));
+    try releaseAt(f, &w, 500, 140);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 0, 0, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.move, endOf(&w).?);
+    // Let go before the Status: the drop waits for it.
+    try dragOver(f, &w, 5, .{});
+    var out0: [8]SentMsg = undefined;
+    const drops = sentMsgs(f, a.xdnd_drop, &out0).len;
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(drops, sentMsgs(f, a.xdnd_drop, &out0).len);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(drops + 1, sentMsgs(f, a.xdnd_drop, &out0).len);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 1, a.xdnd_action_copy, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    // Refused: a Leave at the release, cancelled.
+    var out: [8]SentMsg = undefined;
+    const leaves = sentMsgs(f, a.xdnd_leave, &out).len;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 0, 0, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(leaves + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    try testing.expectEqual(Cursor.no_drop, w.dnd_cursor orelse Cursor.no_drop);
+    // Accepted, dropped, no Finished in time.
+    w.dnd_finish_ms = 20;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try releaseAt(f, &w, 500, 140);
+    std.Io.sleep(testing.io, .fromMilliseconds(30), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    // No Status at all in time: refused at the release.
+    w.dnd_status_ms = 20;
+    try dragOver(f, &w, 5, .{});
+    try releaseAt(f, &w, 500, 140);
+    std.Io.sleep(testing.io, .fromMilliseconds(30), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    w.dnd_status_ms = xdnd.status_timeout_ms;
+    // cancelDrag: a Leave, no drag_end.
+    const l2 = sentMsgs(f, a.xdnd_leave, &out).len;
+    try dragOver(f, &w, 5, .{});
+    w.cancelDrag();
+    try dndPump(f, &w);
+    try testing.expectEqual(l2 + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(null, endOf(&w));
+    // Not aware, an old version: no target; cancelled at the release.
+    const enters = sentMsgs(f, a.xdnd_enter, &out).len;
+    for ([_]?u32{ null, 2 }) |v| {
+        f.deleteProperty(0x600, a.xdnd_aware, false);
+        try dragOver(f, &w, v, .{});
+        try releaseAt(f, &w, 500, 140);
+        try testing.expectEqual(.cancelled, endOf(&w).?);
+    }
+    try testing.expectEqual(enters, sentMsgs(f, a.xdnd_enter, &out).len);
+}
+
+test "x11: #933: XdndProxy: messages to the proxy that names itself, the window field the target's; one that doesn't name itself passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    const proxy: u32 = 0x650;
+    f.setProperty(0x600, a.xdnd_proxy, p.window, 32, std.mem.asBytes(&proxy), false);
+    f.setProperty(proxy, a.xdnd_proxy, p.window, 32, std.mem.asBytes(&proxy), false);
+    f.setProperty(proxy, a.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, 5)), false);
+    try dragOver(f, &w, null, .{});
+    const e = lastMsg(f, a.xdnd_enter) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(proxy, e.dest);
+    try testing.expectEqual(0x600, e.window);
+    w.cancelDrag();
+    try releaseAt(f, &w, 500, 140);
+    // The proxy names another: the target's own XdndAware.
+    const other: u32 = 0x651;
+    f.setProperty(proxy, a.xdnd_proxy, p.window, 32, std.mem.asBytes(&other), false);
+    try dragOver(f, &w, 5, .{});
+    try testing.expectEqual(0x600, lastMsg(f, a.xdnd_enter).?.dest);
+}
+
+test "x11: #933: the action asked: Shift a move, Ctrl a copy, both an ask (with XdndActionList), each only when allowed" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragOver(f, &w, 5, .{ .copy = true, .move = true, .ask = true });
+    try testing.expect(propertyOn(f, w.window, a.xdnd_action_list) != null);
+    for ([_]struct { u8, u32 }{ .{ 1, a.xdnd_action_move }, .{ 4, a.xdnd_action_copy }, .{ 5, a.xdnd_action_ask } }, 0..) |c, i| {
+        f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+        try moveTo(f, &w, 500 + @as(f32, @floatFromInt(i + 1)), 140, c[0]);
+        try testing.expectEqual(c[1], lastMsg(f, a.xdnd_position).?.l[4]);
+    }
+    w.cancelDrag();
+}
+
+test "x11: #933: a drag out brought back over the app's windows: drag_enter and motion there, no XDND; dropped on its own window a drop with nothing read, on another its data; refused cancelled" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const a = w.atoms;
+    var out: [8]SentMsg = undefined;
+    var evs: [16]Event = undefined;
+    // Out over the peer, back over the first.
+    try dragOver(f, &w, 5, .{ .copy = true, .move = true });
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    f.setStack(0x100, w.window, 0, 0);
+    f.setStack(w.window, 0, 100, 50);
+    _ = takeAll(&w, &evs);
+    try moveTo(f, &w, 120, 60, 0);
+    try testing.expectEqual(1, sentMsgs(f, a.xdnd_leave, &out).len);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 20, .y = 10, .text = true } }, takeAll(&w, &evs)[0]);
+    try moveTo(f, &w, 125, 60, 0);
+    try testing.expectEqual(Event{ .drag_motion = .{ .x = 25, .y = 10 } }, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);
+    try w.acceptDrag("text/plain");
+    try testing.expectEqual(Cursor.copy, w.dnd_cursor.?);
+    try releaseAt(f, &w, 125, 60);
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(Event{ .drop = .{ .x = 25, .y = 10 } }, got[0]);
+    try testing.expectEqual(Event{ .drag_end = .copy }, got[got.len - 1]);
+    try testing.expectEqual(null, w.dropData());
+    // Over the second window: its drop has the data.
+    try dragOver(f, &w, 5, .{ .copy = false, .move = true });
+    f.setStack(0x100, o.window, 0, 0);
+    f.setStack(o.window, 0, 400, 100);
+    try moveTo(f, &w, 410, 110, 0);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    try o.acceptDrag("text/plain");
+    try releaseAt(f, &w, 410, 110);
+    try testing.expectEqual(Event{ .drop = .{ .x = 10, .y = 10 } }, takeAll(o, &evs)[0]);
+    try testing.expectEqualStrings("hi", o.dropData().?.data);
+    try testing.expectEqual(.move, endOf(&w).?);
+    // Not taken: a leave, cancelled.
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    try moveTo(f, &w, 410, 110, 0);
+    _ = takeAll(o, &evs);
+    try o.acceptDrag(null);
+    try releaseAt(f, &w, 410, 110);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #933: a window closed mid-drag: the drag over it forgotten, its drops freed; the drag out it started ended without an event" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    {
+        const o = try w.openWindow("Two", 30, 20);
+        try dragIn(f, o, .{ a.mime_text, 0, 0 });
+        try o.acceptDrag("text/plain");
+        f.send(&xdndMsg(o.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+        try dndPump(f, &w);
+        o.close();
+        f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+        f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+        try dndPump(f, &w);
+        try testing.expectEqual(0, lastMsg(f, a.xdnd_finished).?.l[1]);
+        try testing.expectEqual(0, w.drops_len);
+    }
+    {
+        const o = try w.openWindow("Three", 30, 20);
+        peerStack(f, &w, 5);
+        try sendXi(f, o, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = o.window, .x = 1, .y = 1, .root = .{ 110, 60 }, .time = 700 });
+        const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+        try testing.expect(try o.startDrag(&items, .{}, null));
+        try moveTo(f, &w, 500, 140, 0);
+        var out: [8]SentMsg = undefined;
+        const leaves = sentMsgs(f, a.xdnd_leave, &out).len;
+        o.close();
+        try dndPump(f, &w);
+        try testing.expectEqual(leaves + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+        try testing.expect(w.dnd_out.from == null);
+    }
+}
+
+test "x11: #933: an out buffer with no room: never Stalled from dispatch; a drop's place and a drag out's look owed, sent once there's room; startDrag false" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    const limit = w.conn.out_limit;
+    f.setStack(w.window, 0, 10, 20);
+    w.conn.out_limit = 8;
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(5);
+    try testing.expect(w.dnd_in.translate_owed);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    w.conn.out_limit = limit;
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 100, .y = 50, .text = true } }, takeAll(&w, &evs)[0]);
+    f.send(&xdndMsg(w.window, a.xdnd_leave, .{ 0x777, 0, 0, 0, 0 }));
+    try dndPump(f, &w);
+    _ = takeAll(&w, &evs);
+    // A drag out: no room for the copy, false; then a look owed.
+    peerStack(f, &w, 5);
+    try holdPress(f, &w);
+    try moveTo(f, &w, 500, 140, 0);
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    w.conn.out_limit = w.conn.queued();
+    try testing.expect(!try w.startDrag(&items, .{}, null));
+    w.conn.out_limit = limit;
+    try testing.expect(try w.startDrag(&items, .{}, null));
+    try dndPump(f, &w);
+    var out: [8]SentMsg = undefined;
+    const enters = sentMsgs(f, a.xdnd_enter, &out).len;
+    try testing.expectEqual(1, enters);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    w.conn.out_limit = 8;
+    try sendXi(f, &w, .{ .x = 410, .y = 100, .root = .{ 510, 150 }, .time = 560 });
+    for (0..3) |_| _ = try w.wait(5);
+    try testing.expect(w.dnd_out.walk_owed);
+    w.conn.out_limit = limit;
+    try dndPump(f, &w);
+    try testing.expectEqual(510 << 16 | 150, lastMsg(f, a.xdnd_position).?.l[2]);
+    w.cancelDrag();
+}
+
+test "x11: #933: drops the app doesn't take: the oldest of more than event.max_drops goes" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [8]Event = undefined;
+    for (0..event.max_drops + 1) |i| {
+        try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+        try w.acceptDrag("text/plain");
+        const t: u32 = @intCast(2000 + i);
+        f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, t, 0, 0 }));
+        try dndPump(f, &w);
+        const text = [_]u8{'a' + @as(u8, @intCast(i))};
+        f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, &text, false);
+        f.send(&test_server.selectionNotify(t, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+        try dndPump(f, &w);
+        _ = takeAll(&w, &evs);
+    }
+    try testing.expectEqual(event.max_drops, w.drops_len);
+    try testing.expectEqualStrings("b", w.dropData().?.data);
+}
+
+test "x11: #933: a source gone without XdndLeave: the pointer's Enter (its grab over) ends the drag over the window" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [8]Event = undefined;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try testing.expect(takeAll(&w, &evs)[0] == .drag_enter);
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 2));
+    try testing.expectEqual(Event.drag_leave, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(0, w.dnd_in.source);
+}
+
+test "x11: #933: the first window retired: its drops freed, the drag over it forgotten, its drag out cancelled" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const a = w.atoms;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try w.acceptDrag("text/plain");
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+    f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+    try dndPump(f, &w);
+    try testing.expectEqual(1, w.drops_len);
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try testing.expect(w.dnd_in.on == &w);
+    w.retire();
+    try testing.expectEqual(0, w.drops_len);
+    try testing.expectEqual(null, w.dnd_in.on);
+}
+
+/// A pointer crossing into `window` as XI2 sends it, of `mode`
+/// (test-only).
+fn crossingOf(buf: []u8, window: u32, mode: u8) []const u8 {
+    const b = xinput.testCrossing(buf, test_server.xi_major, xinput.ev.enter, window, 5, 6, 2);
+    buf[18] = mode;
+    return b;
+}
+
+test "x11: #933: XdndSelection taken by another client mid-drag: a Leave to the target, the drag ends cancelled; nothing offered after" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragOver(f, &w, 5, .{});
+    var out: [8]SentMsg = undefined;
+    const leaves = sentMsgs(f, a.xdnd_leave, &out).len;
+    f.send(&test_server.selectionClear(700, w.window, a.xdnd_selection));
+    try dndPump(f, &w);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    try testing.expectEqual(leaves + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+    try testing.expect(w.dnd_out.from == null);
+    var list: [selection.max_targets]u32 = undefined;
+    try testing.expectEqual(0, w.dnd.targetList(w.selCtx(), &list, false).len);
+}
+
+test "x11: #933: a target's action held to what the drag out allows: a move it doesn't allow a copy; nothing allowed refused" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    // Copy only: a Status and a Finished saying move are a copy.
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_move }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Cursor.copy, w.dnd_cursor.?);
+    try releaseAt(f, &w, 500, 140);
+    try testing.expect(lastMsg(f, a.xdnd_drop) != null);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 1, a.xdnd_action_move, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    // Version 4: the last Status's move, a copy.
+    try dragOver(f, &w, 4, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_move }));
+    try releaseAt(f, &w, 500, 140);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 0, 0, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    // Move only: a target taking it as a copy refuses it (a Leave).
+    var out: [8]SentMsg = undefined;
+    const leaves = sentMsgs(f, a.xdnd_leave, &out).len;
+    try dragOver(f, &w, 5, .{ .copy = false, .move = true });
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(leaves + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #933: the pointer's ungrab Enter (a source letting go before its XdndDrop): the drop still taken; no drop in time, the drag over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    var b: [128]u8 = undefined;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try w.acceptDrag("text/plain");
+    _ = takeAll(&w, &evs);
+    try sendWait(f, &w, crossingOf(&b, w.window, notify_ungrab));
+    try testing.expectEqual(0x777, w.dnd_in.source);
+    for (takeAll(&w, &evs)) |e| try testing.expect(e != .drag_leave);
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+    f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+    try dndPump(f, &w);
+    try testing.expectEqualStrings("hello", w.dropData().?.data);
+    try testing.expectEqual(1, lastMsg(f, a.xdnd_finished).?.l[1]);
+    w.takeDrop();
+    // A Position after it: the source is at it still.
+    w.dnd_ungrab_ms = 20;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    _ = takeAll(&w, &evs);
+    try sendWait(f, &w, crossingOf(&b, w.window, notify_ungrab));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 111 << 16 | 70, 1001, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    std.Io.sleep(testing.io, .fromMilliseconds(30), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(0x777, w.dnd_in.source);
+    // No drop after it: over once its time is up.
+    try sendWait(f, &w, crossingOf(&b, w.window, notify_ungrab));
+    try testing.expectEqual(0x777, w.dnd_in.source);
+    std.Io.sleep(testing.io, .fromMilliseconds(30), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(0, w.dnd_in.source);
+    var left = false;
+    for (takeAll(&w, &evs)) |e| left = left or e == .drag_leave;
+    try testing.expect(left);
+}
+
+test "x11: #933: a drag out's look keeps the pointer's latest point: moves during a look end at the last; a release during one drops on what's under the release" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try w.dndPointer(true, false, 0, 510, 140, 551, 0);
+    try w.dndPointer(true, false, 0, 520, 140, 552, 0);
+    try dndPump(f, &w);
+    // The first look's Position at its own point, the next owed.
+    try testing.expectEqual(510 << 16 | 140, lastMsg(f, a.xdnd_position).?.l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(520 << 16 | 140, lastMsg(f, a.xdnd_position).?.l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    // Another peer under the pointer, moved to and let go on at once.
+    f.setStack(0x100, 0x700, 0, 0);
+    f.setStack(0x700, 0, 600, 0);
+    f.setProperty(0x700, a.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, 5)), false);
+    try w.dndPointer(true, false, 0, 610, 140, 560, 0);
+    try w.dndPointer(false, false, 1, 610, 140, 561, 0);
+    try dndPump(f, &w);
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_drop));
+    try testing.expectEqual(0x700, lastMsg(f, a.xdnd_enter).?.dest);
+    try testing.expectEqual(610 << 16 | 140, lastMsg(f, a.xdnd_position).?.l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x700, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    const drop = lastMsg(f, a.xdnd_drop) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x700, drop.dest);
+    try testing.expectEqual(561, drop.l[2]);
+    w.cancelDrag();
+}
+
+test "x11: #933: xdnd: an accepting Status from the old target while the release's look goes on: the drop goes under the release point, else a Leave" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var out: [8]SentMsg = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    // Another peer under the release's point; the look at it unread
+    // while the old target's Status comes.
+    f.setStack(0x100, 0x700, 0, 0);
+    f.setStack(0x700, 0, 600, 0);
+    f.setProperty(0x700, a.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, 5)), false);
+    f.pause(true);
+    try w.dndPointer(false, false, 1, 610, 140, 561, 0);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(2);
+    f.pause(false);
+    try dndPump(f, &w);
+    try testing.expectEqual(0x700, lastMsg(f, a.xdnd_enter).?.dest);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x700, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    const drops = sentMsgs(f, a.xdnd_drop, &out);
+    try testing.expectEqual(1, drops.len);
+    try testing.expectEqual(0x700, drops[0].dest);
+    w.cancelDrag();
+    _ = endOf(&w);
+    f.forget();
+    // Nothing under the release's point: a Leave, no drop, cancelled.
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.setStack(0x100, 0, 0, 0);
+    f.pause(true);
+    try w.dndPointer(false, false, 1, 700, 140, 571, 0);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(2);
+    f.pause(false);
+    try dndPump(f, &w);
+    try testing.expectEqual(0, sentMsgs(f, a.xdnd_drop, &out).len);
+    try testing.expect(lastMsg(f, a.xdnd_leave) != null);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #933: wait doesn't spin while a look or a place is on its way, owed after it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    w.dnd_in = .{ .source = 0x777, .translate_seq = 99, .translate_owed = true };
+    try testing.expectEqual(null, w.dndTimeout(Connection.now()));
+    w.dnd_in = .{};
+    w.dnd_out = .{ .from = &w, .walk_owed = true, .walk = .{ .left = 1 } };
+    try testing.expectEqual(null, w.dndTimeout(Connection.now()));
+    w.dnd_out = .{};
+}
+
+test "x11: #933: a drop's read cut short (past its limit) is refused, not a drop of part of it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+    try w.acceptDrag("text/plain");
+    w.dnd.read_limit = 3;
+    f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+    try dndPump(f, &w);
+    f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+    f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+    try dndPump(f, &w);
+    try testing.expectEqual(0, lastMsg(f, a.xdnd_finished).?.l[1]);
+    try testing.expectEqual(0, w.drops_len);
+    for (takeAll(&w, &evs)) |e| try testing.expect(e != .drop);
+}
+
+test "x11: #933: a drop's place the server can't say (another screen): a refusing Status, not none" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    f.acquire();
+    f.opts.origin_reply = .other_screen;
+    f.release();
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    const s = lastMsg(f, a.xdnd_status) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(0x777, s.dest);
+    try testing.expectEqual(0, s.l[1] & 1);
+}
+
+test "x11: #933: XdndTypeList not asked (no room): the Enter's three types still offered" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    f.setStack(w.window, 0, 10, 20);
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = 8;
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24 | 1, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(5);
+    w.conn.out_limit = limit;
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 100, .y = 50, .text = true } }, takeAll(&w, &evs)[0]);
+}
+
+test "x11: #933: a peer gone mid-drag out (BadWindow on its message): the drag ends cancelled at once" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.goneWindow(0x600);
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #933: a drag out grabs the keyboard (Escape wherever the focus is) until it ends; the root's XdndProxy over nothing else (a desktop)" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    const grabbed = f.count(31, null);
+    try dragOver(f, &w, 5, .{});
+    try testing.expectEqual(grabbed + 1, f.count(31, null));
+    const g = f.nth(31, null, -1).?;
+    try testing.expectEqual(w.window, g.card32(4));
+    try testing.expectEqual(500, g.card32(8));
+    const ungrabs = f.count(32, null);
+    w.cancelDrag();
+    try dndPump(f, &w);
+    try testing.expectEqual(ungrabs + 1, f.count(32, null));
+    // XdndSelection given up, its copy gone: nobody reads it after.
+    try testing.expectEqual(null, w.dnd.items);
+    const none = f.nth(22, null, -1).?;
+    try testing.expectEqual(0, none.card32(4));
+    try testing.expectEqual(a.xdnd_selection, none.card32(8));
+    // Nothing under the pointer but the root, whose proxy names itself.
+    const proxy: u32 = 0x660;
+    f.setProperty(0x100, a.xdnd_proxy, p.window, 32, std.mem.asBytes(&proxy), false);
+    f.setProperty(proxy, a.xdnd_proxy, p.window, 32, std.mem.asBytes(&proxy), false);
+    f.setProperty(proxy, a.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, 5)), false);
+    try holdPress(f, &w);
+    try moveTo(f, &w, 500, 140, 0);
+    f.setStack(0x100, 0, 0, 0);
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    try testing.expect(try w.startDrag(&items, .{}, null));
+    try dndPump(f, &w);
+    const e = lastMsg(f, a.xdnd_enter) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(proxy, e.dest);
+    try testing.expectEqual(0x100, e.window);
+    w.cancelDrag();
+}
+
+test "x11: #933: out of memory anywhere on a drop's way: taken or refused, never both, nothing leaked" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    var out: [64]SentMsg = undefined;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        const gpa = w.gpa;
+        w.gpa = fa.allocator();
+        w.dnd.gpa = fa.allocator();
+        const finished = sentMsgs(f, a.xdnd_finished, &out).len;
+        try dragIn(f, &w, .{ a.mime_text, 0, 0 });
+        try w.acceptDrag("text/plain");
+        f.send(&xdndMsg(w.window, a.xdnd_drop, .{ 0x777, 0, 1234, 0, 0 }));
+        try dndPump(f, &w);
+        f.setProperty(w.window, a.zui_xdnd, a.mime_text, 8, "hello", false);
+        f.send(&test_server.selectionNotify(1234, w.window, a.xdnd_selection, a.mime_text, a.zui_xdnd, true));
+        try dndPump(f, &w);
+        w.gpa = gpa;
+        w.dnd.gpa = gpa;
+        const fins = sentMsgs(f, a.xdnd_finished, &out);
+        try testing.expectEqual(finished + 1, fins.len);
+        const took = w.drops_len == 1;
+        try testing.expectEqual(@intFromBool(took), fins[fins.len - 1].l[1]);
+        if (took) try testing.expectEqualStrings("hello", w.dropData().?.data);
+        if (took) w.takeDrop();
+        _ = takeAll(&w, &evs);
+        f.forget();
+        if (!fa.has_induced_failure) break;
+    }
+}
+
+test "x11: #933: a SendEvent's BadWindow reaches the selections: an answer to a requestor gone ends" {
+    const f = try Fake.start(.{ .shm = false, .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = @splat('x');
+    _ = try w.setClipboard(&big);
+    try dndPump(f, &w);
+    f.send(&test_server.selectionRequest(60, w.window, 0x779, w.atoms.clipboard, w.atoms.utf8_string, 0x500));
+    try dndPump(f, &w);
+    var n: usize = 0;
+    for (w.clipboard.transfers) |t| n += @intFromBool(t.requestor == 0x779);
+    try testing.expectEqual(1, n);
+    var err: [32]u8 = @splat(0);
+    err[1] = bad_window;
+    std.mem.writeInt(u32, err[4..8], 0x779, .little);
+    err[10] = 25;
+    try w.handleError(&err, 1 << 40);
+    for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+    try testing.expect(!w.logged.isSet(bad_window));
+}
+
+test "x11: #933: let go: a Position owed goes before the drop; a release elsewhere than the last look, or during one over nothing, looks there first" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    // A Position owed at the release: sent on the Status, the drop on the
+    // next.
+    try dragOver(f, &w, 5, .{});
+    try w.dndPointer(true, false, 0, 510, 140, 551, 0);
+    try dndPump(f, &w);
+    try w.dndPointer(false, false, 1, 510, 140, 552, 0);
+    try dndPump(f, &w);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_drop));
+    try testing.expectEqual(510 << 16 | 140, lastMsg(f, a.xdnd_position).?.l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(552, (lastMsg(f, a.xdnd_drop) orelse return error.TestUnexpectedResult).l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_finished, .{ 0x600, 1, a.xdnd_action_copy, 0, 0 }));
+    try dndPump(f, &w);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    f.forget();
+    // Let go at another point, no motion before: a look there, its
+    // Position, then the drop.
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try w.dndPointer(false, false, 1, 530, 140, 600, 0);
+    try dndPump(f, &w);
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_drop));
+    try testing.expectEqual(530 << 16 | 140, lastMsg(f, a.xdnd_position).?.l[2]);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expect(lastMsg(f, a.xdnd_drop) != null);
+    w.cancelDrag();
+    _ = endOf(&w);
+    // Let go during a look over nothing: a Leave, cancelled.
+    var out: [8]SentMsg = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    const leaves = sentMsgs(f, a.xdnd_leave, &out).len;
+    f.setStack(0x100, 0, 0, 0);
+    try w.dndPointer(true, false, 0, 700, 140, 610, 0);
+    try w.dndPointer(false, false, 1, 700, 140, 611, 0);
+    try dndPump(f, &w);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    try testing.expectEqual(leaves + 1, sentMsgs(f, a.xdnd_leave, &out).len);
+}
+
+test "x11: #933: XdndSelection lost and the button let go in one read: no drop sent, cancelled" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.send(&test_server.selectionClear(700, w.window, a.xdnd_selection));
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(null, lastMsg(f, a.xdnd_drop));
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #933: a source with no XdndTypeList though it said more: the Enter's three types stand" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    f.setStack(w.window, 0, 10, 20);
+    f.send(&xdndMsg(w.window, a.xdnd_enter, .{ 0x777, 5 << 24 | 1, a.mime_text, 0, 0 }));
+    f.send(&xdndMsg(w.window, a.xdnd_position, .{ 0x777, 0, 110 << 16 | 70, 1000, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 100, .y = 50, .text = true } }, takeAll(&w, &evs)[0]);
+}
+
+test "x11: #933: out of memory copying a drag out's data for another of the app's windows: a leave there, cancelled" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    var evs: [16]Event = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    f.setStack(o.window, 0, 400, 100);
+    try moveTo(f, &w, 410, 110, 0);
+    _ = takeAll(o, &evs);
+    try o.acceptDrag("text/plain");
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const gpa = w.gpa;
+    w.gpa = fa.allocator();
+    try w.dndPointer(false, false, 1, 410, 110, 600, 0);
+    w.gpa = gpa;
+    try testing.expect(fa.has_induced_failure);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    try testing.expectEqual(null, o.dropData());
+}
+
+/// #937: an fcitx input method ready on a socket pair, the window's; the
+/// test keeps the bus's end (`bus.deinit` only: the window frees the IM).
+fn withDbusIm(w: *Window) !InputMethod.TestPair {
+    var pair: InputMethod.TestPair = try .ready(testing.allocator);
+    w.dbus_im = pair.im;
+    pair.im = undefined;
+    return pair;
+}
+
+/// Turns the window a few times (test-only).
+fn imTurns(w: *Window, n: usize) !void {
+    for (0..n) |_| _ = try w.wait(5);
+}
+
+test "x11: #937: keys through the D-Bus input method: FocusIn, the caret on the root once the place is known, a commit and a key it gives back in order" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    // Nothing takes text yet: not focused.
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    // The server's repeats go through it, zui's off.
+    try testing.expect(w.xim_repeat);
+    try imTurns(&w, 20);
+    {
+        // The fake's origin is 100, 50.
+        var rect = try bus.expectCall("SetCursorRect", ic);
+        defer rect.deinit(testing.allocator);
+        var r = rect.message.reader();
+        try testing.expectEqual(@as(i32, 130), try r.int32());
+        try testing.expectEqual(@as(i32, 90), try r.int32());
+    }
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    var k1 = try bus.takeKey(ic);
+    {
+        var r = k1.message.reader();
+        try testing.expectEqual(@as(u32, 'a'), try r.uint32());
+        try testing.expectEqual(@as(u32, tk.a), try r.uint32());
+    }
+    var k2 = try bus.takeKey(ic);
+    // Held while the IM has them: nothing yet.
+    var evs: [16]Event = undefined;
+    try imTurns(&w, 5);
+    for (takeAll(&w, &evs)) |e| try testing.expect(e == .keyboard_enter);
+    try bus.fcitxSignal(":1.5", "CommitString", "s", "\x02\x00\x00\x00\xc3\xa1\x00");
+    try bus.answer(":1.5", &k1, true);
+    try bus.answer(":1.5", &k2, false);
+    try imTurns(&w, 20);
+    const got = takeAll(&w, &evs);
+    var tb: [16]u8 = undefined;
+    try testing.expectEqualStrings("á", typedText(got, &tb));
+    try testing.expectEqual(2, got.len);
+    try testing.expect(got[0] == .text);
+    try testing.expect(got[1] == .key and !got[1].key.pressed and got[1].key.code == tk.a - 8);
+    // The window moved: the caret again, on the root.
+    f.setOrigin(200, 50);
+    try sendWait(f, &w, &focusEvent_(&w, false, 3));
+    try bus.skipCall("FocusOut", ic);
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    // The place it had first, then where it is now.
+    for ([_]i32{ 130, 230 }) |x| {
+        var rect = try bus.expectCall("SetCursorRect", ic);
+        defer rect.deinit(testing.allocator);
+        var r = rect.message.reader();
+        try testing.expectEqual(x, try r.int32());
+    }
+}
+
+test "x11: #937: a D-Bus input method that never gets ready: XIM instead, from the environment" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    w.zone_env = .init(testing.allocator);
+    try w.zone_env.?.put("XMODIFIERS", "@im=test");
+    var bus: InputMethod.TestPair = try .init(testing.allocator, &InputMethod.fcitx);
+    w.dbus_im = bus.im;
+    bus.im = undefined;
+    defer bus.bus.deinit();
+    for (0..2) |_| {
+        try bus.skipCall("AddMatch", "/org/freedesktop/DBus");
+        var c = try bus.expectCall("CreateInputContext", InputMethod.fcitx.path);
+        defer c.deinit(testing.allocator);
+        try bus.errorFrom(":1.5", c.message, "org.freedesktop.DBus.Error.ServiceUnknown");
+        try imTurns(&w, 10);
+    }
+    try testing.expect(w.dbus_im == null);
+    try testing.expect(w.xim.name_len > 0);
+    // Keys the app's again.
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    var evs: [8]Event = undefined;
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: #937 review: the first window retired, a D-Bus input method that never gets ready: XIM for the others" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    w.zone_env = .init(testing.allocator);
+    try w.zone_env.?.put("XMODIFIERS", "@im=test");
+    var bus: InputMethod.TestPair = try .init(testing.allocator, &InputMethod.fcitx);
+    w.dbus_im = bus.im;
+    bus.im = undefined;
+    defer bus.bus.deinit();
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    w.retire();
+    for (0..2) |_| {
+        try bus.skipCall("AddMatch", "/org/freedesktop/DBus");
+        var c = try bus.expectCall("CreateInputContext", InputMethod.fcitx.path);
+        defer c.deinit(testing.allocator);
+        try bus.errorFrom("org.freedesktop.DBus", c.message, "org.freedesktop.DBus.Error.ServiceUnknown");
+        try imTurns(&w, 10);
+    }
+    try testing.expect(w.dbus_im == null);
+    try testing.expect(o.xim.name_len > 0 and o.xim.state != .off);
+    try testing.expect(w.xim.state == .off);
+}
+
+test "x11: #937 review: no keymap yet, or nothing taking text (a password field): keys the app's, not the D-Bus input method's" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    const km = w.keys.keymap;
+    w.keys.keymap = null;
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    w.keys.keymap = km;
+    var evs: [8]Event = undefined;
+    var keyed = false;
+    for (takeAll(&w, &evs)) |e| keyed = keyed or e == .key;
+    try testing.expect(keyed);
+    // A field that gives no caret: FocusOut, its keys never sent.
+    try w.setTextInput(null);
+    try bus.skipCall("FocusOut", ic);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 12));
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+    // Nothing more went to the IM: the next call is the caret's once a
+    // field takes text again.
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+}
+
+test "x11: #937: another window closed with keys the D-Bus input method holds: dropped, the first's keys still go" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    const o = try w.openWindow("Two", 300, 200);
+    try sendWait(f, &w, &focusEvent_(o, true, 3));
+    try o.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    try sendWait(f, &w, &keyEvent_(o, true, tk.a, 0, 10));
+    var k1 = try bus.takeKey(ic);
+    o.close();
+    try bus.skipCall("FocusOut", ic);
+    // #949 review: what answers its focus nobody's until this is answered.
+    var reset = try bus.expectCall("Reset", ic);
+    reset.deinit(testing.allocator);
+    try bus.answer(":1.5", &k1, false);
+    try imTurns(&w, 10);
+    var evs: [8]Event = undefined;
+    for (takeAll(&w, &evs)) |e| try testing.expect(e != .key and e != .text);
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 12));
+    var k2 = try bus.takeKey(ic);
+    try bus.answer(":1.5", &k2, false);
+    try imTurns(&w, 10);
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: #949 review: popups synced empty while the D-Bus input method waits for the window's place: the place still lands, the caret sent" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try testing.expect(w.canPopup());
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    // The frame's popups synced (none) before the place's answer.
+    try w.syncPopups(&.{});
+    try w.syncPopups(&.{});
+    try imTurns(&w, 20);
+    var rect = try bus.expectCall("SetCursorRect", ic);
+    defer rect.deinit(testing.allocator);
+    var r = rect.message.reader();
+    try testing.expectEqual(@as(i32, 130), try r.int32());
+}
+
+test "x11: #949 review: a drag out let go during a look that finds another of the app's windows: dropped once it takes it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const a = w.atoms;
+    var evs: [16]Event = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.setStack(0x100, o.window, 0, 0);
+    f.setStack(o.window, 0, 400, 100);
+    try w.dndPointer(true, false, 0, 410, 110, 560, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 561, 0);
+    try dndPump(f, &w);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    try testing.expectEqual(null, endOf(&w));
+    // Its next frame takes it: the drop.
+    try o.acceptDrag("text/plain");
+    try dndPump(f, &w);
+    try testing.expectEqual(Event{ .drop = .{ .x = 10, .y = 10 } }, takeAll(o, &evs)[0]);
+    try testing.expectEqualStrings("hi", o.dropData().?.data);
+    try testing.expectEqual(.copy, endOf(&w).?);
+    // Refused by its frame: a leave, cancelled.
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    try w.dndPointer(true, false, 0, 410, 110, 570, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 571, 0);
+    try dndPump(f, &w);
+    _ = takeAll(o, &evs);
+    try o.acceptDrag(null);
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+    // Never answered: cancelled past the Status time.
+    w.dnd_status_ms = 300;
+    try dragOver(f, &w, 5, .{});
+    f.setStack(0x100, o.window, 0, 0);
+    try w.dndPointer(true, false, 0, 410, 110, 580, 0);
+    try w.dndPointer(false, false, 1, 410, 110, 581, 0);
+    try dndPump(f, &w);
+    try testing.expect(takeAll(o, &evs)[0] == .drag_enter);
+    try testing.expectEqual(null, endOf(&w));
+    std.Io.sleep(testing.io, .fromMilliseconds(320), .awake) catch {};
+    try dndPump(f, &w);
+    try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
+}
+
+test "x11: #949 review: the release ending a drag out lets go of the press it began from: no drag out after without a button held" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    try dragOver(f, &w, 5, .{});
+    try releaseAt(f, &w, 500, 140);
+    try testing.expectEqual(null, w.press);
+    w.cancelDrag();
+    _ = endOf(&w);
+    const items = [_]formats.Item{.{ .mime = "text/plain", .data = "hi" }};
+    try testing.expect(!try w.startDrag(&items, .{}, null));
+}
+
+test "x11: #949 review: the first window retired with fingers down on it: they're forgotten, the others' touches heard" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try f.waitSeq(w.conn.sent);
+    for (0..max_touches) |i| try sendTouch(f, &w, xinput.ev.touch_begin, @intCast(i), 1, 1, 1);
+    var evs: [16]Event = undefined;
+    try testing.expectEqual(max_touches, takeAll(&w, &evs).len);
+    w.retire();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 20, .source = 8, .window = o.window, .x = 7, .y = 8 });
+    try testing.expectEqualSlices(Event, &.{.{ .touch = .{ .id = 20, .phase = .down, .x = 7, .y = 8 } }}, takeAll(o, &evs));
+}
+
+test "x11: #949 review: touches and gestures refused after they began (another window's selection): the fingers down and the gesture cancelled first" {
+    var opts: test_server.Options = .{ .shm = false };
+    opts.xi_minor = 4;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual(4, w.xi_minor);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    var gb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .fingers = 3, .window = w.window }));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    f.acquire();
+    f.opts.xi_select_refused = true;
+    f.release();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    for (0..5) |_| {
+        try f.waitSeq(w.conn.sent);
+        _ = try w.wait(5);
+    }
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 2, .phase = .cancel, .x = 9, .y = 9 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .cancel, .fingers = 3 } },
+    }, takeAll(&w, &evs));
+}
+
+test "x11: #949 review: a menu's pointer grab held only once asked again: the fingers down since cancelled then" {
+    var opts = with_compositor;
+    opts.xi_minor = 4;
+    opts.grab_refusals = 2;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.refused, w.grab_pointer);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+    // A key asks again: granted, the finger cancelled.
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 4));
+    try settle(&w);
+    try settle(&w);
+    try testing.expectEqual(.held, w.grab_pointer);
+    var cancelled = false;
+    for (takeAll(&w, &evs)) |e| if (e == .touch) {
+        try testing.expectEqual(Event.Touch.Phase.cancel, e.touch.phase);
+        cancelled = true;
+    };
+    try testing.expect(cancelled);
 }

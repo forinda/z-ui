@@ -330,13 +330,13 @@ pub const Event = union(enum) {
 pub const Dropped = struct { kind: []const u8, data: []const u8 };
 
 /// The kind a drop was read as, from the MIME type asked for: a URI
-/// list, text (of any of its types), a PNG or a JPEG; "" for anything
-/// else.
+/// list, text (of any of its types), a PNG or a JPEG, case aside (RFC
+/// 2045 § 5.1); "" for anything else.
 pub fn dropKind(mime: []const u8) []const u8 {
-    if (std.mem.eql(u8, mime, "text/uri-list")) return "text/uri-list";
+    if (std.ascii.eqlIgnoreCase(mime, "text/uri-list")) return "text/uri-list";
     if (std.ascii.eqlIgnoreCase(mime, "image/png")) return "image/png";
     if (std.ascii.eqlIgnoreCase(mime, "image/jpeg")) return "image/jpeg";
-    if (std.mem.startsWith(u8, mime, "text/plain") or std.mem.eql(u8, mime, "UTF8_STRING")) return "text/plain";
+    if (std.ascii.startsWithIgnoreCase(mime, "text/plain") or std.ascii.eqlIgnoreCase(mime, "UTF8_STRING")) return "text/plain";
     return "";
 }
 
@@ -420,6 +420,14 @@ test "a pen step means a pointer event: touching the left button, the stylus but
     p.phase = .down;
     p.mods = .{ .shift = true };
     try testing.expect(p.pointer().pointer_button.mods.shift);
+}
+
+test "dropKind: MIME types case aside (#949 review)" {
+    try std.testing.expectEqualStrings("text/plain", dropKind("TEXT/PLAIN;charset=utf-8"));
+    try std.testing.expectEqualStrings("text/plain", dropKind("utf8_string"));
+    try std.testing.expectEqualStrings("text/uri-list", dropKind("Text/URI-List"));
+    try std.testing.expectEqualStrings("image/png", dropKind("IMAGE/PNG"));
+    try std.testing.expectEqualStrings("", dropKind("text/html"));
 }
 
 test "events come out in order" {

@@ -76,6 +76,10 @@ pub const Options = struct {
     /// with the label's color where the icon says `currentColor`.
     /// Presentational: the tab is read by its label.
     icons: []const ?Icon = &.{},
+    /// Tabs that don't close, by index (shorter than the tabs: the rest
+    /// do), in a closable strip: no close button, and neither a middle
+    /// click nor Ctrl+W closes them.
+    fixed: []const bool = &.{},
 };
 
 /// A tab moved: `from` its index now, `to` its index once moved (the
@@ -125,6 +129,22 @@ pub fn tabs(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, 
 
 fn iconOf(opts: Options, k: usize) ?Icon {
     return if (k < opts.icons.len) opts.icons[k] else null;
+}
+
+/// A tab's width in pixels in `f`'s theme (without `Options.style`):
+/// its text's, with room for a close button or modified dot
+/// (`button`) and an icon (`with_icon`).
+pub fn tabWidth(f: *const Ui.Frame, text: []const u8, button: bool, with_icon: bool) f32 {
+    const s = f.scale;
+    const pad = f.theme.spacing.lg * s;
+    const bgap = @round(pad / 2);
+    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * s) else 0;
+    return @ceil(tw + 2 * pad + (if (button) @round(24 * s) + bgap else 0) + (if (with_icon) @round(16 * s) + bgap else 0));
+}
+
+/// Whether tab `k` has a close button and closes.
+fn closes(opts: Options, k: usize) bool {
+    return opts.closable and !(k < opts.fixed.len and opts.fixed[k]);
 }
 
 fn isModified(opts: Options, k: usize) bool {
@@ -177,7 +197,6 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var sel = old;
     const c = f.theme.colors;
     const s = f.scale;
-    const size = f.theme.text_sizes.body * s;
     const pad = f.theme.spacing.lg * s;
     const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it
@@ -186,10 +205,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // Where each tab starts in the unscrolled strip; xs[n] is its width.
     const xs = try f.arena.alloc(f32, n + 1);
     xs[0] = 0;
-    for (labels, 0..) |text, k| {
-        const tw = if (f.faces.len > 0) measure.width(f.faces, text, size) else 0;
-        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + (if (opts.closable or isModified(opts, k)) bsize + bgap else 0) + (if (iconOf(opts, k) != null) icon_size + bgap else 0));
-    }
+    for (labels, 0..) |text, k| xs[k + 1] = xs[k] + tabWidth(f, text, closes(opts, k) or isModified(opts, k), iconOf(opts, k) != null);
     const closed = try f.arena.alloc(usize, f.events.len);
     var n_closed: usize = 0;
     try f.pushId(id);
@@ -203,7 +219,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     for (0..n) |k| {
         const ti = f.interaction(tabId(f, k));
         if (ti.clicked) clicked_tab = k;
-        if (opts.closable and f.interaction(closeId(f, k)).clicked) clicked_close = k;
+        if (closes(opts, k) and f.interaction(closeId(f, k)).clicked) clicked_close = k;
         if (opts.reorder and ti.pressed) st.held = k;
     }
     // Events in the order they came: a click counts at its release.
@@ -222,7 +238,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         switch (e) {
             .pointer_button => if (opts.closable) for (0..n) |k| {
                 if (!common.middlePressed(f, ev, tabId(f, k), .{}) and !common.middlePressed(f, ev, closeId(f, k), .{})) continue;
-                if (kind == .move) break;
+                if (kind == .move or !closes(opts, k)) break;
                 kind = .close;
                 n_closed = addOnce(closed, n_closed, k);
             },
@@ -234,7 +250,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
                 const m = k.mods;
                 if (m.alt or m.super) continue;
                 if (m.ctrl and !m.shift and k.sym == .w and !k.repeat) {
-                    if (!opts.closable or kind == .move) continue;
+                    if (!closes(opts, sel) or kind == .move) continue;
                     kind = .close;
                     n_closed = addOnce(closed, n_closed, sel);
                 } else if (m.ctrl and m.shift and (k.sym == .page_up or k.sym == .page_down)) {
@@ -323,15 +339,16 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         const cr: Rect = .{ .x = r.x + r.w - bgap - bsize, .y = @round(r.y + (r.h - bsize) / 2), .w = bsize, .h = bsize };
         const cid = closeId(f, k);
         const cvis = clipX(cr, rect);
-        const ci = if (!opts.closable) Interaction{} else if (cvis.w > 0) try f.interact(cid, cvis, .{ .click = true }) else f.interaction(cid);
+        const can_close = closes(opts, k);
+        const ci = if (!can_close) Interaction{} else if (cvis.w > 0) try f.interact(cid, cvis, .{ .click = true }) else f.interaction(cid);
         const mod = isModified(opts, k);
         try f.beginNode(.{ .id = tid, .role = .tab, .label = text, .bounds = r, .selected = chosen, .controls = if (chosen) opts.panel else .none });
         if (mod) f.semantics.nodes.items[f.semantics.nodes.items.len - 1].description = "Modified";
-        if (opts.closable) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
+        if (can_close) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
         if (hovered and !chosen) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control } });
-        var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (opts.closable or mod) r.w - bsize - bgap else r.w, .h = r.h };
+        var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (can_close or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
             try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
             text_r.x += icon_size + bgap;
@@ -340,11 +357,11 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
         // Hovered, or the chosen tab with the keyboard: its close button,
         // when it has one.
-        if (mod and !(opts.closable and (hovered or (chosen and i.focused)))) {
+        if (mod and !(can_close and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
             try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
-        } else if (opts.closable and (chosen or hovered)) {
+        } else if (can_close and (chosen or hovered)) {
             if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
             try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
         }
@@ -939,6 +956,38 @@ test "#432: a middle click on a tab closes it; Ctrl+W closes the chosen one whil
     x.button(.middle, p[0], p[1], true);
     try x.frame();
     try testing.expectEqual(0, x.r.closed.len);
+}
+
+test "#947: a fixed tab has no close button, and neither a middle click nor Ctrl+W closes it" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.opts.fixed = &.{ false, true };
+    x.sel = 1;
+    try x.frame();
+    try testing.expect(x.closeOf(0) != null);
+    try testing.expectEqual(null, x.closeOf(1));
+    try testing.expect(x.closeOf(2) != null);
+    try testing.expectEqual(0, x.paths); // the chosen tab's close button isn't drawn
+    const one = x.at(1);
+    x.button(.middle, one[0], one[1], true);
+    x.button(.middle, one[0], one[1], false);
+    try x.frame();
+    try testing.expectEqual(0, x.r.closed.len);
+    t_ui.key(&x.t.ui, .tab);
+    try x.frame();
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqual(0, x.r.closed.len);
+    // A middle click on a tab that closes, and Ctrl+W on the fixed one
+    // chosen, in one frame: only the first closes.
+    const two = x.at(2);
+    x.button(.middle, two[0], two[1], true);
+    x.button(.middle, two[0], two[1], false);
+    t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
+    try x.frame();
+    try testing.expectEqualSlices(usize, &.{2}, x.r.closed);
 }
 
 test "#432: a close and a choice in one frame both come back, in the order they came" {

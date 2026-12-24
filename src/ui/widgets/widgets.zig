@@ -220,8 +220,10 @@ pub const DockPanel = dock_mod.Panel;
 pub const DockArea = dock_mod.Area;
 /// Left, right or bottom.
 pub const DockEdge = dock_mod.Edge;
-/// How a `Dock` is built (minimum size, cap).
+/// How a `Dock` is built (minimum size, cap, strip actions).
 pub const DockOptions = dock_mod.Options;
+/// The app's buttons in an area's strip for its shown panel (#947).
+pub const DockStripActions = dock_mod.StripActions;
 /// A dock being built: its center, then each area (`next`).
 pub const DockView = dock_mod.DockView;
 /// Starts a `Dock` in a rect (`dock.beginDock`).

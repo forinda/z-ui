@@ -389,7 +389,7 @@ pub const PictureProps = struct {
 /// carries yet (a tab strip's closes and moves).
 // ponytail: tabs neither close nor move: `tabBar`'s results as messages
 // (`.close`, `.move` events) would bring them.
-const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder", "field" };
+const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder", "field", "strip_actions" };
 
 /// A kind's props: `Common`, then its container's or widget's own
 /// (its `Options` but `key`, `history`, `on_key`, `texts`, `panel` and
@@ -563,6 +563,8 @@ pub fn Ui(comptime App: type) type {
             columns: []const w.Column = &.{},
             row_fn: ?*const fn (*const App, *Self, usize) Node = null,
             cell_fn: ?*const fn (*const App, *Self, usize, usize) Node = null,
+            /// A dock's strip actions: the node for a panel's index.
+            strip_fn: ?*const fn (*const App, *Self, usize) Node = null,
             /// Messages carrying a row's index, or a move.
             at_msg: ?*const fn (usize) Msg = null,
             move_msg: ?*const fn (Move) Msg = null,
@@ -650,6 +652,17 @@ pub fn Ui(comptime App: type) type {
                             return @unionInit(Msg, @tagName(tag), i);
                         }
                     }.m;
+                    return n;
+                }
+
+                /// A dock's strip actions (`DockOptions.strip_actions`):
+                /// the node `make_actions` makes for the shown panel's index in
+                /// `Dock.panels`, built at its strip's end before the menu,
+                /// `Panel.actions_width` wide, its widgets' state kept by
+                /// the panel's id wherever it's docked.
+                pub fn stripActions(n: This, comptime make_actions: fn (*const App, *Self, usize) Node) This {
+                    if (comptime k != .dock) @compileError("builder: a " ++ @tagName(k) ++ " has no strip actions");
+                    if (!n.any.dead) n.any.strip_fn = make_actions;
                     return n;
                 }
 
@@ -2048,6 +2061,21 @@ pub fn Ui(comptime App: type) type {
             }
         }
 
+        /// A dock's strip actions: the node the app's function makes for
+        /// the shown panel, laid out in its strip, by the panel's path.
+        const StripCtx = struct {
+            ui: *Self,
+            a: *Any,
+
+            fn build(ctx: *anyopaque, _: *Frame, i: usize, r: Rect) anyerror!void {
+                const c: *StripCtx = @ptrCast(@alignCast(ctx));
+                const d: *w.Dock = @ptrCast(@alignCast(c.a.bound.?));
+                const node_ = c.a.strip_fn.?(c.ui.app, c.ui, i);
+                if (c.ui.failed) |e| return e;
+                try c.ui.buildOne(node_.any, childPath(panelPath(c.a.path, d.panels[i].id), null, .dock, 3), r, false);
+            }
+        };
+
         /// A dock layout's stacks' shown panels, each from the app's function.
         fn layoutPanels(ui: *Self, a: *Any, v: anytype) anyerror!void {
             var seen: PanelPaths = .{};
@@ -2344,6 +2372,8 @@ pub fn Ui(comptime App: type) type {
                             var o = optsOf(w.PanelOptions, p, 0);
                             o.title = a.text;
                             const v = try w.beginPanel(f, r, o);
+                            // Its inside failing: its node and style closed.
+                            errdefer v.end();
                             _ = try ui.buildRoom(a, a.kids.items, v.rect, false);
                             v.end();
                         },
@@ -2445,9 +2475,14 @@ pub fn Ui(comptime App: type) type {
                             if (res.moved) |mv| if (a.move_msg) |m| try ui.send(m(mv), eventAt(f, from, .any));
                         },
                         .dock => {
-                            var v = try w.beginDock(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), optsOf(w.DockOptions, p, a.path));
-                            // A panel that fails ends the dock first: none left open.
+                            var o = optsOf(w.DockOptions, p, a.path);
+                            var sc: StripCtx = .{ .ui = ui, .a = a };
+                            if (a.strip_fn != null) o.strip_actions = .{ .ctx = &sc, .build = StripCtx.build };
+                            var v = try w.beginDock(f, @src(), r, @ptrCast(@alignCast(a.bound.?)), o);
+                            // A panel that fails ends the dock first: none left
+                            // open, no more strip actions asked for.
                             ui.dockPanels(a, &v) catch |e| {
+                                v.actions = null;
                                 v.end() catch {};
                                 return e;
                             };
@@ -4618,7 +4653,7 @@ test "#920 review: a list row or a table cell the tree gets wrong is refused bef
 /// #935: a dock and a dock layout, each panel the app's function's node.
 const Docks = struct {
     gpa: std.mem.Allocator,
-    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after } = .dock,
+    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after, actions, bad_actions, failing_actions } = .dock,
     /// `fail_after`: the node after the layout fails.
     fail: bool = false,
     dock_panels: [3]w.DockPanel = .{
@@ -4637,7 +4672,7 @@ const Docks = struct {
     low: std.ArrayList(u8) = .empty,
     log: std.ArrayList(Msg) = .empty,
 
-    pub const Msg = union(enum) { detached: usize };
+    pub const Msg = union(enum) { detached: usize, cleared };
     pub fn update(app: *Docks, msg: Msg) !void {
         try app.log.append(app.gpa, msg);
     }
@@ -4656,7 +4691,7 @@ const Docks = struct {
     fn panel(app: *const Docks, ui: *Ui(Docks), i: usize) Ui(Docks).Node {
         if (app.mode == .bad_dock or app.mode == .bad_layout) return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
         // By id: a dock's indexes move with its tabs.
-        const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers) app.dock_panels[i] else app.lay_panels[i];
+        const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers or app.mode == .actions or app.mode == .bad_actions or app.mode == .failing_actions) app.dock_panels[i] else app.lay_panels[i];
         const body = ui.label(ui.fmt("{s} body", .{p.title}));
         // Taller than its stack: what's past it is clipped.
         if (app.mode == .tall and std.mem.eql(u8, p.id, "a")) return ui.column().set(.cross_align, .stretch).mount(.{ ui.column().set(.height, .fixed(320)), ui.textField("Deep", .note) }).node();
@@ -4664,10 +4699,23 @@ const Docks = struct {
         if (!std.mem.eql(u8, p.id, "terminal") and !std.mem.eql(u8, p.id, "a")) return body.node();
         return ui.column().set(.cross_align, .stretch).mount(.{ body, ui.textField("Note", .note) }).node();
     }
+    /// #947: the terminal's strip action.
+    fn actions(app: *const Docks, ui: *Ui(Docks), i: usize) Ui(Docks).Node {
+        if (app.mode == .bad_actions) return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
+        // A panel whose inside fails as it's built (review of #949).
+        if (app.mode == .failing_actions) return ui.panel("Strip").mount(.{ui.custom(true, struct {
+            fn draw(fail: bool, _: *Frame, _: Rect) !void {
+                if (fail) return error.TestFailed;
+            }
+        }.draw)}).node();
+        if (!std.mem.eql(u8, app.dock_panels[i].id, "terminal")) return ui.row().node();
+        return ui.row().mount(.{ui.button("Clear").on(.click, .cleared)}).node();
+    }
     fn screen(app: *const Docks, ui: *Ui(Docks)) void {
         const root = ui.root();
         _ = switch (app.mode) {
             .dock, .bad_dock => root.mount(.{ui.dock(.dock, panel).mount(.{ui.label("Editor")})}),
+            .actions, .bad_actions, .failing_actions => root.mount(.{ui.dock(.dock, panel).stripActions(actions).mount(.{ui.label("Editor")})}),
             .layout, .bad_layout, .tall, .dup => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
             .no_center => root.mount(.{ui.dock(.dock, panel)}),
             .two_centers => root.mount(.{ui.dock(.dock, panel).mount(.{ ui.label("One"), ui.label("Two") })}),
@@ -4953,6 +5001,60 @@ test "review of #935: a panel detached in a frame that fails is heard by update 
     try testing.expectEqualDeep(&[_]Docks.Msg{.{ .detached = 0 }}, app.log.items);
 }
 
+test "builder #947: a dock's strip actions: the shown panel's node in its strip, its widgets' ids kept when it moves edge, its messages heard" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .actions };
+    defer app.deinit();
+    try app.init();
+    app.dock_panels[0].actions_width = 80;
+    try runDocks(&t, &app, Nothing{});
+    const clear = try nodeIn(t.ui.semantics, .button, "Clear");
+    const bar = try nodeIn(t.ui.semantics, .tab_list, "Panels");
+    try testing.expectEqual(bar.bounds.x + bar.bounds.w, clear.bounds.x);
+    try testing.expect(clear.bounds.y < bar.bounds.y + bar.bounds.h);
+    app.dock_panels[0].edge = .right;
+    // Wide enough for its tab and the actions (review of #947: else they're left out).
+    app.dock.areas.getPtr(.right).* = .{ .shown = true, .size = 0.5 };
+    try runDocks(&t, &app, Nothing{});
+    const moved = try nodeIn(t.ui.semantics, .button, "Clear");
+    try testing.expectEqual(clear.id, moved.id);
+    try testing.expect(moved.bounds.y < clear.bounds.y); // the right area's strip, at the top
+    try runDocks(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .button, "Clear") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualDeep(&[_]Docks.Msg{.cleared}, app.log.items);
+}
+
+test "builder #947: a strip action the tree gets wrong ends the dock without building another area's: nothing left open" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // The tree wrong, or a panel in the strip failing as it's built:
+    // its node and style closed too (review of #949).
+    for ([_]@FieldType(Docks, "mode"){ .bad_actions, .failing_actions }) |m| {
+        var app: Docks = .{ .gpa = testing.allocator, .mode = m };
+        defer app.deinit();
+        try app.init();
+        // Two areas with room for their actions: the first fails, the
+        // second's never asked for (review of #949).
+        for (&app.dock_panels) |*p| p.actions_width = 40;
+        app.dock.areas.getPtr(.left).* = .{ .shown = true, .size = 0.5 };
+        var f = try t.frame(900, 400, 1);
+        const styles = f.themes.items.len;
+        if (m == .bad_actions) {
+            try testing.expectError(error.FieldWithoutOneControl, render(&f, &app, Docks.screen));
+        } else try testing.expectError(error.TestFailed, render(&f, &app, Docks.screen));
+        try testing.expectEqual(0, f.semantics.open.items.len);
+        try testing.expectEqual(styles, f.themes.items.len);
+        try f.end();
+    }
+}
+
 test "builder #935: a dock without one center is an error before it's built: nothing left open" {
     var t: t_ui.TestUi = undefined;
     try t.init();
@@ -4987,7 +5089,7 @@ test "builder #935: out of memory in a dock or a dock layout is an error from re
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
-    for ([_]@FieldType(Docks, "mode"){ .dock, .layout }) |m| try testing.checkAllAllocationFailures(testing.allocator, struct {
+    for ([_]@FieldType(Docks, "mode"){ .dock, .layout, .actions }) |m| try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator, tu: *t_ui.TestUi, mode: @FieldType(Docks, "mode")) !void {
             var app: Docks = .{ .gpa = gpa, .mode = mode };
             defer app.deinit();

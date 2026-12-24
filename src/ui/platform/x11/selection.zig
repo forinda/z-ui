@@ -17,6 +17,10 @@
 //! pair answered as a request of its own, those that weren't None in
 //! the list written back, one SelectionNotify.
 //!
+//! #933: XdndSelection is a selection of its own (`Which.xdnd`): a drag
+//! out's data served as a copy's, a drop read as one type straight away
+//! (`readAs`, `takeRead`).
+//!
 //! #932: at exit the copy is handed to a clipboard manager
 //! (https://www.freedesktop.org/wiki/ClipboardManager/, `save`): the
 //! types in SAVE_TARGETS, ConvertSelection of CLIPBOARD_MANAGER, the
@@ -50,7 +54,7 @@
 //! read is reused for `reuse_ms`, not until the owner changes; TARGETS
 //! refused: UTF8_STRING asked alone; PRIMARY not handed to a clipboard
 //! manager; one MULTIPLE read at a time, its INCR pairs within
-//! `max_transfers`; no XDND (#933); INCR answers copy their data, at most
+//! `max_transfers`; INCR answers copy their data, at most
 //! `max_transfers`; one read at a time, one read's data kept (an app
 //! pasting two offered types each frame reads them in turn); a copy before any input stays in
 //! the window; a requestor gone is seen by BadWindow or the timeout;
@@ -101,7 +105,7 @@ pub const save_total_ms = 5000;
 pub const Saved = enum { none, waiting, done, refused, timed_out };
 
 /// Which selection.
-pub const Which = enum { clipboard, primary };
+pub const Which = enum { clipboard, primary, xdnd };
 
 /// PropertyNotify's states: a new value, and deleted.
 pub const new_value = 0;
@@ -365,10 +369,10 @@ pub const Ctx = struct {
     time: u32,
     /// The monotonic clock (ms).
     now: i64,
-    /// Every selection's answers (the clipboard's and the primary's): a
-    /// requestor's mask goes back only when none of them still goes to
-    /// it.
-    answers: [2]?*const [max_transfers]Transfer = .{ null, null },
+    /// Every selection's answers (the clipboard's, the primary's and
+    /// #933's XdndSelection's): a requestor's mask goes back only when
+    /// none of them still goes to it.
+    answers: [3]?*const [max_transfers]Transfer = .{ null, null, null },
 };
 
 /// An INCR answer going to a requestor.
@@ -428,6 +432,8 @@ pub const Selection = struct {
     /// Whether the window owns the selection (and since when).
     owned: bool = false,
     owned_at: u32 = 0,
+    /// `disown`'s SetSelectionOwner None (at this copy's time) owed.
+    relinquish: ?u32 = null,
     /// GetSelectionOwner on its way after a copy.
     owner_seq: u64 = 0,
     transfers: [max_transfers]Transfer = @splat(.{}),
@@ -526,7 +532,28 @@ pub const Selection = struct {
         s.owner_seq = try cx.conn.send(getOwner(&b8, s.atom), &.{});
         s.owned = true;
         s.owned_at = cx.time;
+        s.relinquish = null;
         return true;
+    }
+
+    /// #933 review: gives the selection up (SetSelectionOwner None at
+    /// the copy's time, when the out buffer takes it) and forgets the
+    /// copy: a drag out ended, no client reads its data after. Answers
+    /// under way keep their own copies.
+    /// #949 review: one the out buffer can't take now (no room, no
+    /// memory) owed (`relinquish`), sent by `tick`.
+    pub fn disown(s: *Selection, cx: Ctx) Connection.Error!void {
+        if (s.owned) {
+            s.relinquish = s.owned_at;
+            try s.relinquishOwed(cx);
+        }
+        s.dropItems();
+    }
+
+    fn relinquishOwed(s: *Selection, cx: Ctx) Connection.Error!void {
+        const at = s.relinquish orelse return;
+        var b16: [16]u8 = undefined;
+        if (try put(cx, setOwner(&b16, 0, s.atom, at)) != null) s.relinquish = null;
     }
 
     fn dropItems(s: *Selection) void {
@@ -611,6 +638,39 @@ pub const Selection = struct {
         rd.want_len = want_len;
         rd.stage = .targets;
         rd.deadline = cx.now + s.read_timeout;
+    }
+
+    /// #933: reads the owner's data as `target` straight away (a drop:
+    /// XDND's type list said what it has), at `cx.time` (the drop's), no
+    /// TARGETS asked; STRING widened from Latin-1 (`latin1`). The read's
+    /// end as any read's (`announce`, then `takeRead`). False when the
+    /// out buffer can't take the request now: nothing asked.
+    pub fn readAs(s: *Selection, cx: Ctx, target: u32, latin1: bool) Connection.Error!bool {
+        const rd = &s.read;
+        rd.bytes.deinit(s.gpa);
+        rd.* = .{};
+        try s.ask(cx, target, 0, latin1);
+        return rd.stage == .data;
+    }
+
+    /// #933: a `readAs` read finished: its data (the caller's to free),
+    /// or not ok when it failed; the read forgotten. Null while it goes.
+    /// (XdndSelection's reads are all `readAs`'s.)
+    pub fn takeRead(s: *Selection) ?struct { ok: bool, data: []u8 } {
+        const rd = &s.read;
+        if (rd.stage != .done) return null;
+        const data = rd.bytes.toOwnedSlice(s.gpa) catch {
+            rd.bytes.clearAndFree(s.gpa);
+            rd.* = .{};
+            return .{ .ok = false, .data = &.{} };
+        };
+        const ok = rd.ok;
+        rd.* = .{};
+        if (!ok) {
+            s.gpa.free(data);
+            return .{ .ok = false, .data = &.{} };
+        }
+        return .{ .ok = true, .data = data };
     }
 
     /// `internNow`'s answer when the out buffer can't take it now.
@@ -870,16 +930,20 @@ pub const Selection = struct {
         _ = try put(cx, deleteProperty(&b12, cx.window, s.property));
     }
 
-    /// The read cut short: what came is pasted (logged).
+    /// The read cut short: what came is pasted (logged); a drop's
+    /// (XdndSelection's) fails: part of a dropped file list or image is
+    /// no drop.
     fn cut(s: *Selection, cx: Ctx, why: []const u8) void {
-        log.warn("{t}: pasting what came of the owner's data ({s})", .{ s.which, why });
+        if (s.which == .xdnd) {
+            log.info("drag and drop: the drop's data cut short ({s}); refused", .{why});
+        } else log.warn("{t}: pasting what came of the owner's data ({s})", .{ s.which, why });
         // An INCR owner left mid-way may append to our property still:
         // the next read goes into the other.
         switch (s.read.stage) {
             .incr, .incr_get => s.property = if (s.property == s.properties[0]) s.properties[1] else s.properties[0],
             else => {},
         }
-        s.finish(cx, s.read.bytes.items.len > 0);
+        s.finish(cx, s.which != .xdnd and s.read.bytes.items.len > 0);
     }
 
     fn finish(s: *Selection, cx: Ctx, ok: bool) void {
@@ -996,13 +1060,15 @@ pub const Selection = struct {
     /// The targets the copy is offered as (TARGETS' answer); `meta`:
     /// TARGETS, TIMESTAMP and MULTIPLE too, else the data's alone
     /// (SAVE_TARGETS').
-    fn targetList(s: *const Selection, cx: Ctx, list: *[max_targets]u32, meta: bool) []const u32 {
+    pub fn targetList(s: *const Selection, cx: Ctx, list: *[max_targets]u32, meta: bool) []const u32 {
         const a = cx.atoms;
         var n: usize = 0;
         if (meta) for ([_]u32{ a.targets, a.timestamp, a.multiple }) |x| add(list, &n, x);
-        var types = s.items.?.types();
+        // #933 review: nothing copied (the selection lost): no types.
+        const items = s.items orelse return list[0..n];
+        var types = items.types();
         while (types.next()) |t| add(list, &n, cx.names.atomOf(t));
-        if (s.items.?.find(formats.text) != null) {
+        if (items.find(formats.text) != null) {
             add(list, &n, p.string);
             add(list, &n, a.text);
         }
@@ -1258,11 +1324,18 @@ pub const Selection = struct {
             2, 18, 19, 25 => {},
             else => return false,
         }
-        for (&s.transfers) |*t| if (t.requestor == window) try s.endTransfer(cx, t, false);
+        // #933 review: logged only when it was a requestor of ours (an
+        // XDND peer's window gone comes here too).
+        var hit = false;
+        for (&s.transfers) |*t| if (t.requestor == window) {
+            hit = true;
+            try s.endTransfer(cx, t, false);
+        };
         for (&s.unmask) |*u| if (u.* == window) {
+            hit = true;
             u.* = 0;
         };
-        log.info("{t}: a requestor's window is gone", .{s.which});
+        if (hit) log.info("{t}: a requestor's window is gone", .{s.which});
         return true;
     }
 
@@ -1286,6 +1359,7 @@ pub const Selection = struct {
             }
         };
         try s.unmaskOwed(cx);
+        try s.relinquishOwed(cx);
     }
 
     /// Hands the copy to a clipboard manager, so it outlives the app
@@ -2438,6 +2512,30 @@ test "x11 clipboard: a copy the out buffer can't take whole is refused before an
     try testing.expectEqual(owners, f.count(22, null));
 }
 
+test "x11 clipboard: #949 review: given up with no room in the out buffer: SetSelectionOwner None owed, sent once there's room" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    w.input_time = 50;
+    try testing.expect(try w.setClipboard("gone"));
+    try turns(f, &w, 3);
+    const owners = f.count(22, null);
+    try fill(f, &w);
+    w.conn.out_limit = w.conn.queued();
+    try w.clipboard.disown(ctxOf(&w));
+    try testing.expect(!w.clipboard.owned);
+    try testing.expectEqual(null, w.clipboard.items);
+    try drain(f, &w);
+    try testing.expectEqual(owners + 1, f.count(22, null));
+    const so = f.nth(22, null, -1).?;
+    try testing.expectEqual([3]u32{ 0, f.atom("CLIPBOARD"), 50 }, [3]u32{ so.card32(4), so.card32(8), so.card32(12) });
+    // Once.
+    try turns(f, &w, 3);
+    try testing.expectEqual(owners + 1, f.count(22, null));
+}
+
 test "x11 clipboard: a paste the out buffer can't take now is null, no error; it goes once there's room" {
     const f = try Fake.start(.{ .offer = "later" });
     defer f.stop();
@@ -2673,7 +2771,7 @@ test "x11 clipboard: server times wrap: a request and a clear just past 0xffffff
 
 /// The window's selection context, as its own `selCtx` (test-only).
 fn ctxOf(w: *Window) Ctx {
-    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers } };
+    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers, &w.dnd.transfers } };
 }
 
 /// A MULTIPLE request of the clipboard from `who`, its pairs set in its

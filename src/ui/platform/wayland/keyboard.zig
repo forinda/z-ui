@@ -160,6 +160,14 @@ pub const Keyboard = struct {
         return if (kb.keymap) |*m| m.modsOf(mods) else standardMods(mods);
     }
 
+    /// The keysym evdev `code` gives with real modifier bits `mods` in
+    /// `group` (an X key event's state: input methods over D-Bus take
+    /// keysyms, #937); 0 without a keymap or for none.
+    pub fn keysymOf(kb: *const Keyboard, code: u32, mods: u8, group: u32) u32 {
+        const km = if (kb.keymap) |*m| m else return 0;
+        return km.symbol(code +| 8, mods, group).keysym;
+    }
+
     /// Pushes the key event for `code`, and on a press its text.
     fn emit(kb: *Keyboard, q: *event.Queue, code: u32, pressed: bool, repeat: bool) void {
         const keycode = code +| 8; // XKB keycodes are evdev's plus 8
@@ -305,6 +313,16 @@ test "a key press is a named key, then the text it types" {
     kb.key(&q, code_a, false, 10);
     try expectKey(&q, .a, code_a, .{}, false, false); // no text on release
     try testing.expectEqual(null, q.pop());
+}
+
+test "keysymOf: a key's keysym at its modifiers, without a keymap none" {
+    var kb = keyboard();
+    defer kb.deinit();
+    try testing.expectEqual(@as(u32, 'a'), kb.keysymOf(code_a, 0, 0));
+    try testing.expectEqual(@as(u32, 'A'), kb.keysymOf(code_a, 1, 0));
+    try testing.expectEqual(@as(u32, '!'), kb.keysymOf(code_1, 1, 0));
+    var none: Keyboard = .init(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), none.keysymOf(code_a, 0, 0));
 }
 
 test "modifiers pick the level and come with the key; shortcuts type nothing" {

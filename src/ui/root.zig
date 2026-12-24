@@ -416,6 +416,7 @@ test {
     _ = @import("platform/x11/ewmh.zig");
     _ = @import("platform/x11/popup.zig");
     _ = @import("platform/x11/xim.zig");
+    _ = @import("platform/x11/xdnd.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");
@@ -496,6 +497,7 @@ test {
     _ = @import("platform/wayland/xcursor.zig");
     _ = @import("platform/wayland/dead_keys.zig");
     _ = @import("platform/dbus/wire.zig");
+    _ = @import("platform/dbus/ime.zig");
     _ = @import("platform/atspi/roles.zig");
     _ = @import("platform/portal/settings.zig");
     _ = @import("platform/portal/open_uri.zig");
@@ -530,6 +532,7 @@ test {
         _ = @import("platform/dbus/Connection.zig");
         _ = @import("platform/dbus/auth.zig");
         _ = @import("platform/dbus/Timedate.zig");
+        _ = @import("platform/dbus/InputMethod.zig");
         _ = @import("platform/atspi/Bridge.zig");
         _ = @import("platform/portal/Desktop.zig");
         _ = @import("platform/portal/TrayItem.zig");
