@@ -372,6 +372,29 @@ pub const ForeignWindow = struct {
     pub const max_listed = 256;
 };
 
+/// One of the compositor's outputs (a monitor), as `Frame.outputs`
+/// lists it: what an app picks `Layer.output` by.
+pub const Output = struct {
+    /// The connector's name ("DP-1", "eDP-1"): `Layer.output`. UTF-8, at
+    /// most `max_name` bytes (cut at a character); "" when the compositor
+    /// sent none (wl_output before v4), or text that isn't UTF-8.
+    name: []const u8 = "",
+    /// What the compositor calls it ("Dell Inc. U2720Q"), likewise at
+    /// most `max_description` bytes.
+    description: []const u8 = "",
+    /// Its size in logical pixels (what a window on it is sized in),
+    /// turned as the output is; 0 until known.
+    width: i32 = 0,
+    height: i32 = 0,
+    /// Pixels a logical pixel (1.5 at 150 %).
+    scale: f32 = 1,
+    /// Whether it's the primary output; null where the system doesn't say.
+    primary: ?bool = null,
+
+    pub const max_name = 64;
+    pub const max_description = 256;
+};
+
 const test_window: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
 
 fn rr(x: f32, y: f32, w: f32, h: f32) Rect {

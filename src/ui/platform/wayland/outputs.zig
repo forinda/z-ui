@@ -1,32 +1,72 @@
 // SPDX-License-Identifier: MIT
 
-//! The compositor's outputs (monitors), for surfaces placed on one:
-//! layer surfaces (#807) and lock surfaces (#808). Each `wl_output`
-//! global is recorded as it's announced, bound once something needs
-//! outputs (`bindAll`; later ones at once), and known by its connector
-//! name ("DP-1", the v4 `name` event). A global removed is released.
+//! The compositor's outputs (monitors): for surfaces placed on one,
+//! layer surfaces (#807) and lock surfaces (#808), and listed for the
+//! app (#924, `Frame.outputs`). Each `wl_output` global is recorded as
+//! it's announced, bound once something needs outputs (`bindAll`, or
+//! `watch` when a frame first lists them; later ones at once), and known
+//! by its connector name ("DP-1", the v4 `name` event). Its description,
+//! current mode, scale and transform are double-buffered until its
+//! `done` (below v2, which has no `done`, taken at once), and listed
+//! from its first. Listed, each gets a zxdg_output_v1 where
+//! xdg-output-unstable-v1 is offered: its logical size, taken at the
+//! next `done` (its own below v3). A global removed is released, its
+//! xdg_output destroyed first.
 //!
-//! Untrusted: names cut at `max_name` on a character, empty when not
-//! UTF-8; at most `max_outputs` outputs (more ignored, logged once).
+//! Untrusted: names cut at `max_name` and descriptions at
+//! `max_description` on a character, empty when not UTF-8; sizes under
+//! 0 are 0, a scale under 1 is 1, a transform not one of the 8 none;
+//! at most `max_outputs` outputs (more ignored, logged once).
 //!
-//! Spec: https://wayland.app/protocols/wayland#wl_output
-// ponytail: names only (no geometry, modes or scale): enough to pick
-// one. Outputs below v4 have no name and are never matched. Outputs
-// past `max_outputs` are left out for good, even once one goes.
+//! Spec: https://wayland.app/protocols/wayland#wl_output,
+//! https://wayland.app/protocols/xdg-output-unstable-v1
+// ponytail: no position, make, model or refresh rate, and `primary`
+// unknown (kde_primary_output_v1 would say). Outputs below v4 have no
+// name and are never matched. Outputs past `max_outputs` are left out
+// for good, even once one goes. xdg_output ids aren't named in the wire
+// trace. A wl_output below v2 (no done) beside xdg-output v3 (none of
+// its own) takes its logical size with its next event.
 
 const std = @import("std");
 const Connection = @import("Connection.zig");
 const wire = @import("wire.zig");
 const keep = @import("foreign.zig").keep;
+const Listed = @import("../frame.zig").Output;
 const log = std.log.scoped(.wayland);
 
 pub const max_outputs = 16;
-pub const max_name = 64;
+pub const max_name = Listed.max_name;
+pub const max_description = Listed.max_description;
+/// zxdg_output_manager_v1's version bound at most.
+pub const xdg_version = 3;
 
 const op = struct {
     const registry_bind = 0;
     const release = 0; // v3
-    const name = 4; // event, v4
+    const geometry = 0; // events
+    const mode = 1;
+    const done = 2; // v2
+    const scale = 3; // v2
+    const name = 4; // v4
+    const description = 5; // v4
+    const get_xdg_output = 1; // zxdg_output_manager_v1
+    const xdg_destroy = 0; // zxdg_output_v1
+    const xdg_logical_size = 1; // event
+    const xdg_done = 2; // event, below v3
+};
+
+/// What an output's events say; double-buffered until its `done`.
+const State = struct {
+    description_buf: [max_description]u8 = undefined,
+    description_len: u16 = 0,
+    /// The current mode, in pixels.
+    mode_width: i32 = 0,
+    mode_height: i32 = 0,
+    scale: i32 = 1,
+    transform: u32 = 0,
+    /// xdg_output's logical size; 0 none.
+    logical_width: i32 = 0,
+    logical_height: i32 = 0,
 };
 
 pub const Output = struct {
@@ -35,11 +75,42 @@ pub const Output = struct {
     version: u32,
     /// Bound object; 0 until `bindAll`.
     id: u32 = 0,
+    /// Its zxdg_output_v1; 0 none.
+    xdg: u32 = 0,
     name_buf: [max_name]u8 = undefined,
     name_len: u8 = 0,
+    pending: State = .{},
+    current: State = .{},
+    /// Its first `done` came (below v2: its first event).
+    listed: bool = false,
 
     pub fn name(o: *const Output) []const u8 {
         return o.name_buf[0..o.name_len];
+    }
+
+    /// As `Frame.outputs` lists it, its strings `o`'s.
+    pub fn listing(o: *const Output) Listed {
+        const s = &o.current;
+        const turned = s.transform % 2 == 1; // 90 and 270, flipped or not
+        const mode_w = if (turned) s.mode_height else s.mode_width;
+        const mode_h = if (turned) s.mode_width else s.mode_height;
+        var out: Listed = .{
+            .name = o.name(),
+            .description = s.description_buf[0..s.description_len],
+            .width = @divTrunc(mode_w, s.scale),
+            .height = @divTrunc(mode_h, s.scale),
+            .scale = @floatFromInt(s.scale),
+        };
+        if (s.logical_width > 0 and s.logical_height > 0) {
+            out.width = s.logical_width;
+            out.height = s.logical_height;
+            // In 1/120 steps, as fractional-scale-v1's.
+            if (mode_w > 0) {
+                const steps = @round(@as(f32, @floatFromInt(mode_w)) / @as(f32, @floatFromInt(s.logical_width)) * 120);
+                if (steps >= 1) out.scale = steps / 120;
+            }
+        }
+        return out;
     }
 };
 
@@ -49,6 +120,12 @@ pub const Outputs = struct {
     /// Bound as they come (`bindAll` was called).
     bound: bool = false,
     warned: bool = false,
+    /// A frame lists them (`watch`); the zxdg_output_manager_v1 bound
+    /// then, 0 none.
+    watching: bool = false,
+    xdg_manager: u32 = 0,
+    /// Bumped at each `done` and removal of a listed output: a frame.
+    changes: u32 = 0,
 
     pub fn slice(o: *Outputs) []Output {
         return o.items[0..o.len];
@@ -62,38 +139,106 @@ pub const Outputs = struct {
             o.warned = true;
             return;
         }
-        o.items[o.len] = .{ .global = global, .version = version };
+        o.items[o.len] = .{ .global = global, .version = @min(version, 4) };
         o.len += 1;
-        if (o.bound) try bind(&o.items[o.len - 1], c, registry);
+        if (o.bound) try o.bind(&o.items[o.len - 1], c, registry);
     }
 
     /// Binds every output, and those announced later as they come.
     pub fn bindAll(o: *Outputs, c: *Connection, registry: u32) Connection.Error!void {
         o.bound = true;
-        for (o.slice()) |*out| if (out.id == 0) try bind(out, c, registry);
+        for (o.slice()) |*out| if (out.id == 0) try o.bind(out, c, registry);
     }
 
-    fn bind(out: *Output, c: *Connection, registry: u32) Connection.Error!void {
-        const v: u32 = @min(out.version, 4);
+    /// Lists them from now on (`Frame.outputs`): every output bound, each
+    /// with an xdg_output from `xdg_manager` (0 none, a bound
+    /// zxdg_output_manager_v1).
+    pub fn watch(o: *Outputs, c: *Connection, registry: u32, xdg_manager: u32) Connection.Error!void {
+        if (o.watching) return;
+        o.watching = true;
+        o.xdg_manager = xdg_manager;
+        for (o.slice()) |*out| if (out.id != 0) try o.getXdg(out, c);
+        try o.bindAll(c, registry);
+    }
+
+    fn bind(o: *Outputs, out: *Output, c: *Connection, registry: u32) Connection.Error!void {
         out.id = try c.newObject(.wl_output);
-        try c.request(registry, op.registry_bind, .{ out.global, "wl_output", v, out.id });
+        try c.request(registry, op.registry_bind, .{ out.global, "wl_output", out.version, out.id });
+        try o.getXdg(out, c);
     }
 
-    /// Takes an output's event: whether it was one.
+    fn getXdg(o: *Outputs, out: *Output, c: *Connection) Connection.Error!void {
+        if (o.xdg_manager == 0) return;
+        out.xdg = try c.newId();
+        try c.request(o.xdg_manager, op.get_xdg_output, .{ out.xdg, out.id });
+    }
+
+    /// Takes an output's or its xdg_output's event: whether it was one.
     pub fn handle(o: *Outputs, obj: u32, opcode: u16, r: *wire.Reader) wire.Reader.Error!bool {
         if (obj == 0) return false;
-        for (o.slice()) |*out| if (out.id == obj) {
-            if (opcode == op.name) out.name_len = @intCast(keep(&out.name_buf, try r.string()));
-            return true;
-        };
+        for (o.slice()) |*out| {
+            const p = &out.pending;
+            if (out.id == obj) {
+                switch (opcode) {
+                    op.geometry => {
+                        for (0..5) |_| _ = try r.int(); // x, y, mm, subpixel
+                        _ = try r.string(); // make
+                        _ = try r.string(); // model
+                        const t = try r.int();
+                        p.transform = if (t >= 0 and t <= 7) @intCast(t) else 0;
+                    },
+                    op.mode => {
+                        const flags = try r.uint();
+                        const mw = try r.int();
+                        const mh = try r.int();
+                        if (flags & 1 != 0) { // current
+                            p.mode_width = @max(mw, 0);
+                            p.mode_height = @max(mh, 0);
+                        }
+                    },
+                    op.done => {
+                        o.commit(out);
+                        return true;
+                    },
+                    op.scale => p.scale = @max(try r.int(), 1),
+                    op.name => out.name_len = @intCast(keep(&out.name_buf, try r.string())),
+                    op.description => p.description_len = @intCast(keep(&p.description_buf, try r.string())),
+                    else => return true,
+                }
+                // Below v2 there's no done: each event is the state.
+                if (out.version < 2) o.commit(out);
+                return true;
+            }
+            if (out.xdg == obj) {
+                switch (opcode) {
+                    op.xdg_logical_size => {
+                        const lw = try r.int();
+                        const lh = try r.int();
+                        p.logical_width = @max(lw, 0);
+                        p.logical_height = @max(lh, 0);
+                    },
+                    op.xdg_done => o.commit(out), // below v3; v3 has wl_output's
+                    else => {},
+                }
+                return true;
+            }
+        }
         return false;
+    }
+
+    fn commit(o: *Outputs, out: *Output) void {
+        out.current = out.pending;
+        out.listed = true;
+        o.changes +%= 1;
     }
 
     /// A global gone: if it was an output, released and forgotten; its
     /// object id (0 if never bound), else null.
     pub fn remove(o: *Outputs, c: *Connection, global: u32) Connection.Error!?u32 {
         for (o.slice(), 0..) |out, i| if (out.global == global) {
+            if (out.xdg != 0) try c.request(out.xdg, op.xdg_destroy, .{});
             if (out.id != 0 and out.version >= 3) try c.request(out.id, op.release, .{});
+            if (out.listed) o.changes +%= 1;
             std.mem.copyForwards(Output, o.items[i .. o.len - 1], o.items[i + 1 .. o.len]);
             o.len -= 1;
             return out.id;
@@ -107,4 +252,57 @@ pub const Outputs = struct {
         for (o.slice()) |*out| if (out.id != 0 and std.mem.eql(u8, out.name(), name)) return out.id;
         return null;
     }
+
+    /// The outputs listed (`watch`, each from its first `done`), their
+    /// strings in `arena` too; none before `watch`.
+    pub fn list(o: *const Outputs, arena: std.mem.Allocator) error{OutOfMemory}![]Listed {
+        if (!o.watching) return &.{};
+        var n: usize = 0;
+        var bytes: usize = 0;
+        for (o.items[0..o.len]) |*out| if (out.listed) {
+            n += 1;
+            bytes += out.name_len + out.current.description_len;
+        };
+        const items = try arena.alloc(Listed, n);
+        errdefer arena.free(items);
+        const text = try arena.alloc(u8, bytes);
+        var i: usize = 0;
+        var at: usize = 0;
+        for (o.items[0..o.len]) |*out| if (out.listed) {
+            var l = out.listing();
+            l.name = copyInto(text, &at, l.name);
+            l.description = copyInto(text, &at, l.description);
+            items[i] = l;
+            i += 1;
+        };
+        return items;
+    }
 };
+
+fn copyInto(text: []u8, at: *usize, s: []const u8) []const u8 {
+    const d = text[at.*..][0..s.len];
+    @memcpy(d, s);
+    at.* += s.len;
+    return d;
+}
+
+test "#924: an output listed by its xdg logical size, a scale in 1/120 steps; else its mode over its scale, turned" {
+    var o: Output = .{ .global = 1, .version = 4, .listed = true };
+    o.current.mode_width = 2560;
+    o.current.mode_height = 1440;
+    o.current.logical_width = 1707;
+    o.current.logical_height = 960;
+    var l = o.listing();
+    try std.testing.expectEqual(1707, l.width);
+    try std.testing.expectEqual(960, l.height);
+    try std.testing.expectEqual(1.5, l.scale);
+    o.current.logical_width = 0;
+    o.current.scale = 2;
+    o.current.transform = 1; // 90°
+    l = o.listing();
+    try std.testing.expectEqual(720, l.width);
+    try std.testing.expectEqual(1280, l.height);
+    try std.testing.expectEqual(2, l.scale);
+    o.current.transform = 6; // flipped 180°: not turned
+    try std.testing.expectEqual(1280, o.listing().width);
+}

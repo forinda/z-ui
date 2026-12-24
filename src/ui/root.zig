@@ -363,6 +363,8 @@ pub const WindowLimits = @import("platform/frame.zig").Limits;
 /// bars (`Frame.foreignWindows`).
 pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
 
+/// One of the compositor's outputs (a monitor, `Frame.outputs`).
+pub const Output = @import("platform/frame.zig").Output;
 /// A layer surface's options (#807: a panel, dock or on-screen display;
 /// `WindowOptions.layer`), with its stack, keyboard and margins.
 pub const Layer = @import("platform/frame.zig").Layer;
