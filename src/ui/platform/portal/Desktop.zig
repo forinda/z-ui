@@ -10,7 +10,10 @@
 //! FileChooser portal (`chooseFile`: open, save and folder dialogs,
 //! answered like an open, with the paths chosen), the Screenshot portal
 //! (`pickColor`: the desktop's eyedropper, answered like an open, with
-//! the color; `canPickColor` asks its version once, lazily), the
+//! the color; `canPickColor` asks its version once, lazily), the Print
+//! portal (`preparePrint`: the print dialog, answered like an open, with
+//! its settings, page setup and token; `printPdf`: a PDF in a sealed
+//! memfd sent to print, answered like an open), the
 //! Inhibit portal (`inhibit`: the screen kept on, sleep held off) and
 //! notifications (`notify`, `withdraw`): through the Notification portal
 //! in a Flatpak, else the notification server itself
@@ -52,6 +55,7 @@
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Settings.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.FileChooser.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html;
+//! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Print.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Inhibit.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Notification.html;
 //! https://specifications.freedesktop.org/notification-spec/latest/;
@@ -69,6 +73,7 @@ const settings = @import("settings.zig");
 const open_uri = @import("open_uri.zig");
 const file_chooser = @import("file_chooser.zig");
 const screenshot = @import("screenshot.zig");
+const print = @import("print.zig");
 const Inhibit = @import("inhibit.zig").Inhibit;
 const notification = @import("notification.zig");
 const application = @import("application.zig");
@@ -114,6 +119,14 @@ chosen_arena: std.heap.ArenaAllocator.State = .init,
 /// Colors picked from the screen (`pickColor`) answered, oldest first,
 /// for the next frame (`Frame.picked_colors` takes them).
 picked: std.ArrayList(screenshot.Picked) = .empty,
+/// Print dialogs (`preparePrint`) answered, oldest first, for the next
+/// frame (`Frame.print_setups` takes them); their strings in
+/// `prepared_arena`.
+prepared: std.ArrayList(print.Prepared) = .empty,
+prepared_arena: std.heap.ArenaAllocator.State = .init,
+/// Pages sent to print (`printPdf`) answered, oldest first, for the
+/// next frame (`Frame.printed`).
+printed: std.ArrayList(print.Printed) = .empty,
 /// Whether the Screenshot portal can pick colors (`canPickColor`).
 pick_color: PickColor = .unknown,
 /// `Properties.Get` of the Screenshot portal's version, on its way; 0
@@ -238,12 +251,12 @@ const Open = struct {
     /// Owned; empty until the call's reply.
     sender: []u8 = &.{},
     /// What it is: an open, a file dialog (the most paths its answer
-    /// gives) or a color pick.
+    /// gives), a color pick, a print dialog or pages sent to print.
     kind: Kind = .open,
 };
 
 /// What a Request was made for.
-const Kind = union(enum) { open, chooser: usize, color };
+const Kind = union(enum) { open, chooser: usize, color, prepare, print };
 
 /// The portal's bus name.
 pub const bus_name = "org.freedesktop.portal.Desktop";
@@ -394,6 +407,9 @@ pub fn deinit(d: *Desktop) void {
     d.chosen.deinit(d.gpa);
     d.chosen_arena.promote(d.gpa).deinit();
     d.picked.deinit(d.gpa);
+    d.prepared.deinit(d.gpa);
+    d.prepared_arena.promote(d.gpa).deinit();
+    d.printed.deinit(d.gpa);
     for (d.notes.items) |n| d.freeNote(n);
     d.notes.deinit(d.gpa);
     d.actions.deinit(d.gpa);
@@ -545,6 +561,78 @@ pub fn canPickColor(d: *Desktop) error{OutOfMemory}!bool {
         d.pick_color = .asking;
     }
     return d.pick_color == .ready;
+}
+
+/// Shows the desktop's print dialog (the Print portal's
+/// `PreparePrint`). Returns at once with the dialog's id; what the user
+/// chose comes later in `prepared` (`Frame.print_setups`).
+/// `InvalidOptions` when a string isn't a D-Bus string: nothing is sent.
+pub fn preparePrint(d: *Desktop, options: print.Options) print.Error!u32 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    print.writePrepare(&w, d.parentWindow(), options) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
+    return d.request(print.interface, "PreparePrint", .{ .signature = "ssa{sv}a{sv}a{sv}", .bytes = body.items }, .prepare);
+}
+
+/// Sends `pdf` to print (the Print portal's `Print`) as a sealed memfd,
+/// with the `token` a print dialog answered (none: the portal asks
+/// first). Returns at once with the job's id; how it went comes later
+/// in `printed` (`Frame.printed`). `NoPortal` once the bus is gone or
+/// when it can't pass fds; `OutOfMemory` when the memfd can't be made.
+pub fn printPdf(d: *Desktop, title: []const u8, token: ?u32, modal: bool, pdf: []const u8) print.Error!u32 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(d.gpa);
+    var w: wire.Writer = .init(d.gpa, &body);
+    print.writePrint(&w, d.parentWindow(), title, token, modal) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
+    if (d.gone) return error.NoPortal;
+    const file = sealedFile(pdf) orelse return error.OutOfMemory;
+    defer _ = linux.close(file); // the connection sends a copy
+    return d.request(print.interface, "Print", .{ .signature = "ssha{sv}", .bytes = body.items, .fds = &.{file} }, .print);
+}
+
+/// `bytes` in a memfd sealed against writes, growing and shrinking,
+/// read from its start: what the portal reads can't change under it.
+/// Null (logged at info) when it can't be made.
+// ponytail: the whole PDF in memory twice (the frame's and the memfd);
+// write it into the memfd as it's made if documents get big.
+fn sealedFile(bytes: []const u8) ?linux.fd_t {
+    const rc = linux.memfd_create("zui-print", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
+    if (linux.errno(rc) != .SUCCESS) {
+        log.info("no memfd for the pages to print ({t})", .{linux.errno(rc)});
+        return null;
+    }
+    const file: linux.fd_t = @intCast(rc);
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const n = linux.write(file, bytes[done..].ptr, bytes.len - done);
+        switch (linux.errno(n)) {
+            .SUCCESS => done += n,
+            .INTR => {},
+            else => |e| {
+                log.info("the pages to print can't be written ({t})", .{e});
+                _ = linux.close(file);
+                return null;
+            },
+        }
+    }
+    const seals = linux.F.SEAL_SHRINK | linux.F.SEAL_GROW | linux.F.SEAL_WRITE | linux.F.SEAL_SEAL;
+    if (linux.errno(linux.fcntl(file, linux.F.ADD_SEALS, seals)) != .SUCCESS or linux.errno(linux.lseek(file, 0, linux.SEEK.SET)) != .SUCCESS) {
+        log.info("the pages to print can't be sealed", .{});
+        _ = linux.close(file);
+        return null;
+    }
+    return file;
+}
+
+/// Forgets the answered print dialogs and jobs (`Frame.print_setups`
+/// and `Frame.printed` copied them).
+pub fn clearPrints(d: *Desktop) void {
+    d.prepared.clearRetainingCapacity();
+    d.printed.clearRetainingCapacity();
+    var arena = d.prepared_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.prepared_arena = arena.state;
 }
 
 /// Forgets the answered picks (`Frame.picked_colors` copied them).
@@ -987,6 +1075,8 @@ fn takeResponse(d: *Desktop, m: wire.Message) Connection.Error!void {
         .open => {},
         .chooser => |max| return d.takeChosen(i, &r, max),
         .color => return d.takePicked(i, &r),
+        .prepare => return d.takePrepared(i, &r),
+        .print => {},
     };
     try d.finish(i, switch (response) {
         0 => .opened,
@@ -1025,6 +1115,12 @@ fn finish(d: *Desktop, i: usize, result: open_uri.Result) error{OutOfMemory}!voi
         .open => try d.opened.append(d.gpa, .{ .id = o.id, .result = result }),
         .chooser => try d.chosen.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed }),
         .color => try d.picked.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed }),
+        .prepare => try d.prepared.append(d.gpa, .{ .id = o.id, .result = if (result == .cancelled) .cancelled else .failed }),
+        .print => try d.printed.append(d.gpa, .{ .id = o.id, .result = switch (result) {
+            .opened => .printed,
+            .cancelled => .cancelled,
+            .failed => .failed,
+        } }),
     }
     _ = d.opens.swapRemove(i);
     d.freeOpen(o);
@@ -1041,6 +1137,22 @@ fn takePicked(d: *Desktop, i: usize, results: *wire.Reader) error{OutOfMemory}!v
     const o = d.opens.swapRemove(i);
     d.freeOpen(o);
     d.picked.appendAssumeCapacity(.{ .id = o.id, .result = .picked, .color = color });
+}
+
+/// Print dialog `i` answered: the settings, page setup and token in
+/// `results` (`print.readPrepared`), else (no token, unreadable, no
+/// memory for them) a failure.
+fn takePrepared(d: *Desktop, i: usize, results: *wire.Reader) error{OutOfMemory}!void {
+    try d.prepared.ensureUnusedCapacity(d.gpa, 1);
+    var arena = d.prepared_arena.promote(d.gpa);
+    defer d.prepared_arena = arena.state;
+    const got = print.readPrepared(arena.allocator(), results) catch |e| {
+        log.info("the print dialog's answer can't be read ({t})", .{e});
+        return d.finish(i, .failed);
+    };
+    const o = d.opens.swapRemove(i);
+    d.freeOpen(o);
+    d.prepared.appendAssumeCapacity(.{ .id = o.id, .result = .prepared, .token = got.token, .settings = got.settings, .page_setup = got.page_setup });
 }
 
 /// The Screenshot portal's version (`Properties.Get`'s reply), or an
@@ -3043,4 +3155,253 @@ test "review of #569: the bus gone while the version is asked: no picking, and n
     try testing.expectEqual(.none, p.desktop.pick_color);
     try testing.expect(!p.desktop.pick_color_news);
     try testing.expect(!try p.desktop.canPickColor());
+}
+
+/// Sends `body` as the bus would deliver it: `header`, with a serial and
+/// the sender it names.
+fn sendFrom(p: *Pair, header: wire.Header, body: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    var h = header;
+    h.serial = 9000;
+    try wire.encode(testing.allocator, &out, .{ .header = h, .body = body });
+    try test_bus.writeAll(p.bus.fd, out.items);
+}
+
+/// A `PreparePrint` Response on `handle` from `from`: `response`, and
+/// for 0 the settings, an A5 landscape page setup and `token`.
+fn respondPrepared(p: *Pair, handle: []const u8, from: ?[]const u8, response: u32, token: ?u32) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.uint32(response);
+    const dict = try w.beginArray('{');
+    try w.structure();
+    try w.string("settings");
+    try w.variant("a{sv}");
+    const s = try w.beginArray('{');
+    try w.structure();
+    try w.string("n-copies");
+    try w.variant("s");
+    try w.string("2");
+    try w.endArray(s);
+    try w.structure();
+    try w.string("page-setup");
+    try w.variant("a{sv}");
+    const ps = try w.beginArray('{');
+    for ([_][]const u8{ "Width", "Height" }, [_]f64{ 148, 210 }) |k, v| {
+        try w.structure();
+        try w.string(k);
+        try w.variant("d");
+        try w.double(v);
+    }
+    try w.structure();
+    try w.string("Orientation");
+    try w.variant("s");
+    try w.string("landscape");
+    try w.endArray(ps);
+    if (token) |t| {
+        try w.structure();
+        try w.string("token");
+        try w.variant("u");
+        try w.uint32(t);
+    }
+    try w.endArray(dict);
+    try sendFrom(p, .{ .kind = .signal, .serial = 0, .fields = .{ .path = handle, .interface = request_iface, .member = "Response", .sender = from, .signature = "ua{sv}" } }, body.items);
+}
+
+/// The portal answers `call` from `from` with its Request object `handle`.
+fn answerFrom(p: *Pair, call_: wire.Message, from: []const u8, handle: []const u8) !void {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.objectPath(handle);
+    try sendFrom(p, .{ .kind = .method_return, .serial = 0, .fields = .{ .reply_serial = call_.header.serial, .sender = from, .signature = "o" } }, body.items);
+}
+
+test "#812: PreparePrint on the Print portal after the one AddMatch; each dialog hears its own Response" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var ids: [4]u32 = undefined;
+    var calls: [4]Connection.Received = undefined;
+    for (&ids, &calls, 0..) |*id, *c, k| {
+        id.* = try p.desktop.preparePrint(.{ .title = "Report" });
+        if (k == 0) try p.takeRequestMatch();
+        c.* = try takeCall(&p, object_path, print.interface, "PreparePrint");
+        try testing.expectEqualStrings(bus_name, c.message.header.fields.destination.?);
+        try testing.expectEqualStrings("ssa{sv}a{sv}a{sv}", c.message.header.fields.signature);
+        var r = c.message.reader();
+        try testing.expectEqualStrings("", try r.string());
+        try testing.expectEqualStrings("Report", try r.string());
+    }
+    defer for (&calls) |*c| c.deinit(testing.allocator);
+    const handles = [_][]const u8{ handle_a, handle_b, "/org/freedesktop/portal/desktop/request/1_42/c" };
+    for (handles, calls[0..3]) |h, c| try p.answerOpen(c.message, h);
+    try p.bus.replyError(calls[3].message, "org.freedesktop.DBus.Error.UnknownMethod", "no Print portal");
+    try respondPrepared(&p, handle_a, null, 0, 17);
+    try respondPrepared(&p, handle_b, null, 1, 18); // cancelled
+    try respondPrepared(&p, handles[2], null, 0, null); // no token: failed
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    const got = p.desktop.prepared.items;
+    try testing.expectEqual(4, got.len);
+    try testing.expectEqual(ids[3], got[0].id);
+    try testing.expectEqual(.failed, got[0].result);
+    try testing.expectEqual(ids[0], got[1].id);
+    try testing.expectEqual(.prepared, got[1].result);
+    try testing.expectEqual(17, got[1].token);
+    try testing.expectEqualStrings("2", got[1].settings[0].value);
+    try testing.expectEqual(.landscape, got[1].page_setup.orientation);
+    try testing.expectEqual(148, got[1].page_setup.width);
+    try testing.expectEqual(.cancelled, got[2].result);
+    try testing.expectEqual(.failed, got[3].result);
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+    try testing.expectEqual(0, p.desktop.opened.items.len);
+    p.desktop.clearPrints();
+    try testing.expectEqual(0, p.desktop.prepared.items.len);
+}
+
+test "#812: a Response from another sender than the portal that answered isn't heard" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.preparePrint(.{});
+    try p.takeRequestMatch();
+    var m = try takeCall(&p, object_path, print.interface, "PreparePrint");
+    defer m.deinit(testing.allocator);
+    try answerFrom(&p, m.message, ":1.5", handle_a);
+    try respondPrepared(&p, handle_a, ":1.9", 0, 1); // a stranger on our path
+    try respondPrepared(&p, handle_a, null, 0, 1);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(0, p.desktop.prepared.items.len);
+    try respondPrepared(&p, handle_a, ":1.5", 0, 5);
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(1, p.desktop.prepared.items.len);
+    try testing.expectEqual(id, p.desktop.prepared.items[0].id);
+    try testing.expectEqual(5, p.desktop.prepared.items[0].token);
+    p.desktop.clearPrints();
+}
+
+test "#812: Print sends the PDF as a sealed memfd with the token; the Response says how it went" {
+    var p: Pair = try .initFds(true);
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const pdf = "%PDF-1.7\n% a test\n";
+    const ids = [_]u32{ try p.desktop.printPdf("Report", 17, true, pdf), try p.desktop.printPdf("Report", null, false, pdf), try p.desktop.printPdf("x", 1, true, pdf) };
+    try p.takeRequestMatch();
+    const handles = [_][]const u8{ handle_a, handle_b, "/org/freedesktop/portal/desktop/request/1_42/c" };
+    for (handles, 0..) |h, k| {
+        var m = try takeCall(&p, object_path, print.interface, "Print");
+        defer m.deinit(testing.allocator);
+        try testing.expectEqualStrings("ssha{sv}", m.message.header.fields.signature);
+        var r = m.message.reader();
+        _ = try r.string();
+        _ = try r.string();
+        const got = m.takeFd(try r.unixFd()) orelse return error.TestNoFd;
+        defer _ = linux.close(got);
+        var buf: [64]u8 = undefined;
+        const n = linux.read(got, &buf, buf.len);
+        try testing.expectEqualStrings(pdf, buf[0..n]); // from the start
+        const seals = linux.fcntl(got, linux.F.GET_SEALS, 0);
+        try testing.expect(seals & linux.F.SEAL_WRITE != 0 and seals & linux.F.SEAL_SHRINK != 0 and seals & linux.F.SEAL_GROW != 0);
+        var o = try r.array();
+        var token: ?u32 = null;
+        while (o.peek() != null) {
+            var e = try o.structure();
+            const key = try e.string();
+            var v = try e.variant();
+            if (std.mem.eql(u8, key, "token")) token = try v.uint32();
+        }
+        const want: [3]?u32 = .{ 17, null, 1 };
+        try testing.expectEqual(want[k], token);
+        try p.answerOpen(m.message, h);
+        try p.respond(h, @intCast(k));
+    }
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqualSlices(print.Printed, &.{
+        .{ .id = ids[0], .result = .printed },
+        .{ .id = ids[1], .result = .cancelled },
+        .{ .id = ids[2], .result = .failed },
+    }, p.desktop.printed.items);
+    p.desktop.clearPrints();
+}
+
+test "#812: a bus that can't pass fds can't print: NoPortal, nothing waiting; invalid options send nothing" {
+    var p: Pair = try .init();
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    try testing.expectError(error.NoPortal, p.desktop.printPdf("Report", 1, true, "%PDF-1.7\n"));
+    try testing.expectEqual(0, p.desktop.opens.items.len);
+    try testing.expect(!p.desktop.gone);
+    try p.takeRequestMatch();
+    try testing.expectError(error.InvalidOptions, p.desktop.preparePrint(.{ .title = "a\x00b" }));
+    try testing.expectError(error.InvalidOptions, p.desktop.printPdf("a\x00b", null, true, "%PDF-1.7\n"));
+    try expectQuiet(&p);
+}
+
+test "#812: out of memory: a dialog or job not sent leaves nothing waiting; an answer that can't be kept failed" {
+    var p: Pair = try .initFds(true);
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    var sent: usize = 0;
+    for (0..16) |k| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        p.desktop.gpa = failing.allocator();
+        defer p.desktop.gpa = testing.allocator;
+        if (p.desktop.preparePrint(.{ .title = "t", .accept_label = "_Print" })) |_| sent += 1 else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expectEqual(sent, p.desktop.opens.items.len);
+        if (p.desktop.printPdf("t", 3, true, "%PDF-1.7\n")) |_| sent += 1 else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expectEqual(sent, p.desktop.opens.items.len);
+    }
+    try testing.expect(sent > 0);
+    try p.takeRequestMatch();
+    for (p.desktop.opens.items) |o| p.desktop.freeOpen(o); // never answered
+    p.desktop.opens.clearRetainingCapacity();
+    // Drain what went out.
+    while (true) {
+        try p.bus.receive();
+        var m = try p.bus.next() orelse break;
+        m.deinit(testing.allocator);
+    }
+    const id = try p.desktop.preparePrint(.{});
+    var m = try takeCall(&p, object_path, print.interface, "PreparePrint");
+    defer m.deinit(testing.allocator);
+    try p.answerOpen(m.message, handle_a);
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try respondPrepared(&p, handle_a, null, 0, 2);
+    try p.desktop.prepared.ensureTotalCapacity(testing.allocator, 1);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    p.desktop.gpa = failing.allocator();
+    _ = try p.desktop.poll(&s);
+    p.desktop.gpa = testing.allocator;
+    try testing.expectEqual(1, p.desktop.prepared.items.len);
+    try testing.expectEqual(id, p.desktop.prepared.items[0].id);
+    try testing.expectEqual(.failed, p.desktop.prepared.items[0].result);
+    p.desktop.clearPrints();
+}
+
+test "#812: the bus gone: a dialog and a job on their way failed, and none can be made" {
+    var p: Pair = try .initFds(true);
+    defer p.desktop.deinit();
+    const a = try p.desktop.preparePrint(.{});
+    const b = try p.desktop.printPdf("t", null, true, "%PDF-1.7\n");
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqual(1, p.desktop.prepared.items.len);
+    try testing.expectEqual(a, p.desktop.prepared.items[0].id);
+    try testing.expectEqual(.failed, p.desktop.prepared.items[0].result);
+    try testing.expectEqualSlices(print.Printed, &.{.{ .id = b, .result = .failed }}, p.desktop.printed.items);
+    try testing.expectError(error.NoPortal, p.desktop.preparePrint(.{}));
+    try testing.expectError(error.NoPortal, p.desktop.printPdf("t", null, true, "%PDF-1.7\n"));
+    p.desktop.clearPrints();
 }

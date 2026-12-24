@@ -63,6 +63,8 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     chosen: std.ArrayList(Chosen) = .empty,
     picked: std.ArrayList(PickedColor) = .empty,
     pick_color_news: bool = false,
+    prepared: std.ArrayList(PrintSetup) = .empty,
+    printed: std.ArrayList(Printed) = .empty,
     shortcuts: struct { activated: std.ArrayList(void) = .empty } = .{},
     tray: struct {
         events: std.ArrayList(TrayEvent) = .empty,
@@ -111,6 +113,13 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
         return false;
     }
     pub fn clearPicked(_: *@This()) void {}
+    pub fn preparePrint(_: *@This(), _: PrintOptions) print_portal.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn printPdf(_: *@This(), _: []const u8, _: ?u32, _: bool, _: []const u8) print_portal.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn clearPrints(_: *@This()) void {}
 };
 /// Secrets in the desktop's keyring (`Frame.storeSecret`, `Frame.secrets`).
 const secrets = @import("../platform/portal/secrets.zig");
@@ -129,6 +138,17 @@ pub const FileChooserMode = file_chooser.Mode;
 pub const Chosen = file_chooser.Chosen;
 /// A color picked from the screen (`Frame.picked_colors`).
 pub const PickedColor = @import("../platform/portal/screenshot.zig").Picked;
+const print_portal = @import("../platform/portal/print.zig");
+const pdf_writer = @import("../render/pdf_writer.zig");
+/// What the print dialog shows (`Frame.print`).
+pub const PrintOptions = print_portal.Options;
+/// What the user chose in the print dialog (`Frame.print_setups`): the
+/// token, settings and page setup `Frame.printPages` prints with.
+pub const PrintSetup = print_portal.Prepared;
+/// How pages sent to print went (`Frame.printed`).
+pub const Printed = print_portal.Printed;
+/// What printing pages fails with (`Frame.printPages`).
+pub const PrintError = print_portal.Error || pdf_writer.Error;
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -1075,6 +1095,17 @@ pub const Frame = struct {
     /// Colors picked from the screen (`pickColor`) answered since the
     /// last frame, oldest first.
     picked_colors: []const PickedColor = &.{},
+    /// Print dialogs (`print`) answered since the last frame, oldest
+    /// first: what the user chose, to draw the pages by
+    /// (`PrintSetup.page_setup`) and print (`printPages`); in the
+    /// frame's arena.
+    print_setups: []const PrintSetup = &.{},
+    /// Pages sent to print (`printPages`) answered since the last frame,
+    /// oldest first.
+    printed: []const Printed = &.{},
+    /// The glyph cache text is drawn from (`Ui.glyphs`), for `printPages`;
+    /// null in frames built by hand.
+    glyphs: ?*GlyphCache = null,
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
@@ -1856,6 +1887,118 @@ pub const Frame = struct {
         const d = f.desktop orelse return error.NoPortal;
         return d.pickColor();
     }
+
+    /// Shows the desktop's print dialog (GTK's, KDE's) through the Print
+    /// portal. Returns at once with the dialog's id; a later frame's
+    /// `print_setups` has what the user chose (or cancelled, failed):
+    /// draw the pages at its `page_setup.pageSize()` (`beginPage`) and
+    /// send them with `printPages`. `InvalidOptions` when a string isn't
+    /// UTF-8 without NULs (nothing sent); `NoPortal` without
+    /// `Ui.connectDesktop` or off Linux.
+    pub fn print(f: *Frame, options: PrintOptions) print_portal.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.preparePrint(options);
+    }
+
+    /// Prints `pages` (`beginPage`'s) as one PDF through the Print
+    /// portal, with the `token` of a print dialog's answer
+    /// (`PrintSetup.token`: printed as the user chose there, without
+    /// asking again), or null to let the portal ask. Returns at once with
+    /// the job's id; a later frame's `printed` says how it went.
+    /// `NoPortal` without `Ui.connectDesktop`, off Linux or where the bus
+    /// can't pass files.
+    // ponytail: the PDF is written on the frame's thread; a long
+    // document stalls a frame, so move it to `io` if they get long.
+    // Every page goes: the printer applies the ranges, copies and
+    // layout the user chose.
+    pub fn printPages(f: *Frame, token: ?u32, title: []const u8, pages: []const pdf_writer.Page) PrintError!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        const glyphs = f.glyphs orelse return error.NoPortal;
+        var out: std.Io.Writer.Allocating = .init(d.gpa);
+        defer out.deinit();
+        try pdf_writer.write(d.gpa, &out.writer, pages, glyphs, .{});
+        return d.printPdf(title, token, true, out.written());
+    }
+
+    /// Starts a page to print, `width` × `height` pixels at 96 to the
+    /// inch (`print_portal.PageSetup.pageSize`): what is drawn until
+    /// `PageView.end` goes on the page, not the window, at scale 1, its
+    /// client area the whole page. Widgets built on it take no input,
+    /// and leave no input regions, Tab stops or semantic nodes behind.
+    /// One page at a time, not inside a layer or popup built on it.
+    pub fn beginPage(f: *Frame, width: f32, height: f32) error{OutOfMemory}!PageView {
+        const v: PageView = .{ .f = f, .width = width, .height = height, .saved = .{
+            .list = f.list,
+            .clips = f.clips,
+            .input_clips = f.input_clips,
+            .open_layers = f.open_layers,
+            .scale = f.scale,
+            .zoom = f.zoom,
+            .width = f.width,
+            .height = f.height,
+            .client = f.client,
+            .inert = try f.beginInert(),
+            .nodes_from = f.semantics.nodes.items.len,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+        } };
+        f.list = .{};
+        f.clips = .empty;
+        f.input_clips = .empty;
+        f.open_layers = .empty;
+        f.scale = 1;
+        f.zoom = 1;
+        f.width = width;
+        f.height = height;
+        f.client = .{ .x = 0, .y = 0, .w = width, .h = height };
+        return v;
+    }
+
+    /// A page being drawn (`beginPage`).
+    pub const PageView = struct {
+        f: *Frame,
+        width: f32,
+        height: f32,
+        saved: Saved,
+
+        const Saved = struct {
+            list: DrawList,
+            clips: std.ArrayList(DrawList.Rect),
+            input_clips: std.ArrayList(InputClip),
+            open_layers: std.ArrayList(OpenLayer),
+            scale: f32,
+            zoom: f32,
+            width: f32,
+            height: f32,
+            client: DrawList.Rect,
+            inert: Inert,
+            nodes_from: usize,
+            regions_from: usize,
+        };
+
+        /// Ends the page: the frame draws to the window again. The page's
+        /// commands are in the frame's arena: print them this frame.
+        pub fn end(v: *PageView) pdf_writer.Page {
+            const f = v.f;
+            const o = v.saved;
+            const page: pdf_writer.Page = .{ .commands = f.list.commands.items, .width = v.width, .height = v.height };
+            f.list = o.list;
+            f.clips = o.clips;
+            f.input_clips = o.input_clips;
+            f.open_layers = o.open_layers;
+            f.scale = o.scale;
+            f.zoom = o.zoom;
+            f.width = o.width;
+            f.height = o.height;
+            f.client = o.client;
+            f.endInert(o.inert);
+            // Not on screen: nothing to read, point at or Tab to.
+            f.semantics.nodes.items.len = @min(o.nodes_from, f.semantics.nodes.items.len);
+            if (f.input) |in| in.next.shrinkRetainingCapacity(@min(o.regions_from, in.next.items.len));
+            return page;
+        }
+    };
 
     /// Shows `n` outside the window: a title, a body, an icon, a
     /// priority, up to 3 buttons. The same `id` again replaces it. When
@@ -2849,7 +2992,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
+    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -3398,7 +3541,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 d.shortcuts.news = false;
                 ui.hearLoop(&main).touch();
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.prepared.items.len > 0 or d.printed.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -4450,6 +4593,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var opened: []const Opened = &.{};
     var chosen: []const Chosen = &.{};
     var picked_colors: []const PickedColor = &.{};
+    var print_setups: []const PrintSetup = &.{};
+    var printed: []const Printed = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
@@ -4471,6 +4616,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearChosen();
         picked_colors = try arena.dupe(PickedColor, d.picked.items);
         d.clearPicked();
+        const setups = try arena.alloc(PrintSetup, d.prepared.items.len);
+        for (setups, d.prepared.items) |*to, from| to.* = try from.dupe(arena);
+        print_setups = setups;
+        printed = try arena.dupe(Printed, d.printed.items);
+        d.clearPrints();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
         // A sign-in's scheme redirect is zui's too (its token already
@@ -4598,6 +4748,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,
+        .print_setups = print_setups,
+        .printed = printed,
+        .glyphs = &ui.glyphs,
         .notification_actions = actions,
         .activations = activations,
         .tray_events = tray_events,
@@ -7332,6 +7485,192 @@ test "a file chosen from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
 }
 
+test "#812: without a desktop, printing says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.print(.{ .title = "Report" }));
+    try testing.expectError(error.NoPortal, f.printPages(null, "Report", &.{}));
+    try testing.expectEqual(0, f.print_setups.len);
+    try testing.expectEqual(0, f.printed.len);
+}
+
+test "#812: a page is drawn apart from the window: at scale 1, no node, region, Tab stop or command left behind, its button deaf" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // The same widget on the window and the page (an app printing what
+    // it shows): one id.
+    const Same = struct {
+        fn button(f: *Frame, label: []const u8) !bool {
+            return widgets.button(f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, label, .{});
+        }
+    };
+    var pressed: [2][2]bool = undefined;
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.click(&t.ui, 10, 10);
+        var f = try t.frame(200, 100, 2);
+        pressed[frame][0] = try Same.button(&f, "Window");
+        try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 50 } });
+        const commands = f.list.commands.items.len;
+        const nodes = f.semantics.nodes.items.len;
+        const regions = f.input.?.next.items.len;
+        var page = try f.beginPage(400, 300);
+        try testing.expectEqual(1, f.scale);
+        try testing.expectEqual(400, f.client.w);
+        try testing.expectEqual(null, f.clip()); // the window's clip isn't the page's
+        try testing.expectEqual(0, f.list.commands.items.len);
+        try widgets.label(&f, .{ .x = 20, .y = 40, .w = 200, .h = 20 }, "Page", .{});
+        pressed[frame][1] = try Same.button(&f, "Page");
+        try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 10, .h = 10 } }); // left open: the page's own
+        const got = page.end();
+        try testing.expectEqual(400, got.width);
+        try testing.expectEqual(300, got.height);
+        try testing.expect(got.commands.len > 2);
+        try testing.expectEqual(2, f.scale);
+        try testing.expectEqual(200, f.client.w);
+        try testing.expectEqual(50, f.clip().?.w);
+        try testing.expectEqual(commands, f.list.commands.items.len);
+        try testing.expectEqual(nodes, f.semantics.nodes.items.len);
+        try testing.expectEqual(regions, f.input.?.next.items.len);
+        try testing.expect(!f.inert);
+        try f.draw(.pop_clip);
+        try f.end();
+    }
+    try testing.expectEqualSlices(bool, &.{ true, false }, &pressed[1]);
+}
+
+test "#812: printing end to end: the dialog's answer, a page drawn at its size, the PDF as an fd, how it went" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const pdf = @import("../media/pdf/pdf.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .initFds(&ui, true);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        dialog: u32 = 0,
+        job: u32 = 0,
+        setup: ?PrintSetup = null,
+        heard: ?Printed = null,
+        text: []u8 = &.{},
+        size: [2]f32 = .{ 0, 0 },
+
+        fn respond(app: *@This(), handle: []const u8, results: []const u8) !void {
+            try app.t.bus.signal(handle, "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = results });
+        }
+
+        fn answer(app: *@This(), call: wire.Message, handle: []const u8) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath(handle);
+            try app.t.bus.reply(call, .{ .signature = "o", .bytes = body.items });
+        }
+
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.print_setups) |p| if (p.id == app.dialog) {
+                app.setup = p;
+                const size = p.page_setup.pageSize();
+                app.size = .{ size.width, size.height };
+                var page = try f.beginPage(size.width, size.height);
+                const r = p.page_setup.printable();
+                try widgets.label(f, .{ .x = r.x, .y = r.y, .w = r.w, .h = 24 }, "Hello", .{});
+                const pages = [_]pdf_writer.Page{page.end()};
+                app.job = try f.printPages(p.token, "Doc", &pages);
+                var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+                defer call.deinit(testing.allocator);
+                try testing.expectEqualStrings("Print", call.message.header.fields.member.?);
+                var r2 = call.message.reader();
+                _ = try r2.string();
+                try testing.expectEqualStrings("Doc", try r2.string());
+                const fd = call.takeFd(try r2.unixFd()) orelse return error.TestNoFd;
+                defer _ = std.os.linux.close(fd);
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(testing.allocator);
+                var buf: [4096]u8 = undefined;
+                while (true) {
+                    const n = std.os.linux.read(fd, &buf, buf.len);
+                    if (std.os.linux.errno(n) != .SUCCESS or n == 0) break;
+                    try bytes.appendSlice(testing.allocator, buf[0..n]);
+                }
+                var d = try pdf.Document.open(testing.allocator, bytes.items, .{});
+                defer d.deinit();
+                app.text = try d.textOf(testing.allocator, 0);
+                try app.answer(call.message, "/org/freedesktop/portal/desktop/request/1_1/b");
+                try app.respond("/org/freedesktop/portal/desktop/request/1_1/b", &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+            };
+            for (f.printed) |p| if (p.id == app.job) {
+                app.heard = p;
+            };
+            if (app.frames != 1) return;
+            app.dialog = try f.print(.{ .title = "Doc" });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("PreparePrint", call.message.header.fields.member.?);
+            try app.answer(call.message, "/org/freedesktop/portal/desktop/request/1_1/a");
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const dict = try w.beginArray('{');
+            try w.structure();
+            try w.string("token");
+            try w.variant("u");
+            try w.uint32(3);
+            try w.endArray(dict);
+            try app.respond("/org/freedesktop/portal/desktop/request/1_1/a", body.items);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000); // time for both round trips
+    var app: App = .{ .t = &t };
+    defer testing.allocator.free(app.text);
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(3, app.setup.?.token);
+    try testing.expectApproxEqAbs(793.7, app.size[0], 0.05); // A4: none said
+    try testing.expect(std.mem.indexOf(u8, app.text, "Hello") != null);
+    try testing.expectEqual(app.job, app.heard.?.id);
+    try testing.expectEqual(.printed, app.heard.?.result);
+}
+
+test "#812: a print portal that never answers blocks nothing: the run ends, nothing heard" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .initFds(&ui, true);
+    defer t.bus.deinit();
+    const App = struct {
+        frames: usize = 0,
+        heard: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            app.heard += f.print_setups.len + f.printed.len;
+            if (app.frames == 1) {
+                _ = try f.print(.{});
+                _ = try f.printPages(null, "x", &.{});
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard);
+}
+
 /// What `Frame.dropMedia` and `pasteMedia` take, best first (#883): a
 /// file's name, else an image's data.
 const media_drops = [_][]const u8{ drag.Drags.uri_kind, drag.Drags.png_kind, drag.Drags.jpeg_kind };
@@ -8622,11 +8961,16 @@ const TestDesktop = struct {
     bus: Connection,
 
     fn init(ui: *Ui) !TestDesktop {
+        return initFds(ui, false);
+    }
+
+    /// As `init`; `fds`: whether fds may be passed.
+    fn initFds(ui: *Ui, fds: bool) !TestDesktop {
         const linux = std.os.linux;
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
-        var t: TestDesktop = .{ .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') } };
+        ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = fds, .guid = @splat('0') });
+        var t: TestDesktop = .{ .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = fds, .guid = @splat('0') } };
         errdefer t.bus.deinit();
         for (0..2) |_| {
             var m = try test_bus.waitMessage(&t.bus);

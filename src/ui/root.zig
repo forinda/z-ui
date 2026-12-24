@@ -316,6 +316,9 @@ pub const portal = struct {
     /// portal can (`Frame.canPickColor`), what was picked (`Picked`,
     /// `Frame.picked_colors`).
     pub const screenshot = @import("platform/portal/screenshot.zig");
+    /// Printing (#812): the print dialog's answer (`Prepared`, its
+    /// `PageSetup`), what was printed (`Printed`); `Frame.print`.
+    pub const print = @import("platform/portal/print.zig");
     /// What an app holds off while it works (`Frame.keepAwake`).
     pub const inhibit = @import("platform/portal/inhibit.zig");
     /// Notifications outside the window (`Frame.notify`): what one
@@ -506,6 +509,7 @@ test {
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
     _ = @import("platform/portal/screenshot.zig");
+    _ = @import("platform/portal/print.zig");
     _ = @import("platform/portal/tray.zig");
     _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");
