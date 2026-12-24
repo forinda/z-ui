@@ -14,8 +14,13 @@ const App = struct {
     on: bool = false,
     count: u32 = 0,
     text: std.ArrayList(u8) = .empty,
+    dock: zui.widgets.Dock = .{ .panels = &.{} },
+    layout: zui.widgets.DockLayout = .{},
     pub const Msg = enum { go };
     pub fn update(_: *App, _: Msg) void {}
+    fn panel(_: *const App, ui: *zb.Ui(App), _: usize) zb.Ui(App).Node {
+        return ui.label("x").node();
+    }
 };
 
 const Slotted = struct {
@@ -58,6 +63,10 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("actions_without_msg")) ui.actions(&.{});
     if (comptime is("index_on_button")) _ = ui.button("x").onIndex(.go);
     if (comptime is("pdf_view_bind_type")) _ = ui.pdfView("x", .on);
+    if (comptime is("dock_bind_type")) _ = ui.dock(.count, App.panel);
+    if (comptime is("dock_layout_bind_type")) _ = ui.dockLayout(.on, &.{}, App.panel);
+    if (comptime is("index_on_dock")) _ = ui.dock(.dock, App.panel).onIndex(.go);
+    if (comptime is("dock_layout_mount")) _ = ui.dockLayout(.layout, &.{}, App.panel).mount(.{});
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {
