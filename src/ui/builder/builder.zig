@@ -534,7 +534,8 @@ pub fn Ui(comptime App: type) type {
         sent: std.ArrayList(Sent) = .empty,
         dialogs: std.ArrayList(*Any) = .empty,
 
-        const Sent = struct { at: usize, msg: Msg };
+        /// `ack`: a dock layout's detach, heard once `update` took it.
+        const Sent = struct { at: usize, msg: Msg, ack: ?struct { heard: *?u16, value: u16 } = null };
 
         const Any = struct {
             kind: Kind,
@@ -2457,17 +2458,20 @@ pub fn Ui(comptime App: type) type {
                             // The panel detached `update` last heard of:
                             // one set since (a command or a tab let go
                             // outside), a second while the first is
-                            // still set too, is heard once. A frame that
-                            // fails drops its messages: heard the next.
+                            // still set too, is heard once. Cleared by
+                            // the app, the next is new, the same panel
+                            // too. A frame that fails drops its
+                            // messages: heard the next (`Sent.ack`).
                             const heard = try f.state(?u16, f.id(@src(), a.path));
+                            if (lay.detached == null) heard.* = null;
                             var v = try w.beginDockLayout(f, @src(), r, lay, itemsAt(w.DockPanel, a), optsOf(w.DockLayoutOptions, p, a.path));
                             ui.layoutPanels(a, &v) catch |e| {
                                 v.end() catch {};
                                 return e;
                             };
                             try v.end();
-                            if (lay.detached != heard.*) if (lay.detached) |d| if (a.at_msg) |m| try ui.send(m(d), f.events.len);
-                            heard.* = lay.detached;
+                            if (lay.detached != heard.*) if (lay.detached) |d| if (a.at_msg) |m|
+                                try ui.sent.append(f.arena, .{ .at = f.events.len, .msg = m(d), .ack = .{ .heard = heard, .value = d } });
                         },
                         .toolbar => try w.toolbar(f, @src(), r, itemsAt(w.ToolbarItem, a), optsOf(w.ToolbarOptions, p, a.path)),
                         .menu_bar => _ = try w.menuBar(f, @src(), r, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path)),
@@ -2668,6 +2672,7 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
                 origin.* = .update;
                 return e;
             };
+            if (m.ack) |k| k.heard.* = k.value;
         }
     }
 }
@@ -4613,7 +4618,9 @@ test "#920 review: a list row or a table cell the tree gets wrong is refused bef
 /// #935: a dock and a dock layout, each panel the app's function's node.
 const Docks = struct {
     gpa: std.mem.Allocator,
-    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup } = .dock,
+    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after } = .dock,
+    /// `fail_after`: the node after the layout fails.
+    fail: bool = false,
     dock_panels: [3]w.DockPanel = .{
         .{ .id = "terminal", .title = "Terminal" },
         .{ .id = "problems", .title = "Problems" },
@@ -4664,6 +4671,11 @@ const Docks = struct {
             .layout, .bad_layout, .tall, .dup => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
             .no_center => root.mount(.{ui.dock(.dock, panel)}),
             .two_centers => root.mount(.{ui.dock(.dock, panel).mount(.{ ui.label("One"), ui.label("Two") })}),
+            .fail_after => root.mount(.{ ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached), ui.custom(app.fail, struct {
+                fn draw(fail: bool, _: *Frame, _: Rect) !void {
+                    if (fail) return error.TestFailed;
+                }
+            }.draw) }),
         };
     }
     fn build(app: *Docks, f: *Frame) !void {
@@ -4753,6 +4765,50 @@ test "builder #935: a panel detached reaches update once, with its index" {
     try testing.expectEqual(0, app.layout.detached);
     try testing.expectEqual(null, app.layout.stackOf(0));
     // Still detached (the app hasn't opened its window): not sent again.
+    try runDocks(&t, &app, Nothing{});
+    try testing.expectEqualDeep(&[_]Docks.Msg{.{ .detached = 0 }}, app.log.items);
+}
+
+test "review of #940: a detach the app cleared, the same panel detached in the next frame, is heard again" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .layout };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    @import("../core/finder.zig").focus(&t.ui, try nodeIn(t.ui.semantics, .text_input, "Note"));
+    try runDocks(&t, &app, Nothing{});
+    app.layout.command = .detach;
+    try runDocks(&t, &app, Nothing{});
+    try testing.expectEqual(0, app.layout.detached);
+    // The app docks it back and clears it; in the next frame, detached
+    // again.
+    app.layout.detached = null;
+    try app.layout.dockBack(0);
+    app.layout.command = .detach;
+    try runDocks(&t, &app, Nothing{});
+    try testing.expectEqualDeep(&[_]Docks.Msg{ .{ .detached = 0 }, .{ .detached = 0 } }, app.log.items);
+}
+
+test "review of #940: a detach in a frame that fails after it reaches update the next" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .fail_after };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    @import("../core/finder.zig").focus(&t.ui, try nodeIn(t.ui.semantics, .text_input, "Note"));
+    try runDocks(&t, &app, Nothing{});
+    app.layout.command = .detach;
+    app.fail = true;
+    try testing.expectError(error.TestFailed, runDocks(&t, &app, Nothing{}));
+    try testing.expectEqual(0, app.layout.detached);
+    try testing.expectEqual(0, app.log.items.len);
+    app.fail = false;
     try runDocks(&t, &app, Nothing{});
     try testing.expectEqualDeep(&[_]Docks.Msg{.{ .detached = 0 }}, app.log.items);
 }

@@ -671,8 +671,10 @@ const State = struct {
     /// Each stack's rect last frame, by node (zero for none): which the
     /// focus is in, which is beside it.
     last: [max_nodes]Rect = @splat(zero),
-    /// The stack to hand the focus to as it's built.
+    /// The stack to hand the focus to as it's built, while the focus is
+    /// still `hand_from` (one asked since stays).
     hand: ?u8 = null,
+    hand_from: Id = .none,
     /// The panel whose tab is being dragged, found as the drag first
     /// shows, before a close or move can shift the tab indexes.
     drag_panel: ?u16 = null,
@@ -739,7 +741,8 @@ pub const LayoutView = struct {
         v.f.endNode();
         if (v.st.hand == s) {
             v.st.hand = null;
-            if (!handTo(v.f, v.content_from, regions(v.f))) _ = handTo(v.f, v.regions_from, regions(v.f));
+            const focused = if (v.f.input) |in| in.focused else .none;
+            if (focused == v.st.hand_from and !handTo(v.f, v.content_from, regions(v.f))) _ = handTo(v.f, v.regions_from, regions(v.f));
         }
     }
 
@@ -883,6 +886,7 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
     if (l.command) |c| {
         l.command = null;
         const focused = if (f.input) |in| in.focused else .none;
+        st.hand_from = focused;
         if (stackAt(st, f, focused)) |s| if (l.nodes[s].used and l.nodes[s].kind == .stack and l.nodes[s].n_tabs > 0) {
             const p = l.nodes[s].tabs[l.nodes[s].active];
             switch (c) {
@@ -978,6 +982,7 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     for (f.events) |ev| if (ev == .pointer_button and ev.pointer_button.button == .left and !ev.pointer_button.pressed) {
         const b = ev.pointer_button;
         if (b.x < 0 or b.y < 0 or b.x >= f.width or b.y >= f.height) {
+            st.hand_from = if (f.input) |in| in.focused else .none;
             detachFrom(st, l, from, panel);
             return;
         }
@@ -1185,6 +1190,8 @@ const Scene = struct {
     count: usize = 0,
     /// A panel built with nothing in it.
     bare: ?u16 = null,
+    /// Asked by the app after the layout ends.
+    focus_after: ?Id = null,
 
     fn init(s: *Scene) !void {
         s.* = .{};
@@ -1214,6 +1221,8 @@ const Scene = struct {
             _ = try button.button(&s.f, @src(), .{ .x = b.rect.x + 10, .y = b.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
         try v.end();
+        if (s.focus_after) |w| s.f.focus(w);
+        s.focus_after = null;
         try s.f.end();
     }
 
@@ -1694,6 +1703,22 @@ test "review of #935: a panel detached hands the focus to the stack it left, or 
     try s.frame();
     try testing.expectEqual(0, s.l.detached);
     try testing.expectEqualStrings("a.zig", s.focused());
+}
+
+test "review of #940: a tab let go outside hands the focus on, unless the app asks for it elsewhere first" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    try s.dragTab("b.zig", 900, 300, true);
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 900, .y = 300 } });
+    // The app, hearing the detach, puts the focus on Files.
+    s.focus_after = s.node(.button, "files").?.id;
+    try s.frame();
+    try testing.expectEqual(2, s.l.detached);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("files", s.focused());
 }
 
 const TwoLayouts = struct {

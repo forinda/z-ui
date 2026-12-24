@@ -167,9 +167,10 @@ pub const DockView = struct {
     to: [4]usize = @splat(0),
     /// Where an area's content (past its strip) starts.
     content_from: [4]usize = @splat(0),
-    /// Each area whose focused widget of last frame it no longer holds:
-    /// lost, unless built elsewhere this frame (`endDock` decides).
-    lost: [4]bool = @splat(false),
+    /// Each area's focused widget of last frame it no longer holds:
+    /// lost, unless built elsewhere this frame or the focus has moved on
+    /// since (`endDock` decides); `.none` for none.
+    lost: [4]Id = @splat(.none),
     /// The area open has its panel clipped (`clipTo`).
     clipped: bool = false,
 
@@ -214,7 +215,7 @@ pub const DockView = struct {
         // Handed the focus: the panel shown takes it.
         const holds = holdsFocus(v.f, v.from[k], v.to[k]);
         const focused = if (v.f.input) |in| in.focused else .none;
-        v.lost[k] = v.st.had[k] != .none and v.st.had[k] == focused and !holds;
+        v.lost[k] = if (v.st.had[k] != .none and v.st.had[k] == focused and !holds) focused else .none;
         v.st.had[k] = if (holds) focused else .none;
         if (v.st.hand == k) {
             hand(v, k);
@@ -237,12 +238,21 @@ pub fn clipTo(f: *Ui.Frame, r: Rect) !void {
 }
 
 /// Ends `clipTo`: the panel's regions from `from` on cut to it, and
-/// those wholly outside it no Tab stops (nothing scrolls them in view).
+/// those it puts wholly outside no Tab stops (nothing scrolls them in
+/// view). One an inner scroll view already emptied (cut to a point of
+/// its view) stays one while that view is in the panel: it scrolls it in.
 pub fn unclip(f: *Ui.Frame, from: usize) !void {
-    f.popInputClip();
-    if (f.input) |in| for (in.next.items[@min(from, in.next.items.len)..]) |*reg| {
-        if (reg.rect.w <= 0 or reg.rect.h <= 0) reg.tab_stop = false;
+    if (f.input) |in| if (f.input_clips.getLastOrNull()) |c| for (in.next.items[@min(from, in.next.items.len)..]) |*reg| {
+        const r = reg.rect;
+        const x1 = c.rect.x + c.rect.w;
+        const y1 = c.rect.y + c.rect.h;
+        const meets = if (r.w > 0 and r.h > 0)
+            r.x < x1 and c.rect.x < r.x + r.w and r.y < y1 and c.rect.y < r.y + r.h
+        else
+            r.x >= c.rect.x and r.x <= x1 and r.y >= c.rect.y and r.y <= y1;
+        if (!meets) reg.tab_stop = false;
     };
+    f.popInputClip();
     try f.draw(.pop_clip);
 }
 
@@ -404,8 +414,10 @@ fn endDock(f: *Ui.Frame, v: *DockView) !void {
     // panel shown takes it; with its area, the focus goes back.
     const focused = if (f.input) |in| in.focused else .none;
     if (focused != .none and !holdsFocus(f, 0, regions(f))) {
+        // Only while that widget still has it: a focus asked since (a
+        // later area, the app) stays.
         const lost = for (1..4) |k| {
-            if (v.lost[k]) break k;
+            if (v.lost[k] != .none and v.lost[k] == focused) break k;
         } else null;
         if (lost) |k| hand(v, k) else if (partAt(st, f, focused)) |k| if (k > 0 and v.rects.get(@fromBackingInt(@intCast(k - 1))) == null) {
             if (st.back != .none) f.focus(st.back) else _ = handTo(f, v.from[0], v.to[0]);
@@ -704,6 +716,9 @@ const Scene = struct {
     shown: [3]Shown = undefined,
     count: usize = 0,
     center: Rect = zero,
+    /// Asked after the areas, before the dock ends: a widget built
+    /// after it ("Toolbar").
+    focus_after: ?Id = null,
 
     fn init(s: *Scene) !void {
         s.* = .{};
@@ -728,7 +743,10 @@ const Scene = struct {
             const id = s.d.panels[p.panel].id;
             _ = try button.button(&s.f, @src(), .{ .x = p.rect.x + 10, .y = p.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
+        if (s.focus_after) |w| s.f.focus(w);
+        s.focus_after = null;
         try v.end();
+        _ = try button.button(&s.f, @src(), .{ .x = 700, .y = 0, .w = 80, .h = 24 }, "Toolbar", .{});
         try s.f.end();
     }
 
@@ -1109,6 +1127,49 @@ test "review of #762: Ctrl+PageDown from a panel's control hands the focus to th
     try s.frame();
     try testing.expectEqual(0, s.d.areas.get(.bottom).active);
     try testing.expectEqualStrings("terminal", s.focused());
+}
+
+test "review of #940: a panel switched away from its focused widget doesn't take back a focus asked later in the frame" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "terminal").?.id;
+    try s.frame();
+    // Ctrl+PageDown loses the terminal's button; a later part of the
+    // app asks for the toolbar (built after the dock).
+    t_ui.keyWith(&s.t.ui, .page_down, .{ .ctrl = true });
+    s.focus_after = s.node(.button, "Toolbar").?.id;
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("Toolbar", s.focused());
+}
+
+test "review of #940: a panel's controls an inner scroll view hides stay Tab stops; those past the dock's clip don't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Scroll = @import("../core/scroll.zig").Scroll;
+    var f = try t.frame(400, 300, 1);
+    try clipTo(&f, .{ .x = 0, .y = 0, .w = 400, .h = 200 });
+    const sc: Scroll = .{};
+    try sc.begin(&f, .{ .x = 0, .y = 0, .w = 400, .h = 100 });
+    // Scrolled out of the view, inside the panel.
+    _ = try button.button(&f, @src(), .{ .x = 10, .y = 150, .w = 80, .h = 24 }, "Hidden", .{});
+    try sc.end(&f);
+    // Past the panel's area, and in a scroll view past it.
+    _ = try button.button(&f, @src(), .{ .x = 10, .y = 250, .w = 80, .h = 24 }, "Past", .{});
+    try sc.begin(&f, .{ .x = 0, .y = 220, .w = 400, .h = 40 });
+    _ = try button.button(&f, @src(), .{ .x = 10, .y = 280, .w = 80, .h = 24 }, "Hidden past", .{});
+    try sc.end(&f);
+    try unclip(&f, 0);
+    var seen: usize = 0;
+    for (f.semantics.nodes.items) |n| if (n.role == .button) for (f.input.?.next.items) |r| if (r.id == n.id) {
+        try testing.expectEqual(std.mem.eql(u8, n.label, "Hidden"), r.tab_stop);
+        seen += 1;
+    };
+    try testing.expectEqual(3, seen);
+    try f.end();
 }
 
 test "review of #762: the divider's value stays within its range at the cap" {
