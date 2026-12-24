@@ -888,7 +888,7 @@ fn copyText(s: *selection.Selection, cx: selection.Ctx, text: []const u8) Error!
 
 /// What the selections' calls need of the window.
 fn selCtx(w: *Window) selection.Ctx {
-    return .{ .conn = &w.conn, .window = w.window, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now() };
+    return .{ .conn = &w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now() };
 }
 
 /// The clipboard's text, in a new allocation; null when it holds none,

@@ -298,6 +298,8 @@ pub const Ctx = struct {
     conn: *Connection,
     /// The window: owner and requestor.
     window: u32,
+    /// The screen's root: never a requestor (its event mask is ours).
+    root: u32,
     names: *Names,
     atoms: *const atom_names.Atoms,
     /// A request's worth of bytes (the window's `scratch`).
@@ -719,6 +721,10 @@ pub const Selection = struct {
     fn answer(s: *Selection, cx: Ctx, r: Request) Connection.Error!void {
         // An obsolete requestor's None: the target's name (§ 2.2).
         const prop = if (r.property == 0) r.target else r.property;
+        // Our own window or the root as requestor: answering would write
+        // its properties and, for INCR, set then clear its event mask,
+        // which is ours: any client could deafen us so. Dropped unanswered.
+        if (r.requestor == cx.window or r.requestor == cx.root) return;
         const it = s.items orelse return s.refuse(cx, r);
         if (r.owner != cx.window or !s.owned or (r.time != 0 and r.time < s.owned_at)) return s.refuse(cx, r);
         const a = cx.atoms;
@@ -1302,6 +1308,27 @@ test "x11 clipboard: INCR answers: the size, a chunk after each delete, a zero-l
     f.deleteProperty(other, 0x500, true);
     try turns(f, &w, 2);
     try testing.expectEqual(sent, w.conn.sent);
+}
+
+test "x11 clipboard: a request naming our own window or the root as requestor is refused, their event masks never touched" {
+    const f = try Fake.start(.{ .test_setup = .{ .max_request = 1024 } });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    w.input_time = 50;
+    var big: [10_000]u8 = undefined;
+    _ = try w.setClipboard(pattern(&big));
+    try turns(f, &w, 3);
+    const utf8_string = f.atom("UTF8_STRING");
+    for ([_]u32{ w.window, w.root }) |who| {
+        const before = f.count(2, null); // ChangeWindowAttributes
+        f.send(&test_server.selectionRequest(60, w.window, who, w.atoms.clipboard, utf8_string, 0x500));
+        try turns(f, &w, 2);
+        try testing.expectEqual(before, f.count(2, null));
+        var buf: [64]u8 = undefined;
+        try testing.expect(f.property(who, 0x500, &buf) == null);
+        for (w.clipboard.transfers) |t| try testing.expectEqual(0, t.requestor);
+    }
 }
 
 test "x11 clipboard: INCR answers end when the requestor is gone (BadWindow, quiet), never deletes (timeout, mask back), or one too many come" {
