@@ -271,6 +271,8 @@ pub const Fake = struct {
     fds_total: usize = 0,
     /// The thread reads nothing while set (`pause`).
     paused: std.atomic.Value(bool) = .init(false),
+    /// Set while the reader waits in `pause` (it reads nothing more).
+    held: std.atomic.Value(bool) = .init(false),
     /// The client's connection, flushed while `waitCount` and `waitSeq`
     /// wait (on the test's thread): its requests go out as they would
     /// in `Window.wait`.
@@ -348,6 +350,13 @@ pub const Fake = struct {
     /// Stops or starts reading what the client sends.
     pub fn pause(f: *Fake, on: bool) void {
         f.paused.store(on, .release);
+    }
+
+    /// Whether the reader has stopped at `pause` (a read already under
+    /// way when it was asked is handled first): until then the out
+    /// buffer may still drain.
+    pub fn isHeld(f: *Fake) bool {
+        return f.held.load(.acquire);
     }
 
     /// How many fds came with requests.
@@ -829,7 +838,11 @@ pub const Fake = struct {
 
     fn read(f: *Fake, in: *In) !void {
         if (in.len == in.buf.len) return error.TestBufferFull;
-        while (f.paused.load(.acquire)) std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        while (f.paused.load(.acquire)) {
+            f.held.store(true, .release);
+            std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+        }
+        f.held.store(false, .release);
         var control: [64]u8 align(@alignOf(linux.cmsghdr)) = undefined;
         var iov = [_]std.posix.iovec{.{ .base = in.buf[in.len..].ptr, .len = in.buf.len - in.len }};
         var hdr: linux.msghdr = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &control, .controllen = control.len, .flags = 0 };
