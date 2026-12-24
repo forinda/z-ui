@@ -1626,10 +1626,13 @@ pub fn Ui(comptime App: type) type {
         /// Dock areas (`widgets.beginDock`) around its one child, the
         /// center: the app's `zui.widgets.Dock` field `bind`, each area
         /// shown building its shown panel, the node `make_panel` makes
-        /// for its index in `Dock.panels`. A panel's widgets keep their
-        /// state by its id (ids differ), wherever it's docked.
+        /// for its index in `Dock.panels`. A tab dragged moves its panel
+        /// in `Dock.panels`, so the index isn't the panel's: branch on
+        /// `panels[i].id`. A panel's widgets keep their state by its id,
+        /// wherever it's docked (an id shown twice: by its index).
         // ponytail: a panel not shown (a tab behind, an area hidden) isn't
-        // built, so its widgets' own state goes; a dialog made in a panel
+        // built, so its widgets' own state goes, and so the center's while
+        // an area is maximized; a dialog made in a panel
         // isn't built (dialogs are found before panels are made); a
         // detached panel's window and its content are the app's; no
         // message when areas or stacks change.
@@ -1643,8 +1646,8 @@ pub fn Ui(comptime App: type) type {
         /// A tree of splits and tab stacks (`widgets.beginDockLayout`):
         /// the app's `zui.widgets.DockLayout` field `bind` over `panels`
         /// (copied), each stack building its shown panel, the node
-        /// `make_panel` makes for its index in `panels`, its state kept
-        /// by the panel's id wherever it's docked. `.onIndex(.detached)`
+        /// `make_panel` makes for its index in `panels` (indexes that
+        /// stay), its state kept by the panel's id wherever it's docked. `.onIndex(.detached)`
         /// when a panel leaves the layout (`DockLayout.detached` set
         /// this frame): `update` opens a window for it, or docks it
         /// back, and sets `detached` to null.
@@ -2034,20 +2037,23 @@ pub fn Ui(comptime App: type) type {
 
         /// A dock's center, then each area's shown panel from the app's function.
         fn dockPanels(ui: *Self, a: *Any, v: *w.DockView) anyerror!void {
-            _ = try ui.buildRoom(a, a.kids.items, v.center, false);
+            // An area maximized leaves the center no room: not built.
+            if (v.center.w > 0 and v.center.h > 0) _ = try ui.buildRoom(a, a.kids.items, v.center, false);
+            var seen: PanelPaths = .{};
             while (try v.next()) |s| {
                 const node_ = a.row_fn.?(ui.app, ui, s.panel);
                 if (ui.failed) |e| return e;
-                try ui.buildOne(node_.any, panelPath(a.path, v.d.panels[s.panel].id), s.rect, true);
+                try ui.buildOne(node_.any, seen.of(a.path, v.d.panels[s.panel].id, s.panel), s.rect, true);
             }
         }
 
         /// A dock layout's stacks' shown panels, each from the app's function.
         fn layoutPanels(ui: *Self, a: *Any, v: anytype) anyerror!void {
+            var seen: PanelPaths = .{};
             while (try v.next()) |b| {
                 const node_ = a.row_fn.?(ui.app, ui, b.panel);
                 if (ui.failed) |e| return e;
-                try ui.buildOne(node_.any, panelPath(a.path, v.panels[b.panel].id), b.rect, true);
+                try ui.buildOne(node_.any, seen.of(a.path, v.panels[b.panel].id, b.panel), b.rect, true);
             }
         }
 
@@ -2448,15 +2454,20 @@ pub fn Ui(comptime App: type) type {
                         },
                         .dock_layout => {
                             const lay: *w.DockLayout = @ptrCast(@alignCast(a.bound.?));
-                            const was = lay.detached;
+                            // The panel detached `update` last heard of:
+                            // one set since (a command or a tab let go
+                            // outside), a second while the first is
+                            // still set too, is heard once. A frame that
+                            // fails drops its messages: heard the next.
+                            const heard = try f.state(?u16, f.id(@src(), a.path));
                             var v = try w.beginDockLayout(f, @src(), r, lay, itemsAt(w.DockPanel, a), optsOf(w.DockLayoutOptions, p, a.path));
                             ui.layoutPanels(a, &v) catch |e| {
                                 v.end() catch {};
                                 return e;
                             };
                             try v.end();
-                            // Set this frame (a command or a tab let go outside): heard once.
-                            if (was == null) if (lay.detached) |d| if (a.at_msg) |m| try ui.send(m(d), f.events.len);
+                            if (lay.detached != heard.*) if (lay.detached) |d| if (a.at_msg) |m| try ui.send(m(d), f.events.len);
+                            heard.* = lay.detached;
                         },
                         .toolbar => try w.toolbar(f, @src(), r, itemsAt(w.ToolbarItem, a), optsOf(w.ToolbarOptions, p, a.path)),
                         .menu_bar => _ = try w.menuBar(f, @src(), r, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path)),
@@ -2675,6 +2686,24 @@ fn childPath(parent: u64, key: ?u64, kind: Kind, index: usize) u64 {
 fn panelPath(dock: u64, id: []const u8) u64 {
     return childPath(childPath(dock, null, .dock, 1), std.hash.Wyhash.hash(0, id), .dock, 0);
 }
+
+/// The paths of a frame's shown panels: by id, an id shown twice by its
+/// index the second time, so two panels never share their widgets.
+const PanelPaths = struct {
+    paths: [@import("../widgets/dock_layout.zig").max_nodes]u64 = undefined,
+    n: usize = 0,
+
+    fn of(pp: *PanelPaths, dock: u64, id: []const u8, index: usize) u64 {
+        var path = panelPath(dock, id);
+        if (std.mem.indexOfScalar(u64, pp.paths[0..pp.n], path) != null)
+            path = childPath(childPath(dock, null, .dock, 2), index, .dock, 0);
+        if (pp.n < pp.paths.len) {
+            pp.paths[pp.n] = path;
+            pp.n += 1;
+        }
+        return path;
+    }
+};
 
 fn scaled(sz: layout.Size, s: f32) layout.Size {
     var o = sz;
@@ -4584,7 +4613,7 @@ test "#920 review: a list row or a table cell the tree gets wrong is refused bef
 /// #935: a dock and a dock layout, each panel the app's function's node.
 const Docks = struct {
     gpa: std.mem.Allocator,
-    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout } = .dock,
+    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup } = .dock,
     dock_panels: [3]w.DockPanel = .{
         .{ .id = "terminal", .title = "Terminal" },
         .{ .id = "problems", .title = "Problems" },
@@ -4598,6 +4627,7 @@ const Docks = struct {
     },
     layout: w.DockLayout = .{},
     note: std.ArrayList(u8) = .empty,
+    low: std.ArrayList(u8) = .empty,
     log: std.ArrayList(Msg) = .empty,
 
     pub const Msg = union(enum) { detached: usize };
@@ -4608,24 +4638,30 @@ const Docks = struct {
     fn init(app: *Docks) !void {
         app.dock = .{ .panels = &app.dock_panels };
         app.dock.areas.getPtr(.bottom).* = .{ .shown = true };
-        app.layout = try .parse("(row 1 (stack 0 a b) 1 (stack 0 c))", &app.lay_panels);
+        app.layout = try .parse(if (app.mode == .tall) "(column 1 (stack 0 a) 1 (stack 0 c))" else "(row 1 (stack 0 a b) 1 (stack 0 c))", &app.lay_panels);
+        if (app.mode == .dup) app.lay_panels[2].id = "a";
     }
     fn deinit(app: *Docks) void {
         app.note.deinit(app.gpa);
+        app.low.deinit(app.gpa);
         app.log.deinit(app.gpa);
     }
     fn panel(app: *const Docks, ui: *Ui(Docks), i: usize) Ui(Docks).Node {
         if (app.mode == .bad_dock or app.mode == .bad_layout) return ui.field("Two").mount(.{ ui.label("a"), ui.label("b") }).node();
-        const title = if (app.mode == .layout) app.lay_panels[i].title else app.dock_panels[i].title;
-        const body = ui.label(ui.fmt("{s} body", .{title}));
-        if (i != 0) return body.node();
+        // By id: a dock's indexes move with its tabs.
+        const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers) app.dock_panels[i] else app.lay_panels[i];
+        const body = ui.label(ui.fmt("{s} body", .{p.title}));
+        // Taller than its stack: what's past it is clipped.
+        if (app.mode == .tall and std.mem.eql(u8, p.id, "a")) return ui.column().set(.cross_align, .stretch).mount(.{ ui.column().set(.height, .fixed(320)), ui.textField("Deep", .note) }).node();
+        if (app.mode == .tall and std.mem.eql(u8, p.id, "c")) return ui.column().set(.cross_align, .stretch).mount(.{ body, ui.textField("Low", .low) }).node();
+        if (!std.mem.eql(u8, p.id, "terminal") and !std.mem.eql(u8, p.id, "a")) return body.node();
         return ui.column().set(.cross_align, .stretch).mount(.{ body, ui.textField("Note", .note) }).node();
     }
     fn screen(app: *const Docks, ui: *Ui(Docks)) void {
         const root = ui.root();
         _ = switch (app.mode) {
             .dock, .bad_dock => root.mount(.{ui.dock(.dock, panel).mount(.{ui.label("Editor")})}),
-            .layout, .bad_layout => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
+            .layout, .bad_layout, .tall, .dup => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
             .no_center => root.mount(.{ui.dock(.dock, panel)}),
             .two_centers => root.mount(.{ui.dock(.dock, panel).mount(.{ ui.label("One"), ui.label("Two") })}),
         };
@@ -4660,6 +4696,8 @@ test "builder #935: a dock builds its center and each shown area's shown panel o
     // A panel's column fills its area across.
     try testing.expect(note.bounds.w > 400);
     @import("../core/finder.zig").focus(&t.ui, note);
+    // A frame with it focused, so the dock knows the area held it.
+    try runDocks(&t, &app, Nothing{});
     // Moved to the right edge: the same widget, focused, now there.
     app.dock_panels[0].edge = .right;
     app.dock.areas.getPtr(.right).* = .{ .shown = true };
@@ -4715,6 +4753,146 @@ test "builder #935: a panel detached reaches update once, with its index" {
     try testing.expectEqual(0, app.layout.detached);
     try testing.expectEqual(null, app.layout.stackOf(0));
     // Still detached (the app hasn't opened its window): not sent again.
+    try runDocks(&t, &app, Nothing{});
+    try testing.expectEqualDeep(&[_]Docks.Msg{.{ .detached = 0 }}, app.log.items);
+}
+
+test "review of #935: a panel moved to another area by the app keeps the focus, from an area left with others or left empty" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    for ([_]w.DockEdge{ .left, .bottom }) |from| {
+        var app: Docks = .{ .gpa = testing.allocator };
+        defer app.deinit();
+        try app.init();
+        app.dock_panels[0].edge = from;
+        // From the left: Files stays there. From the bottom: Problems
+        // is elsewhere (hidden), the bottom left empty.
+        if (from == .bottom) app.dock_panels[1].edge = .left;
+        app.dock.areas.getPtr(from).* = .{ .shown = true };
+        try runDocks(&t, &app, Nothing{});
+        const note = try nodeIn(t.ui.semantics, .text_input, "Note");
+        @import("../core/finder.zig").focus(&t.ui, note);
+        try runDocks(&t, &app, Nothing{});
+        try testing.expect((try nodeIn(t.ui.semantics, .text_input, "Note")).state.focused);
+        app.dock_panels[0].edge = .right;
+        app.dock.areas.getPtr(.right).* = .{ .shown = true };
+        try runDocks(&t, &app, Nothing{});
+        try runDocks(&t, &app, Nothing{});
+        const moved = try nodeIn(t.ui.semantics, .text_input, "Note");
+        try testing.expectEqual(note.id, moved.id);
+        try testing.expect(moved.state.focused);
+    }
+}
+
+test "review of #935: an area maximized: the center isn't built, so takes no Tab and has no node" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try app.init();
+    app.dock.areas.getPtr(.bottom).maximized = true;
+    try runDocks(&t, &app, Nothing{});
+    _ = try nodeIn(t.ui.semantics, .label, "Terminal body");
+    try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .label, "Editor"));
+}
+
+test "review of #935: a panel taller than its stack is clipped: what's past it takes no click and no Tab" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .tall };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    const deep = try nodeIn(t.ui.semantics, .text_input, "Deep");
+    const low = try nodeIn(t.ui.semantics, .text_input, "Low");
+    // Drawn over the lower stack's empty space, below its field.
+    try testing.expect(deep.bounds.y > low.bounds.y + low.bounds.h);
+    try runDocks(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes: anytype) void {
+            clickOn(win, (nodeIn(nodes, .text_input, "Deep") catch unreachable).bounds);
+        }
+    }{});
+    try runDocks(&t, &app, Nothing{});
+    try testing.expect(!(try nodeIn(t.ui.semantics, .text_input, "Deep")).state.focused);
+    for (0..8) |_| {
+        try runDocks(&t, &app, struct {
+            fn put(_: @This(), win: *Headless, _: anytype) void {
+                press(win, .tab);
+            }
+        }{});
+        try testing.expect(!(try nodeIn(t.ui.semantics, .text_input, "Deep")).state.focused);
+    }
+}
+
+test "review of #935: panels sharing an id in one frame are told apart" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .dup };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    var ids: [2]Id = undefined;
+    var n: usize = 0;
+    for (t.ui.semantics) |node| if (node.role == .text_input and std.mem.eql(u8, node.label, "Note")) {
+        ids[n] = node.id;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expect(ids[0] != ids[1]);
+}
+
+test "review of #935: a second panel detached while the first is still set reaches update too, and one detached in a frame that fails is heard the next" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .layout };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    @import("../core/finder.zig").focus(&t.ui, try nodeIn(t.ui.semantics, .text_input, "Note"));
+    try runDocks(&t, &app, Nothing{});
+    app.layout.command = .detach;
+    try runDocks(&t, &app, Nothing{});
+    try runDocks(&t, &app, Nothing{});
+    // The focus went to the stack a left: its tabs (B has no control).
+    const strip = for (t.ui.semantics) |nd| {
+        if (nd.state.focused) break nd;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(.tab_list, strip.role);
+    try testing.expect(strip.bounds.x < (try nodeIn(t.ui.semantics, .tab, "C")).bounds.x);
+    app.layout.command = .detach;
+    try runDocks(&t, &app, Nothing{});
+    try testing.expectEqual(1, app.layout.detached);
+    try testing.expectEqualDeep(&[_]Docks.Msg{ .{ .detached = 0 }, .{ .detached = 1 } }, app.log.items);
+}
+
+test "review of #935: a panel detached in a frame that fails is heard by update once a frame works" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .layout };
+    defer app.deinit();
+    try app.init();
+    try runDocks(&t, &app, Nothing{});
+    @import("../core/finder.zig").focus(&t.ui, try nodeIn(t.ui.semantics, .text_input, "Note"));
+    try runDocks(&t, &app, Nothing{});
+    app.mode = .bad_layout;
+    app.layout.command = .detach;
+    try testing.expectError(error.FieldWithoutOneControl, runDocks(&t, &app, Nothing{}));
+    try testing.expectEqual(0, app.layout.detached);
+    try testing.expectEqual(0, app.log.items.len);
+    app.mode = .layout;
+    try runDocks(&t, &app, Nothing{});
     try runDocks(&t, &app, Nothing{});
     try testing.expectEqualDeep(&[_]Docks.Msg{.{ .detached = 0 }}, app.log.items);
 }

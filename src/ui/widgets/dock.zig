@@ -16,7 +16,8 @@
 //! Each area is a strip of its panels' tabs (closable, reorderable,
 //! scrolling past its width) and a menu (the panels, Move to another
 //! edge, Maximize, Hide) over the panel shown, and a divider between it
-//! and the center. Panels and areas are the app's plain values (`Dock`):
+//! and the center. A panel is clipped to its area: what's past it neither
+//! shows nor takes clicks or Tab. Panels and areas are the app's plain values (`Dock`):
 //! which edge each panel is on and whether it's closed, each area's
 //! size, the panel it shows, whether it's shown or maximized. The app
 //! saves and restores them; zui writes no files.
@@ -166,6 +167,11 @@ pub const DockView = struct {
     to: [4]usize = @splat(0),
     /// Where an area's content (past its strip) starts.
     content_from: [4]usize = @splat(0),
+    /// Each area whose focused widget of last frame it no longer holds:
+    /// lost, unless built elsewhere this frame (`endDock` decides).
+    lost: [4]bool = @splat(false),
+    /// The area open has its panel clipped (`clipTo`).
+    clipped: bool = false,
 
     /// The next area to build, or null once every area shown is.
     pub fn next(v: *DockView) !?Shown {
@@ -189,6 +195,8 @@ pub const DockView = struct {
                 try v.close();
                 continue;
             };
+            try clipTo(f, content);
+            v.clipped = true;
             return .{ .edge = e, .panel = a.active, .rect = content };
         }
         return null;
@@ -198,22 +206,45 @@ pub const DockView = struct {
     fn close(v: *DockView) !void {
         const e = v.open orelse return;
         v.open = null;
+        if (v.clipped) try unclip(v.f, v.content_from[partOf(e)]);
+        v.clipped = false;
         v.f.endNode();
         const k = partOf(e);
         v.to[k] = regions(v.f);
-        // Handed the focus, or its focused widget gone with the panel
-        // it was in (Ctrl+PageDown): the panel shown takes it.
-        // Still focused, but gone from the part: not moved elsewhere.
+        // Handed the focus: the panel shown takes it.
         const holds = holdsFocus(v.f, v.from[k], v.to[k]);
         const focused = if (v.f.input) |in| in.focused else .none;
-        const lost = v.st.had[k] != .none and v.st.had[k] == focused and !holds;
+        v.lost[k] = v.st.had[k] != .none and v.st.had[k] == focused and !holds;
         v.st.had[k] = if (holds) focused else .none;
-        if (v.st.hand == k or lost) {
-            if (!handTo(v.f, v.content_from[k], v.to[k])) _ = handTo(v.f, v.from[k], v.to[k]);
+        if (v.st.hand == k) {
+            hand(v, k);
             v.st.hand = null;
         }
     }
 };
+
+/// Focuses part `k`'s panel's first Tab stop, else its strip's.
+fn hand(v: *DockView, k: usize) void {
+    if (!handTo(v.f, v.content_from[k], v.to[k])) _ = handTo(v.f, v.from[k], v.to[k]);
+}
+
+/// Clips a panel to `r`, drawing and input both (`core/scroll.zig`'s
+/// way): content past it, taller than its area, neither shows there nor
+/// takes clicks.
+pub fn clipTo(f: *Ui.Frame, r: Rect) !void {
+    try f.draw(.{ .push_clip = r });
+    try f.pushInputClip(r);
+}
+
+/// Ends `clipTo`: the panel's regions from `from` on cut to it, and
+/// those wholly outside it no Tab stops (nothing scrolls them in view).
+pub fn unclip(f: *Ui.Frame, from: usize) !void {
+    f.popInputClip();
+    if (f.input) |in| for (in.next.items[@min(from, in.next.items.len)..]) |*reg| {
+        if (reg.rect.w <= 0 or reg.rect.h <= 0) reg.tab_stop = false;
+    };
+    try f.draw(.pop_clip);
+}
 
 /// Whether the focused widget is among this frame's regions
 /// `from..to`.
@@ -368,12 +399,19 @@ fn endDock(f: *Ui.Frame, v: *DockView) !void {
         _ = handTo(f, v.from[0], v.to[0]);
         st.hand = null;
     }
-    // An area gone with the focus in it gives it back.
+    // The focused widget nowhere this frame (moved to another area, it
+    // is): gone with the panel it was in (Ctrl+PageDown), the area's
+    // panel shown takes it; with its area, the focus goes back.
     const focused = if (f.input) |in| in.focused else .none;
-    if (partAt(st, f, focused)) |k| if (k > 0 and v.rects.get(@fromBackingInt(@intCast(k - 1))) == null) {
-        if (st.back != .none) f.focus(st.back) else _ = handTo(f, v.from[0], v.to[0]);
-        st.back = .none;
-    };
+    if (focused != .none and !holdsFocus(f, 0, regions(f))) {
+        const lost = for (1..4) |k| {
+            if (v.lost[k]) break k;
+        } else null;
+        if (lost) |k| hand(v, k) else if (partAt(st, f, focused)) |k| if (k > 0 and v.rects.get(@fromBackingInt(@intCast(k - 1))) == null) {
+            if (st.back != .none) f.focus(st.back) else _ = handTo(f, v.from[0], v.to[0]);
+            st.back = .none;
+        };
+    }
     st.last[0] = v.center;
     for (std.enums.values(Edge)) |e| st.last[partOf(e)] = v.rects.get(e) orelse zero;
     for (std.enums.values(Edge)) |e| if (v.rects.get(e) == null) {

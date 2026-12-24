@@ -703,6 +703,7 @@ pub const LayoutView = struct {
     strips: [max_nodes]Id = @splat(.none),
     strip_rects: [max_nodes]Rect = @splat(zero),
     open: ?u8 = null,
+    clipped: bool = false,
     regions_from: usize = 0,
     content_from: usize = 0,
 
@@ -723,6 +724,8 @@ pub const LayoutView = struct {
             const p = node.tabs[node.active];
             try f.beginNode(.{ .id = panelId(v.id, s), .role = .tab_panel, .label = v.panels[p].title, .bounds = content });
             v.open = s;
+            try dock.clipTo(f, content);
+            v.clipped = true;
             return .{ .stack = s, .panel = p, .rect = content };
         }
         return null;
@@ -731,6 +734,8 @@ pub const LayoutView = struct {
     fn close(v: *LayoutView) !void {
         const s = v.open orelse return;
         v.open = null;
+        if (v.clipped) try dock.unclip(v.f, v.content_from);
+        v.clipped = false;
         v.f.endNode();
         if (v.st.hand == s) {
             v.st.hand = null;
@@ -892,7 +897,7 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
                     l.dock(p, b, .center) catch {};
                     st.hand = l.stackOf(p);
                 },
-                .detach => if (!panels[p].pinned) l.detach(p),
+                .detach => if (!panels[p].pinned) detachFrom(st, l, s, p),
             }
         };
     }
@@ -925,6 +930,25 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
     return v;
 }
 
+/// Detaches panel `p` from stack `s`, the focus handed to what's left
+/// of the stack, else the stack beside it (last frame's rects).
+fn detachFrom(st: *State, l: *DockLayout, s: u8, p: u16) void {
+    // A panel staying, found before the detach renumbers the nodes.
+    const node = &l.nodes[s];
+    var stays: ?u16 = null;
+    for (node.panels()) |q| if (q != p) {
+        stays = q;
+        break;
+    };
+    if (stays == null) for ([_]Side{ .left, .right, .top, .bottom }) |side| if (besideOf(st, l, s, side)) |b| {
+        const o = &l.nodes[b];
+        if (o.n_tabs > 0) stays = o.tabs[o.active];
+        break;
+    };
+    l.detach(p);
+    if (stays) |q| st.hand = l.stackOf(q);
+}
+
 /// Ends the layout `beginDockLayout` started, after its stacks: a tab
 /// dragged over it shows where it would land, and docks there when
 /// dropped.
@@ -954,7 +978,7 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     for (f.events) |ev| if (ev == .pointer_button and ev.pointer_button.button == .left and !ev.pointer_button.pressed) {
         const b = ev.pointer_button;
         if (b.x < 0 or b.y < 0 or b.x >= f.width or b.y >= f.height) {
-            l.detach(panel);
+            detachFrom(st, l, from, panel);
             return;
         }
     };
@@ -1648,6 +1672,28 @@ test "#232: a tab let go outside the window, or the detach command, shows its pa
     s.panels[1].pinned = true;
     try s.dragTab("a.zig", -50, 300, false);
     try testing.expectEqual(null, s.l.detached);
+}
+
+test "review of #935: a panel detached hands the focus to the stack it left, or the one beside it" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    // Let go outside: a.zig, shown in the stack it leaves, takes it.
+    try s.dragTab("b.zig", 900, 300, false);
+    try testing.expectEqual(2, s.l.detached);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("a.zig", s.focused());
+    // Its stack gone with it: the one beside takes it.
+    s.l.detached = null;
+    s.t.ui.input.focused = s.node(.button, "files").?.id;
+    try s.frame();
+    s.l.command = .detach;
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(0, s.l.detached);
+    try testing.expectEqualStrings("a.zig", s.focused());
 }
 
 const TwoLayouts = struct {
