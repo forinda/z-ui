@@ -121,6 +121,32 @@ pub fn write(gpa: std.mem.Allocator, out: *std.Io.Writer, pages: []const Page, g
     try out.print("trailer\n<< /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{ d.objects.items.len + 1, at });
 }
 
+/// What `save` fails with; the file at its path is then as it was.
+pub const SaveError = Error || std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error ||
+    std.Io.File.SyncError || std.Io.File.Atomic.ReplaceError;
+
+/// Writes `pages` as `write` does, as the file at `path` (a file
+/// dialog's, `Frame.exportPdf`), atomically: the whole document first,
+/// then a temporary file beside it, synced and renamed over what was
+/// there, with the default mode (0666 less the umask). Its folder must
+/// be there.
+// ponytail: the folder isn't synced after the rename (as
+// `Settings.save`): a power cut right after may bring back the old file,
+// never a torn one.
+pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []const Page, glyphs: *GlyphCache, opts: Options) SaveError!void {
+    var doc: std.Io.Writer.Allocating = .init(gpa);
+    defer doc.deinit();
+    write(gpa, &doc.writer, pages, glyphs, opts) catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory, // an Allocating writer fails only for memory
+        else => |e| e,
+    };
+    var file = try std.Io.Dir.cwd().createFileAtomic(io, file_path, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, doc.written());
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
 /// A number as PDF writes it: finite, within ±10^7, to 1/10000.
 const N = struct {
     v: f32,
@@ -1626,4 +1652,101 @@ test "out of memory anywhere leaks nothing" {
             write(gpa, &out.writer, &.{.{ .commands = c, .width = 12, .height = 12 }}, g, .{}) catch |e| return if (e == error.WriteFailed) error.OutOfMemory else e;
         }
     }.run, .{ &cmds, &glyphs });
+}
+
+/// A saved file's bytes (`file_path` from the working directory).
+fn readSaved(file_path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, file_path, testing.allocator, .limited(1 << 24));
+}
+
+/// The names in `dir`, each followed by a space.
+fn listed(dir: std.Io.Dir, buf: []u8) ![]const u8 {
+    var it = dir.iterate();
+    var w: std.Io.Writer = .fixed(buf);
+    while (try it.next(testing.io)) |e| try w.print("{s} ", .{e.name});
+    return w.buffered();
+}
+
+test "#813: pages saved as a PDF file: read back with their sizes and text; saved again, replaced" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const sans = try glyphs.addFont(try Font.parse(bundled.sans));
+    var b1: [16]Command = undefined;
+    var b2: [16]Command = undefined;
+    const one = glyphRun(&b1, &glyphs, sans, "First", 10, 30, 16, .{});
+    const two = glyphRun(&b2, &glyphs, sans, "Second", 10, 30, 16, .{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/out.pdf", .{tmp.sub_path});
+    try save(testing.io, testing.allocator, at, &.{
+        .{ .commands = one, .width = 400, .height = 300 },
+        .{ .commands = two, .width = 300, .height = 400 },
+    }, &glyphs, .{});
+    {
+        const bytes = try readSaved(at);
+        defer testing.allocator.free(bytes);
+        var d = try pdf.Document.open(testing.allocator, bytes, .{});
+        defer d.deinit();
+        try testing.expectEqual(2, d.pageCount());
+        try testing.expectApproxEqAbs(300, d.pageSize(0).w, 0.01); // 400 px at 0.75 pt
+        try testing.expectApproxEqAbs(300, d.pageSize(1).h, 0.01);
+        const t0 = try d.textOf(testing.allocator, 0);
+        defer testing.allocator.free(t0);
+        try testing.expectEqualStrings("First", t0);
+        const t1 = try d.textOf(testing.allocator, 1);
+        defer testing.allocator.free(t1);
+        try testing.expectEqualStrings("Second", t1);
+    }
+    try save(testing.io, testing.allocator, at, &.{.{ .commands = two, .width = 100, .height = 100 }}, &glyphs, .{});
+    const bytes = try readSaved(at);
+    defer testing.allocator.free(bytes);
+    var d = try pdf.Document.open(testing.allocator, bytes, .{});
+    defer d.deinit();
+    try testing.expectEqual(1, d.pageCount());
+    var names: [256]u8 = undefined;
+    try testing.expectEqualStrings("out.pdf ", try listed(tmp.dir, &names)); // no temporary file left
+}
+
+test "#813: a PDF saved into a folder that isn't there fails and makes nothing" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/gone/out.pdf", .{tmp.sub_path});
+    try testing.expectError(error.FileNotFound, save(testing.io, testing.allocator, at, &.{.{ .commands = &.{}, .width = 10, .height = 10 }}, &glyphs, .{}));
+    var names: [256]u8 = undefined;
+    try testing.expectEqualStrings("", try listed(tmp.dir, &names));
+}
+
+test "#813: out of memory saving a PDF leaves the old file as it was and nothing beside it" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const sans = try glyphs.addFont(try Font.parse(bundled.sans));
+    var b1: [16]Command = undefined;
+    const one = glyphRun(&b1, &glyphs, sans, "Kept", 10, 30, 16, .{});
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.pdf", .data = "old" });
+    var buf: [256]u8 = undefined;
+    const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/out.pdf", .{tmp.sub_path});
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail });
+        save(testing.io, failing.allocator(), at, &.{.{ .commands = one, .width = 100, .height = 50 }}, &glyphs, .{}) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            const bytes = try readSaved(at);
+            defer testing.allocator.free(bytes);
+            try testing.expectEqualStrings("old", bytes);
+            var names: [256]u8 = undefined;
+            try testing.expectEqualStrings("out.pdf ", try listed(tmp.dir, &names));
+            continue;
+        };
+        break;
+    }
+    try testing.expect(fail > 0);
+    const bytes = try readSaved(at);
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "%PDF-1.7"));
 }

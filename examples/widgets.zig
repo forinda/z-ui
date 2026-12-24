@@ -90,6 +90,15 @@ pub const App = struct {
     /// picture it opened, shown in a dialog of its own.
     open_dialog: ?u32 = null,
     image_open: bool = false,
+    /// File › Print… (Ctrl+P): the print dialog until it answers, then
+    /// the job until it's done (#812). File › Export as PDF…
+    /// (Ctrl+Shift+E): the save dialog until it answers (#813). Both
+    /// put the Code tab's text on pages (`codePages`).
+    print_dialog: ?u32 = null,
+    print_job: ?u32 = null,
+    export_dialog: ?u32 = null,
+    /// What printing and exporting say: unavailable, failed, saved.
+    toasts: zui.widgets.Toasts = .{},
     prefs: zui.widgets.Preferences = .{},
     /// Its Files page: the expander row and its switch row, and the
     /// Network sub-page's switch.
@@ -139,6 +148,16 @@ pub const App = struct {
                     std.log.info("no file dialog: {t}", .{e});
                     break :blk null;
                 };
+                if (is(name, "print")) app.print_dialog = f.print(.{ .title = "Print Code" }) catch |e| blk: {
+                    std.log.info("no print dialog: {t}", .{e});
+                    _ = app.toasts.show("Printing isn't available", .{});
+                    break :blk null;
+                };
+                if (is(name, "export_pdf")) app.export_dialog = f.exportPdf(.{ .title = "Export as PDF", .current_name = "code.pdf" }) catch |e| blk: {
+                    std.log.info("no file dialog: {t}", .{e});
+                    _ = app.toasts.show("Exporting isn't available", .{});
+                    break :blk null;
+                };
             },
             .press => app.clicks += 1,
             .clear => app.clicks = 0,
@@ -156,6 +175,7 @@ pub const App = struct {
             app.open_dialog = null;
             app.image_open = c.result == .chosen;
         };
+        try printAndExport(app, f);
         // The theme is the frame's, for every widget built in it. The
         // switch changes it after it was used: zui builds a frame that
         // took input again before showing it, so it shows at once.
@@ -189,12 +209,14 @@ pub const App = struct {
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
             .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) },
             .{ .name = "open_image", .label = "Open Image…", .shortcut = .ctrl(.o) },
+            .{ .name = "print", .label = "Print…", .shortcut = .ctrl(.p) },
+            .{ .name = "export_pdf", .label = "Export as PDF…", .shortcut = .{ .key = .e, .mods = .{ .ctrl = true, .shift = true } } },
             // The menus' own words for the toolbar's actions: not heard
-            // apart (`acts[..13]` is), fired by the same names.
+            // apart (`acts[..15]` is), fired by the same names.
             .{ .name = "light", .label = "Light theme", .checked = app.light },
             .{ .name = "wrap", .label = "Wrap text", .checked = app.wrap },
         }) catch return;
-        ui.actions(acts[0..13]);
+        ui.actions(acts[0..15]);
         const dark = f.theme.scheme == .dark;
         // In its own tone: a style on the panel holds for every widget
         // in it (Catppuccin's crust on dark; on light a paler surface).
@@ -206,8 +228,8 @@ pub const App = struct {
         const row_h: zui.layout.Size = .fixed(h);
         _ = ui.root().mount(.{
             ui.menuBar(&.{
-                .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
-                .{ .label = "View", .items = &.{ .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+                .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
+                .{ .label = "View", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[16] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
             }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
             // Sidebar and main area, with a divider to drag. The panes
             // may shrink past what they hold, so the status bar stays in
@@ -272,6 +294,7 @@ pub const App = struct {
             ui.dialog("Opened Image", .image_open).set(.width, .fixed(480)).set(.height, .fixed(360)).mount(.{
                 ui.picture("opened").set(.label, "The opened image").set(.width, .grow).set(.height, .grow),
             }),
+            ui.toasts(.toasts),
             ui.aboutDialog(.{
                 .name = "widgets",
                 .icon = zui.icons.lucide.layout_grid,
@@ -455,6 +478,69 @@ fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     if (app.history == null) app.history = .init(app.gpa);
     _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
     return std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
+}
+
+/// File › Print…'s and Export as PDF…'s answers: the Code tab's text
+/// on pages of the size the print dialog chose (A4 for a file), printed
+/// or saved; what goes wrong a toast.
+fn printAndExport(app: *App, f: *zui.Ui.Frame) !void {
+    const text = if (app.code.items.len > 0) app.code.items else code_text;
+    for (f.print_setups) |p| if (p.id == app.print_dialog) {
+        app.print_dialog = null;
+        switch (p.result) {
+            .cancelled => {},
+            .failed => _ = app.toasts.show("Printing isn't available", .{}),
+            .prepared => app.print_job = f.printPages(p.token, "Code", try codePages(f, p.page_setup, text)) catch |e| blk: {
+                std.log.info("can't print: {t}", .{e});
+                _ = app.toasts.show("Printing failed", .{});
+                break :blk null;
+            },
+        }
+    };
+    for (f.printed) |p| if (p.id == app.print_job) {
+        app.print_job = null;
+        if (p.result == .failed) _ = app.toasts.show("Printing failed", .{});
+    };
+    for (f.chosen) |c| if (c.id == app.export_dialog) {
+        app.export_dialog = null;
+        if (c.result != .chosen) continue;
+        const at = c.paths[0];
+        f.savePdf(at, try codePages(f, .{}, text), .{}) catch |e| {
+            std.log.info("can't save the PDF: {t}", .{e});
+            _ = app.toasts.show("Couldn't save the PDF", .{});
+            continue;
+        };
+        _ = app.toasts.show(try std.fmt.allocPrint(f.arena, "Saved {s}", .{std.fs.path.basename(at)}), .{});
+    };
+}
+
+/// `text` on pages of `setup`'s size: a line a row within its
+/// printable area (a page is drawn in the light theme: dark on white); a line too long for
+/// the width cut with an ellipsis. In the frame's arena.
+// ponytail: long lines are cut, not wrapped, and tabs aren't expanded;
+// an app printing documents wraps them (`label`'s `wrap`) and breaks
+// pages by the wrapped lines.
+fn codePages(f: *zui.Ui.Frame, setup: zui.portal.print.PageSetup, text: []const u8) ![]zui.pdf_writer.Page {
+    const size = 11; // 8¼ pt at 96 to the inch
+    const row = @ceil(zui.text.lineMetricsFor(f.faces, "", size).height);
+    const area = setup.printable();
+    const size_px = setup.pageSize();
+    const rows: usize = @max(1, @as(usize, @intFromFloat(@floor(area.h / row))));
+    var pages: std.ArrayList(zui.pdf_writer.Page) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var next = lines.next();
+    while (next != null) {
+        var page = try f.beginPage(size_px.width, size_px.height);
+        var i: usize = 0;
+        while (i < rows) : (i += 1) {
+            const line = next orelse break;
+            const y = area.y + @as(f32, @floatFromInt(i)) * row;
+            try zui.widgets.label(f, .{ .x = area.x, .y = y, .w = area.w, .h = row }, line, .{ .size = size });
+            next = lines.next();
+        }
+        try pages.append(f.arena, try page.end());
+    }
+    return pages.items;
 }
 
 const code_text =
@@ -1834,4 +1920,76 @@ test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content
         try ui.run(testing.io, &w, &app, App.build);
         try testing.expectApproxEqAbs(c.zoom, ui.zoom, 0.001);
     }
+}
+
+test "widgets: File › Print… (Ctrl+P) and Export as PDF… (Ctrl+Shift+E); without a desktop each says so in a toast" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .menuitem, "File").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("Ctrl+P", (find(&ui, .menuitem, "Print…") orelse return error.NoPrint).shortcut);
+    try testing.expectEqualStrings("Ctrl+Shift+E", (find(&ui, .menuitem, "Export as PDF…") orelse return error.NoExport).shortcut);
+    // Both keys in one frame: a toast each (the menu closed first).
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .p, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .e, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(find(&ui, .status, "Printing isn't available") != null);
+    try testing.expect(find(&ui, .status, "Exporting isn't available") != null);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w3.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+}
+
+test "widgets: the Code tab's text on pages: a line a row within the printable area, as many pages as it takes, readable as text" {
+    const gpa = testing.allocator;
+    const T = struct {
+        got: [2]usize = .{ 0, 0 },
+        first: []u8 = &.{},
+        last: []u8 = &.{},
+        fn build(t: *@This(), f: *zui.Ui.Frame) !void {
+            if (t.first.len > 0) return; // the first frame alone
+            const one = try codePages(f, .{}, code_text);
+            t.got[0] = one.len;
+            var long: std.ArrayList(u8) = .empty;
+            defer long.deinit(f.arena);
+            for (0..200) |i| try long.print(f.arena, "line {d}\n", .{i});
+            const many = try codePages(f, .{}, long.items);
+            t.got[1] = many.len;
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try zui.pdf_writer.write(testing.allocator, &out.writer, many, f.glyphs.?, .{});
+            var d = try zui.media.pdf.Document.open(testing.allocator, out.written(), .{});
+            defer d.deinit();
+            t.first = try d.textOf(testing.allocator, 0);
+            t.last = try d.textOf(testing.allocator, many.len - 1);
+            // Within the printable area of an A4 page.
+            const r = (zui.portal.print.PageSetup{}).printable();
+            for (many[0].commands) |c| switch (c) {
+                .glyph => |g| try testing.expect(g.x >= r.x - 1 and g.x <= r.x + r.w and g.y >= r.y and g.y <= r.y + r.h),
+                else => {},
+            };
+        }
+    };
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var t: T = .{};
+    defer gpa.free(t.first);
+    defer gpa.free(t.last);
+    var w: zui.headless.Window = try .open(gpa, 100, 100, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &t, T.build);
+    try testing.expectEqual(1, t.got[0]);
+    try testing.expect(t.got[1] >= 2 and t.got[1] <= 5);
+    try testing.expect(std.mem.startsWith(u8, t.first, "line 0\nline 1\n"));
+    try testing.expect(std.mem.endsWith(u8, t.last, "line 199"));
 }

@@ -149,6 +149,8 @@ pub const PrintSetup = print_portal.Prepared;
 pub const Printed = print_portal.Printed;
 /// What printing pages fails with (`Frame.printPages`).
 pub const PrintError = print_portal.Error || pdf_writer.Error;
+/// What saving pages as a PDF file fails with (`Frame.savePdf`).
+pub const SavePdfError = pdf_writer.SaveError || error{ NoIo, InvalidOptions };
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -1930,6 +1932,38 @@ pub const Frame = struct {
         defer out.deinit();
         try pdf_writer.write(d.gpa, &out.writer, pages, glyphs, .{});
         return d.printPdf(title, token, true, out.written());
+    }
+
+    /// Shows the desktop's save dialog for a PDF (#813): `chooseFile`'s
+    /// `.save` with a "PDF" filter (`*.pdf`, `application/pdf`) first,
+    /// before `options`' own, and "Untitled.pdf" suggested unless
+    /// `current_name` says otherwise. Returns the dialog's id; the frame
+    /// whose `chosen` has it, chosen, writes the pages there with
+    /// `savePdf`. Errors as `chooseFile`'s.
+    pub fn exportPdf(f: *Frame, options: FileChooser) file_chooser.Error!u32 {
+        var opts = options;
+        if (opts.current_name.len == 0) opts.current_name = "Untitled.pdf";
+        const filters = try f.arena.alloc(file_chooser.Filter, 1 + options.filters.len);
+        filters[0] = pdf_filter;
+        @memcpy(filters[1..], options.filters);
+        opts.filters = filters;
+        return f.chooseFile(.save, opts);
+    }
+
+    const pdf_filter: file_chooser.Filter = .{ .name = "PDF", .globs = &.{"*.pdf"}, .mimes = &.{"application/pdf"} };
+
+    /// Writes `pages` (`beginPage`'s) as a PDF file at `path` (an
+    /// `exportPdf` dialog's choice), atomically (`pdf_writer.save`):
+    /// on failure the file there is as it was. On the frame's thread,
+    /// through `io`; `NoIo` outside `Ui.run`, `InvalidOptions` for no
+    /// pages.
+    // ponytail: written on the frame's thread, as `printPages`; a long
+    // document stalls a frame.
+    pub fn savePdf(f: *Frame, path: []const u8, pages: []const pdf_writer.Page, options: pdf_writer.Options) SavePdfError!void {
+        if (pages.len == 0) return error.InvalidOptions; // no reader takes a PDF of no pages
+        const io = f.io orelse return error.NoIo;
+        const glyphs = f.glyphs orelse return error.NoIo;
+        return pdf_writer.save(io, glyphs.gpa, path, pages, glyphs, options); // Ui's allocator: the document needn't outlive the call
     }
 
     /// Starts a page to print, `width` × `height` pixels at 96 to the
@@ -7927,6 +7961,117 @@ test "#812: a print portal that never answers blocks nothing: the run ends, noth
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqual(2, app.frames); // the first, then the close
     try testing.expectEqual(0, app.heard);
+}
+
+/// The portal's side of a save dialog: `call` answered with its Request,
+/// then chose `uri`.
+fn answerSave(t: *TestDesktop, call: @import("../platform/dbus/wire.zig").Message, uri: []const u8) !void {
+    const wire = @import("../platform/dbus/wire.zig");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/s");
+    try t.bus.reply(call, .{ .signature = "o", .bytes = body.items });
+    body.clearRetainingCapacity();
+    w = .init(testing.allocator, &body);
+    try w.uint32(0);
+    const dict = try w.beginArray('{');
+    try w.structure();
+    try w.string("uris");
+    try w.variant("as");
+    const uris = try w.beginArray('s');
+    try w.string(uri);
+    try w.endArray(uris);
+    try w.endArray(dict);
+    try t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/s", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+}
+
+test "#813: exported as a PDF: the save dialog filtered to PDFs, \"Untitled.pdf\" suggested, the page saved where chosen" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const pdf = @import("../media/pdf/pdf.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const uri = try std.fmt.allocPrint(testing.allocator, "file://{s}/my%20doc.pdf", .{dir});
+    defer testing.allocator.free(uri);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        uri: []const u8,
+        frames: usize = 0,
+        id: u32 = 0,
+        saved: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.chosen) |c| if (c.id == app.id and c.result == .chosen) {
+                var page = try f.beginPage(400, 200);
+                try widgets.label(f, .{ .x = 20, .y = 20, .w = 300, .h = 24 }, "Saved", .{});
+                const pages = [_]pdf_writer.Page{try page.end()};
+                try f.savePdf(c.paths[0], &pages, .{});
+                app.saved = true;
+            };
+            if (app.frames != 1) return;
+            const text_filter = [_]file_chooser.Filter{.{ .name = "Text", .globs = &.{"*.txt"} }};
+            app.id = try f.exportPdf(.{ .title = "Export", .filters = &text_filter });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("SaveFile", call.message.header.fields.member.?);
+            const body = call.message.body;
+            try testing.expect(std.mem.indexOf(u8, body, "Untitled.pdf") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "application/pdf") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "*.pdf").? < std.mem.indexOf(u8, body, "*.txt").?); // PDF first
+            try answerSave(app.t, call.message, app.uri);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .t = &t, .uri = uri };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.saved);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "my doc.pdf", testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    var d = try pdf.Document.open(testing.allocator, bytes, .{});
+    defer d.deinit();
+    const text = try d.textOf(testing.allocator, 0);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("Saved", text);
+}
+
+test "#813: an export keeps the app's suggested name; strings that aren't D-Bus strings refused; no saving outside run nor of no pages, nor exporting without a desktop" {
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(8, 4, 1);
+        try testing.expectError(error.NoPortal, f.exportPdf(.{}));
+        try testing.expectError(error.NoIo, f.savePdf("/nowhere/x.pdf", &.{.{ .commands = &.{}, .width = 10, .height = 10 }}, .{}));
+        try testing.expectError(error.InvalidOptions, f.savePdf("/nowhere/x.pdf", &.{}, .{})); // a PDF of no pages
+        try f.end();
+    }
+    if (builtin.os.tag != .linux) return;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.InvalidOptions, f.exportPdf(.{ .title = "a\x00b" }));
+    _ = try f.exportPdf(.{ .current_name = "Report.pdf" });
+    var add = try TestDesktop.test_bus.waitMessage(&t.bus);
+    add.deinit(testing.allocator);
+    var call = try TestDesktop.test_bus.waitMessage(&t.bus);
+    defer call.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "Report.pdf") != null);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "Untitled") == null);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "*.pdf") != null);
+    try f.end();
 }
 
 /// What `Frame.dropMedia` and `pasteMedia` take, best first (#883): a
