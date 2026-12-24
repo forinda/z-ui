@@ -1227,7 +1227,7 @@ test "x11 clipboard: a copy owns CLIPBOARD at the latest input's time, its types
     try turns(f, &w, 3);
     const so = f.nth(22, null, -1).?;
     try testing.expectEqual([3]u32{ w.window, f.atom("CLIPBOARD"), 1234 }, [3]u32{ so.card32(4), so.card32(8), so.card32(12) });
-    try testing.expectEqual(1, f.count(23, null)); // GetSelectionOwner: it took
+    try testing.expectEqual(2, f.count(23, null)); // GetSelectionOwner: _NET_WM_CM_S0 at open, then it took
     try testing.expect(w.clipboard.owned);
     const own = (try w.readClipboard(gpa)).?;
     defer gpa.free(own);

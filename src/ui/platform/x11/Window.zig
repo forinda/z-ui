@@ -65,13 +65,22 @@
 //! owner's data read into the window's property, a `paste` event when it
 //! is in.
 //!
+//! Popups (#793): with a compositing manager (an owner of _NET_WM_CM_S0,
+//! EWMH § "Compositing managers") and an ARGB visual, each popup is an
+//! override-redirect window of its own on the root (`popup.zig`;
+//! _NET_WM_WINDOW_TYPE_POPUP_MENU or _TOOLTIP, ICCCM's WM_TRANSIENT_FOR
+//! the window), placed by zui on its anchor's monitor; a menu grabs the
+//! keyboard and pointer (core GrabKeyboard, XI2's XIGrabDevice
+//! (https://gitlab.freedesktop.org/xorg/proto/xorgproto/-/blob/master/specs/XI2proto.txt)
+//! or the core GrabPointer) with owner events, so a press elsewhere
+//! reaches the window and closes it. Otherwise popups stay in the window.
+//!
 //! The server's messages are untrusted: framing is `Connection`'s, each
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); popups
-//! (#793); input methods (#794); TCP displays (#928); several windows
+//! touch, pens and gestures (#930); input methods (#794); TCP displays (#928); several windows
 //! (`openWindow`, #929); startup notification (#931). Of #791's: one
 //! scale per window, not per monitor, from exact `Xft.dpi` only (no
 //! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
@@ -116,6 +125,7 @@ const resources = @import("resources.zig");
 const Keyboard = @import("../wayland/keyboard.zig").Keyboard;
 const selection = @import("selection.zig");
 const formats = @import("../formats.zig");
+const popup = @import("popup.zig");
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -282,6 +292,44 @@ watch_fds: [max_watched]linux.fd_t = @splat(-1),
 /// The app's own fds (`Ui.sources`).
 app_fds: [max_app_fds]linux.pollfd = undefined,
 app_fds_len: usize = 0,
+/// #793: popups on windows of their own (`syncPopups`): the screen's
+/// ARGB visual, whether a compositing manager runs (read at `open`),
+/// whether the server couldn't say where the window is (none from then
+/// on); those open, oldest first; a count of changes the app hears
+/// (`Ui.run` builds a frame).
+argb_visual: ?u32 = null,
+composited: bool = false,
+native_off: bool = false,
+popups: [max_popups]popup.Popup = undefined,
+popups_len: usize = 0,
+popup_changes: u32 = 0,
+/// More popups asked for than `max_popups` was logged.
+popups_warned: bool = false,
+/// The window's place on the root (TranslateCoordinates, asked as the
+/// first popup opens; null again once none is open).
+origin: ?[2]i32 = null,
+/// The popups' colormap (of the ARGB visual) and GC, made with the
+/// first, freed at `close`.
+popup_colormap: u32 = 0,
+popup_gc: u32 = 0,
+/// RandR's lit CRTCs on the root (x, y, width, height): the monitors
+/// popups are kept on; those of a sweep of the CRTCs under way.
+monitors: [randr.max_crtcs][4]i32 = undefined,
+monitors_len: usize = 0,
+monitors_next: [randr.max_crtcs][4]i32 = undefined,
+monitors_next_len: usize = 0,
+/// The pointer and keyboard grabs a menu takes, and the XI2 device the
+/// pointer's was asked for (null: the core pointer's); the master
+/// pointer XI2's events came from.
+grab_pointer: Grab = .none,
+grab_keyboard: Grab = .none,
+grab_device: ?u16 = null,
+pointer_device: ?u16 = null,
+/// A crossing out of one of the window's surfaces, held: an enter into
+/// another of them next is a motion.
+held_leave: bool = false,
+/// The cursor set on the window (0: the parent's), set on popups too.
+cursor_xid: u32 = 0,
 
 /// What a window's calls fail with: the connection's, or a system
 /// resource refused (a memfd).
@@ -318,6 +366,14 @@ pub const handle_kind = "x11";
 /// Part of a buffer, in pixels.
 pub const Area = present_.Area;
 
+/// Most popups a window has open at once; more asked for are left out
+/// (logged).
+pub const max_popups = 16;
+
+/// A grab's state: not asked, on its way, held, refused (not asked
+/// again while a menu wants it).
+const Grab = enum { none, asked, held, refused };
+
 /// The most atoms read of _NET_SUPPORTED, _NET_WM_ALLOWED_ACTIONS and
 /// _NET_WM_STATE.
 pub const max_supported = 1024;
@@ -329,7 +385,8 @@ pub const max_states = 64;
 /// formats, RESOURCE_MANAGER, the window's _NET_WM_STATE and
 /// _NET_WM_ALLOWED_ACTIONS, RandR's resources and each CRTC in turn
 /// (one ask: the resources wait while a CRTC is asked).
-const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc };
+/// #793: and the window's place on the root and the grabs for popups.
+const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, origin, grab_pointer, grab_keyboard };
 /// A button press held (pixels in the window and on the root).
 const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
 const Pending = struct { seq: u64, ask: Ask };
@@ -400,7 +457,7 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
 /// XInput 2 or RENDER it opens all the same (logged at info).
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!Window {
     const s = conn.setup.screen;
-    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined };
+    var w: Window = .{ .gpa = gpa, .conn = conn, .atoms = undefined, .shm = null, .root = s.root, .depth = s.root_depth, .keys = .init(gpa), .clipboard = undefined, .primary = undefined, .argb_visual = s.argb_visual };
     errdefer w.conn.close();
     errdefer w.keys.deinit();
     const deadline = Connection.now() + Connection.setup_timeout_ms;
@@ -414,9 +471,13 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     // once, then each answer taken.
     var b24: [24]u8 = undefined;
     const wm_seq = try w.askWm();
+    var b8: [8]u8 = undefined;
+    const cm_seq = try w.conn.send(selection.getOwner(&b8, w.atoms.net_wm_cm_s0), &.{});
     const supported_seq = try w.conn.send(wire.getProperty(&b24, w.root, w.atoms.net_supported, p.atom, max_supported), &.{});
     const res_seq = try w.conn.send(wire.getProperty(&b24, w.root, p.resource_manager, p.string, resources.max_bytes / 4), &.{});
     w.wm = try w.takeWm(wm_seq, deadline);
+    if (try w.startupReply(cm_seq, deadline)) |r| w.composited = std.mem.readInt(u32, r[8..12], .little) != 0;
+    if (!w.composited or w.argb_visual == null) log.info("no compositing manager or no ARGB visual: popups stay in the window", .{});
     if (try w.startupReply(supported_seq, deadline)) |r| {
         // The server's length, not ours: whole atoms, no more than fit.
         const v = atomsIn(r);
@@ -477,6 +538,7 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8) Error!W
     w.pushSize();
     // What came while waiting at startup.
     _ = try w.drain(Connection.max_queued);
+    w.flushLeave();
     w.pushSize();
     return w;
 }
@@ -619,6 +681,9 @@ fn ask(w: *Window, a: Ask) Error!void {
         .allowed => wire.getProperty(buf[0..24], w.window, w.atoms.net_wm_allowed_actions, p.atom, max_allowed),
         .screen => randr.getScreenResourcesCurrent(buf[0..8], w.randr_ext.?.major, w.root),
         .crtc => randr.getCrtcInfo(buf[0..12], w.randr_ext.?.major, w.rr.crtcs[w.rr_at], w.rr.config_timestamp),
+        .origin => translateOrigin(buf[0..16], w.window, w.root),
+        .grab_pointer => if (w.grab_device) |dev| xinput.grabDevice(buf[0..28], w.xi.?.major, w.window, w.input_time, dev) else grabPointer(buf[0..24], w.window, w.input_time),
+        .grab_keyboard => grabKeyboard(buf[0..16], w.window, w.input_time),
     };
     const seq = try w.conn.send(req, &.{});
     w.pending[w.pending_len] = .{ .seq = seq, .ask = a };
@@ -645,6 +710,7 @@ fn answered(w: *Window, seq: u64) ?Ask {
 /// it changed meanwhile.
 fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
     if (a == .crtc) return w.takeCrtc(bytes);
+    if (a == .origin or a == .grab_pointer or a == .grab_keyboard) return w.takePopupAsk(a, bytes);
     if (bytes) |b| switch (a) {
         .flags => {
             w.detectable = xkb.detectable(b);
@@ -709,13 +775,17 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             w.rr = r;
             w.rr_at = 0;
             w.rr_best = 0;
-            if (r.crtcs_len == 0) w.pace() else try w.ask(.crtc);
+            w.monitors_next_len = 0;
+            if (r.crtcs_len == 0) {
+                w.monitors_len = 0;
+                w.pace();
+            } else try w.ask(.crtc);
         } else |_| {
             log.info("the X server's RandR resources didn't read", .{});
             w.rr_best = 0;
             w.pace();
         },
-        .crtc => unreachable,
+        .crtc, .origin, .grab_pointer, .grab_keyboard => unreachable,
     } else {
         log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
         if (a == .screen) {
@@ -733,8 +803,15 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
     if (bytes) |b| if (randr.crtcMode(b)) |mode| if (mode != 0) {
         w.rr_best = @max(w.rr_best, w.rr.rateOf(mode));
     };
+    // Where it is: popups are kept on the monitor their anchor is on.
+    if (bytes) |b| if (randr.crtcRect(b)) |r| if (w.monitors_next_len < w.monitors_next.len) {
+        w.monitors_next[w.monitors_next_len] = r;
+        w.monitors_next_len += 1;
+    };
     w.rr_at += 1;
     if (w.rr_at < w.rr.crtcs_len) return w.ask(.crtc);
+    w.monitors = w.monitors_next;
+    w.monitors_len = w.monitors_next_len;
     w.pace();
     try w.askAgain(.screen);
 }
@@ -811,6 +888,8 @@ const SubstructureRedirectMask = 1 << 20;
 
 /// Destroys the window and closes the connection.
 pub fn close(w: *Window) void {
+    w.closePopups() catch {};
+    w.freePopupResources() catch {};
     const cx = w.selCtx();
     w.clipboard.deinit(cx);
     w.primary.deinit(cx);
@@ -822,6 +901,18 @@ pub fn close(w: *Window) void {
     if (w.zone_env) |*m| m.deinit();
     w.wall.deinit();
     w.conn.close();
+}
+
+/// FreeGC and FreeColormap of the popups'.
+fn freePopupResources(w: *Window) Error!void {
+    var buf: [8]u8 = undefined;
+    for ([_][2]u32{ .{ 60, w.popup_gc }, .{ 79, w.popup_colormap } }) |x| if (x[1] != 0) {
+        var r = wire.Writer.begin(&buf, @intCast(x[0]), 0);
+        r.card32(x[1]);
+        _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+    };
+    w.popup_gc = 0;
+    w.popup_colormap = 0;
 }
 
 fn destroy(w: *Window) Error!void {
@@ -853,9 +944,13 @@ fn freeCursors(w: *Window) Error!void {
 /// Replaces property `property` of the window with `data` of `type` in
 /// `format`-bit items.
 fn changeProperty(w: *Window, property: u32, @"type": u32, format: u8, data: []const u8) Error!void {
+    return w.changePropertyOn(w.window, property, @"type", format, data);
+}
+
+fn changePropertyOn(w: *Window, window: u32, property: u32, @"type": u32, format: u8, data: []const u8) Error!void {
     var buf: [24 + max_title + 8]u8 = undefined;
     var r = wire.Writer.begin(&buf, 18, 0); // ChangeProperty, Replace
-    r.card32(w.window);
+    r.card32(window);
     r.card32(property);
     r.card32(@"type");
     r.card8(format);
@@ -1090,12 +1185,19 @@ fn applyCursor(w: *Window) Error!void {
 
 /// ChangeWindowAttributes' cursor: `xid`, or 0 for the parent's.
 fn defineCursor(w: *Window, xid: u32) Error!void {
+    try w.cursorOn(w.window, xid);
+    w.cursor_shown = w.cursor;
+    w.cursor_xid = xid;
+    // Popups show the window's cursor.
+    for (w.popups[0..w.popups_len]) |*pp| if (!pp.destroyed) try w.cursorOn(pp.xid, xid);
+}
+
+fn cursorOn(w: *Window, window: u32, xid: u32) Error!void {
     var buf: [16]u8 = undefined;
     var r = wire.Writer.begin(&buf, 2, 0); // ChangeWindowAttributes
-    r.card32(w.window);
+    r.card32(window);
     r.values(&.{.{ 0x4000, xid }}, false);
     _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
-    w.cursor_shown = w.cursor;
 }
 
 /// Says who draws the title bar and borders: `.client` takes the
@@ -1424,6 +1526,7 @@ pub fn dispatch(w: *Window) Error!void {
         handled += try w.drain(max_messages - handled);
         if (handled == max_messages or !try w.conn.receive()) break;
     }
+    w.flushLeave();
     _ = w.announce();
     w.pushSize();
 }
@@ -1433,6 +1536,9 @@ fn drain(w: *Window, most: usize) Error!usize {
     var n: usize = 0;
     while (n < most) : (n += 1) {
         const m = try w.conn.next() orelse break;
+        // A leave held for an enter into another of the window's
+        // surfaces: anything else comes after it.
+        if (w.held_leave and !w.isEnter(m.bytes)) w.flushLeave();
         switch (m.kind) {
             .event => if (m.bytes[0] == wire.generic_event) {
                 try w.handleGeneric(m.bytes);
@@ -1487,8 +1593,12 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
     switch (b[0]) {
         12, 12 | 0x80 => if (card32(b, 4) == w.window and w.drawn) { // Expose: the last frame back
             _ = try w.put(.{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) });
+        } else if (w.popupByXid(card32(b, 4))) |pp| if (pp.drawn) {
+            if (!try w.putPopup(pp, .{ .x = card16(b, 8), .y = card16(b, 10), .width = card16(b, 12), .height = card16(b, 14) })) pp.stale = true;
         },
-        22 => if (card32(b, 8) == w.window) { // ConfigureNotify
+        22 => if (w.popupByXid(card32(b, 8))) |pp| { // ConfigureNotify
+            w.popupConfigured(pp, b);
+        } else if (card32(b, 8) == w.window) {
             w.width = std.math.clamp(card16(b, 20), 1, max_pixels);
             w.height = std.math.clamp(card16(b, 22), 1, max_pixels);
             // The size it comes back to: a floating one's, not one the
@@ -1509,9 +1619,21 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             w.wm_mapped = true;
             try w.ask(.net_state);
         },
-        17 => if (card32(b, 8) == w.window and !w.gone) { // DestroyNotify
+        17 => if (w.popupByXid(card32(b, 8))) |pp| { // DestroyNotify
+            // Another client destroyed a popup: done, its XID not ours.
+            pp.destroyed = true;
+            try w.endPopup(pp);
+        } else if (card32(b, 8) == w.window and !w.gone) {
             w.gone = true;
             w.push(.close);
+            for (w.popups[0..w.popups_len]) |*pp| try w.endPopup(pp);
+        },
+        // UnmapNotify: a popup unmapped by another client, or the window
+        // (minimized): done.
+        18 => if (w.popupByXid(card32(b, 8))) |pp| {
+            try w.endPopup(pp);
+        } else if (card32(b, 8) == w.window) {
+            for (w.popups[0..w.popups_len]) |*pp| try w.endPopup(pp);
         },
         33, 33 | 0x80 => if (card32(b, 4) == w.window and b[1] == 32 and card32(b, 8) == w.atoms.wm_protocols) { // ClientMessage
             const what = card32(b, 12);
@@ -1530,13 +1652,13 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
         31, 31 | 0x80 => if (!try w.clipboard.notify(w.selCtx(), b)) {
             _ = try w.primary.notify(w.selCtx(), b);
         },
-        2, 3 => if (card32(b, 12) == w.window) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
+        2, 3 => if (w.inputOffset(card32(b, 12)) != null) w.keyEvent(b, b[0] == 2), // KeyPress, KeyRelease
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
         // the keyboard is grabbed; the pointer's window's under
         // PointerRoot focus (NotifyPointer) is only without a window
         // manager (GTK's rule).
         9, 10 => if (card32(b, 4) == w.window and b[1] != notify_inferior and (b[1] != notify_pointer or !w.wm) and b[8] != notify_while_grabbed) w.focus(b[0] == 9),
-        4, 5, 6, 7, 8 => if (w.xi == null and card32(b, 12) == w.window) w.corePointer(b),
+        4, 5, 6, 7, 8 => if (w.xi == null) if (w.inputOffset(card32(b, 12))) |off| w.corePointer(b, off),
         else => {},
     }
 }
@@ -1615,15 +1737,17 @@ fn xkbEvent(w: *Window, b: *const [32]u8) Error!void {
 
 /// A button, motion or crossing without XI2 (core events: X protocol
 /// § Events, ButtonPress).
-fn corePointer(w: *Window, b: *const [32]u8) void {
-    const x: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 24))));
-    const y: f32 = @floatFromInt(@as(i16, @bitCast(card16(b, 26))));
+fn corePointer(w: *Window, b: *const [32]u8, off: [2]f32) void {
+    const x = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 24))))) + off[0];
+    const y = @as(f32, @floatFromInt(@as(i16, @bitCast(card16(b, 26))))) + off[1];
     const mods = w.keys.modsOf(@truncate(card16(b, 28)));
     switch (b[0]) {
         4, 5 => w.button(b[1], b[0] == 4, .{ .x = x, .y = y, .root_x = @floatFromInt(@as(i16, @bitCast(card16(b, 20)))), .root_y = @floatFromInt(@as(i16, @bitCast(card16(b, 22)))), .button = b[1], .time = card32(b, 4), .device = null }, mods),
         6 => w.motion(x, y),
-        7 => if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.enter(x, y),
-        else => if (b[1] != notify_inferior and b[30] == notify_normal) w.leave(),
+        7 => if (b[1] != notify_inferior and (b[30] == notify_normal or w.takeUngrabEnter(b[30] == notify_ungrab))) w.crossIn(x, y),
+        else => if (b[1] != notify_inferior and b[30] == notify_normal) {
+            w.held_leave = true;
+        },
     }
 }
 
@@ -1678,8 +1802,11 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
     if (b.len < 32 or b[1] != x.major) return;
     switch (xinput.evtypeOf(b) orelse return) {
         xinput.ev.button_press, xinput.ev.button_release, xinput.ev.motion => {
-            const d = xinput.deviceEvent(b) orelse return;
-            if (d.event != w.window) return;
+            var d = xinput.deviceEvent(b) orelse return;
+            const off = w.inputOffset(d.event) orelse return;
+            d.x += off[0];
+            d.y += off[1];
+            w.pointer_device = d.deviceid;
             if (d.evtype == xinput.ev.motion) {
                 w.motion(d.x, d.y);
                 if (w.scroller.scroll(w.devices.find(d.sourceid), &d)) |sc| w.push(.{ .scroll = sc });
@@ -1694,9 +1821,14 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             const c = xinput.crossingEvent(b) orelse return;
             // A grab's or ungrab's crossing (a window manager's
             // click-to-focus) isn't the pointer leaving, as Qt takes it.
-            if (c.event != w.window or c.detail == notify_inferior) return;
+            const off = w.inputOffset(c.event) orelse return;
+            if (c.detail == notify_inferior) return;
             if (c.mode != notify_normal and !w.takeUngrabEnter(c.evtype == xinput.ev.enter and c.mode == notify_ungrab)) return;
-            if (c.evtype == xinput.ev.enter) w.enter(c.x, c.y) else w.leave();
+            // Out of the window into a popup (or back): a motion, once
+            // the enter that follows says so (`held_leave`).
+            if (c.evtype == xinput.ev.enter) w.crossIn(c.x + off[0], c.y + off[1]) else {
+                w.held_leave = true;
+            }
         },
         xinput.ev.device_changed => {
             w.scroller.reset();
@@ -1746,6 +1878,446 @@ fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
     if (w.logged.isSet(b[1])) return;
     w.logged.set(b[1]);
     log.warn("X error {d} for request {d}.{d}", .{ b[1], b[10], std.mem.readInt(u16, b[8..10], .little) });
+}
+
+// #793: popups on windows of their own.
+
+/// Whether this window shows popups on windows of their own
+/// (`syncPopups`): a compositing manager runs (an owner of
+/// _NET_WM_CM_S0 at `open`) and the screen has an ARGB visual, so their
+/// shadows are see-through; the window is mapped; the server said where
+/// it is. Otherwise popups stay in the window.
+// ponytail: without a compositing manager popups stay in the window;
+// SHAPE's input and bounding regions would cut a solid one to its box.
+// The compositor is read once at `open`, on screen 0's selection.
+pub fn canPopup(w: *const Window) bool {
+    return w.composited and w.argb_visual != null and w.mapped and !w.native_off and !w.gone;
+}
+
+/// Makes this window's popups on windows of their own what `asks` says
+/// (`canPopup` first; `WindowFrame.Popup`, the window's pixels): each new
+/// one an override-redirect window on the root (`popup.zig`) placed by
+/// zui next to its anchor, on the monitor it is on; one whose anchor,
+/// size, side, gap or margin changed moved (ConfigureWindow); the rest
+/// destroyed, the newest first. The window's place on the root is asked
+/// as the first opens (TranslateCoordinates, never waited for): until
+/// it comes nothing is made, and its answer is a change
+/// (`popup_changes`). A popup opening from another (`parent`) is made
+/// once that one shows (`presentPopup`). While a menu (`grab`) is open
+/// the pointer (XI2's master pointer, or the core one) and the keyboard
+/// are grabbed with owner events, at the latest press's time: a press
+/// elsewhere comes to the window, outside it; the last menu gone lets
+/// them go. A grabbing popup ended by another client (`Place.done`)
+/// stays closed until it is no longer asked for; a tooltip's is made
+/// again. Input on a popup comes as the window's, at its place there.
+// ponytail: a popup doesn't follow its window moved while it's open
+// (the place is asked once per opening); POPUP_MENU and TOOLTIP only
+// (no Popup.kind); no WM_CLASS on popups; a compositor that shadows
+// popup menus (picom) may shadow the shadow zui draws.
+pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
+    if (!w.canPopup()) {
+        try w.closePopups();
+        return;
+    }
+    // Those not asked for, or asked differently: the newest first.
+    var i = w.popups_len;
+    while (i > 0) {
+        i -= 1;
+        const pp = &w.popups[i];
+        const keep = for (asks) |a| {
+            if (a.key != pp.ask.key) continue;
+            break a.parent == pp.ask.parent and a.grab == pp.ask.grab and !(pp.done and !a.grab);
+        } else false;
+        if (!keep) try w.dropPopup(i);
+    }
+    for (asks) |a| {
+        if (a.key == 0) continue;
+        if (w.popupOf(a.key)) |pp| {
+            try w.reposition(pp, a);
+            continue;
+        }
+        // The one it opens from must show first; the caller syncs again.
+        if (a.parent != 0) {
+            const over = w.popupOf(a.parent) orelse continue;
+            if (!over.mapped or over.done) continue;
+        }
+        if (w.popups_len == max_popups) {
+            if (!w.popups_warned) log.warn("more than {d} popups open: the rest left out", .{max_popups});
+            w.popups_warned = true;
+            continue;
+        }
+        if (w.origin == null) {
+            if (!w.asking(.origin)) try w.ask(.origin);
+            continue;
+        }
+        try w.openPopup(a);
+    }
+    try w.grabs();
+}
+
+/// Popup `key`; null for none.
+fn popupOf(w: *Window, key: u64) ?*popup.Popup {
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.ask.key == key) return pp;
+    return null;
+}
+
+/// The popup whose window is `xid`, while it is ours.
+fn popupByXid(w: *Window, xid: u32) ?*popup.Popup {
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.xid == xid and !pp.destroyed) return pp;
+    return null;
+}
+
+/// Where input on `xid` goes in the window's pixels: the window's own
+/// at 0, 0; a popup's at its place there; null for windows not ours.
+fn inputOffset(w: *const Window, xid: u32) ?[2]f32 {
+    if (xid == w.window) return .{ 0, 0 };
+    const o = w.origin orelse return null;
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.xid == xid and !pp.destroyed) {
+        const at = pp.placed.window();
+        return .{ @floatFromInt(at[0] - o[0]), @floatFromInt(at[1] - o[1]) };
+    };
+    return null;
+}
+
+/// Bytes a popup's opening sends at most.
+const open_bytes = 256;
+
+/// Opens popup `a`: its colormap and GC with the first, then its
+/// window, its type, WM_TRANSIENT_FOR, its pointer events and cursor.
+/// Nothing when the out buffer can't take all of it now (the next sync
+/// tries again).
+fn openPopup(w: *Window, a: WindowFrame.Popup) Error!void {
+    const c = &w.conn;
+    if (!c.fits(open_bytes)) return;
+    try c.reserve(open_bytes);
+    const visual = w.argb_visual.?;
+    const max = c.setup.maximum_request_length;
+    var buf: [64]u8 = undefined;
+    if (w.popup_colormap == 0) {
+        const id = try c.newId();
+        var cm = wire.Writer.begin(&buf, 78, 0); // CreateColormap, alloc None
+        cm.card32(id);
+        cm.card32(w.root);
+        cm.card32(visual);
+        _ = try c.send(try cm.finish(max), &.{});
+        w.popup_colormap = id;
+    }
+    const placed = popup.place(a, w.origin.?, w.monitors[0..w.monitors_len], .{ c.setup.screen.width, c.setup.screen.height });
+    const xid = try c.newId();
+    const mask: u32 = popup.ExposureMask | popup.StructureNotifyMask | @as(u32, if (w.xi == null) core_pointer else 0);
+    _ = try c.send(popup.createWindow(&buf, xid, w.root, placed.window(), visual, w.popup_colormap, mask), &.{});
+    w.popups[w.popups_len] = .{ .ask = a, .xid = xid, .placed = placed };
+    w.popups_len += 1;
+    w.popup_changes +%= 1;
+    if (w.popup_gc == 0) {
+        const id = try c.newId();
+        var gc = wire.Writer.begin(&buf, 55, 0); // CreateGC
+        gc.card32(id);
+        gc.card32(xid);
+        gc.values(&.{.{ 0x10000, 0 }}, false); // graphics-exposures off
+        _ = try c.send(try gc.finish(max), &.{});
+        w.popup_gc = id;
+    }
+    const kind = if (a.grab) w.atoms.net_wm_window_type_popup_menu else w.atoms.net_wm_window_type_tooltip;
+    try w.changePropertyOn(xid, w.atoms.net_wm_window_type, p.atom, 32, std.mem.asBytes(&kind));
+    try w.changePropertyOn(xid, p.wm_transient_for, p.window, 32, std.mem.asBytes(&w.window));
+    if (w.xi) |x| {
+        var b20: [20]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b20, x.major, xid), &.{});
+    }
+    if (w.cursor_xid != 0) try w.cursorOn(xid, w.cursor_xid);
+}
+
+/// Places popup `pp` again for `a`: moved when its place changed (the
+/// app hears it, and draws it there once told: `popupPlaces`).
+fn reposition(w: *Window, pp: *popup.Popup, a: WindowFrame.Popup) Error!void {
+    pp.ask = a;
+    const placed = popup.place(a, w.origin.?, w.monitors[0..w.monitors_len], .{ w.conn.setup.screen.width, w.conn.setup.screen.height });
+    if (std.meta.eql(placed, pp.placed)) return;
+    if (!pp.destroyed) {
+        var buf: [28]u8 = undefined;
+        _ = try w.conn.send(popup.configureWindow(&buf, pp.xid, placed.window()), &.{});
+    }
+    pp.placed = placed;
+    pp.reported = false;
+    w.popup_changes +%= 1;
+}
+
+/// A popup's ConfigureNotify from the server (another client moved it):
+/// its place from then on. Its size stays ours: another client can't
+/// make us allocate pixels for any size it likes; what it shows past
+/// them is the window's background.
+fn popupConfigured(w: *Window, pp: *popup.Popup, b: *const [32]u8) void {
+    const m = pp.placed.margin;
+    const x: i32 = @as(i16, @bitCast(card16(b, 16)));
+    const y: i32 = @as(i16, @bitCast(card16(b, 18)));
+    const placed: popup.Placed = .{ .box = .{ x + m, y + m, pp.placed.box[2], pp.placed.box[3] }, .margin = m };
+    if (std.meta.eql(placed, pp.placed)) return;
+    pp.placed = placed;
+    pp.reported = false;
+    w.popup_changes +%= 1;
+}
+
+/// Popup `pp` ended by someone else: done (`Place.done`), the grabs let
+/// go if it was the last menu.
+fn endPopup(w: *Window, pp: *popup.Popup) Error!void {
+    if (pp.done) return;
+    pp.done = true;
+    w.popup_changes +%= 1;
+    try w.grabs();
+}
+
+/// Destroys popup `i` (unless another client did), keeping the others'
+/// order; with the last one gone the window's place is asked again at
+/// the next opening.
+fn dropPopup(w: *Window, i: usize) Error!void {
+    const pp = w.popups[i];
+    std.mem.copyForwards(popup.Popup, w.popups[i .. w.popups_len - 1], w.popups[i + 1 .. w.popups_len]);
+    w.popups_len -= 1;
+    w.gpa.free(pp.pixels);
+    w.popup_changes +%= 1;
+    if (w.popups_len == 0) w.origin = null;
+    if (!pp.destroyed) {
+        var buf: [8]u8 = undefined;
+        var dw = wire.Writer.begin(&buf, 4, 0); // DestroyWindow
+        dw.card32(pp.xid);
+        _ = try w.conn.send(try dw.finish(w.conn.setup.maximum_request_length), &.{});
+    }
+}
+
+/// Destroys every popup, the newest first, and lets go of the grabs.
+fn closePopups(w: *Window) Error!void {
+    while (w.popups_len > 0) try w.dropPopup(w.popups_len - 1);
+    try w.grabs();
+}
+
+/// The server couldn't say where the window is: popups stay in it from
+/// then on (logged once), those open destroyed.
+fn endNative(w: *Window, why: []const u8) Error!void {
+    if (!w.native_off) log.info("{s}: popups stay in the window", .{why});
+    w.native_off = true;
+    w.popup_changes +%= 1;
+    try w.closePopups();
+}
+
+/// The grabs as the popups want them: while a menu is open the keyboard
+/// and the pointer (XI2's master pointer once its events named it, else
+/// the core pointer without XI2), asked once each; with none, let go,
+/// and a pointer left outside the window leaves.
+// ponytail: with XI2, no pointer grab before an XI2 event named the
+// master pointer; a refused grab isn't asked again while menus stay.
+fn grabs(w: *Window) Error!void {
+    const want = for (w.popups[0..w.popups_len]) |*pp| {
+        if (pp.ask.grab and !pp.done) break true;
+    } else false;
+    if (want) {
+        if (w.grab_keyboard == .none) {
+            try w.ask(.grab_keyboard);
+            w.grab_keyboard = .asked;
+        }
+        if (w.grab_pointer == .none and (w.xi == null or w.pointer_device != null)) {
+            w.grab_device = if (w.xi != null) w.pointer_device else null;
+            try w.ask(.grab_pointer);
+            w.grab_pointer = .asked;
+        }
+        return;
+    }
+    const max = w.conn.setup.maximum_request_length;
+    const pointer = w.grab_pointer == .asked or w.grab_pointer == .held;
+    if (pointer) {
+        var buf: [12]u8 = undefined;
+        if (w.grab_device) |dev| {
+            _ = try w.conn.send(xinput.ungrabDevice(&buf, w.xi.?.major, dev, 0), &.{});
+        } else {
+            var r = wire.Writer.begin(&buf, 27, 0); // UngrabPointer, CurrentTime
+            r.card32(0);
+            _ = try w.conn.send(try r.finish(max), &.{});
+        }
+    }
+    w.grab_pointer = .none;
+    if (w.grab_keyboard == .asked or w.grab_keyboard == .held) {
+        var buf: [8]u8 = undefined;
+        var r = wire.Writer.begin(&buf, 32, 0); // UngrabKeyboard, CurrentTime
+        r.card32(0);
+        _ = try w.conn.send(try r.finish(max), &.{});
+    }
+    w.grab_keyboard = .none;
+    // Grabbed, the pointer outside came to the window: it's gone.
+    if (pointer) if (w.pointer_at) |at| if (at.x < 0 or at.y < 0 or at.x >= @as(f32, @floatFromInt(w.width)) or at.y >= @as(f32, @floatFromInt(w.height))) w.leave();
+}
+
+/// The answers to the popups' questions: the window's place on the root
+/// (another screen's, or an error: popups stay in the window), a grab's
+/// status (refused: logged, the popup open ungrabbed).
+fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
+    switch (a) {
+        .origin => if (bytes) |b| if (b[1] == 1) {
+            w.origin = .{ std.mem.readInt(i16, b[12..14], .little), std.mem.readInt(i16, b[14..16], .little) };
+            w.popup_changes +%= 1;
+        } else try w.endNative("the window is on another screen") else try w.endNative("the X server couldn't say where the window is"),
+        .grab_pointer, .grab_keyboard => {
+            const g = if (a == .grab_pointer) &w.grab_pointer else &w.grab_keyboard;
+            const status: u8 = if (bytes) |b| (if (a == .grab_pointer and w.grab_device != null) xinput.grabStatus(b) else b[1]) else 255;
+            if (g.* == .asked) {
+                if (status == 0) g.* = .held else {
+                    log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
+                    g.* = .refused;
+                }
+            }
+        },
+        else => unreachable,
+    }
+    try w.askAgain(a);
+}
+
+/// Whether `b` is the pointer coming into one of the window's surfaces
+/// (XI2's Enter, or the core's without XI2).
+fn isEnter(w: *const Window, b: []const u8) bool {
+    if (b.len < 32) return false;
+    if (b[0] == wire.generic_event) {
+        const x = w.xi orelse return false;
+        return b[1] == x.major and xinput.evtypeOf(b) == xinput.ev.enter;
+    }
+    return w.xi == null and b[0] == 7;
+}
+
+/// The pointer in at `x`, `y`: after a leave held, a motion (it went
+/// from one of the window's surfaces to another).
+fn crossIn(w: *Window, x: f32, y: f32) void {
+    if (w.held_leave) {
+        w.held_leave = false;
+        return w.motion(x, y);
+    }
+    w.enter(x, y);
+}
+
+/// A leave held with no enter after it: the pointer left.
+fn flushLeave(w: *Window) void {
+    if (!w.held_leave) return;
+    w.held_leave = false;
+    w.leave();
+}
+
+/// Where each of this window's popups is (`syncPopups`), in the
+/// window's pixels; allocated with `gpa`. A frame built with these
+/// draws them there (`popupFrame`).
+pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]WindowFrame.Place {
+    const out = try gpa.alloc(WindowFrame.Place, w.popups_len);
+    const o = w.origin orelse .{ 0, 0 };
+    for (out, w.popups[0..w.popups_len]) |*pl, *pp| {
+        const b = pp.placed.box;
+        pl.* = .{ .key = pp.ask.key, .done = pp.done, .box = .{
+            .x = @floatFromInt(b[0] - o[0]),
+            .y = @floatFromInt(b[1] - o[1]),
+            .w = @floatFromInt(b[2]),
+            .h = @floatFromInt(b[3]),
+        } };
+        pp.reported = true;
+    }
+    return out;
+}
+
+/// A popup's pixels (`popupFrame`): `frame` to draw into, its top left
+/// corner at `x`, `y` in the window's pixels (the box less the margin),
+/// and whether it must be drawn whole (`fresh`: new pixels, or a put
+/// that didn't fit).
+pub const PopupFrame = struct { frame: Buffer, x: i32, y: i32, fresh: bool };
+
+/// Pixels to draw popup `key` into, at the window's scale; null until a
+/// frame was told its place (`popupPlaces`), and once it's done.
+pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
+    const pp = w.popupOf(key) orelse return null;
+    if (pp.done or pp.destroyed or !pp.reported) return null;
+    const at = pp.placed.window();
+    if (pp.pixels_width != at[2] or pp.pixels_height != at[3]) {
+        const px = try w.gpa.alloc(u32, @as(usize, @intCast(at[2])) * @as(usize, @intCast(at[3])));
+        w.gpa.free(pp.pixels);
+        pp.pixels = px;
+        pp.pixels_width = at[2];
+        pp.pixels_height = at[3];
+        pp.drawn = false;
+        pp.stale = true;
+    }
+    const o = w.origin.?;
+    return .{
+        .frame = .{ .pixels = pp.pixels, .width = at[2], .height = at[3], .scale = w.scale(), .stride = @intCast(at[2]) },
+        .x = at[0] - o[0],
+        .y = at[1] - o[1],
+        .fresh = pp.stale or !pp.drawn,
+    };
+}
+
+/// Shows popup `key`'s frame (`popupFrame`): maps its window the first
+/// time, then puts `damage` (null, or a fresh frame: all of it) there in
+/// PutImage strips at depth 32. Popups opening from it can be made
+/// after this (`syncPopups`).
+// ponytail: popups go in strips, not through MIT-SHM (a segment each);
+// drawn at the window's scale.
+pub fn presentPopup(w: *Window, key: u64, f: Buffer, damage: ?[]const Area) Error!void {
+    _ = f; // the popup's own pixels, which `popupFrame` gave
+    const pp = w.popupOf(key) orelse return;
+    if (pp.done or pp.destroyed or pp.pixels.len == 0) return;
+    if (!pp.mapped) {
+        var buf: [8]u8 = undefined;
+        var r = wire.Writer.begin(&buf, 8, 0); // MapWindow
+        r.card32(pp.xid);
+        _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
+        pp.mapped = true;
+    }
+    const all = [_]Area{.{ .x = 0, .y = 0, .width = pp.pixels_width, .height = pp.pixels_height }};
+    const areas: []const Area = if (pp.stale or !pp.drawn) &all else damage orelse &all;
+    pp.stale = false;
+    for (areas) |a| if (!try w.putPopup(pp, a)) {
+        pp.stale = true;
+        break;
+    };
+    pp.drawn = true;
+}
+
+/// Puts area `a` of popup `pp`'s pixels in its window, clipped to them;
+/// false when the out buffer had no room for all of it.
+fn putPopup(w: *Window, pp: *popup.Popup, a: Area) Error!bool {
+    const x0 = std.math.clamp(a.x, 0, pp.pixels_width);
+    const y0 = std.math.clamp(a.y, 0, pp.pixels_height);
+    const x1 = std.math.clamp(a.x +| a.width, x0, pp.pixels_width);
+    const y1 = std.math.clamp(a.y +| a.height, y0, pp.pixels_height);
+    if (x1 == x0 or y1 == y0) return true;
+    return present_.putStrips(&w.conn, w.scratch, pp.xid, w.popup_gc, 32, pp.pixels, @intCast(pp.pixels_width), .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 });
+}
+
+/// TranslateCoordinates of `window`'s 0, 0 onto `root`: where it is.
+fn translateOrigin(buf: *[16]u8, window: u32, root: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 40, 0);
+    r.card32(window);
+    r.card32(root);
+    r.int16(0);
+    r.int16(0);
+    return r.finish(4) catch unreachable;
+}
+
+/// GrabPointer on `window` with owner events, the core pointer's events,
+/// asynchronous, at `time`.
+fn grabPointer(buf: *[24]u8, window: u32, time: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 26, 1);
+    r.card32(window);
+    r.card16(core_pointer);
+    r.card8(1); // pointer mode Async
+    r.card8(1); // keyboard mode Async
+    r.card32(0); // confine-to None
+    r.card32(0); // cursor None
+    r.card32(time);
+    return r.finish(6) catch unreachable;
+}
+
+/// GrabKeyboard on `window` with owner events, asynchronous, at `time`.
+fn grabKeyboard(buf: *[16]u8, window: u32, time: u32) []const u8 {
+    var r = wire.Writer.begin(buf, 31, 1);
+    r.card32(window);
+    r.card32(time);
+    r.card8(1);
+    r.card8(1);
+    r.skip(2);
+    return r.finish(4) catch unreachable;
 }
 
 const testing = std.testing;
@@ -4034,4 +4606,729 @@ test "x11: a rescale while maximized keeps the floating size come back to; RESOU
     try f.waitSeq(w.conn.sent);
     try settle(&w);
     try testing.expectEqual(120, w.scale120);
+}
+
+// #793: popups on windows of their own.
+
+/// A fake server with a compositing manager and an ARGB visual.
+const with_compositor: test_server.Options = .{ .shm = false, .compositor = true, .test_setup = .{ .argb = true } };
+
+/// A window on `f`, mapped (its first frame shown).
+/// A mapped window with a frame shown (its caller points `f.flusher` at
+/// its own copy).
+fn popupWindow(f: *Fake) !Window {
+    var w = try openOn(f);
+    errdefer w.close();
+    f.flusher = &w.conn;
+    try w.present(try w.frame(), null);
+    return w;
+}
+
+fn menuAsk(key: u64, x: f32, y: f32) WindowFrame.Popup {
+    return .{ .key = key, .anchor = .{ .x = x, .y = y, .w = 30, .h = 10 }, .width = 200, .height = 100, .grab = true, .margin = 25 };
+}
+
+fn tipAsk(key: u64, x: f32, y: f32) WindowFrame.Popup {
+    return .{ .key = key, .anchor = .{ .x = x, .y = y, .w = 30, .h = 10 }, .width = 80, .height = 20 };
+}
+
+/// Syncs `asks`, waits for the window's place on the root (a change
+/// heard), syncs again: the popups made.
+fn openPopups(f: *Fake, w: *Window, asks: []const WindowFrame.Popup) !void {
+    const changes = w.popup_changes;
+    try w.syncPopups(asks);
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try w.syncPopups(asks);
+    try f.waitSeq(w.conn.sent);
+}
+
+/// The XIDs of the popup windows made so far (CreateWindow after the
+/// window's own), in order.
+fn popupXids(f: *Fake, out: []u32) []u32 {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| if (r.opcode == 1 and r.data == 32 and n < out.len) {
+        out[n] = r.card32(4);
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// The last ChangeProperty of `atom` on `window`.
+fn propertyOn(f: *Fake, window: u32, atom: u32) ?test_server.Request {
+    var reqs: [1024]test_server.Request = undefined;
+    var found: ?test_server.Request = null;
+    for (f.requests(&reqs)) |r| if (r.opcode == 18 and r.card32(4) == window and r.card32(8) == atom) {
+        found = r;
+    };
+    return found;
+}
+
+/// Requests with `opcode` (and extension `minor`) whose first CARD32 is
+/// `window`.
+fn countOn(f: *Fake, opcode: u8, minor: ?u8, window: u32) usize {
+    var reqs: [1024]test_server.Request = undefined;
+    var n: usize = 0;
+    for (f.requests(&reqs)) |r| n += @intFromBool(r.opcode == opcode and (minor == null or r.data == minor.?) and r.card32(4) == window);
+    return n;
+}
+
+fn i16At(r: test_server.Request, at: usize) i16 {
+    return @bitCast(r.card16(at));
+}
+
+/// An UnmapNotify or DestroyNotify of `window` (test-only).
+fn structureEvent(code: u8, window: u32) [32]u8 {
+    return ev(code, &.{ .{ 4, window }, .{ 8, window } });
+}
+
+test "#793: popups of their own only with a compositing manager, an ARGB visual and the window mapped" {
+    for ([_]struct { test_server.Options, bool }{
+        .{ .{ .shm = false, .test_setup = .{ .argb = true } }, false },
+        .{ .{ .shm = false, .compositor = true }, false },
+        .{ with_compositor, true },
+    }) |c| {
+        const f = try Fake.start(c[0]);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        try testing.expect(!w.canPopup()); // not mapped yet
+        try w.present(try w.frame(), null);
+        try testing.expectEqual(c[1], w.canPopup());
+        if (c[1]) continue;
+        // Asked all the same: nothing made, nothing asked.
+        try w.syncPopups(&.{menuAsk(1, 10, 20)});
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(0, f.count(40, null));
+        try testing.expectEqual(1, f.count(1, null));
+    }
+}
+
+test "#793: two popups: one TranslateCoordinates for both, depth-32 override-redirect windows typed POPUP_MENU and TOOLTIP, transient for the window, the pointer selected; destroyed newest first" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    const asks = [_]WindowFrame.Popup{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) };
+    const changes = w.popup_changes;
+    try w.syncPopups(&asks);
+    try w.syncPopups(&asks); // the place on its way: asked once
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(40, null));
+    const tc = f.nth(40, null, 0).?;
+    try testing.expectEqual([2]u32{ w.window, w.root }, [2]u32{ tc.card32(4), tc.card32(8) });
+    try testing.expectEqual([2]u16{ 0, 0 }, [2]u16{ tc.card16(12), tc.card16(14) });
+    try testing.expectEqual(1, f.count(1, null)); // nothing made yet
+    const none = try w.popupPlaces(gpa);
+    gpa.free(none);
+    try testing.expectEqual(0, none.len);
+    // Its answer is a change: the app builds again, and they're made.
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try testing.expect(w.popup_changes != changes);
+    const heard = w.popup_changes;
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(w.popup_changes != heard);
+    try testing.expectEqual(1, f.count(40, null));
+    try testing.expectEqual(3, f.count(1, null));
+    const menu = f.nth(1, null, 1).?;
+    const tip = f.nth(1, null, 2).?;
+    for ([_]test_server.Request{ menu, tip }) |r| {
+        try testing.expectEqual(32, r.data);
+        try testing.expectEqual(w.root, r.card32(8));
+        try testing.expectEqual(0x60, r.card32(24)); // the ARGB visual
+        try testing.expectEqual(0x2e19, r.card32(28));
+        try testing.expectEqual(1, r.card32(44)); // override-redirect
+    }
+    // On the root: the window at 100, 50; the menu below its anchor,
+    // the margin round it; the tooltip with none.
+    try testing.expectEqual([4]i32{ 85, 55, 250, 150 }, [4]i32{ i16At(menu, 12), i16At(menu, 14), menu.card16(16), menu.card16(18) });
+    try testing.expectEqual([4]i32{ 400, 100, 80, 20 }, [4]i32{ i16At(tip, 12), i16At(tip, 14), tip.card16(16), tip.card16(18) });
+    // A colormap on the ARGB visual and a GC, once, before they're used.
+    try testing.expectEqual(1, f.count(78, null));
+    const cm = f.nth(78, null, 0).?;
+    try testing.expectEqual([3]u32{ menu.card32(56), w.root, 0x60 }, [3]u32{ cm.card32(4), cm.card32(8), cm.card32(12) });
+    try testing.expect(cm.seq < menu.seq);
+    try testing.expectEqual(2, f.count(55, null));
+    try testing.expectEqual(menu.card32(4), f.nth(55, null, 1).?.card32(8));
+    // Typed for the compositor, transient for the window, the pointer's
+    // events selected.
+    const mx = menu.card32(4);
+    const tx = tip.card32(4);
+    try testing.expectEqual(f.atom("_NET_WM_WINDOW_TYPE_POPUP_MENU"), propertyOn(f, mx, f.atom("_NET_WM_WINDOW_TYPE")).?.card32(24));
+    try testing.expectEqual(f.atom("_NET_WM_WINDOW_TYPE_TOOLTIP"), propertyOn(f, tx, f.atom("_NET_WM_WINDOW_TYPE")).?.card32(24));
+    for ([_]u32{ mx, tx }) |x| {
+        const t = propertyOn(f, x, atom_names.predefined.wm_transient_for).?;
+        try testing.expectEqual([2]u32{ p.window, w.window }, [2]u32{ t.card32(12), t.card32(24) });
+        try testing.expectEqual(1, countOn(f, test_server.xi_major, xinput.op.select_events, x));
+    }
+    // Where they are, in the window's pixels.
+    const places = try w.popupPlaces(gpa);
+    defer gpa.free(places);
+    try testing.expectEqual(2, places.len);
+    try testing.expectEqual(WindowFrame.Place{ .key = 1, .box = .{ .x = 10, .y = 30, .w = 200, .h = 100 } }, places[0]);
+    try testing.expectEqual(WindowFrame.Place{ .key = 2, .box = .{ .x = 300, .y = 50, .w = 80, .h = 20 } }, places[1]);
+    // Gone: the tooltip first; opened again, the place asked again.
+    try w.syncPopups(&.{});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(4, null));
+    try testing.expectEqual(tx, f.nth(4, null, 0).?.card32(4));
+    try testing.expectEqual(mx, f.nth(4, null, 1).?.card32(4));
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(40, null));
+}
+
+test "#793: placed on the anchor's monitor (RandR's CRTCs): flipped above at its bottom, slid back from its edge; without RandR the screen's" {
+    {
+        var o = with_compositor;
+        o.crtcs = &.{ 0x41, 0x42 };
+        o.crtc_modes = &.{ 0x50, 0x50 };
+        o.crtc_rects = &.{ .{ 0, 0, 1920, 1080 }, .{ 1920, 0, 1280, 1024 } };
+        o.origin = .{ 1800, 900 };
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try popupWindow(f);
+        f.flusher = &w.conn; // moved: the copy's
+        defer w.close();
+        try openPopups(f, &w, &.{ menuAsk(1, 100, 150), menuAsk(2, 300, 0) });
+        const places = try w.popupPlaces(testing.allocator);
+        defer testing.allocator.free(places);
+        try testing.expectEqual(WindowFrame.Rect{ .x = -80, .y = 50, .w = 200, .h = 100 }, places[0].box.?);
+        try testing.expectEqual(WindowFrame.Rect{ .x = 300, .y = 10, .w = 200, .h = 100 }, places[1].box.?);
+        const first = f.nth(1, null, 1).?;
+        try testing.expectEqual([2]i32{ 1695, 925 }, [2]i32{ i16At(first, 12), i16At(first, 14) });
+    }
+    {
+        var o = with_compositor;
+        o.randr = false;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try popupWindow(f);
+        f.flusher = &w.conn; // moved: the copy's
+        defer w.close();
+        try openPopups(f, &w, &.{menuAsk(1, 900, 600)});
+        const places = try w.popupPlaces(testing.allocator);
+        defer testing.allocator.free(places);
+        try testing.expectEqual(WindowFrame.Rect{ .x = 700, .y = 500, .w = 200, .h = 100 }, places[0].box.?);
+    }
+}
+
+test "#793: a popup's frame: none before a frame knew its place; then its pixels, whole at first, mapped once, its damage after; Expose puts it back" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    try testing.expectEqual(null, try w.popupFrame(1));
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expectEqual([4]i32{ -15, 5, 250, 150 }, [4]i32{ pf.x, pf.y, pf.frame.width, pf.frame.height });
+    try testing.expect(pf.fresh);
+    try testing.expectEqual(1, pf.frame.scale);
+    @memset(pf.frame.pixels, 0x80112233);
+    try w.presentPopup(1, pf.frame, &.{.{ .x = 1, .y = 1, .width = 2, .height = 2 }});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 8, null, x));
+    const whole = f.nth(72, null, -1).?;
+    try testing.expectEqual(x, whole.card32(4));
+    try testing.expect(whole.card32(8) != w.gc);
+    try testing.expectEqual([5]u32{ 250, 150, 0, 0, 32 }, [5]u32{ whole.card16(12), whole.card16(14), whole.card16(16), whole.card16(18), whole.bytes[21] });
+    try testing.expectEqual(0x80112233, whole.card32(24));
+    const pf2 = (try w.popupFrame(1)).?;
+    try testing.expect(!pf2.fresh);
+    try w.presentPopup(1, pf2.frame, &.{.{ .x = 10, .y = 20, .width = 5, .height = 6 }});
+    try f.waitSeq(w.conn.sent);
+    const part = f.nth(72, null, -1).?;
+    try testing.expectEqual([4]u32{ 5, 6, 10, 20 }, [4]u32{ part.card16(12), part.card16(14), part.card16(16), part.card16(18) });
+    try sendWait(f, &w, &expose(x, 1, 2, 3, 4));
+    try f.waitSeq(w.conn.sent);
+    const back = f.nth(72, null, -1).?;
+    try testing.expectEqual([5]u32{ x, 3, 4, 1, 2 }, [5]u32{ back.card32(4), back.card16(12), back.card16(14), back.card16(16), back.card16(18) });
+    try testing.expectEqual(1, countOn(f, 8, null, x));
+    // Keys it doesn't have: nothing.
+    try testing.expectEqual(null, try w.popupFrame(9));
+    try w.presentPopup(9, pf2.frame, null);
+}
+
+test "#793: a menu grabs the pointer (XI2's device at the press's time) and the keyboard, owner events on; a tooltip doesn't; the last menu gone lets go, the pointer outside leaving" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .x = 5, .y = 6, .time = 77 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .x = 5, .y = 6, .time = 78 });
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    try testing.expectEqual(0, f.count(test_server.xi_major, xinput.op.grab_device) + f.count(31, null) + f.count(26, null));
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.grab_device));
+    const g = f.nth(test_server.xi_major, xinput.op.grab_device, 0).?;
+    try testing.expectEqual([3]u32{ w.window, 77, 2 }, [3]u32{ g.card32(4), g.card32(8), g.card16(16) });
+    try testing.expectEqual(1, g.bytes[20]); // owner events
+    const k = f.nth(31, null, 0).?;
+    try testing.expectEqual([5]u32{ 1, w.window, 77, 1, 1 }, [5]u32{ k.data, k.card32(4), k.card32(8), k.bytes[12], k.bytes[13] });
+    try settle(&w);
+    try w.syncPopups(&.{ tipAsk(2, 300, 40), menuAsk(1, 10, 20) });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(31, null)); // held: not again
+    // The pointer goes outside while grabbed: the window's, outside it.
+    try sendXi(f, &w, .{ .x = -40, .y = 10 });
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try w.syncPopups(&.{tipAsk(2, 300, 40)});
+    try f.waitSeq(w.conn.sent);
+    const u = f.nth(test_server.xi_major, xinput.op.ungrab_device, -1).?;
+    try testing.expectEqual(2, u.card16(8));
+    try testing.expectEqual(1, f.count(32, null));
+    try testing.expectEqual(Event.pointer_leave, takeAll(&w, &evs)[0]);
+    // Without XI2: the core pointer's grab, let go at close.
+    var o = with_compositor;
+    o.xi = false;
+    const f2 = try Fake.start(o);
+    defer f2.stop();
+    var w2 = try popupWindow(f2);
+    f2.flusher = &w2.conn; // moved: the copy's
+    try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+    const cg = f2.nth(26, null, 0).?;
+    try testing.expectEqual([6]u32{ 1, w2.window, core_pointer >> 2 << 2, 1, 1, 0 }, [6]u32{ cg.data, cg.card32(4), cg.card16(8), cg.bytes[10], cg.bytes[11], cg.card32(12) });
+    try settle(&w2);
+    try f2.waitSeq(w2.conn.sent);
+    f2.flusher = null; // closed, the connection is gone
+    w2.close();
+    try f2.waitCount(27, null, 1);
+    try f2.waitCount(32, null, 1);
+    // XI2 without a device seen yet: the keyboard alone.
+    const f3 = try Fake.start(with_compositor);
+    defer f3.stop();
+    var w3 = try popupWindow(f3);
+    f3.flusher = &w3.conn; // moved: the copy's
+    defer w3.close();
+    try openPopups(f3, &w3, &.{menuAsk(1, 10, 20)});
+    try testing.expectEqual(0, f3.count(test_server.xi_major, xinput.op.grab_device) + f3.count(26, null));
+    try testing.expectEqual(1, f3.count(31, null));
+}
+
+test "#793: a grab the server refuses keeps the menu open, ungrabbed: not asked again, nothing let go" {
+    var o = with_compositor;
+    o.grab_status = 1; // AlreadyGrabbed
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .time = 9 });
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    for (0..3) |_| try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.grab_device));
+    try testing.expectEqual(1, f.count(31, null));
+    const places = try w.popupPlaces(testing.allocator);
+    defer testing.allocator.free(places);
+    try testing.expect(places.len == 1 and !places[0].done);
+    try w.syncPopups(&.{});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, f.count(test_server.xi_major, xinput.op.ungrab_device) + f.count(32, null) + f.count(27, null));
+}
+
+test "#793: input on a popup is the window's at the popup's place there, keys on it too; a key and a press in one read keep their order" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)}); // its window at -15, 5
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b: [512]u8 = undefined;
+    const press = xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = x, .x = 30, .y = 40, .time = 5 });
+    var both: [600]u8 = undefined;
+    const key = keyEvent_(&w, true, tk.a, 0, 4);
+    @memcpy(both[0..32], &key);
+    @memcpy(both[32..][0..press.len], press);
+    try sendWait(f, &w, both[0 .. 32 + press.len]);
+    try sendXi(f, &w, .{ .window = x, .x = 5, .y = 6 });
+    var k2 = keyEvent_(&w, false, tk.a, 0, 6);
+    std.mem.writeInt(u32, k2[12..16], x, .little);
+    try sendWait(f, &w, &k2);
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(5, got.len);
+    try testing.expect(got[0].key.pressed);
+    try testing.expect(got[1] == .text);
+    try testing.expectEqual([2]f32{ 15, 45 }, [2]f32{ got[2].pointer_button.x, got[2].pointer_button.y });
+    try testing.expectEqual(Event.Point{ .x = -10, .y = 11 }, got[3].pointer_motion);
+    try testing.expect(!got[4].key.pressed);
+    // Another client's window: nothing.
+    try sendXi(f, &w, .{ .window = x + 0x1000, .x = 5, .y = 6 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    // Without XI2: the core events, the same way.
+    var o = with_compositor;
+    o.xi = false;
+    const f2 = try Fake.start(o);
+    defer f2.stop();
+    var w2 = try popupWindow(f2);
+    f2.flusher = &w2.conn; // moved: the copy's
+    defer w2.close();
+    try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+    const x2 = popupXids(f2, &xb)[0];
+    try testing.expectEqual(ExposureMask | StructureNotifyMask | core_pointer, f2.nth(1, null, 1).?.card32(52));
+    _ = takeAll(&w2, &evs);
+    var cb = coreButton(&w2, 4, 1, 30, 40, 0);
+    std.mem.writeInt(u32, cb[12..16], x2, .little);
+    try sendWait(f2, &w2, &cb);
+    try testing.expectEqual([2]f32{ 15, 45 }, [2]f32{ takeAll(&w2, &evs)[0].pointer_button.x, evs[0].pointer_button.y });
+}
+
+test "#793: crossing from the window to a popup and back is a motion, not a leave and an enter; leaving for elsewhere still leaves, in order" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var both: [256]u8 = undefined;
+    const pair = struct {
+        fn of(out: []u8, a: []const u8, c: []const u8) []const u8 {
+            @memcpy(out[0..a.len], a);
+            @memcpy(out[a.len..][0..c.len], c);
+            return out[0 .. a.len + c.len];
+        }
+    };
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, w.window, 1, 2, 0));
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, w.window, 40, 50, 3), xinput.testCrossing(&b2, test_server.xi_major, xinput.ev.enter, x, 30, 40, 3)));
+    var got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(Event.Point{ .x = 1, .y = 2 }, got[0].pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 15, .y = 45 }, got[1].pointer_motion);
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, x, 0, 0, 3), xinput.testCrossing(&b2, test_server.xi_major, xinput.ev.enter, w.window, 3, 4, 3)));
+    got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, got[0].pointer_motion);
+    const key = keyEvent_(&w, true, tk.a, 0, 4);
+    try sendWait(f, &w, pair.of(&both, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, w.window, 0, 0, 3), &key));
+    got = takeAll(&w, &evs);
+    try testing.expectEqual(3, got.len); // the key's text too
+    try testing.expectEqual(Event.pointer_leave, got[0]);
+    try testing.expect(got[1].key.pressed);
+    // A leave alone, the last in its read: a leave.
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, x, 1, 1, 3));
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.leave, x, 1, 1, 3));
+    const last = takeAll(&w, &evs);
+    try testing.expectEqual(Event.pointer_leave, last[last.len - 1]);
+}
+
+test "#793: repositioning: the same ask sends nothing, a moved one a ConfigureWindow; a submenu once its menu shows, an orphan never; past max_popups left out; done: a tooltip made again, a menu stays closed" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [32]u32 = undefined;
+    const mx = popupXids(f, &xb)[0];
+    gpa.free(try w.popupPlaces(gpa));
+    const sent = w.conn.sent;
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try testing.expectEqual(sent, w.conn.sent);
+    const changes = w.popup_changes;
+    try w.syncPopups(&.{menuAsk(1, 50, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expect(w.popup_changes != changes);
+    const cw = f.nth(12, null, -1).?;
+    try testing.expectEqual([5]u32{ mx, 0xf, 125, 55, 250 }, [5]u32{ cw.card32(4), cw.card16(8), cw.card32(12), cw.card32(16), cw.card32(20) });
+    try testing.expectEqual(2, f.count(1, null));
+    try testing.expectEqual(null, try w.popupFrame(1)); // its new place not built yet
+    gpa.free(try w.popupPlaces(gpa));
+    // A submenu: not before its menu shows; an orphan: never.
+    var sub = menuAsk(2, 60, 40);
+    sub.parent = 1;
+    sub.side = .right;
+    var orphan = tipAsk(3, 0, 0);
+    orphan.parent = 99;
+    const asks = [_]WindowFrame.Popup{ menuAsk(1, 50, 20), sub, orphan };
+    try w.syncPopups(&asks);
+    try testing.expectEqual(1, popupXids(f, &xb).len);
+    const pf = (try w.popupFrame(1)).?;
+    try w.presentPopup(1, pf.frame, null);
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, popupXids(f, &xb).len);
+    // More than max_popups: the rest left out.
+    var many: [max_popups + 3]WindowFrame.Popup = undefined;
+    for (&many, 0..) |*a, i| a.* = tipAsk(10 + i, 0, 0);
+    try w.syncPopups(&.{});
+    try w.syncPopups(&many);
+    for (0..200) |_| {
+        if (w.popups_len > 0) break;
+        _ = try w.wait(5);
+        try w.syncPopups(&many);
+    }
+    try testing.expectEqual(max_popups, w.popups_len);
+    // Unmapped by someone else: done. A tooltip asked again is made
+    // again; a menu stays closed.
+    try w.syncPopups(&.{});
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    const made = popupXids(f, &xb).len;
+    const menu = xb[made - 2];
+    const tip = xb[made - 1];
+    const ungrabs = f.count(32, null);
+    try sendWait(f, &w, &structureEvent(18, menu));
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(ungrabs + 1, f.count(32, null)); // a done menu wants no grab
+    try sendWait(f, &w, &structureEvent(18, tip));
+    const places = try w.popupPlaces(gpa);
+    defer gpa.free(places);
+    try testing.expect(places[0].done and places[1].done);
+    try w.syncPopups(&.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(made + 1, popupXids(f, &xb).len);
+    try testing.expectEqual(1, countOn(f, 4, null, tip));
+    try testing.expectEqual(0, countOn(f, 4, null, menu));
+    const again = try w.popupPlaces(gpa);
+    defer gpa.free(again);
+    try testing.expect(again[0].done and !again[1].done);
+}
+
+test "#793: a hostile server and other clients: sent events ignored, a popup destroyed or unmapped by another done, its configure clamped, the window unmapped ends them all; no place for the window ends popups of their own" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    const gpa = testing.allocator;
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    var xb: [8]u32 = undefined;
+    const menu = popupXids(f, &xb)[0];
+    const tip = xb[1];
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    // Sent by another client: nothing.
+    var sent_destroy = structureEvent(17, menu);
+    sent_destroy[0] |= 0x80;
+    var sent_conf = configure(menu, 5, 5);
+    sent_conf[0] |= 0x80;
+    var close_msg = ev(33, &.{ .{ 4, tip }, .{ 8, f.atom("WM_PROTOCOLS") }, .{ 12, f.atom("WM_DELETE_WINDOW") } });
+    close_msg[1] = 32;
+    try sendWait(f, &w, &(sent_destroy ++ sent_conf ++ close_msg));
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    var places = try w.popupPlaces(gpa);
+    try testing.expect(!places[0].done and !places[1].done);
+    try testing.expectEqual(@as(f32, 200), places[0].box.?.w);
+    gpa.free(places);
+    // The server's configure of a popup (another client moved it): its
+    // place; its size, 0 here, stays ours.
+    var conf = configure(menu, 0, 0);
+    std.mem.writeInt(i16, conf[16..18], -500, .little);
+    std.mem.writeInt(i16, conf[18..20], -9, .little);
+    const changes = w.popup_changes;
+    try sendWait(f, &w, &conf);
+    try testing.expect(w.popup_changes != changes);
+    places = try w.popupPlaces(gpa);
+    try testing.expectEqual(WindowFrame.Rect{ .x = -500 + 25 - 100, .y = -9 + 25 - 50, .w = 200, .h = 100 }, places[0].box.?);
+    gpa.free(places);
+    // Any size it says: still ours, so are the pixels.
+    std.mem.writeInt(u16, conf[20..22], 65535, .little);
+    std.mem.writeInt(u16, conf[22..24], 65535, .little);
+    try sendWait(f, &w, &conf);
+    places = try w.popupPlaces(gpa);
+    try testing.expectEqual(@as(f32, 200), places[0].box.?.w);
+    gpa.free(places);
+    try testing.expectEqual(250 * 150, (try w.popupFrame(1)).?.frame.pixels.len);
+    // Destroyed by another: done, never destroyed again by us.
+    try sendWait(f, &w, &structureEvent(17, tip));
+    places = try w.popupPlaces(gpa);
+    try testing.expect(places[1].done);
+    gpa.free(places);
+    try w.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, countOn(f, 4, null, tip));
+    // The window unmapped (minimized): every popup done.
+    try sendWait(f, &w, &structureEvent(18, w.window));
+    places = try w.popupPlaces(gpa);
+    try testing.expect(places[0].done);
+    gpa.free(places);
+    // A server that never says where the window is: nothing made, nothing
+    // waited for.
+    {
+        var o = with_compositor;
+        o.origin_reply = .silent;
+        const f2 = try Fake.start(o);
+        defer f2.stop();
+        var w2 = try popupWindow(f2);
+        f2.flusher = &w2.conn;
+        defer w2.close();
+        for (0..3) |_| {
+            try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+            _ = try w2.wait(5);
+        }
+        try f2.waitSeq(w2.conn.sent);
+        try testing.expectEqual(1, f2.count(40, null));
+        try testing.expectEqual(1, f2.count(1, null));
+        try testing.expectEqual(0, w2.popups_len);
+    }
+    // A server that can't say where the window is: popups stay in it.
+    for ([_]@TypeOf(with_compositor.origin_reply){ .err, .other_screen }) |r| {
+        var o = with_compositor;
+        o.origin_reply = r;
+        const f2 = try Fake.start(o);
+        defer f2.stop();
+        var w2 = try popupWindow(f2);
+        f2.flusher = &w2.conn; // moved: the copy's
+        defer w2.close();
+        try openPopups(f2, &w2, &.{menuAsk(1, 10, 20)});
+        try testing.expect(!w2.canPopup());
+        try w2.syncPopups(&.{menuAsk(1, 10, 20)});
+        try f2.waitSeq(w2.conn.sent);
+        try testing.expectEqual(1, f2.count(1, null));
+        try testing.expectEqual(1, f2.count(40, null));
+    }
+}
+
+test "#793: close destroys the popups and lets go of the grabs, the popups' GC and colormap" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .time = 9 });
+    try openPopups(f, &w, &.{ menuAsk(1, 10, 20), tipAsk(2, 300, 40) });
+    try settle(&w);
+    var xb: [8]u32 = undefined;
+    const xs = popupXids(f, &xb);
+    const gc = f.nth(55, null, 1).?.card32(4);
+    const cm = f.nth(78, null, 0).?.card32(4);
+    const window = w.window;
+    try f.waitSeq(w.conn.sent);
+    f.flusher = null; // closed, the connection is gone
+    w.close();
+    try f.waitCount(79, null, 1);
+    try testing.expectEqual(cm, f.nth(79, null, 0).?.card32(4));
+    try testing.expectEqual(1, countOn(f, 60, null, gc));
+    for (xs) |x| try testing.expectEqual(1, countOn(f, 4, null, x));
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.ungrab_device));
+    try testing.expectEqual(1, f.count(32, null));
+    // The popups before the window.
+    try testing.expect(f.nth(4, null, -1).?.card32(4) == window);
+}
+
+test "#793: no memory for a popup's pixels: an error, nothing half made; the next frame has them" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    const real = w.gpa;
+    w.gpa = failing.allocator();
+    try testing.expectError(error.OutOfMemory, w.popupFrame(1));
+    w.gpa = real;
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expect(pf.fresh);
+    try testing.expectEqual(250 * 150, pf.frame.pixels.len);
+    var many: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, w.popupPlaces(many.allocator()));
+}
+
+test "#793: Ui.run: a menu on a popup window of its own, drawn there; a press outside the app closes it; without a compositing manager it stays in the window" {
+    const Ui = @import("../../core/Ui.zig");
+    const widgets = @import("../../widgets/widgets.zig");
+    for ([_]bool{ true, false }) |native| {
+        var o = with_compositor;
+        o.compositor = native;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.reduced_motion = true;
+        const App = struct {
+            fake: *Fake,
+            window: *Window,
+            native: bool,
+            open: bool = true,
+            frames: usize = 0,
+            pressed: bool = false,
+            after: usize = 0,
+            fn build(app: *@This(), fr: *Ui.Frame) !void {
+                app.frames += 1;
+                try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+                if (app.frames > 1) try testing.expectEqual(app.native, fr.popup_native);
+                if (try widgets.beginPopup(fr, @src(), &app.open, .{ .x = 10, .y = 5, .w = 20, .h = 8 }, 40, 30, .{})) |pop| try pop.end();
+                const shown = for (fr.popup_places) |pl| {
+                    if (pl.box != null) break true;
+                } else !app.native and app.frames > 3;
+                if (shown and !app.pressed and app.window.popups_len == @intFromBool(app.native)) {
+                    app.pressed = true;
+                    var b: [512]u8 = undefined;
+                    app.fake.send(xinput.testPointer(&b, test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .window = app.window.window, .x = -50, .y = -60, .time = 3 }));
+                }
+                // Closed: shown so, then the window goes.
+                if (!app.open) app.after += 1;
+                if (app.after > 2 or app.frames > 400) fr.closeWindow();
+                fr.redrawIn(10); // frames go on: a test that fails ends
+
+            }
+        };
+        var app: App = .{ .fake = f, .window = &w, .native = native };
+        try ui.run(testing.io, &w, &app, App.build);
+        try testing.expect(!app.open);
+        try testing.expectEqual(0, w.popups_len);
+        var xb: [4]u32 = undefined;
+        const xs = popupXids(f, &xb);
+        try testing.expectEqual(@as(usize, @intFromBool(native)), xs.len);
+        if (native) {
+            try f.waitSeq(w.conn.sent);
+            try testing.expectEqual(1, countOn(f, 8, null, xs[0]));
+            try testing.expect(countOn(f, 72, null, xs[0]) > 0);
+            try testing.expectEqual(1, countOn(f, 4, null, xs[0]));
+        }
+    }
+}
+
+test "#793: the window's cursor shows on its popups, as they open and when it changes" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn; // moved: the copy's
+    defer w.close();
+    w.cursor_xid = 0x55;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    var xb: [4]u32 = undefined;
+    const x = popupXids(f, &xb)[0];
+    try w.defineCursor(0x66);
+    try f.waitSeq(w.conn.sent);
+    var shown: [2]u32 = .{ 0, 0 };
+    var n: usize = 0;
+    var reqs: [1024]test_server.Request = undefined;
+    for (f.requests(&reqs)) |r| if (r.opcode == 2 and r.card32(4) == x and n < 2) {
+        shown[n] = r.card32(12);
+        n += 1;
+    };
+    try testing.expectEqual([2]u32{ 0x55, 0x66 }, shown);
 }

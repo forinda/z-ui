@@ -36,6 +36,7 @@ const Event = @import("../event.zig").Event;
 /// XI2's minor opcodes zui sends.
 pub const op = struct {
     pub const select_events = 46;
+    pub const grab_device = 51;
     pub const ungrab_device = 52;
     pub const query_version = 47;
     pub const query_device = 48;
@@ -82,7 +83,35 @@ pub fn versionOf(reply: []const u8) ?[2]u16 {
 /// XISelectEvents on `window` for the master devices' buttons, motion,
 /// crossings and device changes.
 pub fn selectWindow(buf: *[20]u8, major: u8, window: u32) []const u8 {
-    return select(buf, major, window, 1, 1 << ev.device_changed | 1 << ev.button_press | 1 << ev.button_release | 1 << ev.motion | 1 << ev.enter | 1 << ev.leave);
+    return select(buf, major, window, 1, pointer_mask);
+}
+
+/// The pointer's events a window selects and a grab takes.
+const pointer_mask = 1 << ev.device_changed | 1 << ev.button_press | 1 << ev.button_release | 1 << ev.motion | 1 << ev.enter | 1 << ev.leave;
+
+/// #793: XIGrabDevice of the master pointer `device` on `window` at
+/// `time` (0: CurrentTime), as a menu takes the pointer: its events as
+/// `selectWindow`'s, owner events on (over the client's own windows,
+/// reported there; elsewhere to `window`), both devices asynchronous.
+pub fn grabDevice(buf: *[28]u8, major: u8, window: u32, time: u32, device: u16) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.grab_device);
+    w.card32(window);
+    w.card32(time);
+    w.card32(0); // cursor: the window's
+    w.card16(device);
+    w.card8(1); // grab mode Async
+    w.card8(1); // paired device mode Async
+    w.card8(1); // owner events
+    w.skip(1);
+    w.card16(1); // a 4-byte mask
+    w.card32(pointer_mask);
+    return w.finish(7) catch unreachable;
+}
+
+/// XIGrabDevice's reply's status: 0 Success; AlreadyGrabbed,
+/// InvalidTime, NotViewable, Frozen; 255 for a reply too short to say.
+pub fn grabStatus(reply: []const u8) u8 {
+    return if (reply.len < 9) 255 else reply[8];
 }
 
 /// XIUngrabDevice of `device` at `time`: a button press's implicit grab
@@ -500,6 +529,24 @@ pub fn testCrossing(buf: []u8, major: u8, evtype: u16, window: u32, x: f32, y: f
 }
 
 const testing = std.testing;
+
+test "#793: XIGrabDevice: the window, the time, the device, asynchronous with owner events, the pointer's mask; its status" {
+    var buf: [28]u8 = undefined;
+    const r = grabDevice(&buf, 131, 0x400001, 1234, 2);
+    try testing.expectEqual(28, r.len);
+    try testing.expectEqualSlices(u8, &.{ 131, op.grab_device, 7, 0 }, r[0..4]);
+    try testing.expectEqual(0x400001, std.mem.readInt(u32, r[4..8], .little));
+    try testing.expectEqual(1234, std.mem.readInt(u32, r[8..12], .little));
+    try testing.expectEqual(0, std.mem.readInt(u32, r[12..16], .little)); // no cursor of its own
+    try testing.expectEqual(2, std.mem.readInt(u16, r[16..18], .little));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1 }, r[18..21]); // async, async, owner events
+    try testing.expectEqual(1, std.mem.readInt(u16, r[22..24], .little));
+    try testing.expectEqual(pointer_mask, std.mem.readInt(u32, r[24..28], .little));
+    var reply: [32]u8 = @splat(0);
+    reply[8] = 1;
+    try testing.expectEqual(1, grabStatus(&reply));
+    try testing.expectEqual(255, grabStatus(reply[0..8]));
+}
 
 test "x11: XI2 requests: version 2.2, masters' pointer events on the window, the hierarchy on the root" {
     var b8: [8]u8 = undefined;

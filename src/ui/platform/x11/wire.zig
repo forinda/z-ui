@@ -149,6 +149,10 @@ pub const Screen = struct {
     height: u16,
     root_visual: u32,
     root_depth: u8,
+    /// #793: a depth-32 TrueColor visual with alpha (0xff0000/0xff00/0xff,
+    /// 32 bits a pixel): what translucent windows (popups' shadows) are
+    /// made with; null when the screen has none.
+    argb_visual: ?u32 = null,
 };
 
 /// What a successful setup reply says that zui uses.
@@ -221,6 +225,7 @@ pub fn parseSetup(bytes: []const u8, screen: u32) Error!SetupReply {
     }
     var chosen: ?Screen = null;
     var visual_ok = false;
+    var argb: ?u32 = null;
     for (0..screens) |i| {
         const root = try r.card32();
         try r.skip(4 + 4 + 4 + 4); // colormap, white, black, input masks
@@ -246,26 +251,28 @@ pub fn parseSetup(bytes: []const u8, screen: u32) Error!SetupReply {
                 const green = try r.card32();
                 const blue = try r.card32();
                 try r.skip(4);
-                if (ours and id == visual and d == depth) {
-                    visual_ok = class == 4 and red == 0xff0000 and green == 0xff00 and blue == 0xff;
-                }
+                const rgb = class == 4 and red == 0xff0000 and green == 0xff00 and blue == 0xff;
+                if (ours and id == visual and d == depth) visual_ok = rgb;
+                if (ours and d == 32 and rgb and argb == null) argb = id;
             }
         }
     }
     if (r.at != bytes.len) return error.Malformed;
     const s = chosen orelse return error.Malformed;
-    // ponytail: the root visual only, TrueColor 8-8-8 in 32-bit pixels:
-    // no ARGB visual (translucent windows), 16-bit or paletted displays.
+    // ponytail: the root visual TrueColor 8-8-8 in 32-bit pixels (and an
+    // ARGB one for popups, #793): no 16-bit or paletted displays.
     const native_lsb = builtin.cpu.arch.endian() == .little;
     if (!visual_ok or (s.root_depth != 24 and s.root_depth != 32) or bpp_of[s.root_depth] != 32 or
         (image_byte_order == 0) != native_lsb) return error.Unsupported;
+    var screen_ = s;
+    if (bpp_of[32] == 32) screen_.argb_visual = argb;
     return .{ .ok = .{
         .resource_id_base = base,
         .resource_id_mask = mask,
         .maximum_request_length = max_request,
         .min_keycode = min_keycode,
         .max_keycode = max_keycode,
-        .screen = s,
+        .screen = screen_,
     } };
 }
 
@@ -443,6 +450,10 @@ pub const TestSetup = struct {
     max_request: u16 = 65535,
     base: u32 = 0x0400000,
     mask: u32 = 0x01fffff,
+    /// #793: a depth-32 TrueColor visual `0x60 + i` too (its pixmap
+    /// format 32 bits a pixel, or `argb_bpp`).
+    argb: bool = false,
+    argb_bpp: u8 = 32,
 };
 
 /// A successful setup reply (test-only, also the fake server's): one
@@ -463,7 +474,7 @@ pub fn testSetup(buf: []u8, o: TestSetup) []const u8 {
     w.card16(@intCast(o.vendor.len));
     w.card16(o.max_request);
     w.card8(o.screens);
-    w.card8(2); // formats
+    w.card8(if (o.argb) 3 else 2); // formats
     w.card8(@intFromBool(o.image_msb));
     w.card8(0);
     w.card8(32);
@@ -472,7 +483,8 @@ pub fn testSetup(buf: []u8, o: TestSetup) []const u8 {
     w.card8(255);
     w.skip(4);
     w.bytes(o.vendor);
-    for ([_][2]u8{ .{ 1, 1 }, .{ o.depth, o.bpp } }) |f| {
+    for ([_][2]u8{ .{ 1, 1 }, .{ o.depth, o.bpp }, .{ 32, o.argb_bpp } }, 0..) |f, i| {
+        if (i == 2 and !o.argb) break;
         w.card8(f[0]);
         w.card8(f[1]);
         w.card8(32);
@@ -495,7 +507,7 @@ pub fn testSetup(buf: []u8, o: TestSetup) []const u8 {
         w.card8(0);
         w.card8(0);
         w.card8(o.depth);
-        w.card8(1); // depths
+        w.card8(if (o.argb) 2 else 1); // depths
         w.card8(o.depth);
         w.skip(1);
         w.card16(2); // visuals
@@ -506,6 +518,20 @@ pub fn testSetup(buf: []u8, o: TestSetup) []const u8 {
             w.card8(8);
             w.card16(256);
             w.card32(o.red);
+            w.card32(0xff00);
+            w.card32(0xff);
+            w.skip(4);
+        }
+        if (o.argb) {
+            w.card8(32);
+            w.skip(1);
+            w.card16(1);
+            w.skip(4);
+            w.card32(0x60 + k);
+            w.card8(4); // TrueColor
+            w.card8(8);
+            w.card16(256);
+            w.card32(0xff0000);
             w.card32(0xff00);
             w.card32(0xff);
             w.skip(4);
@@ -581,6 +607,24 @@ test "x11: visuals zui can't draw in are Unsupported" {
     try testing.expectError(error.Unsupported, parseSetup(testSetup(&buf, .{ .red = 0xff }), 0)); // BGR
     try testing.expectError(error.Unsupported, parseSetup(testSetup(&buf, .{ .image_msb = true }), 0));
     _ = (try parseSetup(testSetup(&buf, .{ .depth = 32 }), 0)).ok;
+}
+
+test "#793: the screen's ARGB visual: depth 32 TrueColor 8-8-8 in 32-bit pixels, else none" {
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqual(null, (try parseSetup(testSetup(&buf, .{}), 0)).ok.screen.argb_visual);
+    const two = testSetup(&buf, .{ .screens = 2, .argb = true });
+    try testing.expectEqual(0x60, (try parseSetup(two, 0)).ok.screen.argb_visual.?);
+    try testing.expectEqual(0x61, (try parseSetup(two, 1)).ok.screen.argb_visual.?);
+    // At 24 bits a pixel, it isn't one zui draws in.
+    try testing.expectEqual(null, (try parseSetup(testSetup(&buf, .{ .argb = true, .argb_bpp = 24 }), 0)).ok.screen.argb_visual);
+    // Every prefix of it still Malformed, never a panic.
+    const good = testSetup(&buf, .{ .argb = true });
+    var cut: [1024]u8 = undefined;
+    for (8..good.len) |n| {
+        @memcpy(cut[0..n], good[0..n]);
+        std.mem.writeInt(u16, cut[6..8], @intCast((n - 8) / 4), .little);
+        try testing.expectError(error.Malformed, parseSetup(cut[0 .. 8 + (n - 8) / 4 * 4], 0));
+    }
 }
 
 test "x11: a refused setup gives the server's reason" {

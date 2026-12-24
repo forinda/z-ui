@@ -20,6 +20,10 @@
 //! kept (ChangeProperty Replace and Append, DeleteProperty), GetProperty
 //! with an offset and delete; windows gone (`goneWindow`) answering
 //! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`.
+//! #793: a compositing manager or none (_NET_WM_CM_S0's owner),
+//! TranslateCoordinates as told (`origin`, `origin_reply`), the grabs
+//! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
+//! `grab_status`, each CRTC's place (`crtc_rects`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -129,6 +133,18 @@ pub const Options = struct {
     /// The test's owner (`setOwner`) answers ConvertSelection itself:
     /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
     offer: ?[]const u8 = null,
+    /// #793: a compositing manager owns _NET_WM_CM_S0.
+    compositor: bool = false,
+    /// TranslateCoordinates' answer: the window's place on the root, or
+    /// an error, another screen, none.
+    origin: [2]i16 = .{ 100, 50 },
+    origin_reply: enum { ok, err, other_screen, silent } = .ok,
+    /// XIGrabDevice's, GrabPointer's and GrabKeyboard's status (0
+    /// Success, 1 AlreadyGrabbed...).
+    grab_status: u8 = 0,
+    /// Each CRTC's place on the root (x, y, width, height), in
+    /// `crtcs`' order; past them 1920 × 1080 at 0, 0.
+    crtc_rects: []const [4]i32 = &.{},
 };
 
 /// A property the test set on a window (`setProperty`), or the client
@@ -676,7 +692,8 @@ pub const Fake = struct {
             },
             22 => f.own(std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[4..8], .little)), // SetSelectionOwner
             23 => { // GetSelectionOwner
-                const owner = if (f.opts.steal_selection) 0x999 else f.ownerOf(std.mem.readInt(u32, req[4..8], .little));
+                const sel = std.mem.readInt(u32, req[4..8], .little);
+                const owner = if (f.isAtom(sel, "_NET_WM_CM_S0")) @as(u32, if (f.opts.compositor) 0x777 else 0) else if (f.opts.steal_selection) 0x999 else f.ownerOf(sel);
                 std.mem.writeInt(u32, out[8..12], owner, .little);
                 f.write(&out);
             },
@@ -702,6 +719,20 @@ pub const Fake = struct {
                     } else return f.write(&selectionNotify(time, requestor, sel, target, 0, true));
                     f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 }
+            },
+            40 => switch (f.opts.origin_reply) { // TranslateCoordinates
+                .ok, .other_screen => {
+                    out[1] = @intFromBool(f.opts.origin_reply == .ok);
+                    std.mem.writeInt(i16, out[12..14], f.opts.origin[0], .little);
+                    std.mem.writeInt(i16, out[14..16], f.opts.origin[1], .little);
+                    f.write(&out);
+                },
+                .err => f.badWindow(seq16, 40, std.mem.readInt(u32, req[4..8], .little)),
+                .silent => {},
+            },
+            26, 31 => { // GrabPointer, GrabKeyboard
+                out[1] = f.opts.grab_status;
+                f.write(&out);
             },
             53 => if (f.opts.pixmap_fails and req[1] == 32) { // CreatePixmap
                 var e: [32]u8 = @splat(0);
@@ -774,6 +805,10 @@ pub const Fake = struct {
                     var b: [1024]u8 = undefined;
                     f.write(xinput.testDevices(&b, seq16));
                 },
+                xinput.op.grab_device => {
+                    out[8] = f.opts.grab_status;
+                    f.write(&out);
+                },
                 else => {},
             },
             render_major => switch (req[1]) {
@@ -811,11 +846,13 @@ pub const Fake = struct {
                     if (f.opts.crtc_fails) return f.extError(seq16, randr_major, randr.op.get_crtc_info);
                     const crtc = std.mem.readInt(u32, req[4..8], .little);
                     var mode: u32 = 0;
-                    for (f.opts.crtcs, 0..) |c, i| if (c == crtc and i < f.opts.crtc_modes.len) {
-                        mode = f.opts.crtc_modes[i];
+                    var rect: [4]i32 = .{ 0, 0, 1920, 1080 };
+                    for (f.opts.crtcs, 0..) |c, i| if (c == crtc) {
+                        if (i < f.opts.crtc_modes.len) mode = f.opts.crtc_modes[i];
+                        if (i < f.opts.crtc_rects.len) rect = f.opts.crtc_rects[i];
                     };
                     var b: [32]u8 = undefined;
-                    f.write(randr.testCrtc(&b, seq16, mode));
+                    f.write(randr.testCrtcAt(&b, seq16, mode, rect));
                 },
                 else => {},
             },

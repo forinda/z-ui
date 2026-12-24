@@ -137,6 +137,19 @@ pub fn crtcMode(reply: []const u8) ?u32 {
     return std.mem.readInt(u32, reply[20..24], .little);
 }
 
+/// #793: where GetCrtcInfo's reply says the CRTC is on the root
+/// (x, y, width, height: a monitor, where popups are kept); null when
+/// the reply is short, its status isn't Success, or it shows nothing
+/// (no mode, or a side of 0).
+pub fn crtcRect(reply: []const u8) ?[4]i32 {
+    if (reply.len < 32 or reply[1] != 0) return null;
+    if (std.mem.readInt(u32, reply[20..24], .little) == 0) return null;
+    const w = std.mem.readInt(u16, reply[16..18], .little);
+    const h = std.mem.readInt(u16, reply[18..20], .little);
+    if (w == 0 or h == 0) return null;
+    return .{ std.mem.readInt(i16, reply[12..14], .little), std.mem.readInt(i16, reply[14..16], .little), w, h };
+}
+
 /// ModeInfo's flags zui reads.
 pub const interlace = 0x10;
 pub const double_scan = 0x20;
@@ -221,11 +234,32 @@ pub fn testResources(buf: []u8, seq: u16, crtcs: []const u32, modes: []const [5]
 
 /// A GetCrtcInfo reply showing `mode` (test-only).
 pub fn testCrtc(buf: *[32]u8, seq: u16, mode: u32) []const u8 {
+    return testCrtcAt(buf, seq, mode, .{ 0, 0, 1920, 1080 });
+}
+
+/// `testCrtc` at `rect` on the root (x, y, width, height).
+pub fn testCrtcAt(buf: *[32]u8, seq: u16, mode: u32, rect: [4]i32) []const u8 {
     @memset(buf, 0);
     buf[0] = 1;
     std.mem.writeInt(u16, buf[2..4], seq, .little);
+    std.mem.writeInt(i16, buf[12..14], @intCast(rect[0]), .little);
+    std.mem.writeInt(i16, buf[14..16], @intCast(rect[1]), .little);
+    std.mem.writeInt(u16, buf[16..18], @intCast(rect[2]), .little);
+    std.mem.writeInt(u16, buf[18..20], @intCast(rect[3]), .little);
     std.mem.writeInt(u32, buf[20..24], mode, .little);
     return buf;
+}
+
+test "#793: a CRTC's place on the root: x and y signed, sides; off, short or failed none" {
+    var c: [32]u8 = undefined;
+    try testing.expectEqual([4]i32{ -1280, 40, 1280, 1024 }, crtcRect(testCrtcAt(&c, 1, 0x50, .{ -1280, 40, 1280, 1024 })).?);
+    try testing.expectEqual([4]i32{ 1920, 0, 2560, 1440 }, crtcRect(testCrtcAt(&c, 1, 0x51, .{ 1920, 0, 2560, 1440 })).?);
+    try testing.expectEqual(null, crtcRect(testCrtcAt(&c, 1, 0, .{ 0, 0, 1920, 1080 }))); // off
+    try testing.expectEqual(null, crtcRect(testCrtcAt(&c, 1, 0x50, .{ 0, 0, 0, 1080 })));
+    try testing.expectEqual(null, crtcRect(c[0..31]));
+    _ = testCrtcAt(&c, 1, 0x50, .{ 0, 0, 1920, 1080 });
+    c[1] = 1;
+    try testing.expectEqual(null, crtcRect(&c));
 }
 
 test "x11: RandR requests: version 1.3, screen and CRTC changes on the root, resources and CRTCs" {

@@ -37,6 +37,7 @@ pub const predefined = struct {
     pub const wm_class = 67;
     pub const resource_manager = 23;
     pub const window = 33;
+    pub const wm_transient_for = 68;
 };
 
 /// The interned atoms, by their field names; `names` holds their X names.
@@ -77,6 +78,11 @@ pub const Atoms = struct {
     // After an INCR read cut short, the next goes into these.
     zui_clipboard_2: u32,
     zui_primary_2: u32,
+    // #793: popups: the compositing manager's selection (screen 0's),
+    // a menu's and a tooltip's window types.
+    net_wm_cm_s0: u32,
+    net_wm_window_type_popup_menu: u32,
+    net_wm_window_type_tooltip: u32,
 };
 
 /// Each field's atom name.
@@ -133,6 +139,8 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "motif_wm_hints", "_MOTIF_WM_HINTS" },
         .{ "gtk_show_window_menu", "_GTK_SHOW_WINDOW_MENU" },
         .{ "net_active_window", "_NET_ACTIVE_WINDOW" },
+        .{ "net_wm_cm_s0", "_NET_WM_CM_S0" },
+        .{ "net_wm_window_type_popup_menu", "_NET_WM_WINDOW_TYPE_POPUP_MENU" },
     };
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
 }
