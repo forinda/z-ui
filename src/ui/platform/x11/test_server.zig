@@ -193,6 +193,9 @@ pub const Options = struct {
     /// #939: TranslateCoordinates' answer for these windows (XID, x, y),
     /// before `origin`.
     window_origins: []const [3]i32 = &.{},
+    /// #930: XISelectEvents of anything past the pointer's events
+    /// (touches, gestures) answered with BadValue.
+    xi_select_refused: bool = false,
     /// #936: XIQueryDevice lists no master pointer (the virtual core
     /// pointer listed as a slave).
     no_master_pointer: bool = false,
@@ -1018,8 +1021,8 @@ pub const Fake = struct {
                 },
                 xinput.op.query_device => {
                     if (f.opts.unanswered) return;
-                    var b: [1024]u8 = undefined;
-                    const devs = xinput.testDevices(&b, seq16);
+                    var b: [2048]u8 = undefined;
+                    const devs = xinput.testDevices(&b, seq16, .{ .pressure = f.internLocked("Abs Pressure"), .tilt_x = f.internLocked("Abs Tilt X"), .tilt_y = f.internLocked("Abs Tilt Y") });
                     // The first device's use: a slave pointer.
                     if (f.opts.no_master_pointer) std.mem.writeInt(u16, b[34..36], 3, .little);
                     f.write(devs);
@@ -1027,6 +1030,24 @@ pub const Fake = struct {
                 xinput.op.grab_device => {
                     out[8] = f.grabStatus();
                     f.write(&out);
+                },
+                // #930: a mask past the pointer's (touches, gestures)
+                // refused, as a server that won't take them.
+                xinput.op.select_events => if (f.opts.xi_select_refused and req.len >= 16) {
+                    const units = std.mem.readInt(u16, req[14..16], .little);
+                    const mask = req[16..@min(req.len, 16 + @as(usize, units) * 4)];
+                    var past = false;
+                    for (mask, 0..) |m, i| if (i >= 3 or (i == 2 and m & 0xfc != 0)) {
+                        if (m != 0) past = true;
+                    };
+                    if (past) {
+                        var e: [32]u8 = @splat(0);
+                        e[1] = 2; // BadValue
+                        std.mem.writeInt(u16, e[2..4], seq16, .little);
+                        std.mem.writeInt(u16, e[8..10], xinput.op.select_events, .little);
+                        e[10] = xi_major;
+                        f.write(&e);
+                    }
                 },
                 else => {},
             },

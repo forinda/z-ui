@@ -17,7 +17,9 @@
 //! ATOM_PAIR (§ 2.6.2); #936: _NET_WM_WINDOW_TYPE_DROPDOWN_MENU and
 //! _COMBO; #931: _NET_STARTUP_ID, _NET_STARTUP_INFO(_BEGIN)
 //! (https://specifications.freedesktop.org/startup-notification-spec/latest/)
-//! and _NET_WM_USER_TIME. The predefined atoms
+//! and _NET_WM_USER_TIME; #930: the input drivers' valuator labels
+//! ("Abs Pressure", "Abs Tilt X", "Abs Tilt Y", xserver's
+//! xserver-properties.h). The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -118,6 +120,18 @@ pub const Atoms = struct {
     net_startup_info: u32,
     net_startup_info_begin: u32,
     net_wm_user_time: u32,
+    // #930: the labels of a pen's valuators (the X server's XI_PROP
+    // names, as the input drivers label them): `label_names`.
+    abs_pressure: u32,
+    abs_tilt_x: u32,
+    abs_tilt_y: u32,
+};
+
+/// Atoms whose names aren't their fields' in capitals.
+const label_names = .{
+    .{ "abs_pressure", "Abs Pressure" },
+    .{ "abs_tilt_x", "Abs Tilt X" },
+    .{ "abs_tilt_y", "Abs Tilt Y" },
 };
 
 /// Each field's atom name.
@@ -134,6 +148,9 @@ pub const names = blk: {
         const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_") or
             (std.mem.startsWith(u8, f, "xim_") and !std.mem.eql(u8, f, "xim_servers"));
         o.* = if (private) "_" ++ &n else &n;
+        for (label_names) |l| if (std.mem.eql(u8, f, l[0])) {
+            o.* = l[1];
+        };
     }
     break :blk out;
 };
@@ -188,6 +205,8 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "zui_xim_3", "ZUI_XIM_3" },
         .{ "net_startup_info_begin", "_NET_STARTUP_INFO_BEGIN" },
         .{ "net_wm_user_time", "_NET_WM_USER_TIME" },
+        .{ "abs_pressure", "Abs Pressure" },
+        .{ "abs_tilt_y", "Abs Tilt Y" },
     };
     @setEvalBranchQuota(10_000);
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);

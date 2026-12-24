@@ -35,7 +35,12 @@
 //! are dropped) at GetControls' delay and rate; focus from FocusIn and
 //! FocusOut (`activated`). The pointer through XInput 2 (`xinput.zig`):
 //! buttons, motion, crossings and smooth scrolling of the master
-//! pointer; without XI2, core pointer events. Cursors from the Xcursor
+//! pointer; without XI2, core pointer events. #930: a touchscreen's
+//! touches (XI 2.2) as `touch` events, its emulated pointer passed over;
+//! tablet tools (a valuator labelled "Abs Pressure") as `pen` events;
+//! touchpad pinches and swipes (XI 2.4) as `gesture` events; each
+//! selected only at the version the server agreed, the pointer's alone
+//! once it refuses them. Cursors from the Xcursor
 //! theme through RENDER (`cursor.zig`). The keymap, the controls and the
 //! device list are asked again when the server says they changed
 //! (MapNotify, NewKeyboardNotify, ControlsNotify, HierarchyChanged),
@@ -129,7 +134,13 @@
 //! and errors are logged once per code (at warn), never a panic.
 //!
 //! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! touch, pens and gestures (#930); D-Bus input methods (#937); TCP displays (#928).
+//! D-Bus input methods (#937); TCP displays (#928). Of #930's: no
+//! TouchOwnership (touches heard once the server gives them to us), a
+//! touchpad's own touches left to its pointer, at most `max_touches`
+//! fingers; an eraser told by its name, every other tool a pen, no pen
+//! distance, rotation or slider (X labels none the drivers agree on);
+//! gestures' deltas accelerated, no hold gestures; a menu's grab takes
+//! the pointer's events only (touches emulated as clicks meanwhile).
 //! Of #931's: the "remove:" is about our own window, not a throwaway one;
 //! one `activate`'s remove owed at a time (a newer replaces it); only
 //! the first window carries _NET_STARTUP_ID; no "change:" or "new:"
@@ -291,6 +302,21 @@ map_retries: u8 = 0,
 /// XI2's devices (their scroll valuators) and smooth scrolling.
 devices: xinput.Devices = .{},
 scroller: xinput.Scroller = .{},
+/// #930: the XI2 minor version the server agreed (touches from 2,
+/// gestures from 4), what `selectWindow` asks for; 0 once the server
+/// refused those (`handleError`).
+xi_minor: u16 = 0,
+/// #930 (the first's): the fingers down on a touchscreen, each with the
+/// window it touched and where it last was there; the touchpad gesture
+/// going on, the window it began on.
+touches: [max_touches]?Finger = @splat(null),
+gesture_on: ?*Window = null,
+gesture_kind: Event.Gesture.Kind = .swipe,
+gesture_fingers: u32 = 0,
+gesture_scale: f32 = 1,
+/// #930: the tablet tool near the window (its slave device), as it
+/// last said.
+pen: ?PenNear = null,
 /// The pointer's last position pushed (a motion that only scrolls
 /// pushes none).
 pointer_at: ?Event.Point = null,
@@ -564,6 +590,11 @@ pub const max_states = 64;
 const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, output, origin, grab_pointer, grab_keyboard, place, pointer };
 /// A button press held (pixels in the window and on the root).
 const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
+/// #930: the most fingers followed at once (more are dropped, as
+/// Wayland's `max_touches`).
+pub const max_touches = 10;
+const Finger = struct { id: u32, source: u16, on: *Window, x: f32, y: f32 };
+const PenNear = struct { source: u16, tool: Event.Pen.Tool, down: bool = false, x: f32 = 0, y: f32 = 0, values: xinput.PenValues = .{} };
 const Pending = struct { seq: u64, ask: Ask };
 const max_pending = @typeInfo(Ask).@"enum".field_names.len;
 const max_dropped = 2 * max_pending;
@@ -866,6 +897,7 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
         .wm = w.wm,
         .xkb_ext = w.xkb_ext,
         .xi = w.xi,
+        .xi_minor = w.xi_minor,
         .randr_ext = w.randr_ext,
         .supported_len = w.supported_len,
         .moveresize = w.moveresize,
@@ -885,8 +917,8 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
     errdefer c.ids = ids;
     try o.createWindow(title);
     if (w.xi) |x| {
-        var b: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b, x.major, o.window), &.{});
+        var b: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, o.window, o.xi_minor), &.{});
     }
     o.pushSize();
     w.others.appendAssumeCapacity(o);
@@ -1097,6 +1129,7 @@ fn versions(w: *Window, exts: [5]?Connection.Extension, deadline: i64) Error!voi
             } else log.info("the X server's XKEYBOARD won't speak 1.0: keys come without names or text", .{}),
             1 => if (xinput.versionOf(r)) |v| if (v[0] >= 2) {
                 w.xi = e;
+                w.xi_minor = if (v[0] == 2) v[1] else 0;
             } else log.info("the X server's XInput is {d}.{d}, before XI2: core pointer events", .{ v[0], v[1] }),
             2 => w.render = cursor_.Render.ofVersion(e, r),
             4 => if (r.len >= 16 and std.mem.readInt(u32, r[8..12], .little) >= 1 and e.first_event >= 64 and e.first_event <= 127) {
@@ -1122,8 +1155,8 @@ fn selectInput(w: *Window) Error!void {
         try w.ask(.map);
     }
     if (w.xi) |x| {
-        var b: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b, x.major, w.window), &.{});
+        var b: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b, x.major, w.window, w.xi_minor), &.{});
         _ = try c.send(xinput.selectRoot(&b, x.major, w.root), &.{});
         try w.ask(.devices);
     }
@@ -1247,11 +1280,16 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             } else log.warn("the X server's keymap didn't read ({t}): {s}", .{ e, if (w.keys.keymap == null) "keys come without names or text" else "keeping the last one" });
         },
         .devices => {
-            w.devices = xinput.parseDevices(b) catch blk: {
-                log.info("the X server's input devices didn't read: no smooth scrolling", .{});
+            w.devices = xinput.parseDevices(b, .{ .pressure = w.atoms.abs_pressure, .tilt_x = w.atoms.abs_tilt_x, .tilt_y = w.atoms.abs_tilt_y }) catch blk: {
+                log.info("the X server's input devices didn't read: no smooth scrolling, touches or pens", .{});
                 break :blk .{};
             };
             w.scroller.reset();
+            // #930: a touchscreen gone: its fingers cancelled.
+            for (&w.touches) |*slot| if (slot.*) |t| if (w.devices.find(t.source) == null) {
+                t.on.push(.{ .touch = .{ .id = @bitCast(t.id), .phase = .cancel, .x = t.x, .y = t.y } });
+                slot.* = null;
+            };
             // #936: a menu's pointer grab before any XI2 event named
             // the master pointer: the first one listed.
             if (w.pointer_device == null) {
@@ -1664,6 +1702,11 @@ fn teardown(w: *Window) void {
     for (w.popups[0..w.popups_len]) |pp| w.gpa.free(pp.pixels);
     w.popups_len = 0;
     if (top.grabber == w) top.grabber = null;
+    // #930: its fingers and gesture forgotten.
+    for (&top.touches) |*slot| if (slot.*) |t| if (t.on == w) {
+        slot.* = null;
+    };
+    if (top.gesture_on == w) top.gesture_on = null;
     w.freePopupResources() catch {};
     if (!w.gone) w.destroy() catch {};
     if (top.focus_on == w) w.loseFocus();
@@ -2926,6 +2969,8 @@ const notify_inferior = 2;
 const notify_pointer = 5;
 /// The X error for a window that isn't there.
 const bad_window = 3;
+const bad_value = 2;
+const bad_access = 10;
 /// A crossing or focus change's mode: not of a grab, and a focus change
 /// while the keyboard is grabbed.
 const notify_normal = 0;
@@ -3027,18 +3072,25 @@ fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../k
     switch (xinput.press(detail)) {
         .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
         .button => |which| {
-            if (pressed) {
-                w.firstWindow().input_time = at.time;
-                w.user_time = at.time;
-                w.user_time_owed = true;
-                w.press = at;
-                w.ungrab_enter = false;
-            } else if (w.press) |held| if (held.button == detail) {
-                w.press = null;
-            };
+            w.notePress(at, pressed);
             w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = at.x, .y = at.y, .time = at.time, .mods = mods } });
         },
     }
+}
+
+/// A button (or a pen's tip, #930) pressed or released: the latest
+/// input's time, the window's user time, the press held for a move or
+/// the window menu.
+fn notePress(w: *Window, at: Press, pressed: bool) void {
+    if (pressed) {
+        w.firstWindow().input_time = at.time;
+        w.user_time = at.time;
+        w.user_time_owed = true;
+        w.press = at;
+        w.ungrab_enter = false;
+    } else if (w.press) |held| if (held.button == at.button) {
+        w.press = null;
+    };
 }
 
 fn motion(w: *Window, x: f32, y: f32) void {
@@ -3057,15 +3109,152 @@ fn takeUngrabEnter(w: *Window, ungrab_enter: bool) bool {
 
 fn enter(w: *Window, x: f32, y: f32) void {
     w.outside = false;
+    w.pen = null;
     w.firstWindow().scroller.reset();
     w.pointer_at = .{ .x = x, .y = y };
     w.push(.{ .pointer_enter = .{ .x = x, .y = y } });
 }
 
+/// The pointer left; a pen near (#930) leaves (`Ui` follows it with the
+/// pointer's leave).
 fn leave(w: *Window) void {
     w.outside = true;
     w.pointer_at = null;
-    w.push(.pointer_leave);
+    if (w.pen) |pn| {
+        w.pen = null;
+        w.push(.{ .pen = .{ .tool = pn.tool, .phase = .leave, .x = pn.x, .y = pn.y, .pressure = pn.values.pressure, .tilt_x = pn.values.tilt_x, .tilt_y = pn.values.tilt_y } });
+    } else w.push(.pointer_leave);
+}
+
+/// #930: a tablet tool's button or motion `d` (in the window's pixels)
+/// as `pen` events (`Ui` follows each with the pointer event it means):
+/// the first from a tool since the pointer came in, or after another
+/// tool, enters (another tool there leaves first); its tip (button 1)
+/// is `down`/`up`, its stylus buttons (3, 2) BTN_STYLUS and
+/// BTN_STYLUS2; others nothing.
+fn penEvent(w: *Window, d: *const xinput.Pointer, pen: *const xinput.Pen, mods: @import("../key.zig").Mods) void {
+    const near = if (w.pen) |pn| pn.source == d.sourceid else false;
+    if (!near) {
+        if (w.pen != null) w.leave();
+        w.outside = false;
+        w.pen = .{ .source = d.sourceid, .tool = if (pen.eraser) .eraser else .pen };
+    }
+    const pn = &w.pen.?;
+    pn.values = xinput.penValues(pen, d, pn.values);
+    pn.x = d.x;
+    pn.y = d.y;
+    w.pointer_at = .{ .x = d.x, .y = d.y };
+    var step: Event.Pen = .{ .tool = pn.tool, .phase = .motion, .x = d.x, .y = d.y, .pressure = pn.values.pressure, .tilt_x = pn.values.tilt_x, .tilt_y = pn.values.tilt_y, .down = pn.down, .time = d.time, .mods = mods };
+    if (!near) {
+        step.phase = .enter;
+        w.push(.{ .pen = step });
+    }
+    if (d.evtype == xinput.ev.motion) {
+        if (near) w.push(.{ .pen = step });
+        return;
+    }
+    const pressed = d.evtype == xinput.ev.button_press;
+    switch (d.detail) {
+        1 => {
+            w.notePress(.{ .x = d.x, .y = d.y, .root_x = d.root_x, .root_y = d.root_y, .button = 1, .time = d.time, .device = d.deviceid }, pressed);
+            pn.down = pressed;
+            step.down = pressed;
+            step.phase = if (pressed) .down else .up;
+        },
+        2, 3 => {
+            step.phase = .button;
+            step.button = if (d.detail == 3) 0x14b else 0x14c;
+            step.pressed = pressed;
+        },
+        else => return,
+    }
+    w.push(.{ .pen = step });
+}
+
+/// #930: every finger down cancelled (a menu grabs), and the gesture
+/// going on.
+fn cancelTouches(w: *Window) void {
+    for (&w.touches) |*slot| if (slot.*) |t| {
+        t.on.push(.{ .touch = .{ .id = @bitCast(t.id), .phase = .cancel, .x = t.x, .y = t.y } });
+        slot.* = null;
+    };
+    if (w.gesture_on) |to| to.push(.{ .gesture = .{ .kind = w.gesture_kind, .phase = .cancel, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+    w.gesture_on = null;
+}
+
+/// #930: a touch (XI 2.2), the first window's: a finger's begin, update
+/// or end in the window it touched, each finger by its touch id and
+/// source. A touchpad's (dependent touch) passed over: the pointer is
+/// its; while a menu grabs, too (its taps come emulated, as clicks);
+/// past `max_touches` fingers, and updates of fingers not down, too.
+fn touchEvent(w: *Window, b: []const u8) void {
+    var d = xinput.deviceEvent(b) orelse return;
+    if (w.grabber != null) return;
+    if (w.devices.find(d.sourceid)) |dev| if (dev.touch == .dependent) return;
+    const t = w.ownerOf(d.event, true) orelse return;
+    const off = t.inputOffset(d.event) orelse return;
+    d.x += off[0];
+    d.y += off[1];
+    const slot = for (&w.touches) |*sl| {
+        if (sl.*) |f| if (f.id == d.detail and f.source == d.sourceid) break sl;
+    } else null;
+    switch (d.evtype) {
+        xinput.ev.touch_begin => {
+            if (slot != null) return; // a begin twice: the first stands
+            const free = for (&w.touches) |*sl| {
+                if (sl.* == null) break sl;
+            } else return;
+            free.* = .{ .id = d.detail, .source = d.sourceid, .on = t, .x = d.x, .y = d.y };
+            // A tap's time is the latest input's (copies, popups' grabs).
+            w.input_time = d.time;
+            t.user_time = d.time;
+            t.user_time_owed = true;
+            t.push(.{ .touch = .{ .id = @bitCast(d.detail), .phase = .down, .x = d.x, .y = d.y, .time = d.time } });
+        },
+        else => {
+            const sl = slot orelse return;
+            const f = &sl.*.?;
+            if (f.on != t) return;
+            f.x = d.x;
+            f.y = d.y;
+            const up = d.evtype == xinput.ev.touch_end;
+            t.push(.{ .touch = .{ .id = @bitCast(d.detail), .phase = if (up) .up else .motion, .x = d.x, .y = d.y, .time = d.time } });
+            if (up) sl.* = null;
+        },
+    }
+}
+
+/// #930: a pinch or swipe (XI 2.4), the first window's: its begin to
+/// the window it's over, its updates and end there. Begun while a menu
+/// grabs: passed over. A scale that isn't a size keeps the last
+/// (16.16 values are always finite).
+fn gestureEvent(w: *Window, b: []const u8) void {
+    const g = xinput.gestureEvent(b) orelse return;
+    const kind: Event.Gesture.Kind = if (g.pinch()) .pinch else .swipe;
+    const step = g.evtype - @as(u16, if (g.pinch()) xinput.ev.pinch_begin else xinput.ev.swipe_begin);
+    if (step == 0) {
+        if (w.grabber != null) return;
+        const t = w.ownerOf(g.event, true) orelse return;
+        if (w.gesture_on) |to| to.push(.{ .gesture = .{ .kind = w.gesture_kind, .phase = .cancel, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+        w.gesture_on = t;
+        w.gesture_kind = kind;
+        w.gesture_fingers = g.fingers;
+        w.gesture_scale = 1;
+        return t.push(.{ .gesture = .{ .kind = kind, .phase = .begin, .fingers = g.fingers } });
+    }
+    const to = w.gesture_on orelse return;
+    if (kind != w.gesture_kind) return;
+    if (step == 2) {
+        w.gesture_on = null;
+        return to.push(.{ .gesture = .{ .kind = kind, .phase = if (g.flags & xinput.gesture_cancelled != 0) .cancel else .end, .fingers = w.gesture_fingers, .scale = w.gesture_scale } });
+    }
+    var e: Event.Gesture = .{ .kind = kind, .phase = .update, .fingers = w.gesture_fingers, .dx = g.dx, .dy = g.dy };
+    if (kind == .pinch) {
+        if (g.scale > 0) w.gesture_scale = g.scale;
+        e.rotation = g.angle;
+    }
+    e.scale = w.gesture_scale;
+    to.push(.{ .gesture = e });
 }
 
 /// An XI2 event (a GenericEvent of XInputExtension's, from the server):
@@ -3078,6 +3267,10 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
     switch (xinput.evtypeOf(b) orelse return) {
         xinput.ev.button_press, xinput.ev.button_release, xinput.ev.motion => {
             var d = xinput.deviceEvent(b) orelse return;
+            const dev = w.devices.find(d.sourceid);
+            // #930: a touchscreen's emulated pointer: its touches are
+            // heard instead, but while a menu grabs (its taps click).
+            if (d.flags & xinput.pointer_emulated != 0 and w.xi_minor >= 2 and w.grabber == null) if (dev) |dv| if (dv.touch == .direct) return;
             const t = w.ownerOf(d.event, true) orelse return;
             const off = t.inputOffset(d.event) orelse return;
             d.x += off[0];
@@ -3086,6 +3279,13 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             const taken = try t.grabTakes(d.evtype != xinput.ev.motion, d.evtype == xinput.ev.button_press, d.detail);
             if (d.evtype != xinput.ev.motion) try w.retryGrabs(d.time);
             if (taken) return;
+            if (dev) |dv| if (dv.pen) |*pen| return t.penEvent(&d, pen, w.keys.modsOf(d.mods));
+            // Another device after a pen: the pen left, the pointer
+            // comes in where this one is.
+            if (t.pen != null) {
+                t.leave();
+                t.enter(d.x, d.y);
+            }
             if (d.evtype == xinput.ev.motion) {
                 t.motion(d.x, d.y);
                 // A wheel's emulated valuators: its button scrolled
@@ -3124,6 +3324,8 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             if (b[20] == 2) try w.ask(.devices); // XIDeviceChange: its classes changed
         },
         xinput.ev.hierarchy => try w.ask(.devices),
+        xinput.ev.touch_begin, xinput.ev.touch_update, xinput.ev.touch_end => if (w.xi_minor >= 2) w.touchEvent(b),
+        xinput.ev.pinch_begin...xinput.ev.swipe_end => if (w.xi_minor >= 4) w.gestureEvent(b),
         else => {},
     }
 }
@@ -3182,9 +3384,37 @@ fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
         while (all.next()) |x| try x.shmFailed(b, x == mine);
         return;
     };
+    // #930: touches and gestures refused (a server that won't take
+    // them, or one of their selections another client's): the pointer
+    // alone, on every window and popup.
+    if (w.xi) |x| if (b.len >= 11 and b[10] == x.major and std.mem.readInt(u16, b[8..10], .little) == xinput.op.select_events and (b[1] == bad_value or b[1] == bad_access) and w.xi_minor >= 2) {
+        log.info("the X server refused touch and gesture events (error {d}): the pointer alone", .{b[1]});
+        var all = w.everyWindow();
+        while (all.next()) |o| o.xi_minor = 0;
+        all = w.everyWindow();
+        while (all.next()) |o| try o.selectPointer();
+        return;
+    };
     if (w.logged.isSet(b[1])) return;
     w.logged.set(b[1]);
     log.warn("X error {d} for request {d}.{d}", .{ b[1], b[10], std.mem.readInt(u16, b[8..10], .little) });
+}
+
+/// #930: XISelectEvents of the pointer's events alone on the window and
+/// its popups, after the server refused more; sent whatever the out
+/// buffer holds (a few requests past its limit: left unsent, the window
+/// would hear no pointer).
+fn selectPointer(w: *Window) Error!void {
+    const x = w.xi orelse return;
+    if (w.gone or w.window == 0) return;
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = @max(limit, w.conn.queued() + 24 * (1 + w.popups_len));
+    defer w.conn.out_limit = limit;
+    var b: [24]u8 = undefined;
+    _ = try w.conn.send(xinput.selectWindow(&b, x.major, w.window, 0), &.{});
+    for (w.popups[0..w.popups_len]) |*pp| if (pp.xid != 0 and !pp.destroyed) {
+        _ = try w.conn.send(xinput.selectWindow(&b, x.major, pp.xid, 0), &.{});
+    };
 }
 
 /// Every window, a retired first too.
@@ -3406,8 +3636,8 @@ fn openPopup(w: *Window, a: WindowFrame.Popup) Error!void {
     try w.changePropertyOn(xid, p.wm_transient_for, p.window, 32, std.mem.asBytes(&w.window));
     if (top.class_len > 0) try w.changePropertyOn(xid, p.wm_class, p.string, 8, top.class[0..top.class_len]);
     if (w.xi) |x| {
-        var b20: [20]u8 = undefined;
-        _ = try c.send(xinput.selectWindow(&b20, x.major, xid), &.{});
+        var b24: [24]u8 = undefined;
+        _ = try c.send(xinput.selectWindow(&b24, x.major, xid, w.xi_minor), &.{});
     }
     if (w.cursor_xid != 0) try w.cursorOn(xid, w.cursor_xid);
 }
@@ -3514,6 +3744,8 @@ fn grabs(w: *Window) Error!void {
             for (g.popups[0..g.popups_len]) |*pp| if (pp.ask.grab) try g.endPopup(pp);
             if (top.grabber == g) return; // its ungrabs didn't fit yet
         };
+        // #930: the fingers down are the menu's no more.
+        if (top.grabber == null) top.cancelTouches();
         top.grabber = w;
         const keyboard = w.grab_keyboard == .none;
         const pointer = w.grab_pointer == .none and (w.xi == null or top.pointer_device != null);
@@ -4743,7 +4975,7 @@ test "x11: open asks XKB, XI2 and RENDER, the keymap and devices after startup, 
     try testing.expect(w.keys.keymap != null);
     try testing.expect(w.detectable);
     try testing.expectEqual(0x31, w.render.?.format);
-    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(7, w.devices.len);
     try testing.expectEqual(400, w.keys.delay);
     try testing.expectEqual(25, w.keys.rate);
 }
@@ -5058,7 +5290,7 @@ test "x11: a new device hierarchy asks the devices again" {
     try settle(&w);
     try f.waitSeq(w.conn.sent);
     try testing.expectEqual(2, f.count(test_server.xi_major, xinput.op.query_device));
-    try testing.expectEqual(4, w.devices.len);
+    try testing.expectEqual(7, w.devices.len);
 }
 
 /// A core pointer event (test-only).
@@ -10036,4 +10268,344 @@ test "x11: #940 review: retired, the first's connection-wide questions owed for 
     _ = try o.wait(10);
     try f.waitSeq(w.conn.sent);
     try testing.expectEqual(before + 1, f.count(test_server.xkb_major, xkb.op.get_map));
+}
+
+/// #930: XI2 events joined, to come in one read (test-only).
+fn joined(out: []u8, parts: []const []const u8) []const u8 {
+    var n: usize = 0;
+    for (parts) |x| {
+        @memcpy(out[n..][0..x.len], x);
+        n += x.len;
+    }
+    return out[0..n];
+}
+
+/// #930: a touch event of the touchscreen (8) for `w` (test-only).
+fn sendTouch(f: *Fake, w: *Window, evtype: u16, id: u32, x: f32, y: f32, time: u32) !void {
+    try sendXi(f, w, .{ .evtype = evtype, .detail = id, .source = 8, .x = x, .y = y, .time = time });
+}
+
+/// #930: the last XISelectEvents on `window`'s mask's first unit and,
+/// past it, its second (0: none).
+fn xiMaskOn(f: *Fake, window: u32) [2]u32 {
+    var reqs: [1024]test_server.Request = undefined;
+    var mask: [2]u32 = .{ 0, 0 };
+    for (f.requests(&reqs)) |r| if (r.opcode == test_server.xi_major and r.data == xinput.op.select_events and r.card32(4) == window) {
+        mask = .{ r.card32(16), if (r.card16(14) == 2) r.card32(20) else 0 };
+    };
+    return mask;
+}
+
+test "#930: touches at XI 2.2: selected with the pointer's events; down, motion, up where they are, the latest input's time; the touchscreen's emulated pointer in the same read, a touchpad's touches passed over" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual(2, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, w.window));
+    var b: [6][512]u8 = undefined;
+    var all: [4096]u8 = undefined;
+    const win = w.window;
+    try sendWait(f, &w, joined(&all, &.{
+        xinput.testPointer(&b[0], test_server.xi_major, .{ .evtype = xinput.ev.touch_begin, .detail = 1, .source = 8, .window = win, .x = 10, .y = 20.5, .time = 5 }),
+        // What the server makes of it for clients without touches.
+        xinput.testPointer(&b[1], test_server.xi_major, .{ .evtype = xinput.ev.motion, .source = 8, .window = win, .x = 10, .y = 20.5, .flags = xinput.pointer_emulated }),
+        xinput.testPointer(&b[2], test_server.xi_major, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 8, .window = win, .x = 10, .y = 20.5, .flags = xinput.pointer_emulated }),
+        xinput.testPointer(&b[3], test_server.xi_major, .{ .evtype = xinput.ev.touch_update, .detail = 1, .source = 8, .window = win, .x = 12, .y = 22, .time = 6 }),
+        // A touchpad's fingers: its pointer's.
+        xinput.testPointer(&b[4], test_server.xi_major, .{ .evtype = xinput.ev.touch_begin, .detail = 2, .source = 7, .window = win, .x = 1, .y = 1, .time = 6 }),
+        xinput.testPointer(&b[5], test_server.xi_major, .{ .evtype = xinput.ev.touch_end, .detail = 1, .source = 8, .window = win, .x = 13, .y = 23, .time = 7 }),
+    }));
+    // A touch id past i32's: as the server numbers it.
+    try sendTouch(f, &w, xinput.ev.touch_begin, 0xffffffff, 3, 4, 8);
+    try sendTouch(f, &w, xinput.ev.touch_end, 0xffffffff, 3, 4, 9);
+    var evs: [16]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 1, .phase = .down, .x = 10, .y = 20.5, .time = 5 } },
+        .{ .touch = .{ .id = 1, .phase = .motion, .x = 12, .y = 22, .time = 6 } },
+        .{ .touch = .{ .id = 1, .phase = .up, .x = 13, .y = 23, .time = 7 } },
+        .{ .touch = .{ .id = -1, .phase = .down, .x = 3, .y = 4, .time = 8 } },
+        .{ .touch = .{ .id = -1, .phase = .up, .x = 3, .y = 4, .time = 9 } },
+    }, got);
+    try testing.expectEqual(8, w.input_time);
+    try testing.expect(w.user_time_owed or w.user_time == 8);
+    // A mouse's emulated buttons (no touch) still click.
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 6, .flags = xinput.pointer_emulated });
+    try testing.expectEqual(1, takeAll(&w, &evs).len);
+}
+
+test "#930: at most max_touches fingers: more dropped with their updates; a finger never down, or down twice, as it was; cut-short touches nothing" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    for (0..max_touches + 1) |i| try sendTouch(f, &w, xinput.ev.touch_begin, @intCast(i), 1, 1, 1);
+    try sendTouch(f, &w, xinput.ev.touch_update, max_touches, 2, 2, 2);
+    try sendTouch(f, &w, xinput.ev.touch_end, max_touches, 2, 2, 2);
+    try sendTouch(f, &w, xinput.ev.touch_update, 99, 2, 2, 2);
+    // A slot free again; a finger still down beginning again: as it was.
+    try sendTouch(f, &w, xinput.ev.touch_end, 9, 1, 1, 3);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 0, 5, 5, 3);
+    var tb: [512]u8 = undefined;
+    const good = xinput.testPointer(&tb, test_server.xi_major, .{ .evtype = xinput.ev.touch_end, .detail = 0, .source = 8, .window = w.window, .x = 4, .y = 4 });
+    for ([_]usize{ 32, 79 }) |n| {
+        var cut: [512]u8 = undefined;
+        @memcpy(cut[0..n], good[0..n]);
+        std.mem.writeInt(u32, cut[4..8], @intCast((n - 32) / 4), .little);
+        try sendWait(f, &w, cut[0 .. 32 + (n - 32) / 4 * 4]);
+    }
+    try sendWait(f, &w, good);
+    var evs: [32]Event = undefined;
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(max_touches + 2, got.len);
+    for (got[0..max_touches], 0..) |e, i| try testing.expectEqual(Event.Touch{ .id = @intCast(i), .phase = .down, .x = 1, .y = 1, .time = 1 }, e.touch);
+    try testing.expectEqual(Event.Touch{ .id = 9, .phase = .up, .x = 1, .y = 1, .time = 3 }, got[max_touches].touch);
+    try testing.expectEqual(Event.Touch{ .id = 0, .phase = .up, .x = 4, .y = 4 }, got[max_touches + 1].touch);
+}
+
+test "#930: a tooltip's and a second window's touches go to the window touched, at their place there; a window closed forgets its fingers" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    const tip = popupXids(f, &xs)[0];
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, tip));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 3, .source = 8, .window = tip, .x = 1, .y = 2 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 3, .source = 8, .window = tip, .x = 1, .y = 2 });
+    var evs: [8]Event = undefined;
+    // On the root: the window at 100, 50, the tooltip at 400, 100.
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 3, .phase = .down, .x = 301, .y = 52 } },
+        .{ .touch = .{ .id = 3, .phase = .up, .x = 301, .y = 52 } },
+    }, takeAll(&w, &evs));
+    const o = try w.openWindow("Two", 30, 20);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual([2]u32{ 0x1c01f2, 0 }, xiMaskOn(f, o.window));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_begin, .detail = 4, .source = 8, .window = o.window, .x = 7, .y = 8 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try testing.expectEqual(Event.Touch{ .id = 4, .phase = .down, .x = 7, .y = 8 }, takeAll(o, &evs)[0].touch);
+    o.close();
+    try sendXi(f, &w, .{ .evtype = xinput.ev.touch_end, .detail = 4, .source = 8, .window = w.window, .x = 7, .y = 8 });
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    for (w.touches) |t| try testing.expectEqual(null, t);
+}
+
+test "#930: a menu's grab cancels the fingers down and the gesture going on; while it grabs, touches dropped and a touchscreen's emulated taps click" {
+    var opts = with_compositor;
+    opts.xi_minor = 4;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 5, 6, 3));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try sendTouch(f, &w, xinput.ev.touch_begin, 1, 5, 6, 1);
+    try sendTouch(f, &w, xinput.ev.touch_update, 1, 7, 8, 2);
+    var gb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.pinch_begin, .window = w.window }));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try testing.expectEqualSlices(Event, &.{
+        .{ .touch = .{ .id = 1, .phase = .cancel, .x = 7, .y = 8 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .cancel, .fingers = 2 } },
+    }, takeAll(&w, &evs));
+    try sendTouch(f, &w, xinput.ev.touch_update, 1, 9, 9, 3);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 2, 9, 9, 3);
+    try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window }));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 8, .x = 9, .y = 9, .flags = xinput.pointer_emulated, .time = 4 });
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(1, got.len);
+    try testing.expect(got[0].pointer_button.pressed);
+}
+
+test "#930: a touchscreen gone (the devices asked again without it) cancels its fingers" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try sendTouch(f, &w, xinput.ev.touch_begin, 5, 1, 2, 1);
+    var evs: [8]Event = undefined;
+    _ = takeAll(&w, &evs);
+    var b: [2048]u8 = undefined;
+    const list = xinput.testDevices(&b, 0, .{});
+    try w.take(.devices, list);
+    try testing.expectEqual(0, takeAll(&w, &evs).len); // still there
+    std.mem.writeInt(u16, b[8..10], 4, .little); // the touchscreen and pens not listed
+    try w.take(.devices, list);
+    try testing.expectEqualSlices(Event, &.{.{ .touch = .{ .id = 5, .phase = .cancel, .x = 1, .y = 2 } }}, takeAll(&w, &evs));
+    try sendTouch(f, &w, xinput.ev.touch_end, 5, 1, 2, 2);
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+}
+
+test "#930: a pen: enters at its first event, moves with pressure and tilt, its tip down and up (the latest input, the press held), stylus buttons; an eraser after it leaves it first; the mouse after: the pen leaves, the pointer comes in; the pointer's leave leaves" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expect(w.devices.find(9).?.pen != null);
+    var cb: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.enter, w.window, 1, 1, 0));
+    var evs: [16]Event = undefined;
+    _ = takeAll(&w, &evs);
+    const vals: []const struct { u16, f64 } = &.{ .{ 2, 65535.0 / 2.0 }, .{ 3, 20 }, .{ 4, -10 } };
+    try sendXi(f, &w, .{ .source = 9, .x = 3, .y = 4, .time = 10, .valuators = vals });
+    try sendXi(f, &w, .{ .source = 9, .x = 5, .y = 6, .time = 11, .valuators = &.{.{ 2, 0 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .source = 9, .x = 5, .y = 6, .time = 12, .mods = 1 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 3, .source = 9, .x = 5, .y = 6, .time = 13 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 3, .source = 9, .x = 5, .y = 6, .time = 14 });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 2, .source = 9, .x = 5, .y = 6, .time = 15 });
+    try testing.expectEqual(12, w.input_time);
+    try testing.expectEqual(1, w.press.?.button);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 1, .source = 9, .x = 5, .y = 6, .time = 16 });
+    try testing.expectEqual(null, w.press);
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 8, .source = 9, .x = 5, .y = 6, .time = 17 });
+    const half: f32 = @floatCast((65535.0 / 2.0) / 65535.0);
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .pen, .phase = .enter, .x = 3, .y = 4, .pressure = half, .tilt_x = 20, .tilt_y = -10, .time = 10 } },
+        .{ .pen = .{ .tool = .pen, .phase = .motion, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .time = 11 } },
+        .{ .pen = .{ .tool = .pen, .phase = .down, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .time = 12, .mods = .{ .shift = true } } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14b, .pressed = true, .time = 13 } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14b, .time = 14 } },
+        .{ .pen = .{ .tool = .pen, .phase = .button, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .down = true, .button = 0x14c, .pressed = true, .time = 15 } },
+        .{ .pen = .{ .tool = .pen, .phase = .up, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10, .time = 16 } },
+    }, takeAll(&w, &evs));
+    // The eraser: the pen leaves first.
+    try sendXi(f, &w, .{ .source = 10, .x = 7, .y = 8, .time = 20 });
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .pen, .phase = .leave, .x = 5, .y = 6, .tilt_x = 20, .tilt_y = -10 } },
+        .{ .pen = .{ .tool = .eraser, .phase = .enter, .x = 7, .y = 8, .time = 20 } },
+    }, takeAll(&w, &evs));
+    // The mouse: the eraser leaves, the pointer comes in where it is.
+    try sendXi(f, &w, .{ .source = 6, .x = 9, .y = 9 });
+    try testing.expectEqualSlices(Event, &.{
+        .{ .pen = .{ .tool = .eraser, .phase = .leave, .x = 7, .y = 8 } },
+        .{ .pointer_enter = .{ .x = 9, .y = 9 } },
+    }, takeAll(&w, &evs));
+    // The pen again, then the pointer leaving the window: a pen leave.
+    try sendXi(f, &w, .{ .source = 9, .x = 2, .y = 2 });
+    try sendWait(f, &w, xinput.testCrossing(&cb, test_server.xi_major, xinput.ev.leave, w.window, 2, 2, 0));
+    const got = takeAll(&w, &evs);
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(.enter, got[0].pen.phase);
+    try testing.expectEqual(.leave, got[1].pen.phase);
+    try testing.expectEqual(null, w.pen);
+}
+
+test "#930: gestures at XI 2.4: selected (a mask of two units); a pinch's begin, updates (a scale that isn't a size keeps the last), end; a swipe cancelled; updates of none, or of the other kind, nothing" {
+    const f = try Fake.start(.{ .shm = false, .xi_minor = 4 });
+    defer f.stop();
+    var w = try openOn(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    try testing.expectEqual([2]u32{ 0xf81c01f2, 1 }, xiMaskOn(f, w.window));
+    var gb: [128]u8 = undefined;
+    const g = struct {
+        fn send(fk: *Fake, win: *Window, buf: []u8, t: xinput.TestGesture) !void {
+            var q = t;
+            q.window = win.window;
+            try sendWait(fk, win, xinput.testGesture(buf, test_server.xi_major, q));
+        }
+    };
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .dx = 1 }); // none begun
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_begin, .fingers = 2, .scale = 1 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .dx = 1.5, .dy = -2, .scale = 1.25, .angle = 3 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .scale = 0, .angle = -1 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_update, .scale = -2 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_update, .dx = 9 }); // the other kind
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.pinch_end, .scale = 1.5 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_begin, .fingers = 3 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_update, .fingers = 3, .dx = 4, .dy = 5 });
+    try g.send(f, &w, &gb, .{ .evtype = xinput.ev.swipe_end, .fingers = 3, .flags = xinput.gesture_cancelled });
+    // Cut short: nothing.
+    const whole = xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window });
+    std.mem.writeInt(u32, gb[4..8], 14, .little);
+    try sendWait(f, &w, whole[0..88]);
+    var evs: [16]Event = undefined;
+    try testing.expectEqualSlices(Event, &.{
+        .{ .gesture = .{ .kind = .pinch, .phase = .begin, .fingers = 2 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .dx = 1.5, .dy = -2, .scale = 1.25, .rotation = 3 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .scale = 1.25, .rotation = -1 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .update, .fingers = 2, .scale = 1.25 } },
+        .{ .gesture = .{ .kind = .pinch, .phase = .end, .fingers = 2, .scale = 1.25 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .begin, .fingers = 3 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .update, .fingers = 3, .dx = 4, .dy = 5 } },
+        .{ .gesture = .{ .kind = .swipe, .phase = .cancel, .fingers = 3 } },
+    }, takeAll(&w, &evs));
+}
+
+test "#930: below 2.4 no gestures, below 2.2 no touches: neither selected nor heard" {
+    for ([_]u16{ 0, 2 }) |minor| {
+        const f = try Fake.start(.{ .shm = false, .xi_minor = minor });
+        defer f.stop();
+        var w = try openOn(f);
+        defer w.close();
+        f.flusher = w.conn;
+        defer f.flusher = null;
+        try settle(&w);
+        try testing.expectEqual([2]u32{ if (minor == 0) 0x1f2 else 0x1c01f2, 0 }, xiMaskOn(f, w.window));
+        var gb: [128]u8 = undefined;
+        try sendWait(f, &w, xinput.testGesture(&gb, test_server.xi_major, .{ .evtype = xinput.ev.swipe_begin, .window = w.window }));
+        try sendTouch(f, &w, xinput.ev.touch_begin, 1, 1, 1, 1);
+        var evs: [4]Event = undefined;
+        try testing.expectEqual(@as(usize, if (minor == 0) 0 else 1), takeAll(&w, &evs).len);
+    }
+}
+
+test "#930: touches and gestures refused (BadValue): the pointer's events alone selected again on every window and popup, once" {
+    var opts = with_compositor;
+    opts.xi_select_refused = true;
+    const f = try Fake.start(opts);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    try settle(&w);
+    _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, w.window));
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try openPopups(f, &w, &.{tipAsk(2, 300, 40)});
+    var xs: [4]u32 = undefined;
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, o.window));
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, popupXids(f, &xs)[0]));
+    // A popup opened before the refusal came (as if it hadn't yet):
+    // selected again too.
+    w.xi_minor = 4;
+    try openPopups(f, &w, &.{ tipAsk(2, 300, 40), tipAsk(3, 300, 80) });
+    try settle(&w);
+    _ = try w.wait(10);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, w.xi_minor);
+    try testing.expectEqual([2]u32{ 0x1f2, 0 }, xiMaskOn(f, popupXids(f, &xs)[1]));
+    try sendTouch(f, &w, xinput.ev.touch_begin, 1, 1, 1, 1);
+    var evs: [4]Event = undefined;
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
 }
