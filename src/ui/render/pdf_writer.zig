@@ -123,16 +123,26 @@ pub fn write(gpa: std.mem.Allocator, out: *std.Io.Writer, pages: []const Page, g
 
 /// What `save` fails with; the file at its path is then as it was.
 pub const SaveError = Error || std.Io.Dir.CreateFileAtomicError || std.Io.File.Writer.Error ||
-    std.Io.File.SyncError || std.Io.File.Atomic.ReplaceError;
+    std.Io.File.SyncError || std.Io.File.Atomic.ReplaceError || std.Io.Dir.StatFileError ||
+    std.Io.Dir.ReadLinkError || std.Io.File.SetPermissionsError;
+
+/// How many symlinks `save` follows to the file it replaces (Linux's
+/// MAXSYMLINKS); past it `SymLinkLoop`.
+pub const max_links = 40;
 
 /// Writes `pages` as `write` does, as the file at `path` (a file
-/// dialog's, `Frame.exportPdf`), atomically: the whole document first,
-/// then a temporary file beside it, synced and renamed over what was
-/// there, with the default mode (0666 less the umask). Its folder must
-/// be there.
+/// dialog's, `Frame.exportPdf`), atomically, as GLib's
+/// `g_file_replace`: the whole document first, then a temporary file
+/// beside the file replaced, synced and renamed over it. A symlink at
+/// `path` is followed (up to `max_links`) and the file it names
+/// replaced, the link kept; one naming nothing is `FileNotFound`. The
+/// file replaced keeps its mode (the temporary file made with it, so
+/// never more open meanwhile); a new one gets the default (0666 less
+/// the umask). Its folder must be there.
 // ponytail: the folder isn't synced after the rename (as
 // `Settings.save`): a power cut right after may bring back the old file,
-// never a torn one.
+// never a torn one. The owner and group aren't kept (a file of another
+// user's saved over becomes ours), nor extended attributes.
 pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []const Page, glyphs: *GlyphCache, opts: Options) SaveError!void {
     var doc: std.Io.Writer.Allocating = .init(gpa);
     defer doc.deinit();
@@ -140,8 +150,35 @@ pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []
         error.WriteFailed => error.OutOfMemory, // an Allocating writer fails only for memory
         else => |e| e,
     };
-    var file = try std.Io.Dir.cwd().createFileAtomic(io, file_path, .{ .replace = true });
+    const cwd = std.Io.Dir.cwd();
+    var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+    var at = file_path;
+    var mode: ?std.Io.File.Permissions = null;
+    var links: usize = 0;
+    while (true) {
+        const st = cwd.statFile(io, at, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => if (links == 0) break else return error.FileNotFound, // a dangling link
+            else => |e| return e,
+        };
+        if (st.kind != .sym_link) {
+            mode = st.permissions;
+            break;
+        }
+        if (links == max_links) return error.SymLinkLoop;
+        const into = &bufs[links % 2];
+        var target: [std.fs.max_path_bytes]u8 = undefined;
+        const to = target[0..try cwd.readLink(io, at, &target)];
+        // A relative target is from the link's folder.
+        const dir = std.fs.path.dirname(at);
+        at = if (std.fs.path.isAbsolute(to) or dir == null)
+            into[0..(std.fmt.bufPrint(into, "{s}", .{to}) catch return error.NameTooLong).len]
+        else
+            std.fmt.bufPrint(into, "{s}/{s}", .{ dir.?, to }) catch return error.NameTooLong;
+        links += 1;
+    }
+    var file = try cwd.createFileAtomic(io, at, .{ .replace = true, .permissions = mode orelse .default_file });
     defer file.deinit(io);
+    if (mode) |m| try file.file.setPermissions(io, m); // the umask narrowed it
     try file.file.writeStreamingAll(io, doc.written());
     try file.file.sync(io);
     try file.replace(io);
@@ -1749,4 +1786,119 @@ test "#813: out of memory saving a PDF leaves the old file as it was and nothing
     const bytes = try readSaved(at);
     defer testing.allocator.free(bytes);
     try testing.expect(std.mem.startsWith(u8, bytes, "%PDF-1.7"));
+}
+
+/// `save` of one blank page at `sub` in `tmp`.
+fn saveIn(tmp: testing.TmpDir, sub: []const u8, glyphs: *GlyphCache) SaveError!void {
+    var buf: [256]u8 = undefined;
+    const at = std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, sub }) catch unreachable;
+    return save(testing.io, testing.allocator, at, &.{.{ .commands = &.{}, .width = 10, .height = 10 }}, glyphs, .{});
+}
+
+test "#813 review: saved over a file, the file keeps its mode (0600 stays 0600)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.pdf", .data = "old" });
+    try tmp.dir.setFilePermissions(testing.io, "out.pdf", .fromMode(0o600), .{});
+    try saveIn(tmp, "out.pdf", &glyphs);
+    const st = try tmp.dir.statFile(testing.io, "out.pdf", .{});
+    try testing.expectEqual(0o600, st.permissions.toMode() & 0o7777);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "out.pdf", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "%PDF-1.7"));
+    // One the umask would narrow (0666 under 022) set back exactly.
+    try tmp.dir.setFilePermissions(testing.io, "out.pdf", .fromMode(0o666), .{});
+    try saveIn(tmp, "out.pdf", &glyphs);
+    try testing.expectEqual(0o666, (try tmp.dir.statFile(testing.io, "out.pdf", .{})).permissions.toMode() & 0o7777);
+}
+
+test "#813 review: saved through `max_links` symlinks; one more is a loop" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "l0", .data = "old" });
+    var name: [16]u8 = undefined;
+    var to: [16]u8 = undefined;
+    for (1..max_links + 2) |i| try tmp.dir.symLink(testing.io, try std.fmt.bufPrint(&to, "l{d}", .{i - 1}), try std.fmt.bufPrint(&name, "l{d}", .{i}), .{});
+    try saveIn(tmp, try std.fmt.bufPrint(&name, "l{d}", .{max_links}), &glyphs);
+    try testing.expectError(error.SymLinkLoop, saveIn(tmp, try std.fmt.bufPrint(&name, "l{d}", .{max_links + 1}), &glyphs));
+}
+
+test "#813 review: saved at a symlink, the file it names is replaced and the link kept, through links to links in other folders" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "real.pdf", .data = "old" });
+    try tmp.dir.symLink(testing.io, "sub/b.pdf", "a.pdf", .{});
+    try tmp.dir.symLink(testing.io, "../real.pdf", "sub/b.pdf", .{});
+    try saveIn(tmp, "a.pdf", &glyphs);
+    try testing.expectEqual(.sym_link, (try tmp.dir.statFile(testing.io, "a.pdf", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(.sym_link, (try tmp.dir.statFile(testing.io, "sub/b.pdf", .{ .follow_symlinks = false })).kind);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "real.pdf", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.startsWith(u8, bytes, "%PDF-1.7"));
+    var names: [256]u8 = undefined;
+    try testing.expectEqualStrings("a.pdf real.pdf sub ", try sortedListing(tmp.dir, &names));
+}
+
+test "#813 review: a symlink loop or a dangling link is an error, nothing written" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.symLink(testing.io, "y.pdf", "x.pdf", .{});
+    try tmp.dir.symLink(testing.io, "x.pdf", "y.pdf", .{});
+    try tmp.dir.symLink(testing.io, "gone.pdf", "d.pdf", .{});
+    try testing.expectError(error.SymLinkLoop, saveIn(tmp, "x.pdf", &glyphs));
+    try testing.expectError(error.FileNotFound, saveIn(tmp, "d.pdf", &glyphs));
+    var names: [256]u8 = undefined;
+    try testing.expectEqualStrings("d.pdf x.pdf y.pdf ", try sortedListing(tmp.dir, &names));
+}
+
+test "#813 review: a save failing after its temporary file was made (renamed over a folder) leaves what was there and nothing beside it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "out.pdf", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.pdf/keep", .data = "old" });
+    try testing.expectError(error.IsDir, saveIn(tmp, "out.pdf", &glyphs));
+    var names: [256]u8 = undefined;
+    try testing.expectEqualStrings("out.pdf ", try listed(tmp.dir, &names));
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "out.pdf/keep", testing.allocator, .limited(64));
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualStrings("old", bytes);
+}
+
+/// `listed`, sorted.
+fn sortedListing(dir: std.Io.Dir, buf: []u8) ![]const u8 {
+    var names: [16][]const u8 = undefined;
+    var count: usize = 0;
+    var store: [256]u8 = undefined;
+    var used: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(testing.io)) |e| {
+        @memcpy(store[used..][0..e.name.len], e.name);
+        names[count] = store[used..][0..e.name.len];
+        used += e.name.len;
+        count += 1;
+    }
+    std.mem.sort([]const u8, names[0..count], {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    var w: std.Io.Writer = .fixed(buf);
+    for (names[0..count]) |n| try w.print("{s} ", .{n});
+    return w.buffered();
 }

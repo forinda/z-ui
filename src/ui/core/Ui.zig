@@ -1939,7 +1939,10 @@ pub const Frame = struct {
     /// before `options`' own, and "Untitled.pdf" suggested unless
     /// `current_name` says otherwise. Returns the dialog's id; the frame
     /// whose `chosen` has it, chosen, writes the pages there with
-    /// `savePdf`. Errors as `chooseFile`'s.
+    /// `savePdf`: the path as the portal chose it, a name typed without
+    /// ".pdf" kept so (GTK's dialog doesn't add it, and the user
+    /// confirmed that name, an overwrite included: never save beside it
+    /// under a name they didn't see). Errors as `chooseFile`'s.
     pub fn exportPdf(f: *Frame, options: FileChooser) file_chooser.Error!u32 {
         var opts = options;
         if (opts.current_name.len == 0) opts.current_name = "Untitled.pdf";
@@ -1954,7 +1957,8 @@ pub const Frame = struct {
 
     /// Writes `pages` (`beginPage`'s) as a PDF file at `path` (an
     /// `exportPdf` dialog's choice), atomically (`pdf_writer.save`):
-    /// on failure the file there is as it was. On the frame's thread,
+    /// on failure the file there is as it was; a symlink there is
+    /// followed, the file it names replaced keeping its mode. On the frame's thread,
     /// through `io`; `NoIo` outside `Ui.run`, `InvalidOptions` for no
     /// pages.
     // ponytail: written on the frame's thread, as `printPages`; a long
