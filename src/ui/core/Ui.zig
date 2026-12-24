@@ -965,6 +965,12 @@ pub const Frame = struct {
     /// regions kept, but no hover, press, click, focus or key reaches
     /// them, this frame's events included.
     inert: bool = false,
+    /// While a page is drawn (`beginPage`): where its semantic nodes
+    /// start (`describeBy`, `relate` and `setBusy` look no further back);
+    /// `focus` (and so `focusAfter`) does nothing then.
+    page_nodes: ?usize = null,
+    /// Pages begun this frame: each page's ids are under one of its own.
+    pages: u32 = 0,
     /// Size in pixels, and pixels per logical unit: the window's scale
     /// times the zoom.
     width: f32,
@@ -1098,7 +1104,8 @@ pub const Frame = struct {
     /// Print dialogs (`print`) answered since the last frame, oldest
     /// first: what the user chose, to draw the pages by
     /// (`PrintSetup.page_setup`) and print (`printPages`); in the
-    /// frame's arena.
+    /// frame's arena: one kept past the frame (`PrintOptions.last`) is
+    /// a `PrintSetup.dupe` into memory of the app's own.
     print_setups: []const PrintSetup = &.{},
     /// Pages sent to print (`printPages`) answered since the last frame,
     /// oldest first.
@@ -1906,8 +1913,9 @@ pub const Frame = struct {
     /// (`PrintSetup.token`: printed as the user chose there, without
     /// asking again), or null to let the portal ask. Returns at once with
     /// the job's id; a later frame's `printed` says how it went.
-    /// `NoPortal` without `Ui.connectDesktop`, off Linux or where the bus
-    /// can't pass files.
+    /// `InvalidOptions` with no pages (nothing written); `NoPortal`
+    /// without `Ui.connectDesktop`, off Linux, the bus gone or where it
+    /// can't pass files (asked before the PDF is written).
     // ponytail: the PDF is written on the frame's thread; a long
     // document stalls a frame, so move it to `io` if they get long.
     // Every page goes: the printer applies the ranges, copies and
@@ -1916,6 +1924,8 @@ pub const Frame = struct {
         if (builtin.os.tag != .linux) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         const glyphs = f.glyphs orelse return error.NoPortal;
+        if (pages.len == 0) return error.InvalidOptions;
+        if (!d.canPrint()) return error.NoPortal; // before the PDF is made
         var out: std.Io.Writer.Allocating = .init(d.gpa);
         defer out.deinit();
         try pdf_writer.write(d.gpa, &out.writer, pages, glyphs, .{});
@@ -1925,11 +1935,16 @@ pub const Frame = struct {
     /// Starts a page to print, `width` × `height` pixels at 96 to the
     /// inch (`print_portal.PageSetup.pageSize`): what is drawn until
     /// `PageView.end` goes on the page, not the window, at scale 1, its
-    /// client area the whole page. Widgets built on it take no input,
-    /// and leave no input regions, Tab stops or semantic nodes behind.
-    /// One page at a time, not inside a layer or popup built on it.
+    /// client area the whole page, in the light theme (its high contrast
+    /// in high contrast), motion cut. Widgets built on it take no input,
+    /// move no focus, leave no input regions, Tab stops or semantic nodes
+    /// behind, ask no frames, and have ids (and so state) of their own
+    /// under the page's; its layers (a dialog, toasts) are drawn on it.
+    /// One page at a time. Give it up with `PageView.cancel` (an
+    /// `errdefer`) when building it fails.
     pub fn beginPage(f: *Frame, width: f32, height: f32) error{OutOfMemory}!PageView {
-        const v: PageView = .{ .f = f, .width = width, .height = height, .saved = .{
+        std.debug.assert(f.page_nodes == null); // one page at a time
+        var v: PageView = .{ .f = f, .width = width, .height = height, .saved = .{
             .list = f.list,
             .clips = f.clips,
             .input_clips = f.input_clips,
@@ -1942,6 +1957,19 @@ pub const Frame = struct {
             .inert = try f.beginInert(),
             .nodes_from = f.semantics.nodes.items.len,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .layers_from = f.layers.items.len,
+            .dialogs_from = f.dialogs.items.len,
+            .popups_from = f.popups.items.len,
+            .open_from = f.semantics.open.items.len,
+            .scopes_from = f.scopes.items.len,
+            .themes_from = f.themes.items.len,
+            .theme = .{ f.theme, f.theme_source, f.theme_made },
+            .popup_native = f.popup_native,
+            .escape_taken = f.escape_taken,
+            .reduced_motion = f.reduced_motion,
+            .redraw = f.redraw,
+            .redraw_in = f.redraw_in,
+            .redraw_at = f.redraw_at,
         } };
         f.list = .{};
         f.clips = .empty;
@@ -1952,6 +1980,17 @@ pub const Frame = struct {
         f.width = width;
         f.height = height;
         f.client = .{ .x = 0, .y = 0, .w = width, .h = height };
+        // Its popups on it, not on surfaces of their own; drawn as they
+        // end up (a fade's first frame would print faded).
+        f.popup_native = false;
+        f.reduced_motion = true;
+        f.page_nodes = v.saved.nodes_from;
+        errdefer v.cancel();
+        // Its widgets' ids, and so their state, its own: not the window's.
+        try f.pushId(f.id(@src(), f.pages));
+        f.pages +%= 1;
+        // On paper: dark text on white.
+        try f.enterTheme(Theme.light);
         return v;
     }
 
@@ -1975,14 +2014,44 @@ pub const Frame = struct {
             inert: Inert,
             nodes_from: usize,
             regions_from: usize,
+            layers_from: usize,
+            dialogs_from: usize,
+            popups_from: usize,
+            open_from: usize,
+            scopes_from: usize,
+            themes_from: usize,
+            theme: [3]?*const Theme,
+            popup_native: bool,
+            escape_taken: bool,
+            reduced_motion: ?bool,
+            redraw: bool,
+            redraw_in: ?u32,
+            redraw_at: ?time.Instant,
         };
 
-        /// Ends the page: the frame draws to the window again. The page's
-        /// commands are in the frame's arena: print them this frame.
-        pub fn end(v: *PageView) pdf_writer.Page {
+        /// Ends the page: the frame draws to the window again. Its layers
+        /// (a dialog, toasts, popups built on it) go on the page over its
+        /// own commands, as `Frame.end` puts a window's. The page's
+        /// commands are in the frame's arena: print them this frame. Out
+        /// of memory gives the page up (`cancel`).
+        pub fn end(v: *PageView) error{OutOfMemory}!pdf_writer.Page {
+            const f = v.f;
+            errdefer v.cancel();
+            std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
+            const layers = f.layers.items[@min(v.saved.layers_from, f.layers.items.len)..];
+            for (std.enums.values(Layer)) |z| for (layers) |layer| if (layer.z == z) {
+                try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
+            };
+            const page: pdf_writer.Page = .{ .commands = f.list.commands.items, .width = v.width, .height = v.height };
+            v.cancel();
+            return page;
+        }
+
+        /// Gives the page up (an `errdefer` after `beginPage`): the frame
+        /// is as it was before it, whatever was left open on it.
+        pub fn cancel(v: *PageView) void {
             const f = v.f;
             const o = v.saved;
-            const page: pdf_writer.Page = .{ .commands = f.list.commands.items, .width = v.width, .height = v.height };
             f.list = o.list;
             f.clips = o.clips;
             f.input_clips = o.input_clips;
@@ -1993,10 +2062,30 @@ pub const Frame = struct {
             f.height = o.height;
             f.client = o.client;
             f.endInert(o.inert);
+            cutTo(&f.layers, o.layers_from);
+            cutTo(&f.dialogs, o.dialogs_from);
+            cutTo(&f.popups, o.popups_from);
+            cutTo(&f.semantics.open, o.open_from);
+            cutTo(&f.scopes, o.scopes_from);
+            cutTo(&f.themes, o.themes_from);
+            f.theme = o.theme[0].?;
+            f.theme_source = o.theme[1];
+            f.theme_made = o.theme[2];
+            f.popup_native = o.popup_native;
+            f.escape_taken = o.escape_taken;
+            f.reduced_motion = o.reduced_motion;
+            // Not on screen: no frames for it.
+            f.redraw = o.redraw;
+            f.redraw_in = o.redraw_in;
+            f.redraw_at = o.redraw_at;
+            f.page_nodes = null;
             // Not on screen: nothing to read, point at or Tab to.
-            f.semantics.nodes.items.len = @min(o.nodes_from, f.semantics.nodes.items.len);
-            if (f.input) |in| in.next.shrinkRetainingCapacity(@min(o.regions_from, in.next.items.len));
-            return page;
+            cutTo(&f.semantics.nodes, o.nodes_from);
+            if (f.input) |in| cutTo(&in.next, o.regions_from);
+        }
+
+        fn cutTo(list: anytype, n: usize) void {
+            list.shrinkRetainingCapacity(@min(n, list.items.len));
         }
     };
 
@@ -2157,8 +2246,9 @@ pub const Frame = struct {
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;
+        const from = f.page_nodes orelse 0;
         var i = f.semantics.nodes.items.len;
-        while (i > 0) {
+        while (i > from) {
             i -= 1;
             const n = &f.semantics.nodes.items[i];
             if (n.id == which) return n;
@@ -2430,6 +2520,7 @@ pub const Frame = struct {
     /// shortcut). Events already routed this frame keep their target;
     /// the next ones go to `widget`, while a frame registers it.
     pub fn focus(f: *Frame, widget: Id) void {
+        if (f.page_nodes != null) return; // a page isn't on screen
         f.input.?.focused = widget;
         f.input.?.focus_by_key = false;
     }
@@ -7502,7 +7593,7 @@ test "#812: a page is drawn apart from the window: at scale 1, no node, region, 
     try t.init();
     defer t.deinit();
     // The same widget on the window and the page (an app printing what
-    // it shows): one id.
+    // it shows): the page's has an id of its own.
     const Same = struct {
         fn button(f: *Frame, label: []const u8) !bool {
             return widgets.button(f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, label, .{});
@@ -7525,7 +7616,7 @@ test "#812: a page is drawn apart from the window: at scale 1, no node, region, 
         try widgets.label(&f, .{ .x = 20, .y = 40, .w = 200, .h = 20 }, "Page", .{});
         pressed[frame][1] = try Same.button(&f, "Page");
         try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 10, .h = 10 } }); // left open: the page's own
-        const got = page.end();
+        const got = try page.end();
         try testing.expectEqual(400, got.width);
         try testing.expectEqual(300, got.height);
         try testing.expect(got.commands.len > 2);
@@ -7542,6 +7633,168 @@ test "#812: a page is drawn apart from the window: at scale 1, no node, region, 
     try testing.expectEqualSlices(bool, &.{ true, false }, &pressed[1]);
 }
 
+test "#812 review: a page's widgets are its own: the window's dialog, focus and nodes untouched; the page's dialog and toasts drawn on it, over it, nothing of them in the window" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Built = struct {
+        // One call on the window and on the page: one `@src()`.
+        fn dialog(f: *Frame, open: *bool) !void {
+            if (try widgets.beginDialog(f, @src(), open, 120, 80, .{ .title = "Sure?" })) |d| {
+                _ = try widgets.button(f, @src(), d.rect, "OK", .{});
+                try d.end();
+            }
+        }
+    };
+    var window_open = true;
+    var toasts: widgets.Toasts = .{};
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.key(&t.ui, .escape);
+        _ = toasts.show("Saved", .{});
+        var f = try t.frame(300, 200, 1);
+        _ = try widgets.button(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, "Window", .{});
+        const button_node = f.semantics.nodes.items.len - 1;
+        const button_id = f.semantics.nodes.items[button_node].id;
+        const focused = f.input.?.focused;
+        var page_open = true;
+        var page = try f.beginPage(400, 300);
+        try widgets.label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Page", .{});
+        const base = f.list.commands.items.len;
+        try Built.dialog(&f, &page_open);
+        _ = try widgets.toasts(&f, @src(), &toasts);
+        try f.describeBy(button_id, "from the page");
+        f.focus(button_id);
+        const got = try page.end();
+        // Its dialog isn't the window's: the window's Escape isn't its.
+        try testing.expect(page_open);
+        try testing.expect(!f.escape_taken);
+        var backdrop: ?usize = null;
+        for (got.commands, 0..) |c, i| if (c == .rect and c.rect.color.a == 0x80 and c.rect.bounds.w == 400) {
+            backdrop = i;
+        };
+        try testing.expect(backdrop.? >= base); // over the page's own
+        try testing.expectEqual(0, f.layers.items.len);
+        try testing.expectEqual(0, f.dialogs.items.len);
+        try testing.expectEqual(focused, f.input.?.focused);
+        try testing.expectEqualStrings("", f.semantics.nodes.items[button_node].description);
+        try Built.dialog(&f, &window_open);
+        try f.end();
+        var traps: usize = 0;
+        for (f.input.?.next.items) |r| traps += @intFromBool(r.sense.trap);
+        try testing.expectEqual(@as(usize, @intFromBool(window_open)), traps); // the window's dialog's alone
+        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(c.rect.bounds.w != 400);
+    }
+    try testing.expect(!window_open); // its Escape
+}
+
+test "#812 review: a page is drawn in the light theme (its high contrast in high contrast), with motion cut and no frames asked" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]bool{ false, true }) |high| {
+        var f = try t.frame(300, 200, 1);
+        f.high_contrast = high;
+        f.reduced_motion = false;
+        f.popup_native = true;
+        const theme = f.theme;
+        var page = try f.beginPage(400, 300);
+        const want = if (high) Theme.light.highContrast() else Theme.light;
+        try testing.expectEqual(want.colors.text, f.theme.colors.text);
+        try testing.expectEqual(want.colors.background, f.theme.colors.background);
+        try testing.expect(f.reduceMotion());
+        f.redrawIn(10);
+        f.redraw = true;
+        // A popup on a page is on the page, not a surface of its own.
+        try testing.expect(!try f.pushPopup(.popup, .{ .key = 7, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 20, .height = 20 }));
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 1, .y = 2, .w = 3, .h = 4 }, .color = .hex(0x123456) } });
+        try f.popLayer();
+        try testing.expectEqual(0, f.popup_asks.items.len);
+        const got = try page.end();
+        try testing.expect(got.commands[got.commands.len - 1] == .rect);
+        try testing.expect(f.popup_native);
+        f.popup_native = false;
+        try testing.expectEqual(theme, f.theme);
+        try testing.expect(!f.reduceMotion());
+        try testing.expectEqual(null, f.redraw_in);
+        try testing.expect(!f.redraw);
+        // The window's own again: its focus moves.
+        const id = f.id(@src(), 0);
+        f.focus(id);
+        try testing.expectEqual(id, f.input.?.focused);
+        try f.end();
+    }
+}
+
+test "#812 review: a page given up (`cancel`, an errdefer) leaves the frame as it was: the window built after it as if it never was" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Page = struct {
+        fn draw(f: *Frame) !pdf_writer.Page {
+            var page = try f.beginPage(400, 300);
+            errdefer page.cancel();
+            try f.pushLayer(.modal);
+            try f.dialogs.append(f.arena, f);
+            try f.popups.append(f.arena, f);
+            try f.beginNode(.{ .role = .group, .label = "Half", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+            try f.pushId(f.id(@src(), 1));
+            try f.pushTheme(Theme.dark);
+            try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+            if (f.list.commands.items.len > 0) return error.OutOfMemory;
+            return page.end();
+        }
+    };
+    var f = try t.frame(300, 200, 2);
+    const theme = f.theme;
+    try testing.expectError(error.OutOfMemory, Page.draw(&f));
+    try testing.expectEqual(2, f.scale);
+    try testing.expectEqual(300, f.width);
+    try testing.expectEqual(theme, f.theme);
+    try testing.expectEqual(0, f.list.commands.items.len);
+    try testing.expectEqual(0, f.layers.items.len);
+    try testing.expectEqual(0, f.open_layers.items.len);
+    try testing.expectEqual(0, f.semantics.nodes.items.len);
+    try testing.expectEqual(0, f.semantics.open.items.len);
+    try testing.expectEqual(0, f.themes.items.len);
+    try testing.expectEqual(0, f.scopes.items.len);
+    try testing.expectEqual(0, f.dialogs.items.len);
+    try testing.expectEqual(0, f.popups.items.len);
+    try testing.expect(!f.inert);
+    try testing.expectEqual(null, f.clip());
+    _ = try widgets.button(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, "Window", .{});
+    try testing.expectEqual(0, f.semantics.nodes.items[0].depth);
+    try f.end(); // its asserts: nothing left open
+}
+
+test "#812 review: no pages to print are refused before anything is written; a bus that can't pass files before the PDF is made" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |fds| {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var t: TestDesktop = try .initFds(&ui, fds);
+        defer t.bus.deinit();
+        var f = try ui.begin(8, 4, 1);
+        try testing.expectError(error.InvalidOptions, f.printPages(null, "x", &.{}));
+        var page = try f.beginPage(100, 100);
+        const pages = [_]pdf_writer.Page{try page.end()};
+        if (!fds) {
+            // Asked before the PDF is made: no memory spent on it.
+            var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+            ui.desktop.?.gpa = failing.allocator();
+            defer ui.desktop.?.gpa = testing.allocator;
+            try testing.expectError(error.NoPortal, f.printPages(null, "x", &pages));
+        }
+        try testing.expect(ui.desktop.?.canPrint() == fds);
+        try testing.expectEqual(0, ui.desktop.?.opens.items.len);
+        try f.end();
+    }
+}
+
 test "#812: printing end to end: the dialog's answer, a page drawn at its size, the PDF as an fd, how it went" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const wire = @import("../platform/dbus/wire.zig");
@@ -7554,6 +7807,7 @@ test "#812: printing end to end: the dialog's answer, a page drawn at its size, 
     defer t.bus.deinit();
     const App = struct {
         t: *TestDesktop,
+        keep: *std.heap.ArenaAllocator,
         frames: usize = 0,
         dialog: u32 = 0,
         job: u32 = 0,
@@ -7577,13 +7831,13 @@ test "#812: printing end to end: the dialog's answer, a page drawn at its size, 
         fn build(app: *@This(), f: *Frame) !void {
             app.frames += 1;
             for (f.print_setups) |p| if (p.id == app.dialog) {
-                app.setup = p;
+                app.setup = try p.dupe(app.keep.allocator()); // the frame's arena goes with it
                 const size = p.page_setup.pageSize();
                 app.size = .{ size.width, size.height };
                 var page = try f.beginPage(size.width, size.height);
                 const r = p.page_setup.printable();
                 try widgets.label(f, .{ .x = r.x, .y = r.y, .w = r.w, .h = 24 }, "Hello", .{});
-                const pages = [_]pdf_writer.Page{page.end()};
+                const pages = [_]pdf_writer.Page{try page.end()};
                 app.job = try f.printPages(p.token, "Doc", &pages);
                 var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
                 defer call.deinit(testing.allocator);
@@ -7634,7 +7888,9 @@ test "#812: printing end to end: the dialog's answer, a page drawn at its size, 
     var win: Headless = try .open(testing.allocator, 8, 4, 1);
     defer win.close();
     win.advance(1000); // time for both round trips
-    var app: App = .{ .t = &t };
+    var keep: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer keep.deinit();
+    var app: App = .{ .t = &t, .keep = &keep };
     defer testing.allocator.free(app.text);
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqual(3, app.setup.?.token);
@@ -7659,7 +7915,9 @@ test "#812: a print portal that never answers blocks nothing: the run ends, noth
             app.heard += f.print_setups.len + f.printed.len;
             if (app.frames == 1) {
                 _ = try f.print(.{});
-                _ = try f.printPages(null, "x", &.{});
+                var page = try f.beginPage(100, 100);
+                const pages = [_]pdf_writer.Page{try page.end()};
+                _ = try f.printPages(null, "x", &pages);
             }
         }
     };

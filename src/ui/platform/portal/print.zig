@@ -19,7 +19,9 @@
 //! size and margins in millimetres, its names, the orientation) and
 //! `token` (`u`) are read. A page size that isn't one (NaN, 0, negative,
 //! past `max_mm`) is A4; margins are held to 0..45% of their side; an
-//! orientation it doesn't know is portrait.
+//! orientation it doesn't know is portrait. Orientations are GTK's
+//! nicks ("reverse-landscape"), read with the enum's names too; a
+//! `PPDName` is sent only when there is one.
 //!
 //! Spec: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Print.html;
 //! https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Request.html;
@@ -46,6 +48,23 @@ pub const Orientation = enum {
     landscape,
     reverse_portrait,
     reverse_landscape,
+
+    /// Its name as GTK writes it in a page setup (the enum's nick:
+    /// "reverse-landscape").
+    pub fn nick(o: Orientation) []const u8 {
+        return switch (o) {
+            .portrait => "portrait",
+            .landscape => "landscape",
+            .reverse_portrait => "reverse-portrait",
+            .reverse_landscape => "reverse-landscape",
+        };
+    }
+
+    /// GTK's nick, or the enum's name; null for anything else.
+    pub fn parse(text: []const u8) ?Orientation {
+        for (std.enums.values(Orientation)) |o| if (std.mem.eql(u8, text, o.nick()) or std.mem.eql(u8, text, @tagName(o))) return o;
+        return null;
+    }
 
     /// Whether the page is wider than the paper is: landscape either way.
     pub fn turned(o: Orientation) bool {
@@ -114,7 +133,9 @@ pub const Options = struct {
     accept_label: []const u8 = "",
     /// Whether the dialog blocks the window it belongs to.
     modal: bool = true,
-    /// What the user chose last time, to open the dialog on it.
+    /// What the user chose last time, to open the dialog on it. A
+    /// `Frame.print_setups` entry lives in its frame's arena: keep one
+    /// for later as a `Prepared.dupe` into memory of your own.
     last: ?*const Prepared = null,
 };
 
@@ -185,7 +206,9 @@ pub fn writePrepare(w: *wire.Writer, parent_window: []const u8, options: Options
     const setup = try w.beginArray('{');
     if (options.last) |last| {
         const p = last.page_setup;
-        for ([_][]const u8{ "Name", "PPDName", "DisplayName", "Orientation" }, [_][]const u8{ p.name, p.ppd_name, p.display_name, @tagName(p.orientation) }) |k, v| {
+        for ([_][]const u8{ "Name", "PPDName", "DisplayName", "Orientation" }, [_][]const u8{ p.name, p.ppd_name, p.display_name, p.orientation.nick() }) |k, v| {
+            // GTK takes a PPD's paper over the name when one is named.
+            if (v.len == 0 and std.mem.eql(u8, k, "PPDName")) continue;
             try option(w, k, "s");
             try w.string(v);
         }
@@ -290,7 +313,7 @@ fn readSetup(arena: std.mem.Allocator, v: *wire.Reader) ReadError!PageSetup {
             const text = try value.string();
             if (text.len > max_value) continue;
             if (std.mem.eql(u8, key, "Orientation")) {
-                p.orientation = std.meta.stringToEnum(Orientation, text) orelse .portrait;
+                p.orientation = Orientation.parse(text) orelse .portrait;
             } else for ([_][]const u8{ "Name", "PPDName", "DisplayName" }, [_]*[]const u8{ &p.name, &p.ppd_name, &p.display_name }) |k, to| {
                 if (std.mem.eql(u8, key, k)) to.* = try arena.dupe(u8, text);
             }
@@ -427,12 +450,73 @@ test "#812: hostile page setups: sizes that aren't A4, margins held, an unknown 
     ps.margin_left = -3;
     ps.margin_right = std.math.nan(f64);
     // Turned: the page is as high as the paper is wide.
-    var r = try answer(&buf, &.{}, ps, "reverse_landscape", 1);
+    var r = try answer(&buf, &.{}, ps, "reverse-landscape", 1);
     const got = try readPrepared(arena_state.allocator(), &r);
     try testing.expectApproxEqAbs(215.9 * 0.45, got.page_setup.margin_top, 1e-9);
     try testing.expectEqual(0, got.page_setup.margin_left);
     try testing.expectEqual(0, got.page_setup.margin_right);
     try testing.expectEqual(.reverse_landscape, got.page_setup.orientation);
+}
+
+test "#812: GTK's orientation nicks are read (hyphens, and the enum's names too) and written as GTK spells them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    for ([_][]const u8{ "portrait", "landscape", "reverse-portrait", "reverse-landscape" }, [_]Orientation{ .portrait, .landscape, .reverse_portrait, .reverse_landscape }) |text, o| {
+        for ([_][]const u8{ text, @tagName(o) }) |spelled| {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(testing.allocator);
+            var r = try answer(&buf, &.{}, letter, spelled, 1);
+            try testing.expectEqual(o, (try readPrepared(arena_state.allocator(), &r)).page_setup.orientation);
+        }
+        var ps = letter;
+        ps.orientation = o;
+        const last: Prepared = .{ .id = 1, .result = .prepared, .page_setup = ps };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &buf);
+        try writePrepare(&w, "", .{ .last = &last });
+        var r: wire.Reader = .init(buf.items, "ssa{sv}a{sv}a{sv}", .little);
+        _ = try r.string();
+        _ = try r.string();
+        _ = try r.array();
+        var p = try r.array();
+        var got: ?[]const u8 = null;
+        while (p.peek() != null) {
+            var pe = try p.structure();
+            const k = try pe.string();
+            var pv = try pe.variant();
+            if (std.mem.eql(u8, k, "Orientation")) got = try pv.string();
+        }
+        try testing.expectEqualStrings(text, got.?);
+    }
+}
+
+test "#812: PPDName sent only when the page setup has one (GTK takes a PPD paper when it's there)" {
+    for ([_][]const u8{ "", "Letter" }) |ppd| {
+        var ps = letter;
+        ps.ppd_name = ppd;
+        const last: Prepared = .{ .id = 1, .result = .prepared, .page_setup = ps };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &buf);
+        try writePrepare(&w, "", .{ .last = &last });
+        var r: wire.Reader = .init(buf.items, "ssa{sv}a{sv}a{sv}", .little);
+        _ = try r.string();
+        _ = try r.string();
+        _ = try r.array();
+        var p = try r.array();
+        var seen = false;
+        while (p.peek() != null) {
+            var pe = try p.structure();
+            const k = try pe.string();
+            var pv = try pe.variant();
+            if (std.mem.eql(u8, k, "PPDName")) {
+                seen = true;
+                try testing.expectEqualStrings(ppd, try pv.string());
+            }
+        }
+        try testing.expectEqual(ppd.len > 0, seen);
+    }
 }
 
 test "#812: no token is NoToken, not a{sv} Malformed; long keys and values and settings past the most left out" {

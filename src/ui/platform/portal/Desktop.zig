@@ -578,29 +578,36 @@ pub fn preparePrint(d: *Desktop, options: print.Options) print.Error!u32 {
 /// Sends `pdf` to print (the Print portal's `Print`) as a sealed memfd,
 /// with the `token` a print dialog answered (none: the portal asks
 /// first). Returns at once with the job's id; how it went comes later
-/// in `printed` (`Frame.printed`). `NoPortal` once the bus is gone or
-/// when it can't pass fds; `OutOfMemory` when the memfd can't be made.
+/// in `printed` (`Frame.printed`). `NoPortal` once the bus is gone,
+/// when it can't pass fds or when the memfd can't be made but for want
+/// of memory (`OutOfMemory`).
 pub fn printPdf(d: *Desktop, title: []const u8, token: ?u32, modal: bool, pdf: []const u8) print.Error!u32 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(d.gpa);
     var w: wire.Writer = .init(d.gpa, &body);
     print.writePrint(&w, d.parentWindow(), title, token, modal) catch |e| return if (e == error.Invalid) error.InvalidOptions else error.OutOfMemory;
     if (d.gone) return error.NoPortal;
-    const file = sealedFile(pdf) orelse return error.OutOfMemory;
+    const file = try sealedFile(pdf);
     defer _ = linux.close(file); // the connection sends a copy
     return d.request(print.interface, "Print", .{ .signature = "ssha{sv}", .bytes = body.items, .fds = &.{file} }, .print);
 }
 
+/// Whether pages can be sent to print (`printPdf`): the bus is there
+/// and passes fds. `Frame.printPages` asks before it writes the PDF.
+pub fn canPrint(d: *const Desktop) bool {
+    return !d.gone and d.conn.unix_fds;
+}
+
 /// `bytes` in a memfd sealed against writes, growing and shrinking,
 /// read from its start: what the portal reads can't change under it.
-/// Null (logged at info) when it can't be made.
+/// `memfdError` (logged at info) when it can't be made.
 // ponytail: the whole PDF in memory twice (the frame's and the memfd);
 // write it into the memfd as it's made if documents get big.
-fn sealedFile(bytes: []const u8) ?linux.fd_t {
+fn sealedFile(bytes: []const u8) print.Error!linux.fd_t {
     const rc = linux.memfd_create("zui-print", linux.MFD.CLOEXEC | linux.MFD.ALLOW_SEALING);
     if (linux.errno(rc) != .SUCCESS) {
         log.info("no memfd for the pages to print ({t})", .{linux.errno(rc)});
-        return null;
+        return memfdError(linux.errno(rc));
     }
     const file: linux.fd_t = @intCast(rc);
     var done: usize = 0;
@@ -612,7 +619,7 @@ fn sealedFile(bytes: []const u8) ?linux.fd_t {
             else => |e| {
                 log.info("the pages to print can't be written ({t})", .{e});
                 _ = linux.close(file);
-                return null;
+                return memfdError(e);
             },
         }
     }
@@ -620,9 +627,15 @@ fn sealedFile(bytes: []const u8) ?linux.fd_t {
     if (linux.errno(linux.fcntl(file, linux.F.ADD_SEALS, seals)) != .SUCCESS or linux.errno(linux.lseek(file, 0, linux.SEEK.SET)) != .SUCCESS) {
         log.info("the pages to print can't be sealed", .{});
         _ = linux.close(file);
-        return null;
+        return error.NoPortal;
     }
     return file;
+}
+
+/// How a memfd that can't be made or filled fails: out of memory, or no
+/// way to hand the portal the pages.
+fn memfdError(e: linux.E) print.Error {
+    return if (e == .NOMEM) error.OutOfMemory else error.NoPortal;
 }
 
 /// Forgets the answered print dialogs and jobs (`Frame.print_setups`
@@ -898,6 +911,10 @@ fn requestFd(d: *Desktop, member: []const u8, path: []const u8) OpenError!u32 {
 /// the `Response` its Request will send (the bus applies a connection's
 /// messages in order, so the rule is in place before the portal sees
 /// the call). Returns the open's id.
+// ponytail: no `handle_token`, so a Response sent before the call's reply
+// names its Request is dropped (the call then never answers); predict
+// the path from our name and a token, as GlobalShortcuts does, if a
+// portal is seen doing that.
 fn request(d: *Desktop, interface: []const u8, member: []const u8, body: Connection.Body, kind: Kind) error{ OutOfMemory, NoPortal }!u32 {
     if (d.gone) return error.NoPortal;
     if (!d.watching_requests) {
@@ -3386,6 +3403,44 @@ test "#812: out of memory: a dialog or job not sent leaves nothing waiting; an a
     try testing.expectEqual(1, p.desktop.prepared.items.len);
     try testing.expectEqual(id, p.desktop.prepared.items[0].id);
     try testing.expectEqual(.failed, p.desktop.prepared.items[0].result);
+    p.desktop.clearPrints();
+}
+
+test "#812: a memfd that can't be made for want of memory is OutOfMemory; for any other reason (no memfd, no sealing, no fds left) NoPortal" {
+    try testing.expectEqual(error.OutOfMemory, memfdError(.NOMEM));
+    for ([_]linux.E{ .MFILE, .NFILE, .NOSYS, .INVAL, .PERM, .NOSPC, .FBIG }) |e| try testing.expectEqual(error.NoPortal, memfdError(e));
+}
+
+test "#812: printing needs the bus and fds passed" {
+    {
+        var p: Pair = try .init();
+        defer p.deinit();
+        try testing.expect(!p.desktop.canPrint());
+    }
+    var p: Pair = try .initFds(true);
+    defer p.desktop.deinit();
+    try testing.expect(p.desktop.canPrint());
+    p.bus.deinit();
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expect(!p.desktop.canPrint());
+}
+
+test "#812: an error reply to Print itself is the job failed" {
+    var p: Pair = try .initFds(true);
+    defer p.deinit();
+    var read = try p.takeCalls();
+    defer read.deinit(testing.allocator);
+    const id = try p.desktop.printPdf("Report", 3, true, "%PDF-1.7\n");
+    try p.takeRequestMatch();
+    var m = try takeCall(&p, object_path, print.interface, "Print");
+    defer m.deinit(testing.allocator);
+    if (m.takeFd(0)) |got| _ = linux.close(got);
+    try p.bus.replyError(m.message, "org.freedesktop.portal.Error.Failed", "no printer");
+    var s: System = .{};
+    _ = try p.desktop.poll(&s);
+    try testing.expectEqualSlices(print.Printed, &.{.{ .id = id, .result = .failed }}, p.desktop.printed.items);
+    try testing.expectEqual(0, p.desktop.opens.items.len);
     p.desktop.clearPrints();
 }
 
