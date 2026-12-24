@@ -78,8 +78,9 @@ pub const Shm = struct {
     /// When the first of them was sent (`Connection.now`).
     since: i64 = 0,
 
-    /// How long a ShmCompletion may take: past it the server is taken to
-    /// have read the memory, and the next frame goes whole.
+    /// How long a ShmCompletion may take: past it the next frame goes
+    /// whole into new memory (`retire`), as the server may still read
+    /// the old.
     pub const completion_ms = 500;
 
     /// MIT-SHM 1.2 or later (ShmAttachFd), its version asked at startup
@@ -176,6 +177,15 @@ pub const Shm = struct {
         _ = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
         if (s.pending == 0) s.since = Connection.now();
         s.pending += 1;
+    }
+
+    /// Lets the segment go with its completions owed: the next `attach`
+    /// makes another, so a late completion of this one is nothing
+    /// (`event`: another segment's).
+    pub fn retire(s: *Shm, c: *Connection) Connection.Error!void {
+        try s.detach(c);
+        s.seg = 0;
+        s.pending = 0;
     }
 
     /// Whether a completion is owed and its time not up.

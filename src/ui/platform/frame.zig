@@ -74,8 +74,9 @@ pub fn place(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32) R
     return placeAligned(anchor, w, h, bounds, side, gap, false);
 }
 
-/// `place`, aligned with the anchor's end (its right edge) below or
-/// above it when `end`: a right-to-left frame's popups.
+/// `place`, aligned with the anchor's end when `end` (its right edge
+/// below or above it, its bottom beside it): a right-to-left frame's
+/// popups.
 pub fn placeAligned(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap: f32, end: bool) Rect {
     const g = if (std.math.isFinite(gap)) gap else 0;
     var width = withinF(w, 0, bounds.w);
@@ -103,7 +104,10 @@ pub fn placeAligned(anchor: Rect, w: f32, h: f32, bounds: Rect, side: Side, gap:
             out.x = if (to_right) anchor.x + anchor.w + g else anchor.x - g - width;
         },
     }
-    if (end and (side == .below or side == .above)) out.x = anchor.x + anchor.w - width;
+    if (end) switch (side) {
+        .below, .above => out.x = anchor.x + anchor.w - width,
+        .right, .left => out.y = anchor.y + anchor.h - height,
+    };
     out.w = width;
     out.h = height;
     out.x = withinF(out.x, bounds.x, right - width);
@@ -385,6 +389,15 @@ test "place: flips to the other side when it doesn't fit and that side has more 
     try std.testing.expectEqual(rr(180, 10, 20, 40), place(rr(20, 10, 160, 10), 50, 40, test_window, .right, 0));
     // No room either side (an anchor filling the window): inside it.
     try std.testing.expectEqual(rr(0, 0, 50, 100), place(test_window, 50, 300, test_window, .below, 0));
+}
+
+test "review of #938: placeAligned: at the anchor's end: its right edge below or above, its bottom beside it" {
+    const a = rr(100, 50, 30, 10);
+    const b = rr(0, 0, 400, 300);
+    try std.testing.expectEqual(rr(80, 60, 50, 40), placeAligned(a, 50, 40, b, .below, 0, true));
+    try std.testing.expectEqual(rr(130, 20, 50, 40), placeAligned(a, 50, 40, b, .right, 0, true));
+    try std.testing.expectEqual(rr(50, 20, 50, 40), placeAligned(a, 50, 40, b, .left, 0, true));
+    try std.testing.expectEqual(rr(130, 50, 50, 40), placeAligned(a, 50, 40, b, .right, 0, false));
 }
 
 test "place: slides along to stay inside, shrinks to fit, and survives NaN" {

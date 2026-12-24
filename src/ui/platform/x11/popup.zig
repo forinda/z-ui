@@ -101,11 +101,15 @@ pub fn place(a: WindowFrame.Popup, origin: [2]i32, monitors: []const [4]i32, scr
     const r = WindowFrame.placeAligned(anchor, a.width, a.height, bounds, a.side, a.gap, a.end);
     const margin = whole(a.margin, 0, max_margin);
     const most = WindowFrame.max_side - 2 * margin;
+    // Its edges rounded, not its corner and size apart: rounding both
+    // up could take the far edge past the monitor's.
+    const x = whole(r.x, -32768 + margin, 32767 - margin);
+    const y = whole(r.y, -32768 + margin, 32767 - margin);
     return .{ .box = .{
-        whole(r.x, -32768 + margin, 32767 - margin),
-        whole(r.y, -32768 + margin, 32767 - margin),
-        whole(r.w, 1, most),
-        whole(r.h, 1, most),
+        x,
+        y,
+        std.math.clamp(whole(r.x + r.w, -32768, 32767) - x, 1, most),
+        std.math.clamp(whole(r.y + r.h, -32768, 32767) - y, 1, most),
     }, .margin = margin };
 }
 
@@ -194,6 +198,16 @@ test "#793: a popup goes next to its anchor on the root, kept on the anchor's mo
     var e = ask(300, 20, 200, 100, .below);
     e.end = true;
     try testing.expectEqual([4]i32{ 130, 30, 200, 100 }, place(e, .{ 0, 0 }, &two, screen).box);
+}
+
+test "#793: review of #938: rounded to whole pixels, a popup stays on its monitor" {
+    const screen: [2]i32 = .{ 3000, 1200 };
+    const two = [_][4]i32{ .{ 0, 0, 1920, 1080 }, .{ 1920, 0, 1080, 1200 } };
+    for ([_]f32{ 200.5, 200.4, 199.5, 0.5 }) |w| {
+        const p = place(ask(2900, 20, w, 100.5, .below), .{ 0, 0 }, &two, screen);
+        try testing.expect(p.box[0] >= 1920 and p.box[0] + p.box[2] <= 3000);
+        try testing.expect(p.box[1] + p.box[3] <= 1200 and p.box[2] >= 1);
+    }
 }
 
 test "#793: placing nonsense: NaN, huge and negative sizes, margins and anchors stay within X's numbers" {

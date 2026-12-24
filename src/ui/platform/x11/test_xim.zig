@@ -1455,3 +1455,44 @@ test "xim: Ui.run: 日本 committed in UTF-8 reaches the app as text; the caret 
     try testing.expect(app.typed);
     try testing.expectEqual([2]i16{ 12, 28 }, app.spot.?);
 }
+
+test "xim: review of #938: a key the IM gave back, its answer never coming, isn't the app's twice" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    try fi.focusIn();
+    var lb: [512]u8 = undefined;
+    const a = keyEv(&w, true, tk.a, 30);
+    f.send(&a);
+    _ = try fi.expect(op.forward_event);
+    _ = try fi.expect(op.sync);
+    fi.sendForward(&a, false);
+    try testing.expectEqualStrings("k+30 t:a", try lineOf(&w, &lb));
+    // No SYNC_REPLY: past answer_ms nothing more.
+    const t0 = Connection.now();
+    while (Connection.now() - t0 < xim.answer_ms + 200) _ = try w.wait(50);
+    try testing.expectEqualStrings("", Got.of(&w).line(&lb));
+}
+
+test "xim: review of #938: the longest locale's XIM_OPEN goes in a property" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    fi.serve(false);
+    const long = "en_US.UTF-8@xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    comptime std.debug.assert(long.len == xim.max_locale);
+    try w.setImEnv(.{ .modifiers = "@im=test", .lang = long });
+    try fi.takeConnect();
+    fi.sendConnect();
+    _ = try fi.expect(op.connect);
+    fi.send(op.connect_reply, &.{ 1, 0, 0, 0 }, .cm);
+    const o = try fi.expect(op.open);
+    try testing.expectEqualStrings(long, o.bytes[5..][0..o.bytes[4]]);
+}

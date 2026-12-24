@@ -284,6 +284,10 @@ pub fn writeConnect(buf: *[12]u8) []const u8 {
     return o.finish(op.connect);
 }
 
+/// The longest message we send: XIM_OPEN with the longest locale (the
+/// others are shorter: CREATE_IC's 64 bytes).
+const max_out = 4 + 4 + max_locale;
+
 /// XIM_OPEN of `locale` (at most `max_locale` bytes).
 pub fn writeOpen(buf: *[4 + 4 + max_locale]u8, locale: []const u8) []const u8 {
     var o: Out = .{ .buf = buf };
@@ -750,7 +754,8 @@ pub const State = enum { off, idle, locate, servers, owner, xconnect, connect, o
 /// synchronously, `probe` sent with an XIM_SYNC after it, `sent` sent
 /// with neither (its wait ended by anything the IM says); `seq` the
 /// server's sequence it came with.
-const Key = struct { ev: [32]u8, at: i64, seq: u64, kind: enum { held, sync, probe, sent } };
+/// `given`: the IM gave it back (the app has it) before its answer.
+const Key = struct { ev: [32]u8, at: i64, seq: u64, kind: enum { held, sync, probe, sent }, given: bool = false };
 
 /// A key `bypass` gave the app that the IM has: its type, keycode and
 /// time, dropped once when the IM gives it back.
@@ -1330,6 +1335,12 @@ pub const Im = struct {
         const n = im.keys_len;
         im.keys_len = 0;
         for (im.keys[0..n]) |*k| {
+            if (k.given) {
+                // The app has it: only its answer is still owed.
+                if (k.kind != .sent) im.stale_keys +|= 1;
+                if (k.kind == .probe and stall) im.probing = false;
+                continue;
+            }
             if (k.kind != .held) {
                 if (im.given_len == max_held) {
                     std.mem.copyForwards(Given, im.given[0 .. max_held - 1], im.given[1..max_held]);
@@ -1343,6 +1354,17 @@ pub const Im = struct {
             im.local(cx, &k.ev);
         }
         if (stall and n > 0) im.stalled = true;
+    }
+
+    /// The IM gave back `ev`, a key it has whose answer is owed: the
+    /// app's now, so `bypass` doesn't give it again.
+    fn gaveBack(im: *Im, ev: *const [32]u8) void {
+        for (im.keys[0..im.keys_len]) |*k| {
+            if (k.kind == .held or k.given) continue;
+            if (k.ev[0] & 0x7f != ev[0] & 0x7f or k.ev[1] != ev[1] or card32(&k.ev, 4) != card32(ev, 4)) continue;
+            k.given = true;
+            return;
+        }
     }
 
     /// Whether the IM gave back a key `bypass` gave the app (then
@@ -1565,6 +1587,7 @@ pub const Im = struct {
                 const kind = ev[0] & 0x7f;
                 if (kind != 2 and kind != 3) return;
                 if (im.wasGiven(ev)) return;
+                im.gaveBack(ev);
                 im.local(cx, ev);
             },
             op.commit => {
@@ -1678,7 +1701,7 @@ pub const Im = struct {
             return true;
         }
         const slot = im.freeSlot() orelse return false;
-        var p: [24 + 64]u8 = undefined;
+        var p: [24 + max_out]u8 = undefined;
         const atom = slotAtom(cx, slot);
         const change = selection.changeProperty(&p, @intCast(c.maxRequest() / 4), im.im_window, atom, 31, 8, false, msg) catch return false;
         try c.reserve(msgCost(msg.len));

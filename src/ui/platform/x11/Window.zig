@@ -265,8 +265,8 @@ assumed: bool = false,
 /// The server said the window is mapped (MapNotify, ReparentNotify):
 /// from then on its _NET_WM_STATE is the window manager's, not ours.
 wm_mapped: bool = false,
-/// The last configure's size while floating (pixels), taken as the size
-/// come back to when a state read on its way says floating.
+/// The last configure's size while a state read was on its way (pixels),
+/// taken as the size come back to when that read says floating.
 floating_size: ?[2]i32 = null,
 /// A move, resize or the window menu went to the window manager: its
 /// ungrab's Enter brings the pointer back (taken once, or a press).
@@ -792,11 +792,13 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             w.state.maximized = st.maximized;
             w.state.fullscreen = st.fullscreen;
             w.assumed = false;
-            // A resize that came while this was on its way.
+            // A resize that came while this was on its way: the size
+            // come back to if it says floating, else nothing.
             if (w.floating()) if (w.floating_size) |size| {
                 w.restore_width = w.toLogical(size[0]);
                 w.restore_height = w.toLogical(size[1]);
             };
+            w.floating_size = null;
         },
         .allowed => {
             const v = wire.propertyValue(b) catch wire.Property{ .type = 0, .format = 0, .value = "", .bytes_after = 0 };
@@ -928,6 +930,9 @@ const SubstructureRedirectMask = 1 << 20;
 pub fn close(w: *Window) void {
     w.xim.stop(w.imCtx());
     w.closePopups() catch {};
+    // Those the out buffer couldn't destroy: the connection's end does.
+    for (w.popups[0..w.popups_len]) |pp| w.gpa.free(pp.pixels);
+    w.popups_len = 0;
     w.freePopupResources() catch {};
     const cx = w.selCtx();
     w.clipboard.deinit(cx);
@@ -1035,11 +1040,14 @@ fn imLocal(owner: *anyopaque, b: *const [32]u8) void {
     if (w.inputOffset(card32(b, 12)) == null) return;
     // Its own modifiers for it, late as it may come; the keyboard's
     // (XKB's StateNotify, the latest key's) back after it.
+    // Nor its time: the latest input's stays (a press since).
     const mods = w.keys.mods;
     const group = w.keys.group;
+    const time = w.input_time;
     w.keyEvent(b, b[0] & 0x7f == 2);
     w.keys.mods = mods;
     w.keys.group = group;
+    w.input_time = time;
 }
 
 fn imPush(owner: *anyopaque, e: Event) void {
@@ -1447,6 +1455,14 @@ pub fn nextEvent(w: *Window) ?Event {
 // ponytail: one buffer, so a frame waits for the server to have read
 // the last (ShmCompletion); two would draw while it reads.
 pub fn frame(w: *Window) Error!Buffer {
+    if (w.shm) |*s| if (s.pending > 0 and !s.waiting(Connection.now())) {
+        // A completion that never came: the server may still read the
+        // memory, so the frame goes whole into new memory, a new segment.
+        log.info("no ShmCompletion in {d} ms: the frame goes whole into new memory", .{present_.Shm.completion_ms});
+        try s.retire(&w.conn);
+        w.memory_width = 0;
+        w.stale = true;
+    };
     if (w.memory_width != w.width or w.memory_height != w.height) {
         if (w.shm) |*s| try s.detach(&w.conn);
         w.memory.free();
@@ -1457,9 +1473,7 @@ pub fn frame(w: *Window) Error!Buffer {
         w.memory = try present_.Memory.make(n);
         w.memory_width = w.width;
         w.memory_height = w.height;
-        // Room for a frame in strips (and their headers) while the server
-        // reads slowly; past it they wait for the next frame.
-        w.conn.out_limit = @max(Connection.default_out_limit, n + n / 64 + (64 << 10));
+        w.fitOut();
         if (w.shm) |*s| if (!s.broken) try s.attach(&w.conn, &w.memory);
     }
     return .{
@@ -1469,6 +1483,16 @@ pub fn frame(w: *Window) Error!Buffer {
         .scale = w.scale(),
         .stride = @intCast(w.memory_width),
     };
+}
+
+/// The out buffer's limit: room for the window's frame and each popup's
+/// in strips (and their headers) while the server reads slowly; past it
+/// they wait. Without it a popup bigger than the limit never sends its
+/// last rows (each try starts again at the top).
+fn fitOut(w: *Window) void {
+    var most = w.memory.mem.len;
+    for (w.popups[0..w.popups_len]) |pp| most = @max(most, pp.pixels.len * 4);
+    w.conn.out_limit = @max(Connection.default_out_limit, most + most / 64 + (64 << 10));
 }
 
 fn pixels(w: *const Window) []u32 {
@@ -1494,13 +1518,6 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
         }
     }
     const t = Connection.now();
-    if (w.shm) |*s| if (s.pending > 0 and !s.waiting(t)) {
-        // A completion that never came: taken as read, and the frame
-        // goes whole in case the server missed some of it.
-        log.info("no ShmCompletion in {d} ms: the frame goes whole", .{present_.Shm.completion_ms});
-        s.pending = 0;
-        w.stale = true;
-    };
     const all = [_]Area{.{ .x = 0, .y = 0, .width = f.width, .height = f.height }};
     const areas: []const Area = if (w.stale or w.owed) &all else damage orelse &all;
     w.stale = false;
@@ -1717,13 +1734,14 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             // The size it comes back to: a floating one's, not one the
             // window manager gives as it maximizes (its state on its
             // way: the configure came first).
-            // A state read on its way: kept until it says floating.
-            if (w.floating()) {
+            // A state read on its way, whatever the state was: kept
+            // until it says floating (a restore's configure comes while
+            // the state is still maximized), dropped if it doesn't.
+            if (w.asking(.net_state)) {
                 w.floating_size = .{ w.width, w.height };
-                if (!w.asking(.net_state)) {
-                    w.restore_width = w.toLogical(w.width);
-                    w.restore_height = w.toLogical(w.height);
-                }
+            } else if (w.floating()) {
+                w.restore_width = w.toLogical(w.width);
+                w.restore_height = w.toLogical(w.height);
             }
         },
         // MapNotify, ReparentNotify: mapped by the server (the window
@@ -1947,12 +1965,23 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             if (w.grabbedAway()) return w.awayPress(d.evtype == xinput.ev.button_press, d.detail);
             if (d.evtype == xinput.ev.motion) {
                 w.motion(d.x, d.y);
-                if (w.scroller.scroll(w.devices.find(d.sourceid), &d)) |sc| w.push(.{ .scroll = sc });
+                // A wheel's emulated valuators: its button scrolled
+                // already, but the baseline moves with them.
+                const sc = w.scroller.scroll(w.devices.find(d.sourceid), &d);
+                if (d.flags & xinput.pointer_emulated == 0) if (sc) |s| w.push(.{ .scroll = s });
                 return;
             }
             // Wheels the server also sends as scroll valuators; other
             // emulated buttons (a touchscreen's taps) are clicks, as GTK.
-            if (d.flags & xinput.pointer_emulated != 0 and d.detail >= 4 and d.detail <= 7) return;
+            // The first after the pointer came in is a notch: its
+            // motion only set the baseline.
+            if (d.flags & xinput.pointer_emulated != 0 and d.detail >= 4 and d.detail <= 7) {
+                if (d.evtype == xinput.ev.button_press and w.scroller.seeded(d.sourceid)) switch (xinput.press(d.detail)) {
+                    .wheel => |n| w.push(.{ .scroll = xinput.notch(n) }),
+                    .button => {},
+                };
+                return;
+            }
             w.button(d.detail, d.evtype == xinput.ev.button_press, .{ .x = d.x, .y = d.y, .root_x = d.root_x, .root_y = d.root_y, .button = d.detail, .time = d.time, .device = d.deviceid }, w.keys.modsOf(d.mods));
         },
         xinput.ev.enter, xinput.ev.leave => {
@@ -2436,6 +2465,7 @@ pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
         pp.pixels_height = at[3];
         pp.drawn = false;
         pp.stale = true;
+        w.fitOut();
     }
     const o = w.origin.?;
     return .{
@@ -3075,7 +3105,7 @@ test "x11: MIT-SHM that errs or announces impossible numbers is as none, never a
     }
 }
 
-test "x11: a ShmCompletion that never comes: after its time the next frame goes whole" {
+test "x11: a ShmCompletion that never comes: after its time the next frame goes whole (review of #938: into new memory)" {
     const f = try Fake.start(.{ .no_completion = true });
     defer f.stop();
     var w = try openOn(f);
@@ -3095,11 +3125,22 @@ test "x11: a ShmCompletion that never comes: after its time the next frame goes 
     while (!w.canDraw()) _ = try w.wait(5000);
     try testing.expect(Connection.now() - t >= present_.Shm.completion_ms - 20);
     try testing.expect(Connection.now() - t < present_.Shm.completion_ms + 1000);
+    const old_seg = w.shm.?.seg;
     try w.present(try w.frame(), &.{.{ .x = 0, .y = 0, .width = 1, .height = 1 }});
     try f.waitCount(test_server.shm_major, present_.shm_put_image, 2);
     const second = f.nth(test_server.shm_major, present_.shm_put_image, 1).?;
     try testing.expectEqual(800, second.card16(20)); // whole
     try testing.expectEqual(600, second.card16(22));
+    try testing.expectEqual(1, w.shm.?.pending);
+    // Review of #938: the server may still read the old memory, so the
+    // frame was drawn into new memory under a segment of its own, and a
+    // late completion of the old one isn't the new one's.
+    try testing.expectEqual(2, f.count(test_server.shm_major, present_.shm_attach_fd));
+    try testing.expect(second.card32(32) != old_seg);
+    var late = ev(test_server.shm_first_event, &.{.{ 12, old_seg }});
+    f.send(&late);
+    _ = try w.wait(100);
+    _ = try w.wait(100);
     try testing.expectEqual(1, w.shm.?.pending);
 }
 
@@ -4763,6 +4804,45 @@ test "x11: a resize landing while a state read is on its way is the size come ba
     try testing.expectEqual([2]i32{ 700, 500 }, [2]i32{ w.restore_width, w.restore_height });
 }
 
+test "x11: review of #938: a maximize's configure landing before its state isn't the size come back to after a restore" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    const st = f.atom("_NET_WM_STATE");
+    try w.present(try w.frame(), null);
+    try sendWait(f, &w, &mapNotify(w.window));
+    try settle(&w);
+    // Maximized: its configure before its state's read comes back.
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 1000, 700)));
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    // Floating with no configure in the read: the size as it was.
+    const unmaximized = atomList(1, .{f.atom("_NET_WM_STATE_FULLSCREEN") +% 0x1000});
+    f.setProperty(w.window, st, p.atom, 32, &unmaximized, true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try testing.expectEqual([2]i32{ 800, 600 }, [2]i32{ w.restore_width, w.restore_height });
+    f.setProperty(w.window, st, p.atom, 32, &atomList(2, .{ f.atom("_NET_WM_STATE_MAXIMIZED_VERT"), f.atom("_NET_WM_STATE_MAXIMIZED_HORZ") }), true);
+    _ = try w.wait(1000);
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(w.state.maximized);
+    // Restored the same way: the restore's configure is the size.
+    f.setProperty(w.window, st, p.atom, 32, &unmaximized, false);
+    try sendWait(f, &w, &(test_server.propertyNotify(w.window, st, false) ++ configure(w.window, 810, 610)));
+    try settle(&w);
+    try settle(&w);
+    try testing.expect(!w.state.maximized);
+    try testing.expectEqual([2]i32{ 810, 610 }, [2]i32{ w.restore_width, w.restore_height });
+}
+
 test "x11: activate before mapping: _NET_ACTIVE_WINDOW at the token's time once mapped" {
     const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
     defer f.stop();
@@ -5874,4 +5954,80 @@ test "#793: no XID left for the popups' GC: nothing sent, no popup kept" {
     try testing.expectError(error.OutOfIds, w.syncPopups(&.{menuAsk(1, 10, 20)}));
     try testing.expectEqual(sent, w.conn.sent);
     try testing.expectEqual(0, w.popups_len);
+}
+
+test "x11: review of #938: a key the input method gives back late keeps the latest input's time, not its own" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    w.input_time = 20; // a press after the key
+    var k = ev(2, &.{ .{ 4, 10 }, .{ 12, w.window } });
+    k[1] = 38;
+    imLocal(&w, &k);
+    try testing.expectEqual(20, w.input_time);
+}
+
+test "x11: review of #938: a wheel's emulated valuator motion scrolls nothing (its button did) but moves the baseline; the first notch after entering counts" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    var b: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b, test_server.xi_major, xinput.ev.enter, w.window, 0, 0, 0));
+    // The first notch: its motion sets the baseline, its emulated
+    // button is the notch.
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 10 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_release, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    // The next: its valuators, its emulated button passed over.
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 11 }} });
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 5, .source = 6, .flags = xinput.pointer_emulated });
+    // Motion the server emulated from a wheel's button: no scroll.
+    try sendXi(f, &w, .{ .source = 6, .flags = xinput.pointer_emulated, .valuators = &.{.{ 2, 13 }} });
+    try sendXi(f, &w, .{ .source = 6, .valuators = &.{.{ 2, 14 }} });
+    var evs: [32]Event = undefined;
+    var scrolls: [8]Event.Scroll = undefined;
+    var n: usize = 0;
+    for (takeAll(&w, &evs)) |e| if (e == .scroll) {
+        if (n < scrolls.len) scrolls[n] = e.scroll;
+        n += 1;
+    };
+    try testing.expectEqual(3, n);
+    for (scrolls[0..3]) |s| try testing.expectEqual(1, s.steps_y);
+}
+
+test "x11: review of #938: close frees popups' pixels though the out buffer can't take their DestroyWindow" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    f.flusher = &w.conn;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    _ = (try w.popupFrame(1)).?;
+    w.conn.out_limit = w.conn.queued();
+    w.close();
+}
+
+test "x11: review of #938: a popup bigger than the out buffer's limit raises it: its last rows go too" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = &w.conn;
+    defer w.close();
+    try w.setSize(4, 4);
+    try w.present(try w.frame(), null);
+    var big = menuAsk(1, 10, 20);
+    big.width = 700;
+    big.height = 500;
+    try openPopups(f, &w, &.{big});
+    testing.allocator.free(try w.popupPlaces(testing.allocator));
+    const pf = (try w.popupFrame(1)).?;
+    try testing.expect(w.conn.out_limit >= pf.frame.pixels.len * 4);
+    // A frame of the window made again keeps it.
+    try w.setSize(5, 5);
+    _ = try w.frame();
+    try testing.expect(w.conn.out_limit >= pf.frame.pixels.len * 4);
 }

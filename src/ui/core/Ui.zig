@@ -3656,8 +3656,12 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
 /// state changed: every window is built again.
 fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
     const W = @TypeOf(window.*);
-    if (!@hasDecl(W, "lock")) return false;
     const ws = &ui.windows;
+    if (!@hasDecl(W, "lock")) {
+        // Nothing to do it (X11): dropped, so it isn't asked every turn.
+        ws.lock_ask = null;
+        return false;
+    }
     const was = ws.lock_state;
     if (ws.lock_ask) |want| {
         ws.lock_ask = null;
@@ -9267,6 +9271,18 @@ test "#808: where the session can't be locked, or the compositor ends the lock, 
     try ui.run(std.testing.io, &w, &app, LockApp.build);
     try testing.expectEqual(.none, app.state);
     try testing.expectEqual(0, app.lock_len);
+}
+
+test "#808: review of #938: a lock asked of a backend without session lock is dropped, not asked every turn" {
+    const NoLock = struct { x: u8 = 0 };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: NoLock = .{};
+    for ([_]bool{ true, false }) |want| {
+        ui.windows.lock_ask = want;
+        try testing.expect(!try ui.syncLock(&w));
+        try testing.expectEqual(null, ui.windows.lock_ask);
+    }
 }
 
 test "#808: the compositor's locked coming in a turn of its own: the app's frames see it" {

@@ -359,11 +359,22 @@ pub fn notch(d: [2]f32) Event.Scroll {
 pub const Scroller = struct {
     source: u16 = 0,
     last: [max_axes]?f64 = @splat(null),
+    /// The last motion of a wheel only set a baseline: the emulated
+    /// buttons the server sends after it (`seeded`) are its notches.
+    fresh: bool = false,
 
     /// The next value of each valuator only sets its baseline (the
     /// pointer came in).
     pub fn reset(s: *Scroller) void {
         s.last = @splat(null);
+        s.fresh = false;
+    }
+
+    /// Whether an emulated wheel button from `source` stands for a notch
+    /// its motion didn't give: the motion before it, the first after
+    /// `reset` (the pointer came in), only set the baseline.
+    pub fn seeded(s: *const Scroller, source: u16) bool {
+        return s.fresh and s.source == source;
     }
 
     /// The scroll `p` makes on `dev` (its source device), null for none.
@@ -372,15 +383,20 @@ pub const Scroller = struct {
             s.reset();
             s.source = p.sourceid;
         }
+        s.fresh = false;
         const d = dev orelse return null;
         var units: [2]f64 = .{ 0, 0 };
+        var baseline = false;
         for (d.axes[0..d.n_axes], s.last[0..d.n_axes]) |a, *last| {
             const v = p.valuator(a.number) orelse continue;
             if (!std.math.isFinite(v)) continue;
-            if (last.*) |was| units[@intFromBool(a.vertical)] += (v - was) / a.increment;
+            if (last.*) |was| units[@intFromBool(a.vertical)] += (v - was) / a.increment else baseline = true;
             last.* = v;
         }
-        if (units[0] == 0 and units[1] == 0) return null;
+        if (units[0] == 0 and units[1] == 0) {
+            s.fresh = baseline and !d.touchpad;
+            return null;
+        }
         const ux: f32 = @floatCast(std.math.clamp(units[0], -1e4, 1e4));
         const uy: f32 = @floatCast(std.math.clamp(units[1], -1e4, 1e4));
         var out: Event.Scroll = .{ .x = ux * pixels_per_unit, .y = uy * pixels_per_unit, .source = if (d.touchpad) .finger else .wheel };
