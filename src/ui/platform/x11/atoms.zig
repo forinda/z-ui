@@ -19,7 +19,8 @@
 //! (https://specifications.freedesktop.org/startup-notification-spec/latest/)
 //! and _NET_WM_USER_TIME; #930: the input drivers' valuator labels
 //! ("Abs Pressure", "Abs Tilt X", "Abs Tilt Y", xserver's
-//! xserver-properties.h). The predefined atoms
+//! xserver-properties.h); #933: XDND's (XdndAware, XdndEnter...,
+//! https://freedesktop.org/wiki/Specifications/XDND/). The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -125,6 +126,33 @@ pub const Atoms = struct {
     abs_pressure: u32,
     abs_tilt_x: u32,
     abs_tilt_y: u32,
+    // #933: XDND (https://freedesktop.org/wiki/Specifications/XDND/):
+    // its messages, properties, actions and selection (`xdnd_`: Xdnd in
+    // camel case), the property drops are read into, a drag icon's window
+    // type, and the MIME types drops are offered in (`label_names`).
+    xdnd_aware: u32,
+    xdnd_proxy: u32,
+    xdnd_enter: u32,
+    xdnd_position: u32,
+    xdnd_status: u32,
+    xdnd_leave: u32,
+    xdnd_drop: u32,
+    xdnd_finished: u32,
+    xdnd_selection: u32,
+    xdnd_type_list: u32,
+    xdnd_action_copy: u32,
+    xdnd_action_move: u32,
+    xdnd_action_ask: u32,
+    xdnd_action_list: u32,
+    xdnd_action_description: u32,
+    zui_xdnd: u32,
+    zui_xdnd_2: u32,
+    net_wm_window_type_dnd: u32,
+    mime_uri_list: u32,
+    mime_text_utf8: u32,
+    mime_text: u32,
+    mime_png: u32,
+    mime_jpeg: u32,
 };
 
 /// Atoms whose names aren't their fields' in capitals.
@@ -132,6 +160,11 @@ const label_names = .{
     .{ "abs_pressure", "Abs Pressure" },
     .{ "abs_tilt_x", "Abs Tilt X" },
     .{ "abs_tilt_y", "Abs Tilt Y" },
+    .{ "mime_uri_list", "text/uri-list" },
+    .{ "mime_text_utf8", "text/plain;charset=utf-8" },
+    .{ "mime_text", "text/plain" },
+    .{ "mime_png", "image/png" },
+    .{ "mime_jpeg", "image/jpeg" },
 };
 
 /// Each field's atom name.
@@ -148,12 +181,29 @@ pub const names = blk: {
         const private = std.mem.startsWith(u8, f, "net_") or std.mem.startsWith(u8, f, "motif_") or std.mem.startsWith(u8, f, "gtk_") or
             (std.mem.startsWith(u8, f, "xim_") and !std.mem.eql(u8, f, "xim_servers"));
         o.* = if (private) "_" ++ &n else &n;
+        // xdnd_type_list → XdndTypeList.
+        if (std.mem.startsWith(u8, f, "xdnd_")) o.* = camel(f);
         for (label_names) |l| if (std.mem.eql(u8, f, l[0])) {
             o.* = l[1];
         };
     }
     break :blk out;
 };
+
+/// `xdnd_type_list` as XDND names it: XdndTypeList.
+fn camel(comptime f: []const u8) []const u8 {
+    comptime var out: []const u8 = "Xdnd";
+    comptime var up = true;
+    inline for (f["xdnd_".len..]) |c| {
+        if (c == '_') {
+            up = true;
+            continue;
+        }
+        out = out ++ &[1]u8{if (up) std.ascii.toUpper(c) else c};
+        up = false;
+    }
+    return out;
+}
 
 /// Interns every atom in `Atoms`, waiting (until `deadline`) for the
 /// replies after sending all the requests. `Malformed` when a reply
@@ -207,6 +257,12 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "net_wm_user_time", "_NET_WM_USER_TIME" },
         .{ "abs_pressure", "Abs Pressure" },
         .{ "abs_tilt_y", "Abs Tilt Y" },
+        .{ "xdnd_aware", "XdndAware" },
+        .{ "xdnd_type_list", "XdndTypeList" },
+        .{ "xdnd_action_description", "XdndActionDescription" },
+        .{ "zui_xdnd_2", "ZUI_XDND_2" },
+        .{ "net_wm_window_type_dnd", "_NET_WM_WINDOW_TYPE_DND" },
+        .{ "mime_text_utf8", "text/plain;charset=utf-8" },
     };
     @setEvalBranchQuota(10_000);
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
@@ -222,7 +278,7 @@ test "x11: atoms are interned in one round trip; None is Malformed" {
         try testing.expectEqualStrings("WM_DELETE_WINDOW", f.atomName(a.wm_delete_window));
         try testing.expectEqualStrings("_NET_WM_WINDOW_TYPE_NORMAL", f.atomName(a.net_wm_window_type_normal));
         // One InternAtom each, numbered in order.
-        var reqs: [64]@import("test_server.zig").Request = undefined;
+        var reqs: [128]@import("test_server.zig").Request = undefined;
         const got = f.requests(&reqs);
         try testing.expectEqual(names.len, got.len);
         for (got, 1..) |r, i| try testing.expectEqual(i, r.seq);

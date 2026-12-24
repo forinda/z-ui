@@ -416,6 +416,7 @@ test {
     _ = @import("platform/x11/ewmh.zig");
     _ = @import("platform/x11/popup.zig");
     _ = @import("platform/x11/xim.zig");
+    _ = @import("platform/x11/xdnd.zig");
     _ = @import("platform/event.zig");
     _ = @import("platform/headless/Window.zig");
     _ = @import("platform/wall_timer.zig");

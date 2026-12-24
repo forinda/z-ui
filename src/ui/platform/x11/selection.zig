@@ -17,6 +17,10 @@
 //! pair answered as a request of its own, those that weren't None in
 //! the list written back, one SelectionNotify.
 //!
+//! #933: XdndSelection is a selection of its own (`Which.xdnd`): a drag
+//! out's data served as a copy's, a drop read as one type straight away
+//! (`readAs`, `takeRead`).
+//!
 //! #932: at exit the copy is handed to a clipboard manager
 //! (https://www.freedesktop.org/wiki/ClipboardManager/, `save`): the
 //! types in SAVE_TARGETS, ConvertSelection of CLIPBOARD_MANAGER, the
@@ -50,7 +54,7 @@
 //! read is reused for `reuse_ms`, not until the owner changes; TARGETS
 //! refused: UTF8_STRING asked alone; PRIMARY not handed to a clipboard
 //! manager; one MULTIPLE read at a time, its INCR pairs within
-//! `max_transfers`; no XDND (#933); INCR answers copy their data, at most
+//! `max_transfers`; INCR answers copy their data, at most
 //! `max_transfers`; one read at a time, one read's data kept (an app
 //! pasting two offered types each frame reads them in turn); a copy before any input stays in
 //! the window; a requestor gone is seen by BadWindow or the timeout;
@@ -101,7 +105,7 @@ pub const save_total_ms = 5000;
 pub const Saved = enum { none, waiting, done, refused, timed_out };
 
 /// Which selection.
-pub const Which = enum { clipboard, primary };
+pub const Which = enum { clipboard, primary, xdnd };
 
 /// PropertyNotify's states: a new value, and deleted.
 pub const new_value = 0;
@@ -365,10 +369,10 @@ pub const Ctx = struct {
     time: u32,
     /// The monotonic clock (ms).
     now: i64,
-    /// Every selection's answers (the clipboard's and the primary's): a
-    /// requestor's mask goes back only when none of them still goes to
-    /// it.
-    answers: [2]?*const [max_transfers]Transfer = .{ null, null },
+    /// Every selection's answers (the clipboard's, the primary's and
+    /// #933's XdndSelection's): a requestor's mask goes back only when
+    /// none of them still goes to it.
+    answers: [3]?*const [max_transfers]Transfer = .{ null, null, null },
 };
 
 /// An INCR answer going to a requestor.
@@ -611,6 +615,39 @@ pub const Selection = struct {
         rd.want_len = want_len;
         rd.stage = .targets;
         rd.deadline = cx.now + s.read_timeout;
+    }
+
+    /// #933: reads the owner's data as `target` straight away (a drop:
+    /// XDND's type list said what it has), at `cx.time` (the drop's), no
+    /// TARGETS asked; STRING widened from Latin-1 (`latin1`). The read's
+    /// end as any read's (`announce`, then `takeRead`). False when the
+    /// out buffer can't take the request now: nothing asked.
+    pub fn readAs(s: *Selection, cx: Ctx, target: u32, latin1: bool) Connection.Error!bool {
+        const rd = &s.read;
+        rd.bytes.deinit(s.gpa);
+        rd.* = .{};
+        try s.ask(cx, target, 0, latin1);
+        return rd.stage == .data;
+    }
+
+    /// #933: a `readAs` read finished: its data (the caller's to free),
+    /// or not ok when it failed; the read forgotten. Null while it goes.
+    /// (XdndSelection's reads are all `readAs`'s.)
+    pub fn takeRead(s: *Selection) ?struct { ok: bool, data: []u8 } {
+        const rd = &s.read;
+        if (rd.stage != .done) return null;
+        const data = rd.bytes.toOwnedSlice(s.gpa) catch {
+            rd.bytes.clearAndFree(s.gpa);
+            rd.* = .{};
+            return .{ .ok = false, .data = &.{} };
+        };
+        const ok = rd.ok;
+        rd.* = .{};
+        if (!ok) {
+            s.gpa.free(data);
+            return .{ .ok = false, .data = &.{} };
+        }
+        return .{ .ok = true, .data = data };
     }
 
     /// `internNow`'s answer when the out buffer can't take it now.
@@ -996,7 +1033,7 @@ pub const Selection = struct {
     /// The targets the copy is offered as (TARGETS' answer); `meta`:
     /// TARGETS, TIMESTAMP and MULTIPLE too, else the data's alone
     /// (SAVE_TARGETS').
-    fn targetList(s: *const Selection, cx: Ctx, list: *[max_targets]u32, meta: bool) []const u32 {
+    pub fn targetList(s: *const Selection, cx: Ctx, list: *[max_targets]u32, meta: bool) []const u32 {
         const a = cx.atoms;
         var n: usize = 0;
         if (meta) for ([_]u32{ a.targets, a.timestamp, a.multiple }) |x| add(list, &n, x);
@@ -2673,7 +2710,7 @@ test "x11 clipboard: server times wrap: a request and a clear just past 0xffffff
 
 /// The window's selection context, as its own `selCtx` (test-only).
 fn ctxOf(w: *Window) Ctx {
-    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers } };
+    return .{ .conn = w.conn, .window = w.window, .root = w.root, .names = &w.names, .atoms = &w.atoms, .scratch = w.scratch, .time = w.input_time, .now = Connection.now(), .answers = .{ &w.clipboard.transfers, &w.primary.transfers, &w.dnd.transfers } };
 }
 
 /// A MULTIPLE request of the clipboard from `who`, its pairs set in its

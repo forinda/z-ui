@@ -39,6 +39,8 @@
 //! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
+//! #933: TranslateCoordinates from the root through a stack of windows
+//! (`setStack`): a drag out's look for its target.
 //! #928: one listening on TCP (`startTcp`, `tcpListener`, `localPort`).
 //!
 //! Linux only.
@@ -290,6 +292,10 @@ pub const Fake = struct {
     /// The window the pointer is in and the one under it (`pointerIn`).
     pointer_in: u32 = 0,
     pointer_under: u32 = 0,
+    /// #933: windows TranslateCoordinates from the root finds
+    /// (`setStack`): XID, its child under any point, its place on the
+    /// root.
+    stack: [8][4]i32 = @splat(.{ 0, 0, 0, 0 }),
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -538,6 +544,20 @@ pub const Fake = struct {
         f.acquire();
         defer f.release();
         f.opts.origin = .{ x, y };
+    }
+
+    /// #933: TranslateCoordinates from the root into `window` answers
+    /// `child` (0: none) as the child under the point, and the point less
+    /// `x`, `y` (the window's place on the root); the root's own entry
+    /// names the top-level window under the pointer.
+    pub fn setStack(f: *Fake, window: u32, child: u32, x: i32, y: i32) void {
+        f.acquire();
+        defer f.release();
+        for (&f.stack) |*e| if (e[0] == 0 or e[0] == @as(i32, @bitCast(window))) {
+            e.* = .{ @bitCast(window), @bitCast(child), x, y };
+            return;
+        };
+        unreachable;
     }
 
     /// #936: the pointer is in window `xid` (mapped), over `under` (0:
@@ -936,6 +956,16 @@ pub const Fake = struct {
             },
             40 => switch (f.opts.origin_reply) { // TranslateCoordinates
                 .ok, .other_screen => {
+                    // #933: from the root into a window of the stack.
+                    const src = std.mem.readInt(u32, req[4..8], .little);
+                    const dst = std.mem.readInt(u32, req[8..12], .little);
+                    if (src == 0x100) for (f.stack) |e| if (e[0] != 0 and @as(u32, @bitCast(e[0])) == dst) {
+                        out[1] = 1;
+                        std.mem.writeInt(u32, out[8..12], @bitCast(e[1]), .little);
+                        std.mem.writeInt(i16, out[12..14], @intCast(std.mem.readInt(i16, req[12..14], .little) - e[2]), .little);
+                        std.mem.writeInt(i16, out[14..16], @intCast(std.mem.readInt(i16, req[14..16], .little) - e[3]), .little);
+                        return f.write(&out);
+                    };
                     out[1] = @intFromBool(f.opts.origin_reply == .ok);
                     var at: [2]i32 = .{ f.opts.origin[0], f.opts.origin[1] };
                     for (f.opts.window_origins) |o| if (o[0] == std.mem.readInt(u32, req[4..8], .little)) {
