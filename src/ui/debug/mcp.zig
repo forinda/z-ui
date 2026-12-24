@@ -52,6 +52,7 @@ const tools = [_]Tool{
     .{ .name = "wait_idle", .description = "Waits until the app has handled all input and drawn its last frame.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
     .{ .name = "windows", .description = "The app's open windows: id (0 is the main one), title, width and height (pixels), and whether it has the keyboard focus. The other tools take a window id.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "logs", .description = "The app's recent log lines, oldest first (the last few thousand kept): seq, time (ms since 1970), level, scope (wayland, x11, core, net...), text. Filter by the least level, by scopes, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\",\"enum\":[\"error\",\"warning\",\"info\",\"debug\"],\"description\":\"the least severe level wanted; debug by default\"},\"scopes\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"only these scopes; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}}}" },
 };
 
 /// What an MCP server says of itself, and the tools it has.
@@ -66,7 +67,7 @@ pub const Info = struct {
 /// zui-mcp's.
 const zui_info: Info = .{
     .name = "zui-mcp",
-    .instructions = "Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.",
+    .instructions = "Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again; logs shows what the app logged. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.",
     .tools = &tools,
 };
 

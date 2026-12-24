@@ -255,6 +255,9 @@ pub const headless = struct {
 /// The debug server: JSON-RPC over a Unix socket for tests and agents
 /// (set `Ui.debug`).
 pub const DebugServer = @import("debug/Server.zig");
+/// Debug tools (#942): the log ring debug clients read (`debug.logFn`
+/// for `std_options.logFn`, or `debug.record` from an app's own).
+pub const debug = @import("debug/debug.zig");
 
 /// The Wayland backend, for apps that connect themselves (a socket of
 /// their own, a test compositor); most use `Window`.
@@ -513,6 +516,7 @@ test {
     _ = @import("platform/portal/tray.zig");
     _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");
+    _ = @import("debug/log.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
