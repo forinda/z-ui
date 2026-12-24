@@ -118,6 +118,8 @@ const Open = struct {
     /// when opened by keys (`openSub`), and its menu (`focus_back`)
     /// having the keyboard keeps it open.
     nested: bool = false,
+    /// What it is to the system (#936): a submenu its menu's.
+    kind: popup.Kind = .menu,
 };
 
 /// The menu `id` while `open`: a popup with `items`, highlighted by the
@@ -194,7 +196,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
     const w = @max(o.min_w, width(f, items) + 2 * pad);
     const value = if (st.highlight) |k| try std.fmt.allocPrint(f.arena, "{d}", .{k}) else "";
     try f.pushId(id);
-    const pop = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value }) orelse {
+    const pop = try popup.beginPopup(f, @src(), open, o.anchor, w, h, .{ .side = o.side, .role = .menu, .label = o.label, .value = value, .kind = o.kind }) orelse {
         f.popId();
         try close(f, id, st, o);
         return .{};
@@ -275,7 +277,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         // Its submenu, inside this popup: a press in it keeps this open.
         if (st.sub == k and !it.disabled and has_sub) {
             const sid = subId(id, k);
-            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right, .nested = true });
+            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right, .nested = true, .kind = o.kind });
             if (r.chosen) |c_| {
                 res.chosen = k;
                 res.sub = c_;
@@ -512,9 +514,10 @@ fn inside(r: Rect, area: Rect) bool {
 /// more button): `items` in a popup below `anchor` while `open.*`, its
 /// first item highlighted; the keyboard goes back to `owner` when it
 /// closes. The owner opens it by setting `open`. Returns the item
-/// chosen (its action fired), in the frame it is.
+/// chosen (its action fired), in the frame it is. On a surface of its
+/// own it is a dropdown menu (#936), as a menu bar's.
 pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []const Item, opts: Options) !?Pick {
-    const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner });
+    const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner, .kind = .dropdown_menu });
     return .{ .item = r.chosen orelse return null, .sub = r.sub };
 }
 
@@ -528,7 +531,7 @@ const DropState = struct { open: bool = false };
 pub fn optionsMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, options: []const []const u8, selected: usize, name: []const u8) !?usize {
     const items = try f.arena.alloc(Item, options.len);
     for (options, items, 0..) |o, *it, k| it.* = .{ .label = o, .checked = k == selected };
-    const r = try menuPopup(f, Id.of(owner, @src(), 0), open, items, .{ .anchor = anchor, .min_w = anchor.w, .label = name, .start = selected, .focus_back = owner });
+    const r = try menuPopup(f, Id.of(owner, @src(), 0), open, items, .{ .anchor = anchor, .min_w = anchor.w, .label = name, .start = selected, .focus_back = owner, .kind = .combo });
     return r.chosen;
 }
 
@@ -740,7 +743,7 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         }
         var open = true;
         const back = if (st.by_keys) tids[k] else st.focus_before;
-        const r = try menuPopup(f, mid, &open, m.items, .{ .anchor = t, .label = marks[k].text, .start = st.start, .focus_back = back });
+        const r = try menuPopup(f, mid, &open, m.items, .{ .anchor = t, .label = marks[k].text, .start = st.start, .focus_back = back, .kind = .dropdown_menu });
         if (r.chosen) |item| chosen = .{ .menu = k, .item = item, .sub = r.sub };
         if (!open) {
             st.open = null;
@@ -2313,4 +2316,60 @@ test "#763: popupMenu through widgets: opened by the app, Enter picks its first 
     try testing.expect(!open);
     try Run.frame(&t, &open, &owner, &picked);
     try testing.expectEqual(owner, t.ui.input.focused);
+}
+
+test "#936: on surfaces of their own each menu says what it is: a menu bar's and a popup menu's dropdown menus, a context menu and its submenu menus, an options menu a combo box's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try fileBar(&f);
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try fileBar(&f);
+    try testing.expectEqual(1, f.popup_asks.items.len);
+    try testing.expectEqual(popup.Kind.dropdown_menu, f.popup_asks.items[0].kind);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    var open_a = true;
+    var open_b = true;
+    _ = try popupMenu(&f, f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 40, .h = 20 }, &open_a, &insert, .{});
+    _ = try optionsMenu(&f, f.id(@src(), 1), .{ .x = 200, .y = 0, .w = 40, .h = 20 }, &open_b, &.{ "A", "B" }, 0, "Pick");
+    try f.end();
+    try testing.expectEqual(2, f.popup_asks.items.len);
+    try testing.expectEqual(popup.Kind.dropdown_menu, f.popup_asks.items[0].kind);
+    try testing.expectEqual(popup.Kind.combo, f.popup_asks.items[1].kind);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try insertCtx(&f);
+    rightClick(&t, 50, 40);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try insertCtx(&f);
+    hover(&t, node(&f, .menuitem, "Shape").?);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try insertCtx(&f);
+    try testing.expectEqual(2, f.popup_asks.items.len);
+    for (f.popup_asks.items) |a| try testing.expectEqual(popup.Kind.menu, a.kind);
+    // A menu bar's submenu: its menu's, a dropdown menu.
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try subBar(&f);
+    clickOn(&t, node(&f, .menuitem, "File").?);
+    f = try t.frame(400, 300, 1);
+    f.popup_native = true;
+    _ = try subBar(&f);
+    t_ui.key(&t.ui, .down);
+    t_ui.key(&t.ui, .down); // Shape
+    t_ui.key(&t.ui, .right);
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        f.popup_native = true;
+        _ = try subBar(&f);
+    }
+    try testing.expectEqual(2, f.popup_asks.items.len);
+    for (f.popup_asks.items) |a| try testing.expectEqual(popup.Kind.dropdown_menu, a.kind);
 }

@@ -26,6 +26,10 @@
 //! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
 //! `grab_status` (the first `grab_refusals` refused), each CRTC's place (`crtc_rects`).
 //! #794: InternAtom's only-if-exists (None for a name nobody interned).
+//! #936: XFIXES (QueryVersion, SelectSelectionInput) and its
+//! SelectionNotify of the compositing manager's selection
+//! (`setCompositor`, `xfixesNotify`); XIQueryDevice without a master
+//! pointer (`no_master_pointer`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -53,6 +57,9 @@ pub const render_first_error = 142;
 /// RANDR's.
 pub const randr_major = 140;
 pub const randr_first_event = 89;
+/// #936: XFIXES'.
+pub const xfixes_major = 141;
+pub const xfixes_first_event = 95;
 
 /// How the fake answers.
 pub const Options = struct {
@@ -156,6 +163,13 @@ pub const Options = struct {
     /// Each CRTC's place on the root (x, y, width, height), in
     /// `crtcs`' order; past them 1920 × 1080 at 0, 0.
     crtc_rects: []const [4]i32 = &.{},
+    /// #936: XFIXES offered (QueryVersion answered 5.0,
+    /// SelectSelectionInput logged); the compositing manager comes and
+    /// goes by `setCompositor` and `xfixesNotify`.
+    xfixes: bool = false,
+    /// #936: XIQueryDevice lists no master pointer (the virtual core
+    /// pointer listed as a slave).
+    no_master_pointer: bool = false,
 };
 
 /// A property the test set on a window (`setProperty`), or the client
@@ -458,6 +472,41 @@ pub const Fake = struct {
     fn isGone(f: *Fake, window: u32) bool {
         for (f.gone) |g| if (g != 0 and g == window) return true;
         return false;
+    }
+
+    /// #936: a compositing manager runs from now on (GetSelectionOwner
+    /// of _NET_WM_CM_S<n> says so), or none.
+    pub fn setCompositor(f: *Fake, on: bool) void {
+        f.acquire();
+        defer f.release();
+        f.opts.compositor = on;
+    }
+
+    /// #936: TranslateCoordinates answers the window at `x`, `y` on the
+    /// root from now on (it moved).
+    pub fn setOrigin(f: *Fake, x: i16, y: i16) void {
+        f.acquire();
+        defer f.release();
+        f.opts.origin = .{ x, y };
+    }
+
+    /// #936: XFIXES' SelectionNotify of _NET_WM_CM_S<compositor_screen>
+    /// on the root: `subtype` (0 SetSelectionOwner, 1
+    /// SelectionWindowDestroy, 2 SelectionClientClose), the new `owner`;
+    /// `sent`: as another client's SendEvent (the top bit); `selection`:
+    /// another selection's atom instead (0: the compositor's).
+    pub fn xfixesNotify(f: *Fake, subtype: u8, owner: u32, sent: bool, selection: u32) void {
+        f.acquire();
+        defer f.release();
+        var cm: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&cm, "_NET_WM_CM_S{d}", .{f.opts.compositor_screen}) catch unreachable;
+        var b: [32]u8 = @splat(0);
+        b[0] = if (sent) xfixes_first_event | 0x80 else xfixes_first_event;
+        b[1] = subtype;
+        std.mem.writeInt(u32, b[4..8], 0x100, .little); // the root
+        std.mem.writeInt(u32, b[8..12], owner, .little);
+        std.mem.writeInt(u32, b[12..16], if (selection != 0) selection else f.internLocked(name), .little);
+        f.write(&b);
     }
 
     /// Hangs up on the client.
@@ -807,6 +856,7 @@ pub const Fake = struct {
                     .{ "XInputExtension", f.opts.xi, .{ xi_major, 66, 129 } },
                     .{ "RENDER", f.opts.render, .{ render_major, 0, render_first_error } },
                     .{ "RANDR", f.opts.randr, .{ randr_major, randr_first_event, 147 } },
+                    .{ "XFIXES", f.opts.xfixes, .{ xfixes_major, xfixes_first_event, 150 } },
                 }) |e| if (e[1] and std.mem.eql(u8, name, e[0])) {
                     out[8] = 1;
                     out[9..12].* = e[2];
@@ -857,7 +907,10 @@ pub const Fake = struct {
                 xinput.op.query_device => {
                     if (f.opts.unanswered) return;
                     var b: [1024]u8 = undefined;
-                    f.write(xinput.testDevices(&b, seq16));
+                    const devs = xinput.testDevices(&b, seq16);
+                    // The first device's use: a slave pointer.
+                    if (f.opts.no_master_pointer) std.mem.writeInt(u16, b[34..36], 3, .little);
+                    f.write(devs);
                 },
                 xinput.op.grab_device => {
                     out[8] = f.grabStatus();
@@ -909,6 +962,10 @@ pub const Fake = struct {
                     f.write(randr.testCrtcAt(&b, seq16, mode, rect));
                 },
                 else => {},
+            },
+            xfixes_major => if (req[1] == 0) { // XFixesQueryVersion
+                std.mem.writeInt(u32, out[8..12], 5, .little);
+                f.write(&out);
             },
             shm_major => switch (req[1]) {
                 0 => { // QueryVersion

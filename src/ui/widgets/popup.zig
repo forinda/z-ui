@@ -40,6 +40,8 @@ const platform_frame = @import("../platform/frame.zig");
 
 /// Which side of its anchor a popup goes.
 pub const Side = platform_frame.Side;
+/// What a popup is to the system (#936: X11's window types).
+pub const Kind = platform_frame.PopupKind;
 
 /// Where a popup goes in a window (`frame.place`, shared with the X11
 /// backend's popups of their own).
@@ -56,6 +58,9 @@ pub const Options = struct {
     label: []const u8 = "",
     /// Its value in the semantic tree (a menu's highlighted item).
     value: []const u8 = "",
+    /// What it is to the system on a surface of its own (#936: a menu,
+    /// a dropdown menu, a combo box's list).
+    kind: Kind = .menu,
 };
 
 /// Where the popup and the popups open inside it (submenus) were last
@@ -138,7 +143,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const blur = 16 * f.scale;
     // A menu takes the pointer and keys while open (a grab); its shadow
     // is drawn on its surface around it.
-    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .margin = @ceil(1.5 * blur + 1) });
+    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(1.5 * blur + 1) });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as

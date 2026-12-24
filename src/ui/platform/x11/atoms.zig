@@ -14,7 +14,8 @@
 //! through (ZUI_CLIPBOARD, ZUI_PRIMARY, and _2 of each after an INCR
 //! read cut short); #932: CLIPBOARD_MANAGER and SAVE_TARGETS
 //! (https://www.freedesktop.org/wiki/ClipboardManager/), MULTIPLE and
-//! ATOM_PAIR (§ 2.6.2). The predefined atoms
+//! ATOM_PAIR (§ 2.6.2); #936: _NET_WM_WINDOW_TYPE_DROPDOWN_MENU and
+//! _COMBO. The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -86,6 +87,9 @@ pub const Atoms = struct {
     net_wm_cm_s: u32,
     net_wm_window_type_popup_menu: u32,
     net_wm_window_type_tooltip: u32,
+    // #936: a dropdown menu's and a combo box's.
+    net_wm_window_type_dropdown_menu: u32,
+    net_wm_window_type_combo: u32,
     // #794: XIM (the XIM Transport Specification's X transport): the
     // root's list of servers, the connect and data messages, the
     // properties zui sends long messages in.
