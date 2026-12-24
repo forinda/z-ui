@@ -845,5 +845,127 @@ fn backlogOnce(gpa: std.mem.Allocator, r: *Log.Ring) !void {
     defer parsed.deinit();
     try testing.expectEqual(5, parsed.value.array.items.len);
     try testing.expectEqualStrings("line 19", parsed.value.array.items[4].object.get("text").?.string);
-    try testing.expectEqual(20, lines.next);
+    try testing.expectEqual(20, lines.next.seq);
+}
+
+test "#942: a follower whose window is full isn't woken for each line; read, its lines flow and wake it again" {
+    var buf: [32 << 10]u8 = undefined;
+    var ring: Log.Ring = .init(&buf);
+    const r = &ring;
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit(); // before the ring goes
+    s.server.log_ring = r;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logs\",\"params\":{\"follow\":true}}");
+    try s.run();
+    _ = try s.reply(arena);
+    var line: [1000]u8 = @splat('w');
+    var turns: usize = 0;
+    while (s.server.clients[0].?.out.items.len - s.server.clients[0].?.sent < Server.stream_window) : (turns += 1) {
+        try testing.expect(turns < 500);
+        for (0..16) |_| r.push(.info, "core", &line);
+        try s.run();
+    }
+    // The turn that filled it armed the wake: one more, then none.
+    r.push(.info, "core", "no room for it");
+    try s.run();
+    r.push(.info, "core", "nor this");
+    try testing.expect(!readable(s.server.epoll));
+    try s.run();
+    r.push(.info, "core", "nor that");
+    try testing.expect(!readable(s.server.epoll));
+    // Read all: the server sends the rest as room comes.
+    var got: usize = 0;
+    while (try lineWithin(&s, arena, 200)) |_| {
+        got += 1;
+        if (got % 50 == 0) try s.run();
+        _ = arena_state.reset(.retain_capacity);
+    }
+    try s.run();
+    while (try lineWithin(&s, arena, 200)) |_| _ = arena_state.reset(.retain_capacity);
+    // Caught up: the next line wakes the loop.
+    r.push(.info, "core", "the newest");
+    try testing.expect(readable(s.server.epoll));
+    try s.run();
+    try testing.expectEqualStrings("the newest", (try lineWithin(&s, arena, 1000)).?.object.get("params").?.object.get("text").?.string);
+}
+
+test "#942: lines streamed out of memory stay for the next turn, the loop going on" {
+    var buf: [32 << 10]u8 = undefined;
+    var ring: Log.Ring = .init(&buf);
+    const r = &ring;
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit(); // before the ring goes
+    s.server.log_ring = r;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logs\",\"params\":{\"follow\":true}}");
+    try s.run();
+    _ = try s.reply(arena);
+    // Each allocation in turn fails, the notifications' and the queue's.
+    for ([_]usize{ 1, 16 }) |n| {
+        var fail: usize = 0;
+        while (true) : (fail += 1) {
+            for (0..n) |j| {
+                var text: [600]u8 = @splat('q');
+                _ = std.fmt.bufPrint(&text, "{d}-{d}-{d}", .{ n, fail, j }) catch unreachable;
+                r.push(.info, "core", &text);
+            }
+            // All sent: the queue let go, so the send must allocate.
+            const c = &s.server.clients[0].?;
+            try testing.expectEqual(c.sent, c.out.items.len);
+            c.out.clearAndFree(testing.allocator);
+            c.sent = 0;
+            var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail });
+            s.server.gpa = failing.allocator();
+            try s.run();
+            s.server.gpa = testing.allocator;
+            if (failing.has_induced_failure) {
+                try testing.expectEqual(null, try lineWithin(&s, arena, 20));
+                try s.run();
+            }
+            for (0..n) |j| {
+                const v = (try lineWithin(&s, arena, 1000)).?.object;
+                try testing.expectEqualStrings("log", v.get("method").?.string);
+                var want: [32]u8 = undefined;
+                try testing.expect(std.mem.startsWith(u8, v.get("params").?.object.get("text").?.string, try std.fmt.bufPrint(&want, "{d}-{d}-{d}q", .{ n, fail, j })));
+            }
+            _ = arena_state.reset(.retain_capacity);
+            if (!failing.has_induced_failure) break;
+        }
+    }
+}
+
+test "#942: a server going leaves another's wake attached to the ring" {
+    var buf: [8 << 10]u8 = undefined;
+    var ring: Log.Ring = .init(&buf);
+    const r = &ring;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b: Setup = .{};
+    try b.init();
+    defer b.deinit(); // before the ring goes
+    b.server.log_ring = r;
+    var a: Setup = .{};
+    try a.init();
+    var a_open = true;
+    defer if (a_open) a.deinit();
+    a.server.log_ring = r;
+    const follow = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logs\",\"params\":{\"follow\":true}}";
+    a.send(follow);
+    try a.run();
+    _ = try a.reply(arena);
+    b.send(follow);
+    try b.run();
+    _ = try b.reply(arena);
+    a.deinit();
+    a_open = false;
+    r.push(.info, "core", "for b");
+    try testing.expect(readable(b.server.epoll));
 }

@@ -60,10 +60,13 @@
 //! when the socket takes more (epoll `EPOLLOUT` wakes the loop): a client
 //! slow to read holds nothing up. One that leaves more than `max_queued`
 //! bytes unread is dropped. Log lines are streamed only while a client
-//! has less than `stream_window` unread: past it they wait in the ring,
-//! and those it lets go meanwhile are counted (`dropped`), the
-//! connection kept. Lines from other threads wake the loop through an
-//! eventfd in `epoll`, written only while a client follows.
+//! has less than `stream_window` unread (a soft bound: the last chunk
+//! sent may pass it by up to 16 KiB of lines, more as JSON escapes
+//! them): past it they wait in the ring, and those it lets go meanwhile
+//! are counted (`dropped`), the connection kept. Lines from other
+//! threads wake the loop through an eventfd in `epoll`, written only
+//! while a follower has room (one held at its window wakes it as it
+//! reads: EPOLLOUT).
 // ponytail: Linux only (Unix socket, epoll). Screenshots are stored
 // PNGs, base64: big for a big window (compress or scale them if that
 // shows).
@@ -104,6 +107,9 @@ log_ring: *Log.Ring = &Log.ring,
 wake: linux.fd_t = -1,
 /// `wake` is the ring's (`Ring.attach`).
 attached: bool = false,
+/// The last turn's lines ran out of memory: not `pending`, so the loop
+/// doesn't spin on it; the next line or request tries again.
+log_failed: bool = false,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -114,7 +120,7 @@ pub const max_text = 4096;
 /// Most a client may send ahead of what has been handled.
 const max_buffered = 1 << 20;
 /// Log lines are streamed to a client only while it has less than this
-/// unread.
+/// unread (soft: the chunk that passes it is sent whole).
 pub const stream_window = 64 << 10;
 /// Most scopes a `logs` filter names, and their longest name.
 pub const max_scopes = 16;
@@ -163,8 +169,8 @@ pub const Filter = struct {
 
 const Follow = struct {
     filter: Filter,
-    /// The next line's seq.
-    cursor: u64,
+    /// Where its next line is.
+    cursor: Log.Cursor,
 };
 
 const Waiting = struct {
@@ -255,7 +261,7 @@ pub fn deinit(s: *Server) void {
     for (&s.clients) |*c| if (c.*) |_| s.drop(c);
     for (s.waiting.items) |w| s.gpa.free(w.id);
     s.waiting.deinit(s.gpa);
-    if (s.attached) s.log_ring.attach(-1);
+    if (s.attached) s.log_ring.detach(s.wake);
     if (s.wake >= 0) _ = linux.close(s.wake);
     _ = linux.close(s.epoll);
     _ = linux.close(s.listener);
@@ -280,12 +286,6 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     s.accept();
-    // Heard first, then drained: a line after this writes it again.
-    if (s.attached) s.log_ring.heard();
-    if (s.wake >= 0) {
-        var n: u64 = 0;
-        _ = linux.read(s.wake, std.mem.asBytes(&n), 8);
-    }
     // A screenshot or audit waiting on a window closed since: answered
     // with an error, so the client's later requests go on.
     var k: usize = 0;
@@ -334,7 +334,11 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
             s.drop(slot); // all answered
         }
     }
-    try s.streamLogs();
+    // Drained, and armed again only for a follower with room (after the
+    // flushes): one held at its window is woken by EPOLLOUT, not by
+    // each line. Lines from here on are streamed now or wake the loop.
+    if (s.wake >= 0) s.log_ring.heard(s.wake, s.followerHasRoom());
+    s.streamLogs();
     for (s.waiting.items) |w| if (w.what != .idle) {
         redraw = true;
     };
@@ -343,8 +347,10 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
 
 /// Sends each follower the lines past its cursor that it wants, while it
 /// has less than `stream_window` unread.
-fn streamLogs(s: *Server) error{OutOfMemory}!void {
+/// Out of memory, the lines stay in the ring for the next turn.
+fn streamLogs(s: *Server) void {
     var chunk: [16 << 10]u8 = undefined;
+    s.log_failed = false;
     // Bounded: a thread logging fast, lines this client doesn't want, go
     // on next turn (`pending`).
     const most = s.log_ring.buf.len / chunk.len + 2;
@@ -352,32 +358,52 @@ fn streamLogs(s: *Server) error{OutOfMemory}!void {
         var turns: usize = 0;
         while (slot.*) |*c| : (turns += 1) {
             if (turns == most) break;
-            const f = &(c.logs orelse break);
-            if (c.unsent() >= stream_window) break;
+            if (c.logs == null or c.unsent() >= stream_window) break;
+            const f = &c.logs.?;
             var rd = s.log_ring.read(f.cursor, &chunk);
             if (rd.dropped == 0 and rd.bytes.len == 0) break;
-            f.cursor = rd.next;
+            const next = rd.next;
             var out: std.Io.Writer.Allocating = .init(s.gpa);
             defer out.deinit();
-            const w = &out.writer;
-            if (rd.dropped > 0) w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"dropped\",\"params\":{{\"stream\":\"logs\",\"count\":{d}}}}}\n", .{rd.dropped}) catch return error.OutOfMemory;
-            while (rd.record()) |r| if (f.filter.matches(r)) {
-                w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":") catch return error.OutOfMemory;
-                std.json.Stringify.value(LogLine{ .r = r }, .{}, w) catch return error.OutOfMemory;
-                w.writeAll("}\n") catch return error.OutOfMemory;
+            notifyLines(&out.writer, &rd, &f.filter) catch {
+                s.log_failed = true;
+                break;
             };
-            if (out.written().len > 0) try s.send(i, out.written());
+            if (out.written().len > 0) s.send(i, out.written()) catch {
+                s.log_failed = true;
+                break;
+            };
+            // Sent (or the client dropped): the cursor moves on.
+            if (slot.*) |*sent| sent.logs.?.cursor = next;
         }
     }
 }
 
+/// `rd`'s lines that `filter` wants as `log` notifications, after a
+/// `dropped` one for those the ring let go.
+fn notifyLines(w: *std.Io.Writer, rd: *Log.Read, filter: *const Filter) error{WriteFailed}!void {
+    if (rd.dropped > 0) try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"dropped\",\"params\":{{\"stream\":\"logs\",\"count\":{d}}}}}\n", .{rd.dropped});
+    while (rd.record()) |r| if (filter.matches(r)) {
+        try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":");
+        std.json.Stringify.value(LogLine{ .r = r }, .{}, w) catch return error.WriteFailed;
+        try w.writeAll("}\n");
+    };
+}
+
+/// Whether a follower has room for more lines.
+fn followerHasRoom(s: *const Server) bool {
+    for (s.clients) |slot| if (slot) |c| if (c.logs != null and c.unsent() < stream_window) return true;
+    return false;
+}
+
 /// Whether a follower has lines past its cursor and room for them.
 fn logsWaiting(s: *const Server) bool {
+    if (s.log_failed) return false;
     var end: ?u64 = null;
     for (s.clients) |slot| if (slot) |c| if (c.logs) |f| {
         if (c.unsent() >= stream_window) continue;
         if (end == null) end = s.log_ring.end();
-        if (f.cursor < end.?) return true;
+        if (f.cursor.seq < end.?) return true;
     };
     return false;
 }
@@ -416,7 +442,7 @@ const Backlog = struct {
 
     pub fn jsonStringify(x: Backlog, w: *std.json.Stringify) std.json.Stringify.Error!void {
         try w.beginArray();
-        var rd: Log.Read = .{ .bytes = x.bytes, .dropped = 0, .next = 0 };
+        var rd: Log.Read = .{ .bytes = x.bytes, .dropped = 0, .next = .{} };
         var skipped: usize = 0;
         while (rd.record()) |r| if (x.filter.matches(r)) {
             if (skipped < x.skip) {
@@ -431,10 +457,10 @@ const Backlog = struct {
 
 /// The lines `ring` keeps that `filter` wants, the `last` of them, as a
 /// JSON array (`json`, the caller's), and the seq after them.
-pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: *const Filter, last: ?usize) error{OutOfMemory}!struct { json: []u8, next: u64 } {
+pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: *const Filter, last: ?usize) error{OutOfMemory}!struct { json: []u8, next: Log.Cursor } {
     const copy = try gpa.alloc(u8, ring.buf.len);
     defer gpa.free(copy);
-    const rd = ring.read(0, copy);
+    const rd = ring.read(.{}, copy);
     var skip: usize = 0;
     if (last) |n| {
         var matched: usize = 0;

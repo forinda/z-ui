@@ -19,7 +19,10 @@
 //! aren't UTF-8 become U+FFFD, so every line is valid JSON text.
 //! Spec: std.log (`std.Options.logFn`); eventfd(2).
 // ponytail: one wake fd a ring (one debug server); times from
-// CLOCK_REALTIME on Linux only (0 elsewhere).
+// CLOCK_REALTIME on Linux only (0 elsewhere). The lock spins (a yield
+// every 128 tries) and a backlog copies the whole ring under it: a
+// futex if threads wait on it; a line logged from a signal handler
+// while its thread holds the lock deadlocks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -72,7 +75,12 @@ pub const Ring = struct {
     }
 
     fn acquire(r: *Ring) void {
-        while (r.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        var spins: u32 = 0;
+        while (r.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            spins += 1;
+            // The holder may be off the CPU (a backlog copies the ring).
+            if (spins % 128 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+        }
     }
 
     fn release(r: *Ring) void {
@@ -145,31 +153,27 @@ pub const Ring = struct {
         return r.next_seq;
     }
 
-    /// Copies whole records from seq `from` on into `out` (at least
+    /// Copies whole records from `from` on into `out` (at least
     /// `max_record` long to be sure of one), as many as fit. Records
     /// before the oldest kept are gone: `Read.dropped` counts them.
-    pub fn read(r: *Ring, from: u64, out: []u8) Read {
+    pub fn read(r: *Ring, from: Cursor, out: []u8) Read {
         r.acquire();
         defer r.release();
-        const start = @max(from, r.first);
-        var res: Read = .{ .bytes = out[0..0], .dropped = start - from, .next = start };
-        var at = r.head;
-        var seq = r.first;
-        var left = r.used;
-        while (seq < start) : (seq += 1) {
-            const len = r.lengthAt(at);
-            at = (at + len) % r.buf.len;
-            left -= len;
-        }
+        // A cursor's record keeps its offset while it is kept; one let go
+        // starts at the oldest.
+        const gone = from.seq < r.first;
+        var res: Read = .{
+            .bytes = out[0..0],
+            .dropped = if (gone) r.first - from.seq else 0,
+            .next = if (gone) .{ .seq = r.first, .at = r.head } else from,
+        };
         var n: usize = 0;
-        while (left > 0) {
-            const len = r.lengthAt(at);
+        while (res.next.seq < r.next_seq) {
+            const len = r.lengthAt(res.next.at);
             if (n + len > out.len) break;
-            r.get(at, out[n..][0..len]);
+            r.get(res.next.at, out[n..][0..len]);
             n += len;
-            at = (at + len) % r.buf.len;
-            left -= len;
-            res.next += 1;
+            res.next = .{ .seq = res.next.seq + 1, .at = (res.next.at + len) % r.buf.len };
         }
         res.bytes = out[0..n];
         return res;
@@ -191,12 +195,35 @@ pub const Ring = struct {
         if (delta > 0) r.followers += 1 else r.followers -|= 1;
     }
 
-    /// The wake was heard: the next line writes the eventfd again.
-    pub fn heard(r: *Ring) void {
+    /// The wake was heard: `fd` drained and, with `rearm`, the next line
+    /// writes it again.
+    /// Both under the lock, so a line coming between them can't leave
+    /// the flag set with the eventfd empty (no wake again).
+    pub fn heard(r: *Ring, fd: linux.fd_t, rearm: bool) void {
         r.acquire();
         defer r.release();
+        if (builtin.os.tag == .linux and fd >= 0) {
+            var n: u64 = 0;
+            _ = linux.read(fd, std.mem.asBytes(&n), 8); // nonblocking
+        }
+        if (rearm and fd == r.wake_fd) r.signalled = false;
+    }
+
+    /// Stops waking `fd`, unless another took its place.
+    pub fn detach(r: *Ring, fd: linux.fd_t) void {
+        r.acquire();
+        defer r.release();
+        if (r.wake_fd != fd) return;
+        r.wake_fd = -1;
         r.signalled = false;
     }
+};
+
+/// Where a reader is: a seq and the offset its record has (or will
+/// have) in the ring. Start at `.{}`; then `Read.next`.
+pub const Cursor = struct {
+    seq: u64 = 0,
+    at: usize = 0,
 };
 
 /// What `Ring.read` copied.
@@ -205,8 +232,8 @@ pub const Read = struct {
     bytes: []const u8,
     /// Lines gone before they were read.
     dropped: u64,
-    /// The seq after the last copied.
-    next: u64,
+    /// Where the next read starts: the seq after the last copied.
+    next: Cursor,
 
     /// The next record in `bytes`, or null.
     pub fn record(rd: *Read) ?Record {
@@ -269,10 +296,19 @@ pub fn recordIn(r: *Ring, comptime level: Level, comptime scope: @EnumLiteral(),
 }
 
 /// A `std.Options.logFn`: the line kept in `ring`, then written as std's
-/// default writes it.
-pub fn logFn(comptime level: Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
-    record(level, scope, format, args);
-    std.log.defaultLog(level, scope, format, args);
+/// default writes it. It gets only what `std.Options.log_level` and
+/// `log_scope_levels` let through: std.log drops the rest before calling
+/// it (debug lines in release builds, unless the app sets the level).
+pub const logFn = Then(std.log.defaultLog).log;
+
+/// A log function keeping each line in `ring`, then calling `next`.
+fn Then(comptime next: anytype) type {
+    return struct {
+        fn log(comptime level: Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {
+            record(level, scope, format, args);
+            next(level, scope, format, args);
+        }
+    };
 }
 
 const testing = std.testing;
@@ -286,7 +322,7 @@ test "the ring keeps the newest lines and counts those dropped" {
         r.push(.info, "core", &line);
     }
     var out: [max_record * 4]u8 = undefined;
-    var rd = r.read(0, &out);
+    var rd = r.read(.{}, &out);
     try testing.expect(rd.dropped > 0);
     var seen: usize = 0;
     var last: u64 = 0;
@@ -297,9 +333,9 @@ test "the ring keeps the newest lines and counts those dropped" {
     }
     try testing.expectEqual(9, last);
     try testing.expectEqual(10, rd.dropped + seen);
-    try testing.expectEqual(10, rd.next);
+    try testing.expectEqual(10, rd.next.seq);
     // From the end: nothing, nothing dropped.
-    rd = r.read(10, &out);
+    rd = r.read(rd.next, &out);
     try testing.expectEqual(null, rd.record());
     try testing.expectEqual(0, rd.dropped);
 }
@@ -310,10 +346,10 @@ test "a short out buffer takes whole records only" {
     r.push(.warn, "x11", "one");
     r.push(.err, "x11", "two");
     var out: [header + 3 + 3 + 1]u8 = undefined;
-    var rd = r.read(0, &out);
+    var rd = r.read(.{}, &out);
     try testing.expectEqualStrings("one", rd.record().?.text);
     try testing.expectEqual(null, rd.record());
-    try testing.expectEqual(1, rd.next);
+    try testing.expectEqual(1, rd.next.seq);
     rd = r.read(rd.next, &out);
     const two = rd.record().?;
     try testing.expectEqualStrings("two", two.text);
@@ -329,7 +365,7 @@ test "lines are cut at max_text on a character, bad bytes made U+FFFD" {
     r.push(.info, "core", &long);
     r.push(.info, "a-scope-longer-than-thirty-two-bytes-yes", "ok\xffhi\xc3");
     var out: [8192]u8 = undefined;
-    var rd = r.read(0, &out);
+    var rd = r.read(.{}, &out);
     const a = rd.record().?;
     try testing.expectEqual(max_text - 1, a.text.len);
     const b = rd.record().?;
@@ -346,7 +382,7 @@ test "recordIn formats; a line past max_text keeps what fit" {
     const ys: [100]u8 = @splat('y');
     recordIn(&r, .debug, .wayland, "{s}{s}", .{ &xs, &ys });
     var out: [8192]u8 = undefined;
-    var rd = r.read(0, &out);
+    var rd = r.read(.{}, &out);
     const a = rd.record().?;
     try testing.expectEqualStrings("hello 42", a.text);
     try testing.expectEqualStrings("wayland", a.scope);
@@ -373,7 +409,7 @@ test "lines from 8 threads land whole, each thread's in order" {
     for (threads) |t| t.join();
     const out = try testing.allocator.alloc(u8, ring_bytes);
     defer testing.allocator.free(out);
-    var rd = r.read(0, out);
+    var rd = r.read(.{}, out);
     var next: [8]usize = @splat(0);
     var count: usize = 0;
     while (rd.record()) |rec| : (count += 1) {
@@ -385,4 +421,90 @@ test "lines from 8 threads land whole, each thread's in order" {
     }
     try testing.expectEqual(8 * per, count + rd.dropped);
     try testing.expectEqual(0, rd.dropped); // 8000 short lines fit 256 KiB
+}
+
+fn readable(fd: linux.fd_t) bool {
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.poll(&pfd, 1, 0) == 1;
+}
+
+test "#942: heard drains the wake with the flag, so a line between the two still wakes; not rearmed, none does" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var buf: [4096]u8 = undefined;
+    var r = Ring.init(&buf);
+    const fd: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(fd);
+    r.attach(fd);
+    r.follow(1);
+    r.push(.info, "core", "one");
+    try testing.expect(readable(fd));
+    r.heard(fd, true);
+    try testing.expect(!readable(fd)); // drained under the lock, with the flag
+    r.push(.info, "core", "two");
+    try testing.expect(readable(fd));
+    // Followers without room: drained, not armed again.
+    r.heard(fd, false);
+    try testing.expect(!readable(fd));
+    r.push(.info, "core", "three");
+    try testing.expect(!readable(fd));
+    r.heard(fd, true);
+    r.push(.info, "core", "four");
+    try testing.expect(readable(fd));
+}
+
+test "#942: a read from a cursor starts at its offset, not walking from the oldest" {
+    var buf: [4096]u8 = undefined;
+    var r = Ring.init(&buf);
+    r.push(.info, "x11", "one");
+    r.push(.info, "x11", "two");
+    r.push(.info, "x11", "six");
+    var out: [header + 3 + 3]u8 = undefined;
+    var rd = r.read(.{}, &out);
+    try testing.expectEqualStrings("one", rd.record().?.text);
+    // The first record's length now says it covers the second too: a
+    // walk from the oldest would land on "six".
+    std.mem.writeInt(u16, buf[18..20], 3 + header + 3 + 3, .little);
+    var more: [4096]u8 = undefined;
+    rd = r.read(rd.next, &more);
+    try testing.expectEqualStrings("two", rd.record().?.text);
+    try testing.expectEqualStrings("six", rd.record().?.text);
+    try testing.expectEqual(3, rd.next.seq);
+}
+
+test "#942: detach leaves another's wake attached" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var buf: [4096]u8 = undefined;
+    var r = Ring.init(&buf);
+    const a: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(a);
+    const b: linux.fd_t = @intCast(linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK));
+    defer _ = linux.close(b);
+    r.follow(1);
+    r.attach(a);
+    r.attach(b);
+    r.detach(a);
+    r.push(.info, "core", "for b");
+    try testing.expect(readable(b));
+    r.detach(b);
+    r.heard(b, true);
+    r.push(.info, "core", "for nobody");
+    try testing.expect(!readable(b));
+}
+
+var sink_calls: usize = 0;
+fn sink(comptime _: Level, comptime _: @EnumLiteral(), comptime _: []const u8, _: anytype) void {
+    sink_calls += 1;
+}
+
+test "#942: logFn keeps the line in the process's ring, then writes it on" {
+    Then(sink).log(.info, .debug_log_test, "kept {d}", .{7});
+    try testing.expectEqual(1, sink_calls);
+    const out = try testing.allocator.alloc(u8, ring_bytes);
+    defer testing.allocator.free(out);
+    var rd = ring.read(.{}, out);
+    var last: ?Record = null;
+    while (rd.record()) |rec| last = rec;
+    try testing.expectEqualStrings("debug_log_test", last.?.scope);
+    try testing.expectEqualStrings("kept 7", last.?.text);
+    try testing.expectEqual(.info, last.?.level);
 }
