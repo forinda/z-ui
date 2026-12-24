@@ -1655,7 +1655,16 @@ test "x11: requests the server doesn't read wait in the out buffer, fds with the
     w.skip(buf.len - 4);
     const big = try w.finish(1 << 20);
     var sent: u64 = 0;
-    while (!c.wantsWrite()) sent = try c.send(big, &.{});
+    // Until the fake's reader has stopped, what's queued may still drain:
+    // fill, flush, until it holds and bytes wait.
+    for (0..5000) |_| {
+        while (!c.wantsWrite()) sent = try c.send(big, &.{});
+        if (f.isHeld()) {
+            c.flush() catch {};
+            if (c.wantsWrite()) break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    } else return error.Timeout;
     // One with an fd behind it: it goes when its bytes do.
     const m = try @import("present.zig").Memory.make(4096);
     var mem = m;
