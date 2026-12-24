@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! A client connection to an X server over its Unix socket (X protocol,
+//! A client connection to an X server over a Unix socket or TCP (X protocol,
 //! § "Connection Setup" and § "Connection Close":
 //! https://www.x.org/releases/X11R7.7/doc/xproto/x11protocol.html), as
 //! xcb's `xcb_connect` makes one: `$DISPLAY` read (`parseDisplay`), the
@@ -27,7 +27,11 @@
 //! `localhost:10.0`) is reached over TCP at port 6000 + n
 //! (`connectTcp`: nonblocking, to the same deadline; `localhost`
 //! 127.0.0.1, then ::1), the connection's `transport` then `tcp`: no
-//! fds cross it, so no MIT-SHM (`Window.open`).
+//! fds cross it, so no MIT-SHM (`Window.open`). Any local user can
+//! listen on a loopback port, so a server on this machine is used only
+//! when its end of the connection, as `/proc/net/tcp` lists it, is
+//! root's or ours (an unknown owner on loopback: not used): the cookie
+//! still only goes to the user's X server, or another machine's.
 //!
 //! Linux only (raw syscalls via std.os.linux).
 
@@ -258,20 +262,35 @@ fn connectTo(addr: *const linux.sockaddr.un, len: u32, deadline: i64) ConnectErr
 }
 
 /// A TCP connection to a display (`connectTcp`): its socket and the
-/// address that answered (`ip4` or `ip6`: the cookie's, `authAddress`).
+/// address that answered, as the socket says (`getpeername`: `ip4` or
+/// `ip6`; the cookie's, `authAddress`).
 pub const Tcp = struct { fd: linux.fd_t, peer: Host };
 
 /// Connects over TCP to display `number` at `host` (not `unix`), port
 /// `tcp_port` + `number`: a nonblocking socket, its connect waited on
 /// until `deadline` (`Timeout`; a server whose queue stays full never
 /// answers), TCP_NODELAY set (requests are small and wait on replies).
-/// `localhost` tries 127.0.0.1, then ::1. `ConnectionRefused` when no
-/// address answers (refused, unreachable, no IPv6); `AccessDenied` when
-/// the system forbids it.
-// ponytail: no peer check over TCP (SO_PEERCRED says nothing there; a
-// loopback port's owner is in /proc/net/tcp if squatters on 6000 + n
-// ever matter): the cookie goes to whoever listens, as xcb's does.
+/// `localhost` tries 127.0.0.1, then ::1. A server on this machine
+/// (always one on loopback) is used only when root or this user owns
+/// it (`Owners`): another's is passed over for the next address, and
+/// `AccessDenied` when none is left. `ConnectionRefused` when no
+/// address answers (refused, unreachable, no IPv6); `AccessDenied` too
+/// when the system forbids it.
 pub fn connectTcp(host: Host, number: u32, deadline: i64) ConnectError!Tcp {
+    return connectTcpWith(host, number, deadline, .{ .uid = linux.getuid() });
+}
+
+/// Where the kernel lists this machine's TCP sockets, and who may serve
+/// a display on it (root and `uid`): `connectTcp`'s owner check, as
+/// `connectIn`'s SO_PEERCRED for sockets (tests give files of their own).
+pub const Owners = struct {
+    tcp4: [:0]const u8 = "/proc/net/tcp",
+    tcp6: [:0]const u8 = "/proc/net/tcp6",
+    uid: u32,
+};
+
+/// `connectTcp` with the owner check's sources and uid.
+pub fn connectTcpWith(host: Host, number: u32, deadline: i64, owners: Owners) ConnectError!Tcp {
     if (number > std.math.maxInt(u16) - tcp_port) return error.ConnectionRefused;
     const port: u16 = @intCast(tcp_port + number);
     const loopback: [2]Host = .{ .{ .ip4 = .{ 127, 0, 0, 1 } }, .{ .ip6 = loopback6 } };
@@ -281,22 +300,224 @@ pub fn connectTcp(host: Host, number: u32, deadline: i64) ConnectError!Tcp {
         .localhost => &loopback,
         .ip4, .ip6 => &one,
     };
+    var denied = false;
     for (tries) |h| {
-        if (tcpTo(h, port, deadline)) |fd| return .{ .fd = fd, .peer = h } else |e| switch (e) {
-            error.ConnectionRefused => {},
+        const fd = tcpTo(h, port, deadline) catch |e| switch (e) {
+            error.ConnectionRefused => continue,
             else => |x| return x,
-        }
+        };
+        const peer = endOf(fd, .peer);
+        const local = endOf(fd, .local);
+        if (peer != null and local != null and serverTrusted(peer.?, local.?, owners)) return .{ .fd = fd, .peer = peer.?.host };
+        _ = linux.close(fd);
+        log.info("the X server on TCP port {d} isn't root's or ours, or its owner is unknown: not used", .{port});
+        denied = true;
     }
-    return error.ConnectionRefused;
+    return if (denied) error.AccessDenied else error.ConnectionRefused;
+}
+
+/// A TCP socket's end: an `ip4` or `ip6` host and its port.
+const End = struct { host: Host, port: u16 };
+
+/// `fd`'s own end or its peer's, null when the socket can't say.
+fn endOf(fd: linux.fd_t, which: enum { local, peer }) ?End {
+    var sa: linux.sockaddr.in6 = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.in6);
+    const rc = switch (which) {
+        .local => linux.getsockname(fd, @ptrCast(&sa), &len),
+        .peer => linux.getpeername(fd, @ptrCast(&sa), &len),
+    };
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const port = std.mem.bigToNative(u16, sa.port);
+    if (sa.family == linux.AF.INET and len >= @sizeOf(linux.sockaddr.in)) {
+        const v4: *const linux.sockaddr.in = @ptrCast(&sa);
+        return .{ .host = .{ .ip4 = @bitCast(v4.addr) }, .port = port };
+    }
+    if (sa.family == linux.AF.INET6 and len >= @sizeOf(linux.sockaddr.in6)) return .{ .host = .{ .ip6 = sa.addr }, .port = port };
+    return null;
+}
+
+/// Whether `h` is this machine's loopback: 127.0.0.0/8, ::1, or an
+/// IPv4-mapped 127.x.
+fn isLoopback(h: Host) bool {
+    return switch (h) {
+        .ip4 => |a| a[0] == 127,
+        .ip6 => |a| std.mem.eql(u8, &a, &loopback6) or (std.mem.eql(u8, a[0..12], &v4_mapped) and a[12] == 127),
+        .unix, .localhost => true,
+    };
+}
+
+/// Whether the server at `peer` (our connection's other end, from
+/// `local`) may have the cookie: its end of the connection as the
+/// kernel lists it (`/proc/net/tcp`, `tcp6`: the server's local address
+/// our peer, its remote ours) owned by root or `owners.uid`. Another
+/// owner anywhere: no. None listed or unreadable: no on loopback (fail
+/// closed, logged), yes elsewhere (another machine's server, as xcb).
+fn serverTrusted(peer: End, local: End, owners: Owners) bool {
+    // An IPv4 connection is listed in tcp, or in tcp6 mapped when a
+    // dual-stack listener took it.
+    var found = false;
+    for (0..3) |attempt| {
+        if (attempt > 0) _ = linux.poll(&[0]linux.pollfd{}, 0, 5);
+        const seen = switch (peer.host) {
+            .ip4 => |p| blk: {
+                const l = switch (local.host) {
+                    .ip4 => |x| x,
+                    else => return false,
+                };
+                const a = scanOwners(owners.tcp4, .{ .local = &p, .local_port = peer.port, .remote = &l, .remote_port = local.port }, owners.uid);
+                const pm = v4_mapped ++ p;
+                const lm = v4_mapped ++ l;
+                const b = scanOwners(owners.tcp6, .{ .local = &pm, .local_port = peer.port, .remote = &lm, .remote_port = local.port }, owners.uid);
+                break :blk worst(a, b);
+            },
+            .ip6 => |p| blk: {
+                const l = switch (local.host) {
+                    .ip6 => |x| x,
+                    else => return false,
+                };
+                break :blk scanOwners(owners.tcp6, .{ .local = &p, .local_port = peer.port, .remote = &l, .remote_port = local.port }, owners.uid);
+            },
+            .unix, .localhost => return false,
+        };
+        switch (seen) {
+            .foreign => return false,
+            .trusted => found = true,
+            .none, .unreadable => {},
+        }
+        // Listed a moment later (a handshake's last step still on its way).
+        if (found or seen == .unreadable or !isLoopback(peer.host)) break;
+    }
+    if (found) return true;
+    if (isLoopback(peer.host)) {
+        log.info("the X server's owner on loopback isn't known (/proc/net/tcp): not used", .{});
+        return false;
+    }
+    return true;
+}
+
+/// What a listing says of the socket asked for.
+const Seen = enum { none, trusted, foreign, unreadable };
+
+/// Of two listings, the one that decides: another owner, else ours, else
+/// unreadable, else none.
+fn worst(a: Seen, b: Seen) Seen {
+    if (a == .foreign or b == .foreign) return .foreign;
+    if (a == .trusted or b == .trusted) return .trusted;
+    if (a == .unreadable or b == .unreadable) return .unreadable;
+    return .none;
+}
+
+/// A socket looked for in a listing: its local and remote address (4 or
+/// 16 bytes, network order) and ports.
+const Want = struct { local: []const u8, local_port: u16, remote: []const u8, remote_port: u16 };
+
+/// The longest part of a line held between reads (the kernel's lines are
+/// 150 to 180 bytes; whole lines up to the 4 KiB buffer are read).
+const max_tcp_line = 512;
+/// The most lines read in a listing.
+const max_tcp_lines = 1 << 20;
+
+/// Reads the listing at `path` (`/proc/net/tcp` or `tcp6`, untrusted:
+/// a header line, then a socket a line) for `want`: `trusted` when every
+/// line naming it is root's or `uid`'s, `foreign` when one is another's,
+/// `none` when none does; `unreadable` when the file can't be read, a
+/// line is past `max_tcp_line` or malformed, or past `max_tcp_lines`.
+fn scanOwners(path: [*:0]const u8, want: Want, uid: u32) Seen {
+    const rc = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return .unreadable;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    var lines: usize = 0;
+    var seen: Seen = .none;
+    var eof = false;
+    while (true) {
+        if (!eof and len < buf.len) {
+            const n = linux.read(fd, buf[len..].ptr, buf.len - len);
+            switch (linux.errno(n)) {
+                .SUCCESS => if (n == 0) {
+                    eof = true;
+                } else {
+                    len += n;
+                },
+                .INTR => continue,
+                else => return .unreadable,
+            }
+        }
+        // Whole lines in the buffer (the last one, at the end, too).
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, buf[0..len], start, '\n')) |nl| : (start = nl + 1) {
+            if (lines == max_tcp_lines) return .unreadable;
+            lines += 1;
+            if (lines == 1) continue; // the header
+            seen = worst(seen, lineOwner(buf[start..nl], want, uid) orelse return .unreadable);
+        }
+        if (eof and start < len) {
+            if (lines == max_tcp_lines) return .unreadable;
+            lines += 1;
+            if (lines > 1) seen = worst(seen, lineOwner(buf[start..len], want, uid) orelse return .unreadable);
+            start = len;
+        }
+        std.mem.copyForwards(u8, buf[0 .. len - start], buf[start..len]);
+        len -= start;
+        if (eof) return seen;
+        if (len > max_tcp_line) return .unreadable;
+    }
+}
+
+/// One socket's line of a listing (`sl: local remote st ... uid ...`):
+/// `none` when it isn't `want`, else whether its uid is root or `uid`;
+/// null when malformed.
+fn lineOwner(line: []const u8, want: Want, uid: u32) ?Seen {
+    var it = std.mem.tokenizeAny(u8, line, " \t\r");
+    const sl = it.next() orelse return null;
+    if (sl.len < 2 or sl[sl.len - 1] != ':') return null;
+    const local = it.next() orelse return null;
+    const remote = it.next() orelse return null;
+    // st, tx_queue:rx_queue, tr:tm->when, retrnsmt, then uid.
+    for (0..4) |_| _ = it.next() orelse return null;
+    const uid_text = it.next() orelse return null;
+    for (uid_text) |c| if (!std.ascii.isDigit(c)) return null;
+    const owner = std.fmt.parseInt(u32, uid_text, 10) catch return null;
+    const l = endIs(local, want.local, want.local_port) orelse return null;
+    const r = endIs(remote, want.remote, want.remote_port) orelse return null;
+    if (!l or !r) return .none;
+    return if (owner == 0 or owner == uid) .trusted else .foreign;
+}
+
+/// Whether a listing's `ADDR:PORT` (the address as 32-bit words in hex,
+/// each the kernel's native-order word; the port in hex) is `addr` at
+/// `port`; null when malformed or of another length.
+fn endIs(text: []const u8, addr: []const u8, port: u16) ?bool {
+    std.debug.assert(addr.len == 4 or addr.len == 16);
+    if (text.len != addr.len * 2 + 5 or text[addr.len * 2] != ':') return null;
+    var same = true;
+    var i: usize = 0;
+    while (i < addr.len) : (i += 4) {
+        const word = hexOnly(u32, text[i * 2 ..][0..8]) orelse return null;
+        if (!std.mem.eql(u8, std.mem.asBytes(&word), addr[i..][0..4])) same = false;
+    }
+    const p = hexOnly(u16, text[addr.len * 2 + 1 ..]) orelse return null;
+    return same and p == port;
+}
+
+/// Hex digits alone (no sign, no prefix) as a `T`.
+fn hexOnly(comptime T: type, s: []const u8) ?T {
+    for (s) |c| if (!std.ascii.isHex(c)) return null;
+    return std.fmt.parseInt(T, s, 16) catch null;
 }
 
 /// ::1, and the prefix of an IPv4-mapped IPv6 address (::ffff:a.b.c.d).
 const loopback6: [16]u8 = @as([15]u8, @splat(0)) ++ [1]u8{1};
 const v4_mapped: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
 
-/// One TCP connect to `h` (`ip4` or `ip6`) at `port`, waited on until
+/// One TCP connect to `h` (`ip4` or `ip6`; an IPv4-mapped IPv6 address
+/// as IPv4, so it goes where IPv6 is off) at `port`, waited on until
 /// `deadline`.
 fn tcpTo(h: Host, port: u16, deadline: i64) ConnectError!linux.fd_t {
+    if (h == .ip6 and std.mem.eql(u8, h.ip6[0..12], &v4_mapped)) return tcpTo(.{ .ip4 = h.ip6[12..16].* }, port, deadline);
     var v4: linux.sockaddr.in = undefined;
     var v6: linux.sockaddr.in6 = undefined;
     const be = std.mem.nativeToBig(u16, port);
@@ -452,9 +673,11 @@ pub fn maxRequest(c: *const Connection) usize {
 /// Queues one encoded request (from `wire.Writer`), with at most one
 /// fd attached (duplicated: the caller keeps its own), writes what the
 /// socket takes now (`flush`), and returns its sequence number.
-/// `Stalled` when the server hasn't read `out_limit` bytes.
+/// `Stalled` when the server hasn't read `out_limit` bytes; `Unexpected`
+/// for an fd over TCP (no SCM_RIGHTS there), nothing queued.
 pub fn send(c: *Connection, req: []const u8, fds: []const linux.fd_t) Error!u64 {
     std.debug.assert(req.len % 4 == 0 and req.len >= 4 and fds.len <= 1);
+    if (fds.len > 0 and c.transport == .tcp) return error.Unexpected;
     if (!c.fits(req.len) or (fds.len > 0 and c.out_fds_len == max_fds)) return error.Stalled;
     try c.reserve(req.len);
     if (fds.len > 0) {
@@ -850,7 +1073,7 @@ test "x11: TCP: a port nobody listens on is refused, a full queue a timeout, a l
     // A listener: connected, the peer the address asked, TCP_NODELAY on.
     const l = try tests.tcpListener(lo, 0, false);
     defer _ = linux.close(l);
-    _ = linux.listen(l, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 0)));
     const port = try tests.localPort(l);
     if (port < tcp_port) return error.SkipZigTest;
     const t = try connectTcp(lo, port - tcp_port, now() + 1000);
@@ -880,6 +1103,203 @@ test "x11: TCP: a port nobody listens on is refused, a full queue a timeout, a l
         }
     } else false;
     try testing.expect(timed_out);
+}
+
+test "x11: TCP: the peer is the socket's (0.0.0.0 is loopback); a mapped IPv6 address goes as IPv4" {
+    const tests = @import("test_server.zig");
+    const lo: Host = .{ .ip4 = .{ 127, 0, 0, 1 } };
+    const l = try tests.tcpListener(lo, 0, false);
+    defer _ = linux.close(l);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 16))); // nobody accepts
+    const port = try tests.localPort(l);
+    if (port < tcp_port) return error.SkipZigTest;
+    const any = try connectTcp(.{ .ip4 = .{ 0, 0, 0, 0 } }, port - tcp_port, now() + 1000);
+    defer _ = linux.close(any.fd);
+    try testing.expectEqual(lo, any.peer);
+    const mapped = try connectTcp(.{ .ip6 = v4_mapped ++ [4]u8{ 127, 0, 0, 1 } }, port - tcp_port, now() + 1000);
+    defer _ = linux.close(mapped.fd);
+    try testing.expectEqual(lo, mapped.peer);
+}
+
+test "x11: TCP on loopback: a server that isn't root's or ours, or whose owner is unknown, never gets the cookie" {
+    const tests = @import("test_server.zig");
+    const uid = linux.getuid();
+    if (uid == 0) return error.SkipZigTest; // root trusts every server
+    const lo: Host = .{ .ip4 = .{ 127, 0, 0, 1 } };
+    const l = try tests.tcpListener(lo, 0, false);
+    defer _ = linux.close(l);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 16))); // nobody accepts
+    const port = try tests.localPort(l);
+    if (port < tcp_port) return error.SkipZigTest;
+    // Ours: used.
+    const t = try connectTcpWith(lo, port - tcp_port, now() + 1000, .{ .uid = uid });
+    _ = linux.close(t.fd);
+    // Another user's (as this one sees it): refused.
+    try testing.expectError(error.AccessDenied, connectTcpWith(lo, port - tcp_port, now() + 1000, .{ .uid = uid +% 1 }));
+    // No listing to read: refused, not trusted.
+    try testing.expectError(error.AccessDenied, connectTcpWith(lo, port - tcp_port, now() + 1000, .{ .uid = uid, .tcp4 = "/nonexistent/tcp", .tcp6 = "/nonexistent/tcp6" }));
+    // A dual-stack server (on ::) taking an IPv4 connection: ours, used.
+    if (tests.tcpListener(.{ .ip6 = @splat(0) }, 0, false)) |dual| {
+        defer _ = linux.close(dual);
+        try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(dual, 16)));
+        const dport = try tests.localPort(dual);
+        if (dport >= tcp_port) {
+            const d = try connectTcpWith(lo, dport - tcp_port, now() + 1000, .{ .uid = uid });
+            _ = linux.close(d.fd);
+            try testing.expectError(error.AccessDenied, connectTcpWith(lo, dport - tcp_port, now() + 1000, .{ .uid = uid +% 1 }));
+        }
+    } else |_| {}
+    // localhost: 127.0.0.1's server refused, ::1 next (none there): still refused.
+    try testing.expectError(error.AccessDenied, connectTcpWith(.localhost, port - tcp_port, now() + 1000, .{ .uid = uid +% 1 }));
+}
+
+test "x11: a /proc/net/tcp line: the server's end found by its 4-tuple, its uid read; malformed lines are null" {
+    const p = [4]u8{ 127, 0, 0, 1 };
+    const want: Want = .{ .local = &p, .local_port = 6010, .remote = &p, .remote_port = 0xb4c2 };
+    var lines: [4][160]u8 = undefined;
+    // The kernel's words in native order: 127.0.0.1 as 0100007F on x86.
+    const word = std.mem.readInt(u32, &p, @import("builtin").cpu.arch.endian());
+    const fmt = "   3: {X:0>8}:177A {X:0>8}:B4C2 01 00000000:00000000 00:00000000 00000000  {d}        0 4242 1 0000000000000000 20 4 30 10 -1";
+    const ours = try std.fmt.bufPrint(&lines[0], fmt, .{ word, word, @as(u32, 1000) });
+    const roots = try std.fmt.bufPrint(&lines[1], fmt, .{ word, word, @as(u32, 0) });
+    const theirs = try std.fmt.bufPrint(&lines[2], fmt, .{ word, word, @as(u32, 1001) });
+    try testing.expectEqual(Seen.trusted, lineOwner(ours, want, 1000).?);
+    try testing.expectEqual(Seen.trusted, lineOwner(roots, want, 1000).?);
+    try testing.expectEqual(Seen.foreign, lineOwner(theirs, want, 1000).?);
+    // Our own end (local and remote the other way round), another port: not it.
+    var mine = want;
+    mine.local_port = 0xb4c2;
+    mine.remote_port = 6010;
+    try testing.expectEqual(Seen.none, lineOwner(ours, mine, 1000).?);
+    var from_elsewhere = want;
+    from_elsewhere.remote_port = 1;
+    try testing.expectEqual(Seen.none, lineOwner(ours, from_elsewhere, 1000).?);
+    const other = [4]u8{ 127, 0, 0, 2 };
+    var elsewhere = want;
+    elsewhere.local = &other;
+    try testing.expectEqual(Seen.none, lineOwner(ours, elsewhere, 1000).?);
+    // IPv6: four words.
+    const p6 = v4_mapped ++ p;
+    const want6: Want = .{ .local = &p6, .local_port = 6010, .remote = &p6, .remote_port = 0xb4c2 };
+    var w6: [4]u32 = undefined;
+    for (&w6, 0..) |*w, i| w.* = std.mem.readInt(u32, p6[i * 4 ..][0..4], @import("builtin").cpu.arch.endian());
+    const six = try std.fmt.bufPrint(&lines[3], "   0: {X:0>8}{X:0>8}{X:0>8}{X:0>8}:177A {X:0>8}{X:0>8}{X:0>8}{X:0>8}:B4C2 01 00000000:00000000 00:00000000 00000000  1001        0 7 1", .{ w6[0], w6[1], w6[2], w6[3], w6[0], w6[1], w6[2], w6[3] });
+    try testing.expectEqual(Seen.foreign, lineOwner(six, want6, 1000).?);
+    // A v4 line read as v6 (or the other way) is malformed.
+    try testing.expectEqual(null, lineOwner(ours, want6, 1000));
+    try testing.expectEqual(null, lineOwner(six, want, 1000));
+    // Malformed: every prefix short of the uid, bad hex, signs, a uid past u32.
+    const uid_at = std.mem.indexOf(u8, ours, "  1000").? + 2;
+    for (0..uid_at) |n| try testing.expectEqual(null, lineOwner(ours[0..n], want, 1000));
+    for ([_][]const u8{
+        "   3: 0100007G:177A 0100007F:B4C2 01 0:0 0:0 0 1000",
+        "   3: +100007F:177A 0100007F:B4C2 01 0:0 0:0 0 1000",
+        "   3: 0100007F:177A 0100007F:+4C2 01 0:0 0:0 0 1000",
+        "   3: 0100007F-177A 0100007F:B4C2 01 0:0 0:0 0 1000",
+        "   3: 0100007F:177A 0100007F:B4C2 01 0:0 0:0 0 4294967296",
+        "   3: 0100007F:177A 0100007F:B4C2 01 0:0 0:0 0 -1",
+        "   3: 0100007F:177A 0100007F:B4C2 01 0:0 0:0 0 +0",
+        "   3 0100007F:177A 0100007F:B4C2 01 0:0 0:0 0 1000",
+    }) |bad| try testing.expectEqual(null, lineOwner(bad, want, 1000));
+    // Byte flips: never a panic.
+    var flip: [160]u8 = undefined;
+    for (0..ours.len) |i| {
+        @memcpy(flip[0..ours.len], ours);
+        flip[i] ^= 0x5a;
+        _ = lineOwner(flip[0..ours.len], want, 1000);
+    }
+}
+
+test "x11: a /proc/net/tcp listing read in pieces: the header skipped, long or malformed lines unreadable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/tcp", .{tmp.sub_path}, 0);
+    const p = [4]u8{ 127, 0, 0, 1 };
+    const want: Want = .{ .local = &p, .local_port = 6010, .remote = &p, .remote_port = 0xb4c2 };
+    const word = std.mem.readInt(u32, &p, @import("builtin").cpu.arch.endian());
+    const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    // Many other sockets first, so the one asked for is past the first read.
+    try text.appendSlice(testing.allocator, header);
+    for (0..100) |i| try text.print(testing.allocator, "  {d}: {X:0>8}:{X:0>4} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  0        0 1 1\n", .{ i, word, i });
+    const write = struct {
+        fn at(dir: std.testing.TmpDir, bytes: []const u8) !void {
+            try dir.dir.writeFile(std.testing.io, .{ .sub_path = "tcp", .data = bytes });
+        }
+    }.at;
+    try write(tmp, text.items);
+    try testing.expectEqual(Seen.none, scanOwners(path, want, 1000));
+    const base = text.items.len;
+    try text.print(testing.allocator, "  100: {X:0>8}:177A {X:0>8}:B4C2 01 00000000:00000000 00:00000000 00000000  1001        0 9 1", .{ word, word });
+    try write(tmp, text.items); // the last line with no newline
+    try testing.expectEqual(Seen.foreign, scanOwners(path, want, 1000));
+    try testing.expectEqual(Seen.trusted, scanOwners(path, want, 1001));
+    // The header alone isn't a socket; nothing there is none.
+    try write(tmp, header);
+    try testing.expectEqual(Seen.none, scanOwners(path, want, 1000));
+    try write(tmp, "");
+    try testing.expectEqual(Seen.none, scanOwners(path, want, 1000));
+    // A malformed line anywhere, or one past max_tcp_line: unreadable.
+    text.shrinkRetainingCapacity(base);
+    try text.appendSlice(testing.allocator, "  100: nonsense\n");
+    try write(tmp, text.items);
+    try testing.expectEqual(Seen.unreadable, scanOwners(path, want, 1000));
+    text.shrinkRetainingCapacity(base);
+    try text.appendNTimes(testing.allocator, 'x', 5000);
+    try text.appendSlice(testing.allocator, "\n");
+    try write(tmp, text.items);
+    try testing.expectEqual(Seen.unreadable, scanOwners(path, want, 1000));
+    try testing.expectEqual(Seen.unreadable, scanOwners("/nonexistent/tcp", want, 1000));
+}
+
+test "x11: another machine's server is taken as it is, unless this machine lists it as another's" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/tcp", .{tmp.sub_path}, 0);
+    const server: End = .{ .host = .{ .ip4 = .{ 10, 0, 0, 1 } }, .port = 6010 };
+    const us: End = .{ .host = .{ .ip4 = .{ 10, 0, 0, 2 } }, .port = 0xb4c2 };
+    const owners: Owners = .{ .tcp4 = path, .tcp6 = "/nonexistent/tcp6", .uid = 1000 };
+    const e = @import("builtin").cpu.arch.endian();
+    const s = std.mem.readInt(u32, &server.host.ip4, e);
+    const u = std.mem.readInt(u32, &us.host.ip4, e);
+    var line: [256]u8 = undefined;
+    const fmt = "sl local rem\n   0: {X:0>8}:177A {X:0>8}:B4C2 01 00000000:00000000 00:00000000 00000000  {d}        0 1 1\n";
+    // Not listed (another machine's), or unreadable: taken.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tcp", .data = "sl local rem\n" });
+    try testing.expect(serverTrusted(server, us, owners));
+    try testing.expect(serverTrusted(server, us, .{ .tcp4 = "/nonexistent/tcp", .tcp6 = "/nonexistent/tcp6", .uid = 1000 }));
+    // Listed (this machine's own address): its owner decides.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tcp", .data = try std.fmt.bufPrint(&line, fmt, .{ s, u, @as(u32, 1001) }) });
+    try testing.expect(!serverTrusted(server, us, owners));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tcp", .data = try std.fmt.bufPrint(&line, fmt, .{ s, u, @as(u32, 1000) }) });
+    try testing.expect(serverTrusted(server, us, owners));
+    // On loopback, the same listing missing: not used.
+    const lo_server: End = .{ .host = .{ .ip4 = .{ 127, 0, 0, 1 } }, .port = 6010 };
+    const lo_us: End = .{ .host = .{ .ip4 = .{ 127, 0, 0, 1 } }, .port = 0xb4c2 };
+    try testing.expect(!serverTrusted(lo_server, lo_us, owners));
+    // All of 127/8 is loopback.
+    const lo_other: End = .{ .host = .{ .ip4 = .{ 127, 1, 2, 3 } }, .port = 6010 };
+    try testing.expect(!serverTrusted(lo_other, lo_us, owners));
+}
+
+test "x11: no fds over TCP: a request with one is refused, nothing queued" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var c = try open(testing.allocator, f.takeClient(), null, 0, 1000);
+    defer c.close();
+    try f.waitSetup();
+    c.transport = .tcp;
+    const m = try @import("present.zig").Memory.make(4096);
+    var mem = m;
+    defer mem.free();
+    const before = c.sent;
+    try testing.expectError(error.Unexpected, c.send(&.{ 127, 0, 1, 0 }, &.{mem.fd}));
+    try testing.expectEqual(before, c.sent);
+    try testing.expectEqual(0, c.out_fds_len);
+    try testing.expectEqual(before + 1, try c.send(&.{ 127, 0, 1, 0 }, &.{}));
 }
 
 test "x11: setup over TCP: the cookie goes, a silent server times out, a hang-up is a disconnect" {
@@ -965,7 +1385,7 @@ test "x11: an abstract socket that fails or is full gives way to the file" {
     const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const abs = try listenAt(dir, 7, true);
     defer _ = linux.close(abs);
-    _ = linux.listen(abs, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(abs, 0)));
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     const name = try std.fmt.bufPrint(addr.path[1..], "{s}/X7", .{dir});
     const len: u32 = @intCast(@offsetOf(linux.sockaddr.un, "path") + 1 + name.len);
@@ -997,7 +1417,7 @@ test "x11: a server whose queue stays full is a timeout, not a hang" {
     const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     const l = try listenAt(dir, 6, false);
     defer _ = linux.close(l);
-    _ = linux.listen(l, 0);
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.listen(l, 0)));
     // Fill its queue (nobody accepts).
     var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
     _ = try std.fmt.bufPrint(&addr.path, "{s}/X6", .{dir});
