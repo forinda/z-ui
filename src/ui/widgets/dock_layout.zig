@@ -21,7 +21,7 @@
 //! the drag. A stack left empty goes, and a split left with one pane
 //! gives its place to it. Splits resize by their dividers (`splitN`).
 //! Pinned panels (`Panel.pinned`) stay where they are and can't be
-//! closed from their tabs.
+//! closed from their tabs, nor can those not `closable` (`Panel.closes`).
 //!
 //! Every drag has a command (`DockLayout.command`, for the app's
 //! shortcuts): `focus` the stack beside the focused one, `split` its
@@ -755,12 +755,12 @@ pub const LayoutView = struct {
         const n = node.n_tabs;
         const labels = try f.arena.alloc([]const u8, n);
         const icons = try f.arena.alloc(?Icon, n);
-        const pinned = try f.arena.alloc(bool, n);
+        const fixed = try f.arena.alloc(bool, n);
         for (node.panels(), 0..) |p, k| {
             const q = v.panels[p];
             labels[k] = if (q.badge > 0) try std.fmt.allocPrint(f.arena, "{s} ({d})", .{ q.title, q.badge }) else q.title;
             icons[k] = q.icon;
-            pinned[k] = q.pinned;
+            fixed[k] = !q.closes();
         }
         const bar: Rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = h };
         var sel: usize = node.active;
@@ -771,7 +771,7 @@ pub const LayoutView = struct {
             .closable = true,
             .reorder = true,
             .icons = icons,
-            .pinned = pinned,
+            .fixed = fixed,
         });
         v.strips[s] = res.strip;
         v.strip_rects[s] = bar;
@@ -799,7 +799,7 @@ pub const LayoutView = struct {
                 hi = k;
             };
             const c = closed[hi];
-            if (c < node.n_tabs and !v.panels[node.tabs[c]].pinned) v.l.remove(s, node.tabs[c]);
+            if (c < node.n_tabs and v.panels[node.tabs[c]].closes()) v.l.remove(s, node.tabs[c]);
             const rest = try f.arena.alloc(usize, closed.len - 1);
             @memcpy(rest[0..hi], closed[0..hi]);
             @memcpy(rest[hi..], closed[hi + 1 ..]);
@@ -1375,6 +1375,21 @@ test "#231: Escape cancels a drag; a pinned panel's tab docks nowhere; a lone ta
     // Alone in its stack, over its own stack's edge: nowhere new.
     try s.dragTab("Files", left.x + 10 + 30, left.y + left.h - 60, true);
     try testing.expectEqual(null, s.preview());
+}
+
+test "review of #947: a panel that doesn't close (`closable` false) keeps its tab in a dock layout too" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.panels[1].closable = false;
+    try s.frame();
+    try testing.expectEqual(null, s.node(.button, "Close a.zig"));
+    const b = s.node(.tab, "a.zig").?.bounds;
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = b.x + b.w / 2, .y = b.y + b.h / 2 } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = b.x + b.w / 2, .y = b.y + b.h / 2 } });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (stack 1 a.zig b.zig))", try s.layoutText());
 }
 
 test "#231: a tab closed leaves its stack; the last one closed, the stack and its split go; a pinned tab stays" {

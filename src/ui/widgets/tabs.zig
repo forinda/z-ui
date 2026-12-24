@@ -79,7 +79,7 @@ pub const Options = struct {
     /// Tabs that don't close, by index (shorter than the tabs: the rest
     /// do), in a closable strip: no close button, and neither a middle
     /// click nor Ctrl+W closes them.
-    pinned: []const bool = &.{},
+    fixed: []const bool = &.{},
 };
 
 /// A tab moved: `from` its index now, `to` its index once moved (the
@@ -131,9 +131,20 @@ fn iconOf(opts: Options, k: usize) ?Icon {
     return if (k < opts.icons.len) opts.icons[k] else null;
 }
 
+/// A tab's width in pixels in `f`'s theme (without `Options.style`):
+/// its text's, with room for a close button or modified dot
+/// (`button`) and an icon (`with_icon`).
+pub fn tabWidth(f: *const Ui.Frame, text: []const u8, button: bool, with_icon: bool) f32 {
+    const s = f.scale;
+    const pad = f.theme.spacing.lg * s;
+    const bgap = @round(pad / 2);
+    const tw = if (f.faces.len > 0) measure.width(f.faces, text, f.theme.text_sizes.body * s) else 0;
+    return @ceil(tw + 2 * pad + (if (button) @round(24 * s) + bgap else 0) + (if (with_icon) @round(16 * s) + bgap else 0));
+}
+
 /// Whether tab `k` has a close button and closes.
 fn closes(opts: Options, k: usize) bool {
-    return opts.closable and !(k < opts.pinned.len and opts.pinned[k]);
+    return opts.closable and !(k < opts.fixed.len and opts.fixed[k]);
 }
 
 fn isModified(opts: Options, k: usize) bool {
@@ -186,7 +197,6 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var sel = old;
     const c = f.theme.colors;
     const s = f.scale;
-    const size = f.theme.text_sizes.body * s;
     const pad = f.theme.spacing.lg * s;
     const bsize = @round(24 * s); // a close button's side: WCAG 2.5.8's least target
     const bgap = @round(pad / 2); // and the room after it
@@ -195,10 +205,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     // Where each tab starts in the unscrolled strip; xs[n] is its width.
     const xs = try f.arena.alloc(f32, n + 1);
     xs[0] = 0;
-    for (labels, 0..) |text, k| {
-        const tw = if (f.faces.len > 0) measure.width(f.faces, text, size) else 0;
-        xs[k + 1] = xs[k] + @ceil(tw + 2 * pad + (if (closes(opts, k) or isModified(opts, k)) bsize + bgap else 0) + (if (iconOf(opts, k) != null) icon_size + bgap else 0));
-    }
+    for (labels, 0..) |text, k| xs[k + 1] = xs[k] + tabWidth(f, text, closes(opts, k) or isModified(opts, k), iconOf(opts, k) != null);
     const closed = try f.arena.alloc(usize, f.events.len);
     var n_closed: usize = 0;
     try f.pushId(id);
@@ -951,12 +958,12 @@ test "#432: a middle click on a tab closes it; Ctrl+W closes the chosen one whil
     try testing.expectEqual(0, x.r.closed.len);
 }
 
-test "#947: a pinned tab has no close button, and neither a middle click nor Ctrl+W closes it" {
+test "#947: a fixed tab has no close button, and neither a middle click nor Ctrl+W closes it" {
     var x: Strip = undefined;
     try x.init();
     defer x.deinit();
     x.labels = &names;
-    x.opts.pinned = &.{ false, true };
+    x.opts.fixed = &.{ false, true };
     x.sel = 1;
     try x.frame();
     try testing.expect(x.closeOf(0) != null);
@@ -973,7 +980,7 @@ test "#947: a pinned tab has no close button, and neither a middle click nor Ctr
     t_ui.keyWith(&x.t.ui, .w, .{ .ctrl = true });
     try x.frame();
     try testing.expectEqual(0, x.r.closed.len);
-    // A middle click on a tab that closes, and Ctrl+W on the pinned one
+    // A middle click on a tab that closes, and Ctrl+W on the fixed one
     // chosen, in one frame: only the first closes.
     const two = x.at(2);
     x.button(.middle, two[0], two[1], true);

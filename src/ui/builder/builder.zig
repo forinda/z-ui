@@ -5005,7 +5005,8 @@ test "builder #947: a dock's strip actions: the shown panel's node in its strip,
     try testing.expectEqual(bar.bounds.x + bar.bounds.w, clear.bounds.x);
     try testing.expect(clear.bounds.y < bar.bounds.y + bar.bounds.h);
     app.dock_panels[0].edge = .right;
-    app.dock.areas.getPtr(.right).* = .{ .shown = true };
+    // Wide enough for its tab and the actions (review of #947: else they're left out).
+    app.dock.areas.getPtr(.right).* = .{ .shown = true, .size = 0.5 };
     try runDocks(&t, &app, Nothing{});
     const moved = try nodeIn(t.ui.semantics, .button, "Clear");
     try testing.expectEqual(clear.id, moved.id);
