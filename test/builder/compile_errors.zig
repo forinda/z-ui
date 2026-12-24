@@ -67,6 +67,7 @@ fn screen(_: *const App, ui: *zb.Ui(App)) void {
     if (comptime is("dock_layout_bind_type")) _ = ui.dockLayout(.on, &.{}, App.panel);
     if (comptime is("index_on_dock")) _ = ui.dock(.dock, App.panel).onIndex(.go);
     if (comptime is("dock_layout_mount")) _ = ui.dockLayout(.layout, &.{}, App.panel).mount(.{});
+    if (comptime is("strip_actions_on_layout")) _ = ui.dockLayout(.layout, &.{}, App.panel).stripActions(App.panel);
 }
 
 fn noGpa(_: *const NoGpa, ui: *zb.Ui(NoGpa)) void {

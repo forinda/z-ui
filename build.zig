@@ -131,6 +131,7 @@ pub fn build(b: *std.Build) void {
         .{ "dock_layout_bind_type", "a dock layout binds a widgets.dock_layout.DockLayout field; on is bool" },
         .{ "index_on_dock", "builder: a dock sends no index" },
         .{ "dock_layout_mount", "builder: a dock_layout has no children" },
+        .{ "strip_actions_on_layout", "builder: a dock_layout has no strip actions" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();

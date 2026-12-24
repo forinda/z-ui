@@ -755,10 +755,12 @@ pub const LayoutView = struct {
         const n = node.n_tabs;
         const labels = try f.arena.alloc([]const u8, n);
         const icons = try f.arena.alloc(?Icon, n);
+        const pinned = try f.arena.alloc(bool, n);
         for (node.panels(), 0..) |p, k| {
             const q = v.panels[p];
             labels[k] = if (q.badge > 0) try std.fmt.allocPrint(f.arena, "{s} ({d})", .{ q.title, q.badge }) else q.title;
             icons[k] = q.icon;
+            pinned[k] = q.pinned;
         }
         const bar: Rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = h };
         var sel: usize = node.active;
@@ -769,6 +771,7 @@ pub const LayoutView = struct {
             .closable = true,
             .reorder = true,
             .icons = icons,
+            .pinned = pinned,
         });
         v.strips[s] = res.strip;
         v.strip_rects[s] = bar;
@@ -1380,8 +1383,12 @@ test "#231: a tab closed leaves its stack; the last one closed, the stack and it
     defer s.deinit();
     s.panels[1].pinned = true;
     try s.frame();
-    const close = s.node(.button, "Close a.zig").?.bounds;
-    t_ui.click(&s.t.ui, close.x + close.w / 2, close.y + close.h / 2);
+    // #947: a pinned tab has no close button; a middle click leaves it.
+    try testing.expectEqual(null, s.node(.button, "Close a.zig"));
+    try testing.expect(s.node(.button, "Close b.zig") != null);
+    const close = s.node(.tab, "a.zig").?.bounds;
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = true, .x = close.x + close.w / 2, .y = close.y + close.h / 2 } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .middle, .pressed = false, .x = close.x + close.w / 2, .y = close.y + close.h / 2 } });
     try s.frame();
     try s.frame();
     try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (stack 1 a.zig b.zig))", try s.layoutText());
