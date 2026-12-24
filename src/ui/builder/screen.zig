@@ -42,8 +42,8 @@ const Frame = @import("../core/Ui.zig").Frame;
 const Kind = builder.Kind;
 const Props = builder.Props;
 
-// ponytail: customs, lists, tables, menus and the standard dialogs
-// aren't in files (a slot builds them: they take functions or
+// ponytail: customs, lists, tables, menus, docks and the standard
+// dialogs aren't in files (a slot builds them: they take functions or
 // pointers). A file read again when it changes: `live.zig` (#725).
 
 /// A size in a file: `.fit`, `.grow`, `.{ .fixed = 80 }`, `.{ .percent

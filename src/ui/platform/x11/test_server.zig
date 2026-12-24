@@ -19,12 +19,24 @@
 //! only logged; properties the client writes on other clients' windows
 //! kept (ChangeProperty Replace and Append, DeleteProperty), GetProperty
 //! with an offset and delete; windows gone (`goneWindow`) answering
-//! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`.
+//! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`;
+//! #932: a clipboard manager answering SAVE_TARGETS (`save_answer`).
 //! #793: a compositing manager or none (_NET_WM_CM_S<n>'s owner, `compositor_screen`),
 //! TranslateCoordinates as told (`origin`, `origin_reply`), the grabs
 //! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
 //! `grab_status` (the first `grab_refusals` refused), each CRTC's place (`crtc_rects`).
 //! #794: InternAtom's only-if-exists (None for a name nobody interned).
+//! #936: XFIXES (QueryVersion, SelectSelectionInput) and its
+//! SelectionNotify of the compositing manager's selection
+//! (`setCompositor`, `xfixesNotify`); XIQueryDevice without a master
+//! pointer (`no_master_pointer`); XFIXES' version refused or as told
+//! (`xfixes_refused`, `xfixes_version`); a DestroyWindow of the window
+//! the pointer is in (`pointerIn`) answered as a server does.
+//! #939: each CRTC's output and its millimetres (`output_mm`, GetCrtcInfo
+//! listing output crtc + 0x100, GetOutputInfo answering), each mode's
+//! size (`mode_sizes`), GetOutputInfo refused or never answered;
+//! QueryPointer (`pointer`); TranslateCoordinates per window
+//! (`window_origins`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -52,6 +64,9 @@ pub const render_first_error = 142;
 /// RANDR's.
 pub const randr_major = 140;
 pub const randr_first_event = 89;
+/// #936: XFIXES'.
+pub const xfixes_major = 141;
+pub const xfixes_first_event = 95;
 
 /// How the fake answers.
 pub const Options = struct {
@@ -127,6 +142,8 @@ pub const Options = struct {
     crtcs: []const u32 = &.{0x41},
     crtc_modes: []const u32 = &.{0x50},
     modes: []const [5]u32 = &.{.{ 0x50, 148_500_000, 2200, 1125, 0 }},
+    /// #939: each mode's size, in `modes`' order; past them 1920 × 1080.
+    mode_sizes: []const [2]u16 = &.{},
     crtc_fails: bool = false,
     /// GetSelectionOwner says another client's window owns it (a newer
     /// owner took it meanwhile).
@@ -134,6 +151,11 @@ pub const Options = struct {
     /// The test's owner (`setOwner`) answers ConvertSelection itself:
     /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
     offer: ?[]const u8 = null,
+    /// #932: the test's owner of CLIPBOARD_MANAGER (`setOwner`) answers
+    /// a ConvertSelection of SAVE_TARGETS at once: a SelectionRequest of
+    /// the text (into its window's 0x501), then the notify with its
+    /// property: a clipboard manager that saved.
+    save_answer: bool = false,
     /// #793: a compositing manager owns _NET_WM_CM_S<n> of screen
     /// `compositor_screen`.
     compositor: bool = false,
@@ -151,6 +173,27 @@ pub const Options = struct {
     /// Each CRTC's place on the root (x, y, width, height), in
     /// `crtcs`' order; past them 1920 × 1080 at 0, 0.
     crtc_rects: []const [4]i32 = &.{},
+    /// #936: XFIXES offered (QueryVersion answered 5.0,
+    /// SelectSelectionInput logged); the compositing manager comes and
+    /// goes by `setCompositor` and `xfixesNotify`.
+    xfixes: bool = false,
+    /// XFixesQueryVersion's major version, or refused (BadImplementation).
+    xfixes_version: u32 = 5,
+    xfixes_refused: bool = false,
+    /// #939: each CRTC's output's size in millimetres, in `crtcs`' order
+    /// (its output crtc + 0x100; past them, no output listed);
+    /// GetOutputInfo answered with BadOutput, or never.
+    output_mm: []const [2]u32 = &.{},
+    output_fails: bool = false,
+    output_unanswered: bool = false,
+    /// #939: QueryPointer's answer: the pointer on the root.
+    pointer: [2]i16 = .{ 10, 10 },
+    /// #939: TranslateCoordinates' answer for these windows (XID, x, y),
+    /// before `origin`.
+    window_origins: []const [3]i32 = &.{},
+    /// #936: XIQueryDevice lists no master pointer (the virtual core
+    /// pointer listed as a slave).
+    no_master_pointer: bool = false,
 };
 
 /// A property the test set on a window (`setProperty`), or the client
@@ -237,6 +280,9 @@ pub const Fake = struct {
     gone: [4]u32 = @splat(0),
     /// A property ChangeProperty refuses (`refuseProperty`).
     refused_property: u32 = 0,
+    /// The window the pointer is in and the one under it (`pointerIn`).
+    pointer_in: u32 = 0,
+    pointer_under: u32 = 0,
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -453,6 +499,86 @@ pub const Fake = struct {
     fn isGone(f: *Fake, window: u32) bool {
         for (f.gone) |g| if (g != 0 and g == window) return true;
         return false;
+    }
+
+    /// #936: a compositing manager runs from now on (GetSelectionOwner
+    /// of _NET_WM_CM_S<n> says so), or none.
+    pub fn setCompositor(f: *Fake, on: bool) void {
+        f.acquire();
+        defer f.release();
+        f.opts.compositor = on;
+    }
+
+    /// #936: TranslateCoordinates answers the window at `x`, `y` on the
+    /// root from now on (it moved).
+    pub fn setOrigin(f: *Fake, x: i16, y: i16) void {
+        f.acquire();
+        defer f.release();
+        f.opts.origin = .{ x, y };
+    }
+
+    /// #936: the pointer is in window `xid` (mapped), over `under` (0:
+    /// another client's window) beneath it: a DestroyWindow of `xid`
+    /// sends what an X server sends (X protocol § DestroyWindow, its
+    /// UnmapWindow): UnmapNotify, the pointer's Leave from it and Enter
+    /// into `under` (NotifyNormal, nonlinear; XI2's with `xi`, else the
+    /// core's), then DestroyNotify.
+    pub fn pointerIn(f: *Fake, xid: u32, under: u32) void {
+        f.acquire();
+        defer f.release();
+        f.pointer_in = xid;
+        f.pointer_under = under;
+    }
+
+    /// `pointerIn`'s events for its window destroyed.
+    fn destroyUnder(f: *Fake, xid: u32) void {
+        var b: [32]u8 = @splat(0);
+        b[0] = 18; // UnmapNotify
+        std.mem.writeInt(u32, b[4..8], xid, .little);
+        std.mem.writeInt(u32, b[8..12], xid, .little);
+        f.write(&b);
+        var x: [128]u8 = undefined;
+        for ([_]struct { u16, u8, u32 }{ .{ xinput.ev.leave, 8, xid }, .{ xinput.ev.enter, 7, f.pointer_under } }) |c| {
+            if (c[2] == 0) continue;
+            if (f.opts.xi) {
+                f.write(xinput.testCrossing(&x, xi_major, c[0], c[2], 5, 6, 3));
+                continue;
+            }
+            b = @splat(0);
+            b[0] = c[1];
+            b[1] = 3; // NotifyNonlinear
+            std.mem.writeInt(u32, b[8..12], 0x100, .little);
+            std.mem.writeInt(u32, b[12..16], c[2], .little);
+            std.mem.writeInt(i16, b[24..26], 5, .little);
+            std.mem.writeInt(i16, b[26..28], 6, .little);
+            b[30] = 0; // NotifyNormal
+            b[31] = 1; // same screen
+            f.write(&b);
+        }
+        b = @splat(0);
+        b[0] = 17; // DestroyNotify
+        std.mem.writeInt(u32, b[4..8], xid, .little);
+        std.mem.writeInt(u32, b[8..12], xid, .little);
+        f.write(&b);
+    }
+
+    /// #936: XFIXES' SelectionNotify of _NET_WM_CM_S<compositor_screen>
+    /// on the root: `subtype` (0 SetSelectionOwner, 1
+    /// SelectionWindowDestroy, 2 SelectionClientClose), the new `owner`;
+    /// `sent`: as another client's SendEvent (the top bit); `selection`:
+    /// another selection's atom instead (0: the compositor's).
+    pub fn xfixesNotify(f: *Fake, subtype: u8, owner: u32, sent: bool, selection: u32) void {
+        f.acquire();
+        defer f.release();
+        var cm: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&cm, "_NET_WM_CM_S{d}", .{f.opts.compositor_screen}) catch unreachable;
+        var b: [32]u8 = @splat(0);
+        b[0] = if (sent) xfixes_first_event | 0x80 else xfixes_first_event;
+        b[1] = subtype;
+        std.mem.writeInt(u32, b[4..8], 0x100, .little); // the root
+        std.mem.writeInt(u32, b[8..12], owner, .little);
+        std.mem.writeInt(u32, b[12..16], if (selection != 0) selection else f.internLocked(name), .little);
+        f.write(&b);
     }
 
     /// Hangs up on the client.
@@ -735,6 +861,13 @@ pub const Fake = struct {
                     else => {},
                 }
             },
+            4 => { // DestroyWindow
+                const window = std.mem.readInt(u32, req[4..8], .little);
+                if (window != 0 and window == f.pointer_in) {
+                    f.pointer_in = 0;
+                    f.destroyUnder(window);
+                }
+            },
             22 => f.own(std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[4..8], .little)), // SetSelectionOwner
             23 => { // GetSelectionOwner
                 const sel = std.mem.readInt(u32, req[4..8], .little);
@@ -755,6 +888,10 @@ pub const Fake = struct {
                     f.write(&selectionNotify(time, requestor, sel, target, 0, false));
                 } else if (clients(owner)) {
                     f.write(&selectionRequest(time, owner, requestor, sel, target, prop));
+                } else if (f.opts.save_answer and f.isAtom(target, "SAVE_TARGETS")) {
+                    // Asks for the text first, as a manager does.
+                    f.write(&selectionRequest(time, requestor, owner, f.internLocked("CLIPBOARD"), f.internLocked("UTF8_STRING"), 0x501));
+                    f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 } else if (f.opts.offer) |text| {
                     const utf8 = for (0..f.atoms) |k| {
                         if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], "UTF8_STRING")) break @as(u32, @intCast(0x100 + k));
@@ -767,11 +904,22 @@ pub const Fake = struct {
                     f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 }
             },
+            38 => { // QueryPointer
+                out[1] = 1;
+                std.mem.writeInt(u32, out[8..12], 0x100, .little);
+                std.mem.writeInt(i16, out[16..18], f.opts.pointer[0], .little);
+                std.mem.writeInt(i16, out[18..20], f.opts.pointer[1], .little);
+                f.write(&out);
+            },
             40 => switch (f.opts.origin_reply) { // TranslateCoordinates
                 .ok, .other_screen => {
                     out[1] = @intFromBool(f.opts.origin_reply == .ok);
-                    std.mem.writeInt(i16, out[12..14], f.opts.origin[0], .little);
-                    std.mem.writeInt(i16, out[14..16], f.opts.origin[1], .little);
+                    var at: [2]i32 = .{ f.opts.origin[0], f.opts.origin[1] };
+                    for (f.opts.window_origins) |o| if (o[0] == std.mem.readInt(u32, req[4..8], .little)) {
+                        at = .{ o[1], o[2] };
+                    };
+                    std.mem.writeInt(i16, out[12..14], @intCast(at[0]), .little);
+                    std.mem.writeInt(i16, out[14..16], @intCast(at[1]), .little);
                     f.write(&out);
                 },
                 .err => f.badWindow(seq16, 40, std.mem.readInt(u32, req[4..8], .little)),
@@ -800,6 +948,7 @@ pub const Fake = struct {
                     .{ "XInputExtension", f.opts.xi, .{ xi_major, 66, 129 } },
                     .{ "RENDER", f.opts.render, .{ render_major, 0, render_first_error } },
                     .{ "RANDR", f.opts.randr, .{ randr_major, randr_first_event, 147 } },
+                    .{ "XFIXES", f.opts.xfixes, .{ xfixes_major, xfixes_first_event, 150 } },
                 }) |e| if (e[1] and std.mem.eql(u8, name, e[0])) {
                     out[8] = 1;
                     out[9..12].* = e[2];
@@ -850,7 +999,10 @@ pub const Fake = struct {
                 xinput.op.query_device => {
                     if (f.opts.unanswered) return;
                     var b: [1024]u8 = undefined;
-                    f.write(xinput.testDevices(&b, seq16));
+                    const devs = xinput.testDevices(&b, seq16);
+                    // The first device's use: a slave pointer.
+                    if (f.opts.no_master_pointer) std.mem.writeInt(u16, b[34..36], 3, .little);
+                    f.write(devs);
                 },
                 xinput.op.grab_device => {
                     out[8] = f.grabStatus();
@@ -887,21 +1039,39 @@ pub const Fake = struct {
                 },
                 randr.op.get_screen_resources_current => {
                     var b: [16384]u8 = undefined;
-                    f.write(randr.testResources(&b, seq16, f.opts.crtcs, f.opts.modes));
+                    f.write(randr.testResources(&b, seq16, f.opts.crtcs, f.opts.modes, f.opts.mode_sizes));
                 },
                 randr.op.get_crtc_info => {
                     if (f.opts.crtc_fails) return f.extError(seq16, randr_major, randr.op.get_crtc_info);
                     const crtc = std.mem.readInt(u32, req[4..8], .little);
                     var mode: u32 = 0;
                     var rect: [4]i32 = .{ 0, 0, 1920, 1080 };
+                    var output: u32 = 0;
                     for (f.opts.crtcs, 0..) |c, i| if (c == crtc) {
                         if (i < f.opts.crtc_modes.len) mode = f.opts.crtc_modes[i];
                         if (i < f.opts.crtc_rects.len) rect = f.opts.crtc_rects[i];
+                        if (i < f.opts.output_mm.len) output = c + 0x100;
                     };
-                    var b: [32]u8 = undefined;
-                    f.write(randr.testCrtcAt(&b, seq16, mode, rect));
+                    var b: [40]u8 = undefined;
+                    f.write(randr.testCrtcWith(&b, seq16, mode, rect, output));
+                },
+                randr.op.get_output_info => {
+                    if (f.opts.output_unanswered) return;
+                    if (f.opts.output_fails) return f.extError(seq16, randr_major, randr.op.get_output_info);
+                    const output = std.mem.readInt(u32, req[4..8], .little);
+                    var mm: [2]u32 = .{ 0, 0 };
+                    for (f.opts.crtcs, 0..) |c, i| if (c + 0x100 == output and i < f.opts.output_mm.len) {
+                        mm = f.opts.output_mm[i];
+                    };
+                    var b: [40]u8 = undefined;
+                    f.write(randr.testOutput(&b, seq16, mm));
                 },
                 else => {},
+            },
+            xfixes_major => if (req[1] == 0) { // XFixesQueryVersion
+                if (f.opts.xfixes_refused) return f.extError(seq16, xfixes_major, 0);
+                std.mem.writeInt(u32, out[8..12], f.opts.xfixes_version, .little);
+                f.write(&out);
             },
             shm_major => switch (req[1]) {
                 0 => { // QueryVersion

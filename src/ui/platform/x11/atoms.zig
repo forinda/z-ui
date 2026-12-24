@@ -12,7 +12,12 @@
 //! _GTK_SHOW_WINDOW_MENU; #792: ICCCM § 2's selections (CLIPBOARD,
 //! TARGETS, TIMESTAMP, INCR, TEXT) and the properties pastes are read
 //! through (ZUI_CLIPBOARD, ZUI_PRIMARY, and _2 of each after an INCR
-//! read cut short). The predefined atoms
+//! read cut short); #932: CLIPBOARD_MANAGER and SAVE_TARGETS
+//! (https://www.freedesktop.org/wiki/ClipboardManager/), MULTIPLE and
+//! ATOM_PAIR (§ 2.6.2); #936: _NET_WM_WINDOW_TYPE_DROPDOWN_MENU and
+//! _COMBO; #931: _NET_STARTUP_ID, _NET_STARTUP_INFO(_BEGIN)
+//! (https://specifications.freedesktop.org/startup-notification-spec/latest/)
+//! and _NET_WM_USER_TIME. The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -84,6 +89,9 @@ pub const Atoms = struct {
     net_wm_cm_s: u32,
     net_wm_window_type_popup_menu: u32,
     net_wm_window_type_tooltip: u32,
+    // #936: a dropdown menu's and a combo box's.
+    net_wm_window_type_dropdown_menu: u32,
+    net_wm_window_type_combo: u32,
     // #794: XIM (the XIM Transport Specification's X transport): the
     // root's list of servers, the connect and data messages, the
     // properties zui sends long messages in.
@@ -95,6 +103,21 @@ pub const Atoms = struct {
     zui_xim_1: u32,
     zui_xim_2: u32,
     zui_xim_3: u32,
+    // #929: a dialog window (`setDialog`) and its modal state.
+    net_wm_window_type_dialog: u32,
+    net_wm_state_modal: u32,
+    // #932: the clipboard handed to a clipboard manager at exit
+    // (freedesktop ClipboardManager), and ICCCM § 2.6.2's MULTIPLE.
+    clipboard_manager: u32,
+    save_targets: u32,
+    multiple: u32,
+    atom_pair: u32,
+    // #931: startup notification (the freedesktop Startup Notification
+    // spec) and the time of the window's latest input (EWMH).
+    net_startup_id: u32,
+    net_startup_info: u32,
+    net_startup_info_begin: u32,
+    net_wm_user_time: u32,
 };
 
 /// Each field's atom name.
@@ -163,6 +186,8 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "xim_xconnect", "_XIM_XCONNECT" },
         .{ "xim_moredata", "_XIM_MOREDATA" },
         .{ "zui_xim_3", "ZUI_XIM_3" },
+        .{ "net_startup_info_begin", "_NET_STARTUP_INFO_BEGIN" },
+        .{ "net_wm_user_time", "_NET_WM_USER_TIME" },
     };
     @setEvalBranchQuota(10_000);
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);

@@ -552,7 +552,7 @@ const Builder = struct {
         const row_h = common.controlHeight(f);
         const pad = @round(f.theme.spacing.sm * s);
         const shown: f32 = @floatFromInt(@max(1, @min(b.opts.rows, b.matches.len)));
-        const pop = (try popup.beginPopup(f, @src(), &st.open, rect, rect.w, shown * row_h + 2 * pad, .{})) orelse {
+        const pop = (try popup.beginPopup(f, @src(), &st.open, rect, rect.w, shown * row_h + 2 * pad, .{ .kind = .combo })) orelse {
             st.active = null;
             return;
         };
@@ -1402,4 +1402,24 @@ test "#845: an edit after opening filters; the text cleared lists every option a
     try x.frame();
     try testing.expectEqual(countries.len, x.rows(&buf).len);
     try testing.expect(x.node(.list).?.bounds.h > one * 5);
+}
+
+test "#936: on a surface of its own a combobox's list is a combo box's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (0..3) |k| {
+        var f = try t.frame(400, 300, 1);
+        f.popup_native = true;
+        _ = try combobox(&f, @src(), at_rect, testing.allocator, &text, &countries, .{ .label = "Country" });
+        try f.end();
+        if (k == 0) t_ui.key(&t.ui, .tab);
+        if (k == 1) t_ui.typeText(&t.ui, "an");
+        if (k == 2) {
+            try testing.expectEqual(1, f.popup_asks.items.len);
+            try testing.expectEqual(popup.Kind.combo, f.popup_asks.items[0].kind);
+        }
+    }
 }

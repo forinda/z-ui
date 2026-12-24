@@ -127,6 +127,10 @@ pub fn build(b: *std.Build) void {
         .{ "zon_unfilled_slot", "builder: slot list has no function in show's slots" },
         .{ "pdf_view_bind_type", "a PDF view binds a ?widgets.pdf_view.PdfView field; on is bool" },
         .{ "zon_unknown_asset", "has no member named 'nope'" },
+        .{ "dock_bind_type", "a dock binds a widgets.dock.Dock field; count is u32" },
+        .{ "dock_layout_bind_type", "a dock layout binds a widgets.dock_layout.DockLayout field; on is bool" },
+        .{ "index_on_dock", "builder: a dock sends no index" },
+        .{ "dock_layout_mount", "builder: a dock_layout has no children" },
     }) |c| {
         if (test_filters.len > 0) break; // a filtered run is about some tests
         const opts = b.addOptions();

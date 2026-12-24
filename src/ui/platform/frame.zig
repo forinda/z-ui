@@ -21,6 +21,13 @@ pub const Rect = @import("../render/DrawList.zig").Rect;
 /// Which side of its anchor a popup goes.
 pub const Side = enum { below, above, right, left };
 
+/// #936: what a grabbing popup is, for a window manager or compositor
+/// that treats them apart (EWMH's _NET_WM_WINDOW_TYPE): a menu (a
+/// context menu, a submenu), a dropdown menu (a menu bar's, a menu
+/// button's), a combo box's list. Wayland has no such word: ignored
+/// there.
+pub const PopupKind = enum { menu, dropdown_menu, combo };
+
 /// A popup the window shows on a surface of its own, placed by the
 /// system (`syncPopups` of a window that has them): everything in the
 /// window's pixels.
@@ -47,6 +54,8 @@ pub const Popup = struct {
     /// Takes the pointer and keyboard while open (a menu): a press
     /// outside the app closes it (`Place.done`). A tooltip takes none.
     grab: bool = false,
+    /// What a grabbing popup is (#936); a tooltip's is passed over.
+    kind: PopupKind = .menu,
     /// Room drawn around the box on every side (a shadow), outside where
     /// it is placed.
     margin: f32 = 0,

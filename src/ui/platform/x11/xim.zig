@@ -49,6 +49,7 @@
 //! twice.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const event = @import("../event.zig");
 const Event = event.Event;
 const utf8 = @import("../../text/utf8.zig");
@@ -881,16 +882,32 @@ pub const Im = struct {
     /// off, logged at info.
     pub fn start(im: *Im, cx: Ctx, env: Env) Error!void {
         im.stop(cx);
-        const name = serverName(env.modifiers) orelse return;
-        const locale = localeOf(env);
-        im.buf = im.gpa.alloc(u8, max_message) catch {
-            log.info("no memory for the input method", .{});
+        const name = serverName(env.modifiers) orelse {
+            im.name_len = 0;
             return;
         };
+        try im.begin(cx, name, localeOf(env));
+    }
+
+    /// Starts on the server and locale `from` was started on (#929:
+    /// another window's), nothing when it was started on none.
+    pub fn startLike(im: *Im, cx: Ctx, from: *const Im) Error!void {
+        im.stop(cx);
+        if (from.name_len == 0) return;
+        try im.begin(cx, from.name[0..from.name_len], from.locale[0..from.locale_len]);
+    }
+
+    fn begin(im: *Im, cx: Ctx, name: []const u8, locale: []const u8) Error!void {
+        // Kept first: out of memory, windows opened later still start
+        // on the server asked for (`startLike`).
         @memcpy(im.name[0..name.len], name);
         im.name_len = @intCast(name.len);
         @memcpy(im.locale[0..locale.len], locale);
         im.locale_len = @intCast(locale.len);
+        im.buf = im.gpa.alloc(u8, max_message) catch {
+            log.info("no memory for the input method", .{});
+            return;
+        };
         im.retries = 0;
         im.goto(.locate);
         im.advance(cx) catch |err| switch (err) {
@@ -903,18 +920,21 @@ pub const Im = struct {
     }
 
     /// Leaves the input method (XIM_DISCONNECT, our window destroyed),
-    /// nothing waited for.
+    /// nothing waited for. Its server's name and locale stay, for
+    /// `startLike` (#929: a window opened after the first retired).
     pub fn stop(im: *Im, cx: Ctx) void {
         if (im.state == .off) return;
         im.teardown(cx, false) catch {};
         im.gpa.free(im.buf);
-        const area = im.area;
-        const active = im.active;
-        const owed = im.owed_destroy;
+        const kept = im.*;
         im.* = .init(im.gpa);
-        im.area = area;
-        im.active = active;
-        im.owed_destroy = owed;
+        im.area = kept.area;
+        im.active = kept.active;
+        im.owed_destroy = kept.owed_destroy;
+        im.name = kept.name;
+        im.name_len = kept.name_len;
+        im.locale = kept.locale;
+        im.locale_len = kept.locale_len;
     }
 
     /// Whether keys go through the input method now.
@@ -1867,6 +1887,17 @@ test "xim: serverName reads XMODIFIERS' @im=; localeOf the first locale variable
     try testing.expectEqualStrings("C", localeOf(.{ .lang = "x\x01" }));
     const wide: [max_locale + 1]u8 = @splat('a');
     try testing.expectEqualStrings("C", localeOf(.{ .lang = &wide }));
+}
+
+test "xim: a start out of memory is off, its server and locale kept for windows opened later" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // `start` reaches the X connection
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var im: Im = .init(failing.allocator());
+    // Off and out of memory before anything is asked: the Ctx isn't read.
+    try im.start(undefined, .{ .modifiers = "@im=b", .lang = "ja_JP.UTF-8" });
+    try testing.expectEqual(State.off, im.state);
+    try testing.expectEqualStrings("b", im.name[0..im.name_len]);
+    try testing.expectEqualStrings("ja_JP.UTF-8", im.locale[0..im.locale_len]);
 }
 
 test "xim: XIM_CONNECT and XIM_OPEN as the spec lays them out; parse refuses a length past the bytes" {

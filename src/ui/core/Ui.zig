@@ -2999,7 +2999,8 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 /// `Open` with the files (`Activate` with none) on the running one,
 /// arguments with the app's `url_schemes` as the URIs they are,
 /// with the launcher's xdg-activation token (`XDG_ACTIVATION_TOKEN` in
-/// `env`), and `handed_off`. No bus, an id that isn't one, or a running
+/// `env`) and X11 startup id (`DESKTOP_STARTUP_ID`, #931: the token when
+/// there's no xdg-activation one), and `handed_off`. No bus, an id that isn't one, or a running
 /// instance that doesn't answer: `first` (logged at info): the app runs
 /// on its own. Blocks while the bus answers, at most a few seconds.
 /// Off Linux: `first`.
@@ -3030,6 +3031,11 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
     defer arena.deinit();
     d.hand_off_environ = try handOffEnviron(ui, arena.allocator(), env);
     defer d.hand_off_environ = &.{};
+    // #931: an X11 launcher's startup id, GApplication's
+    // desktop-startup-id: the running window comes forward at its time
+    // and the launcher's busy cursor ends.
+    d.hand_off_startup_id = env.get("DESKTOP_STARTUP_ID") orelse "";
+    defer d.hand_off_startup_id = "";
     return d.claim(app_id, args, cwd, env.get("XDG_ACTIVATION_TOKEN") orelse "");
 }
 
@@ -3372,7 +3378,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // one gets no frame callback); the app hears it in a frame.
             if (@hasDecl(W, "activate")) {
                 const to = ui.activationTarget(window);
-                for (d.activations.items[d.activated..]) |a| if (a.token.len > 0) try to.activate(a.token);
+                for (d.activations.items[d.activated..]) |a| try activateLaunch(to, a);
                 d.activated = d.activations.items.len;
             }
             // A theme change shows in every window; answers are heard
@@ -3795,6 +3801,14 @@ fn activationTarget(ui: *Ui, window: anytype) @TypeOf(window) {
     if (id == .main) return window;
     const x = ui.windows.find(id) orelse return window;
     return @as(*W, @ptrCast(@alignCast(x.window)));
+}
+
+/// Brings `to` forward for another launch's activation `a`: a backend
+/// that tells a startup id from a token (X11, #931) gets both and picks,
+/// another the token.
+fn activateLaunch(to: anytype, a: Activation) !void {
+    if (@hasDecl(@TypeOf(to.*), "activateLaunch")) return to.activateLaunch(a.token, a.startup_id);
+    if (a.token.len > 0) try to.activate(a.token);
 }
 
 /// Raises the windows frames asked to (`Frame.raiseWindow`), each once.
@@ -6159,7 +6173,7 @@ test "#791: portal dialogs from an X11 window name it x11:<xid>" {
     defer f.stop();
     var w = try X11.open(testing.allocator, try @import("../platform/x11/Connection.zig").open(testing.allocator, f.takeClient(), null, 0, 1000), "t");
     defer w.close();
-    f.flusher = &w.conn;
+    f.flusher = w.conn;
     const App = struct {
         fn build(_: *@This(), fr: *Frame) !void {
             fr.closeWindow();
@@ -8631,6 +8645,16 @@ const TestDesktop = struct {
         try application.writeOpen(&w, &.{"file:///tmp/notes.txt"}, token);
         _ = try t.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
     }
+
+    /// An `Open` with both an xdg-activation token and an X11 startup id.
+    fn openWith(t: *TestDesktop, data: application.PlatformData) !void {
+        const wire = @import("../platform/dbus/wire.zig");
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(testing.allocator);
+        var w: wire.Writer = .init(testing.allocator, &body);
+        try application.writeOpenWith(&w, &.{"file:///tmp/notes.txt"}, data);
+        _ = try t.bus.call(.{ .path = "/org/example/App", .interface = application.interface, .member = "Open" }, .{ .signature = "asa{sv}", .bytes = body.items });
+    }
 };
 
 test "review of #487: a hidden window comes to the front with another launch's token" {
@@ -8684,6 +8708,36 @@ test "#564: another launch's token activates the window the app names, else the 
     var app: App = .{ .t = &t };
     try ui.run(std.testing.io, &win, &app, App.build);
     try testing.expectEqualStrings("tok", ui.platformWindow(Headless, other).?.activationToken() orelse "");
+    try testing.expectEqual(null, win.activationToken());
+}
+
+test "#931: another launch's startup id beside its token reaches the window the app names, which picks between them" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    ui.desktop.?.app_path_len = @intCast(application.objectPath("org.example.App", &ui.desktop.?.app_path_buf).len);
+    const App = struct {
+        t: *TestDesktop,
+        frames: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.window_id != .main) return;
+            app.frames += 1;
+            if (app.frames == 1) try app.t.openWith(.{ .token = "xdg-tok", .startup_id = "launcher-2_TIME9" });
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    ui.activation_window = other;
+    win.advance(500);
+    var app: App = .{ .t = &t };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    const to = ui.platformWindow(Headless, other).?;
+    try testing.expectEqualStrings("xdg-tok", to.activationToken() orelse "");
+    try testing.expectEqualStrings("launcher-2_TIME9", to.startupId() orelse "");
     try testing.expectEqual(null, win.activationToken());
 }
 

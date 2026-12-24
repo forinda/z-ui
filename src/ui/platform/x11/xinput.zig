@@ -165,6 +165,10 @@ pub const Device = struct {
 pub const Devices = struct {
     list: [max_devices]Device = undefined,
     len: usize = 0,
+    /// #936: the first master pointer listed (its use MasterPointer),
+    /// listed past `max_devices` too: the one a menu's grab takes
+    /// before any XI2 event named one.
+    pointer: ?u16 = null,
 
     pub fn find(d: *const Devices, id: u16) ?*const Device {
         for (d.list[0..d.len]) |*x| if (x.id == id) return x;
@@ -182,6 +186,7 @@ pub fn parseDevices(reply: []const u8) error{Malformed}!Devices {
     for (0..n) |_| {
         if (reply.len - at < 12) return error.Malformed;
         const id = std.mem.readInt(u16, reply[at..][0..2], .little);
+        if (out.pointer == null and std.mem.readInt(u16, reply[at + 2 ..][0..2], .little) == 1) out.pointer = id;
         const n_classes = std.mem.readInt(u16, reply[at + 6 ..][0..2], .little);
         const name_len = std.mem.readInt(u16, reply[at + 8 ..][0..2], .little);
         at += 12;
@@ -576,7 +581,7 @@ test "x11: XI2 requests: version 2.2, masters' pointer events on the window, the
     try testing.expectEqual(1 << 11, std.mem.readInt(u32, root[16..20], .little));
 }
 
-test "x11: XIQueryDevice: scroll valuators and touchpads by name; lying lengths are Malformed" {
+test "x11: XIQueryDevice: scroll valuators and touchpads by name, the master pointer (#936); lying lengths are Malformed" {
     var buf: [1024]u8 = undefined;
     const good = testDevices(&buf, 1);
     const d = try parseDevices(good);
@@ -589,6 +594,12 @@ test "x11: XIQueryDevice: scroll valuators and touchpads by name; lying lengths 
     try testing.expect(pad.touchpad);
     try testing.expectEqual(Axis{ .number = 3, .vertical = true, .increment = 50 }, pad.axes[0]);
     try testing.expectEqual(null, d.find(9));
+    // #936: the master pointer, the first listed of its use; none.
+    try testing.expectEqual(2, d.pointer);
+    var slave: [1024]u8 = undefined;
+    @memcpy(slave[0..good.len], good);
+    std.mem.writeInt(u16, slave[34..36], 3, .little);
+    try testing.expectEqual(null, (try parseDevices(slave[0..good.len])).pointer);
     for (0..good.len) |n| {
         _ = parseDevices(good[0..n]) catch |e| try testing.expectEqual(error.Malformed, e);
     }

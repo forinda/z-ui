@@ -16,6 +16,12 @@
 //! with none, as GTK and xprop read _MOTIF_WM_HINTS:
 //! https://gitlab.gnome.org/GNOME/gtk/-/blob/main/gdk/x11/gdksurface-x11.c).
 //!
+//! #931: startup notification (the Startup Notification spec 0.1:
+//! https://specifications.freedesktop.org/startup-notification-spec/latest/):
+//! a launcher's id (`DESKTOP_STARTUP_ID`) checked (`validStartupId`), and
+//! the "remove:" message that ends its busy cursor, in 20-byte pieces of
+//! format-8 ClientMessages to the root (`startupChunks`, `startupEvent`).
+//!
 //! Properties another client can write (all of these) are untrusted:
 //! atoms read only as whole 32-bit items of what's there.
 //!
@@ -94,8 +100,8 @@ pub fn stateOf(value: []const u8, a: anytype) WindowFrame.State {
 }
 
 /// The _NET_WM_STATE atoms for a window to map with: both maximized
-/// ones, fullscreen.
-pub fn stateAtoms(buf: *[3]u32, maximized: bool, fullscreen: bool, a: anytype) []const u32 {
+/// ones, fullscreen, modal (#929: a dialog modal to its parent).
+pub fn stateAtoms(buf: *[4]u32, maximized: bool, fullscreen: bool, modal: bool, a: anytype) []const u32 {
     var n: usize = 0;
     if (maximized) {
         buf[0] = a.net_wm_state_maximized_vert;
@@ -104,6 +110,10 @@ pub fn stateAtoms(buf: *[3]u32, maximized: bool, fullscreen: bool, a: anytype) [
     }
     if (fullscreen) {
         buf[n] = a.net_wm_state_fullscreen;
+        n += 1;
+    }
+    if (modal) {
+        buf[n] = a.net_wm_state_modal;
         n += 1;
     }
     return buf[0..n];
@@ -156,6 +166,65 @@ pub fn timeOfToken(token: []const u8) ?u32 {
     return std.fmt.parseInt(u32, digits[0..n], 10) catch null;
 }
 
+/// The longest startup id taken (as `application.max_token`).
+pub const max_startup_id = 256;
+
+/// "remove: ID=", every byte of the id escaped, the NUL, in whole
+/// 20-byte pieces.
+pub const max_startup_bytes = (11 + 2 * max_startup_id + 1 + 19) / 20 * 20;
+
+/// PropertyChangeMask: what startup messages go to the root with (the
+/// spec's "Communication").
+pub const startup_mask = 1 << 22;
+
+/// Whether `id` is a startup id zui passes on: 1 to `max_startup_id`
+/// bytes of printable ASCII, no space (the spec allows any UTF-8; every
+/// launcher writes `<name>-<pid>-<host>-..._TIME<n>`).
+pub fn validStartupId(id: []const u8) bool {
+    if (id.len == 0 or id.len > max_startup_id) return false;
+    for (id) |c| if (c <= ' ' or c >= 0x7f) return false;
+    return true;
+}
+
+/// The "remove:" message for `id` (spec § "Messages": `remove: ID=<id>`,
+/// '"' or '\\' in the value after a backslash; spaces are refused), ended by a NUL,
+/// zero-padded to whole 20-byte pieces, one a ClientMessage; null for
+/// an id `validStartupId` refuses.
+pub fn startupChunks(buf: *[max_startup_bytes]u8, id: []const u8) ?[]const [20]u8 {
+    if (!validStartupId(id)) return null;
+    const head = "remove: ID=";
+    @memcpy(buf[0..head.len], head);
+    var n: usize = head.len;
+    for (id) |c| {
+        if (c == '"' or c == '\\') {
+            buf[n] = '\\';
+            n += 1;
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    // The NUL, then zeros to the piece's end.
+    const end = (n + 1 + 19) / 20 * 20;
+    @memset(buf[n..end], 0);
+    return @ptrCast(buf[0..end]);
+}
+
+/// SendEvent of one piece (`type`: _NET_STARTUP_INFO_BEGIN for the
+/// first, _NET_STARTUP_INFO after) about `window` to `root`, format 8,
+/// PropertyChangeMask.
+pub fn startupEvent(buf: *[44]u8, root: u32, window: u32, @"type": u32, chunk: *const [20]u8) []const u8 {
+    var w = wire.Writer.begin(buf, 25, 0); // SendEvent, propagate no
+    w.card32(root);
+    w.card32(startup_mask);
+    w.card8(33); // ClientMessage
+    w.card8(8);
+    w.card16(0);
+    w.card32(window);
+    w.card32(@"type");
+    w.bytes(chunk);
+    return w.finish(11) catch unreachable;
+}
+
 const testing = std.testing;
 
 const TestAtoms = struct {
@@ -168,6 +237,7 @@ const TestAtoms = struct {
     net_wm_action_maximize_vert: u32 = 16,
     net_wm_action_fullscreen: u32 = 17,
     net_wm_action_minimize: u32 = 18,
+    net_wm_state_modal: u32 = 19,
 };
 
 fn bytesOf(comptime atoms: []const u32) []const u8 {
@@ -187,10 +257,12 @@ test "x11: EWMH: client messages to the root, the state's atoms, move and resize
     try testing.expectEqual(WindowFrame.State{ .fullscreen = true }, stateOf(bytesOf(&.{12}), a));
     // A part of an atom at the end is none.
     try testing.expectEqual(WindowFrame.State{}, stateOf(bytesOf(&.{11})[0..4] ++ [_]u8{ 10, 0, 0 }, a));
-    var three: [3]u32 = undefined;
-    try testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, stateAtoms(&three, true, true, a));
-    try testing.expectEqualSlices(u32, &.{12}, stateAtoms(&three, false, true, a));
-    try testing.expectEqualSlices(u32, &.{}, stateAtoms(&three, false, false, a));
+    var four: [4]u32 = undefined;
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, stateAtoms(&four, true, true, false, a));
+    try testing.expectEqualSlices(u32, &.{12}, stateAtoms(&four, false, true, false, a));
+    try testing.expectEqualSlices(u32, &.{}, stateAtoms(&four, false, false, false, a));
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 19 }, stateAtoms(&four, true, true, true, a));
+    try testing.expectEqualSlices(u32, &.{19}, stateAtoms(&four, false, false, true, a));
 
     try testing.expectEqual(8, direction(.move).?);
     for ([_]struct { WindowFrame.Edges, u32 }{
@@ -220,4 +292,39 @@ test "x11: what the window manager supports and allows" {
     // Allowed actions narrow it.
     try testing.expectEqual(WindowFrame.Capabilities{ .maximize = false, .minimize = false }, capabilitiesOf(true, all, bytesOf(&.{ 15, 17 }), a));
     try testing.expectEqual(WindowFrame.Capabilities{ .fullscreen = false }, capabilitiesOf(true, all, bytesOf(&.{ 15, 16, 18 }), a));
+}
+
+test "x11: startup notification: the remove message in 20-byte pieces, escaped, NUL-ended; ids refused" {
+    var buf: [max_startup_bytes]u8 = undefined;
+    // "remove: ID=" and 8 bytes and the NUL: one piece.
+    const one = startupChunks(&buf, "abcdefgh").?;
+    try testing.expectEqual(1, one.len);
+    try testing.expectEqualSlices(u8, "remove: ID=abcdefgh\x00", &one[0]);
+    // 9: the NUL in a second piece, zero after it.
+    const two = startupChunks(&buf, "launcher1").?;
+    try testing.expectEqual(2, two.len);
+    try testing.expectEqualSlices(u8, "remove: ID=launcher1", &two[0]);
+    try testing.expectEqualSlices(u8, &@as([20]u8, @splat(0)), &two[1]);
+    const id = "gnome-shell-1234-host-app-0_TIME42";
+    const long = startupChunks(&buf, id).?;
+    try testing.expectEqual(3, long.len);
+    const flat = std.mem.sliceAsBytes(long);
+    try testing.expectEqualStrings("remove: ID=" ++ id, std.mem.sliceTo(flat, 0));
+    for (flat[11 + id.len ..]) |c| try testing.expectEqual(0, c);
+    // '"' and '\\' escaped.
+    try testing.expectEqualStrings("remove: ID=a\\\"b\\\\c", std.mem.sliceTo(std.mem.sliceAsBytes(startupChunks(&buf, "a\"b\\c").?), 0));
+    // The longest, all escaped, fits.
+    const most: [max_startup_id]u8 = @splat('\\');
+    try testing.expectEqual(max_startup_bytes / 20, startupChunks(&buf, &most).?.len);
+    for ([_][]const u8{ "", "a b", "tab\tx", "\x00", "caf\xc3\xa9", "del\x7f", &(most ++ [1]u8{'x'}) }) |bad| {
+        try testing.expect(!validStartupId(bad));
+        try testing.expectEqual(null, startupChunks(&buf, bad));
+    }
+    try testing.expect(validStartupId("x_TIME5"));
+
+    var ev: [44]u8 = undefined;
+    const m = startupEvent(&ev, 0x100, 0x400001, 99, &one[0]);
+    try testing.expectEqual(44, m.len);
+    try testing.expectEqualSlices(u8, &.{ 25, 0, 11, 0, 0, 1, 0, 0, 0, 0, 0x40, 0, 33, 8, 0, 0, 1, 0, 0x40, 0, 99, 0, 0, 0 }, m[0..24]);
+    try testing.expectEqualSlices(u8, &one[0], m[24..44]);
 }
