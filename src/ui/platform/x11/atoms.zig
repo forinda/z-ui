@@ -269,6 +269,7 @@ test "x11: atom names are ICCCM's and EWMH's" {
 }
 
 test "x11: atoms are interned in one round trip; None is Malformed" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     {
         const f = try Fake.start(.{});
         defer f.stop();
