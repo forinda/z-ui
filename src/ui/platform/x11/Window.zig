@@ -202,6 +202,7 @@ const selection = @import("selection.zig");
 const formats = @import("../formats.zig");
 const popup = @import("popup.zig");
 const xim_ = @import("xim.zig");
+const InputMethod = @import("../dbus/InputMethod.zig");
 const xdnd = @import("xdnd.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 const Mods = @import("../key.zig").Mods;
@@ -501,6 +502,14 @@ event_seq: u64 = 0,
 /// repeat is off for it (the server's repeats go through it).
 xim: xim_.Im,
 xim_repeat: bool = false,
+/// #937: the input method over D-Bus (fcitx5, IBus:
+/// `dbus/InputMethod.zig`), the first window's for every window:
+/// preferred over XIM, which starts only if it never gets ready.
+dbus_im: ?InputMethod = null,
+/// #937: the caret `setTextInput` last gave (pixels), for it; and the
+/// window's place on the root not to be had (another screen, an error).
+text_area: ?Event.Area = null,
+origin_failed: bool = false,
 /// #929: several windows on one connection. One `openWindow` opened
 /// names the first (`parent`), which lists them (`others`), reads the
 /// socket for all (`wait`) and routes each event by the window it names.
@@ -689,8 +698,11 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
     w.zone_env = .init(gpa);
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
-    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    // XMODIFIERS and LC_CTYPE too: XIM's, should D-Bus's fail (#937).
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "XMODIFIERS", "LC_CTYPE" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    // #937: fcitx5 or IBus over D-Bus when named, else XIM.
+    w.dbus_im = try InputMethod.open(gpa, env, Connection.now());
+    if (w.dbus_im == null) try w.ximFromEnv();
     try w.startupFrom(env.get("DESKTOP_STARTUP_ID"));
     return w;
 }
@@ -976,6 +988,8 @@ pub fn retire(w: *Window) void {
     w.retired = true;
     // Its server and locale kept: windows opened later start on them.
     w.xim.stop(w.imCtx());
+    // #937: the D-Bus input method stays the others' (the first's).
+    if (w.dbus_im) |*im| im.forget(w.dbusCtx()) catch {};
     w.withdraw_owed = true;
     w.withdraw() catch {}; // no room: `wait` sends it once there is
     if (w.focus_on == w) w.loseFocus();
@@ -1711,6 +1725,8 @@ pub fn close(w: *Window) void {
     w.gpa.free(w.cursor_env_mem);
     w.keys.deinit();
     if (w.zone_env) |*m| m.deinit();
+    if (w.dbus_im) |*im| im.deinit();
+    w.dbus_im = null;
     w.wall.deinit();
     w.conn.close();
     w.gpa.destroy(w.conn);
@@ -1736,6 +1752,8 @@ fn teardown(w: *Window) void {
     };
     w.pending_len = 0;
     w.xim.stop(w.imCtx());
+    // #937: its held keys and its focus forgotten by the D-Bus input method.
+    if (top.dbus_im) |*im| im.forget(w.dbusCtx()) catch {};
     w.closePopups() catch {};
     // Those the out buffer couldn't destroy: the connection's end does.
     for (w.popups[0..w.popups_len]) |pp| w.gpa.free(pp.pixels);
@@ -1871,8 +1889,50 @@ pub fn setImEnv(w: *Window, env: xim_.Env) Error!void {
 /// focus, keys go through the input method, its windows placed there.
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
     if (w.orphaned or w.retired) return;
+    w.text_area = area;
     try w.xim.want(w.imCtx(), area, w.activated);
+    try w.dbusWant();
     w.imRepeat();
+}
+
+/// #937: XIM started from `openFromEnv`'s environment (kept in
+/// `zone_env`), for every window: no D-Bus input method, or one that
+/// never got ready.
+fn ximFromEnv(w: *Window) Error!void {
+    const env = if (w.zone_env) |*m| m else return;
+    try w.setImEnv(.{ .modifiers = env.get("XMODIFIERS"), .lc_all = env.get("LC_ALL"), .lc_ctype = env.get("LC_CTYPE"), .lang = env.get("LANG") });
+    var it = w.each();
+    while (it.next()) |x| if (x != w) x.xim.startLike(x.imCtx(), &w.xim) catch {};
+}
+
+/// #937: the caret, the focus and the window's place on the root as the
+/// D-Bus input method takes them (its caret is the root's); the place
+/// asked while unknown.
+fn dbusWant(w: *Window) Error!void {
+    const top = w.firstWindow();
+    const im = if (top.dbus_im) |*m| m else return;
+    try im.want(w.dbusCtx(), w.text_area, w.activated and !w.retired, w.origin);
+    if (w.origin == null and w.wantsOrigin() and !w.asking(.origin)) try w.askPlace();
+}
+
+/// #937: the D-Bus input method wants this window's place on the root.
+fn wantsOrigin(w: *const Window) bool {
+    return w.firstWindow().dbus_im != null and w.activated and w.text_area != null and !w.origin_failed;
+}
+
+fn dbusCtx(w: *Window) InputMethod.Ctx {
+    return .{ .now = Connection.now(), .owner = w, .local = imLocal, .push = imPush };
+}
+
+/// #937: a key for the D-Bus input method, its keysym through the
+/// keymap at the key's state: true when it has it.
+fn dbusKey(w: *Window, b: *const [32]u8) Error!bool {
+    const top = w.firstWindow();
+    const im = if (top.dbus_im) |*m| m else return false;
+    if (!im.focused()) return false;
+    const state = card16(b, 28);
+    const sym = top.keys.keysymOf(b[1] - 8, @truncate(state), (state >> 13) & 3);
+    return im.key(w.dbusCtx(), .{ .sym = sym, .code = b[1], .state = state, .release = b[0] & 0x7f == 3, .time = card32(b, 4), .raw = b.* });
 }
 
 /// What the input method's calls need of the window (tests call it too).
@@ -1910,6 +1970,7 @@ fn imRepeat(self: *Window) void {
     var focused = false;
     var it = w.each();
     while (it.next()) |x| focused = focused or x.xim.focused();
+    if (w.dbus_im) |*im| focused = focused or im.focused();
     if (focused == w.xim_repeat) return;
     w.xim_repeat = focused;
     w.applyRepeat();
@@ -3441,7 +3502,9 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     if (self.orphaned) return false;
     const w = self.firstWindow();
     const timer = 2 + max_watched;
-    const app = timer + 1;
+    // #937: the D-Bus input method's bus.
+    const ime = timer + 1;
+    const app = timer + 2;
     var all: [app + max_app_fds]linux.pollfd = undefined;
     const fds = all[0 .. app + @min(w.app_fds_len, max_app_fds)];
     @memcpy(fds[app..], w.app_fds[0 .. fds.len - app]);
@@ -3449,6 +3512,8 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     fds[1] = .{ .fd = w.wake_fd, .events = linux.POLL.IN, .revents = 0 };
     for (fds[2..timer], w.watch_fds) |*f, fd| f.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
     fds[timer] = .{ .fd = w.wall.fd, .events = linux.POLL.IN, .revents = 0 };
+    fds[ime] = .{ .fd = -1, .events = linux.POLL.IN, .revents = 0 };
+    if (w.dbus_im) |*im| fds[ime] = .{ .fd = im.fd(), .events = if (im.wantsWrite()) linux.POLL.IN | linux.POLL.OUT else linux.POLL.IN, .revents = 0 };
     var timeout: i32 = timeout_ms orelse -1;
     const t = Connection.now();
     // Each window's next frame, a completion owed and its input method.
@@ -3462,7 +3527,7 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
         if (due > t) timeout = soonest(timeout, due - t);
         if (x.xim.timeout(t)) |ms| timeout = soonest(timeout, ms);
     }
-    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t), w.primary.timeout(t), w.dndTimeout(t) }) |due_ms| if (due_ms) |ms| {
+    for ([_]?i64{ w.keys.timeout(t), w.clipboard.timeout(t), w.primary.timeout(t), w.dndTimeout(t), if (w.dbus_im) |*im| im.timeout(t) else null }) |due_ms| if (due_ms) |ms| {
         timeout = soonest(timeout, ms);
     };
     // Messages read last turn and not handled yet: no waiting.
@@ -3527,6 +3592,17 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     var typed = false;
     it = w.each();
     while (it.next()) |x| typed = try x.xim.tick(x.imCtx()) or typed;
+    // #937: what the D-Bus input method sent (to the window it's for)
+    // and its deadlines; never ready: XIM instead.
+    if (w.dbus_im) |*im| {
+        typed = try im.poll(w.dbusCtx()) or typed;
+        typed = try im.tick(w.dbusCtx()) or typed;
+        if (im.failed()) {
+            im.deinit();
+            w.dbus_im = null;
+            if (!w.retired) try w.ximFromEnv();
+        }
+    }
     w.imRepeat();
     return readable or woken or repeated or pasted or typed;
 }
@@ -3815,7 +3891,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
                 t.user_time = w.input_time;
                 t.user_time_owed = true;
             }
-            if (!try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
+            if (!try t.dbusKey(b) and !try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
             try w.retryGrabs(card32(b, 4));
         },
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
@@ -3926,6 +4002,7 @@ fn focus(w: *Window, in: bool) Error!void {
     w.activated = in;
     // Keys the input method holds come before the leave.
     if (!in) try w.xim.want(w.imCtx(), w.xim.area, false);
+    if (!in) try w.dbusWant();
     w.pushSize();
     if (in) {
         top.keys.enter(&w.events);
@@ -3936,6 +4013,9 @@ fn focus(w: *Window, in: bool) Error!void {
         if (top.focus_on == w) top.focus_on = null;
     }
     if (in) try w.xim.want(w.imCtx(), w.xim.area, true);
+    // #937: its place on the root asked again (it may have moved).
+    if (in and w.wantsOrigin() and !w.asking(.origin)) try w.askPlace();
+    if (in) try w.dbusWant();
     w.imRepeat();
 }
 
@@ -4826,7 +4906,8 @@ fn compositorChanged(w: *Window, b: *const [32]u8) void {
 /// once the server mapped it with RandR there, for its monitor's scale;
 /// with no room in the out buffer, owed to the next sync or turn.
 fn askPlace(w: *Window) Error!void {
-    const popups = w.popups_len > 0 and !w.native_off;
+    // #937: so too while the D-Bus input method has its caret.
+    const popups = (w.popups_len > 0 and !w.native_off) or w.wantsOrigin();
     const scaled = w.wm_mapped and w.firstWindow().randr_ext != null and w.otherScale();
     // Not asked: not known (asked when a monitor or the setting changes).
     if (!scaled) w.place = null;
@@ -4852,7 +4933,14 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             const at: [2]i32 = .{ std.mem.readInt(i16, b[12..14], .little), std.mem.readInt(i16, b[14..16], .little) };
             if (w.origin == null or !std.mem.eql(i32, &w.origin.?, &at)) w.popup_changes +%= 1;
             w.origin = at;
-        } else try w.endNative("the window is on another screen") else try w.endNative("the X server couldn't say where the window is"),
+            try w.dbusWant();
+        } else {
+            w.origin_failed = true;
+            try w.endNative("the window is on another screen");
+        } else {
+            w.origin_failed = true;
+            try w.endNative("the X server couldn't say where the window is");
+        },
         .grab_pointer, .grab_keyboard => {
             const g = if (a == .grab_pointer) &w.grab_pointer else &w.grab_keyboard;
             const status: u8 = if (bytes) |b| (if (a == .grab_pointer and w.grab_asked_xi) xinput.grabStatus(b) else b[1]) else 255;
@@ -12980,4 +13068,146 @@ test "x11: #933: out of memory copying a drag out's data for another of the app'
     try testing.expectEqual(Event.drag_leave, takeAll(o, &evs)[0]);
     try testing.expectEqual(.cancelled, endOf(&w).?);
     try testing.expectEqual(null, o.dropData());
+}
+
+/// #937: an fcitx input method ready on a socket pair, the window's; the
+/// test keeps the bus's end (`bus.deinit` only: the window frees the IM).
+fn withDbusIm(w: *Window) !InputMethod.TestPair {
+    var pair: InputMethod.TestPair = try .ready(testing.allocator);
+    w.dbus_im = pair.im;
+    pair.im = undefined;
+    return pair;
+}
+
+/// Turns the window a few times (test-only).
+fn imTurns(w: *Window, n: usize) !void {
+    for (0..n) |_| _ = try w.wait(5);
+}
+
+test "x11: #937: keys through the D-Bus input method: FocusIn, the caret on the root once the place is known, a commit and a key it gives back in order" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    // Nothing takes text yet: not focused.
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    // The server's repeats go through it, zui's off.
+    try testing.expect(w.xim_repeat);
+    try imTurns(&w, 20);
+    {
+        // The fake's origin is 100, 50.
+        var rect = try bus.expectCall("SetCursorRect", ic);
+        defer rect.deinit(testing.allocator);
+        var r = rect.message.reader();
+        try testing.expectEqual(@as(i32, 130), try r.int32());
+        try testing.expectEqual(@as(i32, 90), try r.int32());
+    }
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    try sendWait(f, &w, &keyEvent_(&w, false, tk.a, 0, 11));
+    var k1 = try bus.takeKey(ic);
+    {
+        var r = k1.message.reader();
+        try testing.expectEqual(@as(u32, 'a'), try r.uint32());
+        try testing.expectEqual(@as(u32, tk.a), try r.uint32());
+    }
+    var k2 = try bus.takeKey(ic);
+    // Held while the IM has them: nothing yet.
+    var evs: [16]Event = undefined;
+    try imTurns(&w, 5);
+    for (takeAll(&w, &evs)) |e| try testing.expect(e == .keyboard_enter);
+    try bus.fcitxSignal(":1.5", "CommitString", "s", "\x02\x00\x00\x00\xc3\xa1\x00");
+    try bus.answer(":1.5", &k1, true);
+    try bus.answer(":1.5", &k2, false);
+    try imTurns(&w, 20);
+    const got = takeAll(&w, &evs);
+    var tb: [16]u8 = undefined;
+    try testing.expectEqualStrings("á", typedText(got, &tb));
+    try testing.expectEqual(2, got.len);
+    try testing.expect(got[0] == .text);
+    try testing.expect(got[1] == .key and !got[1].key.pressed and got[1].key.code == tk.a - 8);
+    // The window moved: the caret again, on the root.
+    f.setOrigin(200, 50);
+    try sendWait(f, &w, &focusEvent_(&w, false, 3));
+    try bus.skipCall("FocusOut", ic);
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    // The place it had first, then where it is now.
+    for ([_]i32{ 130, 230 }) |x| {
+        var rect = try bus.expectCall("SetCursorRect", ic);
+        defer rect.deinit(testing.allocator);
+        var r = rect.message.reader();
+        try testing.expectEqual(x, try r.int32());
+    }
+}
+
+test "x11: #937: a D-Bus input method that never gets ready: XIM instead, from the environment" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    w.zone_env = .init(testing.allocator);
+    try w.zone_env.?.put("XMODIFIERS", "@im=test");
+    var bus: InputMethod.TestPair = try .init(testing.allocator, &InputMethod.fcitx);
+    w.dbus_im = bus.im;
+    bus.im = undefined;
+    defer bus.bus.deinit();
+    for (0..2) |_| {
+        try bus.skipCall("AddMatch", "/org/freedesktop/DBus");
+        var c = try bus.expectCall("CreateInputContext", InputMethod.fcitx.path);
+        defer c.deinit(testing.allocator);
+        try bus.errorFrom(":1.5", c.message, "org.freedesktop.DBus.Error.ServiceUnknown");
+        try imTurns(&w, 10);
+    }
+    try testing.expect(w.dbus_im == null);
+    try testing.expect(w.xim.name_len > 0);
+    // Keys the app's again.
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 10));
+    var evs: [8]Event = undefined;
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
+}
+
+test "x11: #937: another window closed with keys the D-Bus input method holds: dropped, the first's keys still go" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var bus = try withDbusIm(&w);
+    defer bus.bus.deinit();
+    const ic = InputMethod.ic_path;
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    const o = try w.openWindow("Two", 300, 200);
+    try sendWait(f, &w, &focusEvent_(o, true, 3));
+    try o.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    try sendWait(f, &w, &keyEvent_(o, true, tk.a, 0, 10));
+    var k1 = try bus.takeKey(ic);
+    o.close();
+    try bus.skipCall("FocusOut", ic);
+    try bus.answer(":1.5", &k1, false);
+    try imTurns(&w, 10);
+    var evs: [8]Event = undefined;
+    for (takeAll(&w, &evs)) |e| try testing.expect(e != .key and e != .text);
+    try sendWait(f, &w, &focusEvent_(&w, true, 3));
+    try w.setTextInput(.{ .x = 30, .y = 40, .w = 2, .h = 16 });
+    try bus.skipCall("FocusIn", ic);
+    try imTurns(&w, 20);
+    try bus.skipCall("SetCursorRect", ic);
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, 12));
+    var k2 = try bus.takeKey(ic);
+    try bus.answer(":1.5", &k2, false);
+    try imTurns(&w, 10);
+    var tb: [8]u8 = undefined;
+    try testing.expectEqualStrings("a", typedText(takeAll(&w, &evs), &tb));
 }
