@@ -56,6 +56,11 @@ pub const Popup = struct {
     /// The next present must send it whole (new pixels, strips that
     /// didn't fit).
     stale: bool = true,
+    /// The cursor set on its window (0: none yet).
+    cursor: u32 = 0,
+    /// The sequence number of its last ConfigureWindow: a
+    /// ConfigureNotify before it answers an older move.
+    configure_seq: u64 = 0,
 };
 
 /// Where a popup goes on the root: its box (x, y, width, height, as the

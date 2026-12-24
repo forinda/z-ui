@@ -163,8 +163,10 @@ pub const Setup = struct {
     maximum_request_length: u16,
     min_keycode: u8,
     max_keycode: u8,
-    /// The screen asked for.
+    /// The screen asked for, and its number (#793: its compositing
+    /// manager's selection is _NET_WM_CM_S<n>).
     screen: Screen,
+    screen_number: u32 = 0,
 };
 
 /// How a setup reply went: accepted, or refused with the server's reason
@@ -273,6 +275,7 @@ pub fn parseSetup(bytes: []const u8, screen: u32) Error!SetupReply {
         .min_keycode = min_keycode,
         .max_keycode = max_keycode,
         .screen = screen_,
+        .screen_number = screen,
     } };
 }
 

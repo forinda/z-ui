@@ -20,10 +20,10 @@
 //! kept (ChangeProperty Replace and Append, DeleteProperty), GetProperty
 //! with an offset and delete; windows gone (`goneWindow`) answering
 //! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`.
-//! #793: a compositing manager or none (_NET_WM_CM_S0's owner),
+//! #793: a compositing manager or none (_NET_WM_CM_S<n>'s owner, `compositor_screen`),
 //! TranslateCoordinates as told (`origin`, `origin_reply`), the grabs
 //! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
-//! `grab_status`, each CRTC's place (`crtc_rects`).
+//! `grab_status` (the first `grab_refusals` refused), each CRTC's place (`crtc_rects`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -133,8 +133,10 @@ pub const Options = struct {
     /// The test's owner (`setOwner`) answers ConvertSelection itself:
     /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
     offer: ?[]const u8 = null,
-    /// #793: a compositing manager owns _NET_WM_CM_S0.
+    /// #793: a compositing manager owns _NET_WM_CM_S<n> of screen
+    /// `compositor_screen`.
     compositor: bool = false,
+    compositor_screen: u8 = 0,
     /// TranslateCoordinates' answer: the window's place on the root, or
     /// an error, another screen, none.
     origin: [2]i16 = .{ 100, 50 },
@@ -142,6 +144,9 @@ pub const Options = struct {
     /// XIGrabDevice's, GrabPointer's and GrabKeyboard's status (0
     /// Success, 1 AlreadyGrabbed...).
     grab_status: u8 = 0,
+    /// The first this many grabs (of any kind) answered AlreadyGrabbed
+    /// whatever `grab_status` says.
+    grab_refusals: u8 = 0,
     /// Each CRTC's place on the root (x, y, width, height), in
     /// `crtcs`' order; past them 1920 × 1080 at 0, 0.
     crtc_rects: []const [4]i32 = &.{},
@@ -198,6 +203,8 @@ pub const Fake = struct {
     setup_done: bool = false,
     cookie_buf: [wire.max_auth]u8 = undefined,
     cookie_len: usize = 0,
+    /// Grabs refused so far (`grab_refusals`).
+    grabs_refused: u8 = 0,
     log: [1024]Request = undefined,
     log_len: usize = 0,
     seq: u64 = 0,
@@ -693,7 +700,9 @@ pub const Fake = struct {
             22 => f.own(std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[4..8], .little)), // SetSelectionOwner
             23 => { // GetSelectionOwner
                 const sel = std.mem.readInt(u32, req[4..8], .little);
-                const owner = if (f.isAtom(sel, "_NET_WM_CM_S0")) @as(u32, if (f.opts.compositor) 0x777 else 0) else if (f.opts.steal_selection) 0x999 else f.ownerOf(sel);
+                var cm: [16]u8 = undefined;
+                const cm_name = std.fmt.bufPrint(&cm, "_NET_WM_CM_S{d}", .{f.opts.compositor_screen}) catch unreachable;
+                const owner = if (f.isAtom(sel, cm_name)) @as(u32, if (f.opts.compositor) 0x777 else 0) else if (f.isAtom(sel, "_NET_WM_CM_S0") or f.isAtom(sel, "_NET_WM_CM_S1")) 0 else if (f.opts.steal_selection) 0x999 else f.ownerOf(sel);
                 std.mem.writeInt(u32, out[8..12], owner, .little);
                 f.write(&out);
             },
@@ -731,7 +740,7 @@ pub const Fake = struct {
                 .silent => {},
             },
             26, 31 => { // GrabPointer, GrabKeyboard
-                out[1] = f.opts.grab_status;
+                out[1] = f.grabStatus();
                 f.write(&out);
             },
             53 => if (f.opts.pixmap_fails and req[1] == 32) { // CreatePixmap
@@ -806,7 +815,7 @@ pub const Fake = struct {
                     f.write(xinput.testDevices(&b, seq16));
                 },
                 xinput.op.grab_device => {
-                    out[8] = f.opts.grab_status;
+                    out[8] = f.grabStatus();
                     f.write(&out);
                 },
                 else => {},
@@ -963,6 +972,15 @@ pub const Fake = struct {
         std.mem.writeInt(u32, e[4..8], window, .little);
         e[10] = major;
         f.write(&e);
+    }
+
+    /// A grab's status (`grab_refusals`, then `grab_status`).
+    fn grabStatus(f: *Fake) u8 {
+        if (f.grabs_refused < f.opts.grab_refusals) {
+            f.grabs_refused += 1;
+            return 1;
+        }
+        return f.opts.grab_status;
     }
 
     fn isAtom(f: *Fake, a: u32, name: []const u8) bool {

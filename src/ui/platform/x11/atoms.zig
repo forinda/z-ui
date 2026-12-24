@@ -78,9 +78,10 @@ pub const Atoms = struct {
     // After an INCR read cut short, the next goes into these.
     zui_clipboard_2: u32,
     zui_primary_2: u32,
-    // #793: popups: the compositing manager's selection (screen 0's),
-    // a menu's and a tooltip's window types.
-    net_wm_cm_s0: u32,
+    // #793: popups: the compositing manager's selection
+    // (_NET_WM_CM_S<n>, the connection's screen's: `intern` adds the
+    // number), a menu's and a tooltip's window types.
+    net_wm_cm_s: u32,
     net_wm_window_type_popup_menu: u32,
     net_wm_window_type_tooltip: u32,
 };
@@ -109,10 +110,14 @@ pub fn intern(c: *Connection, deadline: i64) Connection.Error!Atoms {
     var seqs: [names.len]u64 = undefined;
     for (names, &seqs) |name, *s| {
         var buf: [64]u8 = undefined;
+        var named: [32]u8 = undefined;
+        // The compositing manager's selection is the screen's (EWMH §
+        // Compositing Managers).
+        const full = if (std.mem.eql(u8, name, "_NET_WM_CM_S")) std.fmt.bufPrint(&named, "{s}{d}", .{ name, c.setup.screen_number }) catch unreachable else name;
         var w = wire.Writer.begin(&buf, 16, 0); // InternAtom, only-if-exists false
-        w.card16(@intCast(name.len));
+        w.card16(@intCast(full.len));
         w.skip(2);
-        w.bytes(name);
+        w.bytes(full);
         s.* = try c.send(try w.finish(c.setup.maximum_request_length), &.{});
     }
     var out: Atoms = undefined;
@@ -139,8 +144,9 @@ test "x11: atom names are ICCCM's and EWMH's" {
         .{ "motif_wm_hints", "_MOTIF_WM_HINTS" },
         .{ "gtk_show_window_menu", "_GTK_SHOW_WINDOW_MENU" },
         .{ "net_active_window", "_NET_ACTIVE_WINDOW" },
-        .{ "net_wm_cm_s0", "_NET_WM_CM_S0" },
+        .{ "net_wm_cm_s", "_NET_WM_CM_S" },
         .{ "net_wm_window_type_popup_menu", "_NET_WM_WINDOW_TYPE_POPUP_MENU" },
+        .{ "net_wm_window_type_tooltip", "_NET_WM_WINDOW_TYPE_TOOLTIP" },
     };
     inline for (want) |x| try testing.expectEqualStrings(x[1], names[std.meta.fieldIndex(Atoms, x[0]).?]);
 }
