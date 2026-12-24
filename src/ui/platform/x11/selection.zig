@@ -3177,7 +3177,16 @@ test "x11 clipboard: #932: a MULTIPLE whose list and notify no longer fit after 
     var nw = wire.Writer.begin(&noop, 127, 0); // NoOperation
     nw.skip(noop.len - 4);
     const filler = try nw.finish(1 << 20);
-    while (!w.conn.wantsWrite()) _ = try w.conn.send(filler, &.{});
+    // Until the fake's reader has stopped, what's queued may still drain
+    // (and room open up): fill, flush, until it holds and bytes wait.
+    for (0..5000) |_| {
+        while (!w.conn.wantsWrite()) _ = try w.conn.send(filler, &.{});
+        if (f.isHeld()) {
+            w.conn.flush() catch {};
+            if (w.conn.wantsWrite()) break;
+        }
+        std.Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+    } else return error.Timeout;
     w.conn.out_limit = w.conn.queued() + 88 + 20;
     try w.clipboard.multiplePairs(ctxOf(&w), r, bytes);
     w.conn.out_limit = Connection.default_out_limit;
