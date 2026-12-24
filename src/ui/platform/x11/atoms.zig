@@ -12,7 +12,9 @@
 //! _GTK_SHOW_WINDOW_MENU; #792: ICCCM § 2's selections (CLIPBOARD,
 //! TARGETS, TIMESTAMP, INCR, TEXT) and the properties pastes are read
 //! through (ZUI_CLIPBOARD, ZUI_PRIMARY, and _2 of each after an INCR
-//! read cut short). The predefined atoms
+//! read cut short); #932: CLIPBOARD_MANAGER and SAVE_TARGETS
+//! (https://www.freedesktop.org/wiki/ClipboardManager/), MULTIPLE and
+//! ATOM_PAIR (§ 2.6.2). The predefined atoms
 //! the core protocol numbers itself (WM_NAME, WM_CLASS...) are
 //! `predefined`'s.
 //!
@@ -98,6 +100,12 @@ pub const Atoms = struct {
     // #929: a dialog window (`setDialog`) and its modal state.
     net_wm_window_type_dialog: u32,
     net_wm_state_modal: u32,
+    // #932: the clipboard handed to a clipboard manager at exit
+    // (freedesktop ClipboardManager), and ICCCM § 2.6.2's MULTIPLE.
+    clipboard_manager: u32,
+    save_targets: u32,
+    multiple: u32,
+    atom_pair: u32,
 };
 
 /// Each field's atom name.

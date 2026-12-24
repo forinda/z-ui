@@ -19,7 +19,8 @@
 //! only logged; properties the client writes on other clients' windows
 //! kept (ChangeProperty Replace and Append, DeleteProperty), GetProperty
 //! with an offset and delete; windows gone (`goneWindow`) answering
-//! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`.
+//! BadWindow; `selectionRequest`, `selectionNotify`, `selectionClear`;
+//! #932: a clipboard manager answering SAVE_TARGETS (`save_answer`).
 //! #793: a compositing manager or none (_NET_WM_CM_S<n>'s owner, `compositor_screen`),
 //! TranslateCoordinates as told (`origin`, `origin_reply`), the grabs
 //! (XIGrabDevice, GrabPointer, GrabKeyboard) answered with
@@ -134,6 +135,10 @@ pub const Options = struct {
     /// The test's owner (`setOwner`) answers ConvertSelection itself:
     /// TARGETS as UTF8_STRING alone, UTF8_STRING as this text.
     offer: ?[]const u8 = null,
+    /// #932: the test's owner of CLIPBOARD_MANAGER (`setOwner`) answers
+    /// a ConvertSelection of SAVE_TARGETS at once, with its property: a
+    /// clipboard manager that saved.
+    save_answer: bool = false,
     /// #793: a compositing manager owns _NET_WM_CM_S<n> of screen
     /// `compositor_screen`.
     compositor: bool = false,
@@ -755,6 +760,8 @@ pub const Fake = struct {
                     f.write(&selectionNotify(time, requestor, sel, target, 0, false));
                 } else if (clients(owner)) {
                     f.write(&selectionRequest(time, owner, requestor, sel, target, prop));
+                } else if (f.opts.save_answer and f.isAtom(target, "SAVE_TARGETS")) {
+                    f.write(&selectionNotify(time, requestor, sel, target, prop, true));
                 } else if (f.opts.offer) |text| {
                     const utf8 = for (0..f.atoms) |k| {
                         if (std.mem.eql(u8, f.atom_names[k][0..f.atom_lens[k]], "UTF8_STRING")) break @as(u32, @intCast(0x100 + k));

@@ -557,7 +557,7 @@ test "x11: WindowState through zui.Window at scale 2 with a window manager: the 
     try testing.expectEqual(f.atom("_NET_WM_STATE_MAXIMIZED_HORZ"), std.mem.readInt(u32, data[4..8], .little));
 }
 
-test "x11: #929: Ui.run opens a modal dialog window on the connection; the main one closed first is withdrawn, its XID kept, while the dialog stays" {
+test "x11: #929: Ui.run opens a modal dialog window on the connection; the main one closed first is withdrawn, its XID kept, while the dialog stays, transient for the root" {
     const Fake = @import("x11/test_server.zig").Fake;
     const Connection = @import("x11/Connection.zig");
     const Ui = @import("../core/Ui.zig");
@@ -611,17 +611,22 @@ test "x11: #929: Ui.run opens a modal dialog window on the connection; the main 
     // The dialog: WM_TRANSIENT_FOR the main window, modal as it mapped.
     var reqs: [1024]@import("x11/test_server.zig").Request = undefined;
     var transient = false;
+    var to_root = false;
     var unmapped = false;
     var withdrawn = false;
     var destroyed: [2]bool = .{ false, false };
     for (f.requests(&reqs)) |r| {
-        if (r.opcode == 18 and r.card32(4) == dialog and r.card32(8) == 68) transient = r.card32(24) == app.main;
+        if (r.opcode == 18 and r.card32(4) == dialog and r.card32(8) == 68) {
+            transient = transient or r.card32(24) == app.main;
+            // The main one withdrawn: transient for the root, the group.
+            to_root = transient and r.card32(24) == w.x11.root;
+        }
         if (r.opcode == 10 and r.card32(4) == app.main) unmapped = true;
         if (r.opcode == 25 and r.bytes[12] == 18 and r.card32(20) == app.main) withdrawn = true;
         if (r.opcode == 4 and r.card32(4) == app.main) destroyed[0] = true;
         if (r.opcode == 4 and r.card32(4) == dialog) destroyed[1] = true;
     }
-    try testing.expect(transient and unmapped and withdrawn);
+    try testing.expect(transient and to_root and unmapped and withdrawn);
     // The dialog destroyed; the main window's XID kept till its close.
     try testing.expectEqual([2]bool{ false, true }, destroyed);
 }

@@ -881,7 +881,10 @@ pub const Im = struct {
     /// off, logged at info.
     pub fn start(im: *Im, cx: Ctx, env: Env) Error!void {
         im.stop(cx);
-        const name = serverName(env.modifiers) orelse return;
+        const name = serverName(env.modifiers) orelse {
+            im.name_len = 0;
+            return;
+        };
         try im.begin(cx, name, localeOf(env));
     }
 
@@ -914,18 +917,21 @@ pub const Im = struct {
     }
 
     /// Leaves the input method (XIM_DISCONNECT, our window destroyed),
-    /// nothing waited for.
+    /// nothing waited for. Its server's name and locale stay, for
+    /// `startLike` (#929: a window opened after the first retired).
     pub fn stop(im: *Im, cx: Ctx) void {
         if (im.state == .off) return;
         im.teardown(cx, false) catch {};
         im.gpa.free(im.buf);
-        const area = im.area;
-        const active = im.active;
-        const owed = im.owed_destroy;
+        const kept = im.*;
         im.* = .init(im.gpa);
-        im.area = area;
-        im.active = active;
-        im.owed_destroy = owed;
+        im.area = kept.area;
+        im.active = kept.active;
+        im.owed_destroy = kept.owed_destroy;
+        im.name = kept.name;
+        im.name_len = kept.name_len;
+        im.locale = kept.locale;
+        im.locale_len = kept.locale_len;
     }
 
     /// Whether keys go through the input method now.

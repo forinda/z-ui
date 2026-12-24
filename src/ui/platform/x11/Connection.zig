@@ -256,8 +256,10 @@ pub fn open(gpa: std.mem.Allocator, fd: linux.fd_t, cookie: ?[]const u8, screen:
     return c;
 }
 
-/// Closes the socket and frees the buffers.
+/// Writes what the socket takes now of what is queued, closes it and
+/// frees the buffers.
 pub fn close(c: *Connection) void {
+    c.flush() catch {};
     _ = linux.close(c.fd);
     for (c.out_fds[0..c.out_fds_len]) |o| _ = linux.close(o.fd);
     c.gpa.free(c.in);
@@ -952,4 +954,20 @@ test "x11: a long reply in pieces grows the buffer; numbers widen past 65536 req
     try testing.expectEqual(200_032, reply.len);
     try testing.expectEqual(7, reply[200_031]);
     try testing.expectEqual(70_001, seq);
+}
+
+test "x11: close writes what's queued that the socket takes now" {
+    const f = try Fake.start(.{});
+    defer f.stop();
+    var c = try open(testing.allocator, f.takeClient(), null, 0, 1000);
+    try f.waitSetup();
+    // A request left queued (the socket was full when it was sent) that
+    // the socket has room for by now.
+    try c.reserve(4);
+    @memcpy(c.out[c.out_len..][0..4], &[_]u8{ 127, 0, 1, 0 }); // NoOperation
+    c.out_len += 4;
+    c.sent += 1;
+    const sent = c.sent;
+    c.close();
+    try f.waitSeq(sent);
 }

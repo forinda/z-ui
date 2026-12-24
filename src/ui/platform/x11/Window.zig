@@ -100,7 +100,8 @@
 //! (XIM's ICs could share one); one MIT-SHM error breaks every window's
 //! segment; no WM_CLIENT_LEADER or window group; one window's menus grab
 //! at a time; a retired first window stays an unmapped XID until its
-//! `close` (the selections' owner, a dialog's WM_TRANSIENT_FOR); one
+//! `close` (the selections' owner; its dialogs turn transient for the
+//! root); one
 //! scratch buffer for every window. Of #791's: one
 //! scale per window, not per monitor (#939), from exact `Xft.dpi` only (no
 //! XSETTINGS, GDK_SCALE or QT_SCALE_FACTOR); a scale change keeps the
@@ -396,8 +397,21 @@ paste_to: ?*Window = null,
 /// WM_CLASS as `setAppId` set it, for the windows opened after.
 class: [2 * (app_id.max_len + 1)]u8 = undefined,
 class_len: usize = 0,
-/// `setDialog`'s: modal to its parent (_NET_WM_STATE_MODAL).
+/// Modal to its parent (_NET_WM_STATE_MODAL) as last sent, or as the
+/// window manager's _NET_WM_STATE says once mapped.
 modal: bool = false,
+/// `setDialog`'s ask: the parent's XID (0: none; the root once the first
+/// window retired), modal, and whether it's still to send (the out buffer
+/// had no room: sent by `wait`, or before the window maps).
+dialog_parent: u32 = 0,
+dialog_modal: bool = false,
+dialog_owed: bool = false,
+/// The first's: `retire`'s requests still to send (no room then).
+withdraw_owed: bool = false,
+/// The first's: the questions of windows closed since, maybe still on
+/// their way: their answers and errors dropped quietly.
+dropped: [max_dropped]u64 = @splat(0),
+dropped_at: usize = 0,
 
 /// What a window's calls fail with: the connection's, or a system
 /// resource refused (a memfd).
@@ -459,6 +473,7 @@ const Ask = enum { flags, controls, map, devices, formats, resources, net_state,
 const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
 const Pending = struct { seq: u64, ask: Ask };
 const max_pending = @typeInfo(Ask).@"enum".field_names.len;
+const max_dropped = 2 * max_pending;
 /// How many times a keymap that ran out of memory is asked again.
 const max_map_retries = 3;
 const CursorSlot = union(enum) { untried, missing, xid: u32 };
@@ -749,12 +764,19 @@ pub fn openWindow(self: *Window, title: []const u8, width: i32, height: i32) Err
 /// its popups, input method, frame memory and segment go; its XID stays,
 /// as the owner of the selections it copied and the parent dialogs name.
 /// It draws and hears nothing after; `close` still ends it all, once the
-/// others closed or as the app quits.
+/// others closed or as the app quits. Its dialogs become transient for
+/// the root (the app's windows as a group); what the out buffer has no
+/// room for now is sent by a later `wait`. Its input method's server
+/// stays the one windows opened later start on.
 pub fn retire(w: *Window) void {
     if (w.parent != null or w.retired) return; // the first window's alone
     w.retired = true;
-    w.retireRequests() catch {};
+    // Its server and locale kept: windows opened later start on them.
+    w.xim.stop(w.imCtx());
+    w.withdraw_owed = true;
+    w.withdraw() catch {}; // no room: `wait` sends it once there is
     if (w.focus_on == w) w.loseFocus();
+    if (w.paste_to == w) w.paste_to = null;
     w.activated = false;
     w.memory.free();
     w.memory_width = 0;
@@ -762,11 +784,30 @@ pub fn retire(w: *Window) void {
     w.drawn = false;
     w.owed = false;
     w.events = .{};
+    w.fitOut();
+    // Its dialogs transient for the root: for the app's windows as a
+    // group (EWMH § _NET_WM_WINDOW_TYPE, ICCCM § 4.1.2.6).
+    for (w.others.items) |o| if (o.dialog_parent == w.window) {
+        o.dialog_parent = w.root;
+        o.dialog_owed = true;
+        o.sendDialog() catch {};
+    };
 }
 
-fn retireRequests(w: *Window) Error!void {
-    w.xim.stop(w.imCtx());
+/// Bytes `withdraw` sends at most beside the popups' (ShmDetach,
+/// UnmapWindow, SendEvent).
+const withdraw_bytes = 8 + 8 + 44;
+
+/// `retire`'s requests: the popups destroyed, the segment let go, the
+/// window unmapped and the synthetic UnmapNotify to the root, the last
+/// three together or (no room in the out buffer: `Stalled`) not yet,
+/// owed (`withdraw_owed`) until `wait` finds room.
+fn withdraw(w: *Window) Error!void {
+    if (!w.withdraw_owed) return;
     try w.closePopups();
+    if (w.popups_len > 0 or !w.conn.fits(withdraw_bytes)) return error.Stalled;
+    try w.conn.reserve(withdraw_bytes);
+    w.withdraw_owed = false;
     if (w.shm) |*s| try s.retire(w.conn);
     if (!w.mapped or w.gone) return;
     var buf: [8]u8 = undefined;
@@ -791,11 +832,31 @@ fn retireRequests(w: *Window) Error!void {
 /// manager keeps it above its parent; `modal` marks it modal to it
 /// (_NET_WM_STATE_MODAL: in the state it maps with, a client message
 /// once mapped). Null deletes WM_TRANSIENT_FOR, the type normal again.
+/// All of it goes or, with no room in the out buffer, none: `Stalled`,
+/// kept and sent by a later `wait`, before the window maps at the
+/// latest.
 pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
     if (w.gone or w.orphaned) return;
+    w.dialog_parent = if (parent) |pw| pw.window else 0;
+    w.dialog_modal = modal and parent != null;
+    w.dialog_owed = true;
+    return w.sendDialog();
+}
+
+/// Bytes `sendDialog` sends at most: two ChangeProperty (or a
+/// DeleteProperty and one), then _NET_WM_STATE's or a client message.
+const dialog_bytes = 2 * 28 + (24 + 16) + 44;
+
+/// `setDialog`'s ask, all of it or (no room in the out buffer:
+/// `Stalled`) none, owed until `wait` or the first `present` finds room.
+fn sendDialog(w: *Window) Error!void {
+    if (!w.dialog_owed or w.gone or w.orphaned) return;
+    if (!w.conn.fits(dialog_bytes)) return error.Stalled;
+    try w.conn.reserve(dialog_bytes);
+    w.dialog_owed = false;
     const a = &w.atoms;
-    if (parent) |pw| {
-        try w.changeProperty(p.wm_transient_for, p.window, 32, std.mem.asBytes(&pw.window));
+    if (w.dialog_parent != 0) {
+        try w.changeProperty(p.wm_transient_for, p.window, 32, std.mem.asBytes(&w.dialog_parent));
         try w.changeProperty(a.net_wm_window_type, p.atom, 32, std.mem.asBytes(&a.net_wm_window_type_dialog));
     } else {
         var buf: [12]u8 = undefined;
@@ -805,7 +866,7 @@ pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
         _ = try w.conn.send(try r.finish(w.conn.setup.maximum_request_length), &.{});
         try w.changeProperty(a.net_wm_window_type, p.atom, 32, std.mem.asBytes(&a.net_wm_window_type_normal));
     }
-    const on = modal and parent != null;
+    const on = w.dialog_modal;
     if (on == w.modal) return;
     w.modal = on;
     if (!w.mapped) {
@@ -1005,7 +1066,8 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
                 w.keys.useKeymap(m);
                 w.map_retries = 0;
             } else |e| if (e == error.OutOfMemory and w.map_retries < max_map_retries) {
-                // Asked again at once: its reply comes on a later turn.
+                // Asked again at once (its reply may come in the same
+                // turn; at most `max_map_retries` in a row).
                 w.map_retries += 1;
                 w.again.insert(.map);
             } else log.warn("the X server's keymap didn't read ({t}): {s}", .{ e, if (w.keys.keymap == null) "keys come without names or text" else "keeping the last one" });
@@ -1036,6 +1098,9 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             const st = ewmh.stateOf(atomsIn(b), w.atoms);
             w.state.maximized = st.maximized;
             w.state.fullscreen = st.fullscreen;
+            // Modal as the window manager keeps it: dropped, a later
+            // `setDialog` asks again.
+            w.modal = ewmh.has(atomsIn(b), w.atoms.net_wm_state_modal);
             w.assumed = false;
             // A resize that came while this was on its way: the size
             // come back to if it says floating, else nothing.
@@ -1175,7 +1240,11 @@ const SubstructureRedirectMask = 1 << 20;
 /// Destroys the window and closes the connection. A window opened from
 /// another (`openWindow`) destroys its own and is freed; the first one's
 /// closing destroys the others' too, and each still open is freed by
-/// its own `close`, later.
+/// its own `close`, later. #932: the first, owning the clipboard, hands
+/// it to a clipboard manager first (`selection.Selection.save`): the
+/// window withdrawn (`retire`), the manager's requests served until it
+/// answers, `save_idle_ms` passes without one or `save_total_ms` in all;
+/// no manager: the server says so at once.
 pub fn close(w: *Window) void {
     if (w.parent) |top| {
         if (!w.orphaned) {
@@ -1184,6 +1253,7 @@ pub fn close(w: *Window) void {
                 _ = top.others.orderedRemove(i);
                 break;
             };
+            top.fitOut();
         }
         w.memory.free();
         w.keys.deinit();
@@ -1200,6 +1270,12 @@ pub fn close(w: *Window) void {
     }
     w.others.deinit(w.gpa);
     w.others = .empty;
+    if (!w.gone and w.clipboard.owned) {
+        if (!w.retired) w.retire();
+        if (w.clipboard.save(w.selCtx()) catch false) while (w.clipboard.saving(Connection.now())) |ms| {
+            _ = w.wait(@intCast(@min(ms, std.math.maxInt(i32)))) catch break;
+        };
+    }
     w.teardown();
     const cx = w.selCtx();
     w.clipboard.deinit(cx);
@@ -1221,6 +1297,12 @@ pub fn close(w: *Window) void {
 /// its.
 fn teardown(w: *Window) void {
     const top = w.firstWindow();
+    // Its questions on their way: answered for nobody.
+    if (top != w) for (w.pending[0..w.pending_len]) |q| {
+        top.dropped[top.dropped_at] = q.seq;
+        top.dropped_at = (top.dropped_at + 1) % max_dropped;
+    };
+    w.pending_len = 0;
     w.xim.stop(w.imCtx());
     w.closePopups() catch {};
     // Those the out buffer couldn't destroy: the connection's end does.
@@ -1400,7 +1482,7 @@ pub fn readClipboard(self: *Window, gpa: std.mem.Allocator) Error!?[]u8 {
 /// The first window, a paste's `paste` event to go to `w` (#929).
 fn pasteFrom(w: *Window) *Window {
     const top = w.firstWindow();
-    top.paste_to = w;
+    top.paste_to = if (w.retired) null else w;
     return top;
 }
 
@@ -1449,9 +1531,11 @@ fn tickSelections(w: *Window) Error!bool {
 fn announce(w: *Window) bool {
     const a = w.clipboard.announce();
     const b = w.primary.announce();
-    // To the window the paste was asked from (#929), else the focused.
-    const to: *Window = w.paste_to orelse w.focus_on orelse w;
-    if (a or b) to.push(.paste);
+    // To the window the paste was asked from (#929), else the focused,
+    // else the first still heard (never a retired first's queue).
+    var it = w.each();
+    const to: ?*Window = w.paste_to orelse w.focus_on orelse it.next();
+    if (a or b) if (to) |t| t.push(.paste);
     return a or b;
 }
 
@@ -1833,13 +1917,19 @@ pub fn frame(w: *Window) Error!Buffer {
     };
 }
 
-/// The out buffer's limit: room for the window's frame and each popup's
-/// in strips (and their headers) while the server reads slowly; past it
-/// they wait. Without it a popup bigger than the limit never sends its
-/// last rows (each try starts again at the top).
-fn fitOut(w: *Window) void {
-    var most = w.memory.mem.len;
-    for (w.popups[0..w.popups_len]) |pp| most = @max(most, pp.pixels.len * 4);
+/// The out buffer's limit: room for the largest frame of every window on
+/// the connection and of each popup in strips (and their headers) while
+/// the server reads slowly; past it they wait. Without it a frame bigger
+/// than the limit never sends its last rows (each try starts again at the
+/// top). Worked out again as frames are made and windows close.
+fn fitOut(self: *Window) void {
+    const w = self.firstWindow();
+    var most: usize = 0;
+    var all = w.everyWindow();
+    while (all.next()) |x| {
+        most = @max(most, x.memory.mem.len);
+        for (x.popups[0..x.popups_len]) |pp| most = @max(most, pp.pixels.len * 4);
+    }
     w.conn.out_limit = @max(Connection.default_out_limit, most + most / 64 + (64 << 10));
 }
 
@@ -1855,6 +1945,10 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
     if (w.retired) return;
     if (w.gone) return;
     if (!w.mapped) {
+        // What the window manager reads as it maps it: the dialog's too;
+        // no room for it yet, the map waits for a later frame.
+        try owedOk(w.sendDialog());
+        if (w.dialog_owed) return;
         var buf: [8]u8 = undefined;
         var r = wire.Writer.begin(&buf, 8, 0); // MapWindow
         r.card32(w.window);
@@ -1985,7 +2079,9 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
             x.sync_owed = false;
             x.popup_changes +%= 1;
         }
+        try owedOk(x.sendDialog());
     }
+    try owedOk(w.withdraw());
     var woken = false;
     for (fds[1..]) |f| woken = woken or f.revents != 0;
     // Held keys repeat into the window with the keyboard.
@@ -1996,6 +2092,15 @@ pub fn wait(self: *Window, timeout_ms: ?i32) Error!bool {
     while (it.next()) |x| typed = try x.xim.tick(x.imCtx()) or typed;
     w.imRepeat();
     return readable or woken or repeated or pasted or typed;
+}
+
+/// A request owed again (`Stalled`, out of memory): kept for a later
+/// turn; other errors are the connection's.
+fn owedOk(r: Error!void) Error!void {
+    r catch |e| switch (e) {
+        error.Stalled, error.OutOfMemory => {},
+        else => |x| return x,
+    };
 }
 
 /// `timeout` (ms, negative: none) cut to `ms` from now.
@@ -2056,6 +2161,7 @@ fn handleReply(w: *Window, seq: u64, bytes: []const u8) Error!void {
     var it = w.each();
     while (it.next()) |x| if (try x.xim.reply(x.imCtx(), seq, bytes)) return;
     if (w.answeredBy(seq)) |a| return a[0].take(a[1], bytes);
+    if (w.wasDropped(seq)) return;
     if (w.names.reply(seq, bytes)) return;
     if (!try w.clipboard.reply(w.selCtx(), seq, bytes)) _ = try w.primary.reply(w.selCtx(), seq, bytes);
 }
@@ -2066,6 +2172,15 @@ fn answeredBy(w: *Window, seq: u64) ?struct { *Window, Ask } {
     if (w.answered(seq)) |a| return .{ w, a };
     for (w.others.items) |o| if (o.answered(seq)) |a| return .{ o, a };
     return null;
+}
+
+/// Whether `seq` was a closed window's question (`dropped`): taken off.
+fn wasDropped(w: *Window, seq: u64) bool {
+    for (&w.dropped) |*d| if (d.* != 0 and d.* == seq) {
+        d.* = 0;
+        return true;
+    };
+    return false;
 }
 
 /// A `resize` event when the size changed since the last one.
@@ -2272,6 +2387,8 @@ fn propertyNotify(w: *Window, b: *const [32]u8) Error!void {
 /// change's for the window the pointer is in while focus follows it.
 const notify_inferior = 2;
 const notify_pointer = 5;
+/// The X error for a window that isn't there.
+const bad_window = 3;
 /// A crossing or focus change's mode: not of a grab, and a focus change
 /// while the keyboard is grabbed.
 const notify_normal = 0;
@@ -2488,9 +2605,19 @@ fn pong(w: *Window, b: *const [32]u8) Error!void {
 
 /// An error, to what asked (the first window's: it routes them).
 fn handleError(w: *Window, b: []const u8, seq: u64) Error!void {
+    var claimed = false;
     var it = w.each();
-    while (it.next()) |x| if (try x.xim.failed(x.imCtx(), seq, b)) return;
+    while (it.next()) |x| {
+        // The IM server's owner is every window's input method's: its
+        // BadWindow goes to each, as XIM_SERVERS' changes do.
+        const owner = x.xim.owner;
+        if (!try x.xim.failed(x.imCtx(), seq, b)) continue;
+        claimed = true;
+        if (b.len < 8 or b[1] != bad_window or owner == 0 or std.mem.readInt(u32, b[4..8], .little) != owner) return;
+    }
+    if (claimed) return;
     if (w.answeredBy(seq)) |a| return a[0].take(a[1], null);
+    if (w.wasDropped(seq)) return;
     if (w.names.failed(seq)) return;
     // Both: a requestor gone may have had an answer from each.
     const clip = try w.clipboard.failed(w.selCtx(), seq, b);
@@ -4447,22 +4574,56 @@ test "x11: a new keyboard asks the repeat controls again too" {
     try testing.expectEqual(2, f.count(test_server.xkb_major, xkb.op.get_map));
 }
 
+/// Fails allocation `at` alone (test-only; `FailingAllocator` fails every
+/// one from its index on, so a keymap asked again in the same turn would
+/// fail too).
+const OnceFailing = struct {
+    child: std.mem.Allocator,
+    at: usize = std.math.maxInt(usize),
+    n: usize = 0,
+    failed: bool = false,
+
+    fn allocator(o: *OnceFailing) std.mem.Allocator {
+        return .{ .ptr = o, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const o: *OnceFailing = @ptrCast(@alignCast(ctx));
+        defer o.n += 1;
+        if (o.n == o.at) {
+            o.failed = true;
+            return null;
+        }
+        return o.child.rawAlloc(len, alignment, ra);
+    }
+    fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const o: *OnceFailing = @ptrCast(@alignCast(ctx));
+        return o.child.rawResize(mem, alignment, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const o: *OnceFailing = @ptrCast(@alignCast(ctx));
+        return o.child.rawRemap(mem, alignment, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const o: *OnceFailing = @ptrCast(@alignCast(ctx));
+        o.child.rawFree(mem, alignment, ra);
+    }
+};
+
 test "x11: a keymap out of memory is asked again on the next turns, a few times at most" {
     {
         const f = try Fake.start(.{ .shm = false });
         defer f.stop();
-        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var failing: OnceFailing = .{ .child = testing.allocator };
         const c = try Connection.open(testing.allocator, f.takeClient(), null, 0, 1000);
         var w = try open(failing.allocator(), c, "t");
         defer w.close();
         f.flusher = w.conn;
-        failing.fail_index = failing.alloc_index; // the keymap's first allocation
+        failing.at = failing.n; // the keymap's first allocation, alone
         for (0..200) |_| {
             _ = try w.wait(10);
-            if (failing.has_induced_failure) break;
+            if (failing.failed) break;
         }
-        try testing.expect(failing.has_induced_failure);
-        failing.fail_index = std.math.maxInt(usize); // (it fails all from there on)
+        try testing.expect(failing.failed);
         for (0..20) |_| _ = try w.wait(10);
         try settle(&w);
         try testing.expect(w.keys.keymap != null);
@@ -6992,13 +7153,18 @@ test "x11: #929: the first window retired: unmapped, withdrawn, its XID kept; th
     // The first closed with the second open: the second's window too;
     // the second gone, its own close after sends nothing.
     const second = o.window;
+    const first = w.window;
+    // Its connection is freed by the close: the fake flushes it no more.
+    f.flusher = null;
     w.close();
     try testing.expect(o.orphaned and o.gone and !o.canDraw());
     try testing.expectError(error.Disconnected, o.frame());
     try o.present(undefined, null);
     try o.request(.minimize);
     o.close();
+    try f.waitCount(4, null, 2); // DestroyWindow, both
     try testing.expectEqual(1, countOn(f, 4, null, second));
+    try testing.expectEqual(1, countOn(f, 4, null, first));
 }
 
 test "x11: #929: out of memory opening a second window: nothing sent, the first as it was" {
@@ -7097,4 +7263,175 @@ test "x11: #929: wait paces the other windows too: one due wakes it" {
     _ = try w.wait(null);
     try testing.expect(Connection.now() - t < 5_000);
     try testing.expect(o.canDraw());
+}
+
+test "x11: #929 review: the out buffer's limit holds every window's frame: a small window's frame doesn't cut the main one's strips; a big one closed gives it back" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    const main = try w.frame();
+    _ = try o.frame();
+    // The server reads nothing: every strip of the main window's whole
+    // frame waits in the out buffer, none owed.
+    f.pause(true);
+    try w.present(main, null);
+    try testing.expect(!w.needsCommit());
+    f.pause(false);
+    try f.waitSeq(w.conn.sent);
+    const limit = w.conn.out_limit;
+    const big = try w.openWindow("Big", 1600, 1200);
+    _ = try big.frame();
+    try testing.expect(w.conn.out_limit > limit);
+    big.close();
+    try testing.expectEqual(limit, w.conn.out_limit);
+}
+
+test "x11: #929 review: retired with the out buffer full: withdrawn once there's room" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try w.present(try w.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued();
+    w.retire();
+    w.conn.out_limit = limit;
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, countOn(f, 10, null, w.window));
+    for (0..3) |_| _ = try o.wait(0);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, countOn(f, 10, null, w.window)); // UnmapWindow
+    var sends: [1024]test_server.Request = undefined;
+    var withdrawn: usize = 0;
+    for (f.requests(&sends)) |r| withdrawn += @intFromBool(r.opcode == 25 and r.card32(4) == w.root and r.bytes[12] == 18 and r.card32(20) == w.window);
+    try testing.expectEqual(1, withdrawn);
+}
+
+test "x11: #929 review: setDialog with no room: Stalled, nothing sent; all of it before the window maps once there's room" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try f.waitSeq(w.conn.sent);
+    const sent = w.conn.sent;
+    const limit = w.conn.out_limit;
+    w.conn.out_limit = w.conn.queued() + 40; // one ChangeProperty's room, not all
+    try testing.expectError(error.Stalled, o.setDialog(&w, true));
+    try testing.expectEqual(sent, w.conn.sent);
+    w.conn.out_limit = limit;
+    try o.present(try o.frame(), null);
+    try f.waitSeq(w.conn.sent);
+    const map = f.nth(8, null, 0).?;
+    var pb: [test_server.Request.kept]u8 = undefined;
+    const tf = propertyOn(f, o.window, p.wm_transient_for).?;
+    try testing.expect(tf.seq < map.seq);
+    try testing.expectEqual(w.window, std.mem.readInt(u32, dataOf(tf, &pb)[0..4], .little));
+    const st = propertyOn(f, o.window, f.atom("_NET_WM_STATE")).?;
+    try testing.expect(st.seq < map.seq);
+    try testing.expectEqual(f.atom("_NET_WM_STATE_MODAL"), std.mem.readInt(u32, dataOf(st, &pb)[0..4], .little));
+}
+
+test "x11: #929 review: a closed window's questions the server refuses after its close are dropped quietly" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    f.goneWindow(o.window);
+    try o.ask(.allowed); // GetProperty: BadWindow
+    o.close();
+    try f.waitSeq(w.conn.sent);
+    for (0..5) |_| _ = try w.wait(10);
+    try testing.expect(!w.logged.isSet(3));
+}
+
+test "x11: #929 review: retired, the first's dialogs are transient for the root; the window manager dropping modal lets setDialog send it again" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = &.{"_NET_WM_STATE"} });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try o.setDialog(&w, true);
+    try o.present(try o.frame(), null);
+    // Mapped by the window manager without MODAL: modal no more.
+    f.setProperty(o.window, f.atom("_NET_WM_STATE"), p.atom, 32, "", false);
+    try sendWait(f, &w, &mapNotify(o.window));
+    for (0..200) |_| {
+        if (o.pending_len == 0) break;
+        _ = try w.wait(10);
+    }
+    try testing.expect(!o.modal);
+    try o.setDialog(&w, true);
+    try f.waitSeq(w.conn.sent);
+    var sent: [8]Sent = undefined;
+    const msgs = sentOfType(f, f.atom("_NET_WM_STATE"), &sent);
+    try testing.expectEqual(1, msgs.len);
+    try testing.expectEqual([2]u32{ ewmh.add, f.atom("_NET_WM_STATE_MODAL") }, [2]u32{ msgs[0].data[0], msgs[0].data[1] });
+    // The first retired: its dialog transient for the root (EWMH: for
+    // its group).
+    w.retire();
+    try f.waitSeq(w.conn.sent);
+    var pb: [test_server.Request.kept]u8 = undefined;
+    try testing.expectEqual(w.root, std.mem.readInt(u32, dataOf(propertyOn(f, o.window, p.wm_transient_for).?, &pb)[0..4], .little));
+}
+
+test "x11: #929 review: a paste asked from the first, which retires before it's in, is heard by a window still open" {
+    const f = try Fake.start(.{ .shm = false, .offer = "theirs" });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    const o = try w.openWindow("Two", 30, 20);
+    defer o.close();
+    try sendWait(f, &w, &keyEvent_(&w, true, tk.e, 0, 800));
+    f.setOwner(w.atoms.clipboard, 0x888);
+    try testing.expectEqual(null, try w.readClipboard(testing.allocator));
+    w.retire();
+    var evs: [16]Event = undefined;
+    var pasted = false;
+    for (0..200) |_| {
+        _ = try o.wait(10);
+        for (takeAll(o, &evs)) |e| pasted = pasted or e == .paste;
+        if (pasted) break;
+    }
+    try testing.expect(pasted);
+    try testing.expectEqual(0, w.events.len);
+}
+
+test "x11: #929 review: a second window's popup: its ConfigureNotify is its place, the first's untouched" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    try o.present(try o.frame(), null);
+    try sendWait(f, &w, &mapNotify(o.window));
+    try openPopups(f, o, &.{tipAsk(1, 10, 20)});
+    try testing.expectEqual(1, o.popups_len);
+    const pp = &o.popups[0];
+    const changes = o.popup_changes;
+    const first = w.popup_changes;
+    var c = ev(22, &.{ .{ 4, pp.xid }, .{ 8, pp.xid } });
+    std.mem.writeInt(i16, c[16..18], 300, .little);
+    std.mem.writeInt(i16, c[18..20], 400, .little);
+    try sendWait(f, &w, &c);
+    try testing.expectEqual(300 + pp.placed.margin, pp.placed.box[0]);
+    try testing.expectEqual(400 + pp.placed.margin, pp.placed.box[1]);
+    try testing.expect(o.popup_changes != changes);
+    try testing.expectEqual(first, w.popup_changes);
 }

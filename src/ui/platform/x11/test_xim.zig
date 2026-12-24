@@ -1549,3 +1549,43 @@ test "xim: #929: a second window has an IM connection of its own: its handshake,
     fo.sendCommit("x", false, .cm);
     try testing.expectEqualStrings("p:|null t:x", try lineOf(o, &lb));
 }
+
+test "xim: #929 review: the first window retired, a window opened after it has an IM connection of its own" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    w.retire();
+    try testing.expectEqual(.off, w.xim.state);
+    _ = try fi.expect(op.disconnect);
+    const o = try w.openWindow("Two", 40, 30);
+    defer o.close();
+    try testing.expect(o.xim.state != .off); // started on the first's server
+    var fo: FakeIm = .{ .f = f, .w = o, .seen_owner = fi.seen_owner, .seen_im = fi.seen_im, .im_id = 8, .ic_id = 4 };
+    try fo.handshake(.{ .serve = false });
+}
+
+test "xim: #929 review: a BadWindow naming the IM server's owner is every window's: each leaves it" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    var fi: FakeIm = .{ .f = f, .w = &w };
+    try fi.handshake(.{});
+    const o = try w.openWindow("Two", 40, 30);
+    defer o.close();
+    var fo: FakeIm = .{ .f = f, .w = o, .seen_owner = fi.seen_owner, .seen_im = fi.seen_im, .im_id = 8, .ic_id = 4 };
+    try fo.handshake(.{ .serve = false });
+    var e: [32]u8 = @splat(0);
+    e[1] = 3; // BadWindow
+    std.mem.writeInt(u32, e[4..8], owner_window, .little);
+    e[10] = 25; // SendEvent
+    f.send(&e);
+    _ = try w.wait(100);
+    try testing.expect(w.xim.state != .ready);
+    try testing.expect(o.xim.state != .ready);
+}
