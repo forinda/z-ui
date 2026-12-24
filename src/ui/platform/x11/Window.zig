@@ -2452,7 +2452,8 @@ fn dndReply(top: *Window, seq: u64, bytes: ?[]const u8) Error!bool {
 /// target), unless a look goes on: one owed after it then.
 fn dndLook(top: *Window) Error!void {
     const out = &top.dnd_out;
-    if (out.from == null) return;
+    // Dropped: the target is decided.
+    if (out.from == null or out.dropped) return;
     if (out.walk.left != 0) {
         out.walk_owed = true;
         return;
@@ -2499,7 +2500,7 @@ fn dndStep(top: *Window) Error!void {
     const out = &top.dnd_out;
     const walk = out.walk;
     out.walk.left = 0;
-    if (out.from == null) return;
+    if (out.from == null or out.dropped) return;
     if (walk.failed) return top.dndFound(.none, walk);
     if (walk.proxy_for != 0) {
         // The proxy names itself and is aware: messages to it.
@@ -2557,6 +2558,7 @@ fn dndProxyStep(top: *Window, px: u32, of: u32, aware: ?u32, walk: Walk) Error!v
 /// Enter to this one, its position.
 fn dndFound(top: *Window, t: Target, walk: Walk) Error!void {
     const out = &top.dnd_out;
+    if (out.dropped) return;
     // Its Positions say the point it was found at; the pointer's latest
     // (`out.root`) is the next look's.
     out.found_root = walk.root;
@@ -2718,6 +2720,10 @@ fn dndPointer(top: *Window, motion_: bool, pressed: bool, detail: u32, root_x: f
 /// The button let go: dropped where the target took it, else refused.
 fn dndDecide(top: *Window) Error!void {
     const out = &top.dnd_out;
+    // Once, and only once the look at the release's point is done
+    // (`dndFound` decides then): a Status of the old target meanwhile
+    // doesn't drop on it.
+    if (out.dropped or out.walk.left != 0 or out.walk_owed) return;
     if (top.dnd.items == null) return top.dndLost();
     switch (out.target) {
         .none => top.dndEnd(.cancelled),
@@ -12617,6 +12623,54 @@ test "x11: #933: a drag out's look keeps the pointer's latest point: moves durin
     try testing.expectEqual(0x700, drop.dest);
     try testing.expectEqual(561, drop.l[2]);
     w.cancelDrag();
+}
+
+test "x11: #933: xdnd: an accepting Status from the old target while the release's look goes on: the drop goes under the release point, else a Leave" {
+    const f = try Fake.start(.{ .shm = false });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer f.flusher = null;
+    defer w.close();
+    const a = w.atoms;
+    var out: [8]SentMsg = undefined;
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    // Another peer under the release's point; the look at it unread
+    // while the old target's Status comes.
+    f.setStack(0x100, 0x700, 0, 0);
+    f.setStack(0x700, 0, 600, 0);
+    f.setProperty(0x700, a.xdnd_aware, p.atom, 32, std.mem.asBytes(&@as(u32, 5)), false);
+    f.pause(true);
+    try w.dndPointer(false, false, 1, 610, 140, 561, 0);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(2);
+    f.pause(false);
+    try dndPump(f, &w);
+    try testing.expectEqual(0x700, lastMsg(f, a.xdnd_enter).?.dest);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x700, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    const drops = sentMsgs(f, a.xdnd_drop, &out);
+    try testing.expectEqual(1, drops.len);
+    try testing.expectEqual(0x700, drops[0].dest);
+    w.cancelDrag();
+    _ = endOf(&w);
+    f.forget();
+    // Nothing under the release's point: a Leave, no drop, cancelled.
+    try dragOver(f, &w, 5, .{});
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    try dndPump(f, &w);
+    f.setStack(0x100, 0, 0, 0);
+    f.pause(true);
+    try w.dndPointer(false, false, 1, 700, 140, 571, 0);
+    f.send(&xdndMsg(w.window, a.xdnd_status, .{ 0x600, 1, 0, 0, a.xdnd_action_copy }));
+    for (0..3) |_| _ = try w.wait(2);
+    f.pause(false);
+    try dndPump(f, &w);
+    try testing.expectEqual(0, sentMsgs(f, a.xdnd_drop, &out).len);
+    try testing.expect(lastMsg(f, a.xdnd_leave) != null);
+    try testing.expectEqual(.cancelled, endOf(&w).?);
 }
 
 test "x11: #933: wait doesn't spin while a look or a place is on its way, owed after it" {
