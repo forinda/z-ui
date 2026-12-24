@@ -444,6 +444,32 @@ test "xim: without XMODIFIERS naming a server, no XIM request; @im=test looks fo
     try testing.expectEqualStrings("@server=test", r.bytes[8..][0..r.card16(4)]);
 }
 
+test "xim: an _XIM_XCONNECT answer naming one of our own windows (the main one, our comm window, the root) is refused, their event masks never touched" {
+    for ([_]u8{ 0, 1, 2 }) |which| {
+        const f = try Fake.start(.{ .shm = false });
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = &w.conn;
+        defer w.close();
+        var fi: FakeIm = .{ .f = f, .w = &w };
+        fi.serve(false);
+        try w.setImEnv(.{ .modifiers = "@im=test", .lang = "en_US.UTF-8" });
+        try fi.takeConnect();
+        const named: u32 = switch (which) {
+            0 => w.window,
+            1 => fi.comm,
+            else => root,
+        };
+        const before = f.count(2, null); // ChangeWindowAttributes
+        f.send(&fi.cm(32, f.atom("_XIM_XCONNECT"), std.mem.asBytes(&[5]u32{ named, 0, 2, 20, 0 })));
+        var lb: [64]u8 = undefined;
+        _ = try lineOf(&w, &lb);
+        try f.waitSeq(w.conn.sent);
+        try testing.expect(w.xim.state != .connect);
+        for (before..f.count(2, null)) |i| try testing.expect(f.nth(2, null, @intCast(i)).?.card32(4) != named);
+    }
+}
+
 test "xim: the server looked for: XIM_SERVERS must list it and someone own @server=; a change to XIM_SERVERS looks again" {
     const f = try Fake.start(.{ .shm = false });
     defer f.stop();

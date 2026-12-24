@@ -265,6 +265,13 @@ pub fn close(c: *Connection) void {
     c.* = undefined;
 }
 
+/// Whether `xid` is in this client's own resource range (one of our
+/// windows, GCs, pixmaps...): a peer naming one where it should name its
+/// own is refused.
+pub fn owns(c: *const Connection, xid: u32) bool {
+    return xid & ~c.setup.resource_id_mask == c.setup.resource_id_base;
+}
+
 /// A new XID: the setup's base with the next value under its mask.
 /// `OutOfIds` once they're used up.
 // ponytail: XIDs aren't reused (no XC-MISC): a window's few resources

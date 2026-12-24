@@ -937,6 +937,11 @@ pub const Im = struct {
                     try im.fail(cx, "an input method speaking another transport", false);
                     return true;
                 }
+                // Our own windows or the root: we'd put our mask on them.
+                if (window == cx.root or cx.conn.owns(window)) {
+                    try im.fail(cx, "an input method naming a window of ours", false);
+                    return true;
+                }
                 im.im_window = window;
                 im.goto(.connect);
                 try im.advance(cx);
