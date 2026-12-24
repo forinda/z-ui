@@ -49,6 +49,7 @@
 //! twice.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const event = @import("../event.zig");
 const Event = event.Event;
 const utf8 = @import("../../text/utf8.zig");
@@ -1889,6 +1890,7 @@ test "xim: serverName reads XMODIFIERS' @im=; localeOf the first locale variable
 }
 
 test "xim: a start out of memory is off, its server and locale kept for windows opened later" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // `start` reaches the X connection
     var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     var im: Im = .init(failing.allocator());
     // Off and out of memory before anything is asked: the Ctx isn't read.
