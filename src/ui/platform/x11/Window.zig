@@ -83,7 +83,10 @@
 //! each ConfigureNotify (a window manager's synthetic one too, ICCCM
 //! § 4.1.5), so open popups follow a move; a popup's kind types its
 //! window (DROPDOWN_MENU, COMBO), the app's WM_CLASS on it; a refused
-//! grab asked again at the next input, a few times.
+//! grab asked again at the next input, a few times, at its time; a
+//! popup the app destroys under the pointer: the leave held through the
+//! server's UnmapNotify and crossings (X protocol § DestroyWindow) to
+//! its DestroyNotify, an enter into the window before it a motion.
 //!
 //! #929: several windows on one connection: `openWindow` makes another
 //! X window that shares the first's connection, keymap, devices,
@@ -382,12 +385,14 @@ origin_asked: u32 = 0,
 grab_asked_xi: bool = false,
 /// #936: XFIXES (5.0 asked, 1.0 or later taken): the compositing
 /// manager's selection watched (the first's). The surface the pointer
-/// is in (an enter's XID, 0 none): one destroyed under it owes a leave.
-/// Grabs asked this opening (`max_grab_tries`), the last refusal
-/// logged. The window's place asked while the out buffer had no room:
+/// is in (an enter's XID, 0 none): one destroyed under it owes a leave,
+/// and one the app destroyed holds it until its DestroyNotify
+/// (`leave_until`). Grabs asked again this opening (`max_grab_retries`),
+/// the last refusal logged. The window's place asked while the out buffer had no room:
 /// asked at the next sync.
 xfixes: ?Connection.Extension = null,
 pointer_in: u32 = 0,
+leave_until: u32 = 0,
 grab_tries: u8 = 0,
 grab_logged: bool = false,
 place_owed: bool = false,
@@ -2182,7 +2187,7 @@ pub fn dispatch(self: *Window) Error!void {
         if (handled == max_messages or !try w.conn.receive()) break;
     }
     var it = w.each();
-    while (it.next()) |x| x.flushLeave();
+    while (it.next()) |x| if (x.leave_until == 0) x.flushLeave();
     _ = w.announce();
     it = w.each();
     while (it.next()) |x| x.pushSize();
@@ -2197,10 +2202,17 @@ fn drain(w: *Window, most: usize) Error!usize {
         const m = try w.conn.next() orelse break;
         // A leave held for an enter into another of the same window's
         // surfaces: anything else comes after it (an enter into another
-        // window too: a leave and an enter).
+        // window too: a leave and an enter); one for a popup the app
+        // destroyed, until its crossings are in (`leave_until`).
         const into = w.enterInto(m.bytes);
         var it = w.each();
-        while (it.next()) |x| if (x.held_leave and x != into) x.flushLeave();
+        while (it.next()) |x| if (x.held_leave and x != into and (x.leave_until == 0 or into != null)) x.flushLeave();
+        // That popup's DestroyNotify (the server's): its crossings came
+        // before it; with no enter, the pointer left.
+        if (m.kind == .event and m.bytes.len == 32 and m.bytes[0] == 17) {
+            it = w.each();
+            while (it.next()) |x| if (x.leave_until != 0 and x.leave_until == std.mem.readInt(u32, m.bytes[8..12], .little)) x.flushLeave();
+        }
         switch (m.kind) {
             .event => if (m.bytes[0] == wire.generic_event) {
                 try w.handleGeneric(m.bytes);
@@ -2287,9 +2299,10 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
     // XKB's events from the server only (another client's has the top
     // bit, and so no extension's number).
     if (w.xkb_ext) |x| if (b[0] == x.first_event) return w.xkbEvent(b);
-    // #936: XFIXES' SelectionNotify (its first event): the compositing
-    // manager came or went.
-    if (w.xfixes) |x| if (b[0] == x.first_event) return w.compositorChanged(b);
+    // #936: XFIXES' SelectionNotify (its first event) of the
+    // compositing manager's selection: it came or went. Another
+    // selection's goes on.
+    if (w.xfixes) |x| if (b[0] == x.first_event and card32(b, 12) == w.atoms.net_wm_cm_s) return w.compositorChanged(b);
     // RandR's screen or CRTC changes, from the server: the rates again.
     if (w.randr_ext) |x| if (b[0] == x.first_event + randr.screen_change_notify or b[0] == x.first_event + randr.notify) return w.ask(.screen);
     // The windows' own structure only from the server (another client's
@@ -2394,7 +2407,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             if (t.inputOffset(xid) == null or b[1] < 8) return;
             if (b[0] == 2) w.input_time = card32(b, 4);
             if (!try t.xim.key(t.imCtx(), b)) t.keyEvent(b, b[0] == 2);
-            try w.retryGrabs();
+            try w.retryGrabs(card32(b, 4));
         },
         // FocusIn, FocusOut: a child's isn't the window's, nor one while
         // the keyboard is grabbed; the pointer's window's under
@@ -2408,7 +2421,7 @@ fn handleEvent(w: *Window, b: *const [32]u8) Error!void {
             const xid = card32(b, 12);
             const t = w.ownerOf(xid, true) orelse return;
             if (t.inputOffset(xid)) |off| try t.corePointer(b, off);
-            if (b[0] == 4 or b[0] == 5) try w.retryGrabs();
+            if (b[0] == 4 or b[0] == 5) try w.retryGrabs(card32(b, 4));
         },
         else => {},
     }
@@ -2619,7 +2632,7 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             d.y += off[1];
             w.pointer_device = d.deviceid;
             const taken = try t.grabTakes(d.evtype != xinput.ev.motion, d.evtype == xinput.ev.button_press, d.detail);
-            if (d.evtype != xinput.ev.motion) try w.retryGrabs();
+            if (d.evtype != xinput.ev.motion) try w.retryGrabs(d.time);
             if (taken) return;
             if (d.evtype == xinput.ev.motion) {
                 t.motion(d.x, d.y);
@@ -2888,8 +2901,9 @@ fn inputOffset(w: *const Window, xid: u32) ?[2]f32 {
 /// Bytes a popup's opening sends at most, WM_CLASS aside.
 const open_bytes = 256;
 
-/// The most times a menu's grabs are asked an opening (#936).
-const max_grab_tries = 3;
+/// The most times a menu's refused grabs are asked again an opening
+/// (#936): three asks in all.
+const max_grab_retries = 2;
 
 /// Opens popup `a`: its colormap and GC with the first, then its
 /// window, its type, WM_TRANSIENT_FOR, its pointer events and cursor.
@@ -3005,7 +3019,11 @@ fn dropPopup(w: *Window, i: usize) Error!bool {
     w.gpa.free(pp.pixels);
     w.popup_changes +%= 1;
     if (w.popups_len == 0) w.forgetOrigin();
-    if (!pp.destroyed) w.leftDestroyed(pp.xid);
+    // Ours: the server's UnmapNotify, the crossings, then DestroyNotify.
+    if (!pp.destroyed and w.pointer_in == pp.xid) {
+        w.leftDestroyed(pp.xid);
+        w.leave_until = pp.xid;
+    }
     return true;
 }
 
@@ -3048,7 +3066,6 @@ fn grabs(w: *Window) Error!void {
         const keyboard = w.grab_keyboard == .none;
         const pointer = w.grab_pointer == .none and (w.xi == null or top.pointer_device != null);
         if ((keyboard or pointer) and !w.room(16 + 28)) return;
-        if (keyboard or pointer) w.grab_tries +|= 1;
         if (keyboard) {
             try w.ask(.grab_keyboard);
             w.grab_keyboard = .asked;
@@ -3094,27 +3111,34 @@ fn grabs(w: *Window) Error!void {
     if (pointer and !w.held_leave) if (w.pointer_at) |at| if (at.x < 0 or at.y < 0 or at.x >= @as(f32, @floatFromInt(w.width)) or at.y >= @as(f32, @floatFromInt(w.height))) w.leave();
 }
 
-/// A key or a button (pressed or let go): the grabs the server refused
-/// of the menus open asked again (#936: another client's grab may have
-/// ended), at most `max_grab_tries` times an opening in all.
-fn retryGrabs(w: *Window) Error!void {
-    const g = w.firstWindow().grabber orelse return;
-    if (g.grab_tries >= max_grab_tries) return;
+/// A key or a button (pressed or let go) at server `time`: the grabs
+/// the server refused of the menus open asked again (#936: another
+/// client's grab may have ended), at most `max_grab_retries` times an
+/// opening. At that input's time: an earlier one may be before the last
+/// grab's (GrabInvalidTime).
+fn retryGrabs(w: *Window, time: u32) Error!void {
+    const top = w.firstWindow();
+    const g = top.grabber orelse return;
+    if (g.grab_tries >= max_grab_retries) return;
     var again = false;
     inline for (.{ &g.grab_pointer, &g.grab_keyboard }) |grab| if (grab.* == .refused) {
         grab.* = .none;
         again = true;
     };
-    if (again) try g.grabs();
+    if (!again) return;
+    g.grab_tries += 1;
+    const latest = top.input_time;
+    top.input_time = time;
+    defer top.input_time = latest;
+    try g.grabs();
 }
 
-/// XFIXES' SelectionNotify (#936): the compositing manager's selection
-/// owned, or its owner gone (its window destroyed, its client closed);
-/// another selection's passed over. Every window hears it: popups of
+/// XFIXES' SelectionNotify (#936) of the compositing manager's
+/// selection: owned, or its owner gone (its window destroyed, its
+/// client closed). Every window hears it: popups of
 /// their own from now on, or in the window (`canPopup`), those open
 /// destroyed at the next sync.
 fn compositorChanged(w: *Window, b: *const [32]u8) void {
-    if (card32(b, 12) != w.atoms.net_wm_cm_s) return;
     const on = b[1] == 0 and card32(b, 8) != 0;
     if (on != w.composited) log.info("{s}", .{if (on) "a compositing manager started: popups on windows of their own" else "the compositing manager quit: popups in the window"});
     var it = w.everyWindow();
@@ -3160,8 +3184,8 @@ fn takePopupAsk(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
                 if (status == 0) g.* = .held else {
                     // Asked again at the next input (`retryGrabs`), a
                     // few times an opening.
-                    if (w.grab_tries >= max_grab_tries and !w.grab_logged) log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
-                    if (w.grab_tries >= max_grab_tries) w.grab_logged = true;
+                    if (w.grab_tries >= max_grab_retries and !w.grab_logged) log.info("the X server refused the {t} grab (status {d}): the popup stays open, ungrabbed", .{ a, status });
+                    if (w.grab_tries >= max_grab_retries) w.grab_logged = true;
                     g.* = .refused;
                 }
             }
@@ -3202,20 +3226,20 @@ fn leftSurface(w: *Window, xid: u32) void {
     w.held_leave = true;
 }
 
-/// Surface `xid` destroyed (#936): with the pointer in it, the server
-/// sends it no leave: one is held, as the pointer leaving it (an enter
-/// into the window after it is a motion).
+/// Surface `xid` destroyed (#936) with the pointer in it: its Leave,
+/// if one comes, names a surface the window no longer has; one is held,
+/// as the pointer leaving it (an enter into the window after it is a
+/// motion).
 fn leftDestroyed(w: *Window, xid: u32) void {
     if (xid == 0 or w.pointer_in != xid) return;
     w.pointer_in = 0;
     w.held_leave = true;
 }
 
-/// A leave held with no enter after it: the pointer left.
-// ponytail: one held for a popup destroyed under the pointer comes with
-// the next message the server sends (dispatch); none may come while
-// the pointer sits over another client's window.
+/// A leave held with no enter after it: the pointer left (one for a
+/// popup the app destroyed at its DestroyNotify, `drain`).
 fn flushLeave(w: *Window) void {
+    w.leave_until = 0;
     if (!w.held_leave) return;
     w.held_leave = false;
     w.leave();
@@ -3596,6 +3620,7 @@ test "x11: shared memory refused, the frame goes again in strips and later ones 
     };
     try testing.expect(w.shm.?.broken);
     try f.waitCount(72, null, 1); // the whole frame in strips
+    try f.waitSeq(w.conn.sent); // all of it written
     w.next_frame_ms = 0;
     try testing.expect(w.canDraw());
     // The next frame whole, though only a corner changed: 8 strips of
@@ -7969,13 +7994,17 @@ test "#936: a popup destroyed under the pointer: no enter after it, a leave; an 
     var b1: [128]u8 = undefined;
     var b2: [128]u8 = undefined;
     var evs: [8]Event = undefined;
-    // Closed by the app, nothing after: the next read flushes a leave.
+    // Closed by the app over another client's window: its
+    // DestroyNotify, no enter before it, a leave; nothing else flushes
+    // it before.
     try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
     var xb: [4]u32 = undefined;
     try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, popupXids(f, &xb)[0], 1, 1, 3));
     _ = takeAll(&w, &evs);
     try w.syncPopups(&.{});
     try sendWait(f, &w, &expose(w.window, 0, 0, 1, 1));
+    try testing.expectEqual(0, takeAll(&w, &evs).len);
+    try sendWait(f, &w, &structureEvent(17, popupXids(f, &xb)[0]));
     var got = takeAll(&w, &evs);
     try testing.expectEqual(1, got.len);
     try testing.expectEqual(Event.pointer_leave, got[0]);
@@ -7985,6 +8014,7 @@ test "#936: a popup destroyed under the pointer: no enter after it, a leave; an 
     _ = takeAll(&w, &evs);
     try w.syncPopups(&.{});
     try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, w.window, 3, 4, 3));
+    try sendWait(f, &w, &structureEvent(17, popupXids(f, &xb)[1]));
     got = takeAll(&w, &evs);
     try testing.expectEqual(1, got.len);
     try testing.expectEqual(Event.Point{ .x = 3, .y = 4 }, got[0].pointer_motion);
@@ -8011,4 +8041,167 @@ test "#936: a popup destroyed under the pointer: no enter after it, a leave; an 
     got = takeAll(&w, &evs);
     try testing.expectEqual(1, got.len);
     try testing.expectEqual(Event.Point{ .x = 5, .y = 6 }, got[0].pointer_motion);
+}
+
+test "#936 review: a popup the app destroys under the pointer, as the server answers it (UnmapNotify, the Leave from it, an Enter into the window, DestroyNotify): one motion; over another client's window, one leave; XI2's and the core's" {
+    for ([_]bool{ true, false }) |xi| {
+        for ([_]bool{ true, false }) |into_window| {
+            var o = with_compositor;
+            o.xi = xi;
+            const f = try Fake.start(o);
+            defer f.stop();
+            var w = try popupWindow(f);
+            defer w.close();
+            var evs: [8]Event = undefined;
+            try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+            var xb: [4]u32 = undefined;
+            const menu = popupXids(f, &xb)[0];
+            if (xi) {
+                var b1: [128]u8 = undefined;
+                try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, menu, 1, 1, 3));
+            } else {
+                var e = ev(7, &.{.{ 12, menu }});
+                e[1] = 3;
+                e[31] = 1;
+                try sendWait(f, &w, &e);
+            }
+            _ = takeAll(&w, &evs);
+            f.pointerIn(menu, if (into_window) w.window else 0);
+            try w.syncPopups(&.{});
+            try f.waitSeq(w.conn.sent);
+            for (0..4) |_| _ = try w.wait(20);
+            const got = takeAll(&w, &evs);
+            try testing.expectEqual(1, got.len);
+            if (into_window) {
+                try testing.expectEqual(Event.Point{ .x = 5, .y = 6 }, got[0].pointer_motion);
+            } else try testing.expectEqual(Event.pointer_leave, got[0]);
+        }
+    }
+}
+
+test "#936 review: a refused grab asked again by an XI2 press is asked at that press's time" {
+    var o = with_compositor;
+    o.grab_refusals = 1;
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try testing.expectEqual(Grab.refused, w.grab_keyboard);
+    var b1: [128]u8 = undefined;
+    try sendWait(f, &w, xinput.testCrossing(&b1, test_server.xi_major, xinput.ev.enter, w.window, 1, 1, 3));
+    try sendXi(f, &w, .{ .evtype = xinput.ev.button_press, .detail = 1, .time = 50 });
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(2, f.count(31, null));
+    try testing.expectEqual(50, f.nth(31, null, -1).?.card32(8));
+}
+
+test "#936 review: the pointer's first grab, asked once the devices answer, isn't a retry: both grabs asked three times an opening" {
+    var o = with_compositor;
+    o.grab_refusals = 100;
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    w.pointer_device = null;
+    try openPopups(f, &w, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    var h: [32]u8 = @splat(0);
+    h[0] = wire.generic_event;
+    h[1] = test_server.xi_major;
+    std.mem.writeInt(u16, h[8..10], xinput.ev.hierarchy, .little);
+    try sendWait(f, &w, &h);
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.grab_device));
+    for (0..4) |k| {
+        try sendWait(f, &w, &keyEvent_(&w, true, tk.a, 0, @intCast(10 + k)));
+        try f.waitSeq(w.conn.sent);
+        try settle(&w);
+    }
+    try testing.expectEqual(3, f.count(31, null));
+    try testing.expectEqual(3, f.count(test_server.xi_major, xinput.op.grab_device));
+}
+
+test "#936 review: XFIXES refusing its version, or before 1.0: none (the compositing manager read once), nothing selected" {
+    for ([_]struct { bool, u32 }{ .{ true, 5 }, .{ false, 0 } }) |c| {
+        var o = with_xfixes;
+        o.xfixes_refused = c[0];
+        o.xfixes_version = c[1];
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try openOn(f);
+        f.flusher = w.conn;
+        defer w.close();
+        try f.waitSeq(w.conn.sent);
+        try testing.expectEqual(null, w.xfixes);
+        try testing.expect(w.composited);
+        try testing.expectEqual(1, f.count(test_server.xfixes_major, 0));
+        try testing.expectEqual(0, f.count(test_server.xfixes_major, 2));
+    }
+}
+
+test "#936 review: a second window's menu when the compositing manager quits: its popup destroyed, its grabs let go; one starting again: its own again" {
+    const f = try Fake.start(with_xfixes);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    const o = try w.openWindow("Two", 300, 200);
+    defer o.close();
+    try o.present(try o.frame(), null);
+    try sendWait(f, &w, &mapNotify(o.window));
+    try sendXi(f, &w, .{ .x = 5, .y = 6, .device = 2 });
+    try openPopups(f, o, &.{menuAsk(1, 10, 20)});
+    try settle(&w);
+    try settle(o);
+    try testing.expectEqual(o, w.grabber.?);
+    try testing.expectEqual(Grab.held, o.grab_pointer);
+    var xb: [4]u32 = undefined;
+    const menu = popupXids(f, &xb)[0];
+    f.setCompositor(false);
+    f.xfixesNotify(2, 0, false, 0);
+    _ = try w.wait(1000);
+    try testing.expect(!o.canPopup());
+    try o.syncPopups(&.{menuAsk(1, 10, 20)});
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(0, o.popups_len);
+    try testing.expectEqual(1, countOn(f, 4, null, menu));
+    try testing.expectEqual(1, f.count(32, null));
+    try testing.expectEqual(1, f.count(test_server.xi_major, xinput.op.ungrab_device));
+    try testing.expectEqual(null, w.grabber);
+    f.setCompositor(true);
+    f.xfixesNotify(0, 0x778, false, 0);
+    _ = try w.wait(1000);
+    try testing.expect(o.canPopup());
+    try openPopups(f, o, &.{menuAsk(1, 10, 20)});
+    try testing.expectEqual(2, popupXids(f, &xb).len);
+}
+
+test "#936 review: a popup's opening with WM_CLASS waits whole for room in the out buffer: nothing sent, a sync owed, never Stalled" {
+    const f = try Fake.start(with_compositor);
+    defer f.stop();
+    var w = try popupWindow(f);
+    defer w.close();
+    try w.setAppId("org.example.Hello");
+    const asks = [_]WindowFrame.Popup{menuAsk(1, 10, 20)};
+    const changes = w.popup_changes;
+    try w.syncPopups(&asks);
+    for (0..200) |_| {
+        if (w.popup_changes != changes) break;
+        _ = try w.wait(5);
+    }
+    try f.waitSeq(w.conn.sent);
+    const limit = w.conn.out_limit;
+    // Room for an opening without the class, not with it.
+    w.conn.out_limit = w.conn.queued() + open_bytes + 24 + 16;
+    try w.syncPopups(&asks);
+    w.conn.out_limit = limit;
+    try testing.expectEqual(0, w.popups_len);
+    try testing.expect(w.sync_owed);
+    try w.syncPopups(&asks);
+    try f.waitSeq(w.conn.sent);
+    try testing.expectEqual(1, w.popups_len);
+    var xb: [4]u32 = undefined;
+    try testing.expect(propertyOn(f, popupXids(f, &xb)[0], p.wm_class) != null);
 }

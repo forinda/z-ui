@@ -29,7 +29,9 @@
 //! #936: XFIXES (QueryVersion, SelectSelectionInput) and its
 //! SelectionNotify of the compositing manager's selection
 //! (`setCompositor`, `xfixesNotify`); XIQueryDevice without a master
-//! pointer (`no_master_pointer`).
+//! pointer (`no_master_pointer`); XFIXES' version refused or as told
+//! (`xfixes_refused`, `xfixes_version`); a DestroyWindow of the window
+//! the pointer is in (`pointerIn`) answered as a server does.
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //!
@@ -168,6 +170,9 @@ pub const Options = struct {
     /// SelectSelectionInput logged); the compositing manager comes and
     /// goes by `setCompositor` and `xfixesNotify`.
     xfixes: bool = false,
+    /// XFixesQueryVersion's major version, or refused (BadImplementation).
+    xfixes_version: u32 = 5,
+    xfixes_refused: bool = false,
     /// #936: XIQueryDevice lists no master pointer (the virtual core
     /// pointer listed as a slave).
     no_master_pointer: bool = false,
@@ -257,6 +262,9 @@ pub const Fake = struct {
     gone: [4]u32 = @splat(0),
     /// A property ChangeProperty refuses (`refuseProperty`).
     refused_property: u32 = 0,
+    /// The window the pointer is in and the one under it (`pointerIn`).
+    pointer_in: u32 = 0,
+    pointer_under: u32 = 0,
 
     pub fn start(opts: Options) !*Fake {
         var sp: [2]linux.fd_t = undefined;
@@ -489,6 +497,51 @@ pub const Fake = struct {
         f.acquire();
         defer f.release();
         f.opts.origin = .{ x, y };
+    }
+
+    /// #936: the pointer is in window `xid` (mapped), over `under` (0:
+    /// another client's window) beneath it: a DestroyWindow of `xid`
+    /// sends what an X server sends (X protocol § DestroyWindow, its
+    /// UnmapWindow): UnmapNotify, the pointer's Leave from it and Enter
+    /// into `under` (NotifyNormal, nonlinear; XI2's with `xi`, else the
+    /// core's), then DestroyNotify.
+    pub fn pointerIn(f: *Fake, xid: u32, under: u32) void {
+        f.acquire();
+        defer f.release();
+        f.pointer_in = xid;
+        f.pointer_under = under;
+    }
+
+    /// `pointerIn`'s events for its window destroyed.
+    fn destroyUnder(f: *Fake, xid: u32) void {
+        var b: [32]u8 = @splat(0);
+        b[0] = 18; // UnmapNotify
+        std.mem.writeInt(u32, b[4..8], xid, .little);
+        std.mem.writeInt(u32, b[8..12], xid, .little);
+        f.write(&b);
+        var x: [128]u8 = undefined;
+        for ([_]struct { u16, u8, u32 }{ .{ xinput.ev.leave, 8, xid }, .{ xinput.ev.enter, 7, f.pointer_under } }) |c| {
+            if (c[2] == 0) continue;
+            if (f.opts.xi) {
+                f.write(xinput.testCrossing(&x, xi_major, c[0], c[2], 5, 6, 3));
+                continue;
+            }
+            b = @splat(0);
+            b[0] = c[1];
+            b[1] = 3; // NotifyNonlinear
+            std.mem.writeInt(u32, b[8..12], 0x100, .little);
+            std.mem.writeInt(u32, b[12..16], c[2], .little);
+            std.mem.writeInt(i16, b[24..26], 5, .little);
+            std.mem.writeInt(i16, b[26..28], 6, .little);
+            b[30] = 0; // NotifyNormal
+            b[31] = 1; // same screen
+            f.write(&b);
+        }
+        b = @splat(0);
+        b[0] = 17; // DestroyNotify
+        std.mem.writeInt(u32, b[4..8], xid, .little);
+        std.mem.writeInt(u32, b[8..12], xid, .little);
+        f.write(&b);
     }
 
     /// #936: XFIXES' SelectionNotify of _NET_WM_CM_S<compositor_screen>
@@ -790,6 +843,13 @@ pub const Fake = struct {
                     else => {},
                 }
             },
+            4 => { // DestroyWindow
+                const window = std.mem.readInt(u32, req[4..8], .little);
+                if (window != 0 and window == f.pointer_in) {
+                    f.pointer_in = 0;
+                    f.destroyUnder(window);
+                }
+            },
             22 => f.own(std.mem.readInt(u32, req[8..12], .little), std.mem.readInt(u32, req[4..8], .little)), // SetSelectionOwner
             23 => { // GetSelectionOwner
                 const sel = std.mem.readInt(u32, req[4..8], .little);
@@ -967,7 +1027,8 @@ pub const Fake = struct {
                 else => {},
             },
             xfixes_major => if (req[1] == 0) { // XFixesQueryVersion
-                std.mem.writeInt(u32, out[8..12], 5, .little);
+                if (f.opts.xfixes_refused) return f.extError(seq16, xfixes_major, 0);
+                std.mem.writeInt(u32, out[8..12], f.opts.xfixes_version, .little);
                 f.write(&out);
             },
             shm_major => switch (req[1]) {

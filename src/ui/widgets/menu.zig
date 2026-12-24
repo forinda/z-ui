@@ -118,7 +118,8 @@ const Open = struct {
     /// when opened by keys (`openSub`), and its menu (`focus_back`)
     /// having the keyboard keeps it open.
     nested: bool = false,
-    /// What it is to the system (#936): a submenu its menu's.
+    /// What it is to the system (#936): only the menu off a bar or a
+    /// button drops down; a submenu is a menu (GTK 3's types).
     kind: popup.Kind = .menu,
 };
 
@@ -277,7 +278,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         // Its submenu, inside this popup: a press in it keeps this open.
         if (st.sub == k and !it.disabled and has_sub) {
             const sid = subId(id, k);
-            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right, .nested = true, .kind = o.kind });
+            const r = try menuPopup(f, sid, &st.sub_open, it.items, .{ .anchor = row, .label = it.label, .start = st.sub_start, .focus_back = id, .side = .right, .nested = true, .kind = .menu });
             if (r.chosen) |c_| {
                 res.chosen = k;
                 res.sub = c_;
@@ -515,7 +516,8 @@ fn inside(r: Rect, area: Rect) bool {
 /// first item highlighted; the keyboard goes back to `owner` when it
 /// closes. The owner opens it by setting `open`. Returns the item
 /// chosen (its action fired), in the frame it is. On a surface of its
-/// own it is a dropdown menu (#936), as a menu bar's.
+/// own it is a dropdown menu (#936), as a menu bar's, even opened by a
+/// command or a key: it drops from its anchor all the same.
 pub fn popupMenu(f: *Ui.Frame, owner: Id, anchor: Rect, open: *bool, items: []const Item, opts: Options) !?Pick {
     const r = try menuPopup(f, Id.of(owner, @src(), opts.key), open, items, .{ .anchor = anchor, .label = opts.label, .start = step(items, null, 1), .focus_back = owner, .kind = .dropdown_menu });
     return .{ .item = r.chosen orelse return null, .sub = r.sub };
@@ -2354,7 +2356,8 @@ test "#936: on surfaces of their own each menu says what it is: a menu bar's and
     _ = try insertCtx(&f);
     try testing.expectEqual(2, f.popup_asks.items.len);
     for (f.popup_asks.items) |a| try testing.expectEqual(popup.Kind.menu, a.kind);
-    // A menu bar's submenu: its menu's, a dropdown menu.
+    // A menu bar's submenu: a menu (GTK 3: only the menu off the bar
+    // or the button drops down).
     f = try t.frame(400, 300, 1);
     f.popup_native = true;
     _ = try subBar(&f);
@@ -2371,5 +2374,6 @@ test "#936: on surfaces of their own each menu says what it is: a menu bar's and
         _ = try subBar(&f);
     }
     try testing.expectEqual(2, f.popup_asks.items.len);
-    for (f.popup_asks.items) |a| try testing.expectEqual(popup.Kind.dropdown_menu, a.kind);
+    try testing.expectEqual(popup.Kind.dropdown_menu, f.popup_asks.items[0].kind);
+    try testing.expectEqual(popup.Kind.menu, f.popup_asks.items[1].kind);
 }
