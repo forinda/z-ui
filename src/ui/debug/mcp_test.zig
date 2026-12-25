@@ -51,11 +51,12 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(12, tools.len);
+    try testing.expectEqual(13, tools.len);
     try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
     try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
     try testing.expectEqualStrings("logs", tools[10].object.get("name").?.string);
     try testing.expectEqualStrings("events", tools[11].object.get("name").?.string);
+    try testing.expectEqualStrings("about", tools[12].object.get("name").?.string);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
@@ -104,7 +105,7 @@ test "#562: every tool but windows and stats takes a window; it is forwarded as 
     for (r.object.get("result").?.object.get("tools").?.array.items) |t| {
         const name = t.object.get("name").?.string;
         const props = t.object.get("inputSchema").?.object.get("properties").?.object;
-        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle") and !std.mem.eql(u8, name, "logs");
+        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle") and !std.mem.eql(u8, name, "logs") and !std.mem.eql(u8, name, "about");
         try testing.expectEqual(takes, props.get("window") != null);
         if (takes) try testing.expectEqualStrings("integer", props.get("window").?.object.get("type").?.string);
     }

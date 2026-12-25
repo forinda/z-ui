@@ -526,6 +526,7 @@ test {
     _ = @import("core/tray.zig");
     _ = @import("debug/log.zig");
     _ = @import("debug/events.zig");
+    _ = @import("debug/discover.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

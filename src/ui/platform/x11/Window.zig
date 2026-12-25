@@ -699,7 +699,7 @@ pub fn openFromEnvIn(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
     });
     w.zone_env = .init(gpa);
     // XMODIFIERS and LC_CTYPE too: XIM's, should D-Bus's fail (#937).
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "XMODIFIERS", "LC_CTYPE" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "XMODIFIERS", "LC_CTYPE", "ZUI_DEBUG", "XDG_RUNTIME_DIR" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     // #937: fcitx5 or IBus over D-Bus when named, else XIM.
     w.dbus_im = try InputMethod.open(gpa, env, Connection.now());
     if (w.dbus_im == null) try w.ximFromEnv();
@@ -1874,8 +1874,8 @@ fn changePropertyOn(w: *Window, window: u32, property: u32, @"type": u32, format
 }
 
 /// The environment the local zone is read from (`openFromEnv`'s `TZ`,
-/// `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, locale), null when opened by
-/// `open`.
+/// `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, locale; #944: `ZUI_DEBUG` and
+/// `XDG_RUNTIME_DIR` for the debug server), null when opened by `open`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return if (w.zone_env) |*m| m else null;
 }

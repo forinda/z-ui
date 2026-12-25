@@ -432,10 +432,11 @@ cursor_sent: u32 = 0,
 /// its strings in `cursor_env_mem`, ours).
 cursor_env: xcursor.Env = .{},
 cursor_env_mem: []u8 = &.{},
-/// `TZ`, `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, `LC_ALL`, `LC_MESSAGES` and
-/// `LANG` as `openFromEnv` found them (copies, ours), for the local zone
-/// `Ui.run` reads and follows and the locale it reads (`zoneEnv`); null
-/// when opened by `open`.
+/// `TZ`, `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, `LC_ALL`, `LC_MESSAGES`,
+/// `LANG`, `ZUI_DEBUG` and `XDG_RUNTIME_DIR` as `openFromEnv` found them
+/// (copies, ours), for the local zone `Ui.run` reads and follows, the
+/// locale it reads and the debug server it starts (#944) (`zoneEnv`);
+/// null when opened by `open`.
 zone_env: ?std.process.Environ.Map = null,
 /// The cursor surface the theme's images go on, and the buffer on it.
 cursor_surface: u32 = 0,
@@ -686,7 +687,7 @@ fn fromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: ?
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
     w.zone_env = .init(gpa);
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "ZUI_DEBUG", "XDG_RUNTIME_DIR" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
 }
 
@@ -713,7 +714,8 @@ pub fn connect(gpa: std.mem.Allocator, conn: Connection, diag: ?*Diagnostics) Er
 /// The environment the local zone is read from (`Ui.run`, when the app
 /// hasn't read it with `Ui.loadLocalZone`) and the system bus it is
 /// followed on: `openFromEnv`'s `TZ`, `TZDIR` and
-/// `DBUS_SYSTEM_BUS_ADDRESS`; null when opened by `open`.
+/// `DBUS_SYSTEM_BUS_ADDRESS`; also the locale's and the debug server's
+/// (#944: `ZUI_DEBUG`, `XDG_RUNTIME_DIR`); null when opened by `open`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return if (w.zone_env) |*m| m else null;
 }

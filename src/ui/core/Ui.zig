@@ -293,6 +293,17 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The debug server `run` started for `ZUI_DEBUG` (#944), at
+/// `$XDG_RUNTIME_DIR/zui/<app_id>-<pid>.sock`: `deinit` ends it.
+debug_owned: ?*DebugServer = null,
+/// `run` looked at `ZUI_DEBUG` already: once a `Ui`.
+debug_tried: bool = false,
+/// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
+/// what the debug socket is named by (#944; empty, the program's name).
+/// `singleInstance` sets it to a copy of its own when empty.
+app_id: []const u8 = "",
+/// `singleInstance`'s copy of its id (`deinit` frees it).
+app_id_copy: []u8 = &.{},
 /// The widget focused when the debug server was last told (#943), so a
 /// change is noted once; each window's own.
 debug_focus: Id = .none,
@@ -2932,10 +2943,43 @@ pub const Options = struct {
     /// `Ui` whose app set no `faces`. Off, the fonts aren't in the
     /// binary, and a frame drawing text with no faces logs it once.
     bundled_sans: bool = true,
+    /// When `run` starts a debug server for `ZUI_DEBUG` (#944): `auto`
+    /// in Debug builds only, so a release app is never debuggable by
+    /// the variable alone; `allow` in any build; `never` not at all (a
+    /// server the app starts itself, `Ui.debug`, still runs).
+    debug_server: DebugServer.Mode = .auto,
 };
 
 /// The app's `zui_options`, else the defaults.
 pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @import("root").zui_options else .{};
+
+/// #944: `ZUI_DEBUG` may start a debug server in this build at all; not,
+/// and none of it is compiled in.
+const debug_built = builtin.os.tag == .linux and switch (app_options.debug_server) {
+    .auto => builtin.mode == .debug,
+    .allow => true,
+    .never => false,
+};
+
+/// #944: the debug server `ZUI_DEBUG` in `env` asks for, where tools
+/// find it; anything in the way logged at info, never failing the app.
+fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
+    if (!DebugServer.wanted(app_options.debug_server, builtin.mode == .debug, env)) return;
+    const s = ui.gpa.create(DebugServer) catch {
+        log.info("debug server: out of memory, not started", .{});
+        return;
+    };
+    s.* = (DebugServer.listenRuntime(ui.gpa, env, ui.app_id) catch |err| {
+        log.info("debug server not started: {t}", .{err});
+        ui.gpa.destroy(s);
+        return;
+    }) orelse {
+        ui.gpa.destroy(s);
+        return;
+    };
+    ui.debug_owned = s;
+    ui.debug = s;
+}
 
 /// #888: zui's bundled sans as `faces` when the app set none, set up
 /// once and owned by the `Ui`; nothing when it set its own.
@@ -3404,6 +3448,11 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 // (a named mutex and a pipe, NSApplication's open events) come with
 // those backends (#467, #468).
 pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
+    if (ui.app_id.len == 0) { // #944: the debug socket's name
+        ui.gpa.free(ui.app_id_copy);
+        ui.app_id_copy = try ui.gpa.dupe(u8, app_id);
+        ui.app_id = ui.app_id_copy;
+    }
     if (builtin.os.tag != .linux) return .first;
     for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
     try ui.connectDesktop(env);
@@ -3545,6 +3594,11 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.debug_owned) |s| {
+        s.deinit();
+        ui.gpa.destroy(s);
+    }
+    ui.gpa.free(ui.app_id_copy);
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -3723,6 +3777,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         ui.timedate_tried = true;
         if (window.zoneEnv()) |env| ui.timedate = try Timedate.open(ui.gpa, env);
     }
+    // #944: `ZUI_DEBUG` starts a debug server once, unless the app has
+    // one; one the app started told the app's id for `about`.
+    if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
+        ui.debug_tried = true;
+        if (window.zoneEnv()) |env| ui.startDebug(env);
+    };
+    if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;

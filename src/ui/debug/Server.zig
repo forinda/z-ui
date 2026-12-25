@@ -57,6 +57,10 @@
 //!   backlog; nothing routed to a password
 //!   field is kept, its keys included.
 //!
+//! - `about` → `{app_id, pid, version, title, windows}` (#944): which
+//!   app this is (its id, as its socket is named), zui's version, the
+//!   main window's title and how many windows are open.
+//!
 //! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`
 //! take `window`, an id `windows` gives: the main one, 0, when left out.
 //! One that isn't open is `invalid params`.
@@ -85,13 +89,20 @@
 //! threads wake the loop through an eventfd in `epoll`, written only
 //! while a follower has room (one held at its window wakes it as it
 //! reads: EPOLLOUT).
+//!
+//! Found by tools (#944, `discover.zig`): `listenRuntime` listens at
+//! `$XDG_RUNTIME_DIR/zui/<app-id>-<pid>.sock`, as `Ui.run` does for
+//! `ZUI_DEBUG=1` (`wanted`, `Mode`) when the app started none.
 // ponytail: Linux only (Unix socket, epoll). Screenshots are stored
 // PNGs, base64: big for a big window (compress or scale them if that
 // shows).
 
 const Server = @This();
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const linux = std.os.linux;
+const discover = @import("discover.zig");
 const Event = @import("../platform/event.zig").Event;
 const keys = @import("../platform/key.zig");
 const Bitmap = @import("../render/Bitmap.zig");
@@ -141,6 +152,10 @@ event_buf: []u8 = &.{},
 held: bool = false,
 staged: [8 << 10]u8 = undefined,
 staged_len: usize = 0,
+/// The app's id as `about` tells it (#944; `setAppId`), and its pid.
+app_id_buf: [discover.max_app_id]u8 = undefined,
+app_id_len: usize = 0,
+pid: i32 = 0,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -307,7 +322,65 @@ pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
         _ = linux.close(wake);
     };
     const event_buf = try gpa.alloc(u8, event_ring_bytes);
-    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf };
+    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf, .pid = linux.getpid() };
+}
+
+/// When a debug server may start without the app asking (#944):
+/// `zui.Options.debug_server`.
+pub const Mode = enum {
+    /// In Debug builds when `ZUI_DEBUG` is set; never in release ones.
+    auto,
+    /// When `ZUI_DEBUG` is set, in any build: a release app that wants
+    /// to be debuggable says so.
+    allow,
+    /// Never: only a server the app starts itself.
+    never,
+};
+
+/// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
+/// "0", and `mode` lets it (`debug_build`: a Debug build).
+pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
+    const v = env.get("ZUI_DEBUG") orelse return false;
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    return switch (mode) {
+        .auto => debug_build,
+        .allow => true,
+        .never => false,
+    };
+}
+
+/// Listens where tools find it (#944): `$XDG_RUNTIME_DIR/zui/<app
+/// id>-<pid>.sock` (`discover.socketPath`; `app_id` through
+/// `discover.appIdOf`: empty, the program's name), the directory made
+/// 0700 or refused (`discover.ensureDir`: `AccessDenied`). No runtime
+/// directory: null, logged at info (never a socket in /tmp). Where it
+/// listens is logged at info.
+pub fn listenRuntime(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_id: []const u8) ListenError!?Server {
+    if (builtin.os.tag != .linux) return null;
+    const runtime = discover.runtimeDir(env) orelse {
+        log.info("debug server: no XDG_RUNTIME_DIR, so no socket", .{});
+        return null;
+    };
+    try discover.ensureDir(runtime);
+    var id_buf: [discover.max_app_id]u8 = undefined;
+    const id = discover.appIdOf(&id_buf, app_id);
+    var path_buf: [discover.max_path]u8 = undefined;
+    const path = try discover.socketPath(&path_buf, runtime, id, linux.getpid());
+    var s = try listen(gpa, path);
+    s.setAppId(id);
+    log.info("debug server at {s}", .{path});
+    return s;
+}
+
+/// The app id `about` tells (cut at `discover.max_app_id`).
+pub fn setAppId(s: *Server, id: []const u8) void {
+    s.app_id_len = @min(id.len, s.app_id_buf.len);
+    @memcpy(s.app_id_buf[0..s.app_id_len], id[0..s.app_id_len]);
+}
+
+/// The app id `about` tells.
+pub fn appId(s: *const Server) []const u8 {
+    return s.app_id_buf[0..s.app_id_len];
 }
 
 /// Removes the socket at `path` if no one listens on it.
@@ -1049,6 +1122,10 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, Windows(@TypeOf(targets)){ .targets = targets });
         return false;
     }
+    if (std.mem.eql(u8, m, "about")) {
+        try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = if (targets.len > 0) targets[0].title else "", .windows = targets.len });
+        return false;
+    }
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
@@ -1149,6 +1226,15 @@ fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const v = (params orelse return null).get(name) orelse return null;
     return if (v == .string) v.string else null;
 }
+
+/// What `about` answers (#944).
+const About = struct {
+    app_id: []const u8,
+    pid: i32,
+    version: []const u8 = build_options.version,
+    title: []const u8,
+    windows: usize,
+};
 
 /// The open windows as JSON.
 fn Windows(comptime Targets: type) type {

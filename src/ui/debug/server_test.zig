@@ -1408,3 +1408,201 @@ test "#943: a frame's actions follow its input; events waiting for a follower ke
     s.server.note(.{ .action = .{ .window = 0, .name = "late" } });
     try testing.expect(s.server.pending(&s.w, 0));
 }
+
+const discover = @import("discover.zig");
+const build_options = @import("build_options");
+
+/// The next reply line on `fd`, parsed (in `arena`).
+fn replyOn(fd: linux.fd_t, arena: std.mem.Allocator) !std.json.Value {
+    var line: std.ArrayList(u8) = .empty;
+    while (true) {
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&pfd, 1, 1000) == 0) return error.NoReply;
+        var c: [1]u8 = undefined;
+        if (linux.read(fd, &c, 1) != 1) return error.NoReply;
+        if (c[0] == '\n') break;
+        try line.append(arena, c[0]);
+    }
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, line.items, .{});
+}
+
+fn sendOn(fd: linux.fd_t, line: []const u8) void {
+    _ = linux.write(fd, line.ptr, line.len);
+    _ = linux.write(fd, "\n", 1);
+}
+
+test "#944: wanted: ZUI_DEBUG set, not empty or 0, and the mode lets it; auto only in Debug builds" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    for ([_]Server.Mode{ .auto, .allow, .never }) |m| for ([_]bool{ false, true }) |dbg| try testing.expect(!Server.wanted(m, dbg, &env));
+    for ([_][]const u8{ "", "0" }) |v| {
+        try env.put("ZUI_DEBUG", v);
+        try testing.expect(!Server.wanted(.allow, true, &env));
+    }
+    for ([_][]const u8{ "1", "yes" }) |v| {
+        try env.put("ZUI_DEBUG", v);
+        try testing.expect(Server.wanted(.auto, true, &env));
+        try testing.expect(!Server.wanted(.auto, false, &env)); // a release build: never by the variable alone
+        try testing.expect(Server.wanted(.allow, false, &env));
+        try testing.expect(!Server.wanted(.never, true, &env));
+    }
+}
+
+test "#944: listenRuntime listens at <runtime>/zui/<app id>-<pid>.sock, 0600 in a 0700 dir; about tells who; gone after" {
+    var rt: discover.TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", rt.path);
+    var server = (try Server.listenRuntime(testing.allocator, &env, "org.example.Debug")).?;
+    var want_buf: [discover.max_path]u8 = undefined;
+    const want = try discover.socketPath(&want_buf, rt.path, "org.example.Debug", linux.getpid());
+    try testing.expectEqualStrings(want, server.path);
+    var st: linux.Statx = undefined;
+    try testing.expectEqual(0, linux.statx(linux.AT.FDCWD, want, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &st));
+    try testing.expectEqual(0o600, st.mode & 0o777);
+    var found: [discover.max_found]discover.Found = undefined;
+    try testing.expectEqual(1, discover.list(rt.path, &found));
+    try testing.expectEqualStrings("org.example.Debug", found[0].appId());
+
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    const client = try connect(want);
+    defer _ = linux.close(client);
+    sendOn(client, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"about\"}");
+    var app: App = .{};
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, App.build);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const about = (try replyOn(client, arena_state.allocator())).object.get("result").?.object;
+    try testing.expectEqualStrings("org.example.Debug", about.get("app_id").?.string);
+    try testing.expectEqual(linux.getpid(), about.get("pid").?.integer);
+    try testing.expectEqualStrings(build_options.version, about.get("version").?.string);
+    try testing.expectEqual(1, about.get("windows").?.integer);
+    try testing.expect(about.get("title").? == .string);
+
+    server.deinit();
+    try testing.expect(linux.errno(linux.statx(linux.AT.FDCWD, want, linux.AT.SYMLINK_NOFOLLOW, .{ .MODE = true }, &st)) == .NOENT);
+    ui.debug = null;
+}
+
+test "#944: no runtime dir, no socket (never /tmp); a zui dir open to others refused" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(null, try Server.listenRuntime(testing.allocator, &env, "org.example.Debug"));
+    try env.put("XDG_RUNTIME_DIR", "relative/dir");
+    try testing.expectEqual(null, try Server.listenRuntime(testing.allocator, &env, "org.example.Debug"));
+    var rt: discover.TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    try env.put("XDG_RUNTIME_DIR", rt.path);
+    var b: [discover.max_path]u8 = undefined;
+    try testing.expectEqual(.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, try rt.sub(&b, "zui"), 0o755)));
+    _ = linux.fchmodat(linux.AT.FDCWD, try rt.sub(&b, "zui"), 0o755); // past the umask
+    try testing.expectError(error.AccessDenied, Server.listenRuntime(testing.allocator, &env, "org.example.Debug"));
+}
+
+/// A `Ui.run` on a headless window whose environment is `env`.
+fn runWith(ui: *Ui, env: *const std.process.Environ.Map) !void {
+    var w: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w.close();
+    w.zone_env = env;
+    var app: App = .{};
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, App.build);
+}
+
+test "#944: ZUI_DEBUG=1 starts a server in Ui.run where tools find it, once; deinit removes it" {
+    if (@import("builtin").mode != .debug) return error.SkipZigTest; // `auto`: Debug builds only
+    var rt: discover.TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_RUNTIME_DIR", rt.path);
+    try env.put("ZUI_DEBUG", "1");
+    var found: [discover.max_found]discover.Found = undefined;
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        ui.app_id = "org.example.Auto";
+        try runWith(&ui, &env);
+        try testing.expect(ui.debug != null and ui.debug == ui.debug_owned);
+        try testing.expectEqual(1, discover.list(rt.path, &found));
+        try testing.expectEqualStrings("org.example.Auto", found[0].appId());
+        try testing.expectEqual(linux.getpid(), found[0].pid);
+        const first = ui.debug;
+        try runWith(&ui, &env); // a second run: the same one
+        try testing.expectEqual(first, ui.debug);
+        try testing.expectEqual(1, discover.list(rt.path, &found));
+        // It answers.
+        const client = try connect(found[0].path());
+        defer _ = linux.close(client);
+        sendOn(client, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"about\"}");
+        try runWith(&ui, &env);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        try testing.expectEqualStrings("org.example.Auto", (try replyOn(client, arena_state.allocator())).object.get("result").?.object.get("app_id").?.string);
+    }
+    try testing.expectEqual(0, discover.list(rt.path, &found));
+}
+
+test "#944: no server for ZUI_DEBUG unset, empty or 0, without a runtime dir, or when the app has its own" {
+    var rt: discover.TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    var found: [discover.max_found]discover.Found = undefined;
+    for ([_]?[]const u8{ null, "", "0" }) |v| {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("XDG_RUNTIME_DIR", rt.path);
+        if (v) |x| try env.put("ZUI_DEBUG", x);
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        try runWith(&ui, &env);
+        try testing.expectEqual(null, ui.debug);
+    }
+    {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("ZUI_DEBUG", "1");
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        try runWith(&ui, &env);
+        try testing.expectEqual(null, ui.debug);
+    }
+    {
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("XDG_RUNTIME_DIR", rt.path);
+        try env.put("ZUI_DEBUG", "1");
+        var s: Setup = .{};
+        try s.init();
+        defer s.deinit();
+        s.w.zone_env = &env;
+        s.ui.app_id = "org.example.Own";
+        try s.run();
+        try testing.expectEqual(&s.server, s.ui.debug.?);
+        try testing.expectEqual(null, s.ui.debug_owned);
+        try testing.expectEqualStrings("org.example.Own", s.server.appId()); // told for `about`
+    }
+    try testing.expectEqual(0, discover.list(rt.path, &found));
+}
+
+test "#944: singleInstance keeps a copy of the app id when none was set" {
+    var env: std.process.Environ.Map = .init(testing.allocator); // no bus: `first`
+    defer env.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var id_buf = "org.example.One".*;
+    _ = try ui.singleInstance(&env, &id_buf, &.{});
+    id_buf[0] = 'X';
+    try testing.expectEqualStrings("org.example.One", ui.app_id);
+    _ = try ui.singleInstance(&env, "org.example.Two", &.{});
+    try testing.expectEqualStrings("org.example.One", ui.app_id); // set: kept
+}
