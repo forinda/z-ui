@@ -15,13 +15,16 @@
 //! .sock` (an app id of `[A-Za-z0-9._-]`, 1 to `max_app_id` bytes; a pid
 //! of 1 to 10 digits) are passed over, so is anything not a socket of the
 //! user's (looked at without following links); a socket whose pid is
-//! gone is removed, and nothing else ever is.
+//! gone and that refuses a connection is removed, and nothing else ever
+//! is (a pid gone here may be an app in another pid namespace sharing
+//! the directory: a container's, a Flatpak's; it still listens).
 //! Spec: XDG Base Directory (`XDG_RUNTIME_DIR`),
 //! https://specifications.freedesktop.org/basedir-spec/latest/; unix(7);
 //! kill(2) (signal 0: is the pid there).
 // ponytail: a pid reused by another process keeps a dead app's socket
-// listed until that process goes (a connect probe per socket if that
-// shows); Linux only (off Linux: nothing found, no directory).
+// listed until that process goes (probe every socket, not only gone
+// pids', if that shows); Linux only (off Linux: nothing found, no
+// directory).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -173,27 +176,43 @@ fn ours(st: linux.Statx, kind: u32) bool {
     return st.mode & linux.S.IFMT == kind and st.uid == linux.getuid();
 }
 
-/// The running apps' sockets in `<runtime>/zui`, into `out` (at most
-/// `max_found` matter), sorted by app id then pid: how many. Sockets of
-/// gone pids are removed. A directory that isn't ours, a link, open to
-/// others or not there: none (a runtime directory as `ensureDir` wants it
-/// too).
+/// `list`'s answer: how many went into `out`, and how many running apps
+/// the listing saw (more than `len` when `out` had no room for them all;
+/// at least that many past `max_scan` entries).
+pub const Listing = struct { len: usize = 0, total: usize = 0 };
+
+/// The running apps' sockets in `<runtime>/zui`: how many went into
+/// `out` (`listing(...).len`).
 pub fn list(runtime: []const u8, out: []Found) usize {
-    if (builtin.os.tag != .linux) return 0;
-    if (!runtimeOk(runtime)) return 0;
+    return listing(runtime, out).len;
+}
+
+/// The running apps' sockets in `<runtime>/zui`, into `out` (at most
+/// `max_found` of them: the first by app id then pid, whatever order the
+/// directory gives), sorted by app id then pid; `total` all it saw.
+/// A socket nobody listens on (a connect refused) whose pid is gone is
+/// removed: one whose pid isn't there but takes a connection is an app
+/// in another pid namespace sharing the directory, kept and listed. A
+/// directory that isn't ours, a link, open to others or not there: none
+/// (a runtime directory as `ensureDir` wants it too).
+pub fn listing(runtime: []const u8, out: []Found) Listing {
+    if (builtin.os.tag != .linux) return .{};
+    if (!runtimeOk(runtime)) return .{};
     var buf: [max_path]u8 = undefined;
-    const dir = std.fmt.bufPrintSentinel(&buf, "{s}/zui", .{runtime}, 0) catch return 0;
+    const dir = std.fmt.bufPrintSentinel(&buf, "{s}/zui", .{runtime}, 0) catch return .{};
     const rc = linux.openat(linux.AT.FDCWD, dir, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return 0;
+    if (linux.errno(rc) != .SUCCESS) return .{};
     const fd: linux.fd_t = @intCast(rc);
     defer _ = linux.close(fd);
     var st: linux.Statx = undefined;
-    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &st)) != .SUCCESS) return 0;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true }, &st)) != .SUCCESS) return .{};
     if (!ours(st, linux.S.IFDIR) or st.mode & 0o077 != 0) {
         log.info("debug sockets: {s} isn't the user's alone: not listed", .{dir});
-        return 0;
+        return .{};
     }
+    const room = @min(out.len, max_found);
     var n: usize = 0;
+    var total: usize = 0;
     var scanned: usize = 0;
     var ents: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
     scan: while (true) {
@@ -215,22 +234,78 @@ pub fn list(runtime: []const u8, out: []Found) usize {
             var est: linux.Statx = undefined;
             if (linux.errno(linux.statx(fd, name_z, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .UID = true }, &est)) != .SUCCESS) continue;
             if (!ours(est, linux.S.IFSOCK)) continue;
-            if (linux.errno(linux.syscall2(.kill, @as(u32, @bitCast(parsed.pid)), 0)) == .SRCH) {
+            var f: Found = .{ .pid = parsed.pid };
+            const p = std.fmt.bufPrintSentinel(&f.path_buf, "{s}/{s}", .{ dir, name }, 0) catch continue;
+            f.path_len = p.len;
+            if (linux.errno(linux.syscall2(.kill, @as(u32, @bitCast(parsed.pid)), 0)) == .SRCH and refused(p)) {
                 _ = linux.unlinkat(fd, name_z, 0); // a socket of ours its app left
                 continue;
             }
-            if (n == out.len or n == max_found) continue;
-            var f: Found = .{ .pid = parsed.pid };
-            const p = std.fmt.bufPrint(&f.path_buf, "{s}/{s}", .{ dir, name }) catch continue;
-            f.path_len = p.len;
             @memcpy(f.app_id_buf[0..parsed.app_id.len], parsed.app_id);
             f.app_id_len = parsed.app_id.len;
-            out[n] = f;
-            n += 1;
+            total += 1;
+            if (n < room) {
+                out[n] = f;
+                n += 1;
+                continue;
+            }
+            if (n == 0) continue; // no room at all
+            // Full: it takes the place of the largest kept, if smaller.
+            var largest: usize = 0;
+            for (out[1..n], 1..) |*k, i| {
+                if (Found.lessThan({}, out[largest], k.*)) largest = i;
+            }
+            if (Found.lessThan({}, f, out[largest])) out[largest] = f;
         }
     }
     std.mem.sort(Found, out[0..n], {}, Found.lessThan);
-    return n;
+    return .{ .len = n, .total = total };
+}
+
+/// No one listens at `path`: a nonblocking connect refused (a live
+/// server takes it or, its queue full, says EAGAIN).
+fn refused(path: [:0]const u8) bool {
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    if (path.len >= addr.path.len) return false;
+    @memcpy(addr.path[0..path.len], path);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const probe: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(probe);
+    return linux.errno(linux.connect(probe, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) == .CONNREFUSED;
+}
+
+/// Which app a tool talks to when none is named (`zui-mcp`, `zui`).
+pub const Pick = union(enum) {
+    /// No `XDG_RUNTIME_DIR` to look in.
+    no_runtime,
+    /// None running.
+    none,
+    /// The one running.
+    one: *const Found,
+    /// Several: those in `out` and how many in all.
+    several: Listing,
+
+    /// A tool's exit status for it: 0 one, 2 no runtime directory, 3
+    /// none or several.
+    pub fn status(p: Pick) u8 {
+        return switch (p) {
+            .one => 0,
+            .no_runtime => 2,
+            .none, .several => 3,
+        };
+    }
+};
+
+/// The app to talk to in `runtime` (`runtimeDir`'s), listed into `out`.
+pub fn pick(runtime: ?[]const u8, out: []Found) Pick {
+    const dir = runtime orelse return .no_runtime;
+    const got = listing(dir, out);
+    return switch (got.total) {
+        0 => .none,
+        1 => if (got.len == 1) .{ .one = &out[0] } else .{ .several = got },
+        else => .{ .several = got },
+    };
 }
 
 const testing = std.testing;
@@ -474,4 +549,90 @@ test "#944: a zui directory open to others is not listed" {
     var db: [max_path]u8 = undefined;
     _ = linux.fchmodat(linux.AT.FDCWD, try rt.sub(&db, "zui"), 0o750);
     try testing.expectEqual(0, list(rt.path, &out));
+}
+
+test "review of #944: a listening socket whose pid this namespace doesn't have (another pid namespace's app) stays and is listed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var rt: TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    try ensureDir(rt.path);
+    var b1: [max_path]u8 = undefined;
+    var b2: [max_path]u8 = undefined;
+    const dead = try deadPid();
+    const live = try socketPath(&b1, rt.path, "org.boxed", dead);
+    const stale = try socketPath(&b2, rt.path, "org.stale", dead);
+    const fds = [_]linux.fd_t{ try bindAt(live, true), try bindAt(stale, false) };
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    // Its queue full (busy, not accepting): a connect says EAGAIN, still live.
+    var queued: [8]linux.fd_t = @splat(-1);
+    defer for (queued) |fd| {
+        if (fd >= 0) _ = linux.close(fd);
+    };
+    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+    @memcpy(addr.path[0..live.len], live);
+    for (&queued) |*q| {
+        q.* = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0));
+        if (linux.errno(linux.connect(q.*, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) == .AGAIN) break;
+    } else return error.TestUnexpectedResult;
+    var out: [max_found]Found = undefined;
+    try testing.expectEqual(1, list(rt.path, &out));
+    try testing.expectEqualStrings(live, out[0].path());
+    try testing.expect(exists(live));
+    try testing.expect(!exists(stale));
+}
+
+test "review of #944: more sockets than room: the smallest by app id and pid kept, the total told" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var rt: TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    try ensureDir(rt.path);
+    const me = linux.getpid();
+    var fds: [6]linux.fd_t = undefined;
+    // Mixed, so listed in this order or its reverse (tmpfs), some of the
+    // smallest come once `out` is full.
+    for (&fds, [_][]const u8{ "org.c", "org.f", "org.a", "org.e", "org.b", "org.d" }) |*fd, id| {
+        var b: [max_path]u8 = undefined;
+        fd.* = try bindAt(try socketPath(&b, rt.path, id, me), true);
+    }
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    var out: [3]Found = undefined;
+    const got = listing(rt.path, &out);
+    try testing.expectEqual(3, got.len);
+    try testing.expectEqual(6, got.total);
+    for ([_][]const u8{ "org.a", "org.b", "org.c" }, out) |id, f| try testing.expectEqualStrings(id, f.appId());
+    try testing.expectEqual(3, list(rt.path, &out));
+}
+
+test "review of #944: pick: no runtime directory, none, the one, several (all told)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var out: [max_found]Found = undefined;
+    try testing.expectEqual(.no_runtime, std.meta.activeTag(pick(null, &out)));
+    try testing.expectEqual(2, pick(null, &out).status());
+    var rt: TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    try testing.expectEqual(.none, std.meta.activeTag(pick(rt.path, &out))); // no zui directory yet
+    try ensureDir(rt.path);
+    try testing.expectEqual(3, pick(rt.path, &out).status());
+    var b1: [max_path]u8 = undefined;
+    var b2: [max_path]u8 = undefined;
+    const a = try socketPath(&b1, rt.path, "org.a", linux.getpid());
+    const fa = try bindAt(a, true);
+    defer _ = linux.close(fa);
+    const one = pick(rt.path, &out);
+    try testing.expectEqualStrings(a, one.one.path());
+    try testing.expectEqual(0, one.status());
+    try testing.expectEqual(1, pick(rt.path, out[0..0]).several.total); // one, no room for it
+    const fb = try bindAt(try socketPath(&b2, rt.path, "org.b", linux.getpid()), true);
+    defer _ = linux.close(fb);
+    const several = pick(rt.path, out[0..1]);
+    try testing.expectEqual(2, several.several.total);
+    try testing.expectEqual(1, several.several.len);
+    try testing.expectEqual(3, several.status());
 }

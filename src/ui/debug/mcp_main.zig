@@ -17,19 +17,18 @@ pub fn main(init: std.process.Init) !void {
     const args = init.minimal.args.vector;
     var found: [discover.max_found]discover.Found = undefined;
     const path: []const u8 = if (args.len >= 2) std.mem.span(args[1]) else init.environ_map.get("ZUI_DEBUG_SOCKET") orelse found: {
-        const runtime = discover.runtimeDir(init.environ_map) orelse {
-            std.log.err("usage: zui-mcp <debug socket> (or set ZUI_DEBUG_SOCKET; no XDG_RUNTIME_DIR to find apps in)", .{});
-            std.process.exit(2);
-        };
-        const n = discover.list(runtime, &found);
-        if (n == 1) break :found found[0].path();
-        if (n == 0) {
-            std.log.err("no zui app is running (start one with ZUI_DEBUG=1), or name its socket: zui-mcp <debug socket>", .{});
-        } else {
-            std.log.err("{d} zui apps are running; name one's socket: zui-mcp <debug socket>", .{n});
-            for (found[0..n]) |*f| std.log.err("  {s} (pid {d}): {s}", .{ f.appId(), f.pid, f.path() });
+        const picked = discover.pick(discover.runtimeDir(init.environ_map), &found);
+        switch (picked) {
+            .one => |f| break :found f.path(),
+            .no_runtime => std.log.err("usage: zui-mcp <debug socket> (or set ZUI_DEBUG_SOCKET; no XDG_RUNTIME_DIR to find apps in)", .{}),
+            .none => std.log.err("no zui app is running (start one with ZUI_DEBUG=1), or name its socket: zui-mcp <debug socket>", .{}),
+            .several => |got| {
+                std.log.err("{d} zui apps are running; name one's socket: zui-mcp <debug socket>", .{got.total});
+                for (found[0..got.len]) |*f| std.log.err("  {s} (pid {d}): {s}", .{ f.appId(), f.pid, f.path() });
+                if (got.total > got.len) std.log.err("  and {d} more", .{got.total - got.len});
+            },
         }
-        std.process.exit(3);
+        std.process.exit(picked.status());
     };
     var socket: mcp.Socket = .{ .path = path };
 

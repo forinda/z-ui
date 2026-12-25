@@ -441,6 +441,35 @@ test "#562: windows lists the open windows; each method takes a window, the main
     try testing.expectEqual([2]u32{ 0, 1 }, app.clicks);
 }
 
+test "review of #944: about's title is the main window's; the main one closed, none, not another's" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: TwoApp = .{};
+    _ = try s.ui.openWindow(.{ .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"about\"}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    const before = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqualStrings("Main", before.get("title").?.string);
+    try testing.expectEqual(2, before.get("windows").?.integer);
+
+    s.w.inject(.close); // the main window retired, the second still open
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"about\"}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    const after = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqual(1, after.get("windows").?.integer);
+    try testing.expectEqualStrings("", after.get("title").?.string);
+}
+
 test "review of #719: a screenshot or audit waiting on a window that closes is answered with an error; later requests go on" {
     var s: Setup = .{};
     try s.init();

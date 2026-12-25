@@ -1123,7 +1123,12 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         return false;
     }
     if (std.mem.eql(u8, m, "about")) {
-        try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = if (targets.len > 0) targets[0].title else "", .windows = targets.len });
+        // The main window's title (id 0); closed (#563), none: empty.
+        var title: []const u8 = "";
+        for (targets) |t| {
+            if (t.id == 0) title = t.title;
+        }
+        try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
         return false;
     }
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
