@@ -1,0 +1,1 @@
+**Undo and redo of an app's own changes**: `zui.History(Ctx, Change)` keeps changes as commands (`apply`, `revert`), grouped into steps with `begin`/`end` and capped at `max_steps`. `actions(f)` gives Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z) for the app's action list, and `edit(f, ctx, op)` sends them to the focused text field first, otherwise to the history.

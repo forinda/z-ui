@@ -1,0 +1,1 @@
+**HTTP/2's building blocks**, without I/O: `zui.net.hpack` (RFC 7541 header compression) and `zui.net.h2` (RFC 9113 client connection, which refuses floods and oversized headers). `f.fetch` still speaks HTTP/1.1 only: std's TLS can't negotiate `h2` yet.
