@@ -59,7 +59,7 @@ const tools = [_]Tool{
     .{ .name = "fire", .description = "Runs one of the app's actions by name in the window's next frame, as a menu item would. A disabled or unknown one is refused.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"the action's name, from actions\"}," ++ window ++ "},\"required\":[\"name\"]}" },
     .{ .name = "values", .description = "The values the app shows its console: name, kind (bool, int, float, text), value, and whether it can be set.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "get", .description = "One of the app's values by name: kind, value, whether it can be set (text past 4096 bytes is cut, cut: true).", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}" },
-    .{ .name = "set", .description = "Sets one of the app's values by name, before its next frame: a value of its kind (a bool, an integer, a number, text of at most 4096 bytes); the app may refuse it.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"value\":{\"description\":\"of the value's kind, as values says\"}},\"required\":[\"name\",\"value\"]}" },
+    .{ .name = "set", .description = "Sets one of the app's values by name, before its next frame: a value of its kind (a bool, an integer, a number, text of at most 4096 bytes); the app may refuse it.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\",\"number\",\"string\"],\"description\":\"of the value's kind, as values says\"}},\"required\":[\"name\",\"value\"]}" },
 };
 
 /// What an MCP server says of itself, and the tools it has.

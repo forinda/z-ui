@@ -106,7 +106,9 @@ test "#946: the console's tools: set's value of any kind and fire's name are for
     const set = r.object.get("result").?.object.get("tools").?.array.items[17].object;
     const schema = set.get("inputSchema").?.object;
     try testing.expectEqual(2, schema.get("required").?.array.items.len);
-    try testing.expect(schema.get("properties").?.object.get("value") != null);
+    const value = schema.get("properties").?.object.get("value").?.object;
+    const types = value.get("type").?.array.items;
+    for ([_][]const u8{ "boolean", "integer", "number", "string" }, types) |want, got| try testing.expectEqualStrings(want, got.string);
     _ = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set\",\"arguments\":{\"name\":\"zoom\",\"value\":2.5}}}")).?;
     try testing.expectEqualStrings("set", fake.method);
     try testing.expectEqualStrings("{\"name\":\"zoom\",\"value\":2.5}", fake.params);

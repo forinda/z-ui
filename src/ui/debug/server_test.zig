@@ -1900,3 +1900,218 @@ test "#946: the console reaches nothing else: unknown methods stay unknown" {
     try testing.expectEqual(-32601, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
     try testing.expectEqual(0, (try s.reply(arena)).object.get("result").?.array.items.len); // none registered
 }
+
+/// An app whose label shows how often "inc" was heard, drawn before the
+/// actions are dispatched (review of #946).
+const CountApp = struct {
+    count: u32 = 0,
+    /// Per window: how often each heard "inc".
+    per: [2]u32 = .{ 0, 0 },
+
+    fn build(app: *CountApp, f: *Ui.Frame) !void {
+        var buf: [16]u8 = undefined;
+        const text = try f.arena.dupe(u8, try std.fmt.bufPrint(&buf, "n={d}", .{app.count}));
+        try f.describe(.{ .id = f.id(@src(), 0), .role = .label, .label = text, .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 } });
+        // Red before any "inc", green after: drawn before it is heard.
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(if (app.count == 0) 0xff0000 else 0x00ff00) } });
+        const acts = [_]action.Action{.{ .name = "inc", .label = "Inc" }};
+        for (try action.dispatch(f, &acts)) |_| {
+            app.count += 1;
+            app.per[if (f.window_id == .main) 0 else 1] += 1;
+        }
+    }
+};
+
+test "review of #946: a frame that heard a fire is built again before it's shown, the fire heard once" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var app: CountApp = .{};
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, CountApp.build);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"inc\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"screenshot\"}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, CountApp.build);
+    try testing.expectEqual(1, app.count);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    // The frame shown after the fire shows its outcome, not the state
+    // before it.
+    const b64 = (try s.reply(arena)).object.get("result").?.object.get("png").?.string;
+    const bytes = try arena.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(b64));
+    try std.base64.standard.Decoder.decode(bytes, b64);
+    var image = try png.decode(testing.allocator, bytes);
+    defer image.deinit(testing.allocator);
+    try testing.expectEqual(0xff00ff00, image.pixels[0]);
+}
+
+test "review of #946: a fire for a second window runs in its frame alone; a notification fires and sets with no reply" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: CountApp = .{};
+    var on = false;
+    const B = struct {
+        fn get(p: *bool) bool {
+            return p.*;
+        }
+        fn set(p: *bool, x: bool) !void {
+            p.* = x;
+        }
+    };
+    try s.ui.values.add("on", &on, B.get, B.set);
+    _ = try s.ui.openWindow(.{ .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, CountApp.build);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"inc\",\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"fire\",\"params\":{\"name\":\"inc\",\"window\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"method\":\"set\",\"params\":{\"name\":\"on\",\"value\":true}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"values\"}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, CountApp.build);
+    try testing.expectEqual([2]u32{ 0, 2 }, app.per);
+    try testing.expect(on);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    // The notifications answered nothing: the next reply is the list.
+    try testing.expect((try s.reply(arena)).object.get("result").?.array.items[0].object.get("value").?.bool);
+    // Removed while running: gone from the console too.
+    try testing.expect(s.ui.values.remove("on"));
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"get\",\"params\":{\"name\":\"on\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"set\",\"params\":{\"name\":\"on\",\"value\":false}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"values\"}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, CountApp.build);
+    try testing.expectEqualStrings("unknown value", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("unknown value", errorOf(try s.reply(arena)));
+    try testing.expectEqual(0, (try s.reply(arena)).object.get("result").?.array.items.len);
+    try testing.expect(on);
+}
+
+/// The actions the server keeps for `window`, as "name:enabled ..." in
+/// `buf`.
+fn keptActs(s: *const Server, window: u32, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    for (&s.acts) |*slot| if (slot.*) |*a| if (a.window == window) {
+        for (a.items.items) |x| w.print("{s}:{d} ", .{ x.name, @intFromBool(x.enabled) }) catch {};
+    };
+    return w.buffered();
+}
+
+test "review of #946: a window closing drops its actions and the fires waiting for it" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var w2: Headless = try .open(testing.allocator, 4, 4, 1);
+    defer w2.close();
+    const T = Server.Target(Headless);
+    const both = [_]T{ .{ .window = &s.w, .nodes = &.{} }, .{ .id = 1, .window = &w2, .nodes = &.{} } };
+    const acts = [_]action.Action{.{ .name = "inc", .label = "Inc" }};
+    s.server.seeActions(1, 1, &acts);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"inc\",\"window\":1}}");
+    for (0..50) |_| if (s.server.fired.items.len == 0) {
+        _ = try s.server.pollWindows(&both, .{});
+    };
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqual(1, s.server.fired.items.len);
+    _ = try s.server.pollWindows(both[0..1], .{});
+    try testing.expectEqual(0, s.server.fired.items.len);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("", keptActs(&s.server, 1, &buf));
+    for (s.server.acts) |slot| if (slot) |a| try testing.expect(a.window != 1);
+}
+
+test "review of #946: actions kept out of memory keep the last list whole; a later entry of a name wins" {
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/zui-debug-test-{d}-oom946.sock", .{linux.getpid()}, 0);
+    var server = try Server.listen(fa.allocator(), path);
+    defer server.deinit();
+    const a = [_]action.Action{ .{ .name = "one", .label = "One" }, .{ .name = "two", .label = "Two" } };
+    const b = [_]action.Action{ .{ .name = "x", .label = "X" }, .{ .name = "y", .label = "Y", .enabled = false }, .{ .name = "y", .label = "Y" } };
+    var buf: [128]u8 = undefined;
+    var serial: u64 = 1;
+    server.seeActions(0, serial, &a);
+    try testing.expectEqualStrings("one:1 two:1 ", keptActs(&server, 0, &buf));
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        serial += 1;
+        // Back to `a` first, so each try copies `b` anew.
+        fa.fail_index = std.math.maxInt(usize);
+        fa.resize_fail_index = std.math.maxInt(usize);
+        server.seeActions(0, serial, &a);
+        try testing.expectEqualStrings("one:1 two:1 ", keptActs(&server, 0, &buf));
+        serial += 1;
+        fa.has_induced_failure = false;
+        fa.fail_index = fa.alloc_index + k;
+        fa.resize_fail_index = fa.resize_index + k;
+        server.seeActions(0, serial, &b);
+        const got = keptActs(&server, 0, &buf);
+        if (!fa.has_induced_failure) {
+            try testing.expectEqualStrings("x:1 y:1 ", got);
+            break;
+        }
+        try testing.expectEqualStrings("one:1 two:1 ", got);
+    }
+    fa.fail_index = std.math.maxInt(usize);
+    fa.resize_fail_index = std.math.maxInt(usize);
+    // A second list the same frame: added, its entries winning.
+    server.seeActions(0, serial, &a);
+    try testing.expectEqualStrings("x:1 y:1 one:1 two:1 ", keptActs(&server, 0, &buf));
+}
+
+test "review of #946: takeFired out of memory takes none and keeps them all" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    for ([_][]const u8{ "a", "b", "c" }, 0..) |n, i| try s.server.fired.append(testing.allocator, .{ .window = @intCast(i % 2), .name = try testing.allocator.dupe(u8, n) });
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var fa: std.testing.FailingAllocator = .init(arena_state.allocator(), .{ .fail_index = k, .resize_fail_index = k });
+        const got = s.server.takeFired(0, fa.allocator()) catch {
+            try testing.expectEqual(3, s.server.fired.items.len);
+            continue;
+        };
+        try testing.expectEqual(2, got.items.len);
+        try testing.expectEqualStrings("a", got.items[0]);
+        try testing.expectEqualStrings("c", got.items[1]);
+        try testing.expectEqual(1, s.server.fired.items.len);
+        break;
+    }
+}
+
+test "review of #946: names an action list can't carry are left out of it" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    const long: [1025]u8 = @splat('n');
+    const acts = [_]action.Action{ .{ .name = &long, .label = "Long" }, .{ .name = "caf\xff", .label = "Bad" }, .{ .name = "ok", .label = "OK" } };
+    s.server.seeActions(0, 1, &acts);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("ok:1 ", keptActs(&s.server, 0, &buf));
+}
+
+test "review of #946: a read-only value is read-only whatever the kind sent" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"set\",\"params\":{\"name\":\"frames\",\"value\":\"x\"}}");
+    try runConsole(&s, &app);
+    try testing.expectEqualStrings("read-only", errorOf(try s.reply(arena)));
+}

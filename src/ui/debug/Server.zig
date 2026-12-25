@@ -64,7 +64,11 @@
 //!   window's last frame dispatched them (`action.dispatchAt`): `[{name,
 //!   label, shortcut, enabled, checked}]`; `fire {name, window?}` runs
 //!   one in the window's next frame, as `Frame.fire` would (unknown or
-//!   disabled refused, at most `max_fired` waiting). `values` → the
+//!   disabled refused, at most `max_fired` waiting). It is checked
+//!   against the last frame's list: one disabled or gone by the frame
+//!   that runs it is answered true and not run (`action.dispatch`
+//!   leaves it out). Names past `max_action_name` bytes or not UTF-8
+//!   aren't listed. `values` → the
 //!   app's registered values (`Ui.values`, `Values.zig`): `[{name, kind,
 //!   value, writable}]`; `get {name}` one of them (text past
 //!   `Values.max_text` cut on a character, `cut: true`); `set {name,
@@ -177,6 +181,8 @@ values: ?*Values = null,
 acts: [max_action_windows]?Acts = @splat(null),
 /// Actions a client fired, for each window's next frame (`takeFired`).
 fired: std.ArrayList(Fired) = .empty,
+/// An action name `seeActions` left out was logged.
+bad_name_logged: bool = false,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -197,6 +203,9 @@ pub const max_last = 10_000;
 pub const event_ring_bytes = 256 << 10;
 /// Most actions fired by clients waiting for their frames (#946).
 pub const max_fired = 16;
+/// Longest action name the console lists and fires: what a reply
+/// writes whole (`ActList`).
+pub const max_action_name = 1024;
 /// Most windows whose actions are kept.
 const max_action_windows = 32;
 
@@ -218,6 +227,14 @@ const Acts = struct {
     hash: u64 = 0,
     arena: std.heap.ArenaAllocator,
     items: std.ArrayList(Act) = .empty,
+    /// A new list is copied here, then swapped with `arena`: out of
+    /// memory keeps the last whole.
+    spare: std.heap.ArenaAllocator,
+
+    fn deinit(a: *Acts) void {
+        a.arena.deinit();
+        a.spare.deinit();
+    }
 };
 
 /// A fired action waiting for its window's frame.
@@ -454,7 +471,7 @@ pub fn deinit(s: *Server) void {
     for (&s.clients) |*c| if (c.*) |_| s.drop(c);
     for (s.waiting.items) |w| s.gpa.free(w.id);
     s.waiting.deinit(s.gpa);
-    for (&s.acts) |*slot| if (slot.*) |*a| a.arena.deinit();
+    for (&s.acts) |*slot| if (slot.*) |*a| a.deinit();
     for (s.fired.items) |x| s.gpa.free(x.name);
     s.fired.deinit(s.gpa);
     if (s.attached) s.log_ring.detach(s.wake);
@@ -490,7 +507,7 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
         } else false;
         if (!open) {
             s.dropFired(a.window);
-            a.arena.deinit();
+            a.deinit();
             slot.* = null;
         }
     };
@@ -686,26 +703,28 @@ pub fn release(s: *Server) void {
 
 /// Keeps `actions`, what window `window`'s frame `serial` dispatched
 /// (`action.dispatchAt`), for `actions` and `fire` (#946). Out of memory
-/// keeps the last list.
+/// keeps the last list whole. A name past `max_action_name` or not
+/// UTF-8 is left out (logged once): a client couldn't name it back.
 pub fn seeActions(s: *Server, window: u32, serial: u64, actions: []const action.Action) void {
     const acts = s.actsOf(window) orelse return;
     const h = hashActions(actions);
-    if (acts.serial == serial) {
-        // Another list the same frame dispatched: added to it.
-        // ponytail: such a frame's lists are copied again every frame;
-        // hash each list apart if apps dispatch several.
-        acts.hash = std.hash.Wyhash.hash(acts.hash, std.mem.asBytes(&h));
-    } else {
-        acts.serial = serial;
-        if (h == acts.hash) return;
-        acts.hash = h;
-        _ = acts.arena.reset(.retain_capacity);
-        acts.items = .empty;
-    }
-    copyActions(acts, actions) catch {
+    // Another list the same frame dispatched: added to the first.
+    // ponytail: such a frame's lists are copied again every frame;
+    // hash each list apart if apps dispatch several.
+    const adding = acts.serial == serial;
+    acts.serial = serial;
+    if (!adding and h == acts.hash) return;
+    _ = acts.spare.reset(.retain_capacity);
+    var items: std.ArrayList(Act) = .empty;
+    const kept: []const Act = if (adding) acts.items.items else &.{};
+    s.copyActions(&items, acts.spare.allocator(), kept, actions) catch {
         log.info("debug server: out of memory keeping the actions; fire waits for the next frame", .{});
         acts.hash = 0; // copied again next frame
+        return;
     };
+    std.mem.swap(std.heap.ArenaAllocator, &acts.arena, &acts.spare);
+    acts.items = items;
+    acts.hash = if (adding) std.hash.Wyhash.hash(acts.hash, std.mem.asBytes(&h)) else h;
 }
 
 /// The kept actions of `window`, made when it has none; null past
@@ -718,7 +737,7 @@ fn actsOf(s: *Server, window: u32) ?*Acts {
         } else if (free == null) free = slot;
     }
     const slot = free orelse return null;
-    slot.* = .{ .window = window, .arena = .init(s.gpa) };
+    slot.* = .{ .window = window, .arena = .init(s.gpa), .spare = .init(s.gpa) };
     return &slot.*.?;
 }
 
@@ -743,18 +762,35 @@ fn hashActions(actions: []const action.Action) u64 {
     return h.final();
 }
 
-/// Copies `actions` not kept already (by name) into `acts`.
-fn copyActions(acts: *Acts, actions: []const action.Action) error{OutOfMemory}!void {
-    const arena = acts.arena.allocator();
-    outer: for (actions) |a| {
-        for (acts.items.items) |k| if (std.mem.eql(u8, k.name, a.name)) continue :outer;
-        try acts.items.append(arena, .{
+/// Copies `kept`, then `actions`, into `items` in `arena`: a later entry
+/// of a name replaces the earlier one in its place.
+fn copyActions(s: *Server, items: *std.ArrayList(Act), arena: std.mem.Allocator, kept: []const Act, actions: []const action.Action) error{OutOfMemory}!void {
+    for (kept) |k| try items.append(arena, .{
+        .name = try arena.dupe(u8, k.name),
+        .label = try arena.dupe(u8, k.label),
+        .shortcut = if (k.shortcut) |sc| try arena.dupe(u8, sc) else null,
+        .enabled = k.enabled,
+        .checked = k.checked,
+    });
+    for (actions) |a| {
+        if (a.name.len > max_action_name or !std.unicode.utf8ValidateSlice(a.name)) {
+            if (!s.bad_name_logged) log.info("debug server: an action named past {d} bytes or not UTF-8 is left out of the console", .{max_action_name});
+            s.bad_name_logged = true;
+            continue;
+        }
+        const x: Act = .{
             .name = try arena.dupe(u8, a.name),
             .label = try arena.dupe(u8, a.label),
             .shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else null,
             .enabled = a.enabled,
             .checked = a.checked,
-        });
+        };
+        for (items.items) |*k| {
+            if (std.mem.eql(u8, k.name, a.name)) {
+                k.* = x;
+                break;
+            }
+        } else try items.append(arena, x);
     }
 }
 
@@ -1407,6 +1443,8 @@ fn setRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.Obje
     const name = string(params, "name") orelse return s.invalid(client, id);
     const raw = params.?.get("value") orelse return s.invalid(client, id);
     const e = s.findValue(name) orelse return s.fail(client, id, -32602, "unknown value");
+    // In `Values.set`'s order: read-only before the kind.
+    if (!e.writable()) return s.fail(client, id, -32602, "read-only");
     const wrong = "wrong type";
     const x: Values.Value = switch (e.kind) {
         .bool => if (raw == .bool) .{ .bool = raw.bool } else return s.fail(client, id, -32602, wrong),
@@ -1514,7 +1552,7 @@ const ActList = struct {
     acts: []const Act,
 
     pub fn jsonStringify(x: ActList, w: *std.json.Stringify) std.json.Stringify.Error!void {
-        var buf: [1024]u8 = undefined;
+        var buf: [max_action_name]u8 = undefined;
         try w.beginArray();
         for (x.acts) |a| {
             try w.beginObject();

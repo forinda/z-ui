@@ -1296,6 +1296,10 @@ pub const Frame = struct {
     /// Names of the actions surfaces chose this frame (`fire`), oldest
     /// first, until `action.dispatch` takes them.
     fired: std.ArrayList([]const u8) = .empty,
+    /// A debug client fired actions for this frame (#946, review): `run`
+    /// builds it again without them before it's shown, as for input
+    /// (`fired` itself is emptied by `action.dispatch`).
+    debug_fired: bool = false,
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
@@ -3301,7 +3305,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
+    return actsOn(f.events) or f.debug_fired or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -5159,6 +5163,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .events = events,
         .debug = if (ui.hold_events) null else ui.debug,
         .fired = debug_fired,
+        .debug_fired = debug_fired.items.len > 0,
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,
