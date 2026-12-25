@@ -120,6 +120,8 @@ pub const DrawList = @import("render/DrawList.zig");
 /// Dirty rectangles: what changes between two draw lists (`damage.diff`),
 /// for a renderer of its own or a benchmark.
 pub const damage = @import("render/damage.zig");
+/// Transforms on any subtree (#954): `matrixAt`, `usable`, `groupBounds`.
+pub const transform = @import("render/transform.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
 /// lines, curves, arcs), fills, strokes, gradients, transforms.
 pub const path = @import("render/path.zig");
@@ -580,6 +582,7 @@ test {
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/path.zig");
+    _ = @import("render/transform.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
     _ = @import("render/pdf_writer.zig");

@@ -44,6 +44,7 @@ const raster = @import("../font/rasterize.zig");
 pub const Error = raster.Error || error{UnbalancedClip};
 
 const path = @import("path.zig");
+const transform = @import("transform.zig");
 const log = std.log.scoped(.render);
 
 /// Deepest clip nesting; a UI nests far less.
@@ -57,7 +58,10 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 
 /// Like `render`, but changes only the pixels in `area` (the damage
 /// from `damage.diff`): everything draws clipped to it.
-pub fn renderArea(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
+pub fn renderArea(gpa: std.mem.Allocator, cmds_in: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const cmds = try transform.flatten(arena.allocator(), cmds_in, glyphs);
     try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{}, null);
 }
 
@@ -107,8 +111,13 @@ pub const Threads = struct {
 /// are drawn on the caller's thread alone. Images shrunk past 2× are
 /// drawn from `images` (averaged into it the second time one is drawn
 /// unchanged), before the threads start: the same pixels again.
-pub fn renderThreaded(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, images: *ImageCache, threads: *Threads) Error!void {
+pub fn renderThreaded(gpa: std.mem.Allocator, cmds_in: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache, images: *ImageCache, threads: *Threads) Error!void {
     threads.bands = 1;
+    // Groups drawn through a transform (#954) as what they draw, in
+    // pixels: the bands, glyph look-ups and image cache see those.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const cmds = try transform.flatten(arena.allocator(), cmds_in, glyphs);
     const clip = clipOf(area, target);
     // Most frames shrink no image: nothing to look up, nothing allocated.
     const has_images = for (cmds) |cmd| {
@@ -682,6 +691,10 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             shape.fill(c.color);
         },
         .shadow => |c| {
+            if (c.inset) |o| {
+                drawInsetShadow(&view, drawn, c.bounds, c.radius, o, c.spread, c.blur / 2, c.color);
+                continue;
+            }
             const s = c.spread;
             const box: DrawList.Rect = .{ .x = c.bounds.x - s, .y = c.bounds.y - s, .w = c.bounds.w + 2 * s, .h = c.bounds.h + 2 * s };
             if (!(box.w > 0 and box.h > 0)) continue;
@@ -1153,6 +1166,47 @@ fn drawShadow(view: *Bitmap, clip: Clip, box: DrawList.Rect, radii: DrawList.Rad
             const px = @as(f32, @floatFromInt(x)) + 0.5 - cx;
             const py = @as(f32, @floatFromInt(y)) + 0.5 - cy;
             const a = shadowAt(px, py, half_w, half_h, radii, sigma);
+            const cov: u8 = @intFromFloat(std.math.clamp(@round(a * 255), 0, 255));
+            if (cov != 0) view.blend(x - clip.x0, y - clip.y0, color, cov);
+        }
+    }
+}
+
+/// Least sigma a shadow's edge is worked out with: a pixel's own width
+/// (a box filter a pixel wide has a deviation of 0.29), so a sharp edge
+/// is anti-aliased as a fill's.
+const edge_sigma = 0.3;
+
+/// An inset shadow (CSS's `inset`, #952): inside `box` (corners
+/// `radius`), where the box moved by `offset` and shrunk by `spread`
+/// doesn't cover it, that hole's edge blurred by `sigma`. Both edges
+/// worked out per pixel as `drawShadow`'s, the box's own at `edge_sigma`;
+/// nothing past the box's pixels.
+fn drawInsetShadow(view: *Bitmap, clip: Clip, box: DrawList.Rect, radius: DrawList.Radii, offset: DrawList.Point, spread: f32, sigma: f32, color: Color) void {
+    if (!(box.w > 0 and box.h > 0)) return;
+    const fit = fitRadii(box, radius);
+    const hole: DrawList.Rect = .{ .x = box.x + offset.x + spread, .y = box.y + offset.y + spread, .w = box.w - 2 * spread, .h = box.h - 2 * spread };
+    const open = hole.w > 0 and hole.h > 0;
+    const hole_radii = if (open) fitRadii(hole, .{
+        .top_left = @max(0, fit.top_left - spread),
+        .top_right = @max(0, fit.top_right - spread),
+        .bottom_right = @max(0, fit.bottom_right - spread),
+        .bottom_left = @max(0, fit.bottom_left - spread),
+    }) else DrawList.Radii{};
+    const blur = @max(sigma, edge_sigma);
+    const x0 = @max(clip.x0, toPixel(@floor(box.x)));
+    const y0 = @max(clip.y0, toPixel(@floor(box.y)));
+    const x1 = @min(clip.x1, toPixel(@ceil(box.x + box.w)));
+    const y1 = @min(clip.y1, toPixel(@ceil(box.y + box.h)));
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const px = @as(f32, @floatFromInt(x)) + 0.5;
+            const py = @as(f32, @floatFromInt(y)) + 0.5;
+            const inside = shadowAt(px - box.x - box.w / 2, py - box.y - box.h / 2, box.w / 2, box.h / 2, fit, edge_sigma);
+            const covered = if (open) shadowAt(px - hole.x - hole.w / 2, py - hole.y - hole.h / 2, hole.w / 2, hole.h / 2, hole_radii, blur) else 0;
+            const a = std.math.clamp(inside, 0, 1) * (1 - std.math.clamp(covered, 0, 1));
             const cov: u8 = @intFromFloat(std.math.clamp(@round(a * 255), 0, 255));
             if (cov != 0) view.blend(x - clip.x0, y - clip.y0, color, cov);
         }
@@ -3654,4 +3708,293 @@ test "golden: images turned and sheared" {
         .{ .image = .{ .bounds = boundsOf(shear), .pixel_width = 16, .pixel_height = 16, .pixels = &img, .transform = shear } },
     });
     try golden.expectMatches(b, "software_images_transformed");
+}
+
+test {
+    _ = transform;
+}
+
+/// #954 test helper: a group drawn through `t`, over the canvas.
+fn through(t: path.Transform) DrawList.Command {
+    return .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 128, .h = 128 }, .transform = t } };
+}
+
+fn whiteAt(x: f32, y: f32, w: f32, h: f32) DrawList.Command {
+    return .{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = h }, .color = white } };
+}
+
+/// #954 test helper: `t` about (`x`, `y`).
+fn about(t: path.Transform, x: f32, y: f32) path.Transform {
+    return path.Transform.translation(-x, -y).then(t).then(.translation(x, y));
+}
+
+/// Whether `a` and `b` differ nowhere by more than `tol` in a channel.
+fn closeTo(a: []const u32, b: []const u32, tol: u8) bool {
+    for (a, b) |x, y| inline for (0..4) |c| {
+        const u: i32 = @intCast((x >> (8 * c)) & 0xff);
+        const v: i32 = @intCast((y >> (8 * c)) & 0xff);
+        if (@abs(u - v) > tol) return false;
+    };
+    return true;
+}
+
+const quarter_turn = std.math.pi / 2.0;
+
+test "#954: a group moved by whole pixels draws as moved, pixel for pixel; scaled twice, twice as big" {
+    const moved = try draw(&.{ through(.translation(3, 0)), whiteAt(1, 2, 2, 3), .pop_group });
+    const there = try draw(&.{whiteAt(4, 2, 2, 3)});
+    try testing.expectEqualSlices(u32, &there, &moved);
+    const big = try draw(&.{ through(.scaling(2, 2)), whiteAt(1, 1, 2, 2), .pop_group });
+    const twice = try draw(&.{whiteAt(2, 2, 4, 4)});
+    try testing.expectEqualSlices(u32, &twice, &big);
+    // Stretched one way only: drawn as a path, the same pixels.
+    const wide = try draw(&.{ through(.scaling(2, 1)), whiteAt(1, 1, 2, 2), .pop_group });
+    const want = try draw(&.{whiteAt(2, 1, 4, 2)});
+    try testing.expect(closeTo(&want, &wide, 2));
+}
+
+test "#954: turned a quarter, a rect lands where it's turned to; clips inside turn with it" {
+    const t = about(.rotation(quarter_turn), 4, 4);
+    // (x, y) goes to (8 - y, x): 1..3 × 2..6 lands on 2..6 × 1..3.
+    const got = try draw(&.{ through(t), whiteAt(1, 2, 2, 4), .pop_group });
+    try testing.expect(closeTo(&(try draw(&.{whiteAt(2, 1, 4, 2)})), &got, 2));
+    // The left half clipped, turned: the top half shows.
+    const clipped = try draw(&.{ through(t), .{ .push_clip = .{ .x = 0, .y = 0, .w = 4, .h = 8 } }, whiteAt(0, 0, 8, 8), .pop_clip, .pop_group });
+    try testing.expect(closeTo(&(try draw(&.{whiteAt(0, 0, 8, 4)})), &clipped, 2));
+    // Nested: turned twice is a half turn.
+    const twice = try draw(&.{ through(t), through(t), whiteAt(0, 0, 2, 2), .pop_group, .pop_group });
+    try testing.expect(closeTo(&(try draw(&.{whiteAt(6, 6, 2, 2)})), &twice, 2));
+}
+
+test "#954: a glyph moved is the cache's glyph moved; scaled, the glyph at that size; turned, its outline turned" {
+    // Test font glyph 1: a 100-unit square, 1000 units an em.
+    const g: DrawList.Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 100, .x = 20, .y = 20, .color = white } };
+    var moved_g = g;
+    moved_g.glyph.x += 5;
+    moved_g.glyph.y += 7;
+    try testing.expectEqualSlices(u32, &(try draw64(&.{moved_g})), &(try draw64(&.{ through(.translation(5, 7)), g, .pop_group })));
+    const small: DrawList.Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 20, .x = 4, .y = 10, .color = white } };
+    const scaled: DrawList.Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 30, .x = 6, .y = 15, .color = white } };
+    try testing.expectEqualSlices(u32, &(try draw64(&.{scaled})), &(try draw64(&.{ through(.scaling(1.5, 1.5)), small, .pop_group })));
+    // 20..30 × 10..20 turned a quarter about (20, 20): 20..30 × 20..30.
+    const px = try draw64(&.{ through(about(.rotation(quarter_turn), 20, 20)), g, .pop_group });
+    try testing.expect(level(px, 25, 25) > 0xf0);
+    try testing.expectEqual(0, level(px, 25, 15));
+    // Synthetic bold and italic drawn too.
+    var styled = g;
+    styled.glyph.synthetic = .{ .bold = true, .italic = true };
+    const sp = try draw64(&.{ through(about(.rotation(quarter_turn), 20, 20)), styled, .pop_group });
+    try testing.expect(level(sp, 25, 25) > 0xf0);
+}
+
+test "#954: through a transform that can't be drawn through (NaN, infinite, flat, enormous), nothing inside draws; the rest does" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    for ([_]path.Transform{ .{ .a = nan }, .{ .e = inf }, .scaling(0, 0), .{ .a = 1, .b = 1, .c = 1, .d = 1 }, .scaling(1e30, 1e30), .scaling(1e-30, 1e-30), .translation(1e30, 0) }) |t| {
+        const px = try draw(&.{ through(t), whiteAt(0, 0, 8, 8), .{ .glyph = .{ .font = 0, .id = 1, .size = 10, .x = 3, .y = 5, .color = white } }, .pop_group, whiteAt(1, 1, 1, 1) });
+        try testing.expectEqualSlices(u32, &(try draw(&.{whiteAt(1, 1, 1, 1)})), &px);
+    }
+}
+
+test "#954: an inset shadow: inside its box only, where the box moved by its offset doesn't cover; blurred, darkest at the edges" {
+    const hard = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 0, .inset = .{ .x = 4, .y = 4 } } }});
+    try testing.expect(level(hard, 18, 30) > 0xf0); // the left strip, 16..20
+    try testing.expect(level(hard, 30, 18) > 0xf0); // the top strip
+    try testing.expectEqual(0, level(hard, 30, 30));
+    try testing.expectEqual(0, level(hard, 46, 46));
+    try testing.expectEqual(0, level(hard, 10, 30)); // outside the box
+    const soft = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 8, .inset = .{ .x = 0, .y = 0 } } }});
+    try testing.expect(level(soft, 16, 32) > 0x60); // half at the edge
+    try testing.expect(level(soft, 16, 32) > level(soft, 22, 32));
+    try testing.expect(level(soft, 32, 32) < 0x20);
+    try testing.expectEqual(0, level(soft, 12, 32));
+    // Its corners rounded: nothing past them.
+    const round = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 4, .radius = .all(12), .inset = .{ .x = 0, .y = 0 } } }});
+    try testing.expectEqual(0, level(round, 16, 16));
+    try testing.expect(level(round, 32, 16) > 0x60);
+    // A spread past the box fills all of it.
+    const full = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 0, .spread = 20, .inset = .{ .x = 0, .y = 0 } } }});
+    try testing.expect(level(full, 32, 32) > 0xf0);
+    // A spread shrinks the hole: its own width of shadow on every side.
+    const spread = try draw64(&.{.{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 0, .spread = 4, .inset = .{ .x = 0, .y = 0 } } }});
+    try testing.expect(level(spread, 18, 32) > 0xf0);
+    try testing.expect(level(spread, 45, 32) > 0xf0);
+    try testing.expectEqual(0, level(spread, 32, 32));
+}
+
+test "#954: an inset shadow turned half round: its offset turned with it" {
+    const t = about(.rotation(std.math.pi), 32, 32);
+    const half = try draw64(&.{ through(t), .{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 0, .inset = .{ .x = 4, .y = 4 } } }, .pop_group });
+    try testing.expect(level(half, 45, 30) > 0xf0); // the right strip, 44..48
+    try testing.expect(level(half, 30, 45) > 0xf0); // the bottom strip
+    try testing.expectEqual(0, level(half, 18, 30));
+    try testing.expectEqual(0, level(half, 30, 30));
+}
+
+test "#954: inset shadows, and every command drawn through a transform, change no pixel outside their damage" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const sans = try cache.addFont(try Font.parse(@import("../font/bundled.zig").sans));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const img = [_]u32{ 0xffffffff, 0xff808080, 0xff404040, 0xffffffff };
+    const tri = [_]path.Segment{ .{ .move = .{ .x = 50, .y = 50 } }, .{ .line = .{ .x = 70, .y = 55 } }, .{ .line = .{ .x = 55, .y = 75 } }, .close };
+    const id = cache.fonts.items[sans].glyphIndex('g');
+    const cmds = [_]DrawList.Command{
+        .{ .rect = .{ .bounds = .{ .x = 40.3, .y = 50.7, .w = 30.2, .h = 9.1 }, .color = white, .radius = .all(3) } },
+        .{ .border = .{ .bounds = .{ .x = 40.5, .y = 40.5, .w = 30, .h = 30 }, .color = white, .width = 2.5, .radius = .{ .top_left = 9 } } },
+        .{ .line = .{ .from = .{ .x = 42.2, .y = 70.6 }, .to = .{ .x = 80.4, .y = 41.1 }, .width = 3.3, .color = white } },
+        .{ .shadow = .{ .bounds = .{ .x = 50, .y = 50, .w = 30, .h = 20 }, .color = white, .blur = 9, .spread = -3, .radius = .all(6) } },
+        .{ .shadow = .{ .bounds = .{ .x = 50.5, .y = 50.5, .w = 30, .h = 20 }, .color = white, .blur = 0, .spread = 2.5 } },
+        .{ .shadow = .{ .bounds = .{ .x = 50, .y = 50, .w = 30, .h = 20 }, .color = white, .blur = 9, .spread = 2, .radius = .all(6), .inset = .{ .x = -12, .y = 30 } } },
+        .{ .shadow = .{ .bounds = .{ .x = 50.5, .y = 50.5, .w = 30, .h = 20 }, .color = white, .blur = 0, .inset = .{ .x = 3, .y = 2 } } },
+        .{ .image = .{ .bounds = .{ .x = 50.4, .y = 60.6, .w = 17.3, .h = 9.2 }, .pixel_width = 2, .pixel_height = 2, .pixels = &img } },
+        .{ .path = .{ .segments = &tri, .paint = .{ .solid = white }, .stroke = .{ .width = 2 } } },
+        .{ .glyph = .{ .font = sans, .id = id, .size = 21.3, .x = 60.37, .y = 70.2, .color = white } },
+        .{ .glyph = .{ .font = sans, .id = id, .size = 21.3, .x = 60.37, .y = 70.2, .color = white, .synthetic = .{ .bold = true, .italic = true } } },
+    };
+    const ts = [_]?path.Transform{ null, about(.rotation(0.5), 64, 64), about(.scaling(1.3, 1.3), 64, 64), about(.scaling(1.2, 0.7), 60, 60), .translation(2.5, -3), about(.{ .a = 1, .c = 0.4, .d = 1 }, 64, 64) };
+    for (ts) |maybe| for (cmds) |cmd| {
+        var px: [128 * 128]u32 = @splat(black);
+        var b: Bitmap = .{ .pixels = &px, .width = 128, .height = 128, .stride = 128 };
+        var list: [3]DrawList.Command = undefined;
+        const drawn: []const DrawList.Command = if (maybe) |t| l: {
+            list = .{ .{ .push_group = .{ .bounds = transform.groupBounds(t, &.{cmd}, cache.fonts.items), .transform = t } }, cmd, .pop_group };
+            break :l &list;
+        } else &.{cmd};
+        try render(testing.allocator, drawn, &b, &r, &cache);
+        const region = damage.diff(&.{}, drawn, .{ .x0 = 0, .y0 = 0, .x1 = 128, .y1 = 128 }, cache.fonts.items);
+        for (0..128) |y| for (0..128) |x| {
+            if (px[y * 128 + x] == black) continue;
+            const ix: i32 = @intCast(x);
+            const iy: i32 = @intCast(y);
+            const inside = if (region) |reg| for (reg.slice()) |a| {
+                if (ix >= a.x0 and ix < a.x1 and iy >= a.y0 and iy < a.y1) break true;
+            } else false else false;
+            if (!inside) {
+                std.debug.print("{t} through {any} drew at ({d}, {d}) outside its damage\n", .{ cmd, maybe, x, y });
+                return error.TestUnexpectedResult;
+            }
+        };
+        // Something was drawn: the transform's place holds it.
+        var lit: usize = 0;
+        for (px) |p| lit += @intFromBool(p != black);
+        try testing.expect(lit > 0);
+    };
+}
+
+/// #954 test scene: a card scaled about its middle (a shadow, its fill,
+/// its edge, an inset shadow and a label), a label turned, a blurred
+/// shadow turned with its box, at `w` × `h`.
+fn transformScene(buf: []DrawList.Command, cache: *GlyphCache, font: u16) []DrawList.Command {
+    var n: usize = 0;
+    const add = struct {
+        fn f(b: []DrawList.Command, k: *usize, c: DrawList.Command) void {
+            b[k.*] = c;
+            k.* += 1;
+        }
+    }.f;
+    const label = struct {
+        fn f(b: []DrawList.Command, k: *usize, gc: *GlyphCache, fid: u16, s: []const u8, x0: f32, y: f32, color: Color) void {
+            const ft = &gc.fonts.items[fid];
+            var x = x0;
+            for (s) |ch| {
+                const g = ft.glyphIndex(ch);
+                add(b, k, .{ .glyph = .{ .font = fid, .id = g, .size = 15, .x = x, .y = y, .color = color } });
+                x += @as(f32, @floatFromInt(ft.hMetric(g).advance)) * 15 / @as(f32, @floatFromInt(ft.units_per_em));
+            }
+        }
+    }.f;
+    const card: DrawList.Rect = .{ .x = 12, .y = 12, .w = 80, .h = 44 };
+    const t_card = about(.scaling(1.04, 1.04), 52, 34);
+    add(buf, &n, .{ .push_group = .{ .bounds = .{ .x = 8, .y = 8, .w = 92, .h = 60 }, .transform = t_card } });
+    add(buf, &n, .{ .shadow = .{ .bounds = .{ .x = card.x, .y = card.y + 2, .w = card.w, .h = card.h }, .color = Color.hexa(0x00000060), .blur = 8, .radius = .all(6) } });
+    add(buf, &n, .{ .rect = .{ .bounds = card, .color = Color.hex(0xffffff), .radius = .all(6) } });
+    add(buf, &n, .{ .shadow = .{ .bounds = card, .color = Color.hexa(0x1e66f540), .blur = 6, .radius = .all(6), .inset = .{ .x = 0, .y = 3 } } });
+    add(buf, &n, .{ .border = .{ .bounds = card, .color = Color.hex(0x1e66f5), .width = 1.5, .radius = .all(6) } });
+    label(buf, &n, cache, font, "Card", 22, 40, Color.hex(0x4c4f69));
+    add(buf, &n, .pop_group);
+    const t_label = about(.rotation(-20.0 * std.math.pi / 180.0), 150, 34);
+    add(buf, &n, .{ .push_group = .{ .bounds = .{ .x = 100, .y = 0, .w = 100, .h = 70 }, .transform = t_label } });
+    add(buf, &n, .{ .shadow = .{ .bounds = .{ .x = 118, .y = 20, .w = 64, .h = 26 }, .color = Color.hexa(0x00000050), .blur = 6, .radius = .all(4) } });
+    add(buf, &n, .{ .rect = .{ .bounds = .{ .x = 118, .y = 20, .w = 64, .h = 26 }, .color = Color.hex(0x7287fd), .radius = .all(4) } });
+    label(buf, &n, cache, font, "Turned", 126, 38, Color.hex(0xffffff));
+    add(buf, &n, .pop_group);
+    return buf[0..n];
+}
+
+test "golden: #954 a card scaled, a label turned, inset and turned shadows" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const sans = try cache.addFont(try Font.parse(@import("../font/bundled.zig").sans));
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var px: [200 * 72]u32 = @splat(0xffeff1f5);
+    var b: Bitmap = .{ .pixels = &px, .width = 200, .height = 72, .stride = 200 };
+    var buf: [64]DrawList.Command = undefined;
+    try render(testing.allocator, transformScene(&buf, &cache, sans), &b, &r, &cache);
+    try golden.expectMatches(b, "software_transforms");
+}
+
+test "#954: groups drawn through transforms on threads are the same as on one" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const sans = try cache.addFont(try Font.parse(@import("../font/bundled.zig").sans));
+    var pool: std.Io.Threaded = .init(testing.allocator, .{});
+    defer pool.deinit();
+    var threads: Threads = .{ .count = 4, .io = pool.io() };
+    defer threads.deinit(testing.allocator);
+    var buf: [64]DrawList.Command = undefined;
+    const scene = transformScene(&buf, &cache, sans);
+    try expectThreadedSame(scene, 200, 300, .{ .x0 = 0, .y0 = 0, .x1 = 200, .y1 = 300 }, &cache, &threads);
+    // Without the turned blurred shadow (a filter: one thread), in bands.
+    var no_filter: [64]DrawList.Command = undefined;
+    var k: usize = 0;
+    for (scene, 0..) |c, i| {
+        if (c == .shadow and i > 6) continue;
+        no_filter[k] = c;
+        k += 1;
+    }
+    try expectThreadedSame(no_filter[0..k], 200, 300, .{ .x0 = 0, .y0 = 0, .x1 = 200, .y1 = 300 }, &cache, &threads);
+    try expectThreadedSame(no_filter[0..k], 200, 300, .{ .x0 = 10, .y0 = 15, .x1 = 190, .y1 = 60 }, &cache, &threads);
+}
+
+test "#954: out of memory drawing through a transform is an error, nothing leaked" {
+    const tri = [_]path.Segment{ .{ .move = .{ .x = 1, .y = 1 } }, .{ .line = .{ .x = 7, .y = 2 } }, .{ .line = .{ .x = 3, .y = 7 } }, .close };
+    const cmds = [_]DrawList.Command{
+        through(about(.rotation(0.3), 4, 4)),
+        .{ .push_clip = .{ .x = 1, .y = 1, .w = 6, .h = 6 } },
+        .{ .rect = .{ .bounds = .{ .x = 1, .y = 1, .w = 5, .h = 4 }, .color = white, .radius = .all(1) } },
+        .{ .border = .{ .bounds = .{ .x = 1, .y = 1, .w = 5, .h = 4 }, .color = white, .width = 1 } },
+        .{ .line = .{ .from = .{ .x = 1, .y = 1 }, .to = .{ .x = 6, .y = 6 }, .width = 1, .color = white } },
+        .{ .shadow = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = white, .blur = 2 } },
+        .{ .shadow = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = white, .blur = 2, .inset = .{ .x = 1, .y = 1 } } },
+        .{ .path = .{ .segments = &tri, .paint = .{ .solid = white } } },
+        .{ .glyph = .{ .font = 0, .id = 1, .size = 30, .x = 1, .y = 6, .color = white, .synthetic = .{ .bold = true } } },
+        .pop_clip,
+        .pop_group,
+    };
+    var t: TestFont = .{};
+    defer t.deinit();
+    // The cache's own allocations aren't this test's (a turned glyph is
+    // its outline, never cached).
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    _ = try cache.addFont(try Font.parse(try t.build(false)));
+    // A failing allocator loop, not `checkAllAllocationFailures`: lists
+    // grown in place or not (as the heap has room) count differently.
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const gpa = failing.allocator();
+        var r = try Rasterizer.init(testing.allocator, 1, 1);
+        defer r.deinit(testing.allocator);
+        var px: [W * W]u32 = @splat(black);
+        var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+        if (render(gpa, &cmds, &b, &r, &cache)) |_| {
+            try testing.expect(!failing.has_induced_failure); // swallowed
+            break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(i > 10);
 }

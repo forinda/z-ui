@@ -21,6 +21,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
+const subtree = @import("../render/transform.zig");
+const Transform2D = @import("../render/path.zig").Transform;
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
 /// frame loop draws itself.
@@ -983,6 +985,8 @@ pub const Frame = struct {
     /// #831: where input goes is cut to (`pushInputClip`, a scroll
     /// view's viewport), each cut to the ones before it in its layer.
     input_clips: std.ArrayList(InputClip) = .empty,
+    /// #954: the transforms pushed (`pushTransform`) and not yet popped.
+    transforms: std.ArrayList(OpenTransform) = .empty,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -1569,7 +1573,10 @@ pub const Frame = struct {
         if (f.input_clips.items.len <= from) return;
         const c = f.input_clips.pop().?;
         if (f.input) |in| for (in.next.items[@min(c.regions_from, in.next.items.len)..]) |*r| {
-            r.rect = cut(c.rect, r.rect);
+            // #954: one drawn through a transform is cut where it's drawn.
+            if (r.inverse != null) {
+                r.clip = cut(c.rect, r.clip orelse c.rect);
+            } else r.rect = cut(c.rect, r.rect);
         };
         for (f.semantics.nodes.items[@min(c.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
             if (n.layer == c.layer) n.shown = cut(c.rect, n.shown orelse n.bounds);
@@ -1578,6 +1585,191 @@ pub const Frame = struct {
 
     /// A `pushInputClip` not popped yet.
     pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// #954: from here until `popTransform`, what's drawn goes through
+    /// `t` (`zui.transform.matrixAt` makes one from a `Style.Transform` and a
+    /// widget's rect): drawn moved, scaled, turned or sheared, its layout
+    /// unchanged (a transform is paint only, as CSS's). The widgets built
+    /// between are hit where they're drawn (the pointer through `t`'s
+    /// inverse) and their nodes' bounds are the box they're drawn in.
+    /// Nest them as anything else; popups opened inside aren't turned.
+    pub fn pushTransform(f: *Frame, t: Transform2D) error{OutOfMemory}!void {
+        try f.transforms.append(f.arena, .{
+            .t = t,
+            .at = f.list.commands.items.len,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .nodes_from = f.semantics.nodes.items.len,
+            .layer = f.currentLayer(),
+        });
+        errdefer _ = f.transforms.pop();
+        // What's drawn inside is in its own space: nothing culled by the
+        // window's clips there.
+        try f.clips.append(f.arena, everywhere);
+        errdefer _ = f.clips.pop();
+        try f.draw(.{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, .transform = t } });
+    }
+
+    const everywhere: DrawList.Rect = .{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
+
+    /// Ends what `pushTransform` began: its group's bounds set to all it
+    /// draws through it, the regions and nodes built since placed where
+    /// they're drawn. Through a transform that can't be drawn through
+    /// (`transform.usable`: not finite, flat, stretching past
+    /// `max_stretch`), nothing inside draws, takes the pointer or has a
+    /// box; its widgets are still Tab stops.
+    pub fn popTransform(f: *Frame) error{OutOfMemory}!void {
+        const o = f.transforms.pop() orelse return;
+        _ = f.clips.pop();
+        try f.draw(.pop_group);
+        const ok = subtree.usable(o.t);
+        const cmds = f.list.commands.items;
+        if (o.layer == f.currentLayer() and o.at < cmds.len and cmds[o.at] == .push_group) {
+            const fonts = if (f.glyphs) |g| g.fonts.items else &.{};
+            cmds[o.at].push_group.bounds = subtree.groupBounds(o.t, cmds[o.at + 1 .. cmds.len - 1], fonts);
+        }
+        const inv = if (ok) o.t.inverse() else null;
+        if (f.input) |in| for (in.next.items[@min(o.regions_from, in.next.items.len)..]) |*r| {
+            if (inv) |i| {
+                r.inverse = if (r.inverse) |e| i.then(e) else i;
+                if (r.clip) |c| r.clip = subtree.rectThrough(o.t, c);
+            } else {
+                r.rect.w = 0;
+                r.rect.h = 0;
+                r.inverse = null;
+                r.clip = null;
+            }
+        };
+        for (f.semantics.nodes.items[@min(o.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
+            if (n.layer != o.layer) continue;
+            if (!ok) {
+                n.bounds.w = 0;
+                n.bounds.h = 0;
+                if (n.shown) |*sh| sh.* = n.bounds;
+                continue;
+            }
+            n.bounds = subtree.rectThrough(o.t, n.bounds);
+            if (n.shown) |sh| n.shown = subtree.rectThrough(o.t, sh);
+        }
+    }
+
+    /// A `pushTransform` not popped yet: where its group starts, and the
+    /// regions and nodes since.
+    pub const OpenTransform = struct { t: Transform2D, at: usize, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// #954 test helper: a frame with a button at `r` built through `t`
+    /// (its rect drawn too, a node described), after `events`.
+    fn transformedButton(ui: *Ui, r: DrawList.Rect, t: Transform2D, events: []const event.Event) !struct { clicked: bool, group: DrawList.Rect, node: DrawList.Rect } {
+        for (events) |e| ui.addEvent(e);
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(t);
+        const w = f.id(@src(), 0);
+        const got = try f.interact(w, r, .{ .click = true, .focus = true });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = .hex(0xffffff) } });
+        try f.describe(.{ .id = w, .role = .button, .label = "OK", .bounds = r });
+        try f.popTransform();
+        try f.end();
+        var group: ?DrawList.Rect = null;
+        for (f.list.commands.items) |c| if (c == .push_group) {
+            group = c.push_group.bounds;
+        };
+        return .{ .clicked = got.clicked, .group = group.?, .node = f.semantics.nodes.items[0].bounds };
+    }
+
+    fn clickAt954(x: f32, y: f32) [3]event.Event {
+        return .{ .{ .pointer_motion = .{ .x = x, .y = y } }, .{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } }, .{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } } };
+    }
+
+    fn expectRect954(want: DrawList.Rect, got: DrawList.Rect, tol: f32) !void {
+        try std.testing.expectApproxEqAbs(want.x, got.x, tol);
+        try std.testing.expectApproxEqAbs(want.y, got.y, tol);
+        try std.testing.expectApproxEqAbs(want.w, got.w, tol);
+        try std.testing.expectApproxEqAbs(want.h, got.h, tol);
+    }
+
+    test "#954: a button built scaled about its middle is hit where it's drawn; its group and its node hold the drawn box" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        const grown = subtree.matrixAt(.{ .scale = .{ 1.5, 1.5 } }, r, 1); // 40..100 × 15..45
+        _ = try transformedButton(&ui, r, grown, &.{});
+        var got = try transformedButton(&ui, r, grown, &clickAt954(42, 17));
+        try std.testing.expect(got.clicked);
+        try expectRect954(.{ .x = 40, .y = 15, .w = 60, .h = 30 }, got.node, 0.01);
+        try std.testing.expect(got.group.x <= 40 and got.group.y <= 15 and got.group.x + got.group.w >= 100 and got.group.y + got.group.h >= 45);
+        try std.testing.expect(got.group.x >= 38 and got.group.x + got.group.w <= 102);
+        // Shrunk to half (60..80 × 25..35): its laid-out corner misses.
+        const shrunk = subtree.matrixAt(.{ .scale = .{ 0.5, 0.5 } }, r, 1);
+        _ = try transformedButton(&ui, r, shrunk, &.{});
+        got = try transformedButton(&ui, r, shrunk, &clickAt954(52, 22));
+        try std.testing.expect(!got.clicked);
+        got = try transformedButton(&ui, r, shrunk, &clickAt954(62, 27));
+        try std.testing.expect(got.clicked);
+        // Turned a quarter about its middle: 20 wide, 40 tall.
+        got = try transformedButton(&ui, r, subtree.matrixAt(.{ .rotate = 90 }, r, 1), &.{});
+        try expectRect954(.{ .x = 60, .y = 10, .w = 20, .h = 40 }, got.node, 0.01);
+        got = try transformedButton(&ui, r, subtree.matrixAt(.{ .rotate = 90 }, r, 1), &clickAt954(70, 12));
+        try std.testing.expect(got.clicked);
+    }
+
+    test "#954: built through a transform that can't be drawn through: no pointer, no box, nothing drawn; still a Tab stop" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        for ([_]Transform2D{ .{ .a = std.math.nan(f32) }, .scaling(0, 0), .scaling(1e30, 1e30), .{ .e = std.math.inf(f32) } }) |t| {
+            _ = try transformedButton(&ui, r, t, &.{});
+            const got = try transformedButton(&ui, r, t, &clickAt954(70, 30));
+            try std.testing.expect(!got.clicked);
+            try std.testing.expectEqual(0, got.node.w * got.node.h);
+            try std.testing.expectEqual(0, got.group.w * got.group.h);
+            try std.testing.expect(ui.input.next.items[0].sense.focus and ui.input.next.items[0].tab_stop);
+        }
+    }
+
+    test "#954: an input clip around a transform cuts where it's drawn; one inside cuts where it's laid out" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        const S = struct {
+            fn frame(u: *Ui, rr: DrawList.Rect, inside: bool, events: []const event.Event) !bool {
+                for (events) |e| u.addEvent(e);
+                var f = try u.begin(200, 100, 1);
+                if (!inside) try f.pushInputClip(.{ .x = 0, .y = 0, .w = 45, .h = 100 });
+                try f.pushTransform(subtree.matrixAt(.{ .scale = .{ 1.5, 1.5 } }, rr, 1)); // 40..100
+                if (inside) try f.pushInputClip(.{ .x = 50, .y = 20, .w = 5, .h = 20 });
+                const got = try f.interact(f.id(@src(), 0), rr, .{ .click = true });
+                if (inside) f.popInputClip();
+                try f.popTransform();
+                if (!inside) f.popInputClip();
+                try f.end();
+                return got.clicked;
+            }
+        };
+        for ([_]bool{ false, true }) |inside| {
+            _ = try S.frame(&ui, r, inside, &.{});
+            try std.testing.expect(try S.frame(&ui, r, inside, &clickAt954(42, 30)));
+            _ = try S.frame(&ui, r, inside, &.{});
+            try std.testing.expect(!try S.frame(&ui, r, inside, &clickAt954(70, 30)));
+        }
+    }
+
+    test "#954: out of memory pushing and popping transforms leaks nothing" {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn f(gpa: std.mem.Allocator) !void {
+                var ui = Ui.init(gpa);
+                defer ui.deinit();
+                var fr = try ui.begin(200, 100, 1);
+                const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+                try fr.pushTransform(subtree.matrixAt(.{ .rotate = 30 }, r, 1));
+                try fr.pushTransform(subtree.matrixAt(.{ .scale = .{ 2, 2 } }, r, 1));
+                _ = try fr.interact(fr.id(@src(), 0), r, .{ .click = true });
+                try fr.draw(.{ .rect = .{ .bounds = r, .color = .hex(0xffffff) } });
+                try fr.describe(.{ .role = .label, .label = "x", .bounds = r });
+                try fr.popTransform();
+                try fr.popTransform();
+                try fr.end();
+            }
+        }.f, .{});
+    }
 
     /// The `Node.layer` a node described now is given.
     fn currentLayer(f: *const Frame) u32 {

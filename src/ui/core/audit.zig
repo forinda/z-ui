@@ -520,3 +520,26 @@ test "#684: fromUi audits the last frame ui.run built, the window's pixels for c
     try testing.expectEqual(1, count(fs, .contrast));
     try testing.expectEqual(1, count(fs, .target_size));
 }
+
+test "#954: target size reads the box as drawn: 22 px scaled 1.2 passes, 26 px scaled 0.8 is found" {
+    const matrixAt = @import("../render/transform.zig").matrixAt;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            const a: Rect = .{ .x = 20, .y = 20, .w = 60, .h = 22 };
+            try f.pushTransform(matrixAt(.{ .scale = .{ 1.2, 1.2 } }, a, 1));
+            _ = try widgets.button(f, @src(), a, "Grown", .{});
+            try f.popTransform();
+            const b: Rect = .{ .x = 150, .y = 20, .w = 60, .h = 26 };
+            try f.pushTransform(matrixAt(.{ .scale = .{ 0.8, 0.8 } }, b, 1));
+            _ = try widgets.button(f, @src(), b, "Shrunk", .{});
+            try f.popTransform();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .target_size));
+    for (fs.items) |x| if (x.rule == .target_size) try testing.expectEqualStrings("Shrunk", x.node.?.label);
+}

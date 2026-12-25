@@ -30,6 +30,7 @@ const std = @import("std");
 const Ui = @import("Ui.zig");
 const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
+const Transform = @import("../render/path.zig").Transform;
 const Event = @import("../platform/event.zig").Event;
 const Mods = @import("../platform/key.zig").Mods;
 const Key = @import("../platform/key.zig").Key;
@@ -69,6 +70,21 @@ pub const Region = struct {
     /// Tab may land on it. In a focus group only one member is (a
     /// roving tabindex): the others are reached with the arrow keys.
     tab_stop: bool = true,
+    /// #954: built inside `Frame.pushTransform`: `rect` is where it was
+    /// laid out, and this takes the window's pixels there (the
+    /// transforms' inverse), so it's hit where it's drawn.
+    inverse: ?Transform = null,
+    /// #954: an input clip (`Frame.pushInputClip`) around the
+    /// transforms, in the window's pixels.
+    clip: ?Rect = null,
+
+    /// Whether the pointer at `p` (the window's pixels) is on it.
+    pub fn hits(r: Region, p: Event.Point) bool {
+        if (r.clip) |c| if (!contains(c, p)) return false;
+        const t = r.inverse orelse return contains(r.rect, p);
+        const q = t.apply(.{ .x = p.x, .y = p.y });
+        return contains(r.rect, .{ .x = q.x, .y = q.y });
+    }
 };
 
 /// How one widget is being interacted with this frame.
@@ -355,7 +371,7 @@ pub const Input = struct {
         while (i > 0) {
             i -= 1;
             const r = in.regions.items[i];
-            if (!contains(r.rect, q)) continue;
+            if (!r.hits(q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
             } else !std.meta.eql(r.sense, Sense{ .context = true });
@@ -813,4 +829,57 @@ test "a trap keeps focus among the regions above it: Tab cycles there, and focus
     try testing.expectEqual(testId(21), in.focused); // wrapped, never beneath
     _ = try step(&in, arena.allocator(), &with_dialog, &.{shift_tab}, null);
     try testing.expectEqual(testId(22), in.focused);
+}
+
+test "#954: a region drawn through a transform is hit where it's drawn: the pointer through its inverse, then its clip" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    // Laid out at 50..60 × 50..60, drawn twice as big about its middle:
+    // 45..65 × 45..65.
+    const drawn = Transform.translation(-55, -55).then(.scaling(2, 2)).then(.translation(55, 55));
+    var scaled = button;
+    scaled.inverse = drawn.inverse().?;
+    const regions = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 47, .y = 63 });
+    try testing.expect(in.interaction(button.id).hovered);
+    // Shrunk to half instead (52.5..57.5): its laid-out corner misses.
+    scaled.inverse = Transform.translation(-55, -55).then(.scaling(0.5, 0.5)).then(.translation(55, 55)).inverse().?;
+    const half = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &half, &.{}, null);
+    _ = try step(&in, arena.allocator(), &half, &.{}, .{ .x = 51, .y = 51 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    try testing.expect(in.interaction(outer.id).hovered);
+    // Turned a quarter about (50, 50): 50..60 × 50..60 goes to 40..50 × 50..60.
+    scaled.inverse = Transform.translation(-50, -50).then(.rotation(std.math.pi / 2.0)).then(.translation(50, 50)).inverse().?;
+    const turned = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &turned, &.{}, null);
+    _ = try step(&in, arena.allocator(), &turned, &.{}, .{ .x = 45, .y = 55 });
+    try testing.expect(in.interaction(button.id).hovered);
+    _ = try step(&in, arena.allocator(), &turned, &.{}, .{ .x = 55, .y = 55 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    // An input clip around it, in the window's pixels: cut there.
+    scaled.clip = .{ .x = 40, .y = 50, .w = 5, .h = 10 };
+    const cut = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &cut, &.{}, null);
+    _ = try step(&in, arena.allocator(), &cut, &.{}, .{ .x = 47, .y = 55 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    _ = try step(&in, arena.allocator(), &cut, &.{}, .{ .x = 42, .y = 55 });
+    try testing.expect(in.interaction(button.id).hovered);
+}
+
+test "#954: two presses in a frame, one on a region drawn scaled: each where it was drawn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var scaled = button;
+    scaled.inverse = Transform.translation(-55, -55).then(.scaling(2, 2)).then(.translation(55, 55)).inverse().?;
+    const regions = [_]Region{ outer, inner, scaled };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    const got = try step(&in, arena.allocator(), &regions, &.{ press(46, 46), release(46, 46), press(15, 15), release(15, 15) }, .{ .x = 15, .y = 15 });
+    try testing.expectEqual(button.id, got[0]);
+    try testing.expectEqual(inner.id, got[2]);
 }

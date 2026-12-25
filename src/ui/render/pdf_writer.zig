@@ -54,6 +54,7 @@ const Font = @import("../font/Font.zig");
 const Command = DrawList.Command;
 const Rect = DrawList.Rect;
 const Transform = path.Transform;
+const subtree = @import("transform.zig");
 
 /// A page to write: what it draws and its size in pixels (the list's).
 pub const Page = struct {
@@ -308,6 +309,8 @@ const Group = struct {
     opacity: u8,
     blend: DrawList.Blend,
     mask: DrawList.Mask,
+    /// #954: what's inside drawn through it (`cm` before the form).
+    transform: ?Transform = null,
     /// The mask's form, once its commands ended.
     mask_form: ?u32 = null,
     /// What the group draws (the mask's commands until `end_mask`).
@@ -447,32 +450,25 @@ const Doc = struct {
                 }
             },
             .push_group => |g| {
+                // #954: through a transform that can't be drawn through,
+                // nothing of it.
+                if (g.transform) |t| if (!subtree.usable(t)) return matchingPop(cmds, i);
                 // A stroke clipping (its coverage, which PDF's `W` can't
                 // say) drawn as an image too.
                 const stroked = if (g.clip) |c| c.stroke != null else false;
                 if (g.filter.len > 0 or stroked) {
-                    // Its matching pop_group, else the list's end.
-                    var depth: usize = 0;
-                    var j = i;
-                    while (j < cmds.len) : (j += 1) switch (cmds[j]) {
-                        .push_group => depth += 1,
-                        .pop_group => {
-                            depth -= 1;
-                            if (depth == 0) break;
-                        },
-                        else => {},
-                    };
-                    const end = @min(j, cmds.len - 1);
+                    const end = matchingPop(cmds, i);
                     try d.raster(cmds[i .. end + 1], g.bounds);
                     return end;
                 }
-                try d.groups.append(d.a, .{ .bounds = g.bounds, .clip = g.clip, .opacity = g.opacity, .blend = g.blend, .mask = g.mask });
+                try d.groups.append(d.a, .{ .bounds = g.bounds, .clip = g.clip, .opacity = g.opacity, .blend = g.blend, .mask = g.mask, .transform = g.transform });
             },
             .end_mask => if (d.groups.items.len > 0) {
                 const g = &d.groups.items[d.groups.items.len - 1];
                 if (g.mask != .none and g.mask_form == null) {
                     while (g.clips > 0) : (g.clips -= 1) try g.buf.appendSlice(d.a, "Q\n");
-                    g.mask_form = try d.form(g.bounds, g.buf.items, true);
+                    const inv = if (g.transform) |t| t.inverse() else null;
+                    g.mask_form = try d.form(if (inv) |t| subtree.rectThrough(t, g.bounds) else g.bounds, g.buf.items, true);
                     g.buf = .empty;
                 }
             },
@@ -481,10 +477,28 @@ const Doc = struct {
         return i;
     }
 
+    /// The pop_group matching the push_group at `i`, else the list's end.
+    fn matchingPop(cmds: []const Command, i: usize) usize {
+        var depth: usize = 0;
+        var j = i;
+        while (j < cmds.len) : (j += 1) switch (cmds[j]) {
+            .push_group => depth += 1,
+            .pop_group => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            else => {},
+        };
+        return @min(j, cmds.len - 1);
+    }
+
     fn popGroup(d: *Doc) Error!void {
         var g = d.groups.pop().?;
         while (g.clips > 0) : (g.clips -= 1) try g.buf.appendSlice(d.a, "Q\n");
-        const f = try d.form(g.bounds, g.buf.items, false);
+        // Through a transform its form is in its own space: the bounds
+        // (the enclosing space's) taken back through it.
+        const inv = if (g.transform) |t| t.inverse() else null;
+        const f = try d.form(if (inv) |t| subtree.rectThrough(t, g.bounds) else g.bounds, g.buf.items, false);
         var gs: std.ArrayList(u8) = .empty;
         try gs.print(d.a, "<< /Type /ExtGState /ca {f} /CA {f} /BM /{s}", .{ num(@as(f32, @floatFromInt(g.opacity)) / 255), num(@as(f32, @floatFromInt(g.opacity)) / 255), blendName(g.blend) });
         // A mask that never ended masks nothing.
@@ -498,6 +512,7 @@ const Doc = struct {
             if (c.segments.len == 0) try d.emit("0 0 0 0 re ", .{}) else try d.segments(c.segments, c.transform);
             try d.emit("{s} n ", .{if (c.rule == .even_odd) "W*" else "W"});
         }
+        if (g.transform) |t| if (inv != null) try d.emit("{f} {f} {f} {f} {f} {f} cm ", .{ num(t.a), num(t.b), num(t.c), num(t.d), num(t.e), num(t.f) });
         try d.emit("/R{d} gs /R{d} Do Q\n", .{ state, f });
     }
 
@@ -2059,4 +2074,52 @@ test "#813 security: a link's folder named through a symlink is judged by the fo
     var buf: [256]u8 = undefined;
     const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/sl", .{tmp.sub_path});
     try testing.expectEqual(0o1002, folderOwner(at).?.mode & 0o1002);
+}
+
+test "#954: a turned group's text stays text: written through `cm`, read back, drawn where the renderer draws it" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const sans = try glyphs.addFont(try Font.parse(bundled.sans));
+    var buf: [64]Command = undefined;
+    var cmds: std.ArrayList(Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    const turn = Transform.translation(-100, -50).then(.rotation(-15.0 * std.math.pi / 180.0)).then(.translation(100, 50));
+    try cmds.append(testing.allocator, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 }, .color = .hex(0xffffff) } });
+    try cmds.append(testing.allocator, .{ .push_group = .{ .bounds = .{ .x = 20, .y = 10, .w = 160, .h = 80 }, .transform = turn } });
+    try cmds.append(testing.allocator, .{ .rect = .{ .bounds = .{ .x = 50, .y = 30, .w = 100, .h = 40 }, .color = .hex(0x88aaee), .radius = .all(4) } });
+    try cmds.appendSlice(testing.allocator, glyphRun(&buf, &glyphs, sans, "Turned", 70, 56, 18, .{}));
+    try cmds.append(testing.allocator, .pop_group);
+    const want = try rendered(cmds.items, 200, 100, &glyphs);
+    defer testing.allocator.free(want);
+    var text: []u8 = &.{};
+    defer testing.allocator.free(text);
+    const got = try roundTrip(cmds.items, 200, 100, &glyphs, &text);
+    defer testing.allocator.free(got);
+    // Read back as text (its lines split where the turned baseline
+    // crosses the reader's rows).
+    for ("Turned") |letter| try testing.expect(std.mem.indexOfScalar(u8, text, letter) != null);
+    try testing.expect(differing(want, got, 96) < 120);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(testing.allocator, &out.writer, &.{.{ .commands = cmds.items, .width = 200, .height = 100 }}, &glyphs, .{});
+    // Text and shapes as they are, through the turn: no image of them.
+    try testing.expect(std.mem.indexOf(u8, out.written(), "/Subtype /Image") == null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "/FontFile2") != null);
+}
+
+test "#954: a group through a transform that can't be drawn through writes nothing of it; the page still opens" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    for ([_]Transform{ .{ .a = std.math.nan(f32) }, .scaling(0, 0), .scaling(1e30, 1e30) }) |t| {
+        const cmds = [_]Command{
+            .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = t } },
+            .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = .hex(0x000000) } },
+            .pop_group,
+            .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .color = .hex(0x000000) } },
+        };
+        const got = try roundTrip(&cmds, 100, 100, &glyphs, null);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(0xffffffff, got[50 * 100 + 50]);
+        try testing.expect(got[5 * 100 + 5] != 0xffffffff);
+    }
 }
