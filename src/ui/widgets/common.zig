@@ -529,7 +529,7 @@ test "#960: a modifier pressed alone keeps the ring hidden; the app moving the f
     const one = s.bounds(.button, "One");
     s.clickOn(one);
     try s.frame();
-    for ([_]Key{ .shift_left, .control_right, .alt_left, .super_left }) |k| {
+    for ([_]Key{ .shift_left, .control_right, .alt_left, .super_left, .alt_gr }) |k| {
         t_ui.key(&s.t.ui, k);
         try s.frame();
         try std.testing.expect(!t_ui.ringed(&s.f, null));

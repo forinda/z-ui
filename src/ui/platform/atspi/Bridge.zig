@@ -479,6 +479,7 @@ fn listening(b: *const Bridge) bool {
 /// someone hears them.
 fn waiting(b: *const Bridge) bool {
     if (!b.listening()) return false;
+    if (b.order_stale and b.order_len > 0) return true; // the children read again
     if (b.tracker.pending) return true;
     for (b.others[0..b.others_len]) |t| if (t.pending) return true;
     return false;
@@ -4879,12 +4880,12 @@ test "review of #926 events: a window's removal dropped (the bus not reading) ha
     }
     try testing.expect(!h.bridge.conn.wantsWrite());
     try testing.expect(std.mem.find(u8, got.items, "remove") == null);
-    // The next turn: the application's children are read again (libatspi
-    // drops them at an add at -1), not left one too many.
-    try h.expectFrame(view,
-        \\root Object.ChildrenChanged add -1 @window
-        \\
-    );
+    // The next polls, no frame: the application's children are read
+    // again (libatspi drops them at an add at -1), not left one too many.
+    while (try h.bridge.poll(view)) {}
+    const again = try h.signals();
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings("root Object.ChildrenChanged add -1 @window\n", again);
     try h.expectFrame(view, "");
 }
 

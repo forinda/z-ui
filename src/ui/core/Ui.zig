@@ -2062,10 +2062,12 @@ pub const Frame = struct {
             .height = f.height,
             .client = f.client,
             .inert = try f.beginInert(),
+            .events = f.events,
+            .dialogs = f.dialogs,
+            .focus_group = f.focus_group,
             .nodes_from = f.semantics.nodes.items.len,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
             .layers_from = f.layers.items.len,
-            .dialogs_from = f.dialogs.items.len,
             .popups_from = f.popups.items.len,
             .open_from = f.semantics.open.items.len,
             .scopes_from = f.scopes.items.len,
@@ -2082,6 +2084,12 @@ pub const Frame = struct {
         f.clips = .empty;
         f.input_clips = .empty;
         f.open_layers = .empty;
+        // The window's input isn't the page's (a toast's Escape), nor its
+        // dialogs (an inner one's end ending theirs) or focus group.
+        f.events = &.{};
+        f.targets = &.{};
+        f.dialogs = .empty;
+        f.focus_group = null;
         f.scale = 1;
         f.zoom = 1;
         f.width = width;
@@ -2119,10 +2127,12 @@ pub const Frame = struct {
             height: f32,
             client: DrawList.Rect,
             inert: Inert,
+            events: []const Event,
+            dialogs: std.ArrayList(*anyopaque),
+            focus_group: ?focus_group.Open,
             nodes_from: usize,
             regions_from: usize,
             layers_from: usize,
-            dialogs_from: usize,
             popups_from: usize,
             open_from: usize,
             scopes_from: usize,
@@ -2169,8 +2179,10 @@ pub const Frame = struct {
             f.height = o.height;
             f.client = o.client;
             f.endInert(o.inert);
+            f.events = o.events;
+            f.dialogs = o.dialogs;
+            f.focus_group = o.focus_group;
             cutTo(&f.layers, o.layers_from);
-            cutTo(&f.dialogs, o.dialogs_from);
             cutTo(&f.popups, o.popups_from);
             cutTo(&f.semantics.open, o.open_from);
             cutTo(&f.scopes, o.scopes_from);
@@ -8224,6 +8236,62 @@ test "#812 review: a page given up (`cancel`, an errdefer) leaves the frame as i
     _ = try widgets.button(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, "Window", .{});
     try testing.expectEqual(0, f.semantics.nodes.items[0].depth);
     try f.end(); // its asserts: nothing left open
+}
+
+test "review of #961: a page hears none of the window's events, has a dialog stack and focus group of its own; the window's untouched, cancelled too" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Page = struct {
+        fn draw(f: *Frame, toasts: *widgets.Toasts, cancel: bool) !void {
+            var page = try f.beginPage(400, 300);
+            errdefer page.cancel();
+            try testing.expectEqual(0, f.events.len); // the window's Escape isn't the page's
+            try testing.expectEqual(null, f.focus_group);
+            var open = true;
+            if (try widgets.beginDialog(f, @src(), &open, 120, 80, .{ .title = "Page" })) |d| {
+                _ = try widgets.button(f, @src(), d.rect, "OK", .{});
+                try d.end();
+            }
+            _ = try widgets.toasts(f, @src(), toasts);
+            try f.beginFocusGroup(f.id(@src(), 0), .{});
+            if (cancel) {
+                page.cancel();
+                return;
+            }
+            f.endFocusGroup();
+            _ = try page.end();
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var toasts: widgets.Toasts = .{};
+        _ = toasts.show("Saved", .{});
+        t_ui.key(&t.ui, .escape);
+        var f = try t.frame(300, 200, 1);
+        const events = f.events;
+        try testing.expect(events.len > 0);
+        // A window dialog opening this frame, a page drawn inside it.
+        var open = true;
+        const d = (try widgets.beginDialog(&f, @src(), &open, 200, 150, .{ .title = "Window", .key = @intFromBool(cancel) })).?;
+        _ = try widgets.button(&f, @src(), d.rect, "Print", .{});
+        const group = f.id(@src(), 0);
+        try f.beginFocusGroup(group, .{});
+        try Page.draw(&f, &toasts, cancel);
+        try testing.expectEqual(1, toasts.len); // its toasts kept: no Escape heard
+        try testing.expectEqual(events.ptr, f.events.ptr);
+        try testing.expectEqual(group, f.focus_group.?.id);
+        f.endFocusGroup();
+        try testing.expectEqual(1, f.dialogs.items.len);
+        try d.end();
+        // The window dialog's first control focused as it opened.
+        const print = for (f.semantics.nodes.items) |n| {
+            if (std.mem.eql(u8, n.label, "Print")) break n.id;
+        } else return error.NoNode;
+        try testing.expectEqual(print, f.input.?.focused);
+        try f.end();
+    }
 }
 
 test "#812 review: no pages to print are refused before anything is written; a bus that can't pass files before the PDF is made" {

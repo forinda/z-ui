@@ -177,6 +177,12 @@ pub const Outputs = struct {
         o.watching = true;
         o.xdg_manager = xdg_manager;
         o.xdg_version = version;
+        // Outputs already listed (bound for layer or lock surfaces) show
+        // at once: no event may come to say so.
+        for (o.slice()) |out| if (out.listed) {
+            o.changed();
+            break;
+        };
         for (o.slice()) |*out| if (out.id != 0) try o.getXdg(out, c);
         try o.bindAll(c, registry);
     }
@@ -240,7 +246,7 @@ pub const Outputs = struct {
                     },
                     // Below v3 (v3 has wl_output's): its own state alone,
                     // not wl_output's still pending.
-                    op.xdg_done => {
+                    op.xdg_done => if (o.xdg_version < 3) {
                         out.current.xdg = x.*;
                         p.xdg = x.*;
                         if (out.listed) o.changed();
@@ -344,4 +350,49 @@ test "#924: an output listed by its xdg logical size, a scale in 1/120 steps; el
     try std.testing.expectEqual(2, l.scale);
     o.current.transform = 6; // flipped 180°: not turned
     try std.testing.expectEqual(1280, o.listing().width);
+}
+
+test "review of #924: watching outputs already listed (bound for layer shell, done) counts a change, once" {
+    var o: Outputs = .{ .bound = true };
+    o.items[0] = .{ .global = 1, .version = 4, .id = 5, .listed = true };
+    o.len = 1;
+    // Without xdg-output nothing is asked, so no event would come.
+    var c: Connection = undefined; // nothing is sent: every output bound, no xdg manager
+    try o.watch(&c, 2, 0, 0);
+    try std.testing.expectEqual(1, o.changes);
+    try o.watch(&c, 2, 0, 0);
+    try std.testing.expectEqual(1, o.changes);
+    // None listed yet: their first done counts it.
+    var none: Outputs = .{ .bound = true };
+    none.items[0] = .{ .global = 1, .version = 4, .id = 5 };
+    none.len = 1;
+    try none.watch(&c, 2, 0, 0);
+    try std.testing.expectEqual(0, none.changes);
+}
+
+test "review of #924: xdg_output.done from v3 is ignored: wl_output.done applies its state, never half of it" {
+    var o: Outputs = .{ .bound = true, .watching = true, .xdg_manager = 9, .xdg_version = 3 };
+    o.items[0] = .{ .global = 1, .version = 4, .id = 5, .xdg = 6, .listed = true };
+    o.len = 1;
+    const out = &o.items[0];
+    out.current.mode_width = 1920;
+    out.current.xdg.width = 1920;
+    out.pending = out.current;
+    out.pending.mode_width = 2560;
+    out.xdg_pending.width = 1280;
+    out.xdg_pending.height = 720;
+    var r: wire.Reader = .init(&.{});
+    try std.testing.expect(try o.handle(6, op.xdg_done, &r));
+    try std.testing.expectEqual(1920, out.current.xdg.width);
+    try std.testing.expectEqual(0, o.changes);
+    try std.testing.expect(try o.handle(5, op.done, &r));
+    try std.testing.expectEqual(1280, out.current.xdg.width);
+    try std.testing.expectEqual(2560, out.current.mode_width);
+    try std.testing.expectEqual(2, out.listing().scale);
+    try std.testing.expectEqual(1, o.changes);
+    // Below v3 its own done applies it.
+    o.xdg_version = 2;
+    out.xdg_pending.width = 640;
+    try std.testing.expect(try o.handle(6, op.xdg_done, &r));
+    try std.testing.expectEqual(640, out.current.xdg.width);
 }

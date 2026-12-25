@@ -225,6 +225,7 @@ pub fn writePrepare(w: *wire.Writer, parent_window: []const u8, options: Options
         try option(w, "accept_label", "s");
         try w.string(options.accept_label);
     }
+    try pdfOnly(w);
     try w.endArray(opts);
 }
 
@@ -251,7 +252,17 @@ pub fn writePrint(w: *wire.Writer, parent_window: []const u8, title: []const u8,
         try option(w, "token", "u");
         try w.uint32(t);
     }
+    try pdfOnly(w);
     try w.endArray(opts);
+}
+
+/// `supported_output_file_formats` (v3; older portals ignore it): a
+/// file printed to is the PDF we send, never PostScript or SVG.
+fn pdfOnly(w: *wire.Writer) wire.Writer.Error!void {
+    try option(w, "supported_output_file_formats", "as");
+    const formats = try w.beginArray('s');
+    try w.string("pdf");
+    try w.endArray(formats);
 }
 
 /// What a `PreparePrint` `Response`'s results (`a{sv}`) say, strings
@@ -625,15 +636,18 @@ test "#812: PreparePrint's body: parent, title, the last answer's settings and p
     var o = try r.array();
     var got_modal: ?bool = null;
     var label: []const u8 = "";
+    var formats = false;
     while (o.peek() != null) {
         var oe = try o.structure();
         const k = try oe.string();
         var ov = try oe.variant();
         if (std.mem.eql(u8, k, "modal")) got_modal = try ov.boolean();
         if (std.mem.eql(u8, k, "accept_label")) label = try ov.string();
+        if (std.mem.eql(u8, k, "supported_output_file_formats")) formats = try onlyPdf(&ov);
     }
     try testing.expectEqual(false, got_modal.?);
     try testing.expectEqualStrings("_Print", label);
+    try testing.expect(formats); // print to file: PDF, what we send
     // No last answer: empty settings and page setup.
     buf.clearRetainingCapacity();
     w = .init(testing.allocator, &buf);
@@ -674,6 +688,7 @@ test "#812: Print's body: parent, title, the fd, modal and the token when there 
         var v = try e.variant();
         if (std.mem.eql(u8, k, "token")) token = try v.uint32();
         if (std.mem.eql(u8, k, "modal")) modal = try v.boolean();
+        if (std.mem.eql(u8, k, "supported_output_file_formats")) try testing.expect(try onlyPdf(&v));
     }
     try testing.expectEqual(42, token.?);
     try testing.expectEqual(true, modal.?);
@@ -687,7 +702,22 @@ test "#812: Print's body: parent, title, the fd, modal and the token when there 
     o = try r.array();
     var e = try o.structure();
     try testing.expectEqualStrings("modal", try e.string());
+    var mv = try e.variant();
+    _ = try mv.boolean();
+    // Without a token too: the dialog it shows prints to PDF files only.
+    e = try o.structure();
+    try testing.expectEqualStrings("supported_output_file_formats", try e.string());
+    var fv = try e.variant();
+    try testing.expect(try onlyPdf(&fv));
     try testing.expect(o.peek() == null);
+}
+
+/// Whether `v` is the `as` ["pdf"].
+fn onlyPdf(v: *wire.Reader) !bool {
+    if (!std.mem.eql(u8, v.sig, "as")) return false;
+    var a = try v.array();
+    if (!std.mem.eql(u8, try a.string(), "pdf")) return false;
+    return a.peek() == null;
 }
 
 test "#812: a Prepared's copy is its own" {

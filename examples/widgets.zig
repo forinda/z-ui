@@ -506,7 +506,14 @@ fn printAndExport(app: *App, f: *zui.Ui.Frame) !void {
     };
     for (f.chosen) |c| if (c.id == app.export_dialog) {
         app.export_dialog = null;
-        if (c.result != .chosen) continue;
+        switch (c.result) {
+            .chosen => {},
+            .cancelled => continue,
+            .failed => {
+                _ = app.toasts.show("Couldn't save the PDF", .{});
+                continue;
+            },
+        }
         const at = c.paths[0];
         f.savePdf(at, try codePages(f, .{}, text), .{}) catch |e| {
             std.log.info("can't save the PDF: {t}", .{e});
@@ -2071,6 +2078,29 @@ test "widgets: a print dialog that failed says printing failed, not that it isn'
     try testing.expectEqual(null, app.print_dialog);
     try testing.expect(find(&ui, .status, "Printing failed") != null);
     try testing.expect(find(&ui, .status, "Printing isn't available") == null);
+}
+
+test "widgets: an export dialog that failed says so; one cancelled says nothing" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{ .export_dialog = 8 };
+    var a: Answered = .{ .app = &app, .chosen = &.{.{ .id = 8, .result = .failed }} };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &a, Answered.build);
+    try testing.expectEqual(null, app.export_dialog);
+    try testing.expect(find(&ui, .status, "Couldn't save the PDF") != null);
+
+    var ui2 = zui.Ui.init(gpa);
+    defer ui2.deinit();
+    var app2: App = .{ .export_dialog = 8 };
+    var a2: Answered = .{ .app = &app2, .chosen = &.{.{ .id = 8, .result = .cancelled }} };
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    try ui2.run(testing.io, &w2, &a2, Answered.build);
+    try testing.expectEqual(null, app2.export_dialog);
+    try testing.expect(find(&ui2, .status, "Couldn't save the PDF") == null);
 }
 
 test "widgets: an export that can't be saved says why: a folder it can't write to, a full disk" {

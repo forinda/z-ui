@@ -56,6 +56,9 @@ pub const Key = enum {
     alt_right,
     super_left,
     super_right,
+    /// AltGr: ISO_Level3_Shift, ISO_Level5_Shift or Mode_switch, a
+    /// modifier choosing a key's other characters.
+    alt_gr,
     caps_lock,
     num_lock,
     scroll_lock,
@@ -190,6 +193,7 @@ pub fn fromKeysym(ks: u32) Key {
         0xffea => .alt_right,
         0xffeb => .super_left,
         0xffec => .super_right,
+        0xfe03, 0xfe11, 0xff7e => .alt_gr, // ISO_Level3_Shift, ISO_Level5_Shift, Mode_switch
         0xffe5 => .caps_lock,
         0xff7f => .num_lock,
         0xff14 => .scroll_lock,
@@ -243,6 +247,9 @@ test "keysyms name keys: letters either case, digits, specials" {
     try testing.expectEqual(Key.tab, fromKeysym(keysym("Tab").?.keysym));
     try testing.expectEqual(Key.tab, fromKeysym(keysym("ISO_Left_Tab").?.keysym)); // Shift+Tab
     try testing.expectEqual(Key.enter, fromKeysym(keysym("Return").?.keysym));
+    try testing.expectEqual(Key.alt_gr, fromKeysym(keysym("ISO_Level3_Shift").?.keysym)); // AltGr
+    try testing.expectEqual(Key.alt_gr, fromKeysym(keysym("ISO_Level5_Shift").?.keysym));
+    try testing.expectEqual(Key.alt_gr, fromKeysym(keysym("Mode_switch").?.keysym));
     try testing.expectEqual(Key.page_down, fromKeysym(keysym("Next").?.keysym));
     try testing.expectEqual(Key.f12, fromKeysym(keysym("F12").?.keysym));
     try testing.expectEqual(Key.shift_left, fromKeysym(keysym("Shift_L").?.keysym));

@@ -258,7 +258,7 @@ pub const Input = struct {
     /// as GTK's `gdk_key_event_is_modifier`.
     fn isModifier(k: Key) bool {
         return switch (k) {
-            .shift_left, .shift_right, .control_left, .control_right, .alt_left, .alt_right, .super_left, .super_right, .caps_lock, .num_lock, .scroll_lock => true,
+            .shift_left, .shift_right, .control_left, .control_right, .alt_left, .alt_right, .super_left, .super_right, .alt_gr, .caps_lock, .num_lock, .scroll_lock => true,
             else => false,
         };
     }

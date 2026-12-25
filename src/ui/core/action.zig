@@ -183,6 +183,7 @@ pub fn keyName(k: Key) []const u8 {
     return switch (k) {
         .unknown => "?",
         .escape => "Esc",
+        .alt_gr => "AltGr",
         .enter => "Enter",
         .tab => "Tab",
         .backspace => "Backspace",
