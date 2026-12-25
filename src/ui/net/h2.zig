@@ -91,11 +91,16 @@ pub const Options = struct {
 
 /// CONTINUATION frames one header block may take (empty ones count).
 pub const max_continuations = 64;
-/// Control frames (SETTINGS, PING) answered while nothing of the output
-/// is written before calling it a flood (ENHANCE_YOUR_CALM).
+/// Frames we answer (SETTINGS, PING, a stream's reset) while nothing of
+/// the output is written before calling it a flood (ENHANCE_YOUR_CALM).
 pub const max_pending_acks = 32;
 /// Bytes queued for the server before `feed` refuses to answer more.
 pub const max_output = 1 << 20;
+/// Header bytes one `feed` may decode, every block together (HPACK's
+/// indexed entries make a small block decode large).
+pub const max_decoded_per_feed = 1 << 20;
+/// Informational (1xx) responses one stream may have.
+pub const max_informational = 8;
 
 /// What the server said, for the app.
 pub const Event = union(enum) {
@@ -125,6 +130,7 @@ const Stream = struct {
     local_closed: bool = false,
     remote_closed: bool = false,
     got_headers: bool = false,
+    informational: u8 = 0,
 };
 
 gpa: std.mem.Allocator,
@@ -154,6 +160,8 @@ block_bytes: std.ArrayList(u8) = .empty,
 /// Our SETTINGS not yet acknowledged, and answers we owe.
 settings_unacked: u32 = 1,
 pending_acks: u32 = 0,
+/// Header bytes the current `feed` decoded.
+decoded: usize = 0,
 /// Set by a connection error or the server's GOAWAY.
 failed: ?Code = null,
 goaway_seen: bool = false,
@@ -306,8 +314,9 @@ pub fn feed(c: *Conn, bytes: []const u8) Error!void {
     if (c.failed != null) return error.Protocol;
     c.events.clearRetainingCapacity();
     c.event_at = 0;
-    _ = c.arena.reset(.retain_capacity);
-    try c.in.appendSlice(c.gpa, bytes);
+    c.decoded = 0;
+    _ = c.arena.reset(.{ .retain_with_limit = 64 * 1024 });
+    c.in.appendSlice(c.gpa, bytes) catch |e| return c.failWith(e);
     var pos: usize = 0;
     defer c.in.replaceRangeAssumeCapacity(0, pos, &.{});
     while (c.in.items.len - pos >= 9) {
@@ -321,7 +330,9 @@ pub fn feed(c: *Conn, bytes: []const u8) Error!void {
         const id: u31 = @truncate(std.mem.readInt(u32, h[5..9], .big));
         const payload = c.in.items[pos + 9 ..][0..len];
         pos += 9 + len;
-        try c.onFrame(kind, flags, id, payload);
+        // Any error is the connection's end: a frame half taken (out of
+        // memory midway) leaves its state unknown.
+        c.onFrame(kind, flags, id, payload) catch |e| return c.failWith(e);
     }
 }
 
@@ -465,10 +476,17 @@ fn blockEnd(c: *Conn) Error!void {
         error.Malformed => return c.fail(.compression_error),
         error.TooLarge => return c.fail(.enhance_your_calm),
     };
+    for (headers) |h| c.decoded += hpack.entrySize(h.name, h.value);
+    if (c.decoded > max_decoded_per_feed) return c.fail(.enhance_your_calm);
     const s = c.streams.getPtr(b.stream) orelse return;
     if (s.remote_closed) return c.resetStream(b.stream, .stream_closed);
-    // An informational (1xx) response is followed by the real one.
+    // An informational (1xx) response is followed by the real one; a
+    // block after it is trailers, which end the stream (§8.1).
     const informational = s.got_headers == false and headers.len > 0 and std.mem.eql(u8, headers[0].name, ":status") and headers[0].value.len == 3 and headers[0].value[0] == '1';
+    if (informational) {
+        s.informational += 1;
+        if (s.informational > max_informational) return c.resetStream(b.stream, .protocol_error);
+    } else if (s.got_headers and !b.end_stream) return c.resetStream(b.stream, .protocol_error);
     if (!informational) s.got_headers = true;
     if (b.end_stream) s.remote_closed = true;
     try c.events.append(c.gpa, .{ .headers = .{ .stream = b.stream, .headers = headers, .end_stream = b.end_stream } });
@@ -509,11 +527,19 @@ fn ack(c: *Conn) Error!void {
 
 /// A stream error: RST_STREAM sent, the stream gone, an event for the app.
 fn resetStream(c: *Conn, id: u31, code: Code) Error!void {
+    // An answer of ours: frames that draw resets count as a flood would.
+    try c.ack();
     var p: [4]u8 = undefined;
     std.mem.writeInt(u32, &p, @backingInt(code), .big);
     try c.frame(.rst_stream, 0, id, &p);
     if (c.streams.fetchSwapRemove(id) != null)
         try c.events.append(c.gpa, .{ .reset = .{ .stream = id, .code = code } });
+}
+
+/// An error from reading a frame: out of memory ends the connection too.
+fn failWith(c: *Conn, e: Error) Error {
+    if (c.failed == null) c.fail(.internal_error) catch {};
+    return e;
 }
 
 /// A connection error (§5.4.1): GOAWAY queued, the connection over.
@@ -800,6 +826,25 @@ test "#806: hostile servers end the connection with GOAWAY: floods, oversize blo
     // A stream we never opened.
     try s.frame(.headers, flag_end_headers, 3, &.{0x88});
     try testing.expectEqual(Code.protocol_error, (try feedHostile(s.take())).?);
+    // A reset flood: data on a stream already closed, again and again.
+    for (0..max_pending_acks + 1) |_| try s.frame(.data, 0, 1, "x");
+    try testing.expectEqual(Code.enhance_your_calm, (try feedHostile(s.take())).?);
+    // A small block decoding large: an indexed entry repeated.
+    {
+        var block: std.ArrayList(u8) = .empty;
+        defer block.deinit(testing.allocator);
+        var v: [1000]u8 = @splat('v');
+        try block.appendSlice(testing.allocator, &.{ 0x40, 0x01, 'k' });
+        try block.append(testing.allocator, 0x7f);
+        try block.appendSlice(testing.allocator, &.{ 0xe9, 0x06 }); // 1000
+        try block.appendSlice(testing.allocator, &v);
+        try s.frame(.headers, flag_end_headers, 1, block.items);
+        // Each block within the header list's limit; together past the
+        // feed's.
+        var again: [60]u8 = @splat(0xbe); // index 62, again and again
+        for (0..20) |_| try s.frame(.headers, flag_end_headers, 1, &again);
+    }
+    try testing.expectEqual(Code.enhance_your_calm, (try feedHostile(s.take())).?);
     // A CONTINUATION with no block.
     try s.frame(.continuation, flag_end_headers, 1, &.{0x88});
     try testing.expectEqual(Code.protocol_error, (try feedHostile(s.take())).?);
