@@ -886,3 +886,12 @@ test "#957: a style whose tokens fall under a pair's minimum is named in the aud
     try testing.expect(std.mem.indexOf(u8, out.written(), "style dim: text on background") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "style dim: text_muted") == null);
 }
+
+test "#957: bounds at their edges: a 64-byte name taken, 65 refused; a scale or opacity past either end refused" {
+    const long: [max_name]u8 = @splat('a');
+    var ok = try Styles.load(testing.allocator, ".{ .styles = .{ ." ++ long ++ " = .{} } }", null);
+    ok.deinit();
+    try refused(".{ .styles = .{ ." ++ long ++ "a = .{} } }", error.InvalidStyle, null);
+    try refused(".{ .styles = .{ .s = .{ .transform = .{ .scale = .{ -17, 1 } } } } }", error.InvalidStyle, "scale");
+    try refused(".{ .styles = .{ .s = .{ .states = .{ .hover = .{ .opacity = -0.5 } } } } }", error.InvalidStyle, "opacity");
+}

@@ -1271,3 +1271,42 @@ test "#882: a file's pictures by asset name draw what the chain draws; load and 
     try testing.expectEqualStrings(trees[0], trees[1]);
     try testing.expect(std.mem.indexOf(u8, trees[1], "Report") != null);
 }
+
+test "#957: a file names a style (`.style_name = \"card\"`): the app's, drawn as the chain naming it draws" {
+    const Card = struct {
+        on: bool = false,
+        const Ui = builder.Ui(@This());
+        fn chain(_: *const @This(), ui: *Ui) void {
+            _ = ui.root().mount(.{ui.panel("Box").set(.style_name, "card").mount(.{ui.label("Inside")})});
+        }
+    };
+    const bytes =
+        \\.{ .column = .{ .children = .{ .{ .panel = .{ .title = "Box", .style_name = "card", .children = .{ .{ .label = .{ .text = "Inside" } } } } } } } }
+    ;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var set: @import("../core/styles.zig").Styles = .{ .arena = .init(testing.allocator), .names = &.{"card"}, .styles = &.{.{ .radius = 13 }} };
+    defer set.deinit();
+    t.ui.styles = &set;
+    var l = try load(Card, testing.allocator, bytes, null);
+    defer l.deinit();
+    var app: Card = .{};
+    var counts: [2]usize = undefined;
+    for (&counts, 0..) |*c, i| {
+        var f = try t.frame(300, 200, 1);
+        if (i == 0) try builder.render(&f, &app, Card.chain) else try show(&f, &app, l.screen, .{});
+        c.* = 0;
+        for (f.list.commands.items) |cmd| if (cmd == .rect and cmd.rect.radius.top_left == 13) {
+            c.* += 1;
+        };
+        try f.end();
+    }
+    try testing.expect(counts[0] > 0);
+    try testing.expectEqual(counts[0], counts[1]);
+    // And written back as it was read.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(l.screen, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".style_name=\"card\"") != null);
+}

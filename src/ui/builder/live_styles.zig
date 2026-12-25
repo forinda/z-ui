@@ -10,7 +10,11 @@
 //!     defer look.deinit();
 //!     // each frame, after the app's widgets:
 //!     try look.show(f);
-//!     const card = if (look.current()) |s| s.get("card") orelse .{} else .{};
+//!     // the app's widgets, from the next frame on:
+//!     const card = f.style("card") orelse .{};
+//!
+//! What it read is the app's (`Ui.styles`): its theme the frames', its
+//! styles what `Frame.style` names.
 //!
 //! Spec: https://ziglang.org/documentation/master/#Zig-Object-Notation
 // ponytail: the error bar is drawn over the top of the app's client area
@@ -49,9 +53,17 @@ const Sets = struct {
     /// load, draws why across the top of the frame's client area (an
     /// `alert`, with a Close). Call it after the app's widgets; what it
     /// read is `current()`'s from then on.
+    /// The set it read is the app's from the next frame on
+    /// (`Ui.styles`; before one has, the app's own stays): one read now
+    /// asks for that frame at once.
     pub fn show(l: *LiveStyles, f: *Frame) !void {
+        const reads = l.reads;
         const bar = try l.beginBar(f);
         try l.drawBar(f, bar);
+        if (f.styles_slot) |slot| if (l.current()) |c| {
+            slot.* = c;
+        };
+        if (l.reads != reads and l.current() != null) f.redrawIn(0);
     }
 };
 
@@ -182,4 +194,32 @@ test "#957: out of memory while reading or loading a styles file leaks nothing" 
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{path});
+}
+
+test "#957: the set read is the app's (`Ui.styles`): the frame after a change draws with it, asked for at once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "look.zon", .data = good });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/look.zon", .{tmp.sub_path});
+    var look: LiveStyles = try .init(testing.allocator, path);
+    defer look.deinit();
+    var r: Run = .{};
+    try r.t.init();
+    defer r.t.deinit();
+    try r.frame(&look, 0);
+    try testing.expect(r.t.ui.styles == look.current().?);
+    try testing.expect(r.f.redraw_in.? == 0); // read: a frame with it
+    try r.f.end();
+    try r.frame(&look, 16);
+    try testing.expectEqual(Color.hex(0x112233), r.f.style("card").?.background.?.solid);
+    try testing.expect(r.f.redraw_in.? > 0); // nothing new
+    try r.f.end();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "look.zon", .data = better });
+    try r.frame(&look, 600);
+    try testing.expect(r.f.redraw_in.? == 0);
+    try r.f.end();
+    try r.frame(&look, 616);
+    try testing.expectEqual(Color.hex(0x445566), r.f.style("card").?.background.?.solid);
+    try r.f.end();
 }

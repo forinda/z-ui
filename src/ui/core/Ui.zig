@@ -210,6 +210,7 @@ const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
 const theme_ = @import("theme.zig");
+const zui_styles = @import("styles.zig");
 /// Overrides for some of a theme's tokens (`Frame.pushStyle`, widgets'
 /// `Options.style`).
 pub const Style = @import("theme.zig").Style;
@@ -449,6 +450,13 @@ audited_theme: ?Theme = null,
 /// Contrast findings of pushed themes and styles warned of already
 /// (`Frame.pushTheme`, `pushStyle`): each once.
 contrast_warned: theme_.Warned = .{},
+/// The app's named styles and, when the file has one, its theme
+/// (`zui.Styles`, #957): the theme frames are built with in place of
+/// `theme`, and what `Frame.style` names. Borrowed; `zui.LiveStyles`
+/// swaps in the set it read last (`show`). Null for none.
+styles: ?*const zui_styles.Styles = null,
+/// The names `Frame.style` didn't find, warned of once each.
+style_missing: Missing = .{},
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -1092,6 +1100,14 @@ pub const Frame = struct {
     /// Contrast findings warned of already, kept across frames (`Ui`'s);
     /// null in frames built by hand, which don't warn.
     contrast_warned: ?*theme_.Warned = null,
+    /// The app's named styles (`Ui.styles`), for `style`; null for none.
+    styles: ?*const zui_styles.Styles = null,
+    /// `Ui.styles` itself, for `zui.LiveStyles` to swap in the set it
+    /// read; null in frames built by hand.
+    styles_slot: ?*?*const zui_styles.Styles = null,
+    /// The names `style` didn't find (`Ui.style_missing`); null in frames
+    /// built by hand, which don't warn.
+    style_missing: ?*Missing = null,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
@@ -2870,6 +2886,15 @@ pub const Frame = struct {
         if (!s.hasTokens()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
         const base = if (f.theme_source) |src| (if (f.theme == f.theme_made) src else f.theme) else f.theme;
         try f.enterTheme(base.styled(s));
+    }
+
+    /// The app's style named `name` (`Ui.styles`, #957: a styles file's
+    /// `card`), for a widget's `Options.style`; null when there's none
+    /// of that name, warned of once a name (`core`).
+    pub fn style(f: *Frame, name: []const u8) ?Style {
+        if (f.styles) |set| if (set.get(name)) |st| return st;
+        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) log.warn("no style named \"{s}\"", .{name});
+        return null;
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
@@ -5325,6 +5350,22 @@ const Shot = struct {
     }
 };
 
+/// Names already warned of as missing (`Frame.style`), by hash.
+// ponytail: the first 32 names, then silence.
+pub const Missing = struct {
+    seen: [32]u64 = undefined,
+    len: usize = 0,
+
+    /// Whether `name` is new here: remembered then, while there's room.
+    fn first(m: *Missing, name: []const u8) bool {
+        const h = std.hash.Wyhash.hash(0, name);
+        if (std.mem.indexOfScalar(u64, m.seen[0..m.len], h) != null or m.len == m.seen.len) return false;
+        m.seen[m.len] = h;
+        m.len += 1;
+        return true;
+    }
+};
+
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
@@ -5345,10 +5386,18 @@ fn auditTheme(ui: *Ui) usize {
 /// The theme frames draw with: `theme`, or its `highContrast` when the
 /// app (`high_contrast`) or else the desktop (`system.contrast`) asks.
 fn frameTheme(ui: *Ui) *const Theme {
-    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return &ui.theme;
-    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], ui.theme)) return &c[1];
-    ui.high_contrast_theme = .{ ui.theme, ui.theme.highContrast() };
+    const base = ui.baseTheme();
+    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return base;
+    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], base.*)) return &c[1];
+    ui.high_contrast_theme = .{ base.*, base.highContrast() };
     return &ui.high_contrast_theme.?[1];
+}
+
+/// The app's theme: its styles file's (`styles`) when it has one, else
+/// `theme`.
+fn baseTheme(ui: *const Ui) *const Theme {
+    if (ui.styles) |set| if (set.theme) |*t| return t;
+    return &ui.theme;
 }
 
 fn clockMs(io: std.Io, window: anytype) i64 {
@@ -5683,8 +5732,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer_before = before,
         .scale_before = scale_before,
         .theme = ui.frameTheme(),
-        .theme_source = &ui.theme,
+        .theme_source = ui.baseTheme(),
         .theme_made = ui.frameTheme(),
+        .styles = ui.styles,
+        .styles_slot = &ui.styles,
+        .style_missing = &ui.style_missing,
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,
@@ -9530,6 +9582,54 @@ test "frames carry the app's theme, dark until it picks another" {
     // A frame made by hand has one too.
     const hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
     try testing.expectEqual(.dark, hand.theme.scheme);
+}
+
+test "#957: an app's styles file: its theme the frames', high contrast made of it; Frame.style gives a named style, a missing one null, warned of once a name" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var set: zui_styles.Styles = .{ .arena = .init(testing.allocator), .theme = .light, .names = &.{"card"}, .styles = &.{.{ .radius = 12 }} };
+    defer set.deinit();
+    ui.styles = &set;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.light, f.theme.scheme);
+    try testing.expectEqual(@as(?f32, 12), f.style("card").?.radius);
+    try testing.expect(f.style("nope") == null);
+    try testing.expect(f.style("nope") == null);
+    try testing.expectEqual(1, ui.style_missing.len);
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.style("nope") == null);
+    try testing.expect(f.style("other") == null);
+    try testing.expectEqual(2, ui.style_missing.len); // each name once, across frames
+    // A style pushed in such a frame lays over the file's theme.
+    try f.pushStyle(.{ .radius = 3 });
+    try testing.expectEqual(.light, f.theme.scheme);
+    f.pop();
+    ui.high_contrast = true;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(set.theme.?.highContrast(), f.theme.*);
+    // High contrast made of the file's theme, never the app's made last.
+    ui.styles = null;
+    ui.theme = .light;
+    f = try ui.begin(10, 10, 1);
+    var other: zui_styles.Styles = .{ .arena = .init(testing.allocator), .theme = .dark };
+    defer other.deinit();
+    ui.styles = &other;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.highContrast(), f.theme.*);
+    ui.theme = .dark;
+    // A set without a theme leaves the app's; none, no styles.
+    ui.high_contrast = null;
+    var bare = try zui_styles.Styles.load(testing.allocator, ".{ .styles = .{ .card = .{} } }", null);
+    defer bare.deinit();
+    ui.styles = &bare;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+    ui.styles = null;
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.style("card") == null);
+    // A frame made by hand has none.
+    var hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
+    try testing.expect(hand.style("card") == null);
 }
 
 test "high contrast, the desktop's: frames draw with the theme's high-contrast form, the app's theme kept" {

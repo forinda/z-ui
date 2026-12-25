@@ -507,4 +507,4 @@ const use_test_files = [_][]const u8{
     "NotoSansMeeteiMayek-Regular.ttf", "NotoSansTaiViet-Regular.ttf",   "NotoSansTaiLe-Regular.ttf",   "NotoSansSaurashtra-Regular.ttf",
 };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase" };
