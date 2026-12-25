@@ -1198,8 +1198,11 @@ const Editor = struct {
             }
         }.of;
         var main = ed.save();
+        const was = main;
         out(ed.atoms, &main);
         ed.load(main);
+        // Moved off its place: kept in view, as any caret code moves.
+        if (main.caret != was.caret or main.anchor != was.anchor) ed.follow = true;
         for (ed.st.more[0..ed.st.more_n]) |*c| out(ed.atoms, c);
         if (ed.st.more_n > 0) ed.merge();
     }
@@ -4533,6 +4536,22 @@ test "#998: random ranges and keys never leave a caret inside a range kept" {
     }
 }
 
+test "review of #997: a range given around the caret moves it to an edge out of view: the view follows it" {
+    var lines: [200]u8 = undefined;
+    for (0..100) |k| lines[2 * k ..][0..2].* = "x\n".*;
+    var a: Area = undefined;
+    try a.init(&lines);
+    defer a.deinit();
+    a.st().scroll.y = 300;
+    a.place(60); // line 30
+    try a.frame();
+    try testing.expectEqual(300, a.st().scroll.y);
+    a.opts.atomic = &.{.{ .start = 0, .end = 160 }};
+    try a.frame();
+    try testing.expectEqual(0, a.last.caret);
+    try testing.expectEqual(0, a.st().scroll.y);
+}
+
 test "#998: screen readers get a caret outside ranges; a preedit shows at the edge, the chip after it" {
     var a: Area = undefined;
     try a.init(mention);
@@ -4546,14 +4565,15 @@ test "#998: screen readers get a caret outside ranges; a preedit shows at the ed
     try testing.expectEqual(3, (try nodeCaret(&a)).?.at);
     try testing.expectEqual(3, a.last.caret);
     const chip = a.f.theme.colors.control;
-    const before = try rectsIn(&a.f, chip, 0, 1000);
-    try testing.expectEqual(1, before.len);
+    const was = try rectsIn(&a.f, chip, 0, 1000);
+    try testing.expectEqual(1, was.len);
+    const before = was[0]; // the frame's arena goes with the next frame
     a.t.ui.addEvent(.{ .preedit = Event.Preedit.init("xy", null) });
     try a.frame();
     const after = try rectsIn(&a.f, chip, 0, 1000);
     try testing.expectEqual(1, after.len);
-    try testing.expect(after[0].x > before[0].x + 2);
-    try testing.expectEqual(before[0].w, after[0].w);
+    try testing.expect(after[0].x > before.x + 2);
+    try testing.expectEqual(before.w, after[0].w);
 }
 
 test "#998: out of memory anywhere in frames with atomic ranges comes back as an error, leaking nothing" {

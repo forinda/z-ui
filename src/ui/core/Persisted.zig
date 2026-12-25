@@ -181,7 +181,9 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             errdefer gpa.free(d);
             const n = try gpa.dupe(u8, name);
             errdefer gpa.free(n);
-            var p: Self = .{ .value = .{}, .gpa = gpa, .io = io, .opts = opts, .dir = d, .name = n };
+            // The defaults copied: a text default may be static bytes.
+            var p: Self = .{ .value = try value_mod.dupeValue(gpa, T, .{}), .gpa = gpa, .io = io, .opts = opts, .dir = d, .name = n };
+            errdefer value_mod.freeValue(gpa, T, &p.value);
             const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
             defer gpa.free(path);
             const bytes = (try Assets.readWhole(gpa, io, path, opts.max_bytes +| 1)) orelse {
@@ -200,6 +202,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             defer if (!keep) gpa.free(bytes);
             switch (try read(gpa, bytes, opts.max_bytes)) {
                 .ok => |r| {
+                    value_mod.freeValue(gpa, T, &p.value);
                     p.value = r.value;
                     if (r.from != version) {
                         p.upgraded_from = r.from;
@@ -658,6 +661,25 @@ test "#838 Persisted: no file is the defaults, and loading writes nothing" {
     try testing.expect(!p.read_only);
     try testing.expectEqual(@as(f64, 1), p.value.zoom);
     try testing.expectEqual(0, try t.count());
+}
+
+test "review of #997: a default of text over static bytes is copied, so the state owns what it frees" {
+    const untitled = "Untitled";
+    const S = struct { title: std.ArrayList(u8) = .{ .items = @constCast(untitled), .capacity = untitled.len, .pointer_stability = .{} } };
+    var t: Tmp = .init();
+    defer t.deinit();
+    inline for (.{ false, true }) |broken| {
+        if (broken) try t.put("state.json", "{");
+        var p = try Persisted(S, .{}).load(testing.allocator, testing.io, t.path(), "state.json", .{});
+        defer p.deinit();
+        if (p.value.title.items.ptr == untitled.ptr) {
+            p.value.title = .empty; // not ours to free
+            return error.TestExpectedCopy;
+        }
+        try testing.expectEqualStrings("Untitled", p.value.title.items);
+        try p.value.title.appendSlice(testing.allocator, "!");
+        p.dirty = false;
+    }
 }
 
 test "#838 Persisted: a state saved is the state loaded, the file versioned" {

@@ -227,6 +227,7 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         const i = f.interaction(edgeId(id, k, 0));
         const grab = try f.state(Grab, edgeId(id, k, 2));
         // In the space the table is laid out in (review of #997).
+        if (i.pressed) grab.held = false; // unless mapped
         if (i.pressed) if (f.layoutPoint(i.pressed_at)) |q| {
             grab.* = .{ .x = q.x, .w = places[k].w, .held = true };
             // The growing columns before it keep their widths: else they
@@ -237,7 +238,7 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         };
         // Let go: where the release was (motion after it doesn't count).
         const now: ?f32 = if (f.pointer) |p| if (f.layoutPoint(p)) |q| q.x else null else null;
-        const at: ?f32 = if (i.active) now else if (grab.held) (if (released(f.events)) |p| if (f.layoutPoint(p)) |q| q.x else null else now) else null;
+        const at: ?f32 = if (i.active) (if (grab.held) now else null) else if (grab.held) (if (released(f.events)) |p| if (f.layoutPoint(p)) |q| q.x else null else now) else null;
         if (at) |px| {
             const w = std.math.clamp(grab.w + px - grab.x, col.min * f.scale, @max(col.min, col.max) * f.scale);
             dragged[k].* = w / f.scale;
@@ -533,6 +534,26 @@ test "review of #997: a table stretched by a transform resizes a column by the d
     x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge + 80, .y = y } });
     try x.frame();
     try testing.expectEqual(240, x.header("Size").w);
+}
+
+test "review of #997: an edge pressed where it can't be mapped (a singular transform) isn't dragged after" {
+    var x: Fixture = .{};
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const size = x.header("Size");
+    const edge = size.x + size.w - 1;
+    const y = size.y + size.h / 2;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = y } });
+    x.moved = .scaling(0, 0);
+    try x.frame();
+    x.moved = null;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 40, .y = y } });
+    try x.frame();
+    try testing.expectEqual(size.w, x.header("Size").w);
+    try testing.expectEqual(null, x.result.resized);
 }
 
 test "columns wider than the view scroll sideways, header and cells together" {

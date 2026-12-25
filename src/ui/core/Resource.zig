@@ -229,6 +229,8 @@ pub fn Resource(comptime T: type) type {
                     e.mutation = null;
                     moved = true;
                     r.settle(e, got.result);
+                    // Kept by the sweep for it: unread, it may go now.
+                    r.ui.sweep_owed = true;
                 };
                 if (e.refetch and e.mutation == null and e.fetch == null) {
                     e.refetch = false;
@@ -596,6 +598,30 @@ test "Resource #835: a sweep drops the keys not marked (cancelling a fetch), kee
     try r.mutate(&f, h.url("/m"), try Text.of(testing.allocator, "x"), .{ .url = h.url("/m"), .method = .POST, .body = "x" });
     r.sweep(8);
     try testing.expect(r.entries.get(h.url("/m")) != null);
+}
+
+test "review of #997: a mutation ending asks the loop to sweep again, so its unread key goes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{});
+    defer r.deinit();
+    const key = h.url("/m");
+    var f = h.frame();
+    try r.mutate(&f, key, try Text.of(testing.allocator, "x"), .{ .url = key, .method = .POST, .body = "x" });
+    h.ui.sweep_owed = false;
+    r.sweep(8);
+    try testing.expect(r.entries.get(key) != null);
+    try h.serve("POST", "HTTP/1.1 204 No Content\r\n\r\n");
+    for (0..5000) |_| {
+        _ = r.poll(h.now);
+        if (r.entries.get(key).?.mutation == null) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try testing.expect(h.ui.sweep_owed);
+    r.sweep(9);
+    try testing.expect(r.entries.get(key) == null);
 }
 
 test "Resource #835: deinit with a fetch and a mutation on their way frees everything" {

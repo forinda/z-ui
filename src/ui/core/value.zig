@@ -287,8 +287,10 @@ fn scalarToJson(comptime S: type, v: S, w: *std.json.Stringify) WriteError!void 
     switch (@typeInfo(S)) {
         .bool, .int => try w.write(v),
         .float => {
-            // ponytail: f80 and f128 pass through an f64.
+            // f80 and f128 pass through an f64: one it can't hold
+            // wouldn't read back the same, so it isn't written.
             const f: f64 = @floatCast(v);
+            if (@as(S, @floatCast(f)) != v and !std.math.isNan(v)) return error.InvalidValue;
             if (std.math.isNan(f)) return w.write("nan");
             if (std.math.isInf(f)) return w.write(if (f > 0) "inf" else "-inf");
             try w.write(f);
@@ -392,6 +394,20 @@ test "#838 value: text that isn't UTF-8 isn't written" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try testing.expectError(error.InvalidValue, writeText(Sample, &v, &out));
+}
+
+test "review of #997 value: an f80 or f128 an f64 can't hold isn't written, one it holds is" {
+    const F = struct { q: f128 = 0, x: f80 = 0 };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.InvalidValue, writeText(F, &.{ .q = 0x1.000000000000001p0 }, &out));
+    out.clearRetainingCapacity();
+    try testing.expectError(error.InvalidValue, writeText(F, &.{ .x = 0x1.000000000000001p0 }, &out));
+    out.clearRetainingCapacity();
+    try writeText(F, &.{ .q = 0.5, .x = std.math.inf(f80) }, &out);
+    const back = try readText(F, out.written());
+    try testing.expectEqual(@as(f128, 0.5), back.q);
+    try testing.expect(std.math.isInf(back.x));
 }
 
 test "#838 value: reading is all or nothing when memory runs out" {

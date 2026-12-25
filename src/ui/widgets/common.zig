@@ -306,7 +306,7 @@ fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{
     var easing = false;
     if (style.transition) |tr| if (id != .none) {
         const was = paintSnap(r.style.background);
-        r = try ease(f, id, r, tr);
+        r = try ease(f, id, r, tr, st.focused);
         easing = !std.meta.eql(was, paintSnap(r.style.background));
         // Focused stays opaque as `resolve` keeps it: the ring shows at once.
         if (st.focused) r.opacity = 1;
@@ -658,16 +658,21 @@ fn curveOf(c: animate.Curve) animate.Curve {
 /// (#955): one move (`Frame.animate` from 0 to 1 along `tr.curve`) for
 /// every property; a new look mid-way starts from the one drawn now.
 /// The first build, reduced motion and a settled move give `r`.
-fn ease(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition) error{OutOfMemory}!Style.Resolved {
-    return easeIn(f, id, r, tr) catch |e| switch (e) {
+fn ease(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition, focused: bool) error{OutOfMemory}!Style.Resolved {
+    return easeIn(f, id, r, tr, focused) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // keys of its own
     };
 }
 
-fn easeIn(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition) @import("../core/store.zig").Store.Error!Style.Resolved {
+fn easeIn(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition, focused: bool) @import("../core/store.zig").Store.Error!Style.Resolved {
     const to = snapOf(f, r);
     const m = try f.state(Moving, .of(id, @src(), 0));
+    // Focused, the box is drawn opaque at once: a fade after it starts
+    // from that, not from the value under it.
+    defer if (focused) {
+        m.from.opacity = m.to.opacity;
+    };
     const key: Id = .of(id, @src(), 1);
     const curve = curveOf(tr.curve);
     if (!m.started) {
@@ -3461,6 +3466,28 @@ test "review of #955: keyboard focus shows a box faded by a transition whole at 
     t.ui.clock_ms = 1300;
     var f = try t.frame(200, 100, 1);
     _ = try T.T.ok(&f, s);
+    for (f.list.commands.items) |cmd| if (cmd == .push_group) try tst.expectEqual(255, cmd.push_group.opacity);
+    try f.end();
+}
+
+test "review of #997: focus left mid-fade fades out from the opaque box it drew, not the hidden value under it" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .background = .{ .solid = T.a }, .states = .{ .hover = .{ .opacity = 0 } }, .transition = T.lin };
+    _ = try T.at(&t, 0, s);
+    T.T.move(&t.ui, 30, 30);
+    _ = try T.at(&t, 1000, s);
+    _ = try T.at(&t, 1300, s); // settled, hovered, transparent
+    T.T.t_ui.key(&t.ui, .tab);
+    _ = try T.at(&t, 1300, s); // focused: opaque at once
+    _ = try T.at(&t, 1350, s);
+    t.ui.input.focused = .none; // blurred, the pointer still over it
+    t.ui.clock_ms = 1350;
+    var f = try t.frame(200, 100, 1);
+    _ = try T.T.ok(&f, s);
+    // Fully opaque draws no group, or one at 255.
     for (f.list.commands.items) |cmd| if (cmd == .push_group) try tst.expectEqual(255, cmd.push_group.opacity);
     try f.end();
 }

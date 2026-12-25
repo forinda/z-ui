@@ -192,7 +192,7 @@ const State = struct {
     popup_part: usize = 0,
 };
 
-const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false };
+const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false, grabbed: bool = false };
 
 /// A dock being built: its center, then each area shown (`next`).
 pub const DockView = struct {
@@ -626,13 +626,16 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
     var want: ?f32 = null;
     // In the space the dock is laid out in (review of #997).
     if (i.pressed) {
-        if (f.layoutPoint(i.pressed_at)) |q| ds.offset = reach(e, room, q) - px;
+        const q = f.layoutPoint(i.pressed_at);
+        ds.grabbed = q != null;
+        if (q) |p| ds.offset = reach(e, room, p) - px;
         const t = pane.pressTime(f);
         toggle = ds.primed and t != 0 and t -% ds.time <= common.doubleClickMs(f);
         ds.primed = !toggle and t != 0;
         ds.time = t;
     }
-    if (i.active and !i.pressed) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
+    if (!i.active) ds.grabbed = false;
+    if (i.active and !i.pressed and ds.grabbed) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         const w = reach(e, room, p) - ds.offset;
         // Below half its minimum it snaps hidden; out again, it's back.
         if (w < lo / 2) {
@@ -1047,6 +1050,25 @@ test "review of #997: a dock stretched by a transform resizes an area by the div
     try s.frame();
     try s.drag("Bottom Panel", 0, -120); // 60 laid out
     try testing.expectEqual(@round(0.3 * 599) + 60, s.d.areas.get(.bottom).px);
+}
+
+test "review of #997: a divider pressed where it can't be mapped (a singular transform) isn't dragged after" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const px = s.d.areas.get(.bottom).px;
+    const b = s.node(.separator, "Bottom Panel").?.bounds;
+    const x = b.x + b.w / 2;
+    const y = b.y + b.h / 2;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    s.moved = .scaling(0, 0);
+    try s.frame();
+    s.moved = null;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y - 60 } });
+    try s.frame();
+    try testing.expectEqual(px, s.d.areas.get(.bottom).px);
 }
 
 test "#749: dragged below half its minimum the area hides, dragged out again in the same drag it's back" {

@@ -264,6 +264,9 @@ sweep_mark: u32 = 0,
 swept_frames: u64 = 0,
 /// The windows open then (the main one counted unless gone).
 swept_windows: usize = 1,
+/// A poller asks the next `sweepPollers` to sweep even with no frame
+/// begun since (a `Resource` mutation ended: its key kept no longer).
+sweep_owed: bool = false,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -4845,6 +4848,11 @@ test "review of #997: a window gone with no frame begun since the last sweep swe
     ui.windows.main_gone = true; // its reads gone, no frame begun
     ui.sweepPollers();
     try testing.expectEqual(2, p.sweeps);
+    // A poller asking again (a mutation that kept a key ended).
+    ui.sweep_owed = true;
+    ui.sweepPollers();
+    ui.sweepPollers();
+    try testing.expectEqual(3, p.sweeps);
 }
 
 /// After frames were built: marks what every window's last frame read
@@ -4854,7 +4862,8 @@ fn sweepPollers(ui: *Ui) void {
     // Frames begun, not shown: one that drew what was there still read.
     // Or a window gone since (its reads with it), no frame begun.
     const live = ui.windows.open.items.len + @intFromBool(!ui.windows.main_gone);
-    if ((ui.frames_begun == ui.swept_frames and live == ui.swept_windows) or ui.pollers.items.len == 0) return;
+    if ((ui.frames_begun == ui.swept_frames and live == ui.swept_windows and !ui.sweep_owed) or ui.pollers.items.len == 0) return;
+    ui.sweep_owed = false;
     ui.swept_frames = ui.frames_begun;
     ui.swept_windows = live;
     const main_reads = !ui.windows.main_gone;

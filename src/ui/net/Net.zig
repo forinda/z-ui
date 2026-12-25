@@ -3067,8 +3067,9 @@ fn firstDeadline(net: *Net) ?i64 {
 /// readable; the flag without one), all of it taken.
 fn woken(w: *Waker) bool {
     if (w.fd < 0) {
+        // Each flag swapped once: a nudge landing between them isn't lost.
         const nudged = w.nudged.swap(false, .acq_rel);
-        return w.take() or nudged;
+        return w.requested.swap(false, .acq_rel) or nudged;
     }
     var p = [_]std.os.linux.pollfd{.{ .fd = w.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
     const r = std.os.linux.poll(&p, 1, 0) == 1;
