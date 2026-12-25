@@ -26,6 +26,7 @@ const mcp = @import("mcp.zig");
 const discover = @import("discover.zig");
 const png = @import("../media/png.zig");
 const Key = @import("../platform/key.zig").Key;
+const semantics = @import("../core/semantics.zig");
 
 const Forward = mcp.Forward;
 const Writer = std.Io.Writer;
@@ -61,9 +62,23 @@ pub const usage =
     \\
 ;
 
+/// The apps running, as `discover.listing` found them.
+pub const Apps = struct {
+    /// Those listed (at most `discover.max_found`).
+    found: []const discover.Found = &.{},
+    /// How many it saw in all: past `found.len`, some weren't listed.
+    total: usize = 0,
+    /// No `XDG_RUNTIME_DIR` to look in (exit 2, as zui-mcp's).
+    no_runtime: bool = false,
+
+    fn unlisted(a: Apps) usize {
+        return a.total -| a.found.len;
+    }
+};
+
 /// The command line, without the program's name: what `zui` does, its
-/// exit code. `apps`: those running, as `discover.list` found them.
-pub fn run(gpa: std.mem.Allocator, args: []const []const u8, apps: []const discover.Found, fwd: anytype, out: *Writer, err: *Writer) u8 {
+/// exit code. `apps`: those running, as `discover.listing` found them.
+pub fn run(gpa: std.mem.Allocator, args: []const []const u8, apps: Apps, fwd: anytype, out: *Writer, err: *Writer) u8 {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     var c: Cli(@TypeOf(fwd)) = .{ .arena = arena_state.allocator(), .gpa = gpa, .fwd = fwd, .out = out, .err = err };
@@ -108,7 +123,7 @@ fn Cli(comptime Fwd: type) type {
 
         const C = @This();
 
-        fn main(c: *C, args: []const []const u8, apps: []const discover.Found) Error!u8 {
+        fn main(c: *C, args: []const []const u8, apps: Apps) Error!u8 {
             if (!try c.parse(args)) return 2;
             if (c.o.help) {
                 try c.out.writeAll(usage);
@@ -125,6 +140,10 @@ fn Cli(comptime Fwd: type) type {
                 .type => .{ 1, std.math.maxInt(usize) },
             };
             if (rest.len < want[0] or rest.len > want[1]) return c.usageError("{s}: {s} arguments", .{ @tagName(cmd), if (rest.len < want[0]) "too few" else "too many" });
+            if (apps.no_runtime) {
+                try c.err.writeAll("zui: XDG_RUNTIME_DIR isn't set (or isn't absolute): nowhere to find apps\n");
+                return 2;
+            }
             if (cmd == .devices) return c.devices(apps);
             // What a command needs checked before an app is looked for.
             switch (cmd) {
@@ -222,31 +241,46 @@ fn Cli(comptime Fwd: type) type {
 
         /// The app to talk to; false (exit 3) when there's none or no
         /// way to tell which.
-        fn pick(c: *C, apps: []const discover.Found) Error!bool {
+        fn pick(c: *C, apps: Apps) Error!bool {
+            // A number is a pid, else (no pid has it) an app id of digits.
+            var by_pid = if (c.o.app) |want| std.fmt.parseInt(i32, want, 10) catch null else null;
+            if (by_pid) |p| for (apps.found) |a| {
+                if (a.pid == p) break;
+            } else {
+                by_pid = null;
+            };
             var chosen: ?*const discover.Found = null;
             var count: usize = 0;
-            for (apps) |*a| {
-                if (c.o.app) |want| {
-                    const pid = std.fmt.parseInt(i32, want, 10) catch null;
-                    if (if (pid) |p| p != a.pid else !std.mem.eql(u8, want, a.appId())) continue;
-                }
+            for (apps.found) |*a| if (c.names(a, by_pid)) {
                 chosen = a;
                 count += 1;
-            }
-            if (count == 1) {
+            };
+            // Unnamed, one listed of several running isn't the one.
+            if (count == 1 and (c.o.app != null or apps.unlisted() == 0)) {
                 c.path = chosen.?.path();
                 c.name = try std.fmt.allocPrint(c.arena, "{s} (pid {d})", .{ chosen.?.appId(), chosen.?.pid });
                 return true;
             }
             if (count == 0) {
                 if (c.o.app) |want| {
-                    try c.err.print("zui: no zui app {s} is running\n", .{want});
+                    try c.err.writeAll("zui: no zui app ");
+                    try writeClean(c.err, want);
+                    try c.err.writeAll(" is running");
+                    if (apps.unlisted() > 0) try c.err.print(" among the {d} listed ({d} running)", .{ apps.found.len, apps.total });
+                    try c.err.writeByte('\n');
                 } else try c.err.writeAll("zui: no zui app is running (start one with ZUI_DEBUG=1)\n");
                 return false;
             }
-            try c.err.print("zui: {d} zui apps are running; name one with -a <app id|pid>:\n", .{count});
-            for (apps) |*a| try c.err.print("  {s}\t{d}\n", .{ a.appId(), a.pid });
+            try c.err.print("zui: {d} zui apps are running; name one with -a <app id|pid>:\n", .{if (c.o.app == null) @max(apps.total, count) else count});
+            for (apps.found) |*a| if (c.names(a, by_pid)) try c.err.print("  {s}\t{d}\n", .{ a.appId(), a.pid });
+            if (c.o.app == null and apps.unlisted() > 0) try c.err.print("  ({d} more not listed)\n", .{apps.unlisted()});
             return false;
+        }
+
+        /// Whether `-a` names `a` (by pid when `by_pid`, else by id).
+        fn names(c: *C, a: *const discover.Found, by_pid: ?i32) bool {
+            const want = c.o.app orelse return true;
+            return if (by_pid) |p| p == a.pid else std.mem.eql(u8, want, a.appId());
         }
 
         fn json(c: *C, v: anytype) Error![]const u8 {
@@ -303,7 +337,7 @@ fn Cli(comptime Fwd: type) type {
             var code: u8 = 0;
             const result = try c.call(method, params, &code) orelse return code;
             if (c.o.json) {
-                try c.out.print("{s}\n", .{result});
+                try writeJson(c.out, result);
                 return 0;
             }
             const v = try c.parsed(result) orelse return c.nonsense(method);
@@ -320,12 +354,13 @@ fn Cli(comptime Fwd: type) type {
         fn quiet(c: *C, method: []const u8, params: []const u8) Error!u8 {
             var code: u8 = 0;
             const result = try c.call(method, params, &code) orelse return code;
-            if (c.o.json) try c.out.print("{s}\n", .{result});
+            if (c.o.json) try writeJson(c.out, result);
             return 0;
         }
 
-        fn devices(c: *C, apps: []const discover.Found) Error!u8 {
-            for (apps) |*a| {
+        fn devices(c: *C, apps: Apps) Error!u8 {
+            if (apps.unlisted() > 0) try c.err.print("zui: {d} apps running, the first {d} listed ({d} more)\n", .{ apps.total, apps.found.len, apps.unlisted() });
+            for (apps.found) |*a| {
                 try c.out.print("{s}\t{d}\t", .{ a.appId(), a.pid });
                 const reply = c.fwd.call(c.arena, a.path(), "about", "{}", devices_timeout_ms) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -378,7 +413,7 @@ fn Cli(comptime Fwd: type) type {
             if (point(target)) |p| return p;
             var role: ?[]const u8 = null;
             var label = target;
-            if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (colon > 0 and isRoleName(target[0..colon])) {
+            if (std.mem.indexOfScalar(u8, target, ':')) |colon| if (std.meta.stringToEnum(semantics.Role, target[0..colon]) != null) {
                 role = target[0..colon];
                 label = target[colon + 1 ..];
             };
@@ -393,18 +428,28 @@ fn Cli(comptime Fwd: type) type {
             }
             var found: ?[2]f64 = null;
             var count: usize = 0;
+            var hidden: usize = 0;
             for (v.array.items) |n| if (c.matches(n, role, label)) {
+                if (!shown(n)) {
+                    hidden += 1;
+                    continue;
+                }
                 count += 1;
                 found = centre(n);
             };
             if (count == 1 and found != null) return found;
             code.* = 4;
             if (count == 0) {
-                try c.err.print("zui: no node in the tree is {s}{s}\"{s}\"\n", .{ role orelse "", if (role != null) " " else "", label });
+                try c.err.print("zui: no node in view is {s}{s}", .{ role orelse "", if (role != null) " " else "" });
+                try writeString(c.err, label);
+                if (hidden > 0) try c.err.print(" ({d} out of view: clipped or empty)", .{hidden});
+                try c.err.writeByte('\n');
                 return null;
             }
-            try c.err.print("zui: {d} nodes are \"{s}\"; name one by role:label or x,y:\n", .{ count, label });
-            for (v.array.items) |n| if (c.matches(n, role, label)) {
+            try c.err.print("zui: {d} nodes are ", .{count});
+            try writeString(c.err, label);
+            try c.err.writeAll("; name one by role:label or x,y:\n");
+            for (v.array.items) |n| if (c.matches(n, role, label) and shown(n)) {
                 try c.err.writeAll("  ");
                 _ = try writeNode(c.err, n);
             };
@@ -457,18 +502,25 @@ fn Cli(comptime Fwd: type) type {
             return try c.json(.{ .key = key, .mods = mods.items, .window = c.o.window });
         }
 
-        /// `set`: the value as the kind `get` says it is.
+        /// `set`: the value as the kind `get` says it is (`kind`; a
+        /// reply without one, by its value's JSON type).
         fn set(c: *C, name: []const u8, given: []const u8) Error!u8 {
             var code: u8 = 0;
             const result = try c.call("get", try c.json(.{ .name = name }), &code) orelse return code;
             const got = try c.parsed(result) orelse return c.nonsense("get");
-            const current = if (got == .object) got.object.get("value") orelse return c.nonsense("get") else got;
-            const value: std.json.Value = switch (current) {
-                .bool => .{ .bool = boolOf(given) orelse return c.usageError("set: {s} is true or false, not {s}", .{ name, given }) },
-                .integer => .{ .integer = std.fmt.parseInt(i64, given, 10) catch return c.usageError("set: {s} is a whole number, not {s}", .{ name, given }) },
-                .float => .{ .float = number(given) orelse return c.usageError("set: {s} is a number, not {s}", .{ name, given }) },
-                .string => .{ .string = given },
+            const Kind = enum { bool, int, float, text };
+            const kind: Kind = if (field(got, "kind", .string)) |k| std.meta.stringToEnum(Kind, k) orelse return c.nonsense("get") else switch (if (got == .object) got.object.get("value") orelse return c.nonsense("get") else got) {
+                .bool => .bool,
+                .integer => .int,
+                .float => .float,
+                .string => .text,
                 else => return c.nonsense("get"),
+            };
+            const value: std.json.Value = switch (kind) {
+                .bool => .{ .bool = boolOf(given) orelse return c.usageError("set: {s} is true or false, not {s}", .{ name, given }) },
+                .int => .{ .integer = std.fmt.parseInt(i64, given, 10) catch return c.usageError("set: {s} is a whole number, not {s}", .{ name, given }) },
+                .float => .{ .float = finite(given) orelse return c.usageError("set: {s} is a number, not {s}", .{ name, given }) },
+                .text => .{ .string = given },
             };
             return c.quiet("set", try c.json(.{ .name = name, .value = value }));
         }
@@ -531,7 +583,7 @@ const Sink = struct {
             return error.Refused;
         };
         if (s.json) {
-            try s.out.print("{s}\n", .{text});
+            try writeJson(s.out, text);
             return s.out.flush();
         }
         if (v.object.get("result")) |r| {
@@ -588,15 +640,15 @@ const max_depth = 64;
 /// How deep an event's member is shown before `...`.
 const max_shown_depth = 8;
 
-/// Text from the app as it is, but control characters (C0 but tab and
-/// newline, DEL, C1 in UTF-8) as `\xNN`: a log line can't move the
-/// terminal's cursor, clear it or set its title.
+/// Text from the app as it is, but control characters (C0 but tab, DEL,
+/// C1 in UTF-8) as `\xNN`: a log line can't move the terminal's cursor,
+/// clear it, set its title or pass for another line.
 fn writeClean(w: *Writer, text: []const u8) Writer.Error!void {
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const ch = text[i];
         const c1 = ch == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] < 0xa0;
-        if ((ch < 0x20 and ch != '\n' and ch != '\t') or ch == 0x7f) {
+        if ((ch < 0x20 and ch != '\t') or ch == 0x7f) {
             try w.print("\\x{x:0>2}", .{ch});
         } else if (c1) {
             try w.print("\\xc2\\x{x:0>2}", .{text[i + 1]});
@@ -631,6 +683,7 @@ fn writeValue(w: *Writer, v: std.json.Value, depth: u8) Writer.Error!void {
             }
             try w.writeByte('}');
         },
+        .string => |t| try writeString(w, t),
         else => std.json.Stringify.value(v, .{}, w) catch return error.WriteFailed,
     }
 }
@@ -678,8 +731,48 @@ fn writeNode(w: *Writer, n: std.json.Value) Writer.Error!bool {
     return true;
 }
 
+/// `s` as a JSON string as std.json escapes it, DEL and C1 (in UTF-8)
+/// as `\u00XX` too, which JSON leaves as they are.
 fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
-    std.json.Stringify.value(s, .{}, w) catch return error.WriteFailed;
+    try w.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        switch (ch) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            '\r' => try w.writeAll("\\r"),
+            0...0x08, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try w.print("\\u00{x:0>2}", .{ch}),
+            else => if (ch == 0xc2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] < 0xa0) {
+                try w.print("\\u00{x:0>2}", .{s[i + 1]});
+                i += 1;
+            } else try w.writeByte(ch),
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// JSON text with DEL and C1 (in UTF-8) as `\u00XX`: in valid JSON they
+/// can only be in strings, where the escape means the same.
+fn writeJsonText(w: *Writer, text: []const u8) Writer.Error!void {
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const ch = text[i];
+        if (ch == 0x7f) {
+            try w.writeAll("\\u007f");
+        } else if (ch == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] < 0xa0) {
+            try w.print("\\u00{x:0>2}", .{text[i + 1]});
+            i += 1;
+        } else try w.writeByte(ch);
+    }
+}
+
+/// A reply as it came (`--json`), a line, DEL and C1 escaped.
+fn writeJson(w: *Writer, text: []const u8) Writer.Error!void {
+    try writeJsonText(w, text);
+    try w.writeByte('\n');
 }
 
 fn writeBounds(w: *Writer, n: std.json.Value) Writer.Error!void {
@@ -760,6 +853,14 @@ fn numberOf(v: std.json.Value, name: []const u8) f64 {
     };
 }
 
+/// Whether a node can be clicked: not clipped out, of some size.
+fn shown(n: std.json.Value) bool {
+    const state = if (n == .object) n.object.get("state") orelse .null else .null;
+    if (field(state, "clipped", .bool) orelse false) return false;
+    const b = if (n == .object) n.object.get("bounds") orelse return false else return false;
+    return numberOf(b, "w") > 0 and numberOf(b, "h") > 0;
+}
+
 fn centre(n: std.json.Value) ?[2]f64 {
     const b = if (n == .object) n.object.get("bounds") orelse return null else return null;
     return .{ numberOf(b, "x") + numberOf(b, "w") / 2, numberOf(b, "y") + numberOf(b, "h") / 2 };
@@ -771,16 +872,16 @@ fn number(text: []const u8) ?f64 {
     return if (std.math.isFinite(f) and @abs(f) <= 1e7) f else null;
 }
 
+/// Any finite number (a value `set` sends).
+fn finite(text: []const u8) ?f64 {
+    const f = std.fmt.parseFloat(f64, text) catch return null;
+    return if (std.math.isFinite(f)) f else null;
+}
+
 /// `x,y`.
 fn point(text: []const u8) ?[2]f64 {
     const comma = std.mem.indexOfScalar(u8, text, ',') orelse return null;
     return .{ number(text[0..comma]) orelse return null, number(text[comma + 1 ..]) orelse return null };
-}
-
-/// A role's name as the tree writes it: `button`, `tab_panel`.
-fn isRoleName(text: []const u8) bool {
-    for (text) |ch| if (!std.ascii.isLower(ch) and ch != '_') return false;
-    return true;
 }
 
 fn boolOf(text: []const u8) ?bool {
@@ -809,6 +910,9 @@ fn list(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const [
 pub const Real = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    /// How long a follow waits for its reply (connecting and sending
+    /// included).
+    reply_ms: i64 = call_timeout_ms,
 
     /// The longest line a follow reads: a reply's backlog (a 256 KiB
     /// ring's records as JSON, escaped).
@@ -821,18 +925,22 @@ pub const Real = struct {
 
     /// Sends `method` once, then hands `sink.line` each line that comes
     /// (the reply, then notifications) until the app hangs up
-    /// (`DebugServerGone`). Blocks: the command line waits for it.
+    /// (`DebugServerGone`). Connecting, sending and the reply within
+    /// `reply_ms` (else `TimedOut`: an app stopped or stuck), then it
+    /// blocks: the command line waits for what comes.
     pub fn follow(r: *Real, path: []const u8, method: []const u8, params: []const u8, sink: anytype) !void {
         var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
         if (path.len >= addr.path.len) return error.DebugServerGone;
         @memcpy(addr.path[0..path.len], path);
-        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        const deadline = now() + r.reply_ms;
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         if (linux.errno(rc) != .SUCCESS) return error.DebugServerGone;
         const fd: linux.fd_t = @intCast(rc);
         defer _ = linux.close(fd);
         while (true) switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
             .SUCCESS => break,
             .INTR => {},
+            .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline), // its backlog is full
             else => return error.DebugServerGone,
         };
         var request: std.Io.Writer.Allocating = .init(r.gpa);
@@ -845,29 +953,59 @@ pub const Real = struct {
             switch (linux.errno(n)) {
                 .SUCCESS => done += n,
                 .INTR => {},
+                .AGAIN => try waitFor(fd, linux.POLL.OUT, deadline),
                 else => return error.DebugServerGone,
             }
         }
         var pending: std.ArrayList(u8) = .empty;
         defer pending.deinit(r.gpa);
+        // Where the search for the next line's end goes on from.
+        var scanned: usize = 0;
+        var replied = false;
         var buf: [64 << 10]u8 = undefined;
         while (true) {
+            if (replied) try waitFor(fd, linux.POLL.IN, null) else try waitFor(fd, linux.POLL.IN, deadline);
             const n = linux.read(fd, &buf, buf.len);
             switch (linux.errno(n)) {
                 .SUCCESS => if (n == 0) return error.DebugServerGone,
-                .INTR => continue,
+                .INTR, .AGAIN => continue,
                 else => return error.DebugServerGone,
             }
             try pending.appendSlice(r.gpa, buf[0..n]);
             var start: usize = 0;
-            while (std.mem.indexOfScalarPos(u8, pending.items, start, '\n')) |end| {
+            while (std.mem.indexOfScalarPos(u8, pending.items, scanned, '\n')) |end| {
                 const text = std.mem.trimEnd(u8, pending.items[start..end], "\r");
                 start = end + 1;
+                scanned = start;
+                replied = true;
                 if (text.len > 0) try sink.line(text);
             }
             pending.replaceRangeAssumeCapacity(0, start, &.{});
+            scanned = pending.items.len;
             if (pending.items.len > max_line) return error.BadReply;
         }
+    }
+
+    /// Waits until `fd` is ready for `events`, or the deadline (null:
+    /// none) passes.
+    fn waitFor(fd: linux.fd_t, events: i16, deadline: ?i64) error{ TimedOut, DebugServerGone }!void {
+        while (true) {
+            const left: i32 = if (deadline) |d| @intCast(std.math.clamp(d - now(), 0, std.math.maxInt(i32))) else -1;
+            if (left == 0) return error.TimedOut;
+            var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+            const ready = linux.poll(&pfd, 1, left);
+            switch (linux.errno(ready)) {
+                .SUCCESS => if (ready > 0) return,
+                .INTR => {},
+                else => return error.DebugServerGone,
+            }
+        }
+    }
+
+    fn now() i64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(ts.nsec, std.time.ns_per_ms);
     }
 
     pub fn save(r: *Real, path: []const u8, bytes: []const u8) !void {

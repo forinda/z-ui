@@ -117,6 +117,10 @@ const Ran = struct {
 };
 
 fn runIn(fake: *Fake, apps: []const discover.Found, args: []const []const u8) Ran {
+    return runApps(fake, .{ .found = apps, .total = apps.len }, args);
+}
+
+fn runApps(fake: *Fake, apps: cli.Apps, args: []const []const u8) Ran {
     var r: Ran = .{ .code = 0, .out = .init(testing.allocator), .err = .init(testing.allocator) };
     r.code = cli.run(testing.allocator, args, apps, fake, &r.out.writer, &r.err.writer);
     return r;
@@ -443,7 +447,7 @@ test "#945 logs: its filters, each line as std's log writes it, dropped lines on
         defer r.deinit();
         try testing.expectEqual(@as(u8, 3), r.code);
         try testing.expectEqualStrings("{\"follow\":true,\"level\":\"warning\",\"scopes\":[\"x11\",\"core\"]}", fake.only("logs").?.params);
-        try testing.expectEqualStrings("01:02:03.004 info(core): hello\n00:00:00.000 warning(x11): a\nb\n00:00:00.000 info(c\\x1b): \\x1b[2Jx\\xc2\\x9b\\x07\t\n", r.stdout());
+        try testing.expectEqualStrings("01:02:03.004 info(core): hello\n00:00:00.000 warning(x11): a\\x0ab\n00:00:00.000 info(c\\x1b): \\x1b[2Jx\\xc2\\x9b\\x07\t\n", r.stdout());
         try has(r.stderr(), "12 log lines dropped");
         try has(r.stderr(), "went away");
     }
@@ -575,7 +579,7 @@ test "#945 out of memory anywhere exits 1, nothing leaked" {
         defer out.deinit();
         var err: std.Io.Writer.Allocating = .init(testing.allocator);
         defer err.deinit();
-        const code = cli.run(failing.allocator(), &.{ "tap", "button:Save" }, &one, &fake, &out.writer, &err.writer);
+        const code = cli.run(failing.allocator(), &.{ "tap", "button:Save" }, .{ .found = &one, .total = 1 }, &fake, &out.writer, &err.writer);
         if (!failing.has_induced_failure) {
             try testing.expectEqual(@as(u8, 0), code);
             break;
@@ -698,6 +702,14 @@ const Log = @import("log.zig");
 
 const OkApp = struct {
     clicks: u32 = 0,
+    zoom: f64 = 1,
+
+    fn zoomOf(a: *OkApp) f64 {
+        return a.zoom;
+    }
+    fn setZoom(a: *OkApp, z: f64) !void {
+        a.zoom = z;
+    }
 
     fn build(a: *OkApp, f: *Ui.Frame) !void {
         const id = f.id(@src(), 0);
@@ -717,7 +729,7 @@ const Live = struct {
 
     fn go(l: *Live) void {
         var real: cli.Real = .{ .io = testing.io, .gpa = testing.allocator };
-        l.code = cli.run(testing.allocator, l.args, l.apps, &real, &l.out.writer, &l.err.writer);
+        l.code = cli.run(testing.allocator, l.args, .{ .found = l.apps, .total = l.apps.len }, &real, &l.out.writer, &l.err.writer);
         l.done.store(true, .release);
     }
 
@@ -745,13 +757,14 @@ test "#945 against a real debug server: tap by label clicks the app, shot saves 
     var w: Headless = try .open(testing.allocator, 16, 16, 1);
     defer w.close();
     var a: OkApp = .{};
+    try ui.values.add("zoom", &a, OkApp.zoomOf, OkApp.setZoom);
     w.advance(16);
     try ui.run(testing.io, &w, &a, OkApp.build); // a first frame: the tree
 
     const apps = [_]discover.Found{app(path, "ok.App", 7)};
     var shot_buf: [discover.max_path]u8 = undefined;
     const shot_path = try rt.sub(&shot_buf, "s.png");
-    for ([_][]const []const u8{ &.{ "tap", "OK" }, &.{ "shot", shot_path } }) |args| {
+    for ([_][]const []const u8{ &.{ "tap", "OK" }, &.{ "shot", shot_path }, &.{ "set", "zoom", "1.5" } }) |args| {
         var live: Live = .{ .args = args, .apps = &apps };
         defer live.deinit();
         const t = try std.Thread.spawn(.{}, Live.go, .{&live});
@@ -767,6 +780,7 @@ test "#945 against a real debug server: tap by label clicks the app, shot saves 
     w.advance(16);
     try ui.run(testing.io, &w, &a, OkApp.build); // the click heard
     try testing.expectEqual(@as(u32, 1), a.clicks);
+    try testing.expectEqual(@as(f64, 1.5), a.zoom);
     var file_buf: [4096]u8 = undefined;
     const saved = try std.Io.Dir.cwd().readFile(testing.io, shot_path, &file_buf);
     try testing.expectEqualSlices(u8, "\x89PNG", saved[0..4]);
@@ -793,4 +807,166 @@ test "#945 against a real debug server: tap by label clicks the app, shot saves 
     try has(live.out.written(), " warning(core): kept\n");
     try has(live.out.written(), " error(x11): later\n");
     try has(live.err.written(), "went away");
+}
+
+test "#945 review: set by the kind get names, not the value's JSON type; a float any finite number" {
+    const Case = struct { got: []const u8, given: []const u8, sent: ?[]const u8 };
+    for ([_]Case{
+        // The server writes a float of 2.0 as `2`.
+        .{ .got = "{\"name\":\"zoom\",\"kind\":\"float\",\"value\":2,\"writable\":true}", .given = "1.5", .sent = "1.5" },
+        // A float that isn't finite comes as null.
+        .{ .got = "{\"name\":\"zoom\",\"kind\":\"float\",\"value\":null,\"writable\":true}", .given = "0.5", .sent = "0.5" },
+        // Past the debug server's pixel limit.
+        .{ .got = "{\"name\":\"zoom\",\"kind\":\"float\",\"value\":1.5,\"writable\":true}", .given = "2.5e7", .sent = "25000000" },
+        .{ .got = "{\"name\":\"zoom\",\"kind\":\"float\",\"value\":1.5,\"writable\":true}", .given = "inf", .sent = null },
+        .{ .got = "{\"name\":\"n\",\"kind\":\"int\",\"value\":3,\"writable\":true}", .given = "1.5", .sent = null },
+        .{ .got = "{\"name\":\"t\",\"kind\":\"text\",\"value\":\"\",\"writable\":true}", .given = "4", .sent = "\"4\"" },
+        .{ .got = "{\"name\":\"b\",\"kind\":\"bool\",\"value\":false,\"writable\":true}", .given = "on", .sent = "true" },
+        .{ .got = "{\"name\":\"b\",\"kind\":\"colour\",\"value\":false,\"writable\":true}", .given = "on", .sent = null },
+    }) |c| {
+        var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "get", .reply = .{ .result = c.got } }} };
+        defer fake.deinit();
+        var r = runIn(&fake, &one, &.{ "set", "n", c.given });
+        defer r.deinit();
+        if (c.sent) |s| {
+            try testing.expectEqual(@as(u8, 0), r.code);
+            const want = try std.fmt.allocPrint(testing.allocator, "{{\"name\":\"n\",\"value\":{s}}}", .{s});
+            defer testing.allocator.free(want);
+            try testing.expectEqualStrings(want, fake.only("set").?.params);
+        } else {
+            try testing.expect(r.code != 0);
+            try testing.expect(fake.only("set") == null);
+        }
+    }
+}
+
+const hidden_tree =
+    \\[{"role":"window","label":"Ex","value":"","description":"","state":{},"bounds":{"x":0,"y":0,"w":200,"h":100},"parent":null,"depth":0},
+    \\{"role":"button","label":"Save","value":"","description":"","state":{"clipped":true},"bounds":{"x":0,"y":0,"w":10,"h":10},"parent":0,"depth":1},
+    \\{"role":"button","label":"Save","value":"","description":"","state":{"clipped":false},"bounds":{"x":20,"y":25,"w":0,"h":10},"parent":0,"depth":1},
+    \\{"role":"button","label":"Save","value":"","description":"","state":{"clipped":false},"bounds":{"x":40,"y":20,"w":20,"h":10},"parent":0,"depth":1},
+    \\{"role":"button","label":"Gone","value":"","description":"","state":{"clipped":true},"bounds":{"x":0,"y":0,"w":10,"h":10},"parent":0,"depth":1},
+    \\{"role":"label","label":"note: unsaved","value":"","description":"","state":{},"bounds":{"x":0,"y":50,"w":10,"h":10},"parent":0,"depth":1}]
+;
+
+test "#945 review: tap and scroll pass over clipped and empty nodes, telling how many; a prefix only a role's name is a role" {
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = hidden_tree } }} };
+    defer fake.deinit();
+    {
+        var r = runIn(&fake, &one, &.{ "tap", "Save" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("{\"x\":50,\"y\":25}", fake.only("click").?.params);
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "scroll", "button:Save", "5" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("{\"x\":50,\"y\":25,\"dx\":0,\"dy\":5}", fake.only("scroll").?.params);
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "tap", "Gone" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 4), r.code);
+        try has(r.stderr(), "1 out of view");
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "tap", "note: unsaved" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("{\"x\":5,\"y\":55}", fake.only("click").?.params);
+    }
+}
+
+test "#945 review: DEL and C1 from the app escaped in words and in --json; a newline in an event's member name too" {
+    const tree = "[{\"role\":\"button\",\"label\":\"a\x7fb\xc2\x9bc\",\"value\":\"\",\"description\":\"\",\"state\":{},\"bounds\":{\"x\":0,\"y\":0,\"w\":2,\"h\":2},\"parent\":null,\"depth\":0}]";
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = tree } }}, .lines = &.{
+        "{\"id\":1,\"result\":[]}",
+        "{\"method\":\"event\",\"params\":{\"seq\":0,\"time\":0,\"kind\":\"key\",\"window\":0,\"x\\ny\":\"\x7f\"}}",
+    } };
+    defer fake.deinit();
+    {
+        var r = runIn(&fake, &one, &.{"tree"});
+        defer r.deinit();
+        try testing.expectEqualStrings("button \"a\\u007fb\\u009bc\" 0,0 2x2\n", r.stdout());
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "--json", "tree" });
+        defer r.deinit();
+        try has(r.stdout(), "\"a\\u007fb\\u009bc\"");
+        try testing.expect(std.mem.indexOfAny(u8, r.stdout(), "\x7f\xc2") == null);
+    }
+    {
+        var r = runIn(&fake, &one, &.{"events"});
+        defer r.deinit();
+        try testing.expectEqualStrings("00:00:00.000 key w0 x\\x0ay=\"\\u007f\"\n", r.stdout());
+    }
+    {
+        var r = runIn(&fake, &one, &.{ "--json", "events" });
+        defer r.deinit();
+        try testing.expect(std.mem.indexOfScalar(u8, r.stdout(), 0x7f) == null);
+        try has(r.stdout(), "\\u007f");
+    }
+}
+
+test "#945 review: no runtime directory exits 2; apps past the listing told; several lists the matches; a number no pid has names an id" {
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "windows", .reply = .{ .result = "[]" } }} };
+    defer fake.deinit();
+    for ([_][]const u8{ "windows", "devices" }) |cmd| {
+        var r = runApps(&fake, .{ .no_runtime = true }, &.{cmd});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 2), r.code);
+        try has(r.stderr(), "XDG_RUNTIME_DIR");
+    }
+    const three = [_]discover.Found{ app("/r/zui/1234-1.sock", "1234", 1), app("/r/zui/a.A-2.sock", "a.A", 2), app("/r/zui/a.A-3.sock", "a.A", 3) };
+    {
+        var r = runApps(&fake, .{ .found = three[0..1], .total = 70 }, &.{"windows"});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 3), r.code);
+        try has(r.stderr(), "70");
+    }
+    {
+        var r = runApps(&fake, .{ .found = three[0..1], .total = 70 }, &.{"devices"});
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try has(r.stderr(), "69 more");
+    }
+    {
+        var r = runIn(&fake, &three, &.{ "-a", "a.A", "windows" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 3), r.code);
+        try has(r.stderr(), "2 zui apps");
+        try testing.expect(std.mem.indexOf(u8, r.stderr(), "1234") == null);
+    }
+    {
+        var r = runIn(&fake, &three, &.{ "-a", "1234", "windows" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("/r/zui/1234-1.sock", fake.calls.items[fake.calls.items.len - 1].path);
+    }
+    {
+        var r = runIn(&fake, &three, &.{ "-a", "3", "windows" });
+        defer r.deinit();
+        try testing.expectEqual(@as(u8, 0), r.code);
+        try testing.expectEqualStrings("/r/zui/a.A-3.sock", fake.calls.items[fake.calls.items.len - 1].path);
+    }
+}
+
+test "#945 review: cli.Real's follow times out when the app never answers its request" {
+    var rt: discover.TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    var buf: [discover.max_path]u8 = undefined;
+    const path = try rt.sub(&buf, "stopped.sock");
+    const fd = try listenAt(path);
+    defer _ = linux.close(fd);
+    var real: cli.Real = .{ .io = testing.io, .gpa = testing.allocator, .reply_ms = 50 };
+    var silent: Peer = .{ .fd = fd, .answer = null };
+    const t = try std.Thread.spawn(.{}, Peer.serve, .{&silent});
+    var lines: Lines = .{ .gpa = testing.allocator };
+    defer lines.deinit();
+    const got = real.follow(path, "logs", "{\"follow\":true}", &lines);
+    _ = linux.shutdown(fd, linux.SHUT.RDWR);
+    t.join();
+    try testing.expectError(error.TimedOut, got);
 }

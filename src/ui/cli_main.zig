@@ -18,12 +18,15 @@ pub fn main(init: std.process.Init) void {
     for (args, argv[1..]) |*a, v| a.* = std.mem.span(v);
 
     var found: [discover.max_found]discover.Found = undefined;
-    const n = if (discover.runtimeDir(init.environ_map)) |runtime| discover.list(runtime, &found) else 0;
+    const apps: cli.Apps = if (discover.runtimeDir(init.environ_map)) |runtime| blk: {
+        const got = discover.listing(runtime, &found);
+        break :blk .{ .found = found[0..got.len], .total = got.total };
+    } else .{ .no_runtime = true };
 
     var out_buf: [16 << 10]u8 = undefined;
     var out = std.Io.File.stdout().writer(io, &out_buf);
     var err_buf: [4 << 10]u8 = undefined;
     var err = std.Io.File.stderr().writer(io, &err_buf);
     var real: cli.Real = .{ .io = io, .gpa = gpa };
-    std.process.exit(cli.run(gpa, args, found[0..n], &real, &out.interface, &err.interface));
+    std.process.exit(cli.run(gpa, args, apps, &real, &out.interface, &err.interface));
 }
