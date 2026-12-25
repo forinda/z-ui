@@ -379,6 +379,10 @@ pub const Settings = @import("core/Settings.zig");
 /// after changes, a file that doesn't read kept aside (#838,
 /// `Persisted.load`, `changed`, `poll`, `save`).
 pub const Persisted = @import("core/Persisted.zig").Persisted;
+/// Undo and redo of an app's own changes, as commands grouped into
+/// steps; the Edit menu and Ctrl+Z go to a focused text widget first
+/// (#837, `History.do`, `undo`, `redo`, `actions`, `edit`).
+pub const History = @import("core/History.zig").History;
 /// Media by name, loaded once off the frame thread and shared (#880,
 /// `Ui.assets`, `Frame.asset`).
 pub const Assets = @import("core/Assets.zig");
@@ -652,6 +656,7 @@ test {
     _ = @import("core/validate.zig");
     _ = @import("core/value.zig");
     _ = @import("core/Persisted.zig");
+    _ = @import("core/History.zig");
     _ = @import("widgets/label.zig");
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");
