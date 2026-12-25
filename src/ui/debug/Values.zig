@@ -150,6 +150,14 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
+/// Removes every value registered with `ctx` (a `State` going).
+pub fn removeCtx(v: *Values, ctx: *anyopaque) void {
+    var i: usize = 0;
+    while (i < v.entries.items.len) {
+        if (v.entries.items[i].ctx == ctx) _ = v.entries.orderedRemove(i) else i += 1;
+    }
+}
+
 /// Unregisters `name`; false when there was none.
 pub fn remove(v: *Values, name: []const u8) bool {
     for (v.entries.items, 0..) |*e, i| if (std.mem.eql(u8, e.name(), name)) {

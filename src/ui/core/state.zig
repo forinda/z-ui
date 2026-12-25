@@ -19,7 +19,8 @@
 // remembers at most `max_inputs` inputs (past them it computes on every
 // read, logged once). A read of a value the last `Reads.recent` reads hold is
 // recorded once, repeats farther back kept (a list of rows reading
-// more than that many values each records them per row). No builder binding to a `State` yet.
+// more than that many values each records them per row). No builder binding to a `State` yet. `expose` shows no text: a
+// `State` holding a slice would hand the console a borrowed one.
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
@@ -176,9 +177,55 @@ pub fn State(comptime T: type) type {
             return .{ .ui = ui, .value = value };
         }
 
-        /// Drops the windows' reads of it (loop thread).
+        /// Drops the windows' reads of it, and its name in the debug
+        /// console's values if `expose` gave it one (loop thread).
         pub fn deinit(s: *Self) void {
-            if (s.ui) |ui| ui.forget(&s.version);
+            if (s.ui) |ui| {
+                ui.forget(&s.version);
+                ui.values.removeCtx(s);
+            }
+        }
+
+        /// What the debug console sees it as (`expose`): a bool, an
+        /// integer, a float, or an enum by its name.
+        const Shown = switch (@typeInfo(T)) {
+            .bool => bool,
+            .int => i64,
+            .float => f64,
+            .@"enum" => []const u8,
+            else => void,
+        };
+
+        /// Names it in the debug console's values (#839, `Ui.values`: the
+        /// debug server's `values`, `get`, `set`, `zui get`/`set`): read
+        /// as `peek`, set as `set`, so the windows that read it are built
+        /// again. Bools, integers (within an i64; a set outside `T`'s
+        /// range refused), floats and enums (by name) only. Nothing with
+        /// no `Ui`. `deinit` takes the name back.
+        pub fn expose(s: *Self, name: []const u8) @import("../debug/Values.zig").AddError!void {
+            if (Shown == void) @compileError("State(" ++ @typeName(T) ++ ").expose: bools, integers, floats and enums only");
+            const ui = s.ui orelse return;
+            try ui.values.add(name, s, shownOf, setShown);
+        }
+
+        fn shownOf(s: *Self) Shown {
+            const v = s.peek();
+            return switch (@typeInfo(T)) {
+                .bool, .float => v,
+                .int => std.math.cast(i64, v) orelse if (v < 0) std.math.minInt(i64) else std.math.maxInt(i64),
+                .@"enum" => @tagName(v),
+                else => unreachable,
+            };
+        }
+
+        fn setShown(s: *Self, x: Shown) error{InvalidValue}!void {
+            s.set(switch (@typeInfo(T)) {
+                .bool => x,
+                .float => @floatCast(x),
+                .int => std.math.cast(T, x) orelse return error.InvalidValue,
+                .@"enum" => std.meta.stringToEnum(T, x) orelse return error.InvalidValue,
+                else => unreachable,
+            });
         }
 
         /// The value, read by `by`: a frame (its window is built again
@@ -521,4 +568,74 @@ test "#834: a Derived past max_inputs computes on every read and its readers fol
     try testing.expect(reads.lost);
     states[max_inputs].set(2);
     try testing.expectEqual(max_inputs + 2, d.get(&f, &states, Many.sum));
+}
+
+/// Test-only: two windows both reading `s`; set once, from another
+/// thread, in the second frame built.
+const BothRead = struct {
+    s: *State(u32),
+    frames: [2]u32 = .{ 0, 0 },
+    after: [2]u32 = .{ 0, 0 },
+    seen: [2]u32 = .{ 0, 0 },
+    done: bool = false,
+    fn build(app: *BothRead, f: *Ui.Frame) !void {
+        for (f.events) |e| if (e == .close) return;
+        const i: usize = @intCast(@backingInt(f.window_id));
+        app.frames[i] += 1;
+        if (app.done) app.after[i] += 1;
+        app.seen[i] = app.s.get(f);
+        if (!app.done and app.frames[0] + app.frames[1] == 2) {
+            app.done = true;
+            try setFrom(app.s, 9);
+        }
+    }
+};
+
+test "#839: a State both windows read: one set builds both again, each once, and both see it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: State(u32) = .init(&ui, 1);
+    defer s.deinit();
+    var app: BothRead = .{ .s = &s };
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(200);
+    try ui.run(testing.io, &w, &app, BothRead.build);
+    try testing.expectEqual([2]u32{ 1, 1 }, app.after);
+    try testing.expectEqual([2]u32{ 9, 9 }, app.seen);
+}
+
+test "#839: expose names a State in the debug console's values: read as peek, set as set, gone with it" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const Mode = enum { list, grid };
+    var count: State(u8) = .init(&ui, 3);
+    var ratio: State(f32) = .init(&ui, 0.5);
+    var mode: State(Mode) = .init(&ui, .list);
+    defer ratio.deinit();
+    defer mode.deinit();
+    try count.expose("count");
+    try ratio.expose("ratio");
+    try mode.expose("mode");
+    try testing.expectEqual(3, ui.values.find("count").?.read().int);
+    try testing.expectEqualStrings("list", ui.values.find("mode").?.read().text);
+    const v0 = count.version.n.load(.monotonic);
+    try ui.values.set("count", .{ .int = 7 });
+    try testing.expectEqual(7, count.peek());
+    try testing.expect(count.version.n.load(.monotonic) != v0);
+    try testing.expectError(error.InvalidValue, ui.values.set("count", .{ .int = 300 })); // past a u8
+    try testing.expectEqual(7, count.peek());
+    try ui.values.set("mode", .{ .text = "grid" });
+    try testing.expectEqual(Mode.grid, mode.peek());
+    try testing.expectError(error.InvalidValue, ui.values.set("mode", .{ .text = "table" }));
+    try ui.values.set("ratio", .{ .float = 0.25 });
+    try testing.expectEqual(0.25, ratio.peek());
+    try testing.expectError(error.DuplicateValue, count.expose("count"));
+    count.deinit();
+    try testing.expect(ui.values.find("count") == null);
+    try testing.expect(ui.values.find("mode") != null);
+    // No Ui: nothing to name it in.
+    var lone: State(bool) = .init(null, false);
+    try lone.expose("lone");
 }

@@ -2115,3 +2115,37 @@ test "review of #946: a read-only value is read-only whatever the kind sent" {
     try runConsole(&s, &app);
     try testing.expectEqualStrings("read-only", errorOf(try s.reply(arena)));
 }
+
+/// An app whose frames read a `State` the console sees (#839).
+const StateApp = struct {
+    count: *@import("../core/state.zig").State(i32),
+    seen: i32 = 0,
+    fn build(app: *StateApp, f: *Ui.Frame) !void {
+        app.seen = app.count.get(f);
+    }
+};
+
+test "#839: a State exposed is listed and set over the debug socket; the window reading it sees the set" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var count: @import("../core/state.zig").State(i32) = .init(&s.ui, 2);
+    defer count.deinit();
+    try count.expose("count");
+    var app: StateApp = .{ .count = &count };
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, StateApp.build);
+    try testing.expectEqual(2, app.seen);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"values\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"set\",\"params\":{\"name\":\"count\",\"value\":5}}");
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, StateApp.build);
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqualStrings("count", list[0].object.get("name").?.string);
+    try testing.expectEqual(2, list[0].object.get("value").?.integer);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqual(5, app.seen);
+}
