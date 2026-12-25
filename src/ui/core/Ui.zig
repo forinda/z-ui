@@ -1188,8 +1188,11 @@ pub const Frame = struct {
     /// Downloads (`download`) answered since the last frame, oldest
     /// first, each id once; in the frame's arena.
     downloaded: []const Downloaded = &.{},
-    /// Every download in flight as this frame began, whichever window
-    /// started it (`progressOf`).
+    /// Every request in flight as this frame began (`fetch` and
+    /// `download`; zui's own never), whichever window started it
+    /// (`progressOf`): bytes received and sent so far.
+    transfers: []const Net.Progress = &.{},
+    /// The downloads among `transfers`.
     downloading: []const Net.Progress = &.{},
     /// Where `fetch` sends requests; null in frames built by hand.
     net: ?*Net = null,
@@ -1689,7 +1692,11 @@ pub const Frame = struct {
     /// once (nothing sent) as `zui.net.FetchError` says. `Ui.gpa` must be
     /// thread-safe: requests allocate from other threads. With
     /// `request.stream` the body comes as it arrives, in frames'
-    /// `chunks`: a chat's reply, an AI completion, a feed.
+    /// `chunks`: a chat's reply, an AI completion, a feed. Frames
+    /// meanwhile have its progress (`progressOf`: bytes received of
+    /// the total when the server said it, bytes of the body sent,
+    /// `Progress.sentFraction` for an upload), asked every
+    /// `zui.net.progress_ms` while bytes move.
     pub fn fetch(f: *Frame, request: FetchRequest) Net.FetchError!u32 {
         const n = f.net orelse return error.NoIo;
         return n.fetch(request, f.time_ms);
@@ -1793,10 +1800,11 @@ pub const Frame = struct {
         return d.deleteSecret(key);
     }
 
-    /// Download `download_id`'s progress as this frame began; null when it isn't
-    /// in flight (not started, or answered).
-    pub fn progressOf(f: *const Frame, download_id: u32) ?Net.Progress {
-        for (f.downloading) |p| if (p.id == download_id) return p;
+    /// Request `request_id`'s progress (a `fetch`'s or a `download`'s) as this
+    /// frame began; null when it isn't in flight (not started, or
+    /// answered).
+    pub fn progressOf(f: *const Frame, request_id: u32) ?Net.Progress {
+        for (f.transfers) |p| if (p.id == request_id) return p;
         return null;
     }
 
@@ -5085,7 +5093,12 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const socket_events: []const SocketEvent = if (ui.hold_events or !is_main) &.{} else try Net.sockets.take(&ui.net, arena);
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
-    const downloading = try ui.net.progress(arena);
+    const transfers = try ui.net.progress(arena);
+    const downloading = downloading: {
+        var list: std.ArrayList(Net.Progress) = .empty;
+        for (transfers) |p| if (p.download) try list.append(arena, p);
+        break :downloading list.items;
+    };
     const signed_in: []const SignedIn = if (ui.hold_events or !is_main) &.{} else try ui.sign_in.take(arena);
     const signing_in = try ui.sign_in.pending(arena);
     // The app's timers, fds and posts go with the events too.
@@ -5193,6 +5206,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .server_events = server_events,
         .socket_events = socket_events,
         .downloaded = downloaded,
+        .transfers = transfers,
         .downloading = downloading,
         .net = &ui.net,
         .signed_in = signed_in,
@@ -12164,6 +12178,102 @@ test "a download from a frame: later frames see its progress, then hear it with 
     const got = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(64));
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("0123456789", got);
+}
+
+test "#913: a fetch from a frame: later frames see its progress beside a download's, then hear it once (headless)" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/f", .{tmp.sub_path});
+    const App = struct {
+        server: *TestServer,
+        ui: *Ui,
+        path: []const u8,
+        conns: [2]?*TestServer.Conn = .{ null, null },
+        frames: usize = 0,
+        fetch_id: u32 = 0,
+        download_id: u32 = 0,
+        seen: ?Net.Progress = null,
+        transfers: usize = 0,
+        downloading: usize = 0,
+        download_listed: bool = false,
+        heard: usize = 0,
+        body: [16]u8 = undefined,
+        body_len: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.fetched) |got| {
+                app.heard += 1;
+                const r = try got.result;
+                @memcpy(app.body[0..r.body.len], r.body);
+                app.body_len = r.body.len;
+            }
+            if (app.frames == 1) {
+                var buf: [64]u8 = undefined;
+                app.fetch_id = try f.fetch(.{ .url = app.server.url(&buf, "/a") });
+                app.conns[0] = try app.server.accept();
+                _ = try app.conns[0].?.readRequest();
+                try app.conns[0].?.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+                app.download_id = try f.download(app.server.url(&buf, "/f"), app.path, .{});
+                app.conns[1] = try app.server.accept();
+                _ = try app.conns[1].?.readRequest();
+                try app.conns[1].?.send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n01");
+                try waitFor(app.ui, .moved);
+                return;
+            }
+            if (app.seen == null) if (f.progressOf(app.fetch_id)) |p| {
+                app.seen = p;
+                app.transfers = f.transfers.len;
+                app.downloading = f.downloading.len;
+                app.download_listed = f.downloading[0].id == app.download_id and f.progressOf(app.download_id) != null;
+                try app.conns[0].?.send("456789");
+                try app.conns[1].?.send("23");
+                for (&app.conns) |*c| {
+                    TestServer.done(c.*.?);
+                    c.* = null;
+                }
+                try waitFor(app.ui, .answered);
+            };
+        }
+        fn waitFor(u: *Ui, what: enum { moved, answered }) !void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            for (0..5000) |_| {
+                const ready = switch (what) {
+                    .moved => moved: {
+                        const got = try u.net.progress(arena.allocator());
+                        if (got.len != 2) break :moved false;
+                        break :moved got[0].received == 4 and got[1].received == 2;
+                    },
+                    .answered => !u.net.busy(),
+                };
+                if (ready) return;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TestTimedOut;
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .server = &server, .ui = &ui, .path = path };
+    defer for (app.conns) |c| if (c) |conn| TestServer.done(conn);
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expectEqual(4, app.seen.?.received);
+    try testing.expectEqual(10, app.seen.?.total.?);
+    try testing.expect(!app.seen.?.download);
+    try testing.expectEqual(2, app.transfers);
+    try testing.expectEqual(1, app.downloading);
+    try testing.expect(app.download_listed);
+    try testing.expectEqual(1, app.heard); // once, though its frame is built again
+    try testing.expectEqualStrings("0123456789", app.body[0..app.body_len]);
 }
 
 test "#519: a device sign-in from a frame: frames see its user code, then hear its token once (headless)" {
