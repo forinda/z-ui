@@ -485,6 +485,8 @@ test {
     _ = @import("net/Net.zig");
     _ = @import("net/sse.zig");
     _ = @import("net/websocket.zig");
+    _ = @import("net/hpack.zig");
+    _ = @import("net/h2.zig");
     _ = @import("net/sockets.zig");
     _ = @import("net/oauth.zig");
     _ = @import("net/SignIn.zig");
