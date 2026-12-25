@@ -993,6 +993,11 @@ pub const Frame = struct {
     input_clips: std.ArrayList(InputClip) = .empty,
     /// #954: the transforms pushed (`pushTransform`) and not yet popped.
     transforms: std.ArrayList(OpenTransform) = .empty,
+    /// #953: the regions where each `beginWithin` not yet ended began.
+    withins: std.ArrayList(usize) = .empty,
+    /// #953: an end that can't fail ran out of memory (a style's,
+    /// `widgets.common.Styled.end`): `end` fails with it.
+    out_of_memory: bool = false,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -1602,6 +1607,7 @@ pub const Frame = struct {
     pub fn pushTransform(f: *Frame, t: Transform2D) error{OutOfMemory}!void {
         try f.transforms.append(f.arena, .{
             .t = t,
+            .composed = if (f.openTransform()) |outer| t.then(outer) else t,
             .at = f.list.commands.items.len,
             .regions_from = if (f.input) |in| in.next.items.len else 0,
             .nodes_from = f.semantics.nodes.items.len,
@@ -1627,12 +1633,17 @@ pub const Frame = struct {
         const o = f.transforms.pop() orelse return;
         _ = f.clips.pop();
         try f.draw(.pop_group);
-        const ok = subtree.usable(o.t);
+        // Drawn through only when it and all of them together are (as
+        // the renderer draws, `transform.flatten`).
+        const ok = subtree.usable(o.t) and subtree.usable(o.composed);
         const cmds = f.list.commands.items;
         if (o.layer == f.currentLayer() and o.at < cmds.len and cmds[o.at] == .push_group) {
             const fonts = if (f.glyphs) |g| g.fonts.items else &.{};
-            cmds[o.at].push_group.bounds = subtree.groupBounds(o.t, cmds[o.at + 1 .. cmds.len - 1], fonts);
+            cmds[o.at].push_group.bounds = if (ok) subtree.groupBounds(o.t, cmds[o.at + 1 .. cmds.len - 1], fonts) else .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         }
+        // Nodes drawn wholly outside the clip around it are clipped.
+        const outer = f.clip();
+        const least = subtree.leastStretch(o.t);
         const inv = if (ok) o.t.inverse() else null;
         if (f.input) |in| for (in.next.items[@min(o.regions_from, in.next.items.len)..]) |*r| {
             if (inv) |i| {
@@ -1651,16 +1662,42 @@ pub const Frame = struct {
                 n.bounds.w = 0;
                 n.bounds.h = 0;
                 if (n.shown) |*sh| sh.* = n.bounds;
+                n.target = .{ 0, 0 };
+                n.state.clipped = true;
                 continue;
             }
+            const sides = n.target orelse .{ n.bounds.w, n.bounds.h };
+            n.target = .{ sides[0] * least, sides[1] * least };
             n.bounds = subtree.rectThrough(o.t, n.bounds);
             if (n.shown) |sh| n.shown = subtree.rectThrough(o.t, sh);
+            if (outer) |c| if (!overlaps(c, n.bounds)) {
+                n.state.clipped = true;
+            };
         }
     }
 
     /// A `pushTransform` not popped yet: where its group starts, and the
     /// regions and nodes since.
-    pub const OpenTransform = struct { t: Transform2D, at: usize, regions_from: usize, nodes_from: usize, layer: u32 };
+    /// `composed`: it and those open around it in its layer, from its
+    /// space to the layer's pixels.
+    pub const OpenTransform = struct { t: Transform2D, composed: Transform2D, at: usize, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// #954: from the space widgets are built in now to their layer's
+    /// pixels: the transforms open in the current layer, all together;
+    /// null when none is.
+    pub fn openTransform(f: *const Frame) ?Transform2D {
+        const open = f.transforms.items;
+        if (open.len == 0 or open[open.len - 1].layer != f.currentLayer()) return null;
+        return open[open.len - 1].composed;
+    }
+
+    /// #954: `r` (where something is laid out now) as drawn: the box
+    /// holding it through the transforms open in the current layer. A
+    /// popup's anchor, a tooltip's widget.
+    pub fn drawnRect(f: *const Frame, r: DrawList.Rect) DrawList.Rect {
+        const t = f.openTransform() orelse return r;
+        return subtree.rectThrough(t, r);
+    }
 
     /// #954 test helper: a frame with a button at `r` built through `t`
     /// (its rect drawn too, a node described), after `events`.
@@ -1756,6 +1793,57 @@ pub const Frame = struct {
             _ = try S.frame(&ui, r, inside, &.{});
             try std.testing.expect(!try S.frame(&ui, r, inside, &clickAt954(70, 30)));
         }
+    }
+
+    test "review of #954: a node built through a transform is clipped where it's drawn; through one that can't be drawn through, clipped" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 10, .y = 20, .w = 40, .h = 20 };
+        const S = struct {
+            fn clippedIn(u: *Ui, rr: DrawList.Rect, ts: []const Transform2D) !bool {
+                var f = try u.begin(200, 100, 1);
+                try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 60, .h = 100 } });
+                for (ts) |t| try f.pushTransform(t);
+                try f.describe(.{ .role = .button, .label = "OK", .bounds = rr });
+                for (ts) |_| try f.popTransform();
+                try f.draw(.pop_clip);
+                try f.end();
+                return f.semantics.nodes.items[0].state.clipped;
+            }
+        };
+        // Laid out in the clip, drawn there: not clipped.
+        try std.testing.expect(!try S.clippedIn(&ui, r, &.{.translation(5, 0)}));
+        // Moved out of it: clipped; so too nested.
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{.translation(100, 0)}));
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ .translation(50, 0), .translation(50, 0) }));
+        // Through a transform that can't be drawn through: clipped, at
+        // any level, and when each level can be but all of them can't.
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{.scaling(0, 0)}));
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ .identity, .scaling(0, 0) }));
+        const big = Transform2D.scaling(150, 150);
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ big, big }));
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(big);
+        try f.pushTransform(big);
+        try f.describe(.{ .role = .button, .label = "OK", .bounds = r });
+        try f.popTransform();
+        try f.popTransform();
+        try f.end();
+        try std.testing.expectEqual(0, f.semantics.nodes.items[0].bounds.w);
+    }
+
+    test "review of #954: drawnRect takes a rect through the transforms open in its layer" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(200, 100, 1);
+        const r: DrawList.Rect = .{ .x = 10, .y = 20, .w = 40, .h = 20 };
+        try std.testing.expectEqual(r, f.drawnRect(r));
+        try f.pushTransform(.translation(5, 0));
+        try f.pushTransform(.scaling(2, 2));
+        try expectRect954(.{ .x = 25, .y = 40, .w = 80, .h = 40 }, f.drawnRect(r), 1e-4);
+        try f.popTransform();
+        try f.popTransform();
+        try f.end();
     }
 
     test "#954: out of memory pushing and popping transforms leaks nothing" {
@@ -2723,6 +2811,7 @@ pub const Frame = struct {
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
         std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
+        if (f.out_of_memory) return error.OutOfMemory;
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -2902,6 +2991,29 @@ pub const Frame = struct {
             .key, .text, .preedit, .paste => true,
             else => false,
         };
+    }
+
+    /// #953: from here until `endWithin`, the widgets built are `widget`'s
+    /// (a card's): it's hovered (`Interaction.hovered`) while the pointer
+    /// is over `rect` or one of them, as last frame placed them, and no
+    /// region above covers it (a popup's), CSS's `:hover` on a box.
+    /// Registered before what's inside, untransformed: a card a hover
+    /// scales or moves is found where it's laid out, so its state can't
+    /// flicker. It takes nothing else; regions pass through it. Returns
+    /// how it's interacted with.
+    pub fn beginWithin(f: *Frame, widget: Id, rect: DrawList.Rect) error{OutOfMemory}!routing.Interaction {
+        const in = f.input.?;
+        try f.withins.append(f.arena, in.next.items.len);
+        errdefer _ = f.withins.pop();
+        try in.add(.{ .id = widget, .rect = rect, .sense = .{ .within = true }, .tab_stop = false });
+        return f.interaction(widget);
+    }
+
+    /// Ends the innermost `beginWithin`.
+    pub fn endWithin(f: *Frame) void {
+        const start = f.withins.pop() orelse return;
+        const items = f.input.?.next.items;
+        if (start < items.len) items[start].extent = @intCast(items.len - start - 1);
     }
 
     /// How `widget` is being interacted with this frame, without
@@ -5108,6 +5220,11 @@ fn cut(a: DrawList.Rect, b: DrawList.Rect) DrawList.Rect {
 fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
     if (a.w <= 0 or a.h <= 0 or b.w <= 0 or b.h <= 0) return false;
     return b.x < a.x + a.w and b.x + b.w > a.x and b.y < a.y + a.h and b.y + b.h > a.y;
+}
+
+// The tests written inside `Frame` (#954's).
+test {
+    _ = Frame;
 }
 
 /// A window's clipboard, for frames: the window and its methods

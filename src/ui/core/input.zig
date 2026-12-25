@@ -58,6 +58,11 @@ pub const Sense = struct {
     /// A middle press focuses it (a text field's middle-click paste), so
     /// keys and text after it in the same frame go to it.
     paste: bool = false,
+    /// #953: hovered while the pointer is over it or a region registered
+    /// inside its range (`Frame.beginWithin`, `Region.extent`), the
+    /// topmost there; takes nothing, not even hover, and passes all to
+    /// those beneath.
+    within: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -77,6 +82,9 @@ pub const Region = struct {
     /// #954: an input clip (`Frame.pushInputClip`) around the
     /// transforms, in the window's pixels.
     clip: ?Rect = null,
+    /// #953: a `Sense.within` region's range: the regions after it that
+    /// are inside it.
+    extent: u32 = 0,
 
     /// Whether the pointer at `p` (the window's pixels) is on it.
     pub fn hits(r: Region, p: Event.Point) bool {
@@ -107,6 +115,9 @@ pub const Interaction = struct {
 /// asked about. A list in the frame's arena if that ever matters.
 const max_focus_presses = 16;
 
+/// `Sense.within` regions hovered at once, at most (`Input.within_hovered`).
+pub const max_within = 8;
+
 /// Routing state, kept across frames.
 pub const Input = struct {
     gpa: std.mem.Allocator,
@@ -130,6 +141,12 @@ pub const Input = struct {
     /// Where `pressed` went down, in the frame's scale.
     pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
+    /// #953: the `Sense.within` regions hovered (`Frame.beginWithin`),
+    /// innermost last.
+    // ponytail: 8 nested; past it the outer ones aren't hovered. A
+    // list if cards nest deeper.
+    within_hovered: [max_within]Id = undefined,
+    within_n: usize = 0,
     /// The focus came with the keyboard (Tab, Shift+Tab), not a press
     /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
     focus_by_key: bool = false,
@@ -266,8 +283,41 @@ pub const Input = struct {
                 else => {},
             }
         }
-        in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
+        const at = in.inRegions(pointer, pointer_scale);
+        in.hovered = in.topmost(at, null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
+        in.hoverWithin(at);
+    }
+
+    /// The `Sense.within` regions whose range holds the topmost region
+    /// at `p` (no blocking region above it), while no press is held
+    /// outside them.
+    fn hoverWithin(in: *Input, p: ?Event.Point) void {
+        in.within_n = 0;
+        const q = p orelse return;
+        const regions = in.regions.items;
+        var top: ?usize = null;
+        var i = regions.len;
+        while (i > 0) {
+            i -= 1;
+            const r = regions[i];
+            if (r.hits(q) and !std.meta.eql(r.sense, Sense{ .context = true })) {
+                top = i;
+                break;
+            }
+        }
+        const t = top orelse return;
+        for (regions[0 .. t + 1], 0..) |r, k| {
+            if (!r.sense.within or t > k + r.extent or in.within_n == max_within) continue;
+            if (in.active != .none) {
+                const held = for (regions[k..@min(k + r.extent + 1, regions.len)]) |x| {
+                    if (x.id == in.active) break true;
+                } else false;
+                if (!held) continue;
+            }
+            in.within_hovered[in.within_n] = r.id;
+            in.within_n += 1;
+        }
     }
 
     /// A modifier (or lock) key alone: it doesn't show the focus ring,
@@ -338,7 +388,9 @@ pub const Input = struct {
     pub fn interaction(in: *const Input, id: Id) Interaction {
         if (id == .none) return .{};
         return .{
-            .hovered = in.hovered == id,
+            .hovered = in.hovered == id or for (in.within_hovered[0..in.within_n]) |w| {
+                if (w == id) break true;
+            } else false,
             .pressed = in.pressed == id,
             .pressed_at = if (in.pressed == id) in.pressed_at else .{ .x = 0, .y = 0 },
             .active = in.active == id,
@@ -374,7 +426,7 @@ pub const Input = struct {
             if (!r.hits(q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
-            } else !std.meta.eql(r.sense, Sense{ .context = true });
+            } else !std.meta.eql(r.sense, Sense{ .context = true }) and !std.meta.eql(r.sense, Sense{ .within = true });
             if (senses) return r.id;
             if (r.sense.block) return .none;
         }

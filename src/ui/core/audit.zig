@@ -43,6 +43,8 @@ const Rect = DrawList.Rect;
 const Bitmap = @import("../render/Bitmap.zig");
 const Color = @import("../render/color.zig").Color;
 const Theme = @import("theme.zig").Theme;
+const subtree = @import("../render/transform.zig");
+const Transform = @import("../render/path.zig").Transform;
 
 /// What a finding is about.
 pub const Rule = enum {
@@ -165,8 +167,10 @@ pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
         if (interactive(n.role)) {
             if (n.label.len == 0 and n.labelled_by == .none)
                 try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
-            const w = n.bounds.w / in.scale;
-            const h = n.bounds.h / in.scale;
+            // Through a transform its sides as drawn at their least (#954).
+            const sides = n.target orelse [2]f32{ n.bounds.w, n.bounds.h };
+            const w = sides[0] / in.scale;
+            const h = sides[1] / in.scale;
             if (n.role != .link and !n.state.disabled and !n.state.clipped and (w < min_target or h < min_target))
                 try out.append(a, .{ .rule = .target_size, .node = n, .bounds = n.bounds, .detail = try std.fmt.allocPrint(a, "{d} × {d} px, under {d} × {d}", .{ w, h, min_target, min_target }) });
         }
@@ -202,14 +206,27 @@ fn focusRules(a: std.mem.Allocator, in: Input, out: *std.ArrayList(Finding)) err
         if (!first) continue;
         const n = nodeOf(in.nodes, r.id);
         if (n) |node| if (node.state.disabled) continue;
-        if (prev) |p| if (r.rect.y + r.rect.h <= p.y and r.rect.x < p.x + p.w and p.x < r.rect.x + r.rect.w)
-            try out.append(a, .{ .rule = .focus_order, .node = n, .bounds = r.rect, .detail = "Tab goes back up to it" });
-        prev = r.rect;
+        // Where it's drawn (#954): its node's bounds, else its rect through
+        // the transform it was built in.
+        const drawn = drawnOf(r, n);
+        if (prev) |p| if (drawn.y + drawn.h <= p.y and drawn.x < p.x + p.w and p.x < drawn.x + drawn.w)
+            try out.append(a, .{ .rule = .focus_order, .node = n, .bounds = drawn, .detail = "Tab goes back up to it" });
+        prev = drawn;
+        const c = centre(drawn);
         const hidden: ?[]const u8 = if (n != null and n.?.state.clipped) "clipped out of view" else for (in.regions[k + 1 ..]) |q| {
-            if (q.id != r.id and q.sense.block and inside(q.rect, centre(r.rect))) break "under a region that blocks it";
+            if (q.id != r.id and q.sense.block and q.hits(.{ .x = c.x, .y = c.y })) break "under a region that blocks it";
         } else null;
-        if (hidden) |why| try out.append(a, .{ .rule = .hidden_focus, .node = n, .bounds = r.rect, .detail = why });
+        if (hidden) |why| try out.append(a, .{ .rule = .hidden_focus, .node = n, .bounds = drawn, .detail = why });
     }
+}
+
+/// A region's rect where it's drawn: its node's bounds (`popTransform`
+/// sets them so), else the rect through its inverse's inverse.
+fn drawnOf(r: Region, n: ?Node) Rect {
+    if (n) |node| return node.bounds;
+    const inv = r.inverse orelse return r.rect;
+    const t = inv.inverse() orelse return r.rect;
+    return subtree.rectThrough(t, r.rect);
 }
 
 const Point = struct { x: f32, y: f32 };
@@ -242,17 +259,42 @@ fn contrastRule(a: std.mem.Allocator, in: Input, b: Bitmap, out: *std.ArrayList(
 /// `contrastRule` over one draw list, its clips its own.
 fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Command, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
     var clips: std.ArrayList(Rect) = .empty;
+    // #954: each group's transform composed with those around it (null
+    // none), and whether it's drawn at all (`usable`).
+    var groups: std.ArrayList(?Transform) = .empty;
+    var dead: usize = 0;
     const whole: Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(b.width), .h = @floatFromInt(b.height) };
     for (commands) |c| switch (c) {
-        .push_clip => |r| try clips.append(a, cut(if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole, r)),
+        .push_group => |g| {
+            const outer: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
+            const t: ?Transform = if (g.transform) |gt| (if (outer) |o| gt.then(o) else gt) else outer;
+            if (dead > 0 or (t != null and !subtree.usable(t.?))) dead += 1;
+            try groups.append(a, t);
+        },
+        .pop_group => {
+            _ = groups.pop();
+            if (dead > 0) dead -= 1;
+        },
+        // ponytail: a clip inside a turned group by the box holding it.
+        .push_clip => |r| {
+            const t: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
+            try clips.append(a, cut(if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole, if (t) |m| subtree.rectThrough(m, r) else r));
+        },
         .pop_clip => _ = clips.pop(),
         .glyph => |g| {
+            if (dead > 0) continue;
+            const t: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
             const clip = if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole;
-            const box = cut(clip, .{ .x = g.x, .y = g.y - g.size * 0.75, .w = g.size * 0.6, .h = g.size * 0.75 });
+            const em: Rect = .{ .x = g.x, .y = g.y - g.size * 0.75, .w = g.size * 0.6, .h = g.size * 0.75 };
+            const box = cut(clip, if (t) |m| subtree.rectThrough(m, em) else em);
             if (box.w < 1 or box.h < 1 or g.color.a == 0) continue;
+            // Its size as drawn: scaled by how much the transform stretches.
+            const size = if (t) |m| g.size * @sqrt(@abs(m.a * m.d - m.b * m.c)) else g.size;
+            const at: DrawList.Point = .{ .x = g.x + 0.5, .y = g.y - 0.5 };
+            const origin = if (t) |m| m.apply(at) else at;
             // The node holding it: the innermost whose bounds hold its origin.
             var owner: ?Node = null;
-            for (in.nodes) |n| if (inside(n.bounds, .{ .x = g.x + 0.5, .y = g.y - 0.5 })) {
+            for (in.nodes) |n| if (inside(n.bounds, .{ .x = origin.x, .y = origin.y })) {
                 owner = n;
             };
             if (owner) |n| {
@@ -263,7 +305,7 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
                 if (seen) continue;
             }
             const ratio = glyphContrast(b, box, g.color);
-            const large = g.size / in.scale >= 24 or (g.synthetic.bold and g.size / in.scale >= 18.66);
+            const large = size / in.scale >= 24 or (g.synthetic.bold and size / in.scale >= 18.66);
             const least: f32 = if (large) 3 else 4.5;
             if (ratio < least) try out.append(a, .{
                 .rule = .contrast,
@@ -542,4 +584,99 @@ test "#954: target size reads the box as drawn: 22 px scaled 1.2 passes, 26 px s
     defer fs.deinit();
     try testing.expectEqual(1, count(fs, .target_size));
     for (fs.items) |x| if (x.rule == .target_size) try testing.expectEqualStrings("Shrunk", x.node.?.label);
+}
+
+test "review of #954: contrast reads text where it's drawn through a transform, its size as drawn" {
+    const matrixAt = @import("../render/transform.zig").matrixAt;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            // Laid out on black (5.9:1 there), drawn on white (3.5:1).
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 140, .h = 100 }, .color = .hex(0x000000) } });
+            const a: Rect = .{ .x = 10, .y = 40, .w = 120, .h = 20 };
+            try f.pushTransform(matrixAt(.{ .rotate = 90, .translate = .{ 150, 0 } }, a, 1));
+            try widgets.label(f, a, "Faint", .{ .color = .hex(0x888888) });
+            try f.popTransform();
+            // Laid out at 13 px, drawn at 26 (3.5:1 is large text then).
+            const b: Rect = .{ .x = 160, .y = 70, .w = 60, .h = 16 };
+            try f.pushTransform(matrixAt(.{ .scale = .{ 2, 2 }, .origin = .{ 0, 0 } }, b, 1));
+            try widgets.label(f, b, "Big", .{ .color = .hex(0x888888), .size = 13 });
+            try f.popTransform();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+    for (fs.items) |x| if (x.rule == .contrast) try testing.expectEqualStrings("Faint", x.node.?.label);
+}
+
+test "review of #954: text inside a transform that isn't drawn isn't read for contrast" {
+    const w = 300;
+    const h = 100;
+    var px: [w * h]u32 = @splat(0xffffffff);
+    const glyph: DrawList.Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 13, .x = 20, .y = 60, .color = .hex(0xeeeeee) } };
+    const bounds: Rect = .{ .x = 0, .y = 0, .w = w, .h = h };
+    for ([_]f32{ 1, 2e4 }, [_]usize{ 1, 0 }) |s, found| {
+        // Stretched past `max_stretch`, nothing inside is drawn.
+        const list = [_]DrawList.Command{ .{ .push_group = .{ .bounds = bounds, .transform = Transform.translation(-20, -60).then(.scaling(s, s)).then(.translation(20, 60)) } }, glyph, .pop_group };
+        var fs = try audit(testing.allocator, .{ .nodes = &.{}, .regions = &.{}, .commands = &list, .scale = 1, .bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w } });
+        defer fs.deinit();
+        try testing.expectEqual(found, count(fs, .contrast));
+    }
+}
+
+test "review of #954: target size of a turned control is its sides as drawn, not the box holding it" {
+    const matrixAt = @import("../render/transform.zig").matrixAt;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            // 20 × 20 turned 45°: a 28 px box holds it, still 20 a side.
+            const a: Rect = .{ .x = 40, .y = 40, .w = 20, .h = 20 };
+            try f.pushTransform(matrixAt(.{ .rotate = 45 }, a, 1));
+            _ = try widgets.button(f, @src(), a, "Turned", .{});
+            try f.popTransform();
+            const b: Rect = .{ .x = 140, .y = 40, .w = 30, .h = 30 };
+            try f.pushTransform(matrixAt(.{ .rotate = 45 }, b, 1));
+            _ = try widgets.button(f, @src(), b, "Fine", .{});
+            try f.popTransform();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .target_size));
+    for (fs.items) |x| if (x.rule == .target_size) try testing.expectEqualStrings("Turned", x.node.?.label);
+}
+
+test "review of #954: focus order and hidden focus read Tab stops where they're drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 300, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 100, .w = 80, .h = 30 }, "First", .{});
+            // Laid out above it, drawn below it: Tab goes down.
+            try f.pushTransform(.translation(0, 150));
+            _ = try widgets.button(f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "Second", .{});
+            try f.popTransform();
+            // Laid out under a blocking region, drawn clear of it.
+            try f.pushTransform(.translation(0, 100));
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 10, .w = 80, .h = 30 }, "Moved", .{});
+            try f.popTransform();
+            _ = try f.interact(f.id(@src(), 0), .{ .x = 140, .y = 0, .w = 100, .h = 50 }, .{ .block = true });
+            // A button drawn clear, a blocking region moved over it.
+            _ = try widgets.button(f, @src(), .{ .x = 150, .y = 200, .w = 80, .h = 30 }, "Covered", .{});
+            try f.pushTransform(.translation(0, 200));
+            _ = try f.interact(f.id(@src(), 1), .{ .x = 140, .y = 0, .w = 100, .h = 50 }, .{ .block = true });
+            try f.popTransform();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(0, count(fs, .focus_order));
+    try testing.expectEqual(1, count(fs, .hidden_focus));
+    for (fs.items) |x| if (x.rule == .hidden_focus) try testing.expectEqualStrings("Covered", x.node.?.label);
 }

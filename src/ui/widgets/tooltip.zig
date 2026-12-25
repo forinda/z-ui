@@ -122,6 +122,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = opts.widget orelse widgetAt(in, rect);
+    // Where its widget is drawn (#954): through the transforms open here.
+    const drawn = f.drawnRect(rect);
     if (widget != .none and text.len > 0) try f.describeBy(widget, text);
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
@@ -130,8 +132,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // forgotten, dismissed or not), nor once a popup lies over the
     // widget: for a picture, over the centre of the part that shows.
     if (st.box != null and st.box_scale != f.scale) st.box = null;
-    const tip_free = if (region) !covered(in, widget, tip_id) else if (common.visible(f, rect)) |part| pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, .{ .x = part.x + part.w / 2, .y = part.y + part.h / 2 })) else false;
-    const on_tip = if (st.box) |b| if (in.inRegions(f.pointer, f.scale)) |q| in.regions_scale == f.scale and tip_free and onTip(b, rect, q) else false else false;
+    const tip_free = if (region) !covered(in, widget, tip_id) else if (common.visible(f, rect)) |seen| pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, centreOf(f.drawnRect(seen)))) else false;
+    const on_tip = if (st.box) |b| if (in.inRegions(f.pointer, f.scale)) |q| in.regions_scale == f.scale and tip_free and onTip(b, drawn, q) else false else false;
     const over = on_widget or on_tip;
     const keyed = region and in.focused == widget and in.focus_by_key and !covered(in, widget, tip_id);
     // Dismissed until each cause it was shown by has ended; the focus
@@ -232,11 +234,11 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // On a surface of its own (no grab: it takes no input) the system
     // places it, past the window's edge if need be.
     const key = @backingInt(tip_id);
-    var box = popup.place(rect, w, h, screen, .below, gap);
+    var box = popup.place(drawn, w, h, screen, .below, gap);
     if (f.popupPlace(key)) |p| if (p.box) |b| {
         box = b;
     };
-    _ = try f.pushPopup(.tooltip, .{ .key = key, .anchor = rect, .width = w, .height = h, .side = .below, .gap = gap });
+    _ = try f.pushPopup(.tooltip, .{ .key = key, .anchor = drawn, .width = w, .height = h, .side = .below, .gap = gap });
     // It fades in each time it shows (`common.appear`).
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
@@ -272,7 +274,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 // last in it. A layer with none built before the rect (or that region
 // new this frame) can't place it: a popup over it isn't seen there.
 fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool {
-    const part = common.visible(f, rect) orelse return false;
+    const part = f.drawnRect(common.visible(f, rect) orelse return false);
     if (!(p.x >= part.x and p.x < part.x + part.w and p.y >= part.y and p.y < part.y + part.h)) return false;
     // Last frame's regions are in last frame's scale.
     const q = in.inRegions(p, f.scale).?;
@@ -288,7 +290,7 @@ fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool 
         } else return true;
     };
     for (regions[from..]) |r| {
-        if (r.sense.block and q.x >= r.rect.x and q.x < r.rect.x + r.rect.w and q.y >= r.rect.y and q.y < r.rect.y + r.rect.h) return false;
+        if (r.sense.block and r.hits(.{ .x = q.x, .y = q.y })) return false;
     }
     return true;
 }
@@ -316,12 +318,24 @@ fn covered(in: *const Input, widget: Id, own: Id) bool {
     const at = for (regions, 0..) |r, i| {
         if (r.id == widget) break i;
     } else return false;
-    const w = regions[at].rect;
-    for (regions[at + 1 ..]) |r| {
-        if (!r.sense.block or r.id == own) continue;
-        if (r.rect.x < w.x + w.w and w.x < r.rect.x + r.rect.w and r.rect.y < w.y + w.h and w.y < r.rect.y + r.rect.h) return true;
+    const w = drawnOf(regions[at]);
+    for (regions[at + 1 ..]) |q| {
+        if (!q.sense.block or q.id == own) continue;
+        const r = drawnOf(q);
+        if (r.x < w.x + w.w and w.x < r.x + r.w and r.y < w.y + w.h and w.y < r.y + r.h) return true;
     }
     return false;
+}
+
+/// A region's rect where it was drawn (#954): through its inverse's inverse.
+fn drawnOf(r: @import("../core/input.zig").Region) Rect {
+    const inv = r.inverse orelse return r.rect;
+    const t = inv.inverse() orelse return r.rect;
+    return @import("../render/transform.zig").rectThrough(t, r.rect);
+}
+
+fn centreOf(r: Rect) @import("../platform/event.zig").Event.Point {
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
 }
 
 /// Whether `widget` registered a region this frame.
@@ -1591,4 +1605,32 @@ test "review of #719: in a window narrower than its maximum width a tooltip wrap
     const pad_y = @round(f.theme.spacing.xs);
     const lc = try label.content(&f, long_tip, .{ .size = f.theme.text_sizes.caption, .wrap = true });
     try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
+}
+
+fn turnedTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 400, 1);
+    try f.pushTransform(.translation(0, 150));
+    try tooltip(&f, @src(), target, "Moved", .{ .widget = .none });
+    try f.popTransform();
+    try f.end();
+    return f;
+}
+
+test "review of #954: a tooltip through a transform shows where its widget is drawn, and is placed below that" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try turnedTip(&t, 0);
+    // Where it's laid out: nothing drawn there.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try turnedTip(&t, 100);
+    var f = try turnedTip(&t, 5000);
+    try testing.expectEqual(null, shown(&f));
+    // Where it's drawn.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 210 } });
+    _ = try turnedTip(&t, 5100);
+    f = try turnedTip(&t, 10000);
+    const r = shown(&f).?;
+    try testing.expect(r.y >= target.y + 150 + target.h);
 }

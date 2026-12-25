@@ -158,8 +158,14 @@ pub const Row = struct {
 /// `beginList` put it (rows point at it).
 pub const List = struct {
     f: *Ui.Frame,
-    /// Each row's look, from `Options.style` (#952).
-    look: common.Look = .{},
+    /// The list's style (`Options.style`), begun by `beginList` (#952);
+    /// each row's look is its own in the row's state (#953).
+    style: Ui.Style = .{},
+    styled: ?common.Styled = null,
+    /// The row being built's style, in its state.
+    row_style: ?common.Styled = null,
+    /// A press is held on the list.
+    active: bool = false,
     id: Id,
     scroll_id: Id,
     rect: Rect,
@@ -194,23 +200,31 @@ pub const List = struct {
     /// The next row in view, drawn selected or hovered; null after the last.
     pub fn next(l: *List) error{OutOfMemory}!?Row {
         const f = l.f;
-        if (l.in_row) {
-            f.endNode();
-            l.in_row = false;
-        }
+        l.endRow();
         if (l.at >= l.last) return null;
         const k = l.at;
         l.at += 1;
         const rect: Rect = .{ .x = l.rect.x - @as(f32, @floatCast(l.scroll.x)), .y = l.top(k), .w = l.row_w, .h = l.row_h };
         const selected = k >= l.low and k <= l.high;
+        var under = false;
+        if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
+            under = true;
+        };
+        // Its style in its state (#953): chosen is checked; the row the
+        // keyboard is on focused.
+        const part = try common.beginPart(f, .of(l.id, @src(), k), rect, l.style, .{
+            .hover = under,
+            .pressed = under and l.active,
+            .checked = selected,
+            .focused = k == l.selected and l.focused and f.focusVisible(),
+        });
+        l.row_style = part;
         const c = f.theme.colors;
         var fill: ?Color = null;
         if (selected) {
             fill = if (f.focused and l.focused) c.selection else c.selection_unfocused;
-        } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            fill = c.control;
-        };
-        try common.paintBox(f, rect, .{}, if (fill != null) l.look.bare() else l.look, fill);
+        } else if (under) fill = c.control;
+        try common.paintBox(f, rect, .{}, part.look.unless(fill != null), fill);
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
         const open = f.semantics.open.items;
@@ -225,15 +239,22 @@ pub const List = struct {
         return l.rect.y + from_first * l.row_h - l.offset;
     }
 
+    /// The row built last: its node, then its style.
+    fn endRow(l: *List) void {
+        if (l.in_row) {
+            l.f.endNode();
+            l.in_row = false;
+        }
+        if (l.row_style) |p| p.end();
+        l.row_style = null;
+    }
+
     /// Ends the list: its scrollbar, and what happened. Call it once,
     /// even when building the rows failed: it ends `Options.style`.
     pub fn end(l: *List) Store.Error!Result {
         const f = l.f;
-        defer f.pop(); // beginList's style
-        if (l.in_row) {
-            f.endNode();
-            l.in_row = false;
-        }
+        defer if (l.styled) |st| st.end(); // beginList's style
+        l.endRow();
         if (l.gap) |g| {
             const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
             const thick = @max(2, @round(2 * f.scale));
@@ -242,7 +263,9 @@ pub const List = struct {
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
             const in = @round(2 * f.scale);
-            try common.focusOutline(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale, l.look.outline);
+            // The selected row's ring, as its focused state says.
+            const ring = common.Look.of(f, l.style.resolve(.{ .focused = f.focusVisible(), .checked = l.low <= l.selected and l.selected <= l.high }).style).outline;
+            try common.focusOutline(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale, ring);
         }
         try f.draw(.pop_clip);
         f.endNode();
@@ -402,7 +425,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     try f.draw(.{ .push_clip = rect });
     return .{
         .f = f,
-        .look = sty.look,
+        .style = opts.style,
+        .styled = sty,
+        .active = i.active,
         .id = id,
         .scroll_id = scroll_id,
         .rect = rect,

@@ -958,6 +958,67 @@ pub const Style = struct {
         origin: [2]f32 = .{ 0.5, 0.5 },
     };
 
+    /// What a widget is in this frame, for `resolve` (#953).
+    pub const State = packed struct(u8) {
+        hover: bool = false,
+        /// Held: the button went down on it and hasn't come up.
+        pressed: bool = false,
+        /// Focused by the keyboard (`Frame.focusVisible`): a click's
+        /// focus isn't.
+        focused: bool = false,
+        disabled: bool = false,
+        /// Checked, chosen, selected, on.
+        checked: bool = false,
+        _: u3 = 0,
+    };
+
+    /// A style in a state (`resolve`).
+    pub const Resolved = struct {
+        /// The style with its state's variants laid over it, `states`
+        /// empty.
+        style: Style,
+        /// The whole box's opacity, 0 to 1.
+        opacity: f32 = 1,
+        /// A variant set the background: the widget's own fill for that
+        /// state (a hovered row's, a selected one's) gives way to it.
+        background_by_state: bool = false,
+    };
+
+    /// `s` in state `st` (#953): the variants `st` has laid over it in
+    /// the order checked, focused, hover, pressed, disabled, each field
+    /// a variant sets replacing what's below it (pressed beats hover,
+    /// disabled beats all); a state without a variant changes nothing
+    /// (the widget's own rule shows it). Focused by the keyboard, an
+    /// outline under 1 px is 2 and the box is opaque: no state hides the
+    /// focus ring. A NaN opacity is 1.
+    pub fn resolve(s: Style, st: State) Resolved {
+        var out: Resolved = .{ .style = s };
+        out.style.states = .{};
+        inline for (.{ "checked", "focused", "hover", "pressed", "disabled" }) |name| if (@field(st, name)) if (@field(s.states, name)) |v| {
+            inline for (@typeInfo(ColorOverrides).@"struct".field_names) |c|
+                if (@field(v.colors, c)) |col| {
+                    @field(out.style.colors, c) = col;
+                };
+            if (v.background) |b| {
+                out.style.background = b;
+                out.background_by_state = true;
+            }
+            if (v.border) |b| out.style.border = b;
+            if (v.shadows) |sh| out.style.shadows = sh;
+            if (v.outline) |o| out.style.outline = o;
+            if (v.transform) |t| out.style.transform = t;
+            if (v.opacity) |o| out.opacity = o;
+        };
+        out.opacity = if (out.opacity >= 0) @min(out.opacity, 1) else if (std.math.isNan(out.opacity)) 1 else 0;
+        if (st.focused) {
+            out.opacity = 1;
+            if (out.style.outline) |*o| if (!(o.width >= 1)) {
+                o.width = 2;
+            };
+        }
+        return out;
+    }
+
     /// What eases between states and how (#955); each off as false.
     pub const Transition = struct {
         curve: animate.Curve = animate.transition,
@@ -1687,4 +1748,58 @@ test "Warned: a finding is warned of once; one the enclosing theme draws the sam
     w.len = Warned.max - 1;
     try testing.expectEqual(1, w.check(&t, &base));
     try testing.expectEqual(Warned.max, w.len);
+}
+
+test "#953: resolve lays a state's variants checked, focused, hover, pressed, disabled: every one of the 32 states" {
+    const order = [_][]const u8{ "checked", "focused", "hover", "pressed", "disabled" };
+    var s: Style = .{ .background = .{ .solid = .hex(0x000000) }, .colors = .{ .text = .hex(0x101010) } };
+    inline for (order, 0..) |name, k| @field(s.states, name) = .{ .background = .{ .solid = .hex(@intCast(k + 1)) } };
+    // Hover also changes the text, which a later state's background
+    // leaves.
+    s.states.hover.?.colors.text = .hex(0xababab);
+    for (0..32) |bits| {
+        var st: Style.State = .{};
+        inline for (order, 0..) |name, k| @field(st, name) = bits & (1 << k) != 0;
+        const r = s.resolve(st);
+        // The last of the order set wins.
+        var want: u24 = 0;
+        for (0..5) |k| if (bits & (@as(usize, 1) << @intCast(k)) != 0) {
+            want = @intCast(k + 1);
+        };
+        try testing.expectEqual(Color.hex(want), r.style.background.?.solid);
+        try testing.expectEqual(want != 0, r.background_by_state);
+        try testing.expectEqual(Color.hex(if (st.hover) 0xababab else 0x101010), r.style.colors.text.?);
+        try testing.expectEqual(Style.States{}, r.style.states);
+    }
+    // Pressed beats hover, disabled beats all.
+    try testing.expectEqual(Color.hex(4), s.resolve(.{ .hover = true, .pressed = true }).style.background.?.solid);
+    try testing.expectEqual(Color.hex(5), s.resolve(.{ .hover = true, .pressed = true, .focused = true, .checked = true, .disabled = true }).style.background.?.solid);
+    // A state without a variant changes nothing.
+    const plain: Style = .{ .background = .{ .solid = .hex(0x222222) } };
+    const r = plain.resolve(.{ .hover = true, .pressed = true });
+    try testing.expectEqual(Color.hex(0x222222), r.style.background.?.solid);
+    try testing.expect(!r.background_by_state);
+}
+
+test "#953: resolve: a focused outline under 1 px is 2, a keyboard focus is opaque; opacity held to 0..1" {
+    const s: Style = .{ .states = .{
+        .focused = .{ .outline = .{ .width = 0, .offset = 1 } },
+        .hover = .{ .opacity = 0.25, .transform = .{ .scale = .{ 1.04, 1.04 } }, .shadows = &.{} },
+        .disabled = .{ .opacity = std.math.nan(f32) },
+    } };
+    const f = s.resolve(.{ .focused = true, .hover = true });
+    try testing.expectEqual(2, f.style.outline.?.width);
+    try testing.expectEqual(1, f.style.outline.?.offset);
+    try testing.expectEqual(1, f.opacity);
+    const h = s.resolve(.{ .hover = true });
+    try testing.expectEqual(0.25, h.opacity);
+    try testing.expectEqual(1.04, h.style.transform.?.scale[0]);
+    try testing.expectEqual(1, s.resolve(.{ .disabled = true }).opacity);
+    const big: Style = .{ .states = .{ .hover = .{ .opacity = 7 } } };
+    try testing.expectEqual(1, big.resolve(.{ .hover = true }).opacity);
+    const neg: Style = .{ .states = .{ .hover = .{ .opacity = -1 } } };
+    try testing.expectEqual(0, neg.resolve(.{ .hover = true }).opacity);
+    // Not focused, an outline of 0 stays: it's only drawn focused.
+    const base: Style = .{ .outline = .{ .width = 0 } };
+    try testing.expectEqual(0, base.resolve(.{}).style.outline.?.width);
 }

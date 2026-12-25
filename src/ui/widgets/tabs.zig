@@ -351,23 +351,28 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
         const fill = hovered and !chosen;
-        try common.paintBox(f, r, .{}, if (fill) sty.look.bare() else sty.look, if (fill) c.control else null);
+        // Its style in its state (#953): the chosen tab is checked, the
+        // keyboard's focused.
+        const part = try common.beginPart(f, tid, r, opts.style, .{ .hover = hovered, .pressed = ti.active, .checked = chosen, .focused = chosen and i.focused and f.focusVisible() });
+        defer part.end();
+        const pc = f.theme.colors;
+        try common.paintBox(f, r, .{}, part.look.unless(fill), if (fill) pc.control else null);
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (can_close or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
-            try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
+            try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) pc.text else pc.text_muted });
             text_r.x += icon_size + bgap;
             text_r.w -= icon_size + bgap;
         }
-        try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
+        try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) pc.text else pc.text_muted });
         // Hovered, or the chosen tab with the keyboard: its close button,
         // when it has one.
         if (mod and !(can_close and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) pc.text else pc.text_muted, .radius = .all(d / 2) } });
         } else if (can_close and (chosen or hovered)) {
-            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
-            try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
+            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = pc.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) pc.text else pc.text_muted });
         }
         if (chosen) {
             // The underline slides from the tab chosen before: its place
@@ -375,10 +380,10 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             // resizes or scrolls takes it along at once.
             const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = pc.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
-                try common.focusOutline(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s, sty.look.outline);
+                try common.focusOutline(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s, part.look.outline);
             }
         }
     }

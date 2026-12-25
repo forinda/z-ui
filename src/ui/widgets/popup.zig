@@ -90,8 +90,10 @@ const State = struct {
 /// its content in a `PopupView`; end it with its `end`. Null, drawing
 /// nothing, when it is closed or closes this frame (Escape, a press
 /// outside).
-pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, anchor: Rect, w: f32, h: f32, opts: Options) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)!?PopupView {
+pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bool, laid_out: Rect, w: f32, h: f32, opts: Options) (error{OutOfMemory} || @import("../core/store.zig").Store.Error)!?PopupView {
     if (!open.*) return null;
+    // Next to the anchor as drawn (#954): through the transforms open here.
+    const anchor = f.drawnRect(laid_out);
     const id = f.id(src, opts.key);
     const key = @backingInt(id);
     const st = try f.state(State, id);
@@ -152,7 +154,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     // is drawn on its surface around it.
     _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(reach + 1) });
     // Its style, until `end` (the layer's: popped before it).
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .{ .beneath = .surface });
+    const sty = try common.beginStyled(f, id, rect, common.still(opts.style), .{}, .{ .beneath = .surface });
     errdefer sty.end();
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
@@ -529,4 +531,29 @@ test "#697: a popover's edge is a quiet 1 px line, a step off its surface, over 
         const shadow = t_ui.first(&f, .shadow).?;
         try testing.expect(shadow.color.a <= 0x40 and shadow.blur >= 16);
     }
+}
+
+test "review of #954: a popup opened from inside a transform is placed next to its anchor as drawn, and a press there is on the anchor" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const anchor = r(10, 10, 40, 20);
+    var open = true;
+    var f = try t.frame(300, 300, 1);
+    try f.pushTransform(.translation(100, 150));
+    const pop = (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})).?;
+    try pop.end();
+    try f.popTransform();
+    try f.end();
+    try testing.expect(pop.rect.y >= 150 + anchor.y + anchor.h);
+    try testing.expect(pop.rect.x >= 100);
+    // A press on the anchor where it's drawn doesn't close it.
+    t.ui.addEvent(.{ .pointer_button = .{ .x = 120, .y = 165, .button = .left, .pressed = true } });
+    f = try t.frame(300, 300, 1);
+    try f.pushTransform(.translation(100, 150));
+    if (try beginPopup(&f, @src(), &open, anchor, 80, 50, .{})) |p| try p.end();
+    try f.popTransform();
+    try f.end();
+    try testing.expect(open);
 }

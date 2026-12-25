@@ -38,6 +38,7 @@ const path = @import("../render/path.zig");
 const Radii = @import("../render/DrawList.zig").Radii;
 const Style = @import("../core/theme.zig").Style;
 const Theme = @import("../core/theme.zig").Theme;
+const transform = @import("../render/transform.zig");
 
 /// Two presses closer than this (ms) are a double click: the desktop's
 /// time (`Frame.system.double_click_ms`), else GTK's default, 400.
@@ -168,6 +169,12 @@ pub const Look = struct {
     /// Drawn under `background`, after the outer shadows: what keeps a
     /// translucent paint on a popup or dialog opaque.
     under: ?Color = null,
+    /// Drawn over `background` (#953): the theme's hover and press shown
+    /// on a paint whose style has no variant for them.
+    overlay: ?Color = null,
+    /// A state's variant gave `background` (`Style.Resolved`): it
+    /// shows where the widget would fill the box its own way.
+    by_state: bool = false,
 
     /// `s`'s look in `f`: its paints in normal contrast; in high
     /// contrast only its outline's width and offset.
@@ -183,6 +190,13 @@ pub const Look = struct {
         out.background = null;
         return out;
     }
+
+    /// `bare` when the widget fills the box its own way this frame
+    /// (`own`: hovered, selected, disabled), unless a state's variant
+    /// gave the background (#953).
+    pub fn unless(l: Look, own: bool) Look {
+        return if (own and !l.by_state) l.bare() else l;
+    }
 };
 
 /// A style `beginStyled` started: its tokens laid over the theme until
@@ -190,27 +204,104 @@ pub const Look = struct {
 pub const Styled = struct {
     f: *Ui.Frame,
     look: Look,
+    /// Its transform pushed (`Frame.pushTransform`), and its opacity's
+    /// group.
+    moved: bool = false,
+    faded: bool = false,
 
-    /// Ends the style's tokens.
+    /// Ends the style: its opacity, its transform, its tokens. Out of
+    /// memory here (drawing the ends) fails the frame's `end`
+    /// (`Frame.out_of_memory`), so `end` can be deferred.
     pub fn end(s: Styled) void {
+        if (s.faded) s.f.draw(.pop_group) catch {
+            s.f.out_of_memory = true;
+        };
+        if (s.moved) s.f.popTransform() catch {
+            s.f.out_of_memory = true;
+        };
         s.f.pop();
     }
 };
 
-/// Starts a widget's style (#952): its tokens laid over the theme
-/// (`Frame.pushStyle`) until `Styled.end`, and its look resolved for
-/// `rect` as `i` finds it. In debug builds what it draws (`use`) is
-/// checked against its paints (`Theme.auditStyle`), warned of
-/// once each. `id`, `rect` and `i` are for its states (#953).
-pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, i: Interaction, use: Theme.StyleUse) error{OutOfMemory}!Styled {
-    _ = id;
-    _ = rect;
-    _ = i;
+/// A widget's state from how it's interacted with (#953): hovered,
+/// held, focused by the keyboard (`Frame.focusVisible`), and what the
+/// widget says of itself.
+pub fn stateOf(f: *const Ui.Frame, i: Interaction, disabled: bool, checked: bool) Style.State {
+    return .{ .hover = i.hovered and !disabled, .pressed = i.active and !disabled, .focused = i.focused and f.focusVisible(), .disabled = disabled, .checked = checked };
+}
+
+/// Starts a widget's style (#952, #953): `style` in state `st`
+/// (`Style.resolve`, once a frame), its tokens laid over the theme
+/// (`Frame.pushStyle`) until `Styled.end`, its look for `rect`, its
+/// transform (`Style.transform`, #954, about `rect`) and its opacity on
+/// what's drawn until then. In debug builds what it draws (`use`) is
+/// checked against its paints and its states' (`Theme.auditStyle`),
+/// warned of once each.
+///
+/// A paint whose style has no hover or pressed variant still shows
+/// them: the theme's hover fading in over it (`Look.overlay`), keyed by
+/// `id`. A widget's region registered before (its `interact`) isn't
+/// moved by the transform: the pointer finds it where it's laid out,
+/// so a state that only moves it never changes what it takes.
+pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State, use: Theme.StyleUse) error{OutOfMemory}!Styled {
     if (builtin.mode == .debug and !f.high_contrast and !style.isEmpty()) if (f.contrast_warned) |w| {
         _ = w.checkStyle(f.theme, style, use);
     };
-    try f.pushStyle(style);
-    return .{ .f = f, .look = .of(f, style) };
+    return begin(f, id, rect, style, st);
+}
+
+/// `beginStyled` for a part of a widget (a row, a tab, a segment)
+/// whose widget began `style` already: in state `st`, its tokens, look
+/// and a state's transform and opacity (the style's own transform is
+/// the widget's), not checked again.
+pub fn beginPart(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{OutOfMemory}!Styled {
+    var own = style;
+    own.transform = null;
+    return begin(f, id, rect, own, st);
+}
+
+fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{OutOfMemory}!Styled {
+    const r = style.resolve(st);
+    try f.pushStyle(r.style);
+    var out: Styled = .{ .f = f, .look = .of(f, r.style) };
+    errdefer out.end();
+    out.look.by_state = r.background_by_state;
+    if (out.look.background != null and id != .none) {
+        // The theme's hover and press on a paint with no variant of its
+        // own for them: its text's color, faint, fading in.
+        const press = st.pressed and style.states.pressed == null;
+        const hover = (st.hover or st.pressed) and style.states.hover == null;
+        const t = try glide(f, .of(id, @src(), 0), if (press) 1 else if (hover) 0.5 else 0);
+        if (t > 0) out.look.overlay = f.theme.colors.text.fade(t * overlay_alpha);
+    }
+    if (r.style.transform) |t| {
+        try f.pushTransform(transform.matrixAt(t, rect, f.scale));
+        out.moved = true;
+    }
+    if (r.opacity < 1 and !f.high_contrast) {
+        const reach = shadowReach(f, out.look.shadows) + (max_ring_offset + 4) * f.scale;
+        try f.draw(.{ .push_group = .{ .bounds = grow(rect, reach), .opacity = @intFromFloat(@round(255 * r.opacity)) } });
+        out.faded = true;
+    }
+    return out;
+}
+
+/// How much of the text's color a held widget's `Look.overlay` lays over
+/// its paint; half of it hovered (libadwaita's hover and active
+/// overlays).
+pub const overlay_alpha = 0.16;
+
+/// `style` less what moves or fades its box (its transforms and
+/// opacities): for what is drawn on a surface of its own or a layer
+/// whose style ends elsewhere (popups, dialogs).
+pub fn still(style: Style) Style {
+    var s = style;
+    s.transform = null;
+    inline for (@typeInfo(Style.States).@"struct".field_names) |name| if (@field(s.states, name)) |*v| {
+        v.transform = null;
+        v.opacity = null;
+    };
+    return s;
 }
 
 /// Lengths a style gives are cut to this many logical px.
@@ -255,6 +346,7 @@ pub fn paintBox(f: *Ui.Frame, rect: Rect, radii: Radii, look: Look, fill: ?Color
             try f.draw(.{ .path = .{ .segments = path.roundedRect(buf, rect, radii), .paint = try paintAt(f, p, rect) } });
         },
     } else if (fill) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
+    if (background != null) if (look.overlay) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
     k = look.shadows.len;
     while (k > 0) {
         k -= 1;
@@ -1493,4 +1585,514 @@ test "golden: #952 paint slots on a dialog and a popup in it, dark, light and hi
             try found.expectAccessible(.{});
         }
     }
+}
+
+const t953 = struct {
+    const t_ui = @import("test_ui.zig");
+    const button_mod = @import("button.zig");
+    const base: Color = .hex(0x313244);
+    const hovered: Color = .hex(0x45475a);
+    const held: Color = .hex(0x585b70);
+    const chosen: Color = .hex(0x3d4766);
+    /// A look per state but focused and disabled.
+    const style: Style = .{ .background = .{ .solid = base }, .states = .{
+        .hover = .{ .background = .{ .solid = hovered } },
+        .pressed = .{ .background = .{ .solid = held } },
+        .checked = .{ .background = .{ .solid = chosen } },
+    } };
+    const at: Rect = .{ .x = 20, .y = 20, .w = 80, .h = 30 };
+
+    fn move(ui: *Ui, x: f32, y: f32) void {
+        ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    }
+    fn press(ui: *Ui, x: f32, y: f32, down: bool) void {
+        ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = down, .x = x, .y = y } });
+    }
+
+    /// Whether `f` fills a rect in `c`.
+    fn fills(f: *const Ui.Frame, c: Color) bool {
+        for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, c)) return true;
+        return false;
+    }
+
+    /// The color of the last rect filling exactly `r`: what shows.
+    fn fillOf(f: *const Ui.Frame, r: Rect) ?Color {
+        var out: ?Color = null;
+        for (f.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.bounds, r)) {
+            out = cmd.rect.color;
+        };
+        return out;
+    }
+
+    fn ok(f: *Ui.Frame, s: Style) !bool {
+        return button_mod.button(f, @src(), at, "OK", .{ .style = s });
+    }
+};
+
+test "#953: a hover background is drawn while hovered, a pressed one while held; pressed beats hover" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, T.style);
+    try tst.expectEqual(T.base, T.fillOf(&f, T.at).?);
+    try f.end();
+    T.move(&t.ui, 30, 30);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, T.style);
+    try tst.expectEqual(T.hovered, T.fillOf(&f, T.at).?);
+    try f.end();
+    T.press(&t.ui, 30, 30, true);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, T.style);
+    try tst.expectEqual(T.held, T.fillOf(&f, T.at).?);
+    try f.end();
+    // Disabled: no hover, the theme's disabled fill.
+    T.press(&t.ui, 30, 30, false);
+    f = try t.frame(200, 100, 1);
+    _ = try button_mod_disabled(&f);
+    try tst.expectEqual(f.theme.colors.control, T.fillOf(&f, T.at).?);
+}
+
+fn button_mod_disabled(f: *Ui.Frame) !bool {
+    return t953.button_mod.button(f, @src(), t953.at, "OK", .{ .style = t953.style, .disabled = true });
+}
+
+test "#953: a paint with no hover or pressed variant still shows them: the theme's hover over it, fading in (at once under reduced motion)" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const plain: Style = .{ .background = .{ .linear = .{ .stops = &t952.stops } } };
+    var f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, plain);
+    try tst.expectEqual(null, T.fillOf(&f, T.at));
+    try f.end();
+    // Hovered: it fades in, over the paint.
+    T.move(&t.ui, 30, 30);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, plain);
+    try f.end();
+    t.ui.reduced_motion = true;
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, plain);
+    const hover = f.theme.colors.text.fade(overlay_alpha * 0.5);
+    try tst.expectEqual(hover, T.fillOf(&f, T.at).?);
+    var after_paint = false;
+    for (f.list.commands.items) |c| {
+        if (c == .path) after_paint = true;
+        if (c == .rect and std.meta.eql(c.rect.bounds, T.at)) try tst.expect(after_paint);
+    }
+    try f.end();
+    // Held: stronger.
+    T.press(&t.ui, 30, 30, true);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, plain);
+    try tst.expectEqual(f.theme.colors.text.fade(overlay_alpha), T.fillOf(&f, T.at).?);
+    try f.end();
+    // A hover variant of its own: no overlay.
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, .{ .background = plain.background, .states = .{ .hover = .{ .colors = .{ .text = .hex(0xffffff) } }, .pressed = .{ .colors = .{ .text = .hex(0xffffff) } } } });
+    try tst.expectEqual(null, T.fillOf(&f, T.at));
+    try f.end();
+    // In high contrast the paint is dropped: the theme's own hover fill.
+    t.ui.high_contrast = true;
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, plain);
+    try tst.expectEqual(f.theme.colors.control_hover, T.fillOf(&f, T.at).?);
+}
+
+test "#953: a list row hovered and checked: checked its chosen look, hover over it, others the theme's or the style's own" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const list = @import("list.zig");
+    var sel: usize = 0;
+    const box: Rect = .{ .x = 0, .y = 0, .w = 120, .h = 90 };
+    const row = struct {
+        fn at(k: f32) Rect {
+            return .{ .x = 0, .y = 30 * k, .w = 120, .h = 30 };
+        }
+    }.at;
+    for (0..3) |frame| {
+        if (frame == 1) T.move(&t.ui, 10, 45); // row 1
+        if (frame == 2) T.move(&t.ui, 10, 15); // row 0, the chosen
+        var f = try t.frame(200, 100, 1);
+        var l = try list.beginList(&f, @src(), box, 3, &sel, .{ .label = "Rows", .row_h = 30, .style = T.style });
+        while (try l.next()) |_| {}
+        _ = try l.end();
+        switch (frame) {
+            0 => {
+                try tst.expectEqual(T.chosen, T.fillOf(&f, row(0)).?);
+                try tst.expectEqual(T.base, T.fillOf(&f, row(1)).?);
+            },
+            1 => {
+                try tst.expectEqual(T.chosen, T.fillOf(&f, row(0)).?);
+                try tst.expectEqual(T.hovered, T.fillOf(&f, row(1)).?);
+                try tst.expectEqual(T.base, T.fillOf(&f, row(2)).?);
+            },
+            else => try tst.expectEqual(T.hovered, T.fillOf(&f, row(0)).?), // hover over checked
+        }
+        try f.end();
+    }
+    // No variant for a state: zui's own rule (the selection, hover's fill).
+    const own: Style = .{ .background = .{ .solid = T.base } };
+    var f = try t.frame(200, 100, 1);
+    var l = try list.beginList(&f, @src(), box, 3, &sel, .{ .label = "Rows", .row_h = 30, .style = own, .key = 1 });
+    while (try l.next()) |_| {}
+    _ = try l.end();
+    try tst.expectEqual(f.theme.colors.selection_unfocused, T.fillOf(&f, row(0)).?);
+    try tst.expectEqual(T.base, T.fillOf(&f, row(1)).?);
+    try f.end();
+    // A list's transform turns it once, as a whole: its rows aren't turned again.
+    var turned = T.style;
+    turned.transform = .{ .rotate = 3 };
+    f = try t.frame(200, 100, 1);
+    l = try list.beginList(&f, @src(), box, 3, &sel, .{ .label = "Rows", .row_h = 30, .style = turned, .key = 2 });
+    while (try l.next()) |_| {}
+    _ = try l.end();
+    var groups: usize = 0;
+    for (f.list.commands.items) |cmd| if (cmd == .push_group and cmd.push_group.transform != null) {
+        groups += 1;
+    };
+    try tst.expectEqual(1, groups);
+}
+
+test "#953: a tab checked and hovered: the chosen one its checked look, hover over it; a variant's text color on its label" {
+    tst.log_level = .err; // the muted text on these isn't read
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tabs = @import("tabs.zig");
+    var s = T.style;
+    s.states.checked.?.colors.text = .hex(0xfafafa);
+    var sel: usize = 0;
+    const strip: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 30 };
+    for (0..3) |frame| {
+        var f = try t.frame(200, 100, 1);
+        const w0 = tabs.tabWidth(&f, "One", false, false);
+        const w1 = tabs.tabWidth(&f, "Two", false, false);
+        _ = try tabs.tabs(&f, @src(), strip, &.{ "One", "Two" }, &sel, .{ .style = s });
+        const one: Rect = .{ .x = 0, .y = 0, .w = w0, .h = 30 };
+        const two: Rect = .{ .x = w0, .y = 0, .w = w1, .h = 30 };
+        defer if (frame == 0) T.move(&t.ui, w0 + 5, 15) else if (frame == 1) T.move(&t.ui, 5, 15); // tab 1, then tab 0, the chosen
+        switch (frame) {
+            0 => {
+                try tst.expectEqual(T.chosen, T.fillOf(&f, one).?);
+                try tst.expectEqual(T.base, T.fillOf(&f, two).?);
+                // The chosen label in its variant's text color.
+                var lit = false;
+                for (f.list.commands.items) |c| if (c == .glyph and std.meta.eql(c.glyph.color, Color.hex(0xfafafa))) {
+                    lit = true;
+                };
+                try tst.expect(lit);
+            },
+            1 => try tst.expectEqual(T.hovered, T.fillOf(&f, two).?),
+            else => try tst.expectEqual(T.hovered, T.fillOf(&f, one).?),
+        }
+        try f.end();
+    }
+}
+
+test "#953: a focused variant's outline of width 0 still rings 2 px, by the keyboard only" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const green: Color = .hex(0x26a269);
+    const s: Style = .{ .background = .{ .solid = T.base }, .states = .{ .focused = .{
+        .background = .{ .solid = T.chosen },
+        .outline = .{ .width = 0, .offset = 1, .color = green },
+    } } };
+    var f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, s);
+    try f.end();
+    T.t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, s);
+    const ring = T.t_ui.first(&f, .border).?;
+    try tst.expectEqual(green, ring.color);
+    try tst.expectEqual(2, ring.width);
+    try tst.expectEqual(grow(T.at, 1 + 2), ring.bounds);
+    try tst.expect(T.fills(&f, T.chosen));
+    try f.end();
+    // A click's focus isn't the keyboard's: no focused look, no ring.
+    T.t_ui.click(&t.ui, 30, 30);
+    f = try t.frame(200, 100, 1);
+    _ = try T.ok(&f, s);
+    try tst.expectEqual(null, T.t_ui.first(&f, .border));
+    try tst.expect(!T.fills(&f, T.chosen));
+}
+
+test "#953: Frame.beginWithin: a card is hovered over its button; not under a blocking popup; not after the pointer left in a click elsewhere" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const pane = @import("pane.zig");
+    const card_id: Id = .of(.none, @src(), 0);
+    const lift: Color = .hex(0x45475a);
+    const card: Style = .{ .background = .{ .solid = T.base }, .states = .{ .hover = .{ .background = .{ .solid = lift } } } };
+    const area: Rect = .{ .x = 10, .y = 10, .w = 140, .h = 80 };
+    const Scene = struct {
+        fn build(f: *Ui.Frame, id: Id, s: Style, r: Rect, popup: bool) !bool {
+            const p = try pane.beginPanel(f, r, .{ .id = id, .style = s });
+            _ = try t953.button_mod.button(f, @src(), .{ .x = 30, .y = 40, .w = 60, .h = 30 }, "Go", .{});
+            p.end();
+            if (popup) {
+                var open = true;
+                if (try @import("popup.zig").beginPopup(f, @src(), &open, .{ .x = 30, .y = 20, .w = 10, .h = 10 }, 120, 60, .{})) |pv| try pv.end();
+            }
+            return f.interaction(id).hovered;
+        }
+    };
+    var f = try t.frame(300, 200, 1);
+    try tst.expect(!try Scene.build(&f, card_id, card, area, false));
+    try f.end();
+    // Over its button: the button hovered, and the card.
+    T.move(&t.ui, 50, 55);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(try Scene.build(&f, card_id, card, area, false));
+    try tst.expectEqual(lift, T.fillOf(&f, area).?);
+    try f.end();
+    // Over its padding alone: still.
+    T.move(&t.ui, 140, 20);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(try Scene.build(&f, card_id, card, area, false));
+    try f.end();
+    // A popup over it last frame: not hovered under it.
+    f = try t.frame(300, 200, 1);
+    _ = try Scene.build(&f, card_id, card, area, true);
+    try f.end();
+    T.move(&t.ui, 50, 55);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(!try Scene.build(&f, card_id, card, area, true));
+    try tst.expect(f.interaction(.of(.none, @src(), 99)).hovered == false);
+    try f.end();
+    // A click elsewhere in the same frame: the pointer left it.
+    f = try t.frame(300, 200, 1);
+    _ = try Scene.build(&f, card_id, card, area, false);
+    try f.end();
+    T.move(&t.ui, 50, 55);
+    T.t_ui.click(&t.ui, 250, 150);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(!try Scene.build(&f, card_id, card, area, false));
+    try f.end();
+    // A press held on its button: hovered; held outside it, not.
+    T.move(&t.ui, 50, 55);
+    T.press(&t.ui, 50, 55, true);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(try Scene.build(&f, card_id, card, area, false));
+    try f.end();
+    T.press(&t.ui, 50, 55, false);
+    f = try t.frame(300, 200, 1);
+    _ = try Scene.build(&f, card_id, card, area, false);
+    _ = try t953.button_mod.button(&f, @src(), .{ .x = 200, .y = 120, .w = 60, .h = 30 }, "Far", .{});
+    try f.end();
+    T.move(&t.ui, 210, 130);
+    T.press(&t.ui, 210, 130, true);
+    T.move(&t.ui, 50, 55);
+    f = try t.frame(300, 200, 1);
+    try tst.expect(!try Scene.build(&f, card_id, card, area, false));
+}
+
+test "#953 #954: a style's transform moves what's drawn, not where it's hit; a card scaled on hover stays hovered at its edge, no flicker" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const moved: Style = .{ .transform = .{ .translate = .{ 100, 0 } } };
+    var f = try t.frame(300, 100, 1);
+    _ = try T.ok(&f, moved);
+    var group: ?DrawGroup = null;
+    for (f.list.commands.items) |c| if (c == .push_group) {
+        group = c.push_group;
+    };
+    try tst.expect(group.?.transform != null);
+    try tst.expectEqual(120, f.semantics.nodes.items[0].bounds.x); // drawn moved
+    try f.end();
+    // Clicked where it's laid out.
+    T.t_ui.click(&t.ui, 30, 30);
+    f = try t.frame(300, 100, 1);
+    try tst.expect(try T.ok(&f, moved));
+    try f.end();
+    // A card scaled 1.04 on hover: the pointer just inside its edge.
+    const pane = @import("pane.zig");
+    const id: Id = .of(.none, @src(), 0);
+    const card: Style = .{ .states = .{ .hover = .{ .transform = .{ .scale = .{ 1.04, 1.04 } } } } };
+    const area: Rect = .{ .x = 10, .y = 10, .w = 100, .h = 60 };
+    T.move(&t.ui, 109, 40);
+    for (0..4) |k| {
+        f = try t.frame(300, 100, 1);
+        const p = try pane.beginPanel(&f, area, .{ .id = id, .style = card });
+        _ = try t953.button_mod.button(&f, @src(), .{ .x = 80, .y = 30, .w = 30, .h = 30 }, "Go", .{});
+        p.end();
+        try tst.expectEqual(k > 0, f.interaction(id).hovered);
+        try f.end();
+    }
+}
+
+const DrawGroup = @FieldType(@import("../render/DrawList.zig").Command, "push_group");
+
+test "#953: a state's opacity draws the box in a group at it; high contrast drops it, keeps the transform" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .states = .{ .disabled = .{ .opacity = 0.5, .transform = .{ .rotate = 3 } } } };
+    var f = try t.frame(200, 100, 1);
+    _ = try t953.button_mod.button(&f, @src(), T.at, "OK", .{ .style = s, .disabled = true });
+    var faded = false;
+    var turned = false;
+    for (f.list.commands.items) |c| if (c == .push_group) {
+        if (c.push_group.opacity == 128) faded = true;
+        if (c.push_group.transform != null) turned = true;
+    };
+    try tst.expect(faded and turned);
+    try f.end();
+    t.ui.high_contrast = true;
+    f = try t.frame(200, 100, 1);
+    _ = try t953.button_mod.button(&f, @src(), T.at, "OK", .{ .style = s, .disabled = true });
+    faded = false;
+    turned = false;
+    for (f.list.commands.items) |c| if (c == .push_group) {
+        if (c.push_group.opacity != 255) faded = true;
+        if (c.push_group.transform != null) turned = true;
+    };
+    try tst.expect(!faded and turned);
+}
+
+/// The states' scene: buttons at rest, hovered (or held) and disabled, a
+/// transformed one the keyboard focuses, a list and tabs with a chosen
+/// and a hovered part, a segmented control, a card.
+fn statesScene(f: *Ui.Frame) !void {
+    const dark = f.theme.scheme == .dark;
+    const rest: Color = if (dark) .hex(0x24253a) else .hex(0xffffff);
+    const hover: Color = if (dark) .hex(0x2c2e44) else .hex(0xeef0f5);
+    const held: Color = if (dark) .hex(0x2f3147) else .hex(0xe4e7ee);
+    const chosen: Color = if (dark) .hex(0x2a3150) else .hex(0xe6ebf8);
+    const edge: Color = if (dark) .hex(0x7f849c) else .hex(0x6c6f85);
+    const lift = [_]Style.Shadow{.{ .y = 4, .blur = 10, .color = .hexa(0x00000060) }};
+    const s: Style = .{ .background = .{ .solid = rest }, .border = .{ .width = 1, .paint = .{ .solid = edge } }, .states = .{
+        .hover = .{ .background = .{ .solid = hover } },
+        .pressed = .{ .background = .{ .solid = held }, .transform = .{ .translate = .{ 0, 1 } } },
+        .checked = .{ .background = .{ .solid = chosen } },
+        .focused = .{ .outline = .{ .width = 0, .offset = 2 } },
+        .disabled = .{ .opacity = 0.5 },
+    } };
+    const b = @import("button.zig");
+    _ = try b.button(f, @src(), .{ .x = 16, .y = 14, .w = 96, .h = 30 }, "Rest", .{ .style = s });
+    _ = try b.button(f, @src(), .{ .x = 128, .y = 14, .w = 96, .h = 30 }, "Hover", .{ .style = s });
+    _ = try b.button(f, @src(), .{ .x = 240, .y = 14, .w = 96, .h = 30 }, "Off", .{ .style = s, .disabled = true });
+    var turned = s;
+    turned.transform = .{ .rotate = -4, .scale = .{ 1.05, 1.05 } };
+    _ = try b.button(f, @src(), .{ .x = 16, .y = 64, .w = 96, .h = 30 }, "Turned", .{ .style = turned });
+    var sel: usize = 0;
+    _ = try @import("tabs.zig").tabs(f, @src(), .{ .x = 128, .y = 64, .w = 208, .h = 30 }, &.{ "One", "Two" }, &sel, .{ .style = s });
+    var row: usize = 0;
+    var l = try @import("list.zig").beginList(f, @src(), .{ .x = 16, .y = 110, .w = 160, .h = 60 }, 2, &row, .{ .label = "Rows", .row_h = 30, .style = s });
+    while (try l.next()) |r| try @import("label.zig").label(f, r.rect, if (r.index == 0) "Chosen" else "Other", .{});
+    _ = try l.end();
+    var span: usize = 1;
+    _ = try @import("segmented.zig").segmented(f, @src(), .{ .x = 192, .y = 110, .w = 144, .h = 30 }, &.{ "Day", "Week" }, &span, .{ .label = "Span", .style = s });
+    const card: Style = .{ .background = .{ .solid = rest }, .border = .{ .width = 1, .paint = .{ .solid = edge } }, .states = .{ .hover = .{ .background = .{ .solid = hover }, .shadows = &lift, .transform = .{ .scale = .{ 1.03, 1.03 } } } } };
+    const p = try @import("pane.zig").beginPanel(f, .{ .x = 192, .y = 152, .w = 144, .h = 50 }, .{ .title = "Card", .id = .of(.none, @src(), 0), .style = card });
+    p.end();
+}
+
+test "golden: #953 state variants (hovered and held), a transformed widget's focus ring, dark, light and high contrast; audited" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const names = .{ "states_hover_dark", "states_held_dark", "states_hover_light", "states_held_light", "states_hover_high_contrast", "states_held_high_contrast" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k / 2 == 1) Theme.light else Theme.dark;
+        t.ui.high_contrast = k >= 4;
+        t.ui.input.focused = .none;
+        t.ui.input.active = .none;
+        for (0..3) |frame| {
+            switch (frame) {
+                // Tab, Tab, Tab, Tab: past Rest, Hover (Off takes none)
+                // to Turned.
+                1 => {
+                    for (0..3) |_| T.t_ui.key(&t.ui, .tab);
+                    // The pointer on Hover and on the card (two frames).
+                    T.move(&t.ui, 170, 29);
+                },
+                2 => if (k % 2 == 1) T.press(&t.ui, 170, 29, true),
+                else => {},
+            }
+            var f = try t.frame(352, 216, 1);
+            try statesScene(&f);
+            if (frame < 2) {
+                try f.end();
+                continue;
+            }
+            const bm = try t.render(&f);
+            defer tst.allocator.free(bm.pixels);
+            try @import("../render/golden.zig").expectMatches(bm, name);
+            const audit = @import("../core/audit.zig");
+            var found = try audit.audit(tst.allocator, audit.Input.fromFrame(&f, bm));
+            defer found.deinit();
+            try found.expectAccessible(.{});
+        }
+        T.press(&t.ui, 170, 29, false);
+        var f = try t.frame(352, 216, 1);
+        try statesScene(&f);
+        try f.end();
+    }
+}
+
+test "golden: #953 a card hovered (lifted, scaled) over its button, dark and light" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    inline for (.{ "states_card_dark", "states_card_light" }, 0..) |name, k| {
+        t.ui.theme = if (k == 1) Theme.light else Theme.dark;
+        for (0..2) |frame| {
+            if (frame == 1) T.move(&t.ui, 250, 170);
+            var f = try t.frame(352, 216, 1);
+            try statesScene(&f);
+            if (frame == 0) {
+                try f.end();
+                continue;
+            }
+            const bm = try t.render(&f);
+            defer tst.allocator.free(bm.pixels);
+            try @import("../render/golden.zig").expectMatches(bm, name);
+            const audit = @import("../core/audit.zig");
+            var found = try audit.audit(tst.allocator, audit.Input.fromFrame(&f, bm));
+            defer found.deinit();
+            try found.expectAccessible(.{});
+        }
+    }
+}
+
+test "#953: out of memory anywhere in frames of states, transforms and a card comes back as an error, leaking nothing" {
+    try std.testing.checkAllAllocationFailures(t953.t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+            var faces = [_]measure.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            for (0..3) |k| {
+                if (k == 1) {
+                    t953.t_ui.key(&ui, .tab);
+                    t953.move(&ui, 250, 170);
+                }
+                if (k == 2) t953.press(&ui, 170, 29, true);
+                var f = try ui.begin(352, 216, 1);
+                try statesScene(&f);
+                try f.end();
+            }
+        }
+    }.run, .{});
 }

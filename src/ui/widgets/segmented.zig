@@ -129,7 +129,11 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         // Sliding, the label's ink is for what's behind its middle: the
         // fill or the track.
         const ink: f32 = if (!sliding) lit else if (@abs(at - @as(f32, @floatFromInt(k))) < 0.5) 1 else 0;
-        try draw(f, id, slot, text, if (sliding) 0 else lit, ink, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false, st.look);
+        const i = if (opts.disabled) Interaction{} else f.interaction(id);
+        // Its style in its state (#953): the chosen one checked.
+        const part = try common.beginPart(f, id, slot, opts.style, common.stateOf(f, i, opts.disabled, chosen));
+        defer part.end();
+        try draw(f, id, slot, text, if (sliding) 0 else lit, ink, i, opts.disabled, false, part.look);
     }
     f.endFocusGroup();
     return current.* != old and labels.len > 0;
@@ -150,7 +154,7 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     for (labels, on, 0..) |text, *lit, k| {
         const id = memberId(gid, k);
         const slot = slotOf(rect, labels.len, k);
-        if (try toggle(f, id, slot, text, lit, opts.disabled, false, st.look)) flipped = true;
+        if (try toggle(f, id, slot, text, lit, opts.disabled, opts.style, null)) flipped = true;
     }
     f.endFocusGroup();
     return flipped;
@@ -161,20 +165,23 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
-    const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .{ .mark = .accent });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, on.*), .{ .mark = .accent });
     defer st.end();
-    return toggle(f, id, rect, text, on, opts.disabled, true, st.look);
+    return toggle(f, id, rect, text, on, opts.disabled, opts.style, st.look);
 }
 
-/// One toggle button over `slot`; `alone`, with a background of its own
-/// (no track behind it).
-fn toggle(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, on: *bool, disabled: bool, alone: bool, look: common.Look) error{OutOfMemory}!bool {
+/// One toggle button over `slot`: `alone` (with a background of its own,
+/// no track behind it) its look; else a part of `style`'s group, in its
+/// state (#953).
+fn toggle(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, on: *bool, disabled: bool, style: Ui.Style, alone: ?common.Look) error{OutOfMemory}!bool {
     const i = try route(f, id, slot, disabled);
     const flipped = !disabled and common.activated(f, id, i);
     if (flipped) on.* = !on.*;
     try f.describe(.{ .id = if (disabled) .none else id, .role = .toggle_button, .label = text, .bounds = slot, .disabled = disabled, .pressed = on.* });
+    const part: ?common.Styled = if (alone == null) try common.beginPart(f, id, slot, style, common.stateOf(f, i, disabled, on.*)) else null;
+    defer if (part) |p| p.end();
     const t = try common.transition(f, .of(id, @src(), 0), on.*);
-    try draw(f, id, slot, text, t, t, i, disabled, alone, look);
+    try draw(f, id, slot, text, t, t, i, disabled, alone != null, alone orelse part.?.look);
     return flipped;
 }
 
@@ -232,13 +239,17 @@ fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32,
     // Beneath the accent: the hover color fading in, on the track or
     // over the control's own background.
     const under: ?Color = if (alone) c.control.mix(c.control_hover, hot) else if (hot > 0) c.control_hover.fade(hot) else null;
-    if (alone) {
+    // A state's variant gave the fill (#953): it, not the theme's.
+    const own = look.by_state and look.background != null;
+    if (own) {
+        try common.paintBox(f, r, .all(radius), look, null);
+    } else if (alone) {
         // Disabled, the theme's fill: it looks disabled.
-        try common.paintBox(f, r, .all(radius), if (disabled) look.bare() else look, if (fill < 1) under else null);
+        try common.paintBox(f, r, .all(radius), look.unless(disabled), if (fill < 1) under else null);
     } else if (fill < 1) if (under) |color| try f.draw(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
-    if (fill > 0) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
+    if (fill > 0 and !own) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
     if (i.focused) try common.focusOutline(f, slot, radius, look.outline);
-    const fg = if (disabled) c.text_muted else c.text.mix(c.on_accent, ink);
+    const fg = if (disabled) c.text_muted else if (own) c.text else c.text.mix(c.on_accent, ink);
     try label.draw(f, r, text, .{ .@"align" = .center, .color = fg });
 }
 

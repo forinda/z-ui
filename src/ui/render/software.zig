@@ -61,7 +61,7 @@ pub fn render(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *B
 pub fn renderArea(gpa: std.mem.Allocator, cmds_in: []const DrawList.Command, target: *Bitmap, area: damage.Area, r: *Rasterizer, glyphs: *GlyphCache) Error!void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const cmds = try transform.flatten(arena.allocator(), cmds_in, glyphs);
+    const cmds = try transform.flattenIn(arena.allocator(), cmds_in, glyphs, area);
     try drawRows(gpa, cmds, target, area, .{ .y0 = area.y0, .y1 = area.y1 }, r, .{ .cache = glyphs }, &.{}, null);
 }
 
@@ -117,7 +117,7 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds_in: []const DrawList.Command,
     // pixels: the bands, glyph look-ups and image cache see those.
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const cmds = try transform.flatten(arena.allocator(), cmds_in, glyphs);
+    const cmds = try transform.flattenIn(arena.allocator(), cmds_in, glyphs, area);
     const clip = clipOf(area, target);
     // Most frames shrink no image: nothing to look up, nothing allocated.
     const has_images = for (cmds) |cmd| {
@@ -4001,6 +4001,29 @@ test "#954: groups drawn through transforms on threads are the same as on one" {
     }
     try expectThreadedSame(no_filter[0..k], 200, 300, .{ .x0 = 0, .y0 = 0, .x1 = 200, .y1 = 300 }, &cache, &threads);
     try expectThreadedSame(no_filter[0..k], 200, 300, .{ .x0 = 10, .y0 = 15, .x1 = 190, .y1 = 60 }, &cache, &threads);
+}
+
+test "review of #954: an area drawn alone through transforms (what's outside it left out) is the whole drawn there" {
+    var cache = GlyphCache.init(testing.allocator, 4 << 20);
+    defer cache.deinit();
+    const sans = try cache.addFont(try Font.parse(@import("../font/bundled.zig").sans));
+    var buf: [64]DrawList.Command = undefined;
+    const scene = transformScene(&buf, &cache, sans);
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var px_whole: [200 * 300]u32 = @splat(0xff1e1e2e);
+    var whole: Bitmap = .{ .pixels = &px_whole, .width = 200, .height = 300, .stride = 200 };
+    try render(testing.allocator, scene, &whole, &r, &cache);
+    for ([_]damage.Area{ .{ .x0 = 10, .y0 = 15, .x1 = 60, .y1 = 40 }, .{ .x0 = 120, .y0 = 200, .x1 = 200, .y1 = 300 }, .{ .x0 = 0, .y0 = 100, .x1 = 200, .y1 = 110 } }) |area| {
+        var px_part: [200 * 300]u32 = @splat(0xff1e1e2e);
+        var part: Bitmap = .{ .pixels = &px_part, .width = 200, .height = 300, .stride = 200 };
+        try renderArea(testing.allocator, scene, &part, area, &r, &cache);
+        var y: usize = @intCast(area.y0);
+        while (y < area.y1) : (y += 1) {
+            var x: usize = @intCast(area.x0);
+            while (x < area.x1) : (x += 1) try testing.expectEqual(px_whole[y * 200 + x], px_part[y * 200 + x]);
+        }
+    }
 }
 
 test "#954: out of memory drawing through a transform is an error, nothing leaked" {

@@ -74,7 +74,7 @@ pub const Options = struct {
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, i, .{ .text = fgRoles(opts.kind, opts.variant) });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
@@ -87,7 +87,7 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, i, .{ .text = fgRoles(opts.kind, opts.variant) });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
@@ -136,7 +136,7 @@ pub fn fgRoles(kind: Kind, variant: Variant) []const @import("../core/theme.zig"
 pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, rect: Rect, radii: Radii, kind: Kind, variant: Variant, disabled: bool, look: common.Look) error{OutOfMemory}!Color {
     const c = f.theme.colors;
     const role: Color = if (kind == .primary) c.accent else c.text;
-    const box = if (disabled) look.bare() else look;
+    const box = look.unless(disabled);
     switch (variant) {
         .filled => {
             const bg = if (disabled) c.control else switch (kind) {

@@ -406,12 +406,16 @@ pub const PanelView = struct {
     f: *Ui.Frame,
     /// The room inside it, below its title (pixels).
     rect: Rect,
+    style: common.Styled,
+    /// It's a card: `Frame.beginWithin` began.
+    within: bool = false,
 
     /// Ends the panel: the widgets built since are its children in the
     /// semantic tree.
     pub fn end(p: PanelView) void {
         p.f.endNode();
-        p.f.pop(); // beginPanel's style
+        p.style.end(); // beginPanel's style
+        if (p.within) p.f.endWithin();
     }
 };
 
@@ -419,7 +423,15 @@ pub const PanelView = struct {
 /// in the semantic tree (a screen reader reads them as its) and draw
 /// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
-    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{}, .{ .beneath = .surface });
+    // A card (#953): a style with a hover look, and an id, is hovered
+    // while the pointer is over it or what it holds
+    // (`Frame.beginWithin`).
+    // ponytail: hover only; a card isn't pressed, focused within or
+    // checked (CSS's :active, :focus-within).
+    const card = opts.id != .none and opts.style.states.hover != null;
+    const i = if (card) try f.beginWithin(opts.id, rect) else Interaction{};
+    errdefer if (card) f.endWithin();
+    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{ .hover = i.hovered }, .{ .beneath = .surface });
     errdefer st.end();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
@@ -437,7 +449,7 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
         try label.draw(f, .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = h }, opts.title, .{});
         top += h + @round(f.theme.spacing.sm * f.scale);
     }
-    return .{ .f = f, .rect = .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) } };
+    return .{ .f = f, .style = st, .within = card, .rect = .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) } };
 }
 
 /// A status bar across `rect`: the `left` items from its start, the

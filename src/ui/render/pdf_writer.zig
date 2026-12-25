@@ -451,8 +451,16 @@ const Doc = struct {
             },
             .push_group => |g| {
                 // #954: through a transform that can't be drawn through,
-                // nothing of it.
-                if (g.transform) |t| if (!subtree.usable(t)) return matchingPop(cmds, i);
+                // with those around it, nothing of it.
+                if (g.transform) |t| {
+                    var m = t;
+                    var k = d.groups.items.len;
+                    while (k > 0) {
+                        k -= 1;
+                        if (d.groups.items[k].transform) |o| m = m.then(o);
+                    }
+                    if (!subtree.usable(m)) return matchingPop(cmds, i);
+                }
                 // A stroke clipping (its coverage, which PDF's `W` can't
                 // say) drawn as an image too.
                 const stroked = if (g.clip) |c| c.stroke != null else false;
@@ -2141,4 +2149,21 @@ test "#956: a backdrop isn't drawn: the group is written as without one (its tra
     defer testing.allocator.free(without);
     try testing.expectEqualStrings(without, with);
     try testing.expect(std.mem.indexOf(u8, with, "/Image") == null);
+}
+
+test "review of #954: nested transforms each drawn through but not together write nothing inside" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    // 1e3 each, 1e6 together: past `max_stretch`.
+    const deep = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .scaling(1e3, 1e3) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .scaling(1e3, 1e3) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1e-6, .h = 1e-6 }, .color = .hex(0x000000) } },
+        .pop_group,
+        .pop_group,
+    };
+    const with = try writeOne(&deep, &glyphs, .{});
+    defer testing.allocator.free(with);
+    // The inner group (1e6 composed) left out: one form, not two.
+    try testing.expectEqual(1, std.mem.count(u8, with, "/Subtype /Form"));
 }

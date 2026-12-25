@@ -136,6 +136,13 @@ pub const Error = raster.Error || error{OutOfMemory};
 /// opacity, clip, mask, filter, blend or backdrop) leaves no group.
 /// What's inside a transform that isn't `usable` is left out.
 pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache) Error![]const Command {
+    return flattenIn(a, cmds, glyphs, null);
+}
+
+/// `flatten` for drawing only `area`: what a transform puts wholly
+/// outside it is left out (no outline made of it), unless a filter or
+/// backdrop around it reads past its bounds.
+pub fn flattenIn(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache, area: ?damage.Area) Error![]const Command {
     if (!has(cmds)) return cmds;
     var out: std.ArrayList(Command) = try .initCapacity(a, cmds.len);
     var stack: std.ArrayList(Open) = .empty;
@@ -143,6 +150,8 @@ pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache)
     var now: ?Transform = null;
     // Inside a transform left out: how many pushes deep.
     var skip: usize = 0;
+    // Open groups whose filter or backdrop reads past what they hold.
+    var reading: usize = 0;
     for (cmds) |cmd| {
         if (skip > 0) {
             switch (cmd) {
@@ -175,6 +184,10 @@ pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache)
                 if (now) |m| {
                     ng.bounds = whole(rectThrough(m, g.bounds));
                     if (g.clip) |cp| ng.clip.?.transform = cp.transform.then(m);
+                    // ponytail: a filter's lengths scale by the mean
+                    // stretch, its offsets (feOffset, a drop shadow's)
+                    // aren't turned or sheared with the group; turn them
+                    // through the matrix if turned filtered groups show.
                     ng.filter_scale = g.filter_scale * stretchOf(m);
                 }
                 const inner: ?Transform = if (g.transform) |gt| blk: {
@@ -189,7 +202,9 @@ pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache)
                 const plain = g.transform != null and g.opacity == 255 and g.clip == null and g.mask == .none and
                     g.filter.len == 0 and g.blend == .normal and g.backdrop.len == 0;
                 if (!plain) try out.append(a, .{ .push_group = ng });
-                try stack.append(a, .{ .now = now, .was = .group, .left = if (plain) .none else .group });
+                const reads = g.filter.len > 0 or g.backdrop.len > 0;
+                if (reads) reading += 1;
+                try stack.append(a, .{ .now = now, .was = .group, .left = if (plain) .none else .group, .reads = reads });
                 now = inner;
             },
             .pop_clip, .pop_group => {
@@ -199,6 +214,7 @@ pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache)
                     continue;
                 };
                 now = o.now;
+                if (o.reads) reading -= 1;
                 // A pop of the other kind is left as it is: the renderer
                 // says it doesn't nest.
                 if (o.was != was) {
@@ -212,7 +228,13 @@ pub fn flatten(a: std.mem.Allocator, cmds: []const Command, glyphs: *GlyphCache)
                 }
             },
             .end_mask => try out.append(a, cmd),
-            else => if (now) |m| try mapped(a, &out, cmd, m, glyphs) else try out.append(a, cmd),
+            else => if (now) |m| {
+                // Wholly outside the area drawn: no outline made of it.
+                if (area != null and reading == 0) if (damage.bounds(cmd, glyphs.fonts.items)) |b| {
+                    if (areaThrough(m, b).meet(area.?) == null) continue;
+                };
+                try mapped(a, &out, cmd, m, glyphs);
+            } else try out.append(a, cmd),
         }
     }
     return out.items;
@@ -222,7 +244,7 @@ const Kind = enum { none, clip, group };
 
 /// An open push in `flatten`: the transform outside it, what it was and
 /// what it left in the list.
-const Open = struct { now: ?Transform, was: Kind, left: Kind };
+const Open = struct { now: ?Transform, was: Kind, left: Kind, reads: bool = false };
 
 /// A transform that only scales the same both ways (by `s` > 0) and
 /// moves: each command keeps its kind through it.
@@ -244,10 +266,30 @@ const Uniform = struct {
     }
 };
 
+/// How far a transform may be from one that scales the same both
+/// ways, relative to its scale, and still be taken as one: what
+/// composing a few such leaves of rounding.
+const uniform_tolerance = 1e-6;
+
 fn uniform(m: Transform) ?Uniform {
-    if (m.b != 0 or m.c != 0 or m.a != m.d or !(m.a > 0)) return null;
+    if (!(m.a > 0)) return null;
+    const tol = uniform_tolerance * m.a;
+    if (!(@abs(m.b) <= tol and @abs(m.c) <= tol and @abs(m.a - m.d) <= tol)) return null;
     return .{ .s = m.a, .e = m.e, .f = m.f };
 }
+
+/// The least a transform stretches a length (its smaller singular
+/// value): a box's sides through it are at least its sides times this.
+pub fn leastStretch(m: Transform) f32 {
+    const sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+    const det = m.a * m.d - m.b * m.c;
+    return @sqrt(@max(0, (sum - @sqrt(@max(0, sum * sum - 4 * det * det))) / 2));
+}
+
+/// Largest glyph drawn through a scale as the glyph cache's own, in
+/// pixels: bigger ones are their outlines (a cached mask that size is
+/// a megabyte a glyph).
+pub const max_cached_glyph = 256;
 
 /// How much `m` scales an area's side, on average: its blurs and
 /// filters' lengths go through it so.
@@ -273,7 +315,16 @@ fn grow(r: Rect, by: f32) Rect {
 /// Appends what `cmd` (a drawing command, in the space `m` takes to
 /// pixels) draws, in pixels.
 fn mapped(a: std.mem.Allocator, out: *std.ArrayList(Command), cmd: Command, m: Transform, glyphs: *GlyphCache) Error!void {
-    if (uniform(m)) |u| return out.append(a, switch (cmd) {
+    if (uniform(m)) |u| {
+        if (cmd == .glyph and !(cmd.glyph.size * u.s <= max_cached_glyph)) return glyphThrough(a, out, cmd.glyph, m, glyphs);
+        return out.append(a, uniformly(cmd, u, m));
+    }
+    return mappedTurned(a, out, cmd, m, glyphs);
+}
+
+/// `cmd` through `u` (`m`): of the same kind.
+fn uniformly(cmd: Command, u: Uniform, m: Transform) Command {
+    return switch (cmd) {
         .rect => |c| .{ .rect = .{ .bounds = u.rect(c.bounds), .color = c.color, .radius = u.radii(c.radius) } },
         .border => |c| .{ .border = .{ .bounds = u.rect(c.bounds), .color = c.color, .width = c.width * u.s, .radius = u.radii(c.radius) } },
         .shadow => |c| .{ .shadow = .{
@@ -296,17 +347,23 @@ fn mapped(a: std.mem.Allocator, out: *std.ArrayList(Command), cmd: Command, m: T
             n.transform = c.transform.then(m);
             break :blk .{ .path = n };
         },
-        // The cache's glyph at the scaled size: hinted and sharp.
+        // The cache's glyph at the scaled size: hinted and sharp; scaled,
+        // to a quarter pixel, so a scale moving a little each frame
+        // (an animation) finds the same glyph again.
         .glyph => |c| blk: {
             var n = c;
             const p = u.point(.{ .x = c.x, .y = c.y });
             n.x = p.x;
             n.y = p.y;
-            n.size = c.size * u.s;
+            if (u.s != 1) n.size = @max(0.25, @round(c.size * u.s * 4) / 4);
             break :blk .{ .glyph = n };
         },
         else => cmd,
-    });
+    };
+}
+
+/// Appends what `cmd` draws through `m`, one that isn't uniform.
+fn mappedTurned(a: std.mem.Allocator, out: *std.ArrayList(Command), cmd: Command, m: Transform, glyphs: *GlyphCache) Error!void {
     switch (cmd) {
         .rect => |c| try out.append(a, .{ .path = .{ .segments = try roundedSegments(a, c.bounds, c.radius), .paint = .{ .solid = c.color }, .transform = m } }),
         .border => |c| {
@@ -409,8 +466,8 @@ fn shadowThrough(a: std.mem.Allocator, out: *std.ArrayList(Command), c: @FieldTy
 const max_glyph_segments = 4096;
 
 /// A glyph through a turn or shear: its outline as a path (unhinted, no
-/// text contrast), synthetic bold also stroked; a color glyph its image
-/// through it.
+/// text contrast), synthetic bold filled again to the right; a color
+/// glyph its image through it.
 // ponytail: unhinted outlines, no glyph cache: a turned label is
 // rasterized each frame it's drawn; cache turned glyphs by angle if
 // animated turns of long text show.
@@ -437,8 +494,21 @@ fn glyphThrough(a: std.mem.Allocator, out: *std.ArrayList(Command), c: @FieldTyp
     if (sink.failed) return error.OutOfMemory;
     if (segs.items.len == 0) return;
     try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = m } });
-    if (c.synthetic.bold) try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .stroke = .{ .width = raster.boldStrength(c.size), .join = .round }, .transform = m } });
+    // Synthetic bold widens the ink to the right by its strength, as the
+    // glyph cache does (and damage expects): the outline filled again
+    // at steps of at most a pixel up to it, the last at the strength.
+    if (c.synthetic.bold) {
+        const strength = raster.boldStrength(c.size);
+        const steps: usize = @intFromFloat(@min(max_bold_steps, @max(1, @ceil(strength))));
+        for (1..steps + 1) |i| {
+            const dx = strength * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = Transform.translation(dx, 0).then(m) } });
+        }
+    }
 }
+
+/// Most copies of an outline a synthetic bold is filled with.
+const max_bold_steps = 8;
 
 /// A glyph's outline into segments at its pen, font units scaled to
 /// pixels, y down, a synthetic italic slanted.
@@ -450,12 +520,23 @@ const Sink = struct {
     k: f32,
     slant: f32,
     failed: bool = false,
+    /// Past the budget: cut back to `closed`, nothing more taken.
+    capped: bool = false,
+    /// How many segments there were after the last whole contour.
+    closed: usize = 0,
 
     fn add(s: *Sink, seg: path.Segment) void {
-        if (s.failed or s.segs.items.len >= max_glyph_segments) return;
+        if (s.failed or s.capped) return;
+        if (s.segs.items.len >= max_glyph_segments) {
+            // A contour cut short would fill wrong: what's whole stays.
+            s.segs.items.len = s.closed;
+            s.capped = true;
+            return;
+        }
         s.segs.append(s.a, seg) catch {
             s.failed = true;
         };
+        if (seg == .close) s.closed = s.segs.items.len;
     }
     fn at(s: *const Sink, p: Font.Point) Point {
         return .{ .x = s.ox + (p.x + s.slant * p.y) * s.k, .y = s.oy - p.y * s.k };
@@ -474,7 +555,7 @@ const Sink = struct {
     }
     /// Past the budget: a composite glyph stops here.
     pub fn full(s: *const Sink) bool {
-        return s.failed or s.segs.items.len >= max_glyph_segments;
+        return s.failed or s.capped or s.segs.items.len >= max_glyph_segments;
     }
 };
 
@@ -513,4 +594,215 @@ test "#954: rectThrough holds the turned corners; areaThrough rounds out with a 
     try testing.expectApproxEqAbs(-4, r.x, 1e-4);
     try testing.expectApproxEqAbs(10, r.h, 1e-4);
     try testing.expectEqual(damage.Area{ .x0 = 1, .y0 = 1, .x1 = 25, .y1 = 25 }, areaThrough(.scaling(2, 2), .{ .x0 = 1, .y0 = 1, .x1 = 12, .y1 = 12 }));
+}
+
+/// Test helper: a glyph cache with the bundled sans as font 0 and the
+/// color test font as font 1.
+const TestGlyphs = struct {
+    cache: GlyphCache,
+    color: []u8,
+
+    fn init(t: *TestGlyphs) !void {
+        t.cache = GlyphCache.init(testing.allocator, 4 << 20);
+        errdefer t.cache.deinit();
+        _ = try t.cache.addFont(try Font.parse(@import("../font/bundled.zig").sans));
+        t.color = try @import("../font/test_font.zig").colorFont(testing.allocator);
+        _ = try t.cache.addFont(try Font.parse(t.color));
+    }
+
+    fn deinit(t: *TestGlyphs) void {
+        t.cache.deinit();
+        testing.allocator.free(t.color);
+    }
+};
+
+/// What `flatten` makes of `cmd` drawn through `t`.
+fn flatOne(arena: std.mem.Allocator, glyphs: *GlyphCache, t: Transform, cmd: Command) ![]const Command {
+    return flatten(arena, &.{ .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .transform = t } }, cmd, .pop_group }, glyphs);
+}
+
+test "review of #954: a synthetic bold turned widens its ink to the right, as the glyph cache does: nothing drawn outside its damage" {
+    const software = @import("software.zig");
+    const Bitmap = @import("Bitmap.zig");
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var r = try @import("Rasterizer.zig").init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const n = 512;
+    const black: u32 = 0xff000000;
+    const px = try testing.allocator.alloc(u32, n * n);
+    defer testing.allocator.free(px);
+    for ([_]f32{ 64, 120, 240 }) |size| for ([_]u21{ 'H', 'l', 'o' }) |ch| {
+        const cmd: Command = .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex(ch), .size = size, .x = 150.3, .y = 330.2, .color = .hex(0xffffff), .synthetic = .{ .bold = true } } };
+        const t = Transform.translation(-256, -256).then(.rotation(0.5)).then(.translation(256, 256));
+        const list = [_]Command{ .{ .push_group = .{ .bounds = groupBounds(t, &.{cmd}, tg.cache.fonts.items), .transform = t } }, cmd, .pop_group };
+        @memset(px, black);
+        var b: Bitmap = .{ .pixels = px, .width = n, .height = n, .stride = n };
+        try software.render(testing.allocator, &list, &b, &r, &tg.cache);
+        const region = damage.diff(&.{}, &list, .{ .x0 = 0, .y0 = 0, .x1 = n, .y1 = n }, tg.cache.fonts.items).?;
+        for (0..n) |y| for (0..n) |x| {
+            if (px[y * n + x] == black) continue;
+            const ix: i32 = @intCast(x);
+            const iy: i32 = @intCast(y);
+            const inside = for (region.slice()) |a| {
+                if (ix >= a.x0 and ix < a.x1 and iy >= a.y0 and iy < a.y1) break true;
+            } else false;
+            if (!inside) {
+                std.debug.print("'{u}' at {d} px drew at ({d}, {d}) outside its damage\n", .{ ch, size, x, y });
+                return error.TestUnexpectedResult;
+            }
+        };
+    };
+}
+
+test "review of #954: a synthetic bold turned by a hair is as heavy as the cache's bold" {
+    const software = @import("software.zig");
+    const Bitmap = @import("Bitmap.zig");
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var r = try @import("Rasterizer.zig").init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const n = 400;
+    const px = try testing.allocator.alloc(u32, n * n);
+    defer testing.allocator.free(px);
+    const cmd: Command = .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex('H'), .size = 200, .x = 100, .y = 300, .color = .hex(0xffffff), .synthetic = .{ .bold = true } } };
+    var ink: [2]u64 = .{ 0, 0 };
+    for (&ink, 0..) |*sum, k| {
+        const t = Transform.translation(-200, -200).then(.rotation(0.001)).then(.translation(200, 200));
+        const turned = [_]Command{ .{ .push_group = .{ .bounds = groupBounds(t, &.{cmd}, tg.cache.fonts.items), .transform = t } }, cmd, .pop_group };
+        const plain = [_]Command{cmd};
+        @memset(px, 0xff000000);
+        var b: Bitmap = .{ .pixels = px, .width = n, .height = n, .stride = n };
+        try software.render(testing.allocator, if (k == 0) &plain else &turned, &b, &r, &tg.cache);
+        for (px) |p| sum.* += (p >> 8) & 0xff;
+    }
+    // Within 5% of each other (filled again it's 2% more; half the
+    // widening is 11% less).
+    const d = @abs(@as(f64, @floatFromInt(ink[0])) - @as(f64, @floatFromInt(ink[1])));
+    try testing.expect(d < 0.05 * @as(f64, @floatFromInt(ink[0])));
+}
+
+test "review of #954: leastStretch is the smaller singular value, turned or not" {
+    try testing.expectApproxEqAbs(@as(f32, 0.5), leastStretch(.{ .a = 1, .b = 0, .c = 0, .d = 0.5, .e = 0, .f = 0 }), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), leastStretch(Transform.scaling(3, 0.5).then(.rotation(0.7))), 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 2), leastStretch(.scaling(2, 2)), 1e-6);
+}
+
+test "review of #954: a glyph scaled past what's cached is its outline; scaled within it, the cache's glyph" {
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const g: Command = .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex('H'), .size = 1, .x = 0.1, .y = 0.9, .color = .hex(0xffffff) } };
+    const big = try flatOne(arena.allocator(), &tg.cache, .scaling(300, 300), g);
+    for (big) |c| try testing.expect(c != .glyph);
+    try testing.expect(big[0] == .path);
+    const fine = try flatOne(arena.allocator(), &tg.cache, .scaling(150, 150), g);
+    try testing.expect(fine[0] == .glyph);
+}
+
+test "review of #954: a glyph scaled by a fraction is cached at a quarter pixel's size; not scaled, its own" {
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const g: Command = .{ .glyph = .{ .font = 0, .id = 1, .size = 13, .x = 2, .y = 9, .color = .hex(0xffffff) } };
+    // 13 × 1.04 = 13.52: 13.5.
+    try testing.expectEqual(13.5, (try flatOne(arena.allocator(), &tg.cache, .scaling(1.04, 1.04), g))[0].glyph.size);
+    var odd = g;
+    odd.glyph.size = 13.3;
+    try testing.expectEqual(13.3, (try flatOne(arena.allocator(), &tg.cache, .translation(3, 4), odd))[0].glyph.size);
+}
+
+test "review of #954: a scale the same both ways but for rounding is still the cache's glyph" {
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const g: Command = .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex('H'), .size = 12, .x = 2, .y = 9, .color = .hex(0xffffff) } };
+    const t: Transform = .{ .a = 2, .b = 1e-8, .c = -1e-8, .d = 2 * (1 + 5e-7) };
+    try testing.expect((try flatOne(arena.allocator(), &tg.cache, t, g))[0] == .glyph);
+    // Past the tolerance: drawn through it.
+    try testing.expect((try flatOne(arena.allocator(), &tg.cache, .{ .a = 2, .d = 2.001 }, g))[0] == .path);
+}
+
+test "review of #954: a color glyph turned is its image through the turn" {
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const turn = Transform.translation(-50, -50).then(.rotation(std.math.pi / 2.0)).then(.translation(50, 50));
+    // Glyph 5 (COLR layers) and 3 (a CBDT image).
+    for ([_]u16{ 5, 3 }) |id| {
+        const g: Command = .{ .glyph = .{ .font = 1, .id = id, .size = 100, .x = 20, .y = 80, .color = .hex(0x0000ff) } };
+        const out = try flatOne(arena.allocator(), &tg.cache, turn, g);
+        try testing.expectEqual(1, out.len);
+        const im = out[0].image;
+        const t = im.transform.?;
+        // The image's top-left corner, turned: its box is the turned box.
+        const corner = t.apply(.{ .x = 0, .y = 0 });
+        try testing.expect(corner.x >= im.bounds.x - 0.01 and corner.x <= im.bounds.x + im.bounds.w + 0.01);
+        // A quarter turn: the image's x axis goes down.
+        const right = t.apply(.{ .x = 1, .y = 0 });
+        try testing.expectApproxEqAbs(corner.x, right.x, 1e-3);
+        try testing.expect(right.y > corner.y);
+    }
+}
+
+test "review of #954: a glyph's outline past its budget ends at its last whole contour" {
+    var segs: std.ArrayList(path.Segment) = .empty;
+    defer segs.deinit(testing.allocator);
+    var sink: Sink = .{ .segs = &segs, .a = testing.allocator, .ox = 0, .oy = 0, .k = 1, .slant = 0 };
+    // Contours of 10 segments: 409 fit whole, the 410th is cut.
+    var i: usize = 0;
+    while (!sink.full()) : (i += 1) {
+        sink.moveTo(.{ .x = 0, .y = 0 });
+        for (0..8) |k| sink.lineTo(.{ .x = @floatFromInt(k), .y = 1 });
+        sink.close();
+        if (i > 1000) break;
+    }
+    try testing.expect(!sink.failed);
+    try testing.expectEqual(4090, segs.items.len);
+    try testing.expect(segs.items[segs.items.len - 1] == .close);
+    // Nothing more taken.
+    sink.moveTo(.{ .x = 0, .y = 0 });
+    try testing.expectEqual(4090, segs.items.len);
+}
+
+test "review of #954: drawing only an area, what a transform puts outside it is left out, unless a filter reads it" {
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const area: damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = 50, .y1 = 50 };
+    const turn = Transform.rotation(0.3);
+    const far = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 400, .h = 400 }, .transform = turn } },
+        .{ .rect = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .color = .hex(0x000000) } },
+        .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex('H'), .size = 40, .x = 300, .y = 300, .color = .hex(0x000000) } },
+        .pop_group,
+    };
+    const out = try flattenIn(arena.allocator(), &far, &tg.cache, area);
+    var paths: usize = 0;
+    for (out) |c| if (c == .path or c == .glyph) {
+        paths += 1;
+    };
+    try testing.expectEqual(1, paths); // the rect, near; not the glyph
+    // Under a blur it stays: the blur may spread it into the area.
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 8, .y = 8 } } }};
+    var blurred = far;
+    blurred[0].push_group.filter = &blur;
+    const kept = try flattenIn(arena.allocator(), &blurred, &tg.cache, area);
+    paths = 0;
+    for (kept) |c| if (c == .path or c == .glyph) {
+        paths += 1;
+    };
+    try testing.expectEqual(2, paths);
 }
