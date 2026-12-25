@@ -382,6 +382,9 @@ foreign_manager: ?Global = null,
 foreign_list: ?Global = null,
 /// zxdg_output_manager_v1, kept unbound until a frame lists the outputs
 /// (`watchOutputs`, #924).
+// ponytail: these globals are copied once at open: a manager announced
+// later (a compositor restarting its xdg-output or window-list support)
+// is never used. Take them in the registry's late `global` when one does.
 xdg_output_global: ?Global = null,
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
@@ -1626,8 +1629,10 @@ pub fn canListOutputs(w: *const Window) bool {
 pub fn watchOutputs(w: *Window) Error!void {
     const first = w.root();
     if (first.outputs.watching) return;
-    const manager = if (first.xdg_output_global) |g| try first.bind(g, "zxdg_output_manager_v1", @import("outputs.zig").xdg_version) else 0;
-    try first.outputs.watch(first.link(), first.registry, manager);
+    const max = @import("outputs.zig").xdg_version;
+    const manager = if (first.xdg_output_global) |g| try first.bind(g, "zxdg_output_manager_v1", max) else 0;
+    const version = if (first.xdg_output_global) |g| @min(g.version, max) else 0;
+    try first.outputs.watch(first.link(), first.registry, manager, version);
 }
 
 /// The outputs listed (`watchOutputs`), in `arena`.
@@ -3423,7 +3428,7 @@ const Fake = struct {
     /// Its id, and each get_xdg_output's new id and output, in order.
     xdg_output: u32 = 0,
     xdg_output_manager_id: u32 = 0,
-    xdg_outputs: [8][2]u32 = undefined,
+    xdg_outputs: [32][2]u32 = undefined,
     xdg_outputs_len: u32 = 0,
     foreign_list_id: u32 = 0,
     foreign_manager_id: u32 = 0,
@@ -7196,6 +7201,144 @@ test "#924: without xdg-output, the mode over the scale, turned; below v2 at onc
         try testing.expectError(error.OutOfMemory, w.outputList(failing.allocator()));
         try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+    w.close();
+    f.join();
+}
+
+test "#924: below xdg-output v3 its done takes only its own state, wl_output's waits for wl_output.done" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 2 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    try testing.expectEqual(1, (try outputsNow(&w, arena)).len);
+    const out = f.output_id;
+    const xdg = f.xdg_outputs[0][0];
+    try f.server.request(out, 1, .{ @as(u32, 1), @as(i32, 2560), @as(i32, 1440), @as(i32, 60000) });
+    try f.server.request(out, 5, .{"Dell"});
+    try f.server.request(xdg, 1, .{ @as(i32, 1280), @as(i32, 720) });
+    try f.server.request(xdg, 2, .{}); // xdg_output.done: its size alone
+    var list = try outputsNow(&w, arena);
+    try testing.expectEqual(1280, list[0].width);
+    try testing.expectEqual(1, list[0].scale); // the mode not yet
+    try testing.expectEqualStrings("", list[0].description);
+    try f.server.request(xdg, 1, .{ @as(i32, 1707), @as(i32, 960) });
+    try f.server.request(out, 2, .{}); // wl_output.done: its state alone
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(1280, list[0].width);
+    try testing.expectEqual(2, list[0].scale);
+    try testing.expectEqualStrings("Dell", list[0].description);
+    try f.server.request(xdg, 2, .{});
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(1707, list[0].width);
+    try testing.expectEqual(1.5, list[0].scale);
+    w.close();
+    f.join();
+}
+
+test "#924: outputs bound for layer shell but not listed count no changes" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const before = w.outputChanges();
+    try f.server.request(f.output_id, 2, .{}); // done
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try settle(&w);
+    try settle(&w); // its done, sent as it was bound
+    try testing.expectEqual(2, w.outputs.len);
+    try f.server.request(w.registry, 1, .{@as(u32, 30)}); // global_remove
+    try settle(&w);
+    try testing.expectEqual(1, w.outputs.len);
+    try testing.expectEqual(before, w.outputChanges());
+    w.close();
+    f.join();
+}
+
+test "#924: xdg-output v2's name and description for a wl_output without them; wl_output's own kept" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 2 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    _ = try outputsNow(&w, arena);
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 3) }); // no name event
+    _ = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(2, f.xdg_outputs_len);
+    const xdg = f.xdg_outputs[1][0];
+    try f.server.request(xdg, 3, .{"eDP-1"}); // name
+    try f.server.request(xdg, 4, .{"Built-in display"}); // description
+    try f.server.request(xdg, 2, .{});
+    // DP-1 (v4) names itself: xdg's name and description don't replace its.
+    try f.server.request(f.output_id, 5, .{"Dell"});
+    try f.server.request(f.output_id, 2, .{});
+    try f.server.request(f.xdg_outputs[0][0], 3, .{"other"});
+    try f.server.request(f.xdg_outputs[0][0], 4, .{"another"});
+    try f.server.request(f.xdg_outputs[0][0], 2, .{});
+    const list = try outputsNow(&w, arena);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("DP-1", list[0].name);
+    try testing.expectEqualStrings("Dell", list[0].description);
+    try testing.expectEqualStrings("eDP-1", list[1].name);
+    try testing.expectEqualStrings("Built-in display", list[1].description);
+    try testing.expect(w.outputs.find("eDP-1") != null); // a layer surface's output by it
+    w.close();
+    f.join();
+}
+
+test "#924: an output gone before its events, one below v3 gone (destroyed, not released), past max_outputs while listed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    _ = try outputsNow(&w, arena);
+    // Announced and gone before its xdg_output says anything: what comes
+    // after for either object is passed over.
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try f.server.request(w.registry, 1, .{@as(u32, 30)});
+    _ = try outputsNow(&w, arena);
+    try testing.expectEqual(2, f.xdg_outputs_len);
+    const gone_out = f.xdg_outputs[1][1];
+    const gone_xdg = f.xdg_outputs[1][0];
+    try f.server.request(gone_xdg, 1, .{ @as(i32, 640), @as(i32, 480) });
+    try f.server.request(gone_out, 2, .{});
+    var list = try outputsNow(&w, arena);
+    try testing.expectEqual(1, list.len);
+    try testing.expect(f.find(0, gone_xdg, 0) != null); // destroyed
+    try testing.expect(f.find(0, gone_out, 0) != null); // released (v4)
+    // Version 2: its xdg_output destroyed, the output not released (no
+    // release below v3).
+    try f.server.request(w.registry, 0, .{ @as(u32, 31), "wl_output", @as(u32, 2) });
+    _ = try outputsNow(&w, arena);
+    const v2_out = f.xdg_outputs[2][1];
+    const v2_xdg = f.xdg_outputs[2][0];
+    try testing.expectEqual(2, (try outputsNow(&w, arena)).len);
+    try f.server.request(w.registry, 1, .{@as(u32, 31)});
+    list = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(1, list.len);
+    try testing.expect(f.find(0, v2_xdg, 0) != null);
+    try testing.expectEqual(null, f.find(0, v2_out, 0));
+    // Past max_outputs while listed: the rest neither bound nor given an
+    // xdg_output.
+    const max = @import("outputs.zig").max_outputs;
+    for (0..max + 2) |i| try f.server.request(w.registry, 0, .{ @as(u32, @intCast(40 + i)), "wl_output", @as(u32, 4) });
+    list = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(max, w.outputs.len);
+    try testing.expectEqual(3 + max - 1, f.xdg_outputs_len);
+    try testing.expectEqual(max, (try outputsNow(&w, arena)).len);
     w.close();
     f.join();
 }

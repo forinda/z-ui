@@ -480,7 +480,8 @@ confirm_close: bool = false,
 /// window list is watched from then on. Logged once when there's none.
 foreign_asked: bool = false,
 foreign_logged: bool = false,
-/// A frame listed the outputs (`Frame.outputs`): watched from then on.
+/// The outputs are watched: a frame listed them (`Frame.outputs`) and
+/// the system could.
 outputs_asked: bool = false,
 /// The events taken this turn of `run` hold a close the user asked for
 /// (`Frame.close_requested`).
@@ -3245,11 +3246,12 @@ fn syncForeign(ui: *Ui, window: anytype, f: *const Frame, activate: ?platform_fr
 }
 
 /// Starts listing the outputs the first time a frame asks for them
-/// (`Frame.outputs`).
+/// (`Frame.outputs`) and the system can list them (a later frame's ask
+/// when it can't yet).
 fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
-    if ((f.outputs_asked or ui.windows.outputs_want) and !ui.outputs_asked) {
+    if ((f.outputs_asked or ui.windows.outputs_want) and !ui.outputs_asked and window.canListOutputs()) {
+        try window.watchOutputs();
         ui.outputs_asked = true;
-        if (window.canListOutputs()) try window.watchOutputs();
     }
 }
 
@@ -7763,6 +7765,33 @@ test "#924: asked only by the frame that took input, the outputs are still watch
     try f.end();
 }
 
+test "#924: outputs the system lists only after a frame first asked are watched once they come" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const one = [_]platform_frame.Output{.{ .name = "DP-1", .width = 1920, .height = 1080 }};
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const App = struct {
+        win: *Headless,
+        one: []const platform_frame.Output,
+        nulls: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.outputs() != null) return;
+            app.nulls += 1;
+            // The system's list comes after the first asking frame.
+            if (app.nulls == 1) f.redrawIn(10) else app.win.setOutputs(app.one);
+        }
+    };
+    var app: App = .{ .win = &win, .one = &one };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.nulls);
+    try testing.expectEqual(1, win.outputs_watched);
+    const listed = try win.outputList(testing.allocator);
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(1, listed.len);
+}
+
 test "without a desktop, notifying says there's no portal" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -10527,6 +10556,89 @@ test "#925: a lock with no output yet keeps run going; locking, then an output: 
     try testing.expectEqual(1, app.len);
     try testing.expectEqual(.locked, app.state);
     try testing.expectEqual(0, app.main);
+}
+
+/// The windows `accessibleViews` gives screen readers, by id, the main
+/// one where `main_at` puts it (0) or left out.
+fn expectAccessibleOrder(ui: *const Ui, want: []const WindowId) !void {
+    var others: [Bridge.max_windows]Bridge.View = undefined;
+    const v = ui.accessibleViews(true, &others);
+    var got: [Bridge.max_windows + 1]WindowId = undefined;
+    var n: usize = 0;
+    for (v.others, 0..) |o, i| {
+        if (v.main_at == @as(u32, @intCast(i))) {
+            got[n] = .main;
+            n += 1;
+        }
+        got[n] = @fromBackingInt(o.window);
+        n += 1;
+    }
+    if (v.main_at) |m| if (m >= v.others.len) {
+        got[n] = .main;
+        n += 1;
+    };
+    try testing.expectEqualSlices(WindowId, want, got[0..n]);
+}
+
+test "#926: locked, screen readers see the lock surfaces first, the focused one first of all; locking and unlocked, the app's order" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 2;
+    w.lock_later = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const settings = try ui.openWindow(.{ .title = "Settings", .width = 6, .height = 3 });
+    var app: LockApp = .{ .ask = true };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locking, ui.windows.lock_state);
+    try testing.expectEqual(2, app.lock_len);
+    const a = app.lock_ids[0];
+    const b = app.lock_ids[1];
+    // Locking: nothing hidden yet, the app's windows first.
+    try expectAccessibleOrder(&ui, &.{ .main, settings, a, b });
+    w.answerLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locked, ui.windows.lock_state);
+    try expectAccessibleOrder(&ui, &.{ a, b, .main, settings });
+    // The keyboard on the second: it first.
+    ui.platformWindow(Headless, b).?.activated = true;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try expectAccessibleOrder(&ui, &.{ b, a, .main, settings });
+    // Unlocked: the order is back.
+    app.ask = false;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try expectAccessibleOrder(&ui, &.{ .main, settings });
+}
+
+test "#926: the main window gone, or never there (#925), isn't one screen readers see" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try expectAccessibleOrder(&ui, &.{a});
+    // The main window retired (#563): the same.
+    var m: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer m.close();
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var two: TwoWindows = .{};
+    const other = try ui2.openWindow(.{ .width = 6, .height = 3 });
+    m.advance(1000);
+    try ui2.run(std.testing.io, &m, &two, TwoWindows.build);
+    try expectAccessibleOrder(&ui2, &.{ .main, other });
+    ui2.windows.main_gone = true;
+    try expectAccessibleOrder(&ui2, &.{other});
 }
 
 test "#686: a window opened with a parent is its dialog, modal when asked" {
