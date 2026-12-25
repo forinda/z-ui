@@ -98,6 +98,16 @@ pub fn rulesFor(l: locale.Locale) []const Rule {
     return tables.sets[setOf("root").?];
 }
 
+/// #798: `rulesFor` of a CLDR id ("sr_Latn", "pt_PT") at compile time:
+/// what cldr_tables.zig names each locale's rules by.
+pub fn rulesForId(comptime id: []const u8) []const Rule {
+    @setEvalBranchQuota(10_000_000);
+    // A variant ("be_tarask", "ca_ES_valencia") the language's rules.
+    const lang = id[0 .. std.mem.indexOfScalar(u8, id, '_') orelse id.len];
+    const l = comptime if (locale.parse(id)) |x| x else if (locale.parse(lang)) |x| x else @compileError("not a locale: " ++ id);
+    return comptime rulesFor(l);
+}
+
 fn setOf(id: []const u8) ?u8 {
     const i = std.sort.binarySearch(struct { []const u8, u8 }, &tables.locales, id, struct {
         fn order(key: []const u8, e: struct { []const u8, u8 }) std.math.Order {

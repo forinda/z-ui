@@ -8,7 +8,7 @@
 
 const std = @import("std");
 
-/// Well under the 419 other locales' names and patterns (about 2.1 MB).
+/// Well under the 419 other locales' names and patterns (about 3.9 MB).
 const tables_bytes = 1_500_000;
 
 pub fn main(init: std.process.Init) !void {

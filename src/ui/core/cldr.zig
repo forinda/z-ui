@@ -15,10 +15,13 @@
 //! them to those it names (`-Dcldr-locales=en,de,fr-CA`: the others left
 //! out of the binary).
 //!
-//! ponytail: relative times and ranges stay English, as do eras; zones
-//! are written "UTC+3" (CLDR says "GMT+3"); a language without a
-//! territory takes the world's first weekday, Monday; likely subtags
-//! only where a territory changes the script (`aliases`).
+//! #798: their relative times (`dateFields`), duration units and unit
+//! lists, and interval fallback, in `Names.relative` and `Names.range`,
+//! with the language's plural rules.
+//!
+//! ponytail: zones are written "UTC+3" (CLDR says "GMT+3"); a language
+//! without a territory takes the world's first weekday, Monday; likely
+//! subtags only where a territory changes the script (`aliases`).
 //!
 //! Spec: https://www.unicode.org/reports/tr35/ (dates, numbers, weekData).
 
@@ -134,6 +137,8 @@ pub fn firstWeekday(l: locale.Locale) Weekday {
 
 const testing = std.testing;
 const calendar = @import("../time/calendar.zig");
+const relative = @import("../time/relative.zig");
+const range = @import("../time/range.zig");
 
 fn expectDate(expected: []const u8, tag: []const u8, value: anytype, opts: format.Options(@TypeOf(value))) !void {
     var o = opts;
@@ -192,6 +197,83 @@ test "#797: every modern locale, scripts and likely scripts: Serbian Latin, Mont
     try expectDate("09/12/2026", "sw_KE", d, .{ .date = .short });
     try expectDate("9/12/26", "en_AU", d, .{ .date = .short });
     try expectDate("9 ธันวาคม ค.ศ. 2026", "th", d, .{ .date = .long }); // its era
+}
+
+fn expectPhrase(expected: []const u8, tag: []const u8, value: i32, unit: relative.Unit, width: relative.Width) !void {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try relative.phrase(&w, value, unit, width, datesFor(locale.parse(tag).?));
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+fn expectDuration(expected: []const u8, tag: []const u8, d: calendar.Duration, style: range.DurationStyle) !void {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try range.formatDuration(&w, d, style, datesFor(locale.parse(tag).?));
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "#798: relative times in the user's language, plurals by zui.plural, as ICU 78 writes them (de, ru, ar, ja)" {
+    try expectPhrase("gestern", "de", -1, .day, .long);
+    try expectPhrase("in 2 Tagen", "de", 2, .day, .long);
+    try expectPhrase("vor 5 Stunden", "de", -5, .hour, .long);
+    try expectPhrase("in 3 Min.", "de", 3, .minute, .short);
+    try expectPhrase("nächste Woche", "de", 1, .week, .long);
+    try expectPhrase("через 2 дня", "ru", 2, .day, .long); // few
+    try expectPhrase("через 5 дней", "ru", 5, .day, .long); // many
+    try expectPhrase("через 21 день", "ru", 21, .day, .long); // one
+    try expectPhrase("вчера", "ru", -1, .day, .long);
+    try expectPhrase("3 ч назад", "ru", -3, .hour, .short);
+    try expectPhrase("قبل يومين", "ar", -2, .day, .long); // two
+    try expectPhrase("قبل 3 أيام", "ar", -3, .day, .long); // few
+    try expectPhrase("قبل 11 يومًا", "ar", -11, .day, .long); // many
+    try expectPhrase("قبل 100 يوم", "ar", -100, .day, .long); // other
+    try expectPhrase("غدًا", "ar", 1, .day, .long);
+    try expectPhrase("3 日後", "ja", 3, .day, .long);
+    try expectPhrase("昨日", "ja", -1, .day, .long);
+    try expectPhrase("5 分前", "ja", -5, .minute, .short);
+    try expectPhrase("2 年後", "ja", 2, .year, .long);
+    // Calendar words standing alone: capitalized where the script has case.
+    try testing.expectEqualStrings("Gestern", datesFor(locale.parse("de").?).relative.yesterday);
+    try testing.expectEqualStrings("Вчера", datesFor(locale.parse("ru").?).relative.yesterday);
+}
+
+test "#798: durations in the user's language: units by zui.plural, joined by the language's unit lists" {
+    const d: calendar.Duration = .{ .hours = 1, .minutes = 30, .seconds = 5 };
+    try expectDuration("1 Stunde, 30 Minuten und 5 Sekunden", "de", d, .long);
+    try expectDuration("1 Std., 30 Min.", "de", .{ .hours = 1, .minutes = 30 }, .short); // two: the pair's own
+    try expectDuration("2 часа 5 минут", "ru", .{ .hours = 2, .minutes = 5 }, .long);
+    try expectDuration("ساعتان و5 دقائق", "ar", .{ .hours = 2, .minutes = 5 }, .long); // two, and few
+    try expectDuration("1 時間 30 分", "ja", .{ .hours = 1, .minutes = 30 }, .long);
+    try expectDuration("1:30:05", "de", d, .digital);
+}
+
+test "#798: every locale's relative times and durations are text, every unit, width and count" {
+    var buf: [512]u8 = undefined;
+    for (held.locales) |*l| {
+        for (std.enums.values(relative.Unit)) |u| for ([_]relative.Width{ .long, .short }) |width| for ([_]i32{ -100, -21, -11, -5, -2, -1, 0, 1, 2, 3, 5, 11, 21, 100 }) |v| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try relative.phrase(&w, v, u, width, &l.dates);
+            try testing.expect(w.buffered().len > 0);
+        };
+        for (std.enums.values(range.DurationStyle)) |style| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try range.formatDuration(&w, .{ .days = 2, .hours = 1, .minutes = 30, .seconds = 5 }, style, &l.dates);
+            try testing.expect(w.buffered().len > 0);
+        }
+    }
+}
+
+test "#798: ranges joined as the language joins them" {
+    const a: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 3 };
+    const b: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 5 };
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try range.formatRange(&w, a, b, .{ .date = .short, .names = datesFor(locale.parse("ja").?) }, .dash);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "～") != null);
+    w = .fixed(&buf);
+    try range.formatRange(&w, a, b, .{ .date = .short, .names = datesFor(locale.parse("ru").?) }, .dash);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), " — ") != null);
 }
 
 test "every locale's patterns format every style, field set and clock" {
