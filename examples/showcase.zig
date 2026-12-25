@@ -120,13 +120,13 @@ test "showcase: its styles file loads, every style the screen names in it" {
     try testing.expectEqual(0, try s.audit(&w));
 }
 
-test "showcase: its window and tree, dark, light and high contrast, audited" {
+test "showcase: its window and tree, dark and high contrast (its styles file brings a dark theme), audited" {
     const gpa = testing.allocator;
     var s: Setup = undefined;
     try s.init();
     defer s.deinit();
     var app: App = .{};
-    for ([_]zui.Theme{ .dark, .light, .dark }, [_]bool{ false, false, true }, [_][]const u8{ "showcase", "showcase_light", "showcase_hc" }) |theme, hc, name| {
+    for ([_]zui.Theme{ .dark, .dark }, [_]bool{ false, true }, [_][]const u8{ "showcase", "showcase_hc" }) |theme, hc, name| {
         s.ui.theme = theme;
         s.ui.high_contrast = hc;
         var w: zui.headless.Window = try .open(gpa, 640, 480, 1);
