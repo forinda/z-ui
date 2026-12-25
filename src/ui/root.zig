@@ -96,6 +96,12 @@ pub const stats = @import("core/stats.zig");
 /// The app's timers, watched fds and posts from other threads, heard in
 /// frames (`Ui.sources`, `Ui.post`).
 pub const Sources = @import("core/Sources.zig");
+/// Reactive values (#834): a value set from any thread that builds again
+/// only the windows that read it (`State`), and one computed from others
+/// (`Derived`); `core/state.zig`.
+pub const state = @import("core/state.zig");
+pub const State = state.State;
+pub const Derived = state.Derived;
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
@@ -449,6 +455,7 @@ test {
     _ = @import("net/SignIn.zig");
     _ = @import("net/test_server.zig");
     _ = @import("core/Sources.zig");
+    _ = @import("core/state.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");

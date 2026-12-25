@@ -172,6 +172,7 @@ pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
 pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
+const reactive = @import("state.zig");
 pub const Assets = @import("Assets.zig");
 const Net = @import("../net/Net.zig");
 /// A request answered (`Frame.fetched`): its id and the response, or
@@ -244,6 +245,14 @@ icon_paths: icons.Cache,
 /// Fuzzy rankings kept across frames (`Frame.rank`): a palette's or a
 /// combobox's, made again only when its query or items change.
 ranks: fuzzy.Ranks,
+/// The `State`s and `Derived`s the window's last frame read (#834): a
+/// change to one builds that window again (`markReaders`). A window's
+/// own (`PerWindow`).
+reads: reactive.Reads,
+/// Bumped by every `State.set` (#834), from any thread: the loop looks
+/// at the windows' reads only when it moved since `epoch_seen`.
+state_epoch: std.atomic.Value(u64) = .init(0),
+epoch_seen: u64 = 0,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -856,9 +865,10 @@ const PerWindow = struct {
     edit_caps: EditCaps = .empty,
     debug_focus: Id = .none,
     debug_focus_found: bool = false,
+    reads: reactive.Reads,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
-        return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
+        return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa), .reads = .{ .gpa = gpa } };
     }
 
     fn deinit(p: *PerWindow, gpa: std.mem.Allocator) void {
@@ -868,6 +878,7 @@ const PerWindow = struct {
         p.drags.deinit();
         p.damage.deinit(gpa);
         p.title.deinit(gpa);
+        p.reads.deinit();
         deinitPopupDamage(&p.popup_damage, gpa);
     }
 };
@@ -1278,6 +1289,9 @@ pub const Frame = struct {
     /// Where fuzzy rankings are kept; null in frames built by hand, where
     /// `rank` ranks into the arena.
     ranks: ?*fuzzy.Ranks = null,
+    /// Where the window's reads of `State`s are recorded (#834,
+    /// `State.get`); null in frames built by hand: nothing recorded.
+    reads: ?*reactive.Reads = null,
     /// `Ui.assets` (#880).
     assets: ?*Assets = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
@@ -2970,7 +2984,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -3653,6 +3667,7 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.reads.deinit();
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -3866,6 +3881,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // view's pages): what started lands in this turn.
         if (!@hasField(W, "wake_fd")) ui.waker.settle(io);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
+        // A `State` was set (#834): the windows that read it.
+        const epoch = ui.state_epoch.load(.acquire);
+        if (epoch != ui.epoch_seen) {
+            ui.epoch_seen = epoch;
+            ui.markReaders(&main);
+        }
         // The app's timers came due, its fds are ready or a worker
         // posted: the next frame hears them.
         // ponytail: heard only in a frame built, and a hidden window
@@ -4067,6 +4088,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // A lock or unlock asked: done next turn, whatever was drawn.
             if (ui.windows.lock_ask != null) timeout = 0;
             if (ui.zone_reloaded) timeout = 0; // read in a frame: the next turn tells every window
+            if (ui.state_epoch.load(.acquire) != ui.epoch_seen) timeout = 0; // a State set since the turn looked (#834)
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The soonest frame a window asked for on the wall clock.
             if (@hasDecl(W, "setWallTimer")) {
@@ -4326,6 +4348,20 @@ fn timeChanged(ui: *Ui, main: *Loop) void {
         x.loop.zone_changed = true;
         x.loop.wall_deadline = null;
     }
+}
+
+/// The windows whose last frame read a `State` set since (#834), or
+/// lost track of what it read (out of memory), need a new frame.
+fn markReaders(ui: *Ui, main: *Loop) void {
+    if (!ui.windows.main_gone and ui.reads.changed()) main.touch();
+    for (ui.windows.open.items) |x| if (x.state.reads.changed()) x.loop.touch();
+}
+
+/// Drops every window's reads of `v` (#834): a `State` going away
+/// (`State.deinit`). Loop thread.
+pub fn forget(ui: *Ui, v: *const reactive.Version) void {
+    ui.reads.forget(v);
+    for (ui.windows.open.items) |x| x.state.reads.forget(v);
 }
 
 /// Every window needs a new frame (a wake, a theme change).
@@ -5170,6 +5206,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     }
     // Rankings are each window's own: its frames sweep them.
     ui.ranks.beginFrame(@backingInt(ui.building));
+    // What this frame reads replaces what the last one did (#834).
+    ui.reads.clear();
     _ = ui.auditTheme();
     ui.frames_begun += 1;
     return .{
@@ -5240,6 +5278,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
         .ranks = &ui.ranks,
+        .reads = &ui.reads,
         .assets = &ui.assets,
         .targets = targets,
         .faces = ui.faces,
