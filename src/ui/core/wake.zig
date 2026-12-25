@@ -87,6 +87,7 @@ pub fn take(w: *Waker) bool {
         var n: u64 = undefined;
         _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: nothing written
     }
+    w.nudged.store(false, .release); // as the fd's read takes a nudge
     return w.requested.swap(false, .acq_rel);
 }
 
