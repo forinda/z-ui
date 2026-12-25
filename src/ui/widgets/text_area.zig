@@ -951,7 +951,8 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             if (b.pressed and on_area) {
                 const s = st.scroll;
                 const l = try ed.lines();
-                if (l.pillAt(f, b.x - inner.x + @as(f32, @floatCast(s.x)), b.y - inner.y + @as(f32, @floatCast(s.y)))) |fs| {
+                const at = local(f, b.x, b.y);
+                if (l.pillAt(f, at.x - inner.x + @as(f32, @floatCast(s.x)), at.y - inner.y + @as(f32, @floatCast(s.y)))) |fs| {
                     // The placeholder: open it, the caret at its header's
                     // end (VS Code's).
                     try ed.askUnfold(fs.k);
@@ -964,7 +965,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
                 // Alt adds a caret there (the main one, which a drag
                 // moves); a plain click leaves one.
                 if (b.mods.alt) ed.pushMain() else st.more_n = 0;
-                try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
+                try ed.moveTo(try ed.pointAt(inner, at.x, at.y), false);
                 ed.merge();
                 st.dragging = true;
             } else if (!b.pressed) st.dragging = false;
@@ -974,13 +975,15 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             took_focus = true;
             f.focus(id); // routing already did (`Sense.paste`), unless built by hand
             st.more_n = 0;
-            try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
+            const at = local(f, b.x, b.y);
+            try ed.moveTo(try ed.pointAt(inner, at.x, at.y), false);
             if (try f.pastePrimary()) |s| {
                 if (try ed.insert(s)) ed.result.changed = true;
             } else st.primary_pending = true;
         },
         .pointer_motion => |m| if (st.dragging) {
-            try ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
+            const at = local(f, m.x, m.y);
+            try ed.moveTo(try ed.pointAt(inner, at.x, at.y), true);
             // Merged before an edit later in the frame uses the ranges.
             if (st.more_n > 0) ed.merge();
         },
@@ -1696,7 +1699,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             pill.y += oy;
             try f.draw(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
             try icon.icon(f, pill, lucide.ellipsis, .{ .size = pill.h / f.scale, .color = c.text_muted });
-            if (i.hovered) if (f.pointer) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
+            if (i.hovered) if (f.pointer) |raw| if (f.layoutPoint(raw)) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
                 f.cursor = .pointer;
             };
         }
@@ -1728,7 +1731,17 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     ed.result.visible = try visibleOf(f.arena, l, oy, clip, .{ .at = st.caret, .n = pre.len }, cp.k);
     ed.result.visible.scroll_y = st.scroll.y;
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
-    if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+    // Where it's drawn (review of #997: through a transform around it).
+    if (i.focused) {
+        const drawn = f.drawnRect(caret);
+        f.text_area = .{ .x = drawn.x, .y = drawn.y, .w = drawn.w, .h = drawn.h };
+    }
+}
+
+/// An event's point in the space the area is laid out in (review of
+/// #997: a transform around it).
+fn local(f: *const Ui.Frame, x: f32, y: f32) @import("../platform/event.zig").Event.Point {
+    return f.layoutPoint(.{ .x = x, .y = y }) orelse .{ .x = x, .y = y };
 }
 
 /// The logical lines of `l` (drawn with its top at `oy`) with a row in
@@ -1921,6 +1934,8 @@ const Area = struct {
     f: Ui.Frame = undefined,
     opts: Options = .{},
     last: Result = .{},
+    /// The area built moved this far right (a transform).
+    moved_by: ?f32 = null,
 
     /// Focused, the caret at the start.
     fn init(a: *Area, s: []const u8) !void {
@@ -1946,7 +1961,9 @@ const Area = struct {
         a.f.primary = a.prim.clipboard();
         var o = a.opts;
         o.history = &a.history;
+        if (a.moved_by) |d| try a.f.pushTransform(.translation(d, 0));
         a.last = try textArea(&a.f, here, box, testing.allocator, &a.text, o);
+        if (a.moved_by != null) try a.f.popTransform();
         try a.f.end();
     }
 
@@ -1983,6 +2000,20 @@ const Area = struct {
         return layout(&a.f, a.text.items, innerOf(&a.f, box).w, try flatten(a.f.arena, a.text.items, a.opts.spans), a.opts.folds);
     }
 };
+
+test "review of #997: an area moved 100 px places its caret where its text is drawn and tells the input method there" {
+    var a: Area = undefined;
+    try a.init("hello world, hello");
+    defer a.deinit();
+    try a.key(.end);
+    const at = a.f.text_area.?.x;
+    a.moved_by = 100;
+    try a.frame();
+    try testing.expectApproxEqAbs(at + 100, a.f.text_area.?.x, 0.5);
+    t_ui.click(&a.t.ui, box.x + 2 + 100, box.y + 2); // the drawn start
+    try a.frame();
+    try testing.expectEqual(0, a.caret());
+}
 
 test "typing goes in at the caret; Enter starts a new line; Ctrl+Enter submits" {
     var a: Area = undefined;

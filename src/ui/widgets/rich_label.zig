@@ -215,9 +215,11 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var activated: std.ArrayList(usize) = .empty;
     if (laid) |l| for (f.events, 0..) |e, n| switch (e) {
         .pointer_button => |b| if (b.button == .left) {
+            // In the space the label is laid out in (review of #997).
+            const pt = local(f, b.x, b.y);
             if (!b.pressed) {
                 if (st.armed) |k| if (!st.moved) for (l.parts) |p| {
-                    if (p.link == k and inside(p.rect, b.x, b.y)) {
+                    if (p.link == k and inside(p.rect, pt.x, pt.y)) {
                         try activated.append(f.arena, k);
                         break;
                     }
@@ -227,17 +229,17 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 continue;
             }
             if (!pressedOn(f, n, id, links.items, i)) continue;
-            st.press_at = .{ b.x, b.y };
+            st.press_at = .{ pt.x, pt.y };
             st.moved = false;
-            const link = l.linkAt(b.x, b.y);
+            const link = l.linkAt(pt.x, pt.y);
             if (opts.selectable) {
                 const near = click_slop * f.scale;
                 const again = st.clicks > 0 and b.time != 0 and b.time -% st.click_time <= common.doubleClickMs(f) and
-                    @abs(b.x - st.click_at[0]) <= near and @abs(b.y - st.click_at[1]) <= near;
+                    @abs(pt.x - st.click_at[0]) <= near and @abs(pt.y - st.click_at[1]) <= near;
                 st.clicks = if (again) st.clicks % 3 + 1 else 1;
                 st.click_time = b.time;
-                st.click_at = .{ b.x, b.y };
-                const at = l.pointed(rect, text, b.x, b.y);
+                st.click_at = .{ pt.x, pt.y };
+                const at = l.pointed(rect, text, pt.x, pt.y);
                 // ponytail: a drag after a double or triple click keeps
                 // the selection (GTK grows it by words), as the field's.
                 st.dragging = st.clicks == 1;
@@ -261,12 +263,13 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             st.armed = if (b.mods.shift or st.clicks > 1) null else link;
         },
         .pointer_motion => |m| if (st.armed != null or st.dragging) {
+            const mp = local(f, m.x, m.y);
             const reach = drag.threshold * f.scale;
-            if (@abs(m.x - st.press_at[0]) >= reach or @abs(m.y - st.press_at[1]) >= reach) {
+            if (@abs(mp.x - st.press_at[0]) >= reach or @abs(mp.y - st.press_at[1]) >= reach) {
                 st.moved = true;
                 st.armed = null;
             }
-            if (st.dragging and st.moved) st.caret = l.pointed(rect, text, m.x, m.y);
+            if (st.dragging and st.moved) st.caret = l.pointed(rect, text, mp.x, mp.y);
         },
         .pointer_leave => {
             st.dragging = false;
@@ -463,6 +466,12 @@ fn lay(f: *Ui.Frame, rect: Rect, text: []const u8, clean: []const Clean, size: f
     };
 }
 
+/// An event's point in the space the label is laid out in (review of
+/// #997: a transform around it).
+fn local(f: *const Ui.Frame, x: f32, y: f32) Event.Point {
+    return f.layoutPoint(.{ .x = x, .y = y }) orelse .{ .x = x, .y = y };
+}
+
 fn intersect(a: Rect, b: Rect) ?Rect {
     const x0 = @max(a.x, b.x);
     const y0 = @max(a.y, b.y);
@@ -587,6 +596,8 @@ const Rich = struct {
     opts: Options = .{},
     rect: Rect = undefined,
     last: Result = .{},
+    /// The label built moved this far right (a transform).
+    moved_by: ?f32 = null,
 
     fn init(r: *Rich, opts: Options) !void {
         r.* = .{ .opts = opts };
@@ -606,7 +617,9 @@ const Rich = struct {
         r.f = try r.t.frame(400, 300, 1);
         r.f.clipboard = r.clip.clipboard();
         r.f.primary = r.prim.clipboard();
+        if (r.moved_by) |d| try r.f.pushTransform(.translation(d, 0));
         r.last = try richLabel(&r.f, here, r.rect, r.text, r.spans, r.opts);
+        if (r.moved_by != null) try r.f.popTransform();
     }
 
     fn lineH(r: *const Rich) f32 {
@@ -840,6 +853,21 @@ test "the pointer over a link is a hand; over selectable text an I-beam; elsewhe
     try r.frame();
     try r.frame();
     try testing.expectEqual(.default, r.f.cursor);
+}
+
+test "review of #997: a label moved 100 px selects the text drawn under a drag and follows the link drawn under a click" {
+    var r: Rich = undefined;
+    try r.init(.{ .selectable = true });
+    defer r.deinit();
+    r.moved_by = 100;
+    try r.frame();
+    r.press(r.xIn("See the user", 1) + 100, r.lineY(0), 1000, .{});
+    r.release(r.xIn("See the user", 3) + 100, r.lineY(0), 1100);
+    try r.frame();
+    try testing.expectEqualStrings("ee", r.sel());
+    r.click(r.xIn("See the user", 10) + 100, r.lineY(0), 5000, .{});
+    try r.frame();
+    try testing.expectEqualSlices(usize, &.{1}, r.activated());
 }
 
 test "a press on a link released off it, or dragged past the threshold, doesn't follow it" {

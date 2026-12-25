@@ -1718,6 +1718,24 @@ pub const Frame = struct {
         return subtree.rectThrough(t, r);
     }
 
+    /// Review of #997: `p`, a point in the layer's pixels (an event's,
+    /// `pointer`), in the space widgets are built in now: through the
+    /// inverses of the transforms open in the current layer that move
+    /// input (a state's, drawn only, doesn't). Null under one that
+    /// can't be drawn through (`transform.usable`): nothing there takes
+    /// the pointer. Where a widget works out a place from the pointer
+    /// (a caret, a row, a drop's gap).
+    pub fn layoutPoint(f: *const Frame, p: Event.Point) ?Event.Point {
+        const layer = f.currentLayer();
+        var q: DrawList.Point = .{ .x = p.x, .y = p.y };
+        for (f.transforms.items) |o| {
+            if (o.layer != layer or o.regions_from == std.math.maxInt(usize)) continue;
+            if (!subtree.usable(o.t) or !subtree.usable(o.composed)) return null;
+            q = (o.t.inverse() orelse return null).apply(q);
+        }
+        return .{ .x = q.x, .y = q.y };
+    }
+
     /// #954 test helper: a frame with a button at `r` built through `t`
     /// (its rect drawn too, a node described), after `events`.
     fn transformedButton(ui: *Ui, r: DrawList.Rect, t: Transform2D, events: []const event.Event) !struct { clicked: bool, group: DrawList.Rect, node: DrawList.Rect } {
@@ -2397,6 +2415,9 @@ pub const Frame = struct {
             .list = f.list,
             .clips = f.clips,
             .input_clips = f.input_clips,
+            .transforms = f.transforms,
+            .withins = f.withins,
+            .out_of_memory = f.out_of_memory,
             .open_layers = f.open_layers,
             .scale = f.scale,
             .zoom = f.zoom,
@@ -2425,6 +2446,11 @@ pub const Frame = struct {
         f.list = .{};
         f.clips = .empty;
         f.input_clips = .empty;
+        // Review of #997: the window's transforms, cards and a deferred
+        // out of memory aren't the page's.
+        f.transforms = .empty;
+        f.withins = .empty;
+        f.out_of_memory = false;
         f.open_layers = .empty;
         // The window's input isn't the page's (a toast's Escape), nor its
         // dialogs (an inner one's end ending theirs) or focus group.
@@ -2462,6 +2488,9 @@ pub const Frame = struct {
             list: DrawList,
             clips: std.ArrayList(DrawList.Rect),
             input_clips: std.ArrayList(InputClip),
+            transforms: std.ArrayList(OpenTransform),
+            withins: std.ArrayList(usize),
+            out_of_memory: bool,
             open_layers: std.ArrayList(OpenLayer),
             scale: f32,
             zoom: f32,
@@ -2492,10 +2521,12 @@ pub const Frame = struct {
         /// (a dialog, toasts, popups built on it) go on the page over its
         /// own commands, as `Frame.end` puts a window's. The page's
         /// commands are in the frame's arena: print them this frame. Out
-        /// of memory gives the page up (`cancel`).
+        /// of memory gives the page up (`cancel`), an end on it that
+        /// couldn't fail running out too (`Frame.out_of_memory`).
         pub fn end(v: *PageView) error{OutOfMemory}!pdf_writer.Page {
             const f = v.f;
             errdefer v.cancel();
+            if (f.out_of_memory) return error.OutOfMemory;
             std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
             const layers = f.layers.items[@min(v.saved.layers_from, f.layers.items.len)..];
             for (std.enums.values(Layer)) |z| for (layers) |layer| if (layer.z == z) {
@@ -2514,6 +2545,9 @@ pub const Frame = struct {
             f.list = o.list;
             f.clips = o.clips;
             f.input_clips = o.input_clips;
+            f.transforms = o.transforms;
+            f.withins = o.withins;
+            f.out_of_memory = o.out_of_memory;
             f.open_layers = o.open_layers;
             f.scale = o.scale;
             f.zoom = o.zoom;
@@ -3168,13 +3202,15 @@ pub const Frame = struct {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
             }
         }.at;
+        // Review of #997: in the space `rect` is laid out in.
         for (f.events) |e| if (releases(e, d.active.?.byDrop())) |b| {
-            if (!inside(rect, b.x, b.y)) return null;
+            const here = f.layoutPoint(b) orelse return null;
+            if (!inside(rect, here.x, here.y)) return null;
             d.over = true;
             d.chosen = kind;
-            return .{ .payload = p, .at = b, .dropped = true };
+            return .{ .payload = p, .at = here, .dropped = true };
         };
-        const at = f.pointer orelse return null;
+        const at = f.layoutPoint(f.pointer orelse return null) orelse return null;
         if (!inside(rect, at.x, at.y)) return null;
         d.over = true;
         d.chosen = kind;
@@ -8812,6 +8848,51 @@ test "#812 review: a page given up (`cancel`, an errdefer) leaves the frame as i
     try f.end(); // its asserts: nothing left open
 }
 
+test "review of #997: a page whose deferred end ran out of memory is given up; the window's own flag is kept apart from the page's" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    // A style's end on the page that couldn't pop.
+    var page = try f.beginPage(400, 300);
+    f.out_of_memory = true;
+    try testing.expectError(error.OutOfMemory, page.end());
+    try testing.expect(!f.out_of_memory); // the page's, not the window's
+    try testing.expectEqual(1, f.scale);
+    // The window's own, set before the page, outlives a page that went well.
+    f.out_of_memory = true;
+    page = try f.beginPage(400, 300);
+    try testing.expect(!f.out_of_memory);
+    _ = try page.end();
+    try testing.expect(f.out_of_memory);
+    try testing.expectError(error.OutOfMemory, f.end());
+}
+
+test "review of #997: a page has transforms and cards of its own: the window's open ones neither move it nor are touched, cancelled too" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    try f.pushTransform(.translation(100, 0));
+    _ = try f.beginWithin(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 50, .h = 50 });
+    for (0..2) |k| {
+        var page = try f.beginPage(400, 300);
+        try testing.expectEqual(null, f.openTransform());
+        try testing.expectEqual(0, f.withins.items.len);
+        try f.pushTransform(.scaling(2, 2));
+        _ = try f.beginWithin(f.id(@src(), 1), .{ .x = 0, .y = 0, .w = 10, .h = 10 });
+        if (k == 0) page.cancel() else _ = try page.end();
+        try testing.expectEqual(1, f.transforms.items.len);
+        try testing.expectEqual(1, f.withins.items.len);
+        try testing.expectEqual(@as(f32, 100), f.openTransform().?.e);
+    }
+    f.endWithin();
+    try f.popTransform();
+    try f.end();
+}
+
 test "review of #961: a page hears none of the window's events, has a dialog stack and focus group of its own; the window's untouched, cancelled too" {
     const t_ui = @import("../widgets/test_ui.zig");
     const widgets = @import("../widgets/widgets.zig");
@@ -10364,6 +10445,41 @@ test "two drops from other apps before a frame: each reaches the target with its
     while (w.nextEvent()) |e| ui.addEvent(e);
     for (0..4) |_| _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
     try testing.expectEqualStrings("ABC", app.got[0..app.got_len]);
+}
+
+test "review of #997: a drop target built through a transform takes a drop where it's drawn, at a point in its own space; none under one that can't be drawn" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        t: Transform2D,
+        dropped: ?Event.Point = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            try f.pushTransform(app.t);
+            if (f.dropTarget(.{ .x = 0, .y = 0, .w = 50, .h = 50 }, &.{"text/plain"})) |d| if (d.dropped) {
+                app.dropped = d.at;
+            };
+            try f.popTransform();
+        }
+    };
+    for ([_]Transform2D{ .translation(100, 0), .scaling(0, 0) }) |t| {
+        var app: App = .{ .t = t };
+        w.inject(.{ .drag_enter = .{ .x = 110, .y = 10, .text = true } });
+        while (w.nextEvent()) |e| ui.addEvent(e);
+        _ = try ui.buildFrame(&w, true, 200, 60, 1, &app, App.build);
+        try w.dropFrom("A", 110, 10);
+        while (w.nextEvent()) |e| ui.addEvent(e);
+        for (0..3) |_| _ = try ui.buildFrame(&w, true, 200, 60, 1, &app, App.build);
+        if (t.a == 0) {
+            try testing.expect(app.dropped == null);
+        } else {
+            try testing.expect(app.dropped != null);
+            try testing.expectApproxEqAbs(@as(f32, 10), app.dropped.?.x, 0.01);
+            try testing.expectApproxEqAbs(@as(f32, 10), app.dropped.?.y, 0.01);
+        }
+    }
 }
 
 test "another app's text, dropped while the target took text, isn't taken as files" {

@@ -258,6 +258,12 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
     return .{ textAt(text, p, password), textAt(text, under, password) };
 }
 
+/// An event's x in the space the field is laid out in (review of #997:
+/// a transform around it, its style's own).
+fn localX(f: *const Ui.Frame, x: f32, y: f32) f32 {
+    return (f.layoutPoint(.{ .x = x, .y = y }) orelse return x).x;
+}
+
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
@@ -300,7 +306,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                     st.clicks = if (again) st.clicks % 3 + 1 else 1;
                     st.click_time = b.time;
                     st.click_at = .{ b.x, b.y };
-                    const at = try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password);
+                    const at = try pointed(f, text.items, size, localX(f, b.x, b.y) - x0 + st.scroll, opts.password);
                     // ponytail: a drag after a double or triple click leaves
                     // the selection (GTK grows it by words); add when asked.
                     st.dragging = st.clicks == 1;
@@ -324,13 +330,13 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 input = true;
                 took_focus = true;
                 f.focus(id); // routing already did (`Sense.paste`), unless built by hand
-                ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
+                ed.move((try pointed(f, text.items, size, localX(f, b.x, b.y) - x0 + st.scroll, opts.password))[0], false);
                 if (try f.pastePrimary()) |s| {
                     if (try ed.pasted(s)) ed.result.changed = true;
                 } else st.primary_pending = true;
             },
             .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
-                st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
+                st.caret = (try pointed(f, text.items, size, localX(f, m.x, m.y) - x0 + st.scroll, opts.password))[0];
             },
             .pointer_leave => st.dragging = false,
             // The rest go to the field focused when each came (a Tab between
@@ -1609,6 +1615,22 @@ test "#427: room kept at the end holds no text or caret; a field without a frame
         try testing.expect(t_ui.first(&f, .border) == null);
         for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.bounds, rect));
     }
+}
+
+test "review of #997: a field moved 100 px places its caret and drags a selection where its text is drawn" {
+    var fd: Field = undefined;
+    try fd.init("hello");
+    defer fd.deinit();
+    fd.opts.style = .{ .transform = .{ .translate = .{ 100, 0 } } };
+    try fd.frame();
+    try fd.press(fd.xOf(1) + 100, 0, .{});
+    try testing.expectEqual(1, fd.st().caret);
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(1) + 100, .y = 20, .time = 5000 } });
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(4) + 100, .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(4) + 100, .y = 20, .time = 5030 } });
+    try fd.frame();
+    try testing.expectEqual(1, fd.st().anchor);
+    try testing.expectEqual(4, fd.st().caret);
 }
 
 test "review of #954: a field moved by its style tells the input method where its caret is drawn" {

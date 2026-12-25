@@ -662,6 +662,9 @@ const Strip = struct {
     /// Where the leftmost glyph is drawn.
     glyph_x: ?f32 = null,
 
+    /// The strip built moved this far right (a transform).
+    moved_by: ?f32 = null,
+
     fn init(x: *Strip) !void {
         x.* = .{};
         try x.t.init();
@@ -676,7 +679,9 @@ const Strip = struct {
 
     fn frame(x: *Strip) !void {
         var f = try x.t.frame(400, 100, 1);
+        if (x.moved_by) |d| try f.pushTransform(.translation(d, 0));
         x.r = try tabBar(&f, @src(), x.rect, x.labels, &x.sel, x.opts);
+        if (x.moved_by != null) try f.popTransform();
         @memcpy(x.closed[0..x.r.closed.len], x.r.closed);
         x.r.closed = x.closed[0..x.r.closed.len];
         try f.end();
@@ -1098,6 +1103,21 @@ test "#432: Ctrl+Shift+PageDown and PageUp move the chosen tab, the choice going
     t_ui.keyWith(&x.t.ui, .page_down, cs);
     try x.frame();
     try testing.expectEqual(null, x.r.moved);
+}
+
+test "review of #997: a strip moved by a transform puts a dragged tab in the gap drawn under the pointer" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.rect.w = 280;
+    x.moved_by = 100;
+    try x.frame();
+    const t1 = x.tab(1).bounds; // as drawn
+    try dragTab(&x, 0, t1.x + t1.w - 4); // past tab 1's middle
+    x.button(.left, t1.x + t1.w - 4, 10, false);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 0, .to = 1 }), x.r.moved);
 }
 
 /// Drags tab `from` to `to_x` (pixels), a frame per step.

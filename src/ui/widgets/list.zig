@@ -207,7 +207,7 @@ pub const List = struct {
         const rect: Rect = .{ .x = l.rect.x - @as(f32, @floatCast(l.scroll.x)), .y = l.top(k), .w = l.row_w, .h = l.row_h };
         const selected = k >= l.low and k <= l.high;
         var under = false;
-        if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
+        if (l.hovered) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
             under = true;
         };
         // Its style in its state (#953): chosen is checked; the row the
@@ -315,17 +315,18 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const seen = try f.state(?usize, Id.of(id, @src(), 1));
     var moved = if (seen.*) |was| was != selected.* else !opts.focusable and selected.* > 0;
     // On the press, as list boxes do: where it went down is known only then.
-    if (i.pressed and count > 0) {
-        const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);
+    // In the space the list is laid out in (review of #997: a transform).
+    if (i.pressed and count > 0) if (f.layoutPoint(i.pressed_at)) |at| {
+        const k = index(@floor((@as(f64, at.y - rect.y) + scroll.y) / row_h), count);
         if (k < count) {
             selected.* = k;
-            press = .{ .row = k, .x = i.pressed_at.x };
+            press = .{ .row = k, .x = at.x };
             result.pressed = k;
             if (opts.anchor) |a| if (!pressShift(f)) {
                 a.* = k;
             };
         }
-    }
+    };
     const page: usize = @max(1, @as(usize, @intFromFloat(@floor(rect.h / row_h))));
     for (f.events, 0..) |e, n| if (count > 0 and e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
@@ -692,6 +693,42 @@ test "a press selects its row even when the release comes in a later frame" {
     x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 65 } });
     try x.frame(10, .{});
     try testing.expectEqual(3, x.sel);
+}
+
+test "review of #997: a list moved by a transform selects and hovers the row drawn under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var built: std.ArrayList(usize) = .empty;
+    defer built.deinit(testing.allocator);
+    var hovered: ?f32 = null;
+    for (0..3) |k| {
+        if (k == 1) {
+            // Row 1 is drawn at 120..140 down.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 110, .y = 125 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 110, .y = 125 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 110, .y = 125 } });
+        }
+        var f = try t.frame(300, 300, 1);
+        try f.pushTransform(.translation(100, 100));
+        var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 60 }, 3, &sel, .{ .row_h = test_row_h });
+        while (try l.next()) |_| {}
+        _ = try l.end();
+        try f.popTransform();
+        try f.end();
+        // The hovered row's fill (row 1 is selected: row 2 then).
+        hovered = null;
+        for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.control) and c.rect.bounds.w == 100) {
+            hovered = c.rect.bounds.y;
+        };
+        if (k == 1) {
+            try testing.expectEqual(1, sel);
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 110, .y = 145 } });
+        }
+    }
+    try testing.expectEqual(1, sel);
+    try testing.expectEqual(@as(?f32, 40), hovered);
 }
 
 test "odd sizes don't panic: a negative height, the most rows there can be" {
