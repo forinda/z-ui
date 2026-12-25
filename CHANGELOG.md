@@ -10,6 +10,20 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-25
+
+### Added
+
+- **text:** vertical text: lines top to bottom with upright CJK and sideways Latin, vert/vrt2, vmtx/VORG metrics, label's vertical ([#796](https://github.com/forinda/z-ui/pull/796))
+- **core:** relative times, durations and ranges in the user's language, every plural form ([#798](https://github.com/forinda/z-ui/pull/798))
+- **core:** dates and numbers in every CLDR modern locale (420, with their scripts), narrowed by -Dcldr-locales; eras for G ([#797](https://github.com/forinda/z-ui/pull/797))
+- **widgets:** a dock layout's tab dragged from one window into another's stacks or beside its panes, its home kept where it left ([#795](https://github.com/forinda/z-ui/pull/795))
+
+### Fixed
+
+- review of the batch: CLDR's variant locales reached through a locale's variant (ca-ES-valencia, be-tarask, el-polyton); the X11 pacing test waits at least once and can't pass an early timeout
+- review of the batch: drags told apart as the app's own, never handed out twice, their copy kept first; CLDR variants left out, an asked script kept, narrowed builds' tests; y beside G the era's year; vertical origins from each glyph's outline, one script an upright stretch, the weight kept, the feature probed the one applied
+
 ## [0.14.0] - 2026-12-25
 
 ### Added
@@ -679,7 +693,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/forinda/z-ui/releases/tag/v0.15.0
 [0.14.0]: https://github.com/forinda/z-ui/releases/tag/v0.14.0
 [0.13.0]: https://github.com/forinda/z-ui/releases/tag/v0.13.0
 [0.12.0]: https://github.com/forinda/z-ui/releases/tag/v0.12.0
