@@ -850,6 +850,16 @@ fn drawn(t: *t_ui.TestUi, app: *All, from_file: ?Screen(All)) !struct { tree: []
     return .{ .tree = try out.toOwnedSlice(), .commands = f.list.commands.items.len };
 }
 
+test "#951: a style is plain data a file holds: every look field ZON spells" {
+    // A pointer in `Style` (a state holding a style) would leave every
+    // node's `style` prop out of files without a word.
+    const holds = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        break :blk zonable(@import("../core/theme.zig").Style);
+    };
+    try testing.expect(holds);
+}
+
 test "#850: a screen file draws what the chain building the same nodes draws, open dialog too" {
     var t: t_ui.TestUi = undefined;
     try t.init();

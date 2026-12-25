@@ -41,6 +41,8 @@ const color = @import("../render/color.zig");
 const Color = color.Color;
 const Scroll = @import("scroll.zig").Scroll;
 const Weight = @import("../text/measure.zig").Weight;
+const path = @import("../render/path.zig");
+const animate = @import("animate.zig");
 const log = std.log.scoped(.core);
 
 /// The tokens a frame draws with: colors by role, spacing, radii, text
@@ -56,6 +58,10 @@ pub const Theme = struct {
     /// body text's line and `spacing.sm` above and below (about 25 px,
     /// compact); never shorter than that. GNOME's controls are 34 (#841).
     control_height: f32 = 0,
+    /// Lines of text this many times their size apart (CSS's unitless
+    /// `line-height`, #959); null, the default, the font's own line.
+    /// Inherited: a style's `line_height` sets it for what it holds.
+    line_height: ?f32 = null,
     /// How code is colored, by what each token is (`Syntax`). The
     /// presets' colors are held to 4.5:1 on `colors.background` only.
     // ponytail: selected code keeps its colors, some under 4.5:1 on
@@ -167,8 +173,10 @@ pub const Theme = struct {
         caption,
     };
 
-    /// A role's text: size in logical pixels, weight and color.
-    pub const TextStyle = struct { size: f32, weight: Weight, color: Color };
+    /// A role's text: size in logical pixels, weight and color, and its
+    /// lines' spacing as a multiple of its size (`Theme.line_height`; null
+    /// the font's line).
+    pub const TextStyle = struct { size: f32, weight: Weight, color: Color, line_height: ?f32 = null };
 
     /// `role`'s style in this theme: a title bold at `text_sizes.title`, a
     /// heading semibold at `text_sizes.heading`, body text regular, a caption
@@ -176,10 +184,10 @@ pub const Theme = struct {
     /// `.heading`, `.caption`).
     pub fn textStyle(t: Theme, role: TextRole) TextStyle {
         return switch (role) {
-            .title => .{ .size = t.text_sizes.title, .weight = .bold, .color = t.colors.text },
-            .heading => .{ .size = t.text_sizes.heading, .weight = .semibold, .color = t.colors.text },
-            .body => .{ .size = t.text_sizes.body, .weight = .regular, .color = t.colors.text },
-            .caption => .{ .size = t.text_sizes.caption, .weight = .regular, .color = t.colors.text_muted },
+            .title => .{ .size = t.text_sizes.title, .weight = .bold, .color = t.colors.text, .line_height = t.line_height },
+            .heading => .{ .size = t.text_sizes.heading, .weight = .semibold, .color = t.colors.text, .line_height = t.line_height },
+            .body => .{ .size = t.text_sizes.body, .weight = .regular, .color = t.colors.text, .line_height = t.line_height },
+            .caption => .{ .size = t.text_sizes.caption, .weight = .regular, .color = t.colors.text_muted, .line_height = t.line_height },
         };
     }
 
@@ -655,6 +663,7 @@ pub const Theme = struct {
         if (s.padding) |p| scaleTo(&out.spacing, "md", p, &.{ "xs", "sm", "md", "lg", "xl", "xxl" });
         if (s.text_size) |z| scaleTo(&out.text_sizes, "body", z, &.{ "caption", "body", "code", "heading", "title" });
         if (s.control_height) |h| out.control_height = @max(0, h);
+        if (s.line_height) |l| out.line_height = l;
         return out;
     }
 
@@ -680,6 +689,12 @@ pub const Theme = struct {
 /// (`Theme.styled`): what's left null stays the theme's. Tokens, not
 /// rules: a style names the same roles and sizes a theme does, and
 /// nothing cascades but the theme it ends up as.
+///
+/// Its look (#951: `background`, `border`, `shadows`, `outline`,
+/// `states`, `transform`, `transition`, `backdrop`) is the widget's own:
+/// read from the style a widget is given, never from a region's
+/// (`Frame.pushStyle` lays only the tokens over the theme), as CSS's
+/// box properties don't inherit. Lengths are logical pixels.
 pub const Style = struct {
     /// Colors by role (`Theme.Colors`); null keeps the theme's.
     colors: ColorOverrides = .{},
@@ -697,10 +712,133 @@ pub const Style = struct {
     text_size: ?f32 = null,
     /// A control's height in logical pixels (`Theme.control_height`).
     control_height: ?f32 = null,
+    /// Lines of text this many times their size apart
+    /// (`Theme.line_height`, #959): a token, inherited.
+    line_height: ?f32 = null,
 
-    /// Whether `s` overrides nothing.
+    /// What fills the widget's box (#952); null the theme's fill.
+    background: ?Paint = null,
+    /// The box's edge (#952); null the theme's.
+    border: ?Border = null,
+    /// Shadows under (or, `inset`, inside) the box, first on top as CSS
+    /// lists them (#952); at most `max_shadows` drawn.
+    shadows: []const Shadow = &.{},
+    /// The ring a keyboard focus draws (#952); null the theme's.
+    outline: ?Outline = null,
+    /// The look while hovered, pressed, focused, disabled or checked
+    /// (#953), laid over the rest.
+    states: States = .{},
+    /// The box drawn moved, scaled, turned or sheared (#954); layout
+    /// and the room it takes stay.
+    transform: ?Transform = null,
+    /// How the look eases from one state to the next (#955); null at
+    /// once.
+    transition: ?Transition = null,
+    /// What's behind the box blurred and tinted through it (#956).
+    backdrop: ?Backdrop = null,
+
+    /// Gradient stops a paint draws at most; past it left out.
+    pub const max_stops = 8;
+    /// Shadows a style draws at most; past it left out.
+    pub const max_shadows = 4;
+
+    /// A paint laid on the widget's box, in fractions of it (#952).
+    pub const Paint = union(enum) {
+        solid: Color,
+        /// Along `angle` degrees as CSS's `linear-gradient`: 180 top to
+        /// bottom, 90 left to right; the line long enough that the
+        /// corners take the end stops.
+        linear: struct { angle: f32 = 180, stops: []const path.Stop },
+        /// Out from `center` (0..1 of the box) to `radius` (a fraction of
+        /// half its diagonal): a circle.
+        radial: struct { center: Point = .{ .x = 0.5, .y = 0.5 }, radius: f32 = 1, stops: []const path.Stop },
+    };
+
+    /// A point in fractions of a box: 0,0 its top left, 1,1 its bottom
+    /// right.
+    pub const Point = struct { x: f32, y: f32 };
+
+    /// The box's edge: `width` on every side unless `sides` gives each
+    /// (top, right, bottom, left), in `paint`.
+    pub const Border = struct { width: f32 = 1, sides: ?[4]f32 = null, paint: Paint };
+
+    /// CSS's `box-shadow`: offset `x`, `y`, blurred by `blur` (its blur
+    /// radius), grown by `spread`; `inset` inside the box instead.
+    pub const Shadow = struct { x: f32 = 0, y: f32 = 0, blur: f32 = 0, spread: f32 = 0, color: Color, inset: bool = false };
+
+    /// The focus ring: `width` wide, `offset` out from the box (negative
+    /// inside), in `color` (null the accent).
+    pub const Outline = struct { width: f32 = 2, offset: f32 = 0, color: ?Color = null };
+
+    /// What a state changes (#953): a style's look less its states, so
+    /// a state holds no state of its own.
+    pub const Variant = struct {
+        colors: ColorOverrides = .{},
+        background: ?Paint = null,
+        border: ?Border = null,
+        /// Replace the style's shadows when not null.
+        shadows: ?[]const Shadow = null,
+        outline: ?Outline = null,
+        transform: ?Transform = null,
+        /// The whole box's opacity, 0 to 1.
+        opacity: ?f32 = null,
+    };
+
+    /// The look per state; laid checked, focused (by the keyboard),
+    /// hover, pressed, disabled, the later winning.
+    pub const States = struct {
+        hover: ?Variant = null,
+        pressed: ?Variant = null,
+        focused: ?Variant = null,
+        disabled: ?Variant = null,
+        /// Checked, chosen, selected: a tab shown, a row picked, a
+        /// segment on.
+        checked: ?Variant = null,
+    };
+
+    /// CSS's transform as one shape (#954): about `origin` (fractions of
+    /// the box), scaled by `scale`, sheared by `skew` (degrees), turned
+    /// by `rotate` (degrees, clockwise), moved by `translate` (logical
+    /// px), in that order.
+    pub const Transform = struct {
+        scale: [2]f32 = .{ 1, 1 },
+        rotate: f32 = 0,
+        skew: [2]f32 = .{ 0, 0 },
+        translate: [2]f32 = .{ 0, 0 },
+        origin: [2]f32 = .{ 0.5, 0.5 },
+    };
+
+    /// What eases between states and how (#955); each off as false.
+    pub const Transition = struct {
+        curve: animate.Curve = animate.transition,
+        colors: bool = true,
+        paints: bool = true,
+        radius: bool = true,
+        shadows: bool = true,
+        transform: bool = true,
+        opacity: bool = true,
+    };
+
+    /// What's behind the box (#956): blurred by `blur` logical px,
+    /// saturated (0 gray, 1 as it is) and brightened (1 as it is).
+    pub const Backdrop = struct { blur: f32 = 0, saturate: f32 = 1, brightness: f32 = 1 };
+
+    /// Whether `s` sets any of the theme's tokens (`Theme.styled`): what
+    /// `Frame.pushStyle` lays over the theme.
+    pub fn hasTokens(s: Style) bool {
+        inline for (@typeInfo(ColorOverrides).@"struct".field_names) |name|
+            if (@field(s.colors, name) != null) return true;
+        return s.radius != null or s.padding != null or s.text_size != null or s.control_height != null or s.line_height != null;
+    }
+
+    /// Whether `s` overrides nothing: no token and no look. By hand, as
+    /// `std.meta.eql` compares slices by their address.
     pub fn isEmpty(s: Style) bool {
-        return std.meta.eql(s, Style{});
+        if (s.hasTokens() or s.shadows.len > 0) return false;
+        if (s.background != null or s.border != null or s.outline != null or s.transform != null or s.transition != null or s.backdrop != null) return false;
+        inline for (@typeInfo(States).@"struct".field_names) |name|
+            if (@field(s.states, name) != null) return false;
+        return true;
     }
 };
 
@@ -1185,6 +1323,36 @@ test "#546: a light theme literal that names no invalid color stays readable: th
     try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.background) >= 7);
     try testing.expect(Theme.contrast(hc.colors.invalid, hc.colors.surface) >= 7);
     try hc.expectReadable();
+}
+
+test "a style's tokens and its look: hasTokens and isEmpty, slices by their length" {
+    try testing.expect(!(Style{}).hasTokens());
+    try testing.expect((Style{ .line_height = 1.5 }).hasTokens());
+    try testing.expect((Style{ .colors = .{ .scrollbar_hot = .hex(0) } }).hasTokens());
+    const shadows = [_]Style.Shadow{.{ .y = 2, .blur = 4, .color = .hex(0) }};
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0) }, .{ .offset = 1, .color = .hex(0xffffff) } };
+    const looks = [_]Style{
+        .{ .shadows = &shadows },
+        .{ .background = .{ .linear = .{ .stops = &stops } } },
+        .{ .border = .{ .paint = .{ .solid = .hex(0) } } },
+        .{ .outline = .{} },
+        .{ .states = .{ .disabled = .{ .opacity = 0.5 } } },
+        .{ .transform = .{} },
+        .{ .transition = .{} },
+        .{ .backdrop = .{ .blur = 8 } },
+    };
+    for (looks) |l| {
+        try testing.expect(!l.hasTokens());
+        try testing.expect(!l.isEmpty());
+    }
+    // An empty slice anywhere is as empty as the default one.
+    const none: []const Style.Shadow = shadows[0..0];
+    try testing.expect((Style{ .shadows = none }).isEmpty());
+    // A line height is a token styled into the theme and its text styles.
+    try testing.expectEqual(null, Theme.dark.line_height);
+    try testing.expectEqual(null, Theme.dark.textStyle(.body).line_height);
+    try testing.expectEqual(1.5, Theme.dark.styled(.{ .line_height = 1.5 }).textStyle(.caption).line_height);
+    try testing.expectEqual(Theme.dark, Theme.dark.styled(.{ .shadows = &shadows, .transform = .{ .rotate = 3 } }));
 }
 
 test "a style overrides only the colors it names" {

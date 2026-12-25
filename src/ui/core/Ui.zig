@@ -2580,7 +2580,7 @@ pub const Frame = struct {
     /// the desktop's. Warned of as `pushTheme`. An empty style changes
     /// nothing (and costs nothing).
     pub fn pushStyle(f: *Frame, s: Style) error{OutOfMemory}!void {
-        if (s.isEmpty()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
+        if (!s.hasTokens()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
         const base = if (f.theme_source) |src| (if (f.theme == f.theme_made) src else f.theme) else f.theme;
         try f.enterTheme(base.styled(s));
     }
