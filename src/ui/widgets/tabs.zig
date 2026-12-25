@@ -83,6 +83,10 @@ pub const Options = struct {
     /// do), in a closable strip: no close button, and neither a middle
     /// click nor Ctrl+W closes them.
     fixed: []const bool = &.{},
+    /// #795: what each tab's drag carries besides its strip and index, by
+    /// index (shorter than the tabs: `no_tag` for the rest): a dock
+    /// layout's panel, so another window's layout knows which it is.
+    tags: []const u64 = &.{},
 };
 
 /// A tab moved: `from` its index now, `to` its index once moved (the
@@ -158,8 +162,12 @@ fn isModified(opts: Options, k: usize) bool {
 /// (and a dock layout, #231: a tab dropped into another stack).
 pub const tab_kind = "zui/tab";
 
-/// What a tab drag carries: which strip (`Result.strip`), which tab.
-pub const TabDrag = extern struct { strip: u64, tab: u64 };
+/// What a tab drag carries: which strip (`Result.strip`), which tab,
+/// and its `Options.tags` entry (`no_tag` without one).
+pub const TabDrag = extern struct { strip: u64, tab: u64, tag: u64 = no_tag };
+
+/// A tab drag's tag when the strip gave none.
+pub const no_tag = std.math.maxInt(u64);
 
 /// The tab a drag payload carries, if it is a strip's tab.
 pub fn tabDragOf(p: @import("../core/drag.zig").Payload) ?TabDrag {
@@ -288,7 +296,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     var gap: ?usize = null;
     if (opts.reorder and n > 0) {
         if (st.held) |h| if (h < n) {
-            const mine: TabDrag = .{ .strip = @backingInt(id), .tab = h };
+            const mine: TabDrag = .{ .strip = @backingInt(id), .tab = h, .tag = if (h < opts.tags.len) opts.tags[h] else no_tag };
             _ = try f.dragSource(id, f.interaction(tabId(f, h)), .{ .kind = tab_kind, .data = std.mem.asBytes(&mine) });
             if (f.dragged() == null and !f.interaction(tabId(f, h)).active) st.held = null;
         };

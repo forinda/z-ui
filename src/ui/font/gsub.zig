@@ -330,6 +330,36 @@ const default_stages = [_]Stage{
     .{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "rclt".* }, .ligatures = &.{ "calt".*, "clig".*, "liga".* } },
 };
 
+/// #796: a vertical line's features, as HarfBuzz's for top-to-bottom
+/// text: the common ones and `vert`, none of the horizontal ones (`liga`,
+/// `clig`, `calt`, `rclt`).
+const vertical_stages = [_]Stage{.{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "vert".* } }};
+/// The same with `vrt2`, for a font without `vert` (`vrt2` holds its
+/// substitutions too).
+const vrt2_stages = [_]Stage{.{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "vrt2".* } }};
+
+/// #796: `f`'s substitutions for upright glyphs in a vertical line
+/// (`run.shapeVertical`): `vertical_stages`, `vrt2_stages` where the
+/// font's script lists no `vert`.
+pub fn applyVertical(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), script: []const [4]u8) error{OutOfMemory}!void {
+    if (f.tables.gsub == null) return;
+    _ = try applyWork(gpa, f, items, script, if (hasVert(f, script)) &vertical_stages else &vrt2_stages, .{ .ligatures = false });
+}
+
+/// Whether `f`'s language system for `script` lists `vert`.
+fn hasVert(f: *const Font, script: []const [4]u8) bool {
+    const table = f.tables.gsub orelse return false;
+    var one: [1]u16 = undefined;
+    return otl.featureLookups(table, script, &.{"vert".*}, false, &one).len > 0;
+}
+
+/// #796: whether `vert` (else `vrt2`) gives `glyph` a vertical form:
+/// a Tr character (UAX #50) stands upright then, else turns sideways.
+pub fn hasVerticalForm(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8, glyph: u16) error{OutOfMemory}!bool {
+    // Review of #796: the feature `applyVertical` will apply, alone.
+    return wouldApply(gpa, f, script, if (hasVert(f, script)) "vert".* else "vrt2".*, &.{glyph}, true);
+}
+
 /// Joining scripts, as HarfBuzz's Arabic shaper orders them: the
 /// composition features, each joining form's feature on its own, the
 /// required ligatures (lam-alef), contextual alternates, then the rest
@@ -1579,4 +1609,28 @@ test "wouldApply with zero context refuses a context needing glyphs around; with
     try testing.expect(try wouldApply(gpa, &f, script, "rphf".*, &.{ 1, 2 }, false));
     try testing.expect(!try wouldApply(gpa, &f, script, "rphf".*, &.{ 1, 3 }, false));
     try testing.expect(!try wouldApply(gpa, &f, script, "rphf".*, &.{1}, false));
+}
+
+test "review of #796: a vertical form is what applyVertical gives: vert where the font has it, vrt2 only without" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // vert maps glyph 1, vrt2 maps glyph 2: with vert, only 1 has a form.
+    const both = try fontWith(gpa, try gsubTable(gpa, "hani", &.{ .{ .tag = "vert", .lookups = &.{0} }, .{ .tag = "vrt2", .lookups = &.{1} } }, &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{1}, 10)} },
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{2}, 10)} },
+    }), null);
+    const tags = &.{"hani".*};
+    try testing.expect(try hasVerticalForm(gpa, &both, tags, 1));
+    try testing.expect(!try hasVerticalForm(gpa, &both, tags, 2));
+    var items: std.ArrayList(Item) = .empty;
+    try items.appendSlice(gpa, &.{ .{ .glyph = 1, .byte = 0 }, .{ .glyph = 2, .byte = 1 } });
+    try applyVertical(gpa, &both, &items, tags);
+    try testing.expectEqual(11, items.items[0].glyph);
+    try testing.expectEqual(2, items.items[1].glyph);
+    // vrt2 alone: used.
+    const only = try fontWith(gpa, try gsubTable(gpa, "hani", &.{.{ .tag = "vrt2", .lookups = &.{0} }}, &.{
+        .{ .kind = 1, .subtables = &.{try single1(gpa, &.{2}, 10)} },
+    }), null);
+    try testing.expect(try hasVerticalForm(gpa, &only, tags, 2));
 }

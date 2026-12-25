@@ -33,11 +33,20 @@
 //! layout of its own, and `dockBack` puts it back where it was. The app
 //! saves its windows with `writeWindows` and reads them back with
 //! `parseWindows`.
+//!
+//! With the app's other windows open, a tab dragged out of its window
+//! goes to the platform (#795: Wayland's `wl_data_device`, X11's own
+//! windows), so another window's layout sees it: dropped on it, it
+//! docks there as it would in its own (into a stack, beside a pane,
+//! along the edges) and the layout sets `received`; the app `release`s
+//! the panel from the layout it came from, which keeps its home for
+//! `dockBack`. Dropped nowhere, the platform cancels it and it leaves
+//! for a window of its own, as before; Escape cancels it.
 // ponytail: the new window isn't moved with the pointer while the
-// button is still held (Wayland's `xdg_toplevel.move` from the press),
-// and a tab dropped onto another window's stacks isn't taken there:
-// both need drags across windows (our own kind over `wl_data_device`).
-// A tab let go outside its window is the way out and the way back.
+// button is still held (Wayland's `xdg_toplevel.move` from the press);
+// the builder's `dockLayout` sends no message for `received` (an app
+// reads it in `update`); a tab dropped on another window outside its
+// layout is taken by none, and stays where it was.
 //!
 //! See: https://code.visualstudio.com/docs/getstarted/userinterface#_editor-groups,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/tabs/
@@ -144,6 +153,9 @@ pub const DockLayout = struct {
     /// `DockLayout.init(&.{p})`), or puts it back (`dockBack`), and sets
     /// this back to null.
     detached: ?u16 = null,
+    /// #795: a panel dropped here from another window's layout: the app
+    /// takes it out of that one (`release`) and sets this back to null.
+    received: ?u16 = null,
     /// Where detached panels came from, newest last.
     homes: [max_homes]Home = undefined,
     n_homes: u8 = 0,
@@ -191,6 +203,16 @@ pub const DockLayout = struct {
 
     /// Takes panel `panel` out of the layout, keeping where it was (a
     /// `Home`) for `dockBack`, and sets `detached`.
+    /// #795: takes panel `panel` out of the layout as `detach` does,
+    /// keeping its home, but opening no window (`detached` unset): it
+    /// went into another window's layout (`received` there).
+    pub fn release(l: *DockLayout, panel: u16) void {
+        if (l.stackOf(panel) == null) return;
+        const before = l.detached;
+        l.detach(panel);
+        l.detached = before;
+    }
+
     pub fn detach(l: *DockLayout, panel: u16) void {
         const s = l.stackOf(panel) orelse return;
         var h: Home = .{ .panel = panel };
@@ -678,6 +700,9 @@ const State = struct {
     /// The panel whose tab is being dragged, found as the drag first
     /// shows, before a close or move can shift the tab indexes.
     drag_panel: ?u16 = null,
+    /// Its strip: the drag's source, which hears how a drag handed to the
+    /// platform ended (`Frame.dragEnded`, #795).
+    drag_strip: Id = .none,
 };
 
 const zero: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
@@ -756,7 +781,9 @@ pub const LayoutView = struct {
         const labels = try f.arena.alloc([]const u8, n);
         const icons = try f.arena.alloc(?Icon, n);
         const fixed = try f.arena.alloc(bool, n);
+        const tags = try f.arena.alloc(u64, n);
         for (node.panels(), 0..) |p, k| {
+            tags[k] = p;
             const q = v.panels[p];
             labels[k] = if (q.badge > 0) try std.fmt.allocPrint(f.arena, "{s} ({d})", .{ q.title, q.badge }) else q.title;
             icons[k] = q.icon;
@@ -772,11 +799,15 @@ pub const LayoutView = struct {
             .reorder = true,
             .icons = icons,
             .fixed = fixed,
+            .tags = tags,
         });
         v.strips[s] = res.strip;
         v.strip_rects[s] = bar;
         if (v.st.drag_panel == null) if (f.dragged()) |d| if (tabs.tabDragOf(d)) |t| {
-            if (t.strip == @backingInt(res.strip) and t.tab < n) v.st.drag_panel = node.tabs[@intCast(t.tab)];
+            if (t.strip == @backingInt(res.strip) and t.tab < n) {
+                v.st.drag_panel = node.tabs[@intCast(t.tab)];
+                v.st.drag_strip = res.strip;
+            }
         };
         // A pinned panel stays where it is.
         if (res.moved) |m| if (m.from < n and v.panels[node.tabs[m.from]].pinned) {
@@ -972,17 +1003,28 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     // A tab of one of this layout's strips, dragged: its panel as it
     // was grabbed (`strip`), wherever closes and moves since put it.
     const p = f.dragged() orelse {
+        // #795: handed to the platform toward the app's other windows and
+        // dropped nowhere: into a window of its own. Taken by one, its
+        // layout has it (`received`, the app `release`s it here).
+        if (st.drag_panel) |panel| if (f.dragEnded(st.drag_strip) == .cancelled) if (l.stackOf(panel)) |s| if (!v.panels[panel].pinned) {
+            st.hand_from = if (f.input) |in| in.focused else .none;
+            detachFrom(st, l, s, panel);
+        };
         st.drag_panel = null;
         return;
     };
-    _ = tabs.tabDragOf(p) orelse return;
+    const t = tabs.tabDragOf(p) orelse return;
+    // #795: another window's tab, over this layout: docked here when
+    // dropped on it.
+    if (f.draggedFrom() != null) return foreign(f, v, t);
     const panel = st.drag_panel orelse return;
     const from = l.stackOf(panel) orelse return;
     const node = &l.nodes[from];
     if (v.panels[panel].pinned) return;
     // Let go outside the window: out of the layout, into a window of
-    // its own (Wayland's implicit grab still sends where).
-    for (f.events) |ev| if (ev == .pointer_button and ev.pointer_button.button == .left and !ev.pointer_button.pressed) {
+    // its own (Wayland's implicit grab still sends where). Handed to the
+    // platform (#795), the release isn't ours: its end says.
+    if (!f.dragHandedOut()) for (f.events) |ev| if (ev == .pointer_button and ev.pointer_button.button == .left and !ev.pointer_button.pressed) {
         const b = ev.pointer_button;
         if (b.x < 0 or b.y < 0 or b.x >= f.width or b.y >= f.height) {
             st.hand_from = if (f.input) |in| in.focused else .none;
@@ -998,7 +1040,31 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
         l.dock(panel, where.target, where.side) catch {};
         return;
     }
-    // The preview: where it lands, over everything.
+    try preview(f, v, where);
+}
+
+/// #795: a tab of another window's layout (its panel the drag's tag),
+/// over this one: shown where it would land, and docked there when
+/// dropped (`received`); its home here, if it had one, forgotten.
+fn foreign(f: *Ui.Frame, v: *LayoutView, t: tabs.TabDrag) !void {
+    const l = v.l;
+    if (t.tag >= v.panels.len) return;
+    const panel: u16 = @intCast(t.tag);
+    if (v.panels[panel].pinned or l.stackOf(panel) != null) return;
+    const d = f.dropTarget(v.rect, &.{tabs.tab_kind}) orelse return;
+    const where = zone(v, d.at.x, d.at.y) orelse return;
+    if (!d.dropped) return preview(f, v, where);
+    l.dock(panel, where.target, where.side) catch return;
+    for (l.homes[0..l.n_homes], 0..) |h, k| if (h.panel == panel) {
+        std.mem.copyForwards(Home, l.homes[k .. l.n_homes - 1], l.homes[k + 1 .. l.n_homes]);
+        l.n_homes -= 1;
+        break;
+    };
+    l.received = panel;
+}
+
+/// Where a tab dragged over the layout would land, over everything.
+fn preview(f: *Ui.Frame, v: *const LayoutView, where: Zone) !void {
     const r = v.rects[where.target];
     const half_w = @round(r.w / 2);
     const half_h = @round(r.h / 2);
@@ -1856,8 +1922,188 @@ test "#232: on headless windows, a tab dragged out opens a window holding it; dr
     o.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = -40, .y = 100 } });
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
+    // With the main window open, the drag went to the platform (#795):
+    // dropped nowhere, the compositor cancels it.
+    try testing.expect(o.outgoing != null);
+    o.finishDrag(.cancelled);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, TwoLayouts.build);
     try testing.expectEqual(app.main.stackOf(1), app.main.stackOf(2)); // with a.zig again
     try testing.expect(!ui.windows.isOpen(other.id));
+}
+
+/// #795: a main window and another, each with a layout; a panel coming
+/// into one from the other (`received`) is released from the other.
+const CrossWindows = struct {
+    panels: [4]Panel = test_panels,
+    main: DockLayout = .init(&.{ 1, 2 }),
+    other: DockLayout = .init(&.{3}),
+    other_id: ?Ui.WindowId = null,
+
+    fn build(app: *CrossWindows, f: *Ui.Frame) !void {
+        if (f.window_id == .main and app.other_id == null) app.other_id = try f.openWindow(.{ .title = "Other", .width = 300, .height = 200 });
+        const mine = f.window_id == .main;
+        if (!mine and app.other_id != f.window_id) return;
+        const l = if (mine) &app.main else &app.other;
+        var v = try beginDockLayout(f, @src(), .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, l, &app.panels, .{ .min = 20 });
+        while (try v.next()) |_| {}
+        try v.end();
+        if (l.received) |p| {
+            l.received = null;
+            (if (mine) &app.other else &app.main).release(p);
+        }
+    }
+};
+
+const Cross = struct {
+    w: @import("../platform/headless/Window.zig"),
+    ui: Ui,
+    faces: t_ui.TestUi,
+    app: CrossWindows = .{},
+
+    fn init(c: *Cross) !void {
+        c.w = try .open(testing.allocator, 400, 300, 1);
+        c.ui = Ui.init(testing.allocator);
+        try c.faces.init();
+        c.ui.faces = c.faces.ui.faces;
+        _ = try c.ui.glyphs.addFont(c.faces.sans);
+        c.app = .{};
+        c.w.advance(1000);
+        try c.run(); // the other window asked
+        try c.run(); // and open
+    }
+
+    fn deinit(c: *Cross) void {
+        c.ui.deinit();
+        c.faces.deinit();
+        c.w.close();
+    }
+
+    fn run(c: *Cross) !void {
+        c.w.advance(100);
+        try c.ui.run(std.testing.io, &c.w, &c.app, CrossWindows.build);
+    }
+
+    fn other(c: *Cross) *@import("../platform/headless/Window.zig") {
+        return c.ui.platformWindow(@import("../platform/headless/Window.zig"), c.app.other_id.?).?;
+    }
+
+    /// b.zig's tab, held and taken out past the main window's right edge.
+    fn dragOut(c: *Cross) !void {
+        const tab = for (c.ui.semantics) |n| {
+            if (n.role == .tab and std.mem.eql(u8, n.label, "b.zig")) break n.bounds;
+        } else return error.TestUnexpectedResult;
+        const x = tab.x + tab.w / 2;
+        const y = tab.y + tab.h / 2;
+        c.w.inject(.{ .pointer_motion = .{ .x = x, .y = y } });
+        c.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+        try c.run();
+        for ([_][2]f32{ .{ x + 30, y + 20 }, .{ 450, 150 } }) |p| {
+            c.w.inject(.{ .pointer_motion = .{ .x = p[0], .y = p[1] } });
+            try c.run();
+        }
+    }
+
+    /// As the compositor would: the drag over the other window, dropped
+    /// at (x, y); the origin told it was taken.
+    fn dropOnOther(c: *Cross, x: f32, y: f32) !void {
+        const o = c.other();
+        o.inject(.{ .drag_enter = .{ .x = x, .y = y, .own = true } });
+        o.inject(.{ .drag_motion = .{ .x = x, .y = y } });
+        try c.run();
+        o.inject(.{ .drop = .{ .x = x, .y = y } });
+        try c.run();
+        c.w.finishDrag(.copy);
+        try c.run();
+        try c.run();
+    }
+};
+
+test "#795: a tab dragged out of one window and dropped on another's stack docks there; the first keeps its home" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    const out = c.w.outgoing orelse return error.TestUnexpectedResult; // handed to the platform
+    try testing.expectEqualStrings(tabs.tab_kind, out.items.list[0].mime);
+    try c.dropOnOther(150, 120); // the middle of its one stack
+    try testing.expectEqual(null, c.app.main.stackOf(2));
+    try testing.expectEqual(c.app.other.stackOf(3).?, c.app.other.stackOf(2).?);
+    try testing.expectEqual(null, c.app.main.detached);
+    // Its home in the first window: back with a.zig.
+    try c.app.main.dockBack(2);
+    try testing.expectEqual(c.app.main.stackOf(1), c.app.main.stackOf(2));
+}
+
+test "#795: dropped near another window's edge, a stack of its own beside" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    try c.dropOnOther(4, 120);
+    try testing.expectEqual(null, c.app.main.stackOf(2));
+    const s = c.app.other.stackOf(2) orelse return error.TestUnexpectedResult;
+    try testing.expect(s != c.app.other.stackOf(3).?);
+    try testing.expectEqual(.split, c.app.other.nodes[c.app.other.root].kind);
+}
+
+test "#795: Escape cancels a tab dragged out toward another window: nothing moves" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    try testing.expect(c.w.outgoing != null);
+    c.w.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
+    try c.run();
+    try c.run();
+    try testing.expectEqual(1, c.w.drags_cancelled);
+    try testing.expectEqual(null, c.app.main.detached);
+    try testing.expect(c.app.main.stackOf(2) != null);
+    try testing.expectEqual(null, c.app.other.stackOf(2));
+}
+
+test "#795: a tab dragged toward another window and dropped nowhere opens a window of its own" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    c.w.inject(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 450, .y = 150 } });
+    try c.run();
+    try testing.expectEqual(null, c.app.main.detached); // not yet: the platform says how it ended
+    c.w.finishDrag(.cancelled);
+    try c.run();
+    try testing.expectEqual(2, c.app.main.detached);
+}
+
+test "review of #795: another app's drag over the other window while ours is still kept isn't ours: nothing docks" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    const o = c.other();
+    o.inject(.{ .drag_enter = .{ .x = 150, .y = 120, .text = true } });
+    o.inject(.{ .drag_motion = .{ .x = 150, .y = 120 } });
+    try c.run();
+    o.inject(.{ .drop = .{ .x = 150, .y = 120 } });
+    try c.run();
+    try c.run();
+    try testing.expectEqual(null, c.app.other.stackOf(2));
+    try testing.expect(c.app.main.stackOf(2) != null);
+}
+
+test "review of #795: a drag another window handed over isn't handed out again as it leaves this one" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    const o = c.other();
+    o.inject(.{ .drag_enter = .{ .x = 150, .y = 120, .own = true } });
+    o.inject(.{ .pointer_motion = .{ .x = 150, .y = 120 } });
+    try c.run();
+    o.inject(.{ .pointer_motion = .{ .x = 900, .y = 120 } });
+    try c.run();
+    try c.run();
+    try testing.expectEqual(null, o.outgoing);
 }

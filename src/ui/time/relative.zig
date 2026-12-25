@@ -28,12 +28,13 @@
 //! so it changes only at those boundaries: every change of a label's
 //! text is an AT-SPI event.
 //!
-//! Words come from `Names.relative` (CLDR's English), plurals English's
-//! one and other. Nothing allocates.
+//! Words come from `Names.relative` (CLDR's English, or a locale's from
+//! `zui.cldr`, #798: its plural forms picked by `zui.plural`). Nothing
+//! allocates.
 //!
 //! ponytail: no seconds, no "about"/"almost" (CLDR has no data for
-//! them), no narrow forms ("5m" reads as five metres); plurals beyond
-//! one/other with locales (#441, E31 #439).
+//! them), no narrow forms ("5m" reads as five metres); counts in Latin
+//! digits, ungrouped.
 //!
 //! Spec: https://www.unicode.org/reports/tr35/tr35-dates.html#Calendar_Fields,
 //! https://tc39.es/ecma402/#relativetimeformat-objects,
@@ -43,6 +44,7 @@ const std = @import("std");
 const calendar_mod = @import("calendar.zig");
 const zone_mod = @import("zone.zig");
 const fmt = @import("format.zig");
+const plural = @import("../core/plural.zig");
 const PlainDate = calendar_mod.PlainDate;
 const PlainTime = calendar_mod.PlainTime;
 const Grain = calendar_mod.Grain;
@@ -71,7 +73,43 @@ pub const Forms = struct {
     past_other: []const u8,
     future_one: []const u8,
     future_other: []const u8,
+    /// #798: the other plural categories a language has (null: `other`'s).
+    past_zero: ?[]const u8 = null,
+    past_two: ?[]const u8 = null,
+    past_few: ?[]const u8 = null,
+    past_many: ?[]const u8 = null,
+    future_zero: ?[]const u8 = null,
+    future_two: ?[]const u8 = null,
+    future_few: ?[]const u8 = null,
+    future_many: ?[]const u8 = null,
+
+    /// The form for `category`, past or not.
+    pub fn of(f: Forms, past: bool, category: plural.Category) []const u8 {
+        if (past) return switch (category) {
+            .one => f.past_one,
+            .zero => f.past_zero orelse f.past_other,
+            .two => f.past_two orelse f.past_other,
+            .few => f.past_few orelse f.past_other,
+            .many => f.past_many orelse f.past_other,
+            .other => f.past_other,
+        };
+        return switch (category) {
+            .one => f.future_one,
+            .zero => f.future_zero orelse f.future_other,
+            .two => f.future_two orelse f.future_other,
+            .few => f.future_few orelse f.future_other,
+            .many => f.future_many orelse f.future_other,
+            .other => f.future_other,
+        };
+    }
 };
+
+/// #798: a count's plural category under `rules`; null: English's (one
+/// for 1, else other).
+pub fn categoryOf(rules: ?[]const plural.Rule, n: u64) plural.Category {
+    const r = rules orelse return if (n == 1) .one else .other;
+    return plural.select(r, .of(n));
+}
 
 /// A language's relative words (CLDR's `<field>` data), in
 /// `Names.relative`.
@@ -87,6 +125,8 @@ pub const Words = struct {
     today: []const u8,
     yesterday: []const u8,
     tomorrow: []const u8,
+    /// #798: the language's plural rules (`zui.plural`); null: English's.
+    plural: ?[]const plural.Rule = null,
 };
 
 /// English (CLDR's en).
@@ -162,10 +202,7 @@ pub fn phrase(w: *std.Io.Writer, value: i32, unit: Unit, width: Width, names: *c
     }
     const forms = (if (width == .long) words.long else words.short)[u];
     const n = @abs(value);
-    // ponytail: English's plurals, one and other (#441).
-    const pattern = if (value < 0)
-        (if (n == 1) forms.past_one else forms.past_other)
-    else if (n == 1) forms.future_one else forms.future_other;
+    const pattern = forms.of(value < 0, categoryOf(words.plural, n));
     // `{0}` is the count; a pattern without one is written as it is.
     const at = std.mem.indexOf(u8, pattern, "{0}") orelse return w.writeAll(pattern);
     try w.writeAll(pattern[0..at]);

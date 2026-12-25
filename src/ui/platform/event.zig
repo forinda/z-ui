@@ -76,7 +76,17 @@ pub const Event = union(enum) {
     /// Where a drag from another app came in, and what it offers.
     /// What it offers: text, a URI list (files), a PNG or JPEG image
     /// (#883: a picture dragged from a browser).
-    pub const DragEnter = struct { x: f32, y: f32, text: bool = false, uris: bool = false, png: bool = false, jpeg: bool = false };
+    pub const DragEnter = struct {
+        x: f32,
+        y: f32,
+        text: bool = false,
+        uris: bool = false,
+        png: bool = false,
+        jpeg: bool = false,
+        /// Review of #795: the app's own drag (from one of its windows),
+        /// not another app's.
+        own: bool = false,
+    };
 
     /// How a drag out to other apps ended (`drag_end`).
     pub const DragEnd = enum { cancelled, copy, move };

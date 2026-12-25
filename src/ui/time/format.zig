@@ -136,6 +136,9 @@ pub const Names = struct {
     /// Month names standing alone, for `L` ("декабрь 2026" where `M` says
     /// "9 декабря"): wide, short, narrow. Null: `months` and its widths.
     months_standalone: ?[3][12][]const u8 = null,
+    /// #797: the eras for `G`, before and from year 1 ("BC", "AD"; one
+    /// name for every width).
+    eras: [2][]const u8 = .{ "BC", "AD" },
 };
 
 /// English, day first (en-GB's order, no commas), plain ASCII spaces.
@@ -362,7 +365,25 @@ fn clampedTime(t: PlainTime) PlainTime {
 
 /// Field widths a skeleton's pattern is written at, overriding the
 /// pattern's own (ICU's adjustFieldTypes): counts of letters, 0 keeps.
-pub const Adjust = struct { weekday: u8 = 0, month: u8 = 0, day: u8 = 0, year: u8 = 0 };
+pub const Adjust = struct {
+    weekday: u8 = 0,
+    month: u8 = 0,
+    day: u8 = 0,
+    year: u8 = 0,
+    /// Review of #797: the pattern shows an era (`G`): `y` is then the
+    /// year of that era (45 for 45 BC, 1 for year 0), as TR35's.
+    era: bool = false,
+};
+
+/// Whether `p`'s patterns have a `G` field.
+fn hasEra(p: Plan) bool {
+    var t: Tokens = .init(p);
+    while (t.next() catch return false) |tok| switch (tok) {
+        .field => |f| if (f.letter == 'G') return true,
+        .literal => {},
+    };
+    return false;
+}
 
 fn formatTo(sink: *Sink, comptime V: type, value: V, opts: Options(V)) (Sink.Err || error{UnsupportedFields})!void {
     const v = valueOf(value);
@@ -385,6 +406,12 @@ pub const Plan = struct {
 
 /// The patterns `opts` asks for; `this_year`: the year is left out.
 pub fn plan(comptime V: type, opts: Options(V), this_year: bool) error{UnsupportedFields}!Plan {
+    var p = try planOf(V, opts, this_year);
+    p.adjust.era = hasEra(p);
+    return p;
+}
+
+fn planOf(comptime V: type, opts: Options(V), this_year: bool) error{UnsupportedFields}!Plan {
     const k = comptime kindOf(V);
     const names = opts.names;
     const clock: Clock = if (k.time) resolveClock(opts.clock, names) else .h23;
@@ -589,24 +616,33 @@ pub fn emit(sink: *Sink, tok: Token, v: Value, names: *const Names, adjust: Adju
 /// Runs a pattern into `sink` with no subs.
 fn run(sink: *Sink, pattern: []const u8, v: Value, names: *const Names, adjust: Adjust) Sink.Err!void {
     var t: Tokens = .init(.{ .top = pattern });
-    while (try t.next()) |tok| try emit(sink, tok, v, names, adjust);
+    var a = adjust;
+    a.era = hasEra(.{ .top = pattern });
+    while (try t.next()) |tok| try emit(sink, tok, v, names, a);
 }
 
 /// One field: `count` of `letter`, as TR35's date field symbol table.
 fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Names, adjust: Adjust) Sink.Err!void {
     var count = count_in;
     switch (letter) {
-        'y', 'u', 'M', 'L', 'd', 'E' => {
+        'y', 'u', 'M', 'L', 'd', 'E', 'G' => {
             const d = v.date orelse return error.InvalidPattern;
             switch (letter) {
+                // #797: the era (a part of the year), one name for every
+                // width.
+                'G' => {
+                    if (count > 5) return error.InvalidPattern;
+                    return sink.put(.year, names.eras[@intFromBool(d.year > 0)]);
+                },
                 'y', 'u' => {
                     if (adjust.year != 0) count = adjust.year;
                     if (count > 9) return error.InvalidPattern;
-                    const a = @abs(d.year);
-                    // ponytail: `y` is the astronomical year (-44 for 45 BC), not
-                    // TR35's year of the era; eras come with E31 (#439).
+                    // `y` beside an era is the year of that era (TR35);
+                    // alone it stays signed, as `u` (-44 for 45 BC).
+                    const of_era = letter == 'y' and adjust.era and d.year <= 0;
+                    const a: u32 = if (of_era) @intCast(1 - @as(i64, d.year)) else @abs(d.year);
                     if (count == 2 and letter == 'y') return number(sink, .year, a % 100, 2, false);
-                    return number(sink, .year, a, count, d.year < 0);
+                    return number(sink, .year, a, count, d.year < 0 and !of_era);
                 },
                 'M', 'L' => {
                     if (adjust.month != 0) count = adjust.month;
@@ -632,6 +668,8 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
                         1, 2, 3 => sink.put(.weekday, names.weekdays_short[wd]),
                         4 => sink.put(.weekday, names.weekdays[wd]),
                         5 => sink.put(.weekday, names.weekdays_narrow[wd]),
+                        // CLDR's short names (#797): zui keeps the abbreviated.
+                        6 => sink.put(.weekday, names.weekdays_short[wd]),
                         else => error.InvalidPattern,
                     };
                 },
@@ -1046,11 +1084,32 @@ test "#582: each pattern letter, as TR35's table describes it" {
     for (zcases) |c| try expectPattern(c[2], c[1], try ZonedDateTime.fromLocal(dt, c[0], .compatible));
 }
 
+test "#797: G, the era: Before Christ up to year 0, Anno Domini after; a language's names (Thai)" {
+    try expectPattern("AD 2026", "G y", PlainDate{ .year = 2026, .month = 9, .day = 5 });
+    try expectPattern("BC", "GGGG", PlainDate{ .year = 0, .month = 3, .day = 15 });
+    try expectPattern("BC", "GGGGG", PlainDate{ .year = -44, .month = 3, .day = 15 });
+    // Review of #797: beside an era, `y` is the year of it; `u` signed.
+    try expectPattern("BC 45", "G y", PlainDate{ .year = -44, .month = 3, .day = 15 });
+    try expectPattern("BC 1", "G y", PlainDate{ .year = 0, .month = 3, .day = 15 });
+    try expectPattern("AD 2026", "G y", PlainDate{ .year = 2026, .month = 3, .day = 15 });
+    try expectPattern("BC -44", "G u", PlainDate{ .year = -44, .month = 3, .day = 15 });
+    var th = english;
+    th.eras = .{ "ก่อน ค.ศ.", "ค.ศ." };
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatPattern(&w, "G y", PlainDate{ .year = 2026, .month = 9, .day = 5 }, &th);
+    try testing.expectEqualStrings("ค.ศ. 2026", w.buffered());
+}
+
+test "#797: EEEEEE, CLDR's short weekday (Nynorsk's skeletons use it), as the abbreviated one" {
+    try expectPattern("Sat", "EEEEEE", PlainDate{ .year = 2026, .month = 9, .day = 5 });
+}
+
 test "#582: patterns zui doesn't take are InvalidPattern" {
     const dt: PlainDateTime = .{ .date = dec9, .time = morning };
     const z = try ZonedDateTime.fromLocal(dt, &Zone.utc, .compatible);
     var buf: [64]u8 = undefined;
-    const bad = [_][]const u8{ "G", "Q", "q", "w", "W", "D", "F", "g", "e", "c", "B", "b", "A", "n", "N", "dddd", "ddd", "MMMMMM", "EEEEEE", "hhh", "mmm", "aaaaaa", "SSSSSSSSSS", "zzzzz", "OO", "XXXX", "yyyyyyyyyy", "'unclosed", "d 'x" };
+    const bad = [_][]const u8{ "GGGGGG", "Q", "q", "w", "W", "D", "F", "g", "e", "c", "B", "b", "A", "n", "N", "dddd", "ddd", "MMMMMM", "EEEEEEE", "hhh", "mmm", "aaaaaa", "SSSSSSSSSS", "zzzzz", "OO", "XXXX", "yyyyyyyyyy", "'unclosed", "d 'x" };
     for (bad) |p| {
         var w: std.Io.Writer = .fixed(&buf);
         try testing.expectError(error.InvalidPattern, formatPattern(&w, p, z, &english));

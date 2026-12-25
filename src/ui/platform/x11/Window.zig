@@ -2682,7 +2682,9 @@ fn dndEnterTarget(top: *Window) Error!void {
     switch (out.target) {
         .none => {},
         .ours => |o| {
-            o.w.push(.{ .drag_enter = top.dndKinds(o.at.x, o.at.y) });
+            var e = top.dndKinds(o.at.x, o.at.y);
+            e.own = true; // review of #795: one of the app's windows
+            o.w.push(.{ .drag_enter = e });
             // #949 review: its frame says whether it takes it
             // (`acceptDrag`): a drop waits for that, or the Status time.
             out.status_owed = true;
@@ -9451,10 +9453,26 @@ test "x11: #929: wait paces the other windows too: one due wakes it" {
     try o.present(try o.frame(), null);
     w.next_frame_ms = Connection.now() + 60_000;
     o.next_frame_ms = Connection.now() + 30;
+    // Review: the server's startup messages answered first, so the wait
+    // below meets a quiet connection; then the other window's frame,
+    // well ahead, is what ends it.
+    for (0..64) |_| if (!try w.wait(0)) break;
+    o.next_frame_ms = Connection.now() + 30;
     const t = Connection.now();
-    _ = try w.wait(null);
-    try testing.expect(Connection.now() - t < 5_000);
+    // Waits until the second window may draw: at least once, at most 16
+    // times (a late message, or the socket taking queued strips, ends one
+    // early: wait's false is no timeout then), within 5 s. A wait timing
+    // out before it is due would spend the 16 in under 30 ms; one paced
+    // by the first's 60 s alone would pass the 5 s.
+    var waits: usize = 0;
+    while (true) {
+        _ = try w.wait(null);
+        waits += 1;
+        if (o.canDraw() or waits == 16 or Connection.now() - t >= 5_000) break;
+    }
     try testing.expect(o.canDraw());
+    try testing.expect(Connection.now() - t < 5_000);
+    try testing.expect(Connection.now() - t >= 30);
 }
 
 test "x11: #929 review: the out buffer's limit holds every window's frame: a small window's frame doesn't cut the main one's strips; a big one closed gives it back" {
@@ -12411,7 +12429,7 @@ test "x11: #933: a drag out brought back over the app's windows: drag_enter and 
     _ = takeAll(&w, &evs);
     try moveTo(f, &w, 120, 60, 0);
     try testing.expectEqual(1, sentMsgs(f, a.xdnd_leave, &out).len);
-    try testing.expectEqual(Event{ .drag_enter = .{ .x = 20, .y = 10, .text = true } }, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 20, .y = 10, .text = true, .own = true } }, takeAll(&w, &evs)[0]);
     try moveTo(f, &w, 125, 60, 0);
     try testing.expectEqual(Event{ .drag_motion = .{ .x = 25, .y = 10 } }, takeAll(&w, &evs)[0]);
     try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);

@@ -1,0 +1,28 @@
+Test data for zui's vertical text (src/ui/text/run.zig's tests). Not
+part of zui's package: build.zig.zon ships src/ only.
+
+NotoSansCJKjp-Subset.otf: Noto Sans CJK JP Regular 2.004, the first
+face of Ubuntu's fonts-noto-cjk 1:20240730+repack1-1build1
+(/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc), cut to the
+corpus's characters, every layout feature kept, by HarfBuzz 12.3.0's
+hb-subset:
+
+    hb-subset --face-index=0 --text-file=corpus.txt --layout-features='*' \
+        --output-file=NotoSansCJKjp-Subset.otf NotoSansCJK-Regular.ttc
+
+Copyright 2014-2021 Adobe; SIL Open Font License 1.1
+(NotoSansCJK-OFL.txt).
+
+corpus.txt: Japanese, Chinese and Korean text, then strings made at
+random (random.seed(796)), the characters HarfBuzz and zui both draw
+upright only (UAX #50 U and Tu, and Tr with a vertical form). Made by
+corpus.py from Unicode 17's VerticalOrientation.txt and the whole font:
+
+    python3 -I corpus.py VerticalOrientation.txt NotoSansCJK-Regular.ttc
+
+expected.txt: HarfBuzz 12.3.2's output for each line shaped top to
+bottom (Ubuntu's libharfbuzz0b, through GObject introspection,
+gir1.2-harfbuzz-0.0) in the subset: glyph@cluster+y advance+x
+offset+y offset per glyph, in font units, y up. Made by shape.py:
+
+    python3 -I shape.py > expected.txt

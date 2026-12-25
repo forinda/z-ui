@@ -155,11 +155,16 @@ pub const Drags = struct {
         icon: ?Bitmap = null,
         exported: bool = false,
         tried: bool = false,
+        /// #795: the app's own drag from another of its windows (that
+        /// window's id), handed to the platform there: a copy of its
+        /// payload, let go by the `drop` event the platform sends here.
+        from: ?u32 = null,
 
-        /// Whether it is let go by a `drop` event (another app's, or the
-        /// app's own out and back), not a button release.
+        /// Whether it is let go by a `drop` event (another app's, the
+        /// app's own out and back, or from another of its windows), not
+        /// a button release.
         pub fn byDrop(a: Active) bool {
-            return a.outside or a.exported;
+            return a.outside or a.exported or a.from != null;
         }
     };
 
@@ -198,6 +203,13 @@ pub const Drags = struct {
         return .{ .pixels = pixels, .width = b.width, .height = b.height, .stride = w };
     }
 
+    /// #795: starts the drag another of the app's windows (`window`)
+    /// handed out, now over this one: a copy of its payload.
+    pub fn startFrom(d: *Drags, window: u32, p: Payload) error{OutOfMemory}!void {
+        try d.start(.none, p);
+        d.active.?.from = window;
+    }
+
     /// Starts a drag from another app offering what `e` says (its data
     /// comes at the drop).
     pub fn startOutside(d: *Drags, e: Event.DragEnter) error{OutOfMemory}!void {
@@ -220,7 +232,10 @@ pub const Drags = struct {
             if (a.received) |r| {
                 if (std.mem.eql(u8, k, r)) return r;
             } else if (!a.outside) {
-                if (std.mem.eql(u8, k, a.kind)) return a.kind;
+                // Review of #795: from another window, a kind others know
+                // matches as the platform would (text's names, case aside).
+                const same = if (a.from != null and exportable(a.kind)) formats.matches(k, a.kind) else std.mem.eql(u8, k, a.kind);
+                if (same) return a.kind;
             } else if (a.uris and std.mem.eql(u8, k, uri_kind)) {
                 return uri_kind;
             } else if (a.text and std.mem.eql(u8, k, text_kind)) {
@@ -296,6 +311,17 @@ pub const UriIterator = struct {
 
 const testing = std.testing;
 const Ui = @import("Ui.zig");
+
+test "review of #795: a drag from another of the app's windows offering text matches text's other names, case aside; an app's kind only exactly" {
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.startFrom(1, .{ .kind = "text/plain;charset=utf-8", .data = "hi" });
+    try testing.expect(d.kindFor(&.{"text/plain"}) != null);
+    try testing.expect(d.kindFor(&.{"TEXT/PLAIN;charset=utf-8"}) != null);
+    try d.startFrom(1, .{ .kind = "application/x-zui-tab", .data = "" });
+    try testing.expectEqual(null, d.kindFor(&.{"APPLICATION/X-ZUI-TAB"}));
+    try testing.expect(d.kindFor(&.{"application/x-zui-tab"}) != null);
+}
 const Rect = @import("../render/DrawList.zig").Rect;
 
 const source_rect: Rect = .{ .x = 0, .y = 0, .w = 50, .h = 50 };

@@ -7,14 +7,21 @@
 //! day of the week.
 //!
 //!   zig run tools/gen_cldr.zig -- <dir> <locale>... > src/ui/core/cldr_tables.zig
+//!   zig fmt src/ui/core/cldr_tables.zig
 //!
 //! Locales in CLDR's spelling (`en-GB`); the tables' ids use `_` (`en_GB`).
 //!
 //! `<dir>` holds `<locale>/ca-gregorian.json` (cldr-dates-full),
-//! `<locale>/numbers.json` (cldr-numbers-full) and `weekData.json`
-//! (cldr-core). Pattern letters zui's formatter lacks are mapped: `c`
+//! `<locale>/numbers.json` (cldr-numbers-full), `weekData.json` and
+//! `likelySubtags.json` (cldr-core); #798: `<locale>/dateFields.json`
+//! (cldr-dates-full), `units.json` (cldr-units-full) and
+//! `listPatterns.json` (cldr-misc-full). #797: every locale of CLDR's modern
+//! coverage (cldr-core's `coverageLevels.json`), scripts in their ids
+//! (`sr_Latn`, `zh_Hant_HK`); `aliases` names a language and territory
+//! whose likely script isn't the language's own by the locale held for
+//! it (`zh_TW` is `zh_Hant`). Pattern letters zui's formatter lacks are mapped: `c`
 //! (a stand-alone weekday) to `E`, `B` and `b` (day periods by time of
-//! day) to `a`. A time pattern for the other clock is made from the
+//! day) to `a`; each locale's eras (`eraAbbr`) for `G`. A time pattern for the other clock is made from the
 //! locale's `hms`/`hm` (or `Hms`/`Hm`) skeletons, the zone added for full
 //! and long.
 
@@ -46,8 +53,7 @@ pub fn main(init: std.process.Init) !void {
         \\
         \\const Data = @import("cldr.zig").Data;
         \\const Weekday = @import("../time/calendar.zig").Weekday;
-        \\const relative = @import("../time/relative.zig");
-        \\const range = @import("../time/range.zig");
+        \\const plural = @import("plural.zig");
         \\
         \\/// Each locale, sorted by id ("de", "en_GB").
         \\pub const locales = [_]Data{
@@ -61,6 +67,15 @@ pub fn main(init: std.process.Init) !void {
         }
     }.lt);
     for (ids.items) |loc| try locale(arena, io, w, dir, loc);
+    try w.writeAll(
+        \\};
+        \\
+        \\/// A language and territory whose likely script isn't the language's
+        \\/// own, by the locale held for it ("zh_TW", "zh_Hant"), sorted.
+        \\pub const aliases = [_]struct { []const u8, []const u8 }{
+        \\
+    );
+    try aliases(arena, io, w, dir, ids.items);
     try w.writeAll(
         \\};
         \\
@@ -87,6 +102,165 @@ pub fn main(init: std.process.Init) !void {
     }
     try w.writeAll("};\n");
     try w.flush();
+}
+
+/// The aliases: from likelySubtags, each `lang-TT` (a territory, no
+/// script) whose likely script differs from the language's likely one,
+/// when the language is held and `lang_TT` isn't: `lang_Scr_TT` if held,
+/// else `lang_Scr`.
+fn aliases(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const u8, ids: []const []const u8) !void {
+    const likely = get(try readJson(arena, io, dir, "likelySubtags.json"), &.{ "supplemental", "likelySubtags" }).object;
+    var held: std.StringHashMapUnmanaged(void) = .empty;
+    for (ids) |id| try held.put(arena, id, {});
+    var out: std.ArrayList([2][]const u8) = .empty;
+    for (likely.keys(), likely.values()) |k, v| {
+        var parts = std.mem.splitScalar(u8, k, '-');
+        const lang = parts.next().?;
+        const terr = parts.next() orelse continue;
+        if (parts.next() != null or terr.len != 2 or !std.ascii.isUpper(terr[0])) continue;
+        if (!held.contains(lang) or held.contains(k)) continue;
+        const own = likely.get(lang) orelse continue;
+        var vp = std.mem.splitScalar(u8, v.string, '-');
+        _ = vp.next();
+        const scr = vp.next() orelse continue;
+        var op = std.mem.splitScalar(u8, own.string, '-');
+        _ = op.next();
+        if (std.mem.eql(u8, op.next() orelse continue, scr)) continue;
+        const full = try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ lang, scr, terr });
+        const base = try std.fmt.allocPrint(arena, "{s}-{s}", .{ lang, scr });
+        const target = if (held.contains(full)) full else if (held.contains(base)) base else continue;
+        try out.append(arena, .{ try underscore(arena, k), try underscore(arena, target) });
+    }
+    std.mem.sort([2][]const u8, out.items, {}, struct {
+        fn lt(_: void, a: [2][]const u8, b: [2][]const u8) bool {
+            return std.mem.order(u8, a[0], b[0]) == .lt;
+        }
+    }.lt);
+    for (out.items) |a| try w.print("    .{{ \"{s}\", \"{s}\" }},\n", .{ a[0], a[1] });
+}
+
+fn underscore(arena: std.mem.Allocator, id: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, id);
+    std.mem.replaceScalar(u8, out, '-', '_');
+    return out;
+}
+
+const units = [_][]const u8{ "second", "minute", "hour", "day", "week", "month", "year" };
+const categories = [_][]const u8{ "zero", "one", "two", "few", "many", "other" };
+
+/// #798: CLDR's `dateFields`: per unit, long and short, the past and
+/// future patterns by plural category and the names of -1, 0 and +1;
+/// "today", "yesterday", "tomorrow" capitalized to stand alone.
+fn relativeWords(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const u8, loc: []const u8, id: []const u8) !void {
+    const fields = get(try readJson(arena, io, dir, try std.fmt.allocPrint(arena, "{s}/dateFields.json", .{loc})), &.{ "main", loc, "dates", "fields" });
+    try w.writeAll("            .relative = .{\n");
+    for ([_][]const u8{ "", "-short" }, [_][]const u8{ "long", "short" }) |suffix, width| {
+        try w.print("                .{s} = .{{\n", .{width});
+        for (units) |u| {
+            const f = get(fields, &.{try std.fmt.allocPrint(arena, "{s}{s}", .{ u, suffix })});
+            try w.writeAll("                    .{ ");
+            var first = true;
+            for ([_][]const u8{ "past", "future" }) |when| {
+                const p = get(f, &.{try std.fmt.allocPrint(arena, "relativeTime-type-{s}", .{when})});
+                const other = get(p, &.{"relativeTimePattern-count-other"}).string;
+                for (categories) |c| {
+                    const v = p.object.get(try std.fmt.allocPrint(arena, "relativeTimePattern-count-{s}", .{c}));
+                    const required = std.mem.eql(u8, c, "one") or std.mem.eql(u8, c, "other");
+                    if (v == null and !required) continue;
+                    try w.print("{s}.{s}_{s} = \"{f}\"", .{ if (first) "" else ", ", when, c, std.zig.fmtString(if (v) |x| x.string else other) });
+                    first = false;
+                }
+            }
+            try w.writeAll(" },\n");
+        }
+        try w.writeAll("                },\n");
+    }
+    for ([_][]const u8{ "", "-short" }, [_][]const u8{ "named_long", "named_short" }) |suffix, field| {
+        try w.print("                .{s} = .{{\n", .{field});
+        for (units) |u| {
+            const f = get(fields, &.{try std.fmt.allocPrint(arena, "{s}{s}", .{ u, suffix })});
+            try w.writeAll("                    .{ ");
+            for ([_][]const u8{ "-1", "0", "1" }, 0..) |k, i| {
+                const v = f.object.get(try std.fmt.allocPrint(arena, "relative-type-{s}", .{k}));
+                try w.print("{s}\"{f}\"", .{ if (i > 0) ", " else "", std.zig.fmtString(if (v) |x| x.string else "") });
+            }
+            try w.writeAll(" },\n");
+        }
+        try w.writeAll("                },\n");
+    }
+    const day = get(fields, &.{"day"});
+    for ([_][]const u8{ "today", "yesterday", "tomorrow" }, [_][]const u8{ "0", "-1", "1" }) |name, k|
+        try w.print("                .{s} = \"{f}\",\n", .{ name, std.zig.fmtString(try capitalized(arena, get(day, &.{try std.fmt.allocPrint(arena, "relative-type-{s}", .{k})}).string)) });
+    try w.print("                .plural = plural.rulesForId(\"{s}\"),\n            }},\n", .{id});
+}
+
+/// #798: ranges joined by the language's interval fallback, durations
+/// in its units (`units.json`) and unit lists (`listPatterns.json`).
+fn rangeWords(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const u8, loc: []const u8, id: []const u8, cal: Value) !void {
+    const fallback = get(cal, &.{ "dateTimeFormats", "intervalFormats", "intervalFormatFallback" }).string;
+    const joiner = between(fallback) orelse " \u{2013} ";
+    const us = get(try readJson(arena, io, dir, try std.fmt.allocPrint(arena, "{s}/units.json", .{loc})), &.{ "main", loc, "units" });
+    const lists = get(try readJson(arena, io, dir, try std.fmt.allocPrint(arena, "{s}/listPatterns.json", .{loc})), &.{ "main", loc, "listPatterns" });
+    const num = get(try readJson(arena, io, dir, try std.fmt.allocPrint(arena, "{s}/numbers.json", .{loc})), &.{ "main", loc, "numbers", "symbols-numberSystem-latn" });
+    try w.print("            .range = .{{\n                .joiners = .{{ \"{f}\", \"{f}\" }},\n                .units = .{{\n", .{ std.zig.fmtString(joiner), std.zig.fmtString(joiner) });
+    const duration_units = [_][]const u8{ "year", "month", "week", "day", "hour", "minute", "second", "millisecond", "microsecond", "nanosecond" };
+    for (duration_units) |u| {
+        try w.writeAll("                    .{ ");
+        for ([_][]const u8{ "long", "short", "narrow" }, 0..) |style, si| {
+            const f = get(us, &.{ style, try std.fmt.allocPrint(arena, "duration-{s}", .{u}) });
+            const other = get(f, &.{"unitPattern-count-other"}).string;
+            try w.writeAll(if (si > 0) ", .{ " else ".{ ");
+            var first = true;
+            for (categories) |c| {
+                const v = f.object.get(try std.fmt.allocPrint(arena, "unitPattern-count-{s}", .{c}));
+                const required = std.mem.eql(u8, c, "one") or std.mem.eql(u8, c, "other");
+                if (v == null and !required) continue;
+                try w.print("{s}.{s} = \"{f}\"", .{ if (first) "" else ", ", c, std.zig.fmtString(if (v) |x| x.string else other) });
+                first = false;
+            }
+            try w.writeAll(" }");
+        }
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("                },\n");
+    const list_keys = [_][]const u8{ "listPattern-type-unit", "listPattern-type-unit-short", "listPattern-type-unit-narrow" };
+    for ([_][]const u8{ "middle", "2", "end" }, [_][]const u8{ "lists", "lists_two", "lists_end" }) |part, field| {
+        try w.print("                .{s} = .{{ ", .{field});
+        for (list_keys, 0..) |k, i| {
+            const pat = get(lists, &.{ k, part }).string;
+            try w.print("{s}\"{f}\"", .{ if (i > 0) ", " else "", std.zig.fmtString(between(pat) orelse ", ") });
+        }
+        try w.writeAll(" },\n");
+    }
+    try w.print("                .time_separator = \"{f}\",\n                .decimal = \"{f}\",\n", .{ std.zig.fmtString(get(num, &.{"timeSeparator"}).string), std.zig.fmtString(get(num, &.{"decimal"}).string) });
+    try w.print("                .plural = plural.rulesForId(\"{s}\"),\n            }},\n", .{id});
+}
+
+/// What a `{0}…{1}` pattern puts between its two; null for another shape.
+fn between(pattern: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, pattern, "{0}") or !std.mem.endsWith(u8, pattern, "{1}") or pattern.len < 6) return null;
+    return pattern[3 .. pattern.len - 3];
+}
+
+/// The first letter in capitals: ASCII, Latin-1, Greek and Cyrillic (what CLDR's day words start with); others
+/// as they are.
+// ponytail: a few scripts' simple mappings; zui.text.case if more show.
+fn capitalized(arena: std.mem.Allocator, word: []const u8) ![]const u8 {
+    if (word.len == 0) return word;
+    const len = std.unicode.utf8ByteSequenceLength(word[0]) catch return word;
+    if (len > word.len) return word;
+    const c = std.unicode.utf8Decode(word[0..len]) catch return word;
+    const up: u21 = switch (c) {
+        'a'...'z' => c - 32,
+        0xe0...0xfe => if (c == 0xf7) c else c - 32,
+        0x3b1...0x3c9 => if (c == 0x3c2) c else c - 32,
+        0x430...0x44f => c - 32,
+        0x450...0x45f => c - 80,
+        else => c,
+    };
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(up, &buf) catch return word;
+    return std.mem.concat(arena, u8, &.{ buf[0..n], word[len..] });
 }
 
 fn readJson(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !Value {
@@ -157,7 +331,9 @@ fn locale(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const 
     try w.writeAll("            .skeletons = &.{\n");
     for (skeleton_keys) |k| if (avail.object.get(k)) |v|
         try w.print("                .{{ .fields = \"{s}\", .pattern = \"{f}\" }},\n", .{ k, std.zig.fmtString(try clean(arena, v.string)) });
-    try w.writeAll("            },\n            .relative = relative.english,\n            .range = range.english,\n");
+    try w.writeAll("            },\n");
+    try relativeWords(arena, io, w, dir, loc, id);
+    try rangeWords(arena, io, w, dir, loc, id, cal);
     // Stand-alone month names, where they differ.
     var differ = false;
     for ([_][]const u8{ "wide", "abbreviated", "narrow" }) |width| for (month_keys) |m| {
@@ -172,6 +348,9 @@ fn locale(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const 
         }
         try w.writeAll("            },\n");
     }
+    // #797: the eras' abbreviations, for `G` (Thai's dates write it).
+    const eras = get(cal, &.{ "eras", "eraAbbr" });
+    try w.print("            .eras = .{{ \"{f}\", \"{f}\" }},\n", .{ std.zig.fmtString(get(eras, &.{"0"}).string), std.zig.fmtString(get(eras, &.{"1"}).string) });
     try w.writeAll("        },\n");
 
     // Numbers.

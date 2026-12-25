@@ -6,6 +6,10 @@ pub fn build(b: *std.Build) void {
 
     // zui: the framework, exposed as a package module (apps such as swala
     // depend on it through build.zig.zon).
+    // #797: the CLDR locales an app's binary holds (dates and numbers in
+    // the user's language): every modern one, or those named.
+    const cldr_text = b.option([]const u8, "cldr-locales", "CLDR locales to hold, comma-separated (en,de-CH,zh-Hant); every modern one when unset") orelse "";
+    cldr_locales = splitList(b, cldr_text);
     const zui = zuiModule(b, target, optimize);
     b.modules.put(b.graph.arena, "zui", zui) catch @panic("OOM");
 
@@ -106,6 +110,7 @@ pub fn build(b: *std.Build) void {
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
+        for (vertical_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/vertical/{s}", .{name})));
         // Goldens (images and semantic trees) read at run time: a change
         // to one, or one added or removed, runs the tests again.
         for ([_][]const u8{ "src/ui/render/testdata/golden", "examples/testdata", "examples/testdata/golden" }) |dir| trackFiles(b, run_tests, dir);
@@ -268,6 +273,28 @@ pub fn build(b: *std.Build) void {
     }
     if (test_filters.len == 0) test_step.dependOn(&check_fonts.step);
 
+    // #797: `-Dcldr-locales` leaves the other locales out of the binary;
+    // the app narrowed to English writes German as English.
+    const check_cldr = b.addRunArtifact(b.addExecutable(.{ .name = "check-cldr", .root_module = b.createModule(.{
+        .root_source_file = b.path("test/cldr/check.zig"),
+        .target = b.graph.host,
+    }) }));
+    for ([_][]const []const u8{ &.{}, &.{"en"} }) |locales| {
+        const exe = b.addExecutable(.{ .name = if (locales.len == 0) "cldr-all" else "cldr-en", .root_module = b.createModule(.{
+            .root_source_file = b.path("test/cldr/app.zig"),
+            .target = target,
+            .optimize = .ReleaseSmall,
+            .strip = true,
+            .imports = &.{.{ .name = "zui", .module = zuiModuleWith(b, target, .ReleaseSmall, locales) }},
+        }) });
+        const run_app = b.addRunArtifact(exe);
+        run_app.addArg("de");
+        run_app.expectStdOutEqual(if (locales.len == 0) "Dezember\n" else "December\n");
+        check_cldr.step.dependOn(&run_app.step);
+        check_cldr.addArtifactArg(exe);
+    }
+    if (test_filters.len == 0) test_step.dependOn(&check_cldr.step);
+
     const gen_icons_tests = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_icons.zig"),
         .target = target,
@@ -286,12 +313,27 @@ pub fn build(b: *std.Build) void {
 
 /// zui's module (src/ui/root.zig) for `target`, built with `optimize`.
 fn zuiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return zuiModuleWith(b, target, optimize, cldr_locales);
+}
+
+/// The CLDR locales `-Dcldr-locales` names (none: every one).
+var cldr_locales: []const []const u8 = &.{};
+
+fn splitList(b: *std.Build, text: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, ", ");
+    while (it.next()) |t| out.append(b.allocator, t) catch @panic("OOM");
+    return out.items;
+}
+
+/// zui's module holding only the CLDR locales `locales` names (#797).
+fn zuiModuleWith(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, locales: []const []const u8) *std.Build.Module {
     const zui = b.createModule(.{
         .root_source_file = b.path("src/ui/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    zui.addOptions("build_options", buildOptions(b));
+    zui.addOptions("build_options", buildOptionsWith(b, locales));
     // The same notices, embedded for the about dialog's legal page
     // (`widgets.notices`): `@embedFile("notice/<file>")`. Outside
     // src/ui, so reached as imports.
@@ -333,6 +375,10 @@ const lucide_source = "iconify/icon-sets json/lucide.json at 57cb0e3 (2026-12-07
 /// zui's version, from build.zig.zon, for what it tells about itself
 /// (the AT-SPI application's `Version`).
 fn buildOptions(b: *std.Build) *std.Build.Step.Options {
+    return buildOptionsWith(b, &.{});
+}
+
+fn buildOptionsWith(b: *std.Build, locales: []const []const u8) *std.Build.Step.Options {
     var zon_diagnostics: std.zon.parse.Diagnostics = undefined;
     const zon = std.zon.parse.fromSlice(struct { version: []const u8 }, .{
         .gpa = b.allocator,
@@ -343,6 +389,7 @@ fn buildOptions(b: *std.Build) *std.Build.Step.Options {
     }) catch @panic("build.zig.zon: no version");
     const options = b.addOptions();
     options.addOption([]const u8, "version", zon.version);
+    options.addOption([]const []const u8, "cldr_locales", locales);
     return options;
 }
 
@@ -491,6 +538,9 @@ fn trackFiles(b: *std.Build, run: *std.Build.Step.Run, sub: []const u8) void {
 
 /// The apps in examples/, by file name.
 /// test/indic's files `text/indic.zig`'s test reads.
+// #796: vertical text's HarfBuzz check and goldens' CJK font.
+const vertical_test_files = [_][]const u8{ "expected.txt", "NotoSansCJKjp-Subset.otf" };
+
 const indic_test_files = [_][]const u8{
     "expected.txt",                 "corpus.txt",                   "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
     "NotoSansGurmukhi-Regular.ttf", "NotoSansGujarati-Regular.ttf", "NotoSansOriya-Regular.ttf",      "NotoSansTamil-Regular.ttf",

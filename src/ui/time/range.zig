@@ -35,9 +35,15 @@
 //! nanoseconds in words, as seconds' fraction in `digital`. Nothing
 //! allocates.
 //!
-//! ponytail: no parts (`formatRangeToParts`), no "and" before the last
-//! unit ("1 hour and 30 minutes"), no digit grouping ("1000 hours"),
-//! English's plurals (one, other) only: E31 (#439, #441).
+//! #798: a locale's words (`zui.cldr`): its interval fallback as the
+//! joiner, its duration units by plural category (`zui.plural`), joined
+//! by its unit lists (the pair's own, and the end's: "und" before the
+//! last unit).
+//!
+//! ponytail: no parts (`formatRangeToParts`), no digit grouping ("1000
+//! hours"); ranges join by the language's fallback alone, not CLDR's
+//! interval patterns per field ("3.–5. Dez."), and `to` is that dash too
+//! outside English.
 //!
 //! Spec: https://www.unicode.org/reports/tr35/tr35-dates.html#intervalFormats,
 //! https://tc39.es/proposal-intl-duration-format/,
@@ -47,6 +53,7 @@
 const std = @import("std");
 const calendar = @import("calendar.zig");
 const fmt = @import("format.zig");
+const plural = @import("../core/plural.zig");
 const Duration = calendar.Duration;
 const Names = fmt.Names;
 const Value = fmt.Value;
@@ -63,7 +70,27 @@ pub const Joiner = enum { dash, to };
 pub const DurationStyle = enum { long, short, narrow, digital };
 
 /// A duration unit's written forms: `{0}` is the count.
-pub const UnitForms = struct { one: []const u8, other: []const u8 };
+pub const UnitForms = struct {
+    one: []const u8,
+    other: []const u8,
+    /// #798: the other plural categories a language has (null: `other`'s).
+    zero: ?[]const u8 = null,
+    two: ?[]const u8 = null,
+    few: ?[]const u8 = null,
+    many: ?[]const u8 = null,
+
+    /// The form for `category`.
+    pub fn of(f: UnitForms, category: plural.Category) []const u8 {
+        return switch (category) {
+            .one => f.one,
+            .zero => f.zero orelse f.other,
+            .two => f.two orelse f.other,
+            .few => f.few orelse f.other,
+            .many => f.many orelse f.other,
+            .other => f.other,
+        };
+    }
+};
 
 /// The units words are written in, years first.
 pub const DurationUnit = enum { years, months, weeks, days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds };
@@ -77,6 +104,12 @@ pub const Words = struct {
     units: [10][3]UnitForms,
     /// Between units, per style (long, short, narrow).
     lists: [3][]const u8,
+    /// #798: between two units alone, and before the last of more, per
+    /// style (CLDR's unit lists' `2` and `end`); null: `lists`.
+    lists_two: ?[3][]const u8 = null,
+    lists_end: ?[3][]const u8 = null,
+    /// #798: the language's plural rules (`zui.plural`); null: English's.
+    plural: ?[]const plural.Rule = null,
     /// Between a digital duration's hours, minutes and seconds.
     time_separator: []const u8,
     /// Before seconds' fraction.
@@ -280,14 +313,20 @@ pub fn formatDuration(w: *std.Io.Writer, d: Duration, style: DurationStyle, name
         .narrow => 2,
     };
     var written = false;
+    // #798: how many units are written, for the list's two and end.
+    var shown: usize = 0;
+    for (counts[0..worded]) |n| shown += @intFromBool(n != 0);
+    if (style == .digital) shown += 1; // the clock is the last
+    var place: usize = 0;
     for (counts[0..worded], 0..) |n, u| {
         if (n == 0) continue;
-        try w.writeAll(if (written) words.lists[s] else if (negative) "-" else "");
-        try unit(w, words.units[u][s], n);
+        if (written) try w.writeAll(separator(words, s, place, shown)) else if (negative) try w.writeAll("-");
+        try unit(w, words.units[u][s], n, words.plural);
         written = true;
+        place += 1;
     }
     if (style == .digital) {
-        try w.writeAll(if (written) words.lists[s] else if (negative) "-" else "");
+        if (written) try w.writeAll(separator(words, s, place, shown)) else if (negative) try w.writeAll("-");
         // Seconds and nanoseconds together: nanoseconds needn't be under
         // a second.
         const total: u128 = @as(u128, counts[6]) * std.time.ns_per_s + ns;
@@ -301,14 +340,22 @@ pub fn formatDuration(w: *std.Io.Writer, d: Duration, style: DurationStyle, name
         return;
     }
     // Zero: the smallest unit a person reads, seconds.
-    if (!written) try unit(w, words.units[@backingInt(DurationUnit.seconds)][s], 0);
+    if (!written) try unit(w, words.units[@backingInt(DurationUnit.seconds)][s], 0, words.plural);
+}
+
+/// What goes before the unit at `place` (from 1) of `shown`: the pair's
+/// own between two, the end's before the last of more, else the middle.
+fn separator(words: *const Words, s: usize, place: usize, shown: usize) []const u8 {
+    // Two units: the pair's own, else the middle's (never the end's).
+    if (shown == 2) return if (words.lists_two) |t| t[s] else words.lists[s];
+    if (place + 1 == shown) if (words.lists_end) |e| return e[s];
+    return words.lists[s];
 }
 
 /// `n` in a unit's form; `{0}` is the count, a form without one is
 /// written as it is.
-fn unit(w: *std.Io.Writer, forms: UnitForms, n: u64) std.Io.Writer.Error!void {
-    // ponytail: English's plurals, one and other (#441).
-    const pattern = if (n == 1) forms.one else forms.other;
+fn unit(w: *std.Io.Writer, forms: UnitForms, n: u64, rules: ?[]const plural.Rule) std.Io.Writer.Error!void {
+    const pattern = forms.of(@import("relative.zig").categoryOf(rules, n));
     const i = std.mem.indexOf(u8, pattern, "{0}") orelse return w.writeAll(pattern);
     try w.writeAll(pattern[0..i]);
     try w.print("{d}", .{n});
@@ -558,4 +605,18 @@ test "#587: equal at the precision shown: fractions to their digits, offsets to 
     const x = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 9, 0), &z1, .compatible);
     const y = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 11, 0), &z2, .compatible);
     try expectRange("09:00 \u{2013} 11:00 UTC+1", x, y, .{ .fields = .{ .hour = true, .minute = true, .zone = .offset } }, .dash);
+}
+
+test "review of #798: two units without a pair's own separator take the middle's, not the end's" {
+    var words = english;
+    words.lists_end = .{ " and ", " & ", " " };
+    var names = fmt.english;
+    names.range = words;
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatDuration(&w, .{ .hours = 1, .minutes = 30 }, .long, &names);
+    try std.testing.expectEqualStrings("1 hour, 30 minutes", w.buffered());
+    w = .fixed(&buf);
+    try formatDuration(&w, .{ .hours = 1, .minutes = 30, .seconds = 5 }, .long, &names);
+    try std.testing.expectEqualStrings("1 hour, 30 minutes and 5 seconds", w.buffered());
 }

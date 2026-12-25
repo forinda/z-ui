@@ -11,11 +11,18 @@
 //! language and territory ("en_GB"), else its language ("en", CLDR's
 //! American English), else zui's English (day first, ASCII).
 //!
-//! ponytail: a subset of locales (`ids`); relative times and ranges
-//! stay English, as do eras; zones are written "UTC+3" (CLDR says
-//! "GMT+3"); a language without a territory takes the world's first
-//! weekday, Monday (no likely subtags). Add locales by naming them to
-//! the generator.
+//! #797: every locale of CLDR's modern coverage (420, its variants too:
+//! `ca_ES_valencia`, `be_tarask`, `el_polyton`), a build narrowing
+//! them to those it names (`-Dcldr-locales=en,de,fr-CA`: the others left
+//! out of the binary).
+//!
+//! #798: their relative times (`dateFields`), duration units and unit
+//! lists, and interval fallback, in `Names.relative` and `Names.range`,
+//! with the language's plural rules.
+//!
+//! ponytail: zones are written "UTC+3" (CLDR says "GMT+3"); a language
+//! without a territory takes the world's first weekday, Monday; likely
+//! subtags only where a territory changes the script (`aliases`).
 //!
 //! Spec: https://www.unicode.org/reports/tr35/ (dates, numbers, weekData).
 
@@ -25,6 +32,7 @@ const number = @import("number.zig");
 const format = @import("../time/format.zig");
 const Weekday = @import("../time/calendar.zig").Weekday;
 const tables = @import("cldr_tables.zig");
+const build_options = @import("build_options");
 
 /// One locale's data.
 pub const Data = struct {
@@ -34,24 +42,103 @@ pub const Data = struct {
     numbers: number.Symbols,
 };
 
-/// The locale's data, by language and territory, then language; null
+/// The locale's data, by language, script and territory ("zh_Hant_HK"),
+/// language and script, language and territory (or the locale its
+/// likely script gives it: "zh_TW" is "zh_Hant"), then language; null
 /// for one the tables don't hold.
 pub fn of(l: locale.Locale) ?*const Data {
-    var buf: [16]u8 = undefined;
+    var buf: [24]u8 = undefined;
     const lang = l.language.slice();
-    if (l.territory.len > 0) {
-        if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, l.territory.slice() }) catch unreachable)) |d| return d;
+    const scr = l.script.slice();
+    const terr = l.territory.slice();
+    // Review of #797: a variant first ("ca_ES_valencia", "be_tarask"),
+    // CLDR's ids naming no script beside one.
+    const vari = l.variant.slice();
+    if (vari.len > 0) {
+        if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, terr, vari }) catch unreachable)) |d| return d;
+        if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, vari }) catch unreachable)) |d| return d;
     }
+    if (scr.len > 0 and terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, scr, terr }) catch unreachable)) |d| return d;
+    if (scr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, scr }) catch unreachable)) |d| return d;
+    if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, terr }) catch unreachable)) |d| {
+        // Review of #797: a territory's likely script never overrides
+        // one asked for ("zh_Hans_TW" isn't "zh_Hant").
+        if (scriptFits(d.id, scr)) return d;
+    };
     return find(lang);
 }
 
+/// Whether locale `id` is in script `scr` as far as its id says: no
+/// script asked, or none in the id, or the same one.
+fn scriptFits(id: []const u8, scr: []const u8) bool {
+    if (scr.len == 0) return true;
+    var parts = std.mem.splitScalar(u8, id, '_');
+    _ = parts.next();
+    const second = parts.next() orelse return true;
+    if (second.len != 4) return true; // a territory: the language's own script
+    return std.mem.eql(u8, second, scr);
+}
+
 fn find(id: []const u8) ?*const Data {
-    const i = std.sort.binarySearch(Data, &tables.locales, id, struct {
-        fn order(key: []const u8, d: Data) std.math.Order {
-            return std.mem.order(u8, key, d.id);
+    if (search(Data, held.locales, id)) |i| return &held.locales[i];
+    if (held.aliases.len == 0) return null;
+    const a = search(Alias, held.aliases, id) orelse return null;
+    return &held.locales[search(Data, held.locales, held.aliases[a][1]).?];
+}
+
+fn search(comptime T: type, items: []const T, id: []const u8) ?usize {
+    return std.sort.binarySearch(T, items, id, struct {
+        fn order(key: []const u8, e: T) std.math.Order {
+            return std.mem.order(u8, key, if (T == Data) e.id else e[0]);
         }
-    }.order) orelse return null;
-    return &tables.locales[i];
+    }.order);
+}
+
+const Alias = struct { []const u8, []const u8 };
+
+/// Review of #797: tests of particular languages' data run on a build
+/// holding them all; a narrowed one (`-Dcldr-locales`) skips them.
+fn allHeld() !void {
+    if (build_options.cldr_locales.len != 0) return error.SkipZigTest;
+}
+
+/// The locales held: every one the tables have, or those the build
+/// names (`-Dcldr-locales=en,de-CH`, CLDR's ids with `-` or `_`), with
+/// the aliases to them (#797).
+const held = narrowed(build_options.cldr_locales);
+
+fn narrowed(comptime names: []const []const u8) struct { locales: []const Data, aliases: []const Alias } {
+    if (names.len == 0) return .{ .locales = &tables.locales, .aliases = &tables.aliases };
+    @setEvalBranchQuota(1_000_000);
+    comptime var ids: [names.len][]const u8 = undefined;
+    inline for (names, &ids) |n, *id| {
+        comptime var buf: [n.len]u8 = n[0..n.len].*;
+        std.mem.replaceScalar(u8, &buf, '-', '_');
+        const copy = buf;
+        id.* = &copy;
+        if (search(Data, &tables.locales, id.*) == null) @compileError("-Dcldr-locales: CLDR has no modern locale \"" ++ n ++ "\"");
+    }
+    std.mem.sort([]const u8, &ids, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    comptime var locs: [names.len]Data = undefined;
+    comptime var n_locs = 0;
+    for (ids, 0..) |id, k| {
+        if (k > 0 and std.mem.eql(u8, ids[k - 1], id)) continue;
+        locs[n_locs] = tables.locales[search(Data, &tables.locales, id).?];
+        n_locs += 1;
+    }
+    comptime var al: [tables.aliases.len]Alias = undefined;
+    comptime var n_al = 0;
+    for (tables.aliases) |a| for (locs[0..n_locs]) |d| if (std.mem.eql(u8, d.id, a[1])) {
+        al[n_al] = a;
+        n_al += 1;
+    };
+    const final_locs = locs[0..n_locs].*;
+    const final_al = al[0..n_al].*;
+    return .{ .locales = &final_locs, .aliases = &final_al };
 }
 
 /// The names and patterns dates are written with in `l`; zui's English
@@ -79,6 +166,8 @@ pub fn firstWeekday(l: locale.Locale) Weekday {
 
 const testing = std.testing;
 const calendar = @import("../time/calendar.zig");
+const relative = @import("../time/relative.zig");
+const range = @import("../time/range.zig");
 
 fn expectDate(expected: []const u8, tag: []const u8, value: anytype, opts: format.Options(@TypeOf(value))) !void {
     var o = opts;
@@ -97,6 +186,7 @@ fn expectNumber(expected: []const u8, tag: []const u8, value: anytype, opts: num
 }
 
 test "dates as CLDR writes them: German, American and British English, French, Japanese, Russian, Arabic" {
+    try allHeld();
     const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     const t: calendar.PlainTime = .{ .hour = 9, .minute = 30 };
     const dt: calendar.PlainDateTime = .{ .date = d, .time = t };
@@ -122,12 +212,110 @@ test "dates as CLDR writes them: German, American and British English, French, J
     try expectDate("9 December 2026", "xx_YY", d, .{ .date = .long });
 }
 
+test "#797: every modern locale, scripts and likely scripts: Serbian Latin, Montenegro, Welsh, Georgian, Traditional Chinese, Hong Kong, Kenya" {
+    try allHeld();
+    const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
+    try testing.expect(held.locales.len >= 400);
+    try expectDate("9. decembar 2026.", "sr_Latn", d, .{ .date = .long });
+    try expectDate("9. децембар 2026.", "sr", d, .{ .date = .long });
+    try expectDate("9. децембар 2026.", "sr_RS", d, .{ .date = .long }); // Cyrillic, the language's own
+    try expectDate("srijeda, 9. decembar 2026.", "sr_ME", d, .{ .date = .full }); // likely Latin there
+    try expectDate("9 Rhagfyr 2026", "cy_GB", d, .{ .date = .long });
+    try expectDate("9 დეკემბერი, 2026", "ka", d, .{ .date = .long });
+    try expectDate("2026/12/9", "zh_TW", d, .{ .date = .short }); // Traditional, as zh_Hant
+    try expectDate("2026/12/9", "zh_Hant_TW", d, .{ .date = .short });
+    try expectDate("9/12/2026", "zh_HK", d, .{ .date = .short }); // zh_Hant_HK
+    try expectDate("09/12/2026", "sw_KE", d, .{ .date = .short });
+    try expectDate("9/12/26", "en_AU", d, .{ .date = .short });
+    try expectDate("9 ธันวาคม ค.ศ. 2026", "th", d, .{ .date = .long }); // its era
+}
+
+fn expectPhrase(expected: []const u8, tag: []const u8, value: i32, unit: relative.Unit, width: relative.Width) !void {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try relative.phrase(&w, value, unit, width, datesFor(locale.parse(tag).?));
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+fn expectDuration(expected: []const u8, tag: []const u8, d: calendar.Duration, style: range.DurationStyle) !void {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try range.formatDuration(&w, d, style, datesFor(locale.parse(tag).?));
+    try testing.expectEqualStrings(expected, w.buffered());
+}
+
+test "#798: relative times in the user's language, plurals by zui.plural, as ICU 78 writes them (de, ru, ar, ja)" {
+    try allHeld();
+    try expectPhrase("gestern", "de", -1, .day, .long);
+    try expectPhrase("in 2 Tagen", "de", 2, .day, .long);
+    try expectPhrase("vor 5 Stunden", "de", -5, .hour, .long);
+    try expectPhrase("in 3 Min.", "de", 3, .minute, .short);
+    try expectPhrase("nächste Woche", "de", 1, .week, .long);
+    try expectPhrase("через 2 дня", "ru", 2, .day, .long); // few
+    try expectPhrase("через 5 дней", "ru", 5, .day, .long); // many
+    try expectPhrase("через 21 день", "ru", 21, .day, .long); // one
+    try expectPhrase("вчера", "ru", -1, .day, .long);
+    try expectPhrase("3 ч назад", "ru", -3, .hour, .short);
+    try expectPhrase("قبل يومين", "ar", -2, .day, .long); // two
+    try expectPhrase("قبل 3 أيام", "ar", -3, .day, .long); // few
+    try expectPhrase("قبل 11 يومًا", "ar", -11, .day, .long); // many
+    try expectPhrase("قبل 100 يوم", "ar", -100, .day, .long); // other
+    try expectPhrase("غدًا", "ar", 1, .day, .long);
+    try expectPhrase("3 日後", "ja", 3, .day, .long);
+    try expectPhrase("昨日", "ja", -1, .day, .long);
+    try expectPhrase("5 分前", "ja", -5, .minute, .short);
+    try expectPhrase("2 年後", "ja", 2, .year, .long);
+    // Calendar words standing alone: capitalized where the script has case.
+    try testing.expectEqualStrings("Gestern", datesFor(locale.parse("de").?).relative.yesterday);
+    try testing.expectEqualStrings("Вчера", datesFor(locale.parse("ru").?).relative.yesterday);
+}
+
+test "#798: durations in the user's language: units by zui.plural, joined by the language's unit lists" {
+    try allHeld();
+    const d: calendar.Duration = .{ .hours = 1, .minutes = 30, .seconds = 5 };
+    try expectDuration("1 Stunde, 30 Minuten und 5 Sekunden", "de", d, .long);
+    try expectDuration("1 Std., 30 Min.", "de", .{ .hours = 1, .minutes = 30 }, .short); // two: the pair's own
+    try expectDuration("2 часа 5 минут", "ru", .{ .hours = 2, .minutes = 5 }, .long);
+    try expectDuration("ساعتان و5 دقائق", "ar", .{ .hours = 2, .minutes = 5 }, .long); // two, and few
+    try expectDuration("1 時間 30 分", "ja", .{ .hours = 1, .minutes = 30 }, .long);
+    try expectDuration("1:30:05", "de", d, .digital);
+}
+
+test "#798: every locale's relative times and durations are text, every unit, width and count" {
+    var buf: [512]u8 = undefined;
+    for (held.locales) |*l| {
+        for (std.enums.values(relative.Unit)) |u| for ([_]relative.Width{ .long, .short }) |width| for ([_]i32{ -100, -21, -11, -5, -2, -1, 0, 1, 2, 3, 5, 11, 21, 100 }) |v| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try relative.phrase(&w, v, u, width, &l.dates);
+            try testing.expect(w.buffered().len > 0);
+        };
+        for (std.enums.values(range.DurationStyle)) |style| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try range.formatDuration(&w, .{ .days = 2, .hours = 1, .minutes = 30, .seconds = 5 }, style, &l.dates);
+            try testing.expect(w.buffered().len > 0);
+        }
+    }
+}
+
+test "#798: ranges joined as the language joins them" {
+    try allHeld();
+    const a: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 3 };
+    const b: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 5 };
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try range.formatRange(&w, a, b, .{ .date = .short, .names = datesFor(locale.parse("ja").?) }, .dash);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "～") != null);
+    w = .fixed(&buf);
+    try range.formatRange(&w, a, b, .{ .date = .short, .names = datesFor(locale.parse("ru").?) }, .dash);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), " — ") != null);
+}
+
 test "every locale's patterns format every style, field set and clock" {
     const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     const t: calendar.PlainTime = .{ .hour = 21, .minute = 5, .second = 7 };
     const dt: calendar.PlainDateTime = .{ .date = d, .time = t };
     var buf: [512]u8 = undefined;
-    for (&tables.locales) |*l| {
+    for (held.locales) |*l| {
         for ([_]format.Style{ .full, .long, .medium, .short }) |ds| for ([_]format.Style{ .full, .long, .medium, .short }) |ts| for ([_]format.Clock{ .h12, .h23 }) |clock| {
             var w: std.Io.Writer = .fixed(&buf);
             // Plain values have no zone: full and long times ask for one.
@@ -151,6 +339,7 @@ test "every locale's patterns format every style, field set and clock" {
 }
 
 test "numbers as CLDR writes them" {
+    try allHeld();
     try expectNumber("1,234,567.891", "en_US", 1234567.891, .{});
     try expectNumber("1.234.567,891", "de_DE", 1234567.891, .{});
     try expectNumber("1\u{202f}234\u{202f}567,891", "fr", 1234567.891, .{});
@@ -173,4 +362,19 @@ test "first weekdays by territory" {
     try testing.expectEqual(.saturday, firstWeekday(locale.parse("ar_EG").?));
     try testing.expectEqual(.monday, firstWeekday(locale.parse("en").?)); // the world's
     try testing.expectEqual(.monday, firstWeekday(locale.parse("xx_QQ").?));
+}
+
+test "review of #797: a territory's likely script doesn't override one asked for" {
+    try testing.expect(!scriptFits("zh_Hant", "Hans"));
+    try testing.expect(scriptFits("zh_Hant", "Hant"));
+    try testing.expect(scriptFits("zh_Hant", ""));
+    try testing.expect(scriptFits("pt_PT", "Latn"));
+    try testing.expect(scriptFits("de", "Latn"));
+}
+
+test "review of #797: variants: Valencian, Taraškievica, polytonic Greek" {
+    try allHeld();
+    for ([_][2][]const u8{ .{ "ca-ES-valencia", "ca_ES_valencia" }, .{ "ca_ES.UTF-8@valencia", "ca_ES_valencia" }, .{ "be-tarask", "be_tarask" }, .{ "el-polyton", "el_polyton" }, .{ "ca-ES", "ca" }, .{ "be", "be" } }) |c| {
+        try testing.expectEqualStrings(c[1], of(locale.parse(c[0]).?).?.id);
+    }
 }
