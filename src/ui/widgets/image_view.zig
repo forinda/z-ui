@@ -121,12 +121,15 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         if (target != id or e != .scroll) continue;
         const notches = if (e.scroll.steps_y != 0) e.scroll.steps_y else e.scroll.y / 40;
         const to = std.math.clamp(z * std.math.pow(f32, step, -notches), fit, most);
-        const p = f.pointer orelse @TypeOf(f.pointer.?){ .x = mid_x, .y = mid_y };
+        // In the space it's laid out in (review of #997: a transform).
+        const p = if (f.pointer) |raw| f.layoutPoint(raw) orelse continue else @TypeOf(f.pointer.?){ .x = mid_x, .y = mid_y };
         zoomAt(st, z, to, p.x, p.y, mid_x, mid_y);
         z = to;
     };
-    if (i.pressed) st.grab = .{ i.pressed_at.x, i.pressed_at.y, st.cx, st.cy };
-    if (i.active) if (f.pointer) |p| {
+    if (i.pressed) if (f.layoutPoint(i.pressed_at)) |p| {
+        st.grab = .{ p.x, p.y, st.cx, st.cy };
+    };
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         st.cx = st.grab[2] - (p.x - st.grab[0]) / z;
         st.cy = st.grab[3] - (p.y - st.grab[1]) / z;
     };
@@ -274,6 +277,27 @@ test "#240: the wheel zooms about the pointer: the image point under it stays th
     f = try t.frame(300, 200, 1);
     try testing.expect((try shown(&f, photo)).fitted);
     try f.end();
+}
+
+test "review of #997: a view moved by a transform zooms about the image point drawn under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var r: Result = undefined;
+    var img: Rect = undefined;
+    for (0..2) |k| {
+        // Image point (100, 50) is drawn at (150, 75).
+        if (k == 1) wheel(&t.ui, 150, 75, -2);
+        var f = try t.frame(400, 300, 1);
+        try f.pushTransform(.translation(100, 50));
+        r = try shown(&f, photo);
+        try f.popTransform();
+        try f.end();
+        img = imageRect(&f).bounds;
+    }
+    try testing.expect(r.zoom > 0.5);
+    try testing.expectApproxEqAbs(50, img.x + 100 * r.zoom, 0.01);
+    try testing.expectApproxEqAbs(25, img.y + 50 * r.zoom, 0.01);
 }
 
 test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, fit, show 100 % and pan" {

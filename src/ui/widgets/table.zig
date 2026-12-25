@@ -40,6 +40,7 @@ const Rect = @import("../render/DrawList.zig").Rect;
 const measure = @import("../text/measure.zig");
 const list = @import("list.zig");
 const label = @import("label.zig");
+const Event = @import("../platform/event.zig").Event;
 
 /// How wide a column is.
 pub const Width = union(enum) {
@@ -225,17 +226,18 @@ pub fn beginTable(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     for (columns, 0..) |col, k| {
         const i = f.interaction(edgeId(id, k, 0));
         const grab = try f.state(Grab, edgeId(id, k, 2));
-        if (i.pressed) {
-            grab.* = .{ .x = i.pressed_at.x, .w = places[k].w, .held = true };
+        // In the space the table is laid out in (review of #997).
+        if (i.pressed) if (f.layoutPoint(i.pressed_at)) |q| {
+            grab.* = .{ .x = q.x, .w = places[k].w, .held = true };
             // The growing columns before it keep their widths: else they
             // would give up what it takes, and its edge wouldn't move.
             for (columns[0..k], places[0..k], dragged[0..k]) |c, p, d| if (c.width == .grow and d.* == null) {
                 d.* = p.w / f.scale;
             };
-        }
+        };
         // Let go: where the release was (motion after it doesn't count).
-        const now: ?f32 = if (f.pointer) |p| p.x else null;
-        const at: ?f32 = if (i.active) now else if (grab.held) released(f.events) orelse now else null;
+        const now: ?f32 = if (f.pointer) |p| if (f.layoutPoint(p)) |q| q.x else null else null;
+        const at: ?f32 = if (i.active) now else if (grab.held) (if (released(f.events)) |p| if (f.layoutPoint(p)) |q| q.x else null else now) else null;
         if (at) |px| {
             const w = std.math.clamp(grab.w + px - grab.x, col.min * f.scale, @max(col.min, col.max) * f.scale);
             dragged[k].* = w / f.scale;
@@ -307,9 +309,9 @@ fn edgeHot(f: *const Ui.Frame, table: Id, k: usize) bool {
     return i.hovered or i.active;
 }
 
-/// Where the left button came up in `events`, if it did (x).
-fn released(events: []const @import("../platform/event.zig").Event) ?f32 {
-    for (events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) return e.pointer_button.x;
+/// Where the left button came up in `events`, if it did.
+fn released(events: []const Event) ?Event.Point {
+    for (events) |e| if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) return .{ .x = e.pointer_button.x, .y = e.pointer_button.y };
     return null;
 }
 
@@ -392,6 +394,9 @@ const Fixture = struct {
     /// The cells built last frame: (row, column) and rect.
     cells: std.ArrayList(struct { row: usize, col: usize, rect: Rect }) = .empty,
     f: Ui.Frame = undefined,
+    /// The table built through this (review of #997), in a window this wide.
+    moved: ?@import("../render/path.zig").Transform = null,
+    win_w: f32 = 400,
 
     fn init(x: *Fixture) !void {
         try x.t.init();
@@ -402,12 +407,14 @@ const Fixture = struct {
     }
     fn frame(x: *Fixture) !void {
         x.cells.clearRetainingCapacity();
-        x.f = try x.t.frame(400, 200, 1);
+        x.f = try x.t.frame(x.win_w, 200, 1);
+        if (x.moved) |tr| try x.f.pushTransform(tr);
         var tb = try beginTable(&x.f, @src(), box, x.cols, x.count, &x.sel, &x.sort, .{ .label = "Files", .row_h = 20 });
         while (try tb.next()) |row| for (0..x.cols.len) |k| {
             try x.cells.append(testing.allocator, .{ .row = row.index, .col = k, .rect = try row.cell(k) });
         };
         x.result = try tb.end();
+        if (x.moved != null) try x.f.popTransform();
         try x.f.end();
     }
     fn node(x: *const Fixture, role: semantics.Role, title: []const u8) ?semantics.Node {
@@ -504,6 +511,28 @@ test "dragging a column's right edge resizes it, no narrower than its least; it 
     try x.frame();
     try testing.expectEqual(40, x.header("Size").w);
     try testing.expectEqual(null, x.sort);
+}
+
+test "review of #997: a table stretched by a transform resizes a column by the drag as drawn, let go where it's drawn" {
+    var x: Fixture = .{ .moved = .scaling(2, 1), .win_w = 800 };
+    try x.init();
+    defer x.deinit();
+    try x.frame();
+    const size = x.header("Size"); // as drawn: 160 wide
+    try testing.expectEqual(160, size.w);
+    const edge = size.x + size.w - 2;
+    const y = size.y + size.h / 2;
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge, .y = y } });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = edge, .y = y } });
+    try x.frame();
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 60, .y = y } });
+    try x.frame();
+    try testing.expectEqual(220, x.header("Size").w); // 30 laid out, 60 drawn
+    // The last motion and the release in one batch: where it was let go.
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = edge + 80, .y = y } });
+    x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = edge + 80, .y = y } });
+    try x.frame();
+    try testing.expectEqual(240, x.header("Size").w);
 }
 
 test "columns wider than the view scroll sideways, header and cells together" {

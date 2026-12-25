@@ -1195,6 +1195,9 @@ const Scene = struct {
     bare: ?u16 = null,
     /// Asked by the app after the layout ends.
     focus_after: ?Id = null,
+    /// The layout built through this (review of #997), in a window
+    /// twice as big.
+    moved: ?@import("../render/path.zig").Transform = null,
 
     fn init(s: *Scene) !void {
         s.* = .{};
@@ -1209,7 +1212,9 @@ const Scene = struct {
     }
 
     fn begin(s: *Scene) !LayoutView {
-        s.f = try s.t.frame(800, 600, 1);
+        const big: f32 = if (s.moved != null) 2 else 1;
+        s.f = try s.t.frame(big * 800, big * 600, 1);
+        if (s.moved) |tr| try s.f.pushTransform(tr);
         return beginDockLayout(&s.f, @src(), .{ .x = 0, .y = 0, .w = 800, .h = 600 }, &s.l, &s.panels, .{});
     }
 
@@ -1224,6 +1229,7 @@ const Scene = struct {
             _ = try button.button(&s.f, @src(), .{ .x = b.rect.x + 10, .y = b.rect.y + 10, .w = 80, .h = 24 }, id, .{ .key = std.hash.Wyhash.hash(0, id) });
         }
         try v.end();
+        if (s.moved != null) try s.f.popTransform();
         if (s.focus_after) |w| s.f.focus(w);
         s.focus_after = null;
         try s.f.end();
@@ -1315,6 +1321,30 @@ test "#231: a tab dragged over another stack's edge shows a preview there, and d
     try s.frame();
     try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (column 1 (stack 0 a.zig) 1 (stack 0 b.zig)))", try s.layoutText());
     try testing.expectEqual(null, s.preview());
+}
+
+test "review of #997: a layout stretched by a transform moves its divider and docks a dragged tab where they're drawn" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.moved = .scaling(2, 2);
+    try s.frame();
+    const w0 = s.built[0].rect.w;
+    const sep = s.node(.separator, "Resize Panes").?.bounds; // as drawn
+    const x = sep.x + sep.w / 2;
+    const y = sep.y + sep.h / 2;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    try s.frame();
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x + 100, .y = y } }); // 50 laid out
+    try s.frame();
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x + 100, .y = y } });
+    try s.frame();
+    try testing.expectEqual(w0 + 50, s.built[0].rect.w);
+    // The right stack's foot, drawn at twice its place.
+    const right = s.built[1].rect;
+    try s.dragTab("b.zig", 2 * (right.x + right.w / 2), 2 * (right.y + right.h - 60), false);
+    try testing.expect(std.mem.indexOf(u8, try s.layoutText(), "(column 1 (stack 0 a.zig) 1 (stack 0 b.zig))") != null);
 }
 
 test "#231: a tab dropped on another stack's tabs or middle joins it; near the layout's edge, a split across all of it" {

@@ -72,8 +72,11 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     // line keeps that distance from the pointer, so a press alone
     // doesn't move it.
     const offset = try f.state(f32, id);
-    if (i.pressed) offset.* = (if (row) i.pressed_at.x else i.pressed_at.y) - start - old;
-    if (i.active) if (f.pointer) |p| {
+    // In the space it's laid out in (review of #997: a transform).
+    if (i.pressed) if (f.layoutPoint(i.pressed_at)) |p| {
+        offset.* = (if (row) p.x else p.y) - start - old;
+    };
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         const to = (if (row) p.x else p.y) - start - offset.*;
         if (@round(within(to, lo, hi)) != old) {
             want = to;
@@ -198,14 +201,13 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         var want: ?f32 = null;
         var toggle = false;
         if (i.pressed) {
-            const p = if (row) i.pressed_at.x else i.pressed_at.y;
-            st.offset = p - at;
+            if (f.layoutPoint(i.pressed_at)) |q| st.offset = (if (row) q.x else q.y) - at;
             const t = pressTime(f);
             toggle = st.primed and t != 0 and t -% st.time <= common.doubleClickMs(f);
             st.primed = !toggle and t != 0;
             st.time = t;
         }
-        if (i.active) if (f.pointer) |p| {
+        if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
             const to = (if (row) p.x else p.y) - (start + before + line * @as(f32, @floatFromInt(k))) - st.offset;
             if (@round(within(to, lo, hi)) != lay.px[k]) want = to;
         };
@@ -561,6 +563,47 @@ test "dragging the divider moves it with the pointer, each pane kept to its mini
     f = try t.frame(200, 100, 1);
     p = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
     try testing.expectEqual(30, p[0].w);
+}
+
+test "review of #997: a divider under a transform follows the pointer as drawn, in split and splitN" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Stretched twice and moved 100 px: a move alone would cancel out
+    // (the drag is relative to its press), a stretch doesn't.
+    const tr = @import("../render/path.zig").Transform.scaling(2, 1).then(.translation(100, 0));
+    var fr: f32 = 0.5;
+    var got: [2]Rect = undefined;
+    for (0..3) |k| {
+        if (k == 1) {
+            // The line at 100, drawn at 300.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 302, .y = 50 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 302, .y = 50 } });
+        }
+        if (k == 2) t.ui.addEvent(.{ .pointer_motion = .{ .x = 380, .y = 50 } }); // 140 laid out
+        var f = try t.frame(600, 100, 1);
+        try f.pushTransform(tr);
+        got = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
+        try f.popTransform();
+        try f.end();
+    }
+    try testing.expectEqual(139, got[0].w); // pressed 1 px right of the line
+    var panes = [_]Pane{ .{ .size = 1 }, .{ .size = 2, .min = 40 }, .{ .size = 1, .min = 30 } };
+    var r: []Rect = &.{};
+    for (0..3) |k| {
+        if (k == 1) {
+            // The second divider at 226, drawn at 552.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 552, .y = 50 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 552, .y = 50 } });
+        }
+        if (k == 2) t.ui.addEvent(.{ .pointer_motion = .{ .x = 492, .y = 50 } }); // 196 laid out
+        var f = try t.frame(800, 100, 1);
+        try f.pushTransform(tr);
+        r = try three(&f, &panes);
+        try f.popTransform();
+        try f.end();
+        if (k == 2) try testing.expectEqual(120, r[1].w);
+    }
 }
 
 test "a focused divider moves with the arrows, to the minimums with Home and End" {
