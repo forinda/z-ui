@@ -11,7 +11,8 @@
 //! language and territory ("en_GB"), else its language ("en", CLDR's
 //! American English), else zui's English (day first, ASCII).
 //!
-//! #797: every locale of CLDR's modern coverage (417; its three variants, which a `locale.Locale` can't name, left out), a build narrowing
+//! #797: every locale of CLDR's modern coverage (420, its variants too:
+//! `ca_ES_valencia`, `be_tarask`, `el_polyton`), a build narrowing
 //! them to those it names (`-Dcldr-locales=en,de,fr-CA`: the others left
 //! out of the binary).
 //!
@@ -50,6 +51,13 @@ pub fn of(l: locale.Locale) ?*const Data {
     const lang = l.language.slice();
     const scr = l.script.slice();
     const terr = l.territory.slice();
+    // Review of #797: a variant first ("ca_ES_valencia", "be_tarask"),
+    // CLDR's ids naming no script beside one.
+    const vari = l.variant.slice();
+    if (vari.len > 0) {
+        if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, terr, vari }) catch unreachable)) |d| return d;
+        if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, vari }) catch unreachable)) |d| return d;
+    }
     if (scr.len > 0 and terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, scr, terr }) catch unreachable)) |d| return d;
     if (scr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, scr }) catch unreachable)) |d| return d;
     if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, terr }) catch unreachable)) |d| {
@@ -362,4 +370,11 @@ test "review of #797: a territory's likely script doesn't override one asked for
     try testing.expect(scriptFits("zh_Hant", ""));
     try testing.expect(scriptFits("pt_PT", "Latn"));
     try testing.expect(scriptFits("de", "Latn"));
+}
+
+test "review of #797: variants: Valencian, Taraškievica, polytonic Greek" {
+    try allHeld();
+    for ([_][2][]const u8{ .{ "ca-ES-valencia", "ca_ES_valencia" }, .{ "ca_ES.UTF-8@valencia", "ca_ES_valencia" }, .{ "be-tarask", "be_tarask" }, .{ "el-polyton", "el_polyton" }, .{ "ca-ES", "ca" }, .{ "be", "be" } }) |c| {
+        try testing.expectEqualStrings(c[1], of(locale.parse(c[0]).?).?.id);
+    }
 }

@@ -39,6 +39,9 @@ pub const Locale = struct {
     language: Tag(8) = .{},
     script: Tag(4) = .{},
     territory: Tag(4) = .{},
+    /// Review of #797: a variant (BCP 47's `valencia`, `tarask`, `1996`;
+    /// a POSIX modifier such as `@valencia`), lowercased; empty for none.
+    variant: Tag(8) = .{},
 
     /// The language's direction, by its script when one is named.
     pub fn direction(l: Locale) Direction {
@@ -51,6 +54,7 @@ pub const Locale = struct {
         try w.writeAll(l.language.slice());
         if (l.script.len > 0) try w.print("-{s}", .{l.script.slice()});
         if (l.territory.len > 0) try w.print("-{s}", .{l.territory.slice()});
+        if (l.variant.len > 0) try w.print("-{s}", .{l.variant.slice()});
     }
 };
 
@@ -107,17 +111,32 @@ pub fn parse(value: []const u8) ?Locale {
     var l: Locale = .{ .language = Tag(8).from(it.next() orelse return null, .lower) orelse return null };
     if (l.language.len < 2) return null;
     while (it.next()) |part| {
-        if (part.len == 4 and l.script.len == 0 and l.territory.len == 0 and std.ascii.isAlphabetic(part[0])) {
+        if (l.variant.len > 0) return null; // nothing after a variant
+        if (isVariant(part)) {
+            l.variant = Tag(8).from(part, .lower) orelse return null;
+        } else if (part.len == 4 and l.script.len == 0 and l.territory.len == 0 and std.ascii.isAlphabetic(part[0])) {
             l.script = Tag(4).from(part, .title) orelse return null;
         } else if ((part.len == 2 or part.len == 3) and l.territory.len == 0) {
             l.territory = Tag(4).from(part, .upper) orelse return null;
         } else return null;
     }
     // glibc's script modifiers.
+    var scripted = false;
     if (l.script.len == 0) for (script_modifiers) |m| {
-        if (std.ascii.eqlIgnoreCase(modifier, m[0])) l.script = Tag(4).from(m[1], .title).?;
+        if (std.ascii.eqlIgnoreCase(modifier, m[0])) {
+            l.script = Tag(4).from(m[1], .title).?;
+            scripted = true;
+        }
     };
+    // A modifier shaped as a variant (`@valencia`; not `@euro`) is one.
+    if (!scripted and l.variant.len == 0 and isVariant(modifier)) l.variant = Tag(8).from(modifier, .lower) orelse .{};
     return l;
+}
+
+/// BCP 47's variant subtag: 5 to 8 letters and digits, or a digit and
+/// three more.
+fn isVariant(part: []const u8) bool {
+    return (part.len >= 5 and part.len <= 8) or (part.len == 4 and std.ascii.isDigit(part[0]));
 }
 
 /// glibc's locale modifiers that name a script, and the script.
@@ -151,6 +170,14 @@ test "a POSIX locale or a BCP 47 tag gives its language, script and territory" {
         .{ "sr_RS@latin", "sr-Latn-RS" },
         .{ "uz_UZ.UTF-8@cyrillic", "uz-Cyrl-UZ" },
         .{ "es-419", "es-419" },
+        // Review of #797: a variant, BCP 47's or a POSIX modifier's.
+        .{ "ca-ES-valencia", "ca-ES-valencia" },
+        .{ "ca_ES.UTF-8@valencia", "ca-ES-valencia" },
+        .{ "be-tarask", "be-tarask" },
+        .{ "el-polyton", "el-polyton" },
+        .{ "de-1996", "de-1996" },
+        .{ "de_DE@euro", "de-DE" },
+        .{ "en-US-toolongvariant", null },
         .{ "C", null },
         .{ "C.UTF-8", null },
         .{ "POSIX", null },

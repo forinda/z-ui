@@ -9453,17 +9453,26 @@ test "x11: #929: wait paces the other windows too: one due wakes it" {
     try o.present(try o.frame(), null);
     w.next_frame_ms = Connection.now() + 60_000;
     o.next_frame_ms = Connection.now() + 30;
+    // Review: the server's startup messages answered first, so the wait
+    // below meets a quiet connection; then the other window's frame,
+    // well ahead, is what ends it.
+    for (0..64) |_| if (!try w.wait(0)) break;
+    o.next_frame_ms = Connection.now() + 30;
     const t = Connection.now();
-    // A message the server sent first may end a wait early: wait again
-    // until the other window is due. Paced by the first's 60 s alone, the
-    // first wait would outlast the bound.
-    // Review: a few messages at most come first; a wait that returned at
-    // once every time (not paced at all) would run past the count.
+    // Waits until the second window may draw: at least once, at most 16
+    // times (a late message, or the socket taking queued strips, ends one
+    // early: wait's false is no timeout then), within 5 s. A wait timing
+    // out before it is due would spend the 16 in under 30 ms; one paced
+    // by the first's 60 s alone would pass the 5 s.
     var waits: usize = 0;
-    while (!o.canDraw() and Connection.now() - t < 5_000 and waits < 16) : (waits += 1) _ = try w.wait(null);
-    try testing.expect(Connection.now() - t < 5_000);
-    try testing.expect(waits < 16);
+    while (true) {
+        _ = try w.wait(null);
+        waits += 1;
+        if (o.canDraw() or waits == 16 or Connection.now() - t >= 5_000) break;
+    }
     try testing.expect(o.canDraw());
+    try testing.expect(Connection.now() - t < 5_000);
+    try testing.expect(Connection.now() - t >= 30);
 }
 
 test "x11: #929 review: the out buffer's limit holds every window's frame: a small window's frame doesn't cut the main one's strips; a big one closed gives it back" {
