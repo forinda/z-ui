@@ -18,8 +18,10 @@
 //! or nothing: one that fails leaves `ctx` as it found it (allocate
 //! first, then change), since the history can't know what it touched.
 //!
-//! When putting back a failed step fails too, the state no longer matches
-//! any place in the history: it's cleared (`error.Inconsistent`).
+//! When putting back a failed step fails too, the state is part way into
+//! that step: the history keeps where (`cut`) and returns
+//! `error.Inconsistent`; the next `undo` or `redo` goes on from there to
+//! the step's start or end, nothing done twice. `do` waits until then.
 //!
 //! Spec: https://en.wikipedia.org/wiki/Command_pattern
 
@@ -56,6 +58,9 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
         /// Changes of the step `begin` opened, not ended yet; null with
         /// none open.
         open: ?usize = null,
+        /// A step left part way (`error.Inconsistent`): its index, and how
+        /// many of the changes held so far are applied (its first `at`).
+        cut: ?struct { step: usize, at: usize } = null,
 
         pub fn init(gpa: std.mem.Allocator, opts: Options) Self {
             return .{ .gpa = gpa, .opts = .{ .max_steps = @max(opts.max_steps, 1) } };
@@ -87,6 +92,8 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
         pub fn do(h: *Self, ctx: Ctx, change: Change) !void {
             var c = change;
             errdefer free(h.gpa, &c);
+            // The state is part way into a step: finish it first.
+            if (h.cut != null) return error.Inconsistent;
             // Room first, so nothing fails once the change is applied.
             try h.changes.ensureUnusedCapacity(h.gpa, 1);
             try h.ends.ensureUnusedCapacity(h.gpa, 1);
@@ -109,28 +116,62 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
         }
 
         pub fn canUndo(h: *const Self) bool {
-            return h.done > 0;
+            return h.cut != null or h.done > 0;
         }
 
         pub fn canRedo(h: *const Self) bool {
-            return h.done < h.ends.items.len;
+            return h.cut != null or h.done < h.ends.items.len;
+        }
+
+        /// Where step `k`'s changes start and end.
+        fn span(h: *const Self, k: usize) struct { usize, usize } {
+            return .{ if (k > 0) h.ends.items[k - 1] else 0, h.ends.items[k] };
+        }
+
+        /// Reverts a cut step's applied changes from `cut.at` down: the
+        /// step undone, or a new cut where a revert failed.
+        fn undoCut(h: *Self, ctx: Ctx) !bool {
+            const c = &h.cut.?;
+            const from, _ = h.span(c.step);
+            while (c.at > from) {
+                try h.changes.items[c.at - 1].revert(ctx);
+                c.at -= 1;
+            }
+            h.done = c.step;
+            h.cut = null;
+            return true;
+        }
+
+        /// Applies a cut step's changes from `cut.at` on: the step done, or
+        /// a new cut where an apply failed.
+        fn redoCut(h: *Self, ctx: Ctx) !bool {
+            const c = &h.cut.?;
+            _, const to = h.span(c.step);
+            while (c.at < to) {
+                try h.changes.items[c.at].apply(ctx);
+                c.at += 1;
+            }
+            h.done = c.step + 1;
+            h.cut = null;
+            return true;
         }
 
         /// Reverts the last step done, its changes last first; false with
         /// none. A `revert` failing puts back the changes of that step it
         /// had reverted (applied again, first first) and returns its error:
-        /// the step stays done. One of those failing too clears the history
-        /// and returns `error.Inconsistent`.
+        /// the step stays done. One of those failing too leaves the step cut
+        /// there (`error.Inconsistent`); an undo after goes on from the cut.
         pub fn undo(h: *Self, ctx: Ctx) !bool {
             h.open = null;
+            if (h.cut != null) return h.undoCut(ctx);
             if (!h.canUndo()) return false;
-            const from = if (h.done > 1) h.ends.items[h.done - 2] else 0;
-            const to = h.ends.items[h.done - 1];
+            const from, const to = h.span(h.done - 1);
             var i = to;
             while (i > from) : (i -= 1) {
                 h.changes.items[i - 1].revert(ctx) catch |e| {
-                    for (h.changes.items[i..to]) |*c| c.apply(ctx) catch {
-                        h.clear();
+                    for (h.changes.items[i..to], i..) |*c, k| c.apply(ctx) catch {
+                        // Applied: the step's first `k`.
+                        h.cut = .{ .step = h.done - 1, .at = k };
                         return error.Inconsistent;
                     };
                     return e;
@@ -142,18 +183,19 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
 
         /// Applies again the step last undone, first first; false with
         /// none. A failing `apply` reverts what it had applied and returns
-        /// its error: the step stays undone (`error.Inconsistent` as
-        /// `undo`'s when that fails too).
+        /// its error: the step stays undone (`error.Inconsistent` and a
+        /// cut, as `undo`'s, when that fails too).
         pub fn redo(h: *Self, ctx: Ctx) !bool {
             h.open = null;
+            if (h.cut != null) return h.redoCut(ctx);
             if (!h.canRedo()) return false;
-            const from = if (h.done > 0) h.ends.items[h.done - 1] else 0;
-            const to = h.ends.items[h.done];
+            const from, const to = h.span(h.done);
             for (h.changes.items[from..to], from..) |*c, i| {
                 c.apply(ctx) catch |e| {
                     var j = i;
                     while (j > from) : (j -= 1) h.changes.items[j - 1].revert(ctx) catch {
-                        h.clear();
+                        // Applied: the step's first `j`.
+                        h.cut = .{ .step = h.done, .at = j };
                         return error.Inconsistent;
                     };
                     return e;
@@ -208,6 +250,7 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
             h.ends.clearRetainingCapacity();
             h.done = 0;
             h.open = null;
+            h.cut = null;
         }
 
         fn dropRedo(h: *Self) void {
@@ -388,7 +431,7 @@ test "#837: a revert failing mid-step puts back what it reverted; the step stays
     try expectItems(&d, &.{});
 }
 
-test "#837 review: putting back a failed step that fails too clears the history" {
+test "#837 review: putting back a failed step that fails too keeps where it was cut; undo or redo go on from there" {
     var d: Doc = .{ .gpa = testing.allocator };
     defer d.items.deinit(testing.allocator);
     var h: H = .init(testing.allocator, .{});
@@ -397,26 +440,30 @@ test "#837 review: putting back a failed step that fails too clears the history"
     try h.do(&d, .{ .insert = .{ .at = 0, .value = 1 } });
     try h.do(&d, .{ .insert = .{ .at = 1, .value = 2 } });
     h.end();
-    // Undo reverts 2, then fails on 1; applying 2 again fails too.
+    // Undo reverts 2, then fails on 1; applying 2 again fails too: cut
+    // with 1 applied, `do` refused until it's settled.
     d.poison = 1;
     d.poison_apply = 2;
     try testing.expectError(error.Inconsistent, h.undo(&d));
-    try testing.expect(!h.canUndo() and !h.canRedo());
-    // Redo the same way: its revert of what it applied failing.
-    d.poison = 1;
-    d.poison_apply = 2;
-    d.items.clearRetainingCapacity();
-    h.begin();
-    d.poison_apply = null;
-    try h.do(&d, .{ .insert = .{ .at = 0, .value = 1 } });
-    try h.do(&d, .{ .insert = .{ .at = 1, .value = 2 } });
-    h.end();
+    try expectItems(&d, &.{1});
+    try testing.expect(h.canUndo() and h.canRedo());
+    try testing.expectError(error.Inconsistent, h.do(&d, .{ .insert = .{ .at = 0, .value = 9 } }));
+    // Undo goes on from the cut: 1 reverted once the poison is gone.
+    try testing.expectError(error.Poisoned, h.undo(&d)); // still poisoned: still cut
     d.poison = null;
-    _ = try h.undo(&d);
+    try testing.expect(try h.undo(&d));
+    try expectItems(&d, &.{});
+    try testing.expect(!h.canUndo() and h.canRedo());
+    // Redo the same way: applies 1, fails on 2, reverting 1 fails: cut
+    // with 1 applied; a redo then finishes the step, 1 not applied twice.
     d.poison_apply = 2;
     d.poison = 1;
     try testing.expectError(error.Inconsistent, h.redo(&d));
-    try testing.expect(!h.canUndo() and !h.canRedo());
+    try expectItems(&d, &.{1});
+    d.poison_apply = null;
+    try testing.expect(try h.redo(&d));
+    try expectItems(&d, &.{ 1, 2 });
+    try testing.expect(h.canUndo() and !h.canRedo());
 }
 
 test "#837: a change's deinit is called when the history lets it go" {
