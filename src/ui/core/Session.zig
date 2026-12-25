@@ -107,6 +107,8 @@ secret_id: ?u32 = null,
 owed: enum { none, store, delete } = .none,
 owed_at_s: i64 = 0,
 owed_tries: u5 = 0,
+/// A store owed in a delete's place failed: the next try deletes.
+delete_next: bool = false,
 /// A refresh's earliest next try after one that couldn't reach the
 /// server, seconds since 1970.
 retry_at_s: ?i64 = null,
@@ -207,7 +209,7 @@ pub fn update(s: *Session, f: *Ui.Frame) !void {
             },
             // Signed in again meanwhile: storing that token replaces the
             // stale copy.
-            .delete => if (s.token != null) s.store(f) else s.forget(f),
+            .delete => if (s.token != null and !s.delete_next) s.store(f) else s.forget(f),
             .none => {},
         }
     }
@@ -409,13 +411,14 @@ fn store(s: *Session, f: *Ui.Frame) void {
 /// isn't owed (nothing kept anywhere); a delete always is: an earlier run
 /// may have left a copy there.
 fn owe(s: *Session, f: *Ui.Frame, what: @TypeOf(s.owed), e: anyerror) void {
-    if (e == error.NoKeyring and what == .store) {
+    // A delete owed stays owed whatever else fails; a store that failed in
+    // its place (signed in again) gives way to the delete next time.
+    if (s.owed == .delete and what == .store) {
+        s.delete_next = true;
+    } else if (e == error.NoKeyring and what == .store) {
         if (s.owed == .store) s.owed = .none;
         return;
-    }
-    // A delete owed stays owed whatever else fails.
-    if (s.owed == .delete and what == .store) return;
-    s.owed = what;
+    } else s.owed = what;
     const wait = @min(s.opts.retry_s << @min(s.owed_tries, 7), 3600);
     s.owed_at_s = f.now().epochSeconds() + wait;
     s.owed_tries +|= 1;
@@ -428,6 +431,7 @@ fn forget(s: *Session, f: *Ui.Frame) void {
     // Owed until its own answer says it's done: a store taking its place
     // (`secret_id`) or a keyring that never answers leaves it owed.
     s.owed = .delete;
+    s.delete_next = false;
     s.owed_at_s = f.now().epochSeconds();
     s.secret_id = f.deleteSecret(s.opts.key) catch |e| {
         log.info("session: the keyring's copy can't be deleted now ({t})", .{e});
@@ -937,4 +941,27 @@ test "#836 review: a sign-out's delete stays owed until its own answer; a store 
     g.secrets = &.{.{ .id = 11, .op = .store, .result = null }};
     try s.update(&g);
     try testing.expect(!s.signOutIncomplete());
+}
+
+test "#836 review: a store failing while a delete is owed moves the backoff on and the next try deletes" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    var f = t.frame();
+    try s.adopt(&f, "{\"access_token\":\"a\"}");
+    s.signOut(&f); // no keyring here: the delete owed
+    const at = s.owed_at_s;
+    try s.adopt(&f, "{\"access_token\":\"b\"}");
+    s.secret_id = 12;
+    var g = t.frame();
+    g.secrets = &.{.{ .id = 12, .op = .store, .result = error.Locked }};
+    try s.update(&g);
+    try testing.expect(s.signOutIncomplete() and s.delete_next);
+    try testing.expect(s.owed_at_s > at);
+    t.now_s = s.owed_at_s;
+    var h = t.frame();
+    try s.update(&h); // the delete asked (NoKeyring here: owed again, later)
+    try testing.expect(!s.delete_next and s.signOutIncomplete());
 }
