@@ -80,7 +80,7 @@ pub const Options = struct {
 pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, items: []const Item, opts: Options) !void {
     const gid = f.id(src, opts.key);
     // Its style: its tokens for its buttons, its look a box behind them.
-    const sty = try common.beginStyled(f, gid, rect, opts.style, .{}, .{});
+    const sty = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .text = &.{.text}, .beneath = .surface });
     defer sty.end();
     if (!opts.style.isEmpty()) {
         var box = sty.look;

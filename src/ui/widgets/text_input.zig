@@ -262,8 +262,9 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
     // A field shows no hover of its own: only a style's hover variant.
+    // Its focused look whatever brought the focus, as its edge (#960).
     const was = f.interaction(id);
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .hover = was.hovered and !opts.disabled and opts.style.states.hover != null, .focused = was.focused and f.focusVisible(), .disabled = opts.disabled }, .{});
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .hover = was.hovered and !opts.disabled and opts.style.states.hover != null, .focused = was.focused and !opts.disabled, .disabled = opts.disabled }, .{});
     defer sty.end();
     // Its input never reaches debug clients (#943), disabled or not.
     if (opts.password) try f.sensitive.append(f.arena, id);

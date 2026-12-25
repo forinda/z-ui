@@ -353,7 +353,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         const fill = hovered and !chosen;
         // Its style in its state (#953): the chosen tab is checked, the
         // keyboard's focused.
-        const part = try common.beginPart(f, tid, r, opts.style, .{ .hover = hovered, .pressed = ti.active, .checked = chosen, .focused = chosen and i.focused and f.focusVisible() });
+        const part = try common.beginPart(f, tid, r, opts.style, .{ .hover = hovered, .pressed = ti.active and ti.hovered, .checked = chosen, .focused = chosen and i.focused and f.focusVisible() });
         defer part.end();
         const pc = f.theme.colors;
         try common.paintBox(f, r, .{}, part.look.unless(fill), if (fill) pc.control else null);

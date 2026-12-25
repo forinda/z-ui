@@ -260,8 +260,10 @@ fn contrastRule(a: std.mem.Allocator, in: Input, b: Bitmap, out: *std.ArrayList(
 fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Command, b: Bitmap, out: *std.ArrayList(Finding)) error{OutOfMemory}!void {
     var clips: std.ArrayList(Rect) = .empty;
     // #954: each group's transform composed with those around it (null
-    // none), and whether it's drawn at all (`usable`).
+    // none), and whether it's drawn at all (`usable`); review of #953:
+    // its opacity times theirs, what text inside is drawn at.
     var groups: std.ArrayList(?Transform) = .empty;
+    var alphas: std.ArrayList(f32) = .empty;
     var dead: usize = 0;
     const whole: Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(b.width), .h = @floatFromInt(b.height) };
     for (commands) |c| switch (c) {
@@ -270,9 +272,12 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
             const t: ?Transform = if (g.transform) |gt| (if (outer) |o| gt.then(o) else gt) else outer;
             if (dead > 0 or (t != null and !subtree.usable(t.?))) dead += 1;
             try groups.append(a, t);
+            const around: f32 = if (alphas.items.len > 0) alphas.items[alphas.items.len - 1] else 1;
+            try alphas.append(a, around * @as(f32, @floatFromInt(g.opacity)) / 255);
         },
         .pop_group => {
             _ = groups.pop();
+            _ = alphas.pop();
             if (dead > 0) dead -= 1;
         },
         // ponytail: a clip inside a turned group by the box holding it.
@@ -304,7 +309,11 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
                 } else false;
                 if (seen) continue;
             }
-            const ratio = glyphContrast(b, box, g.color);
+            var ink = g.color;
+            if (alphas.items.len > 0) ink.a = @intFromFloat(@round(@as(f32, @floatFromInt(ink.a)) * alphas.items[alphas.items.len - 1]));
+            // Not drawn at all (a fade's first frame): nothing to read.
+            if (ink.a == 0) continue;
+            const ratio = glyphContrast(b, box, ink);
             const large = size / in.scale >= 24 or (g.synthetic.bold and size / in.scale >= 18.66);
             const least: f32 = if (large) 3 else 4.5;
             if (ratio < least) try out.append(a, .{
@@ -679,4 +688,20 @@ test "review of #954: focus order and hidden focus read Tab stops where they're 
     try testing.expectEqual(0, count(fs, .focus_order));
     try testing.expectEqual(1, count(fs, .hidden_focus));
     for (fs.items) |x| if (x.rule == .hidden_focus) try testing.expectEqualStrings("Covered", x.node.?.label);
+}
+
+test "review of #953: text in a group drawn at an opacity is read as drawn: faded" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 200, 60, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            try f.draw(.{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 60 }, .opacity = 40 } });
+            try widgets.label(f, .{ .x = 10, .y = 10, .w = 180, .h = 30 }, "Faded text", .{});
+            try f.draw(.pop_group);
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
 }

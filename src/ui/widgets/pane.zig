@@ -382,7 +382,12 @@ pub const PanelOptions = struct {
     /// for it and what it holds; its look (#952) its own box's alone:
     /// `background`, `border`, `shadows` (a card); `backdrop` (#956)
     /// what's beneath frosted under a translucent `background` in place
-    /// of the surface (a glass panel).
+    /// of the surface (a glass panel). With an `id` and a hover
+    /// variant it's a card (#953): hovered while the pointer is over it
+    /// or what it holds, or the keyboard's focus is in it. A card takes
+    /// no click itself and isn't a Tab stop: a card that opens
+    /// something holds a button (or is one) for it, so the keyboard and
+    /// a screen reader reach it.
     style: Ui.Style = .{},
     /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
@@ -427,13 +432,14 @@ pub const PanelView = struct {
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
     // A card (#953): a style with a hover look, and an id, is hovered
     // while the pointer is over it or what it holds
-    // (`Frame.beginWithin`).
-    // ponytail: hover only; a card isn't pressed, focused within or
-    // checked (CSS's :active, :focus-within).
+    // (`Frame.beginWithin`), or the keyboard's focus is on what it held
+    // last frame (CSS's :hover and :focus-visible within).
+    // ponytail: a card isn't pressed or checked (CSS's :active).
     const card = opts.id != .none and opts.style.states.hover != null;
     const i = if (card) try f.beginWithin(opts.id, rect) else Interaction{};
     errdefer if (card) f.endWithin();
-    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{ .hover = i.hovered }, .{ .beneath = .surface });
+    const focus_in = card and !f.inert and f.focusVisible() and if (f.input) |in| in.holdsFocus(opts.id) else false;
+    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{ .hover = i.hovered or focus_in }, .{ .beneath = .surface });
     errdefer st.end();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;

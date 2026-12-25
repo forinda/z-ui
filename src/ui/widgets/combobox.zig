@@ -235,7 +235,11 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
 
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .disabled = opts.disabled }, .{});
+    // Focused (whatever brought it, as a field's edge): its field has
+    // the focus.
+    const field_src = @src();
+    const field_focused = !opts.disabled and f.interaction(Id.of(id, field_src, 0)).focused;
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .disabled = opts.disabled, .focused = field_focused }, .{});
     defer sty.end();
     // The chips' look, checked as a widget's own (`beginStyled`); its
     // tokens aren't read, so none are pushed.
@@ -284,7 +288,6 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     // The field. Its keys come to `onKey` as it takes them, so the
     // combobox's edits (Escape, picks) and the field's go in event order.
     var field_node = f.semantics.nodes.items.len;
-    const field_src = @src();
     b.field = f.id(field_src, 0);
     b.seen = try f.arena.dupe(u8, text.items);
     try b.rank();
@@ -294,7 +297,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         .disabled = opts.disabled,
         .trailing = if (picked == null) arrow_w / s else 0,
         .frame = picked == null,
-        .style = if (picked == null) .{ .background = opts.style.background, .border = opts.style.border, .shadows = opts.style.shadows, .outline = opts.style.outline } else .{},
+        .style = if (picked == null) .{ .background = opts.style.background, .border = opts.style.border, .shadows = opts.style.shadows, .outline = opts.style.outline, .states = opts.style.states } else .{},
         .on_key = if (opts.disabled) null else .{ .ctx = &b, .call = Builder.onKey },
     });
     std.debug.assert(b.field == typed.id);

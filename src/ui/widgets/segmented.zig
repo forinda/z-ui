@@ -86,7 +86,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
-    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent });
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent, .checked_mark = true });
     defer st.end();
     try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = opts.label });
@@ -146,7 +146,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
-    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent });
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent, .checked_mark = true });
     defer st.end();
     try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .toolbar, .label = opts.label, .orientation = .horizontal });
@@ -165,7 +165,7 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
-    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, on.*), .{ .mark = .accent });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, on.*), .{ .mark = .accent, .checked_mark = true });
     defer st.end();
     return toggle(f, id, rect, text, on, opts.disabled, opts.style, st.look);
 }
@@ -239,7 +239,9 @@ fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32,
     // Beneath the accent: the hover color fading in, on the track or
     // over the control's own background.
     const under: ?Color = if (alone) c.control.mix(c.control_hover, hot) else if (hot > 0) c.control_hover.fade(hot) else null;
-    // A state's variant gave the fill (#953): it, not the theme's.
+    // A state's variant gave the fill (#953), or a transition is moving
+    // it: it, not the theme's. The accent's fill stays unless the
+    // checked variant gave one of its own.
     const own = look.by_state and look.background != null;
     if (own) {
         try common.paintBox(f, r, .all(radius), look, null);
@@ -247,9 +249,9 @@ fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32,
         // Disabled, the theme's fill: it looks disabled.
         try common.paintBox(f, r, .all(radius), look.unless(disabled), if (fill < 1) under else null);
     } else if (fill < 1) if (under) |color| try f.draw(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
-    if (fill > 0 and !own) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
+    if (fill > 0 and !look.by_checked) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
     if (i.focused) try common.focusOutline(f, slot, radius, look.outline);
-    const fg = if (disabled) c.text_muted else if (own) c.text else c.text.mix(c.on_accent, ink);
+    const fg = if (disabled) c.text_muted else if (look.by_checked) c.text else c.text.mix(c.on_accent, ink);
     try label.draw(f, r, text, .{ .@"align" = .center, .color = fg });
 }
 
