@@ -464,7 +464,7 @@ test "#959: a wrapping label's lines a line height apart (the style's multiplier
     const font = measure.lineMetricsFor(&t.faces, "one", 14);
     for ([_]f32{ 1, 1.5, 2 }) |mult| {
         t.ui.theme.line_height = mult;
-        const line_h = @ceil(mult * 14);
+        const line_h = @max(@ceil(mult * 14), @ceil(font.ascent + font.descent)); // never under the glyphs
         var f = try t.frame(200, 200, 1);
         // Tall enough for the block to sit at the top: its first baseline
         // half the leading down.

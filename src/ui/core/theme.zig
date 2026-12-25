@@ -453,80 +453,155 @@ pub const Theme = struct {
         if (found.len > 0) return error.TestUnexpectedResult;
     }
 
-    /// Where a style's text falls under its minimum (`auditStyle`).
+    /// A state a style gives a look for (#953).
+    pub const StateName = std.meta.FieldEnum(Style.States);
+
+    /// What a widget draws with a style, for `auditStyle` (#952).
+    pub const StyleUse = struct {
+        /// The roles of the text it draws on its paints: `text`,
+        /// `on_accent` on a filled primary button, `accent` on an outline
+        /// or flat one; a tab strip's chosen and other tabs both.
+        text: []const Role = &.{.text},
+        /// What lies beneath its box: a translucent paint is read over
+        /// it, its border and focus ring against it. A popup's, a
+        /// dialog's or a panel's `surface`.
+        beneath: Role = .background,
+        /// A mark it draws over its paint in this role (a tab's accent
+        /// underline, a chosen segment's accent fill), read on the paint
+        /// at 3:1 (4.5:1 at `.aaa`).
+        mark: ?Role = null,
+    };
+
+    /// Where a style's look falls under its minimum (`auditStyle`).
     pub const StyleFinding = struct {
         /// The state whose look it is (#953); null the style's own.
-        state: ?std.meta.FieldEnum(Style.States) = null,
-        /// Its text on a paint, or its focus ring on the background.
-        what: enum { text, outline } = .text,
-        /// The text's color, and the paint's color it is read on: the
-        /// least contrasting stop, over the theme's background.
+        state: ?StateName = null,
+        /// Its text or a mark on its paint, its border on what's beneath,
+        /// or its focus ring on what it is drawn over.
+        what: enum { text, outline, border, mark } = .text,
+        /// The foreground's color, and the color it is read on: a
+        /// paint's least contrasting stop over what's beneath.
         fg: Color,
         bg: Color,
         ratio: f32,
         min: f32,
 
-        /// One line: `text on a style's background is 2.01:1, under
+        /// One line: `text on a style's own background is 2.01:1, under
         /// 4.5:1 (WCAG 1.4.3; #777777 on #ffffff)`.
         pub fn format(x: StyleFinding, w: *std.Io.Writer) std.Io.Writer.Error!void {
-            if (x.what == .outline) return w.print("a style's focus ring on the background is {d:.2}:1, under {d}:1 (WCAG 1.4.11; #{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
-                x.ratio, x.min, x.fg.r, x.fg.g, x.fg.b, x.bg.r, x.bg.g, x.bg.b,
-            });
-            try w.print("text on a style's {s} background is {d:.2}:1, under {d}:1 (WCAG {s}; #{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
-                if (x.state) |st| @tagName(st) else "own", x.ratio, x.min,  if (x.min > 4.5) "1.4.6" else "1.4.3",
-                x.fg.r,                                    x.fg.g,  x.fg.b, x.bg.r,
-                x.bg.g,                                    x.bg.b,
-            });
+            const state = if (x.state) |st| @tagName(st) else "own";
+            switch (x.what) {
+                .text => try w.print("text on a style's {s} background is {d:.2}:1, under {d}:1 (WCAG {s}; ", .{ state, x.ratio, x.min, if (x.min > 4.5) "1.4.6" else "1.4.3" }),
+                .mark => try w.print("an accent mark on a style's {s} background is {d:.2}:1, under {d}:1 (WCAG 1.4.11; ", .{ state, x.ratio, x.min }),
+                .border => try w.print("a style's {s} border on what's beneath is {d:.2}:1, under {d}:1 (WCAG 1.4.11; ", .{ state, x.ratio, x.min }),
+                .outline => try w.print("a style's {s} focus ring is {d:.2}:1, under {d}:1 (WCAG 1.4.11; ", .{ state, x.ratio, x.min }),
+            }
+            try w.print("#{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{ x.fg.r, x.fg.g, x.fg.b, x.bg.r, x.bg.g, x.bg.b });
         }
     };
 
-    /// Checks the text a widget draws in role `fg` (`text`, or
-    /// `on_accent` on a primary button) against each background `s`
-    /// paints, its own and each state's (#952, #953): a gradient by its
-    /// least contrasting stop, a translucent paint over this theme's
-    /// background; 4.5:1, or 7:1 at `.aaa`. `t` is the theme the widget
-    /// is in (`s`'s colors are laid over it). Its outline's color, when
-    /// it gives one, against the background: 3:1 (4.5:1 at `.aaa`).
+    /// Checks what a widget draws with style `s` as `use` says (#952,
+    /// #953), its own look and each state's but disabled (WCAG 1.4.3
+    /// exempts what can't be used): its text on each paint, 4.5:1 (7:1
+    /// at `.aaa`); its mark on each paint, its border on what's beneath
+    /// and its focus ring, 3:1 (4.5:1 at `.aaa`). A gradient is read by
+    /// its least contrasting stop, a translucent paint over what's
+    /// beneath (`use.beneath`). A ring drawn inside the box (a negative
+    /// offset) is read on the paint, one outside it on what's beneath
+    /// (with a color of its own: the accent's is the theme's pair). `t`
+    /// is the theme the widget is in (`s`'s colors are laid over it).
     /// Writes those under into `buf`; returns the part written.
-    pub fn auditStyle(t: *const Theme, s: Style, fg: Role, buf: []StyleFinding) []StyleFinding {
+    pub fn auditStyle(t: *const Theme, s: Style, use: StyleUse, buf: []StyleFinding) []StyleFinding {
         const own = t.styled(.{ .colors = s.colors });
-        const min: f32 = if (t.level == .aaa) 7 else 4.5;
-        var n: usize = 0;
-        const Check = struct {
-            fn one(th: *const Theme, ink: Color, p: Style.Paint, m: f32, state: ?std.meta.FieldEnum(Style.States), out: []StyleFinding, len: *usize) void {
-                if (len.* == out.len) return;
-                const stops: []const path.Stop = switch (p) {
-                    .solid => |c| &.{.{ .offset = 0, .color = c }},
-                    .linear => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
-                    .radial => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
-                };
-                var worst: ?StyleFinding = null;
-                for (stops) |stop| {
-                    const bg = th.colors.background.mix(.{ .r = stop.color.r, .g = stop.color.g, .b = stop.color.b }, @as(f32, @floatFromInt(stop.color.a)) / 255);
-                    const ratio = mixedContrast(ink, bg);
-                    if (worst == null or ratio < worst.?.ratio) worst = .{ .state = state, .fg = ink, .bg = bg, .ratio = ratio, .min = m };
-                }
-                if (worst) |x| if (x.ratio < m) {
-                    out[len.*] = x;
-                    len.* += 1;
-                };
-            }
+        var a: StyleAudit = .{
+            .out = buf,
+            .beneath = t.roleColor(use.beneath),
+            .text_min = if (t.level == .aaa) 7 else 4.5,
+            .edge_min = if (t.level == .aaa) 4.5 else 3,
         };
-        if (s.background) |p| Check.one(t, own.roleColor(fg), p, min, null, buf, &n);
-        if (s.outline) |o| if (o.color) |oc| {
-            const ring_min: f32 = if (t.level == .aaa) 4.5 else 3;
-            const ratio = mixedContrast(oc, t.colors.background);
-            if (ratio < ring_min and n < buf.len) {
-                buf[n] = .{ .what = .outline, .fg = oc, .bg = t.colors.background, .ratio = ratio, .min = ring_min };
-                n += 1;
-            }
-        };
-        inline for (@typeInfo(Style.States).@"struct".field_names) |name| if (@field(s.states, name)) |v| {
+        a.look(&own, null, use, .{ .background = s.background, .border = s.border, .outline = s.outline }, .{});
+        inline for (@typeInfo(Style.States).@"struct".field_names) |name| if (comptime !std.mem.eql(u8, name, "disabled")) if (@field(s.states, name)) |v| {
             const in = own.styled(.{ .colors = v.colors });
-            if (v.background orelse s.background) |p| Check.one(t, in.roleColor(fg), p, min, @field(std.meta.FieldEnum(Style.States), name), buf, &n);
+            a.look(&in, @field(StateName, name), use, .{
+                .background = v.background orelse s.background,
+                .border = v.border orelse s.border,
+                .outline = v.outline orelse s.outline,
+            }, .{
+                // What the state changes: the rest was read with the
+                // style's own look.
+                .border = v.border != null,
+                .outline = v.outline != null or v.background != null or v.colors.accent != null,
+                .mark = v.background != null or v.colors.accent != null,
+            });
         };
-        return buf[0..n];
+        return buf[0..a.n];
     }
+
+    /// `auditStyle`'s findings as they come.
+    const StyleAudit = struct {
+        out: []StyleFinding,
+        n: usize = 0,
+        beneath: Color,
+        text_min: f32,
+        edge_min: f32,
+
+        const Parts = struct { background: ?Style.Paint, border: ?Style.Border, outline: ?Style.Outline };
+        /// Which parts a state's look reads again (its text always).
+        const Again = struct { border: bool = true, outline: bool = true, mark: bool = true };
+
+        fn look(a: *StyleAudit, th: *const Theme, state: ?StateName, use: StyleUse, p: Parts, again: Again) void {
+            if (p.background) |bg| {
+                for (use.text) |r| a.onPaint(.text, state, th.roleColor(r), bg, a.text_min);
+                if (again.mark) if (use.mark) |m| a.onPaint(.mark, state, th.roleColor(m), bg, a.edge_min);
+            }
+            if (again.border) if (p.border) |b| a.paintOn(state, b.paint);
+            if (again.outline) if (p.outline) |o| {
+                const ring = o.color orelse th.colors.accent;
+                if (o.offset < 0) {
+                    if (p.background) |bg| a.onPaint(.outline, state, ring, bg, a.edge_min);
+                } else if (o.color != null) a.add(.{ .state = state, .what = .outline, .fg = ring, .bg = a.beneath, .ratio = mixedContrast(ring, a.beneath), .min = a.edge_min });
+            };
+        }
+
+        fn stopsOf(p: Style.Paint) []const path.Stop {
+            return switch (p) {
+                .solid => &.{},
+                .linear => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+                .radial => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+            };
+        }
+
+        /// `ink` on paint `p` (over what's beneath), by its least
+        /// contrasting stop.
+        fn onPaint(a: *StyleAudit, what: @FieldType(StyleFinding, "what"), state: ?StateName, ink: Color, p: Style.Paint, m: f32) void {
+            var worst: ?StyleFinding = null;
+            const solid = [_]path.Stop{.{ .offset = 0, .color = if (p == .solid) p.solid else .hex(0) }};
+            for (if (p == .solid) &solid else stopsOf(p)) |stop| {
+                const bg = a.beneath.mix(.{ .r = stop.color.r, .g = stop.color.g, .b = stop.color.b }, @as(f32, @floatFromInt(stop.color.a)) / 255);
+                const ratio = mixedContrast(ink, bg);
+                if (worst == null or ratio < worst.?.ratio) worst = .{ .state = state, .what = what, .fg = ink, .bg = bg, .ratio = ratio, .min = m };
+            }
+            if (worst) |x| a.add(x);
+        }
+
+        /// A border's paint on what's beneath, by its least contrasting
+        /// stop.
+        fn paintOn(a: *StyleAudit, state: ?StateName, p: Style.Paint) void {
+            var worst: ?StyleFinding = null;
+            const solid = [_]path.Stop{.{ .offset = 0, .color = if (p == .solid) p.solid else .hex(0) }};
+            for (if (p == .solid) &solid else stopsOf(p)) |stop| {
+                const ratio = mixedContrast(stop.color, a.beneath);
+                if (worst == null or ratio < worst.?.ratio) worst = .{ .state = state, .what = .border, .fg = stop.color, .bg = a.beneath, .ratio = ratio, .min = a.edge_min };
+            }
+            if (worst) |x| a.add(x);
+        }
+
+        fn add(a: *StyleAudit, x: StyleFinding) void {
+            if (x.ratio >= x.min or a.n == a.out.len) return;
+            a.out[a.n] = x;
+            a.n += 1;
+        }
+    };
 
     /// `comptime Theme.assertReadable(my_theme)`: a compile error naming
     /// the first pair under its minimum, with its ratio.
@@ -957,10 +1032,10 @@ pub const Warned = struct {
     /// Audits a widget's own look (`Theme.auditStyle`, #952) and warns
     /// of each finding not warned of before, by its state and colors.
     /// Returns how many it warned of.
-    pub fn checkStyle(w: *Warned, t: *const Theme, s: Style, fg: Theme.Role) usize {
-        var buf: [2 + @typeInfo(Style.States).@"struct".field_names.len]Theme.StyleFinding = undefined;
+    pub fn checkStyle(w: *Warned, t: *const Theme, s: Style, use: Theme.StyleUse) usize {
+        var buf: [64]Theme.StyleFinding = undefined;
         var n: usize = 0;
-        for (t.auditStyle(s, fg, &buf)) |x| {
+        for (t.auditStyle(s, use, &buf)) |x| {
             var h = std.hash.Wyhash.init(1);
             h.update(if (x.state) |st| @tagName(st) else "own");
             h.update(@tagName(x.what));
@@ -1458,46 +1533,111 @@ test "#952: auditStyle reads a gradient by its least contrasting stop, each stat
     const t = Theme.light;
     const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0xffffff) }, .{ .offset = 1, .color = .hex(0x303030) }, .{ .offset = 0.5, .color = .hex(0xeeeeee) } };
     var buf: [8]Theme.StyleFinding = undefined;
-    const found = t.auditStyle(.{ .background = .{ .linear = .{ .stops = &stops } } }, .text, &buf);
+    const found = t.auditStyle(.{ .background = .{ .linear = .{ .stops = &stops } } }, .{}, &buf);
     try testing.expectEqual(1, found.len);
     try testing.expectEqual(null, found[0].state);
     try testing.expectEqual(Color.hex(0x303030), found[0].bg);
     try testing.expect(found[0].ratio < 2 and found[0].min == 4.5);
     // A readable paint: nothing; at .aaa, 7:1 asked.
-    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .solid = .hex(0xffffff) } }, .text, &buf).len);
+    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .solid = .hex(0xffffff) } }, .{}, &buf).len);
     const mid: Style = .{ .background = .{ .solid = .hex(0x8a8a8a) } };
     // #8a8a8a under high contrast's black text is about 6:1: past 4.5,
     // short of the 7 asked there.
     try testing.expectEqual(0x00, t.highContrast().colors.text.r);
-    const hc = t.highContrast().auditStyle(mid, .text, &buf);
+    const hc = t.highContrast().auditStyle(mid, .{}, &buf);
     try testing.expectEqual(1, hc.len);
     try testing.expectEqual(7, hc[0].min);
     try testing.expect(hc[0].ratio > 4.5);
     // A state's background, or a state's colors over the style's.
     const st: Style = .{ .background = .{ .solid = .hex(0xffffff) }, .states = .{ .hover = .{ .background = .{ .solid = .hex(0x202020) } }, .pressed = .{ .colors = .{ .text = .hex(0xf0f0f0) } } } };
-    const sf = t.auditStyle(st, .text, &buf);
+    const sf = t.auditStyle(st, .{}, &buf);
     try testing.expectEqual(2, sf.len);
     try testing.expectEqual(.hover, sf[0].state.?);
     try testing.expectEqual(.pressed, sf[1].state.?);
     // A translucent paint is read over the theme's background: half
     // black over white is mid gray.
-    const half = t.auditStyle(.{ .background = .{ .solid = .hexa(0x00000080) } }, .text, &buf);
+    const half = t.auditStyle(.{ .background = .{ .solid = .hexa(0x00000080) } }, .{}, &buf);
     try testing.expectEqual(1, half.len);
     try testing.expect(half[0].bg.r > 0x60 and half[0].bg.r < 0xd0);
     // Stops past `max_stops` aren't drawn, so aren't read.
     var many: [Style.max_stops + 1]path.Stop = @splat(.{ .offset = 0, .color = .hex(0xffffff) });
     many[Style.max_stops].color = .hex(0x000000);
-    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .radial = .{ .stops = &many } } }, .text, &buf).len);
+    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .radial = .{ .stops = &many } } }, .{}, &buf).len);
     // An outline's own color against the background, 3:1.
-    const ring = t.auditStyle(.{ .outline = .{ .color = .hex(0xdddddd) } }, .text, &buf);
+    const ring = t.auditStyle(.{ .outline = .{ .color = .hex(0xdddddd) } }, .{}, &buf);
     try testing.expectEqual(1, ring.len);
     try testing.expect(ring[0].what == .outline and ring[0].min == 3);
-    try testing.expectEqual(0, t.auditStyle(.{ .outline = .{ .color = .hex(0x1e66f5) } }, .text, &buf).len);
+    try testing.expectEqual(0, t.auditStyle(.{ .outline = .{ .color = .hex(0x1e66f5) } }, .{}, &buf).len);
     // Warned once a finding, not every frame; a full buffer stops.
     var w: Warned = .{};
-    try testing.expectEqual(2, w.checkStyle(&t, st, .text));
-    try testing.expectEqual(0, w.checkStyle(&t, st, .text));
-    try testing.expectEqual(1, t.auditStyle(st, .text, buf[0..1]).len);
+    try testing.expectEqual(2, w.checkStyle(&t, st, .{}));
+    try testing.expectEqual(0, w.checkStyle(&t, st, .{}));
+    try testing.expectEqual(1, t.auditStyle(st, .{}, buf[0..1]).len);
+}
+
+test "#952 review: auditStyle reads every text role, a border on what's beneath, a mark on the paint, over the color beneath, and skips the disabled state" {
+    const t = Theme.light;
+    var buf: [16]Theme.StyleFinding = undefined;
+    // Text black, muted white, on black: the muted passes, the text
+    // fails; both roles read, the text's found.
+    const dark_bg: Style = .{ .background = .{ .solid = .hex(0x000000) }, .colors = .{ .text_muted = .hex(0xffffff) } };
+    try testing.expectEqual(0, t.auditStyle(dark_bg, .{ .text = &.{.text_muted} }, &buf).len);
+    const both = t.auditStyle(dark_bg, .{ .text = &.{ .text, .text_muted } }, &buf);
+    try testing.expectEqual(1, both.len);
+    try testing.expectEqual(t.colors.text, both[0].fg);
+    // A border by its least contrasting stop on what's beneath, 3:1;
+    // 4.5:1 at .aaa.
+    const pale: Style = .{ .border = .{ .paint = .{ .linear = .{ .stops = &.{ .{ .offset = 0, .color = .hex(0x000000) }, .{ .offset = 1, .color = .hex(0xdddddd) } } } } } };
+    const b = t.auditStyle(pale, .{}, &buf);
+    try testing.expectEqual(1, b.len);
+    try testing.expect(b[0].what == .border and b[0].min == 3);
+    try testing.expectEqual(Color.hex(0xdddddd), b[0].fg);
+    try testing.expectEqual(t.colors.background, b[0].bg);
+    const mid: Style = .{ .border = .{ .paint = .{ .solid = .hex(0x8a8a8a) } } }; // ~3.5:1 on white
+    try testing.expectEqual(0, t.auditStyle(mid, .{}, &buf).len);
+    try testing.expectEqual(4.5, t.highContrast().auditStyle(mid, .{}, &buf)[0].min);
+    // A mark (the accent) on a paint near it: found, 3:1.
+    const blue: Style = .{ .background = .{ .solid = t.colors.accent.mix(.hex(0xffffff), 0.2) }, .colors = .{ .text = .hex(0x000000) } };
+    try testing.expectEqual(0, t.auditStyle(blue, .{}, &buf).len);
+    const m = t.auditStyle(blue, .{ .mark = .accent }, &buf);
+    try testing.expectEqual(1, m.len);
+    try testing.expect(m[0].what == .mark and m[0].min == 3);
+    // A translucent paint over what's beneath: half black over a black
+    // surface is black, under white text; over white it would be gray.
+    const half: Style = .{ .background = .{ .solid = .hexa(0x00000080) }, .colors = .{ .text = .hex(0x000000) } };
+    var dark_under = t;
+    dark_under.colors.surface = .hex(0x000000);
+    try testing.expectEqual(0, dark_under.auditStyle(half, .{}, &buf).len);
+    const on_surface = dark_under.auditStyle(half, .{ .beneath = .surface }, &buf);
+    try testing.expectEqual(1, on_surface.len);
+    try testing.expectEqual(Color.hex(0x000000), on_surface[0].bg);
+    // A border and a ring against the surface too.
+    try testing.expectEqual(1, dark_under.auditStyle(.{ .border = .{ .paint = .{ .solid = .hex(0x202020) } } }, .{ .beneath = .surface }, &buf).len);
+    // The disabled state's look isn't read (WCAG 1.4.3 exempts it).
+    const off: Style = .{ .states = .{ .disabled = .{ .background = .{ .solid = .hex(0x000000) } } } };
+    try testing.expectEqual(0, t.auditStyle(off, .{}, &buf).len);
+    const hover: Style = .{ .states = .{ .hover = .{ .background = .{ .solid = .hex(0x000000) } } } };
+    try testing.expectEqual(1, t.auditStyle(hover, .{}, &buf).len);
+}
+
+test "#952 review: a focus ring inside the box is read on the style's paint; outside it, on what's beneath" {
+    const t = Theme.light;
+    var buf: [8]Theme.StyleFinding = undefined;
+    // A white ring: on the white beneath it fails; inside a black paint
+    // it reads.
+    const inside: Style = .{ .background = .{ .solid = .hex(0x000000) }, .colors = .{ .text = .hex(0xffffff) }, .outline = .{ .offset = -3, .color = .hex(0xffffff) } };
+    try testing.expectEqual(0, t.auditStyle(inside, .{}, &buf).len);
+    var out = inside;
+    out.outline.?.offset = 2;
+    const o = t.auditStyle(out, .{}, &buf);
+    try testing.expectEqual(1, o.len);
+    try testing.expect(o[0].what == .outline);
+    // The accent's ring inside a paint near the accent: found.
+    const near: Style = .{ .background = .{ .solid = t.colors.accent }, .colors = .{ .text = t.colors.on_accent }, .outline = .{ .offset = -2 } };
+    const n = t.auditStyle(near, .{}, &buf);
+    try testing.expectEqual(1, n.len);
+    try testing.expect(n[0].what == .outline);
+    try testing.expectEqual(t.colors.accent, n[0].fg);
 }
 
 test "a style overrides only the colors it names" {

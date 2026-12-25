@@ -257,7 +257,7 @@ pub const List = struct {
 /// of this frame: the rows `next` gives already show their effect.
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
     // The style holds for the rows built until `end`, which pops it.
-    const sty = try common.beginStyled(f, .none, rect_in, opts.style, .{}, .text);
+    const sty = try common.beginStyled(f, .none, rect_in, opts.style, .{}, .{ .text = &.{ .text, .text_muted } });
     errdefer sty.end();
     const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     // The rows' part: below the header, if any.

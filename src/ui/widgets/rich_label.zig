@@ -792,7 +792,8 @@ test "#959: at a style's line height, lines a line height apart on whole pixels,
         defer r.deinit();
         r.t.ui.theme.line_height = mult;
         try r.frame();
-        const line_h = @ceil(mult * 14);
+        const m = measure.lineMetricsFor(&r.t.faces, r.text, 14);
+        const line_h = @max(@ceil(mult * 14), @ceil(m.ascent + m.descent)); // never under the glyphs
         try testing.expectEqual(line_h, r.lineH());
         var ys: [8]f32 = undefined;
         var n: usize = 0;
@@ -801,7 +802,6 @@ test "#959: at a style's line height, lines a line height apart on whole pixels,
             n += 1;
         };
         try testing.expectEqual(3, n);
-        const m = measure.lineMetricsFor(&r.t.faces, r.text, 14);
         try testing.expectEqual(r.rect.y + @round((line_h - m.ascent - m.descent) / 2 + m.ascent), ys[0]);
         for (1..n) |k| try testing.expectEqual(line_h, ys[k] - ys[k - 1]);
         // "manual", the link's second part, on the second line.

@@ -419,12 +419,16 @@ pub const PanelView = struct {
 /// in the semantic tree (a screen reader reads them as its) and draw
 /// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
-    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{}, .text);
+    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{}, .{ .beneath = .surface });
     errdefer st.end();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try common.paintBox(f, rect, .all(radius), st.look, c.surface);
+    // A translucent paint over the surface: it stays opaque, as a
+    // popup's (what `Theme.auditStyle` reads it over).
+    var box = st.look;
+    box.under = c.surface;
+    try common.paintBox(f, rect, .all(radius), box, c.surface);
     if (st.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;

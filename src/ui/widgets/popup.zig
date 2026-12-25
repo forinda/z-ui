@@ -152,7 +152,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     // is drawn on its surface around it.
     _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(reach + 1) });
     // Its style, until `end` (the layer's: popped before it).
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text);
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .{ .beneath = .surface });
     errdefer sty.end();
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;

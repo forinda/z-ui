@@ -131,15 +131,26 @@ pub fn focusOutline(f: *Ui.Frame, rect: Rect, radius: f32, outline: ?Style.Outli
     try focusEdgeWith(f, rect, radius, outline);
 }
 
+/// The most a style's ring is put out from its box, logical px: past it
+/// clips around the widget would cut it away.
+pub const max_ring_offset = 8;
+
 /// `focusEdge` as a style's `outline` says (`focusOutline`): a text
-/// control's focused edge, whatever brought the focus.
+/// control's focused edge, whatever brought the focus. The offset is
+/// held between `max_ring_offset` out and a pixel short of the box's
+/// middle in (a box with no room inside: `focusEdge`'s ring); in high
+/// contrast at least 2 px wide and never inside (WCAG 2.4.13's ring).
 pub fn focusEdgeWith(f: *Ui.Frame, rect: Rect, radius: f32, outline: ?Style.Outline) error{OutOfMemory}!void {
     const o = outline orelse return focusEdge(f, rect, radius);
+    const s = f.scale;
     const wl = length(o.width);
-    const w = @max(1, @round((if (wl < 1) 2 else wl) * f.scale));
-    const off = @round(offsetOf(o.offset) * f.scale);
+    const wanted = if (wl < 1) 2 else wl;
+    const w = @max(1, @round((if (f.high_contrast) @max(wanted, 2) else wanted) * s));
+    const deepest = @min(rect.w, rect.h) / s / 2 - 1;
+    const lo: f32 = if (f.high_contrast) 0 else -deepest;
+    const off = @round(std.math.clamp(offsetOf(o.offset), @min(lo, max_ring_offset), max_ring_offset) * s);
     const inner = grow(rect, off);
-    if (!(inner.w > 0 and inner.h > 0)) return;
+    if (!(inner.w > 0 and inner.h > 0)) return focusEdge(f, rect, radius);
     // In high contrast `Look.of` left its color out: the accent.
     try f.draw(.{ .border = .{ .bounds = grow(inner, w), .color = o.color orelse f.theme.colors.accent, .width = w, .radius = .all(@max(0, radius + off) + w) } });
 }
@@ -188,15 +199,15 @@ pub const Styled = struct {
 
 /// Starts a widget's style (#952): its tokens laid over the theme
 /// (`Frame.pushStyle`) until `Styled.end`, and its look resolved for
-/// `rect` as `i` finds it. In debug builds the text it draws in role
-/// `fg` is checked against its paints (`Theme.auditStyle`), warned of
+/// `rect` as `i` finds it. In debug builds what it draws (`use`) is
+/// checked against its paints (`Theme.auditStyle`), warned of
 /// once each. `id`, `rect` and `i` are for its states (#953).
-pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, i: Interaction, fg: Theme.Role) error{OutOfMemory}!Styled {
+pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, i: Interaction, use: Theme.StyleUse) error{OutOfMemory}!Styled {
     _ = id;
     _ = rect;
     _ = i;
     if (builtin.mode == .debug and !f.high_contrast and !style.isEmpty()) if (f.contrast_warned) |w| {
-        _ = w.checkStyle(f.theme, style, fg);
+        _ = w.checkStyle(f.theme, style, use);
     };
     try f.pushStyle(style);
     return .{ .f = f, .look = .of(f, style) };
@@ -863,6 +874,12 @@ const t952 = struct {
         return button_mod.button(f, @src(), at, "OK", .{ .style = style });
     }
 
+    /// Whether `f` draws a gradient paint.
+    fn gradient(f: *const Ui.Frame) bool {
+        for (f.list.commands.items) |c| if (c == .path and c.path.paint != .solid) return true;
+        return false;
+    }
+
     fn painted(t: *t_ui.TestUi, look: Look, fill: ?Color) !Ui.Frame {
         var f = try t.frame(200, 100, 1);
         try paintBox(&f, box, .all(4), look, fill);
@@ -1221,6 +1238,129 @@ test "#952: out of memory anywhere in a styled button's frames comes back as an 
     }.run, .{});
 }
 
+test "#952 review: a style's ring offset is held between 8 px out and a pixel short of the box's middle in; in high contrast at least 2 px wide and never inside" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.focus_visible = .always;
+    // 100 x 20: inside at most 9 px, so a 2 px box is left to ring.
+    var f = try t.frame(200, 100, 1);
+    try focusOutline(&f, T.box, 0, .{ .offset = -100 });
+    try tst.expectEqual(grow(grow(T.box, -9), 2), T.t_ui.first(&f, .border).?.bounds);
+    f = try t.frame(200, 100, 1);
+    try focusOutline(&f, T.box, 0, .{ .offset = 100 });
+    try tst.expectEqual(grow(T.box, 8 + 2), T.t_ui.first(&f, .border).?.bounds);
+    // At 2x the same in logical px.
+    f = try t.frame(400, 200, 2);
+    try focusOutline(&f, T.box, 0, .{ .offset = -100 });
+    try tst.expectEqual(grow(grow(T.box, -8), 4), T.t_ui.first(&f, .border).?.bounds);
+    // A box too small to ring inside: outside it.
+    f = try t.frame(200, 100, 1);
+    try focusOutline(&f, .{ .x = 10, .y = 10, .w = 1, .h = 1 }, 0, .{ .offset = -4 });
+    const tiny = T.t_ui.first(&f, .border).?;
+    try tst.expect(tiny.bounds.w > 1 + 2 * tiny.width);
+    // High contrast: a 1 px ring drawn 2 wide, an inward one at the box.
+    t.ui.high_contrast = true;
+    f = try t.frame(200, 100, 1);
+    try focusOutline(&f, T.box, 0, .{ .width = 1, .offset = -4 });
+    const hc = T.t_ui.first(&f, .border).?;
+    try tst.expectEqual(2, hc.width);
+    try tst.expectEqual(grow(T.box, 2), hc.bounds);
+}
+
+test "#952 review: an outline or flat primary button's label is the accent, a filled one's on_accent" {
+    const b = @import("button.zig");
+    try tst.expectEqual(.accent, b.fgRole(.primary, .outline));
+    try tst.expectEqual(.accent, b.fgRole(.primary, .flat));
+    try tst.expectEqual(.on_accent, b.fgRole(.primary, .filled));
+    try tst.expectEqual(.text, b.fgRole(.normal, .outline));
+}
+
+test "#952 review: styled widgets are checked for all they draw: tabs' both texts and underline, rows' muted text, a segment's fill, a popup's paint over the surface, chips, a flat primary's accent" {
+    if (builtin.mode != .debug) return error.SkipZigTest; // checked only in Debug builds
+    tst.log_level = .err; // its warnings are expected
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const white: Style = .{ .background = .{ .solid = .hex(0xffffff) } };
+    var f = try t.frame(400, 300, 1);
+    const w = f.contrast_warned.?;
+    var n = w.len;
+    // The dark theme's text, muted text and accent all fail on white.
+    var tab: usize = 0;
+    _ = try @import("tabs.zig").tabs(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, &.{ "One", "Two" }, &tab, .{ .style = white });
+    try tst.expectEqual(3, w.len - n);
+    n = w.len;
+    var row: usize = 0;
+    var l = try @import("list.zig").beginList(&f, @src(), .{ .x = 0, .y = 40, .w = 200, .h = 60 }, 2, &row, .{ .label = "Rows", .row_h = 30, .style = .{ .background = .{ .solid = .hex(0xfefefe) } } });
+    while (try l.next()) |_| {}
+    _ = try l.end();
+    try tst.expectEqual(2, w.len - n);
+    n = w.len;
+    var span: usize = 0;
+    _ = try @import("segmented.zig").segmented(&f, @src(), .{ .x = 0, .y = 110, .w = 200, .h = 30 }, &.{ "A", "B" }, &span, .{ .label = "Span", .style = .{ .background = .{ .solid = .hex(0xfdfdfd) } } });
+    try tst.expectEqual(2, w.len - n); // text and the chosen fill
+    n = w.len;
+    _ = try T.button_mod.button(&f, @src(), .{ .x = 0, .y = 150, .w = 80, .h = 30 }, "Go", .{ .kind = .primary, .variant = .flat, .style = .{ .background = .{ .solid = f.theme.colors.accent } } });
+    try tst.expectEqual(1, w.len - n); // the accent label on the accent
+    n = w.len;
+    var picked: std.ArrayList(std.ArrayList(u8)) = .empty;
+    defer {
+        for (picked.items) |*x| x.deinit(tst.allocator);
+        picked.deinit(tst.allocator);
+    }
+    var one: std.ArrayList(u8) = .empty;
+    try one.appendSlice(tst.allocator, "Red");
+    try picked.append(tst.allocator, one);
+    var query: std.ArrayList(u8) = .empty;
+    defer query.deinit(tst.allocator);
+    _ = try @import("combobox.zig").multiSelect(&f, @src(), .{ .x = 0, .y = 190, .w = 200, .h = 30 }, tst.allocator, &picked, &query, &.{ "Red", "Blue" }, .{ .label = "Colors", .chip_style = .{ .background = .{ .solid = .hex(0xfcfcfc) } } });
+    try tst.expectEqual(1, w.len - n); // the chip's text
+    try f.end();
+    // A popup's translucent paint over the surface: black under, it
+    // reads; over a white background it wouldn't.
+    t.ui.theme.colors.surface = .hex(0x000000);
+    t.ui.theme.colors.background = .hex(0xffffff);
+    var g = try t.frame(400, 300, 1);
+    const v = g.contrast_warned.?;
+    n = v.len;
+    var open = true;
+    const p = (try @import("popup.zig").beginPopup(&g, @src(), &open, .{ .x = 10, .y = 10, .w = 40, .h = 20 }, 120, 60, .{ .style = .{ .background = .{ .solid = .hexa(0x00000080) } } })).?;
+    try p.end();
+    try tst.expectEqual(0, v.len - n);
+    try g.end();
+}
+
+test "#952 review: a disabled text field, combobox and chip show the theme's disabled fill, not their paint" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const grad: Style = .{ .background = .{ .linear = .{ .stops = &T.stops } } };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(tst.allocator);
+    var f = try t.frame(300, 100, 1);
+    _ = try @import("text_input.zig").textInput(&f, @src(), .{ .x = 10, .y = 10, .w = 120, .h = 30 }, tst.allocator, &text, .{ .label = "Name", .disabled = true, .style = grad });
+    try tst.expect(!T.gradient(&f));
+    try tst.expectEqual(f.theme.colors.surface, T.t_ui.first(&f, .rect).?.color);
+    f = try t.frame(300, 100, 1);
+    _ = try @import("combobox.zig").combobox(&f, @src(), .{ .x = 10, .y = 10, .w = 120, .h = 30 }, tst.allocator, &text, &.{"Red"}, .{ .label = "Color", .disabled = true, .style = grad });
+    try tst.expect(!T.gradient(&f));
+    var picked: std.ArrayList(std.ArrayList(u8)) = .empty;
+    defer {
+        for (picked.items) |*x| x.deinit(tst.allocator);
+        picked.deinit(tst.allocator);
+    }
+    var one: std.ArrayList(u8) = .empty;
+    try one.appendSlice(tst.allocator, "Red");
+    try picked.append(tst.allocator, one);
+    f = try t.frame(300, 100, 1);
+    _ = try @import("combobox.zig").multiSelect(&f, @src(), .{ .x = 10, .y = 10, .w = 200, .h = 30 }, tst.allocator, &picked, &text, &.{ "Red", "Blue" }, .{ .label = "Colors", .disabled = true, .style = grad, .chip_style = grad });
+    try tst.expect(!T.gradient(&f));
+}
+
 /// Each widget that takes a style's look, styled: gradients, per-side
 /// borders, shadows, an outline on the focused button.
 fn styledScene(f: *Ui.Frame, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) !void {
@@ -1228,7 +1368,7 @@ fn styledScene(f: *Ui.Frame, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) !
     const soft = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x454a62) else .hex(0xffffff) }, .{ .offset = 1, .color = if (dark) .hex(0x262a3a) else .hex(0xdfe3ec) } };
     const glow = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x3d4766) else .hex(0xf4f7ff) }, .{ .offset = 1, .color = if (dark) .hex(0x1e2233) else .hex(0xd3dcf0) } };
     const quiet = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x313244) else .hex(0xffffff) }, .{ .offset = 1, .color = if (dark) .hex(0x1e1e2e) else .hex(0xeceff4) } };
-    const edge: Color = if (dark) .hex(0x7f849c) else .hex(0x8c8fa1);
+    const edge: Color = if (dark) .hex(0x7f849c) else .hex(0x6c6f85);
     const lift = [_]Style.Shadow{ .{ .y = 3, .blur = 8, .color = .hexa(0x00000050) }, .{ .y = 1, .blur = 2, .color = .hexa(0x00000030) } };
     const card: Style = .{ .background = .{ .linear = .{ .angle = 135, .stops = &glow } }, .shadows = &lift, .border = .{ .width = 1, .paint = .{ .solid = edge } } };
     const button = @import("button.zig");
@@ -1249,9 +1389,39 @@ fn styledScene(f: *Ui.Frame, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) !
     const p = try @import("pane.zig").beginPanel(f, .{ .x = 16, .y = 152, .w = 216, .h = 60 }, .{ .title = "Card", .style = card });
     p.end();
     var row: usize = 0;
-    var l = try @import("list.zig").beginList(f, @src(), .{ .x = 248, .y = 152, .w = 156, .h = 60 }, 2, &row, .{ .label = "Rows", .row_h = 30, .style = .{ .border = .{ .sides = .{ 0, 0, 1, 0 }, .paint = .{ .solid = edge } }, .background = .{ .linear = .{ .angle = 90, .stops = &soft } } } });
+    var l = try @import("list.zig").beginList(f, @src(), .{ .x = 248, .y = 152, .w = 156, .h = 60 }, 2, &row, .{ .label = "Rows", .row_h = 30, .style = .{ .border = .{ .sides = .{ 0, 0, 1, 0 }, .paint = .{ .solid = edge } }, .background = .{ .linear = .{ .angle = 90, .stops = &quiet } } } });
     while (try l.next()) |r| try @import("label.zig").label(f, r.rect, if (r.index == 0) "First" else "Second", .{});
     _ = try l.end();
+    // A split button, both parts styled; a multi-select's chips.
+    _ = try @import("menu_button.zig").splitButton(f, @src(), .{ .x = 16, .y = 228, .w = 140, .h = 30 }, "Save", &.{.{ .label = "Save As" }}, .{ .style = .{ .background = .{ .linear = .{ .stops = &soft } }, .shadows = &lift } });
+    var one: std.ArrayList(u8) = .empty;
+    try one.appendSlice(f.arena, "Red");
+    var two: std.ArrayList(u8) = .empty;
+    try two.appendSlice(f.arena, "Blue");
+    var picked: std.ArrayList(std.ArrayList(u8)) = .empty;
+    try picked.appendSlice(f.arena, &.{ one, two });
+    var query: std.ArrayList(u8) = .empty;
+    _ = try @import("combobox.zig").multiSelect(f, @src(), .{ .x = 172, .y = 228, .w = 232, .h = 30 }, f.arena, &picked, &query, &.{ "Red", "Blue", "Green" }, .{ .label = "Colors", .chip_style = .{ .background = .{ .linear = .{ .angle = 90, .stops = &glow } }, .border = .{ .width = 1, .paint = .{ .solid = edge } } } });
+}
+
+/// A styled dialog over a styled popup's opener: their paints over the
+/// surface, their own shadows and borders.
+fn styledOverlays(f: *Ui.Frame, open: *bool, shown: *bool) !void {
+    const dark = f.theme.scheme == .dark;
+    const glow = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x3d4766) else .hex(0xf4f7ff) }, .{ .offset = 1, .color = if (dark) .hex(0x1e2233) else .hex(0xd3dcf0) } };
+    const edge: Color = if (dark) .hex(0x7f849c) else .hex(0x6c6f85);
+    const lift = [_]Style.Shadow{ .{ .y = 6, .blur = 16, .color = .hexa(0x00000060) }, .{ .y = 1, .blur = 3, .color = .hexa(0x00000040) } };
+    if (try @import("dialog.zig").beginDialog(f, @src(), open, 240, 120, .{ .title = "Rename", .style = .{ .background = .{ .linear = .{ .angle = 160, .stops = &glow } }, .border = .{ .width = 1, .paint = .{ .solid = edge } }, .shadows = &lift } })) |d| {
+        try @import("label.zig").label(f, .{ .x = d.rect.x, .y = d.rect.y, .w = d.rect.w, .h = 24 }, "A new name for it", .{});
+        const at: Rect = .{ .x = d.rect.x, .y = d.rect.y + 30, .w = 96, .h = 28 };
+        _ = try @import("button.zig").button(f, @src(), at, "Options", .{});
+        // A translucent paint: over the popup's surface, still opaque.
+        if (try @import("popup.zig").beginPopup(f, @src(), shown, at, 150, 56, .{ .style = .{ .background = .{ .solid = if (dark) .hexa(0x89b4fa30) else .hexa(0x1e66f520) }, .border = .{ .width = 1, .paint = .{ .solid = edge } } } })) |p| {
+            try @import("label.zig").label(f, .{ .x = p.rect.x + 8, .y = p.rect.y + 8, .w = p.rect.w - 16, .h = 24 }, "Popup", .{});
+            try p.end();
+        }
+        try d.end();
+    }
 }
 
 test "golden: #952 paint slots on each widget that takes them, dark, light and high contrast (paints dropped); audited" {
@@ -1270,8 +1440,46 @@ test "golden: #952 paint slots on each widget that takes them, dark, light and h
         t.ui.input.focused = .none; // each shows the first button's outline
         for (0..2) |frame| {
             if (frame == 1) T.t_ui.key(&t.ui, .tab);
-            var f = try t.frame(420, 228, 1);
+            var f = try t.frame(420, 272, 1);
             try styledScene(&f, tst.allocator, &text);
+            if (frame == 0) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer tst.allocator.free(b.pixels);
+            try @import("../render/golden.zig").expectMatches(b, name);
+            const audit = @import("../core/audit.zig");
+            var found = try audit.audit(tst.allocator, audit.Input.fromFrame(&f, b));
+            defer found.deinit();
+            // ponytail: a multi-select's chips' remove buttons are 14 px
+            // and its field squeezed beside two chips at a control's
+            // height: its own sizes, not a style's (WCAG 2.5.8's spacing
+            // exception, which the audit doesn't take, would pass them).
+            try found.expectAccessible(.{ .exempt = &.{
+                .{ .rule = .target_size, .label = "Remove Red" },
+                .{ .rule = .target_size, .label = "Remove Blue" },
+                .{ .rule = .target_size, .label = "Colors" },
+            } });
+        }
+    }
+}
+
+test "golden: #952 paint slots on a dialog and a popup in it, dark, light and high contrast (paints dropped); audited" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const names = .{ "paint_slots_dialog_dark", "paint_slots_dialog_light", "paint_slots_dialog_high_contrast_dark", "paint_slots_dialog_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        var open = true;
+        var shown = true;
+        for (0..2) |frame| {
+            var f = try t.frame(420, 240, 1);
+            try styledOverlays(&f, &open, &shown);
             if (frame == 0) {
                 try f.end();
                 continue;

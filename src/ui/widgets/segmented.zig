@@ -86,7 +86,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
-    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .text);
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent });
     defer st.end();
     try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = opts.label });
@@ -142,7 +142,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
-    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .text);
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .{ .mark = .accent });
     defer st.end();
     try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .toolbar, .label = opts.label, .orientation = .horizontal });
@@ -161,7 +161,7 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
-    const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .text);
+    const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .{ .mark = .accent });
     defer st.end();
     return toggle(f, id, rect, text, on, opts.disabled, true, st.look);
 }

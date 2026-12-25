@@ -74,7 +74,7 @@ pub const Options = struct {
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, i, fgRole(opts.kind, opts.variant));
+    const st = try common.beginStyled(f, id, rect, opts.style, i, .{ .text = fgRoles(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
@@ -87,7 +87,7 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, i, fgRole(opts.kind, opts.variant));
+    const st = try common.beginStyled(f, id, rect, opts.style, i, .{ .text = fgRoles(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
@@ -110,10 +110,19 @@ fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/inpu
 }
 
 /// The color role a button's label is drawn in: on_accent on a filled
-/// primary button, else the text's (an outline or flat primary's accent
-/// is checked by the theme's own audit).
+/// primary button, the accent on an outline or flat one, else the
+/// text's.
 pub fn fgRole(kind: Kind, variant: Variant) @import("../core/theme.zig").Theme.Role {
-    return if (kind == .primary and variant == .filled) .on_accent else .text;
+    return if (kind == .primary) (if (variant == .filled) .on_accent else .accent) else .text;
+}
+
+/// `fgRole` as `Theme.StyleUse.text` takes it.
+pub fn fgRoles(kind: Kind, variant: Variant) []const @import("../core/theme.zig").Theme.Role {
+    return switch (fgRole(kind, variant)) {
+        .on_accent => &.{.on_accent},
+        .accent => &.{.accent},
+        else => &.{.text},
+    };
 }
 
 /// A button's background, edge and focus ring for `kind` and `variant`

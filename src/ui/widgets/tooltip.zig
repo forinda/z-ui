@@ -220,7 +220,10 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const room = @max(0, f.width - 2 * pad_x);
     const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
     const lines_h = if (f.faces.len == 0) 0 else lc.height(lc.ctx, inner);
-    const line = @ceil(measure.lineMetricsFor(f.faces, text, size).height);
+    // One line at the height its lines take: the style's line height
+    // when it wraps, as `label.content` measured them (#959).
+    const line_height = if (wraps) f.theme.textStyle(.caption).line_height else null;
+    const line = @ceil(measure.withLineHeight(measure.lineMetricsFor(f.faces, text, size), size, line_height).height);
     const one = lines_h <= line;
     const w = (if (one and !wraps) @ceil(measure.width(f.faces, text, size)) else inner) + 2 * pad_x;
     const h = @max(line, lines_h) + 2 * pad_y;
@@ -1398,6 +1401,33 @@ test "#626: newlines start new lines; with no maximum width a tooltip stays on o
     const g = try restOn(&t2, target, long_tip, .{ .max_width = null });
     try testing.expect(shown(&g).?.h < 2 * line);
     try testing.expect(shown(&g).?.w > 240);
+}
+
+test "#959 review: at a line height under a font's own line, two lines still draw as two lines a line height apart, inside the box" {
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .line_gap = 1500 }; // a font's line far taller than its glyphs; A..C
+    defer tf.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const gap = try Font.parse(try tf.build(false));
+    var faces = [_]measure.Face{.{ .font = &gap, .id = try t.ui.glyphs.addFont(gap) }};
+    t.ui.faces = &faces;
+    t.ui.theme.line_height = 1;
+    const f = try restOn(&t, target, "A\nB", .{});
+    const box = shown(&f).?;
+    const size = f.theme.text_sizes.caption;
+    const want = @ceil(measure.withLineHeight(measure.lineMetricsFor(&faces, "A", size), size, 1).height);
+    var ys: [4]f32 = undefined;
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph and n < ys.len) {
+        try testing.expect(c.glyph.y > box.y and c.glyph.y < box.y + box.h);
+        ys[n] = c.glyph.y;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expectEqual(want, ys[1] - ys[0]);
 }
 
 test "#626: a tall tooltip near the window's bottom shows above its widget; the pointer can move onto it and it stays" {

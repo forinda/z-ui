@@ -73,7 +73,7 @@ pub fn menuButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const id = f.id(src, opts.key);
     const name = if (text.len > 0) text else opts.label;
     {
-        const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), button.fgRole(opts.kind, opts.variant));
+        const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .{ .text = button.fgRoles(opts.kind, opts.variant) });
         defer st.end();
         const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), .{ opts.kind, opts.variant, st.look }, opts.disabled);
         const s = f.scale;
@@ -99,7 +99,7 @@ pub const SplitResult = struct {
 pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, items: []const Item, opts: Options) !SplitResult {
     const id = f.id(src, opts.key);
     const arrow_id: Id = .of(id, @src(), 0);
-    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), button.fgRole(opts.kind, opts.variant));
+    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .{ .text = button.fgRoles(opts.kind, opts.variant) });
     var styled = true;
     defer if (styled) sty.end();
     const r = f.theme.radii.md * f.scale;

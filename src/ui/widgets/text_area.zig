@@ -1701,8 +1701,13 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             };
         }
     }
-    if (shown.len == 0) {
-        try label.draw(f, .{ .x = ox, .y = oy, .w = inner.w, .h = l.line_h }, ed.opts.placeholder, .{ .color = c.text_muted });
+    if (shown.len == 0 and ed.opts.placeholder.len > 0) {
+        // On the first line's baseline, where typed text sits, at any
+        // line height (#959); past the area the clip cuts it.
+        const dir = bidi.paragraphDirection(ed.opts.placeholder);
+        const r = try f.textRun(f.faces, ed.opts.placeholder, f.theme.text_sizes.body * f.scale, dir);
+        const x = if (dir == .rtl or f.direction == .rtl) ox + inner.w - r.width else ox;
+        try text_run.draw(&f.list, f.arena, r, x, oy + l.baseline, c.text_muted);
     }
     const caret: Rect = .{ .x = @round(ox + cp.x), .y = oy + cy32 + l.caret_top, .w = edge, .h = l.caret_h };
     if (pre.len > 0) {
@@ -2047,8 +2052,8 @@ test "#959: at a style's line height (1, 1.5, 2) rows are its multiple of the si
         a.t.ui.theme.line_height = mult;
         try a.frame();
         const size = a.f.theme.text_sizes.body;
-        const line_h = @ceil(mult * size);
         const l = try a.lines();
+        const line_h = @max(@ceil(mult * size), l.glyph_h); // never under the glyphs
         try testing.expectEqual(line_h, l.line_h);
         for (l.lines, 0..) |ln, k| try testing.expectEqual(line_h * @as(f32, @floatFromInt(k)), ln.y);
         // The glyphs' box centred in the line, its baseline a whole pixel.
@@ -2096,6 +2101,35 @@ test "#959: at a style's line height (1, 1.5, 2) rows are its multiple of the si
         };
         try testing.expectEqual(3, n);
         for (tops[0..n], 0..) |y, k| try testing.expectEqual(inner.y + line_h * @as(f32, @floatFromInt(k)), y);
+    }
+}
+
+test "#959 review: a placeholder sits on the first line's baseline at line heights 1, 1.5 and 2, inside the area's clip" {
+    for ([_]?f32{ null, 1, 1.5, 2 }) |mult| {
+        var a: Area = undefined;
+        try a.init("");
+        defer a.deinit();
+        a.opts.placeholder = "Message";
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const l = try a.lines();
+        const inner = innerOf(&a.f, box);
+        var glyphs: usize = 0;
+        var clipped = false;
+        var depth: usize = 0;
+        for (a.f.list.commands.items) |c| switch (c) {
+            .push_clip => depth += 1,
+            .pop_clip => depth -= 1,
+            .glyph => |g| {
+                try testing.expectEqual(inner.y + l.baseline, g.y);
+                try testing.expectEqual(a.f.theme.colors.text_muted, g.color);
+                clipped = clipped or depth > 0;
+                glyphs += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual("Message".len, glyphs);
+        try testing.expect(clipped);
     }
 }
 
@@ -2992,7 +3026,7 @@ test "out of memory anywhere in frames with spans comes back as an error, leakin
     }.run, .{});
 }
 
-test "#959 golden: a wrapped label, a rich label with a link and a text area with a selection at line heights 1, 1.5 and 2; dark and light, audited" {
+test "#959 golden: a wrapped label, a rich label with a link and a text area with a selection at line heights 1, 1.5 and 2; dark, light and high contrast, audited" {
     const golden = @import("../render/golden.zig");
     const audit = @import("../core/audit.zig");
     const Theme = @import("../core/theme.zig").Theme;
@@ -3005,8 +3039,9 @@ test "#959 golden: a wrapped label, a rich label with a link and a text area wit
     for (&texts) |*x| try x.appendSlice(testing.allocator, "one line\ntwo lines\nthree");
     const prose = "Lines spaced by the style, half above and half below.";
     const spans = [_]rich.Span{.{ .start = 16, .end = 19, .link = "https://example.org" }};
-    inline for (.{ "line_height_dark", "line_height_light" }, 0..) |name, k| {
-        t.ui.theme = if (k == 0) Theme.dark else Theme.light;
+    inline for (.{ "line_height_dark", "line_height_light", "line_height_high_contrast_dark", "line_height_high_contrast_light" }, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
         var f = try t.frame(480, 330, 1);
         for ([_]f32{ 1, 1.5, 2 }, 0..) |mult, row| {
             try f.pushStyle(.{ .line_height = mult });

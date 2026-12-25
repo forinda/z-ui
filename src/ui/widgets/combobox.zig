@@ -58,6 +58,7 @@
 // texts, picked × options each frame: fine for hundreds.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Ui = @import("../core/Ui.zig");
 const Id = @import("../core/id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
@@ -234,8 +235,13 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
 
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text);
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .{});
     defer sty.end();
+    // The chips' look, checked as a widget's own (`beginStyled`); its
+    // tokens aren't read, so none are pushed.
+    if (builtin.mode == .debug and !f.high_contrast and !opts.chip_style.isEmpty()) if (f.contrast_warned) |w| {
+        _ = w.checkStyle(f.theme, opts.chip_style, .{});
+    };
     const chip_look: common.Look = .of(f, opts.chip_style);
     try f.pushId(id);
     defer f.popId();
@@ -256,7 +262,8 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         for (p.items, widths) |item, *w| w.* = chipWidth(f, item.items);
         const g = try chipLayout(f, rect.w, widths);
         field_rect = .{ .x = rect.x + g.field.x, .y = rect.y + g.field.y, .w = g.field.w, .h = g.field.h };
-        try common.paintBox(f, rect, .all(radius), sty.look, if (opts.disabled) c.surface else c.background);
+        // Disabled, the theme's fill: it looks disabled.
+        try common.paintBox(f, rect, .all(radius), if (opts.disabled) sty.look.bare() else sty.look, if (opts.disabled) c.surface else c.background);
         if (sty.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         // A press on the box, between the chips, is the field's.
         const box_id: Id = .of(id, @src(), 0);
@@ -602,7 +609,7 @@ fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, dis
     const pad = @round(f.theme.spacing.md * s);
     const gap = @round(f.theme.spacing.sm * s);
     const size = chipIcon(f);
-    try common.paintBox(f, rect, .all(rect.h / 2), look, c.control);
+    try common.paintBox(f, rect, .all(rect.h / 2), if (disabled) look.bare() else look, c.control);
     const x_rect: Rect = .{ .x = rect.x + rect.w - gap - size, .y = @round(rect.y + (rect.h - size) / 2), .w = size, .h = size };
     try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text_sizes.caption });
     const x_id: Id = .of(owner, @src(), k);

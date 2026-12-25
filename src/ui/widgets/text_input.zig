@@ -261,7 +261,7 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
     const id = f.id(src, opts.key);
-    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .text);
+    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .{});
     defer sty.end();
     // Its input never reaches debug clients (#943), disabled or not.
     if (opts.password) try f.sensitive.append(f.arena, id);
@@ -415,7 +415,8 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try common.paintBox(f, rect, .all(radius), look, if (opts.disabled) c.surface else c.background);
+        // Disabled, the theme's fill: it looks disabled.
+        try common.paintBox(f, rect, .all(radius), if (opts.disabled) look.bare() else look, if (opts.disabled) c.surface else c.background);
         if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
         if (i.focused) try common.focusEdgeWith(f, rect, radius, look.outline);
     }

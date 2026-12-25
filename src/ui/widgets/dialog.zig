@@ -76,7 +76,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     const ph = @min(h, area.h);
     const panel: Rect = .{ .x = @round(area.x + (area.w - pw) / 2), .y = @round(area.y + (area.h - ph) / 2), .w = pw, .h = ph };
     // Its style, until `end`.
-    const sty = try common.beginStyled(f, id, panel, opts.style, .{}, .text);
+    const sty = try common.beginStyled(f, id, panel, opts.style, .{}, .{ .beneath = .surface });
     errdefer sty.end();
     const radius = f.theme.radii.lg * s;
     var box = sty.look;

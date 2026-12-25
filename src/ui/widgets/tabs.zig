@@ -188,7 +188,7 @@ const State = struct {
 pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
     const n = labels.len;
     const id = f.id(src, opts.key);
-    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text_muted); // the weaker: tabs not chosen
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .{ .text = &.{ .text, .text_muted }, .mark = .accent }); // the chosen tab and the rest; its underline
     defer sty.end();
     const st = f.state(State, id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
