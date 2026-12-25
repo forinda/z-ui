@@ -87,6 +87,11 @@ pub const oauth = @import("oauth.zig");
 pub const sse = @import("sse.zig");
 pub const sockets = @import("sockets.zig");
 pub const websocket = @import("websocket.zig");
+/// HTTP/2's header compression (RFC 7541), without I/O.
+pub const hpack = @import("hpack.zig");
+/// HTTP/2's client connection (RFC 9113), without I/O; not used by
+/// `fetch` yet.
+pub const h2 = @import("h2.zig");
 
 /// Thread-safe: requests allocate from their tasks.
 gpa: std.mem.Allocator,
