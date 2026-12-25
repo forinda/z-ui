@@ -11,11 +11,14 @@
 //! language and territory ("en_GB"), else its language ("en", CLDR's
 //! American English), else zui's English (day first, ASCII).
 //!
-//! ponytail: a subset of locales (`ids`); relative times and ranges
-//! stay English, as do eras; zones are written "UTC+3" (CLDR says
-//! "GMT+3"); a language without a territory takes the world's first
-//! weekday, Monday (no likely subtags). Add locales by naming them to
-//! the generator.
+//! #797: every locale of CLDR's modern coverage (420), a build narrowing
+//! them to those it names (`-Dcldr-locales=en,de,fr-CA`: the others left
+//! out of the binary).
+//!
+//! ponytail: relative times and ranges stay English, as do eras; zones
+//! are written "UTC+3" (CLDR says "GMT+3"); a language without a
+//! territory takes the world's first weekday, Monday; likely subtags
+//! only where a territory changes the script (`aliases`).
 //!
 //! Spec: https://www.unicode.org/reports/tr35/ (dates, numbers, weekData).
 
@@ -25,6 +28,7 @@ const number = @import("number.zig");
 const format = @import("../time/format.zig");
 const Weekday = @import("../time/calendar.zig").Weekday;
 const tables = @import("cldr_tables.zig");
+const build_options = @import("build_options");
 
 /// One locale's data.
 pub const Data = struct {
@@ -34,24 +38,75 @@ pub const Data = struct {
     numbers: number.Symbols,
 };
 
-/// The locale's data, by language and territory, then language; null
+/// The locale's data, by language, script and territory ("zh_Hant_HK"),
+/// language and script, language and territory (or the locale its
+/// likely script gives it: "zh_TW" is "zh_Hant"), then language; null
 /// for one the tables don't hold.
 pub fn of(l: locale.Locale) ?*const Data {
-    var buf: [16]u8 = undefined;
+    var buf: [24]u8 = undefined;
     const lang = l.language.slice();
-    if (l.territory.len > 0) {
-        if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, l.territory.slice() }) catch unreachable)) |d| return d;
-    }
+    const scr = l.script.slice();
+    const terr = l.territory.slice();
+    if (scr.len > 0 and terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, scr, terr }) catch unreachable)) |d| return d;
+    if (scr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, scr }) catch unreachable)) |d| return d;
+    if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, terr }) catch unreachable)) |d| return d;
     return find(lang);
 }
 
 fn find(id: []const u8) ?*const Data {
-    const i = std.sort.binarySearch(Data, &tables.locales, id, struct {
-        fn order(key: []const u8, d: Data) std.math.Order {
-            return std.mem.order(u8, key, d.id);
+    if (search(Data, held.locales, id)) |i| return &held.locales[i];
+    if (held.aliases.len == 0) return null;
+    const a = search(Alias, held.aliases, id) orelse return null;
+    return &held.locales[search(Data, held.locales, held.aliases[a][1]).?];
+}
+
+fn search(comptime T: type, items: []const T, id: []const u8) ?usize {
+    return std.sort.binarySearch(T, items, id, struct {
+        fn order(key: []const u8, e: T) std.math.Order {
+            return std.mem.order(u8, key, if (T == Data) e.id else e[0]);
         }
-    }.order) orelse return null;
-    return &tables.locales[i];
+    }.order);
+}
+
+const Alias = struct { []const u8, []const u8 };
+
+/// The locales held: every one the tables have, or those the build
+/// names (`-Dcldr-locales=en,de-CH`, CLDR's ids with `-` or `_`), with
+/// the aliases to them (#797).
+const held = narrowed(build_options.cldr_locales);
+
+fn narrowed(comptime names: []const []const u8) struct { locales: []const Data, aliases: []const Alias } {
+    if (names.len == 0) return .{ .locales = &tables.locales, .aliases = &tables.aliases };
+    @setEvalBranchQuota(1_000_000);
+    comptime var ids: [names.len][]const u8 = undefined;
+    inline for (names, &ids) |n, *id| {
+        comptime var buf: [n.len]u8 = n[0..n.len].*;
+        std.mem.replaceScalar(u8, &buf, '-', '_');
+        const copy = buf;
+        id.* = &copy;
+        if (search(Data, &tables.locales, id.*) == null) @compileError("-Dcldr-locales: CLDR has no modern locale \"" ++ n ++ "\"");
+    }
+    std.mem.sort([]const u8, &ids, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    comptime var locs: [names.len]Data = undefined;
+    comptime var n_locs = 0;
+    for (ids, 0..) |id, k| {
+        if (k > 0 and std.mem.eql(u8, ids[k - 1], id)) continue;
+        locs[n_locs] = tables.locales[search(Data, &tables.locales, id).?];
+        n_locs += 1;
+    }
+    comptime var al: [tables.aliases.len]Alias = undefined;
+    comptime var n_al = 0;
+    for (tables.aliases) |a| for (locs[0..n_locs]) |d| if (std.mem.eql(u8, d.id, a[1])) {
+        al[n_al] = a;
+        n_al += 1;
+    };
+    const final_locs = locs[0..n_locs].*;
+    const final_al = al[0..n_al].*;
+    return .{ .locales = &final_locs, .aliases = &final_al };
 }
 
 /// The names and patterns dates are written with in `l`; zui's English
@@ -122,12 +177,29 @@ test "dates as CLDR writes them: German, American and British English, French, J
     try expectDate("9 December 2026", "xx_YY", d, .{ .date = .long });
 }
 
+test "#797: every modern locale, scripts and likely scripts: Serbian Latin, Montenegro, Welsh, Georgian, Traditional Chinese, Hong Kong, Kenya" {
+    const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
+    try testing.expect(held.locales.len >= 400);
+    try expectDate("9. decembar 2026.", "sr_Latn", d, .{ .date = .long });
+    try expectDate("9. децембар 2026.", "sr", d, .{ .date = .long });
+    try expectDate("9. децембар 2026.", "sr_RS", d, .{ .date = .long }); // Cyrillic, the language's own
+    try expectDate("srijeda, 9. decembar 2026.", "sr_ME", d, .{ .date = .full }); // likely Latin there
+    try expectDate("9 Rhagfyr 2026", "cy_GB", d, .{ .date = .long });
+    try expectDate("9 დეკემბერი, 2026", "ka", d, .{ .date = .long });
+    try expectDate("2026/12/9", "zh_TW", d, .{ .date = .short }); // Traditional, as zh_Hant
+    try expectDate("2026/12/9", "zh_Hant_TW", d, .{ .date = .short });
+    try expectDate("9/12/2026", "zh_HK", d, .{ .date = .short }); // zh_Hant_HK
+    try expectDate("09/12/2026", "sw_KE", d, .{ .date = .short });
+    try expectDate("9/12/26", "en_AU", d, .{ .date = .short });
+    try expectDate("9 ธันวาคม ค.ศ. 2026", "th", d, .{ .date = .long }); // its era
+}
+
 test "every locale's patterns format every style, field set and clock" {
     const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     const t: calendar.PlainTime = .{ .hour = 21, .minute = 5, .second = 7 };
     const dt: calendar.PlainDateTime = .{ .date = d, .time = t };
     var buf: [512]u8 = undefined;
-    for (&tables.locales) |*l| {
+    for (held.locales) |*l| {
         for ([_]format.Style{ .full, .long, .medium, .short }) |ds| for ([_]format.Style{ .full, .long, .medium, .short }) |ts| for ([_]format.Clock{ .h12, .h23 }) |clock| {
             var w: std.Io.Writer = .fixed(&buf);
             // Plain values have no zone: full and long times ask for one.

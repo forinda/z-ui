@@ -11,10 +11,14 @@
 //! Locales in CLDR's spelling (`en-GB`); the tables' ids use `_` (`en_GB`).
 //!
 //! `<dir>` holds `<locale>/ca-gregorian.json` (cldr-dates-full),
-//! `<locale>/numbers.json` (cldr-numbers-full) and `weekData.json`
-//! (cldr-core). Pattern letters zui's formatter lacks are mapped: `c`
+//! `<locale>/numbers.json` (cldr-numbers-full), `weekData.json` and
+//! `likelySubtags.json` (cldr-core). #797: every locale of CLDR's modern
+//! coverage (cldr-core's `coverageLevels.json`), scripts in their ids
+//! (`sr_Latn`, `zh_Hant_HK`); `aliases` names a language and territory
+//! whose likely script isn't the language's own by the locale held for
+//! it (`zh_TW` is `zh_Hant`). Pattern letters zui's formatter lacks are mapped: `c`
 //! (a stand-alone weekday) to `E`, `B` and `b` (day periods by time of
-//! day) to `a`. A time pattern for the other clock is made from the
+//! day) to `a`; each locale's eras (`eraAbbr`) for `G`. A time pattern for the other clock is made from the
 //! locale's `hms`/`hm` (or `Hms`/`Hm`) skeletons, the zone added for full
 //! and long.
 
@@ -64,6 +68,15 @@ pub fn main(init: std.process.Init) !void {
     try w.writeAll(
         \\};
         \\
+        \\/// A language and territory whose likely script isn't the language's
+        \\/// own, by the locale held for it ("zh_TW", "zh_Hant"), sorted.
+        \\pub const aliases = [_]struct { []const u8, []const u8 }{
+        \\
+    );
+    try aliases(arena, io, w, dir, ids.items);
+    try w.writeAll(
+        \\};
+        \\
         \\/// Territories ("001": the world) and the day their weeks start, sorted.
         \\pub const first_days = [_]struct { []const u8, Weekday }{
         \\
@@ -87,6 +100,47 @@ pub fn main(init: std.process.Init) !void {
     }
     try w.writeAll("};\n");
     try w.flush();
+}
+
+/// The aliases: from likelySubtags, each `lang-TT` (a territory, no
+/// script) whose likely script differs from the language's likely one,
+/// when the language is held and `lang_TT` isn't: `lang_Scr_TT` if held,
+/// else `lang_Scr`.
+fn aliases(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const u8, ids: []const []const u8) !void {
+    const likely = get(try readJson(arena, io, dir, "likelySubtags.json"), &.{ "supplemental", "likelySubtags" }).object;
+    var held: std.StringHashMapUnmanaged(void) = .empty;
+    for (ids) |id| try held.put(arena, id, {});
+    var out: std.ArrayList([2][]const u8) = .empty;
+    for (likely.keys(), likely.values()) |k, v| {
+        var parts = std.mem.splitScalar(u8, k, '-');
+        const lang = parts.next().?;
+        const terr = parts.next() orelse continue;
+        if (parts.next() != null or terr.len != 2 or !std.ascii.isUpper(terr[0])) continue;
+        if (!held.contains(lang) or held.contains(k)) continue;
+        const own = likely.get(lang) orelse continue;
+        var vp = std.mem.splitScalar(u8, v.string, '-');
+        _ = vp.next();
+        const scr = vp.next() orelse continue;
+        var op = std.mem.splitScalar(u8, own.string, '-');
+        _ = op.next();
+        if (std.mem.eql(u8, op.next() orelse continue, scr)) continue;
+        const full = try std.fmt.allocPrint(arena, "{s}-{s}-{s}", .{ lang, scr, terr });
+        const base = try std.fmt.allocPrint(arena, "{s}-{s}", .{ lang, scr });
+        const target = if (held.contains(full)) full else if (held.contains(base)) base else continue;
+        try out.append(arena, .{ try underscore(arena, k), try underscore(arena, target) });
+    }
+    std.mem.sort([2][]const u8, out.items, {}, struct {
+        fn lt(_: void, a: [2][]const u8, b: [2][]const u8) bool {
+            return std.mem.order(u8, a[0], b[0]) == .lt;
+        }
+    }.lt);
+    for (out.items) |a| try w.print("    .{{ \"{s}\", \"{s}\" }},\n", .{ a[0], a[1] });
+}
+
+fn underscore(arena: std.mem.Allocator, id: []const u8) ![]const u8 {
+    const out = try arena.dupe(u8, id);
+    std.mem.replaceScalar(u8, out, '-', '_');
+    return out;
 }
 
 fn readJson(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !Value {
@@ -172,6 +226,9 @@ fn locale(arena: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, dir: []const 
         }
         try w.writeAll("            },\n");
     }
+    // #797: the eras' abbreviations, for `G` (Thai's dates write it).
+    const eras = get(cal, &.{ "eras", "eraAbbr" });
+    try w.print("            .eras = .{{ \"{f}\", \"{f}\" }},\n", .{ std.zig.fmtString(get(eras, &.{"0"}).string), std.zig.fmtString(get(eras, &.{"1"}).string) });
     try w.writeAll("        },\n");
 
     // Numbers.

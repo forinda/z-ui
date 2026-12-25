@@ -136,6 +136,9 @@ pub const Names = struct {
     /// Month names standing alone, for `L` ("декабрь 2026" where `M` says
     /// "9 декабря"): wide, short, narrow. Null: `months` and its widths.
     months_standalone: ?[3][12][]const u8 = null,
+    /// #797: the eras for `G`, before and from year 1 ("BC", "AD"; one
+    /// name for every width).
+    eras: [2][]const u8 = .{ "BC", "AD" },
 };
 
 /// English, day first (en-GB's order, no commas), plain ASCII spaces.
@@ -596,9 +599,15 @@ fn run(sink: *Sink, pattern: []const u8, v: Value, names: *const Names, adjust: 
 fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Names, adjust: Adjust) Sink.Err!void {
     var count = count_in;
     switch (letter) {
-        'y', 'u', 'M', 'L', 'd', 'E' => {
+        'y', 'u', 'M', 'L', 'd', 'E', 'G' => {
             const d = v.date orelse return error.InvalidPattern;
             switch (letter) {
+                // #797: the era (a part of the year), one name for every
+                // width.
+                'G' => {
+                    if (count > 5) return error.InvalidPattern;
+                    return sink.put(.year, names.eras[@intFromBool(d.year > 0)]);
+                },
                 'y', 'u' => {
                     if (adjust.year != 0) count = adjust.year;
                     if (count > 9) return error.InvalidPattern;
@@ -632,6 +641,8 @@ fn putField(sink: *Sink, letter: u8, count_in: usize, v: Value, names: *const Na
                         1, 2, 3 => sink.put(.weekday, names.weekdays_short[wd]),
                         4 => sink.put(.weekday, names.weekdays[wd]),
                         5 => sink.put(.weekday, names.weekdays_narrow[wd]),
+                        // CLDR's short names (#797): zui keeps the abbreviated.
+                        6 => sink.put(.weekday, names.weekdays_short[wd]),
                         else => error.InvalidPattern,
                     };
                 },
@@ -1046,11 +1057,27 @@ test "#582: each pattern letter, as TR35's table describes it" {
     for (zcases) |c| try expectPattern(c[2], c[1], try ZonedDateTime.fromLocal(dt, c[0], .compatible));
 }
 
+test "#797: G, the era: Before Christ up to year 0, Anno Domini after; a language's names (Thai)" {
+    try expectPattern("AD 2026", "G y", PlainDate{ .year = 2026, .month = 9, .day = 5 });
+    try expectPattern("BC", "GGGG", PlainDate{ .year = 0, .month = 3, .day = 15 });
+    try expectPattern("BC", "GGGGG", PlainDate{ .year = -44, .month = 3, .day = 15 });
+    var th = english;
+    th.eras = .{ "ก่อน ค.ศ.", "ค.ศ." };
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatPattern(&w, "G y", PlainDate{ .year = 2026, .month = 9, .day = 5 }, &th);
+    try testing.expectEqualStrings("ค.ศ. 2026", w.buffered());
+}
+
+test "#797: EEEEEE, CLDR's short weekday (Nynorsk's skeletons use it), as the abbreviated one" {
+    try expectPattern("Sat", "EEEEEE", PlainDate{ .year = 2026, .month = 9, .day = 5 });
+}
+
 test "#582: patterns zui doesn't take are InvalidPattern" {
     const dt: PlainDateTime = .{ .date = dec9, .time = morning };
     const z = try ZonedDateTime.fromLocal(dt, &Zone.utc, .compatible);
     var buf: [64]u8 = undefined;
-    const bad = [_][]const u8{ "G", "Q", "q", "w", "W", "D", "F", "g", "e", "c", "B", "b", "A", "n", "N", "dddd", "ddd", "MMMMMM", "EEEEEE", "hhh", "mmm", "aaaaaa", "SSSSSSSSSS", "zzzzz", "OO", "XXXX", "yyyyyyyyyy", "'unclosed", "d 'x" };
+    const bad = [_][]const u8{ "GGGGGG", "Q", "q", "w", "W", "D", "F", "g", "e", "c", "B", "b", "A", "n", "N", "dddd", "ddd", "MMMMMM", "EEEEEEE", "hhh", "mmm", "aaaaaa", "SSSSSSSSSS", "zzzzz", "OO", "XXXX", "yyyyyyyyyy", "'unclosed", "d 'x" };
     for (bad) |p| {
         var w: std.Io.Writer = .fixed(&buf);
         try testing.expectError(error.InvalidPattern, formatPattern(&w, p, z, &english));
