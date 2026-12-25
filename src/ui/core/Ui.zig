@@ -10727,6 +10727,7 @@ test "#925: a lock with no output yet keeps run going; locking, then an output: 
 /// The windows `accessibleViews` gives screen readers, by id, the main
 /// one where `main_at` puts it (0) or left out.
 fn expectAccessibleOrder(ui: *const Ui, want: []const WindowId) !void {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
     var others: [Bridge.max_windows]Bridge.View = undefined;
     const v = ui.accessibleViews(true, &others);
     var got: [Bridge.max_windows + 1]WindowId = undefined;

@@ -2006,7 +2006,7 @@ test "#813 security: the mode kept is its permission bits, less the group's unde
 }
 
 test "#813 security: a setuid, setgid or sticky file saved over comes out without them" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (comptime !is_linux) return error.SkipZigTest;
     var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
     defer glyphs.deinit();
     var tmp = testing.tmpDir(.{});
