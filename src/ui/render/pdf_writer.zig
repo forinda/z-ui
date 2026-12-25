@@ -135,14 +135,23 @@ pub const max_links = 40;
 /// `g_file_replace`: the whole document first, then a temporary file
 /// beside the file replaced, synced and renamed over it. A symlink at
 /// `path` is followed (up to `max_links`) and the file it names
-/// replaced, the link kept; one naming nothing is `FileNotFound`. The
-/// file replaced keeps its mode (the temporary file made with it, so
-/// never more open meanwhile); a new one gets the default (0666 less
-/// the umask). Its folder must be there.
+/// replaced, the link kept; one naming nothing is `FileNotFound`. On
+/// Linux a link in a sticky, world-writable folder (/tmp) is followed
+/// only when it is ours or the folder owner's (the kernel's
+/// `protected_symlinks`), else `AccessDenied`, nothing written. The file
+/// replaced keeps its permission bits (never setuid, setgid or sticky;
+/// the group's only when the new file is in its group; the temporary
+/// file made with them, so never more open meanwhile); one that isn't
+/// ours, and a new one, get the default (0666 less the umask). Its
+/// folder must be there.
 // ponytail: the folder isn't synced after the rename (as
 // `Settings.save`): a power cut right after may bring back the old file,
 // never a torn one. The owner and group aren't kept (a file of another
-// user's saved over becomes ours), nor extended attributes.
+// user's saved over becomes ours), nor extended attributes. Links are
+// checked and followed by path, not through a folder fd held open (a
+// folder swapped between the check and the rename isn't caught; a sticky
+// folder's links can't be swapped by others); off Linux the mode's bits
+// are kept without the owner checks.
 pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []const Page, glyphs: *GlyphCache, opts: Options) SaveError!void {
     var doc: std.Io.Writer.Allocating = .init(gpa);
     defer doc.deinit();
@@ -154,6 +163,7 @@ pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []
     var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
     var at = file_path;
     var mode: ?std.Io.File.Permissions = null;
+    var old: ?Owner = null; // the file replaced, on Linux
     var links: usize = 0;
     while (true) {
         const st = cwd.statFile(io, at, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -161,15 +171,29 @@ pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []
             else => |e| return e,
         };
         if (st.kind != .sym_link) {
-            mode = st.permissions;
+            if (is_linux) {
+                // Another's file isn't copied from; a new one of ours gets
+                // the default. Group bits off until the new file's group is
+                // known.
+                old = ownerOf(at);
+                const o = old orelse break;
+                if (o.uid == std.os.linux.geteuid()) mode = .fromMode(o.mode & 0o707);
+            } else if (@hasDecl(std.Io.File.Permissions, "fromMode")) {
+                mode = .fromMode(st.permissions.toMode() & 0o777);
+            } else mode = st.permissions;
             break;
         }
         if (links == max_links) return error.SymLinkLoop;
+        const dir = std.fs.path.dirname(at);
+        if (is_linux) {
+            const link = ownerOf(at) orelse return error.AccessDenied;
+            const folder = folderOwner(dir orelse ".") orelse return error.AccessDenied;
+            if (!followAllowed(folder.mode, folder.uid, link.uid, std.os.linux.geteuid())) return error.AccessDenied;
+        }
         const into = &bufs[links % 2];
         var target: [std.fs.max_path_bytes]u8 = undefined;
         const to = target[0..try cwd.readLink(io, at, &target)];
         // A relative target is from the link's folder.
-        const dir = std.fs.path.dirname(at);
         at = if (std.fs.path.isAbsolute(to) or dir == null)
             into[0..(std.fmt.bufPrint(into, "{s}", .{to}) catch return error.NameTooLong).len]
         else
@@ -178,10 +202,70 @@ pub fn save(io: std.Io, gpa: std.mem.Allocator, file_path: []const u8, pages: []
     }
     var file = try cwd.createFileAtomic(io, at, .{ .replace = true, .permissions = mode orelse .default_file });
     defer file.deinit(io);
+    if (is_linux) {
+        if (mode != null) {
+            const o = old.?;
+            // Our group's bits only when the new file is in its group.
+            const temp_gid = if (fdOwner(file.file.handle)) |t| t.gid else o.gid +% 1;
+            mode = .fromMode(keptMode(o.mode, o.uid, o.gid, std.os.linux.geteuid(), temp_gid).?);
+        }
+    }
     if (mode) |m| try file.file.setPermissions(io, m); // the umask narrowed it
     try file.file.writeStreamingAll(io, doc.written());
     try file.file.sync(io);
     try file.replace(io);
+}
+
+const is_linux = @import("builtin").os.tag == .linux;
+
+/// A file's owner, group and mode, as `statx` gives them.
+const Owner = struct { uid: u32, gid: u32, mode: u32 };
+
+/// `at`'s own (a link's, not what it names); null when it can't be read.
+fn ownerOf(at: []const u8) ?Owner {
+    return pathOwner(at, std.os.linux.AT.SYMLINK_NOFOLLOW);
+}
+
+fn pathOwner(at: []const u8, flags: u32) ?Owner {
+    const linux = std.os.linux;
+    var z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (at.len >= z.len) return null;
+    @memcpy(z[0..at.len], at);
+    z[at.len] = 0;
+    return statOwner(linux.AT.FDCWD, z[0..at.len :0], flags);
+}
+
+/// A folder's, through the links naming it: the folder itself is judged.
+fn folderOwner(at: []const u8) ?Owner {
+    return pathOwner(at, 0);
+}
+
+/// An open file's.
+fn fdOwner(fd: std.os.linux.fd_t) ?Owner {
+    return statOwner(fd, "", std.os.linux.AT.EMPTY_PATH);
+}
+
+fn statOwner(fd: std.os.linux.fd_t, at: [*:0]const u8, flags: u32) ?Owner {
+    const linux = std.os.linux;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, at, flags, .{ .UID = true, .GID = true, .MODE = true }, &st)) != .SUCCESS) return null;
+    return .{ .uid = st.uid, .gid = st.gid, .mode = st.mode };
+}
+
+/// Linux's `protected_symlinks` rule (fs.protected_symlinks = 1): a link
+/// in a sticky, world-writable folder (/tmp) is followed only when its
+/// owner is the follower or the folder's owner.
+fn followAllowed(dir_mode: u32, dir_uid: u32, link_uid: u32, euid: u32) bool {
+    if (dir_mode & 0o1002 != 0o1002) return true;
+    return link_uid == euid or link_uid == dir_uid;
+}
+
+/// The mode a file saved over hands the new one: its permission bits
+/// (never setuid, setgid or sticky), less the group's when the new file's
+/// group isn't its; null (the default) when it isn't ours.
+fn keptMode(mode: u32, file_uid: u32, file_gid: u32, euid: u32, temp_gid: u32) ?u32 {
+    if (file_uid != euid) return null;
+    return if (file_gid == temp_gid) mode & 0o777 else mode & 0o707;
 }
 
 /// A number as PDF writes it: finite, within ±10^7, to 1/10000.
@@ -1901,4 +1985,73 @@ fn sortedListing(dir: std.Io.Dir, buf: []u8) ![]const u8 {
     var w: std.Io.Writer = .fixed(buf);
     for (names[0..count]) |n| try w.print("{s} ", .{n});
     return w.buffered();
+}
+
+test "#813 security: a link in a sticky world-writable folder is followed only when ours or the folder owner's" {
+    // Not made for real: a link owned by another user needs root.
+    try testing.expect(followAllowed(0o1777, 0, 1000, 1000)); // ours in /tmp
+    try testing.expect(followAllowed(0o1777, 0, 0, 1000)); // /tmp's owner's
+    try testing.expect(!followAllowed(0o1777, 0, 1001, 1000)); // another's in /tmp
+    try testing.expect(!followAllowed(0o41777, 2000, 1001, 1000));
+    try testing.expect(followAllowed(0o1775, 0, 1001, 1000)); // not world-writable
+    try testing.expect(followAllowed(0o0777, 0, 1001, 1000)); // not sticky
+}
+
+test "#813 security: the mode kept is its permission bits, less the group's under another group; none for another's file" {
+    try testing.expectEqual(@as(?u32, 0o755), keptMode(0o104755, 1000, 1000, 1000, 1000));
+    try testing.expectEqual(@as(?u32, 0o755), keptMode(0o102755, 1000, 1000, 1000, 1000));
+    try testing.expectEqual(@as(?u32, 0o777), keptMode(0o101777, 1000, 1000, 1000, 1000));
+    try testing.expectEqual(@as(?u32, 0o604), keptMode(0o100664, 1000, 100, 1000, 1000));
+    try testing.expectEqual(@as(?u32, null), keptMode(0o100644, 1001, 1000, 1000, 1000));
+}
+
+test "#813 security: a setuid, setgid or sticky file saved over comes out without them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A write clears setuid (and setgid with group execute) itself; the
+    // sticky bit and a setgid without it stay unless not copied.
+    for ([_]u32{ 0o4755, 0o2755, 0o1755, 0o2745 }) |m| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.pdf", .data = "old" });
+        try tmp.dir.setFilePermissions(testing.io, "out.pdf", .fromMode(m), .{});
+        try testing.expectEqual(m, (try tmp.dir.statFile(testing.io, "out.pdf", .{})).permissions.toMode() & 0o7777);
+        try saveIn(tmp, "out.pdf", &glyphs);
+        try testing.expectEqual(m & 0o777, (try tmp.dir.statFile(testing.io, "out.pdf", .{})).permissions.toMode() & 0o7777);
+    }
+}
+
+test "#813 security: saved over a file of another of our groups, its group's bits are dropped" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.pdf", .data = "old" });
+    try tmp.dir.setFilePermissions(testing.io, "out.pdf", .fromMode(0o660), .{});
+    // A supplementary group of ours other than the one new files get.
+    var groups: [64]linux.gid_t = undefined;
+    const n_groups = linux.getgroups(groups.len, &groups);
+    if (linux.errno(n_groups) != .SUCCESS) return error.SkipZigTest;
+    const egid = linux.getegid();
+    const other = for (groups[0..n_groups]) |g| {
+        if (g != egid) break g;
+    } else return error.SkipZigTest;
+    if (linux.errno(linux.fchownat(tmp.dir.handle, "out.pdf", std.math.maxInt(linux.uid_t), other, 0)) != .SUCCESS) return error.SkipZigTest;
+    try saveIn(tmp, "out.pdf", &glyphs);
+    try testing.expectEqual(0o600, (try tmp.dir.statFile(testing.io, "out.pdf", .{})).permissions.toMode() & 0o7777);
+}
+
+test "#813 security: a link's folder named through a symlink is judged by the folder, not the link" {
+    if (!is_linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "st", .default_dir);
+    try tmp.dir.setFilePermissions(testing.io, "st", .fromMode(0o1777), .{});
+    try tmp.dir.symLink(testing.io, "st", "sl", .{});
+    var buf: [256]u8 = undefined;
+    const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/sl", .{tmp.sub_path});
+    try testing.expectEqual(0o1002, folderOwner(at).?.mode & 0o1002);
 }
