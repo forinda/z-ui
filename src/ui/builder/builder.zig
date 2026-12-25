@@ -5242,7 +5242,12 @@ test "builder #935: out of memory in a dock or a dock layout is an error from re
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
-    for ([_]@FieldType(Docks, "mode"){ .dock, .layout, .actions }) |m| try testing.checkAllAllocationFailures(testing.allocator, struct {
+    // The test allocator grows or shrinks in place only at its bucket's
+    // tip, so a remap's success (and an allocation more or fewer)
+    // depends on what came before: refused here, every run allocates
+    // alike.
+    var fixed: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    for ([_]@FieldType(Docks, "mode"){ .dock, .layout, .actions }) |m| try testing.checkAllAllocationFailures(fixed.allocator(), struct {
         fn run(gpa: std.mem.Allocator, tu: *t_ui.TestUi, mode: @FieldType(Docks, "mode")) !void {
             var app: Docks = .{ .gpa = gpa, .mode = mode };
             defer app.deinit();

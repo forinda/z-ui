@@ -274,7 +274,12 @@ test "#725: out of memory while reading or loading leaks nothing" {
             try testing.expect(live.loaded != null or live.problem != null);
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{sc.path("main.zon")});
+    // The test allocator grows or shrinks in place only at its bucket's
+    // tip, so a remap's success (and an allocation more or fewer)
+    // depends on what came before: refused here, every run allocates
+    // alike.
+    var fixed: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(fixed.allocator(), S.run, .{sc.path("main.zon")});
 }
 
 test "#725 review: a file that loads but doesn't draw (tabs without their pages) keeps the last good screen and says why" {
