@@ -3483,6 +3483,14 @@ pub fn openWindow(ui: *Ui, opts: WindowOptions) error{ OutOfMemory, TooManyWindo
     return ui.windows.openWindow(opts);
 }
 
+/// Asks to lock the session (#808) on `run`'s next turn, before `run`
+/// or from outside a frame: `Frame.lockSession`'s. With a window of no
+/// surface of its own (#925, `connect`) the lock's surfaces are all the
+/// app shows.
+pub fn lockSession(ui: *Ui) void {
+    ui.windows.lock_ask = true;
+}
+
 /// The platform window of `id`, a window `run` opened, as type `W` (the
 /// type of the window `run` was given): to inject into it in tests, or
 /// call what zui doesn't (`setAppId`). Null for the main window (the
@@ -3615,6 +3623,14 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// returns when the last closes. Windows still open when `run` returns
 /// stay for the next `run` (on the same type of window) or `deinit`,
 /// which closes them.
+///
+/// No main window (#925): a platform window with no surface of its own
+/// (Wayland's `connect`, `connectFromEnv`; headless `connect`) is a
+/// main window closed from the start: the layer surfaces
+/// (`openWindow(.{ .layer })`) or the session lock (`lockSession`)
+/// asked before `run` are all it builds, the first open hearing what is
+/// no window's; it returns once none is open nor asked for and no lock
+/// is asked or held, after its first turn when nothing was asked.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
     // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
@@ -3625,7 +3641,17 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
-    if (@hasDecl(W, "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
+    // A window with no surface of its own (#925: `connect`, an app of
+    // layer or lock surfaces alone): no main window, ever; `run` goes on
+    // while one of those is open or asked for.
+    if (@hasField(W, "retired") and window.retired and !ui.windows.main_gone) {
+        ui.windows.main_gone = true;
+        ui.ranks.dropWindow(@backingInt(WindowId.main));
+        if (ui.windows.queued.items.len == 0 and ui.windows.lock_ask == null) {
+            log.info("no main window and no surface asked for (Ui.openWindow with a layer, Ui.lockSession): nothing to run", .{});
+        }
+    }
+    if (@hasDecl(W, "setDecorations") and !ui.windows.main_gone) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
     main.window_frame = windowFrameOf(window);
     // The accessibility bridge left calls or replies for the next turn.
     var a11y_busy = false;
@@ -3856,9 +3882,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
-        // The main window closed, then the last other: nothing left,
-        // unless one it asked for is still to open.
-        if (ui.windows.main_gone and ui.windows.open.items.len == 0 and ui.windows.queued.items.len == 0) return;
+        // The main window closed (or never was, #925), then the last
+        // other: nothing left, unless one is still to open or a lock is
+        // asked or held (its surfaces to come).
+        if (ui.windows.main_gone and ui.windows.open.items.len == 0 and ui.windows.queued.items.len == 0 and
+            ui.windows.lock_ask == null and ui.windows.lock_state == .none) return;
         // Screen readers hear what the other windows' frames changed,
         // and which opened or closed, with every window's state in place.
         if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -10331,6 +10359,174 @@ test "#808: the compositor's locked coming in a turn of its own: the app's frame
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, LockApp.build);
     try testing.expectEqual(.locked, app.state);
+}
+
+/// An app of layer or lock surfaces alone (#925): what each window's
+/// frames heard, by its place among `ids`.
+const Surfaces = struct {
+    ids: [4]WindowId = undefined,
+    len: usize = 0,
+    main: u32 = 0,
+    frames: [4]u32 = @splat(0),
+    posts: [4]u32 = @splat(0),
+    keys: [4]u32 = @splat(0),
+    clicks: [4]u32 = @splat(0),
+    main_open: ?bool = null,
+    state: platform_frame.LockState = .none,
+    unlock: bool = false,
+
+    fn build(app: *Surfaces, f: *Frame) !void {
+        if (f.window_id == .main) {
+            app.main += 1;
+            return;
+        }
+        const k = for (app.ids[0..app.len], 0..) |x, i| {
+            if (x == f.window_id) break i;
+        } else blk: {
+            app.ids[app.len] = f.window_id;
+            app.len += 1;
+            break :blk app.len - 1;
+        };
+        app.frames[k] += 1;
+        app.posts[k] += @intCast(f.posts.len);
+        app.main_open = f.windowOpen(.main);
+        for (f.events) |e| if (e == .key) {
+            app.keys[k] += 1;
+        };
+        const i = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .click = true });
+        if (i.clicked) app.clicks[k] += 1;
+        if (f.isLockSurface()) {
+            app.state = f.lockState();
+            if (app.unlock) f.unlockSession();
+        }
+    }
+
+    fn at(app: *const Surfaces, id: WindowId) usize {
+        for (app.ids[0..app.len], 0..) |x, i| if (x == id) return i;
+        unreachable;
+    }
+};
+
+test "#925: layer surfaces asked before run with no main window: the main one never built; they hear what's no window's; run returns as the last ends" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    const b = try ui.openWindow(.{ .layer = .{ .width = 4, .height = 4 } });
+    try ui.post(.{ .kind = 1, .value = 1 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, app.main);
+    try testing.expectEqual(0, w.presented);
+    try testing.expectEqual(false, app.main_open.?);
+    try testing.expect(app.frames[app.at(a)] > 0 and app.frames[app.at(b)] > 0);
+    try testing.expectEqual(1, app.posts[app.at(a)]); // the first open hears it
+    try testing.expectEqual(0, app.posts[app.at(b)]);
+    // A key and a click in one turn, on the first.
+    const pa = ui.platformWindow(Headless, a).?;
+    pa.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    clickAt(pa, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.keys[app.at(a)]);
+    try testing.expectEqual(1, app.clicks[app.at(a)]);
+    try testing.expectEqual(0, app.main);
+    // The first ended: the second hears; then it ends, and run returns.
+    pa.endLayer();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!ui.windows.isOpen(a));
+    try ui.post(.{ .kind = 1, .value = 2 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.posts[app.at(b)]);
+    ui.platformWindow(Headless, b).?.endLayer();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!ui.windows.isOpen(b));
+    try testing.expect(!w.ended); // returned for that, not the time
+    try testing.expectEqual(0, app.main);
+}
+
+test "#925: nothing asked before run with no main window: run returns after its first turn" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!w.ended);
+    try testing.expectEqual(0, app.main);
+    // A layer that can't be made: the same.
+    w.layer_shell = false;
+    _ = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!w.ended);
+    try testing.expectEqual(0, app.main + app.len);
+}
+
+test "#925: Ui.lockSession before run with no main window: a lock surface an output; unlocked, run returns; refused, at once" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 2;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(2, app.len);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(0, app.main);
+    app.unlock = true;
+    clickAt(ui.platformWindow(Headless, app.ids[0]).?, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, ui.windows.open.items.len);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try testing.expect(!w.ended);
+
+    // Refused: nothing open, run returns at once.
+    var r: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer r.close();
+    r.lock_refuse = true;
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var app2: Surfaces = .{};
+    ui2.lockSession();
+    r.advance(1000);
+    try ui2.run(std.testing.io, &r, &app2, Surfaces.build);
+    try testing.expect(!r.ended);
+    try testing.expectEqual(0, app2.len + app2.main);
+}
+
+test "#925: a lock with no output yet keeps run going; locking, then an output: its surface built" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 0;
+    w.lock_later = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(w.ended); // waited the time out
+    try testing.expectEqual(.locking, ui.windows.lock_state);
+    w.lock_outputs = 1;
+    w.answerLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.len);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(0, app.main);
 }
 
 test "#686: a window opened with a parent is its dialog, modal when asked" {

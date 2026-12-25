@@ -662,12 +662,17 @@ pub const Diagnostics = struct {
 ///   (`wl_compositor`, `wl_shm`, `xdg_wm_base`), named in
 ///   `diag.missing_global` and logged;
 /// - else as `open`.
-pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied })!Window {
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) EnvError!Window {
+    return fromEnv(gpa, env, title, diag);
+}
+
+/// `openFromEnv`, or with no `title` `connectFromEnv`.
+fn fromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: ?[]const u8, diag: ?*Diagnostics) EnvError!Window {
     var buf: [108]u8 = undefined;
     const display = env.get("WAYLAND_DISPLAY");
     const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), display);
     const conn = Connection.connect(path) catch |e| return if (e == error.ConnectionRefused and display == null) error.NoDisplay else e;
-    var w = try open(gpa, conn, title, diag);
+    var w = try openWith(gpa, conn, title, diag);
     errdefer w.close();
     try w.setCursorEnv(.{
         .theme = env.get("XCURSOR_THEME"),
@@ -680,6 +685,26 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
     w.zone_env = .init(gpa);
     for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
+}
+
+/// What `openFromEnv` and `connectFromEnv` fail with.
+pub const EnvError = Error || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied };
+
+/// `openFromEnv` with no toplevel (#925): connected to the compositor
+/// the environment names as `connect` is, for an app of layer surfaces
+/// or a session lock alone. Fails as `openFromEnv`.
+pub fn connectFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, diag: ?*Diagnostics) EnvError!Window {
+    return fromEnv(gpa, env, null, diag);
+}
+
+/// `open` with no toplevel, ever (#925): the connection, the globals
+/// and the seat, the first window retired from the start (`retired`:
+/// no surface of its own, nothing routed to it). Layer surfaces
+/// (`openLayer`) and lock surfaces (`lock`, `openLockSurface`) are made
+/// on it; `Ui.run` builds no main window for it. `xdg_wm_base` is
+/// still needed (`MissingGlobal`), as for popups.
+pub fn connect(gpa: std.mem.Allocator, conn: Connection, diag: ?*Diagnostics) Error!Window {
+    return openWith(gpa, conn, null, diag);
 }
 
 /// The environment the local zone is read from (`Ui.run`, when the app
@@ -708,6 +733,11 @@ pub fn takeWallTimer(self: *Window) wall_timer.Wake {
 /// `MissingGlobal` when the compositor lacks `wl_compositor`, `wl_shm`
 /// or `xdg_wm_base`, named in `diag.missing_global` if `diag` is given.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?*Diagnostics) Error!Window {
+    return openWith(gpa, conn, title, diag);
+}
+
+/// `open`, or with no `title` `connect`.
+fn openWith(gpa: std.mem.Allocator, conn: Connection, title: ?[]const u8, diag: ?*Diagnostics) Error!Window {
     var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa, .clipboard), .primary = .init(gpa, .primary) };
     errdefer w.link().close();
     errdefer w.keys.deinit();
@@ -792,7 +822,14 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
     }
 
-    try w.createToplevel(title, globals.decoration_manager);
+    const t = title orelse {
+        // No toplevel (#925): retired from the start; the decoration
+        // manager bound for toplevels `openWindow` makes later.
+        if (globals.decoration_manager) |g| w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
+        w.retired = true;
+        return w;
+    };
+    try w.createToplevel(t, globals.decoration_manager);
     while (!w.configured) try w.dispatchWith(&globals);
     return w;
 }
@@ -1526,7 +1563,8 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 /// (`Ui.singleInstance`). The compositor decides; without
 /// xdg-activation nothing is sent.
 pub fn activate(w: *Window, token: []const u8) Error!void {
-    if (w.activation == 0) return;
+    // No surface (retired, or `connect`'s, #925): none to name.
+    if (w.activation == 0 or w.surface == 0) return;
     try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
@@ -7355,6 +7393,72 @@ test "#808: withdrawn, then asked again before the answer: the lock is kept" {
     try testing.expectEqual(1, countLogged(&f, f.lock_manager_id, 1));
     w.close();
     f.join();
+}
+
+test "#925: connect: no toplevel, ever; a layer surface on the connection takes the keyboard and closes" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .layer_size = .{ 1280, 0 } };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try testing.expect(w.retired);
+    try testing.expectEqual(0, w.surface);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(w.canLayer());
+    const o = try w.openLayer(.{ .anchor = .{ .top = true, .left = true, .right = true }, .height = 30, .keyboard = .exclusive });
+    try settle(&w);
+    try testing.expectEqual(1280, o.width);
+    try testing.expectEqual(30, o.height);
+    // One wl_surface, the layer's; no xdg_surface nor toplevel asked.
+    try testing.expectEqual(1, countLogged(&f, f.compositor, 0));
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2));
+    try testing.expectEqual(0, f.toplevel);
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, w.keyboard, o.surface);
+    try settle(&w);
+    try testing.expect(o.activated);
+    try testing.expectEqual(null, w.nextEvent()); // nothing the first's
+    while (o.nextEvent()) |_| {}
+    try f.server.request(o.layer_surface, 1, .{}); // closed
+    try settle(&w);
+    try testing.expect(o.gone);
+    try testing.expect(o.nextEvent().? == .close);
+    o.close();
+    w.close();
+    f.join();
+}
+
+test "#925: connect: a lock and its surfaces with no toplevel; xdg_wm_base still needed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true, .output2 = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try w.lock();
+    try settle(&w);
+    try testing.expectEqual(.locked, w.lockState());
+    const a = (try w.openLockSurface()).?;
+    const b = (try w.openLockSurface()).?;
+    try settle(&w);
+    try testing.expect(a.canDraw() and b.canDraw());
+    try testing.expectEqual(1920, a.width);
+    try testing.expectEqual(2, countLogged(&f, f.compositor, 0));
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2));
+    try w.unlock();
+    a.close();
+    b.close();
+    try settle(&w);
+    try testing.expect(f.find(0, f.lock_id, 2) != null); // unlocked
+    w.close();
+    f.join();
+
+    testing.log_level = .err; // its warning is expected
+    var g: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
+    try g.init();
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.MissingGlobal, Window.connect(testing.allocator, g.client, &diag));
+    g.join();
+    try testing.expectEqualStrings("xdg_wm_base", diag.missing_global orelse return error.TestNoName);
 }
 
 /// How many requests to (object, opcode) the fake has seen.

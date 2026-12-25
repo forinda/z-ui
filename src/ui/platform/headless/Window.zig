@@ -264,6 +264,16 @@ pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!W
     return w;
 }
 
+/// A first window with no window of its own (#925), as a Wayland
+/// window's `connect`: retired from the start, for layer and lock
+/// surfaces alone; `width` × `height` pixels at `scale` the size a layer
+/// side of 0 and lock surfaces take.
+pub fn connect(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!Window {
+    var w = try open(gpa, width, height, scale);
+    w.retire();
+    return w;
+}
+
 /// Opens another window of the same app, `width` × `height` logical
 /// pixels at this one's scale, titled `title`, with its first resize
 /// queued; on the first window's clock. Close it with `close`, which

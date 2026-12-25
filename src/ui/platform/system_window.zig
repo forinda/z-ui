@@ -19,7 +19,9 @@
 //! them with the backend's `openWindow` (another window on the same
 //! connection), makes dialogs with its `setDialog` and, when the main
 //! window closes first, keeps the connection for the others with its
-//! `retire`; `Ui.platformWindow` gives one as a `Ref`.
+//! `retire`; `Ui.platformWindow` gives one as a `Ref`. An app of layer
+//! or lock surfaces alone (#925) connects with `connectFromEnv`:
+//! Wayland only.
 //!
 //! Linux only: elsewhere `zui.Window` is another type (root.zig).
 
@@ -60,6 +62,18 @@ pub const Window = union(enum) {
     /// display at all (`NoDisplay`): then X11's. `diag` as Wayland's.
     pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) OpenError!Window {
         return openIn(gpa, env, title, diag, @import("x11/Connection.zig").socket_dir);
+    }
+
+    /// A connection with no main window (#925: an app of layer
+    /// surfaces or a session lock alone, `Wayland.connectFromEnv`):
+    /// Wayland's only, as X11 has neither; no fallback to `$DISPLAY`.
+    /// `ZUI_BACKEND=x11` is `Unsupported` (logged at info).
+    pub fn connectFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, diag: ?*Diagnostics) OpenError!Window {
+        if (forced(env) == .x11) {
+            log.info("ZUI_BACKEND=x11: X11 has no layer or lock surfaces", .{});
+            return error.Unsupported;
+        }
+        return .{ .wayland = try Wayland.connectFromEnv(gpa, env, diag) };
     }
 
     /// `openFromEnv` with the X server's sockets in `x11_dir` (tests).
@@ -273,6 +287,17 @@ test "x11: no compositor in $XDG_RUNTIME_DIR: the X server at $DISPLAY, with the
     try testing.expectEqual(.x11, w.backend());
     try f.waitSetup();
     try testing.expectEqualStrings("fedcba9876543210", f.cookie());
+}
+
+test "#925: connectFromEnv is Wayland's alone: forced to X11 Unsupported, no fallback to $DISPLAY" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("DISPLAY", ":98765");
+    try testing.expectError(error.NoDisplay, Window.connectFromEnv(testing.allocator, &env, null));
+    try env.put("ZUI_BACKEND", "x11");
+    try testing.expectError(error.Unsupported, Window.connectFromEnv(testing.allocator, &env, null));
+    try env.put("ZUI_BACKEND", "wayland");
+    try testing.expectError(error.NoDisplay, Window.connectFromEnv(testing.allocator, &env, null));
 }
 
 test "x11: the union forwards what apps call, and WindowState reads through it" {

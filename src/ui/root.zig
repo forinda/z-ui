@@ -365,6 +365,7 @@ pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
 
 /// One of the compositor's outputs (a monitor, `Frame.outputs`).
 pub const Output = @import("platform/frame.zig").Output;
+
 /// A layer surface's options (#807: a panel, dock or on-screen display;
 /// `WindowOptions.layer`), with its stack, keyboard and margins.
 pub const Layer = @import("platform/frame.zig").Layer;
@@ -393,6 +394,11 @@ const NoWindow = struct {
     pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8, diag: anytype) noreturn {
         _ = .{ gpa, env, title, diag };
         @compileError("zui has no window for this system yet: Linux (Wayland, X11) only until zui v1.0");
+    }
+    /// Never returns: as `openFromEnv` (#925).
+    pub fn connectFromEnv(gpa: anytype, env: anytype, diag: anytype) noreturn {
+        _ = .{ gpa, env, diag };
+        @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
     }
 };
 
