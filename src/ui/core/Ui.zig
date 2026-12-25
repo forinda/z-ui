@@ -5086,6 +5086,14 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
     // The debug server hears that the portals answered, never with what.
     if (ui.debug) |dbg| if (!ui.hold_events) notePortals(dbg, @backingInt(ui.building), opened, chosen, picked_colors, print_setups, printed, actions, secret_answers);
+    // What's in flight, before anything is taken: listing it takes
+    // nothing, so running out of memory here loses no answer.
+    const transfers = try ui.net.progress(arena);
+    const downloading = downloading: {
+        var list: std.ArrayList(Net.Progress) = .empty;
+        for (transfers) |p| if (p.download) try list.append(arena, p);
+        break :downloading list.items;
+    };
     // Requests answered too.
     // Chunks first: a stream's answer waits for its last one.
     const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
@@ -5093,12 +5101,6 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const socket_events: []const SocketEvent = if (ui.hold_events or !is_main) &.{} else try Net.sockets.take(&ui.net, arena);
     const fetched: []const Fetched = if (ui.hold_events or !is_main) &.{} else try ui.net.take(arena);
     const downloaded: []const Downloaded = if (ui.hold_events or !is_main) &.{} else try ui.net.takeDownloads(arena);
-    const transfers = try ui.net.progress(arena);
-    const downloading = downloading: {
-        var list: std.ArrayList(Net.Progress) = .empty;
-        for (transfers) |p| if (p.download) try list.append(arena, p);
-        break :downloading list.items;
-    };
     const signed_in: []const SignedIn = if (ui.hold_events or !is_main) &.{} else try ui.sign_in.take(arena);
     const signing_in = try ui.sign_in.pending(arena);
     // The app's timers, fds and posts go with the events too.
@@ -12274,6 +12276,49 @@ test "#913: a fetch from a frame: later frames see its progress beside a downloa
     try testing.expect(app.download_listed);
     try testing.expectEqual(1, app.heard); // once, though its frame is built again
     try testing.expectEqualStrings("0123456789", app.body[0..app.body_len]);
+}
+
+test "#913: a frame out of memory listing what's in flight loses none of the answers it would have heard" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const TestServer = @import("../net/test_server.zig");
+    var server: TestServer = try .start(testing.io);
+    defer server.stop();
+    var ui = Ui.init(testing.allocator);
+    var failing: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    defer ui.deinit(); // the arena's allocator outlives it
+    ui.net.io = testing.io;
+    var buf: [64]u8 = undefined;
+    _ = try ui.net.fetch(.{ .url = server.url(&buf, "/a") }, 0);
+    {
+        const c = try server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    }
+    // In flight, never answered: listed, past what the arena's first
+    // block holds, so listing them asks it for more.
+    for (0..16) |_| _ = try ui.net.fetch(.{ .url = server.url(&buf, "/b") }, 0);
+    for (0..5000) |_| {
+        if (ui.net.answered()) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        failing = .init(testing.allocator, .{ .fail_index = i });
+        ui.arena.deinit();
+        ui.arena = .init(failing.allocator());
+        if (ui.begin(8, 4, 1)) |frame| {
+            var f = frame;
+            failing.fail_index = std.math.maxInt(usize);
+            try testing.expectEqual(1, f.fetched.len);
+            try testing.expectEqual(16, f.transfers.len);
+            try f.end();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(ui.net.answered()); // still there for the next frame
+        }
+    }
 }
 
 test "#519: a device sign-in from a frame: frames see its user code, then hear its token once (headless)" {

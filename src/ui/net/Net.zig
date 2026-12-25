@@ -46,7 +46,8 @@
 //! `Content-Length` when the body isn't compressed or chunked, and the
 //! request body's bytes sent of its length; atomics the work stores and
 //! the frame reads, nothing allocated as bytes come. Frames are asked
-//! every `progress_ms` while they move (`progressed`).
+//! every `progress_ms` while they move (`progressed`); once a look saw
+//! none move, the next change wakes the loop (`Job.moved`).
 //!
 //! Headers and URLs are never logged: they carry tokens.
 //!
@@ -116,6 +117,13 @@ web_sockets: std.ArrayList(*sockets.Socket) = .empty,
 next_id: u32 = 1,
 /// When `progressed` last said so, on the frame clock.
 reported_ms: i64 = std.math.minInt(i32),
+/// `progressed` last saw something move: `poll` looks again in
+/// `progress_ms`. The frame thread's.
+moving: bool = false,
+/// `progressed` last saw nothing move (or nothing has yet): the work
+/// wakes the loop at the next change (`Job.moved`), so a quiet request
+/// asks nothing of it.
+quiet: std.atomic.Value(bool) = .init(true),
 /// Tests' look at a download about to be synced and put in place.
 test_before_commit: if (builtin.is_test) ?*const fn (*Net, u32) void else void = if (builtin.is_test) null else {},
 
@@ -497,10 +505,11 @@ const Job = struct {
     total: std.atomic.Value(u64) = .init(unknown),
     sent: std.atomic.Value(u64) = .init(0),
     send_total: std.atomic.Value(u64) = .init(unknown),
-    /// `received`, `total` and `sent` as `progressed` last saw them.
+    /// The counts as `progressed` last saw them.
     reported: u64 = 0,
     reported_total: u64 = unknown,
     reported_sent: u64 = 0,
+    reported_send_total: u64 = unknown,
     /// What came, written by the work before it sets `stop`.
     outcome: Error!void = {},
     status: u16 = 0,
@@ -555,6 +564,13 @@ const Job = struct {
 
     fn step(job: *Job) void {
         _ = job.progress.fetchAdd(1, .release);
+    }
+
+    /// After a count changed: the first change since `progressed` saw
+    /// none wakes the loop to look.
+    fn moved(job: *Job) void {
+        if (job.own) return;
+        if (job.net.quiet.swap(false, .acq_rel)) if (job.net.waker) |w| w.wake();
     }
 
     const unknown = std.math.maxInt(u64);
@@ -1080,7 +1096,8 @@ fn cancels(j: *Job) bool {
 /// (the frame clock) and ends those past one: answered `Timeout`, unless
 /// the work finished before it could be stopped (its answer kept).
 /// Returns when the next deadline is, if any: call again then. While
-/// the app's requests run, that is at most `progress_ms` away (`progressed`).
+/// the app's requests move, that is at most `progress_ms` away
+/// (`progressed`); quiet, their next change wakes the loop instead.
 pub fn poll(net: *Net, now_ms: i64) ?i64 {
     var next: ?i64 = null;
     for ([_]?i64{ net.pollSources(now_ms), net.pollJobs(now_ms), sockets.poll(net, now_ms) }) |d| {
@@ -1128,8 +1145,9 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
         net.restart(j, now_ms);
     }
     for (net.jobs.items) |j| {
-        if (!j.own) {
-            // The next look for progress: never now, or a stall spins.
+        if (!j.own and net.moving) {
+            // The next look for progress while it moves: never now, or a
+            // stall spins. Quiet, the work wakes the loop (`Job.moved`).
             const at = net.reported_ms + progress_ms;
             next = @min(next orelse std.math.maxInt(i64), if (at > now_ms) at else now_ms + progress_ms);
         }
@@ -1172,17 +1190,26 @@ pub fn progressed(net: *Net, now_ms: i64) bool {
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     if (now_ms < net.reported_ms + progress_ms) return false;
+    // Quiet first, then the counts: a change stored after this look
+    // wakes the loop (`Job.moved`), one before it is seen here.
+    net.quiet.store(true, .release);
     var moved = false;
     for ([_][]const *Job{ net.jobs.items, net.waiting.items }) |list| for (list) |j| if (!j.own) {
         const r = j.received.load(.acquire);
         const t = j.total.load(.acquire);
         const s = j.sent.load(.acquire);
-        if (r != j.reported or t != j.reported_total or s != j.reported_sent) moved = true;
+        const st = j.send_total.load(.acquire);
+        if (r != j.reported or t != j.reported_total or s != j.reported_sent or st != j.reported_send_total) moved = true;
         j.reported = r;
         j.reported_total = t;
         j.reported_sent = s;
+        j.reported_send_total = st;
     };
-    if (moved) net.reported_ms = now_ms;
+    net.moving = moved;
+    if (moved) {
+        net.reported_ms = now_ms;
+        net.quiet.store(false, .release); // `poll` looks again soon
+    }
     return moved;
 }
 
@@ -1860,6 +1887,7 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
     }
     job.total.store(total orelse Job.unknown, .release);
     job.received.store(base, .release);
+    job.moved();
     var file_buf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &file_buf);
     fw.pos = base;
@@ -1978,6 +2006,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         // Each hop's counts its own: a redirect's body isn't the answer's.
         job.resetCounts();
         if (method.requestHasBody()) job.send_total.store(if (body) |b| b.len else 0, .release);
+        job.moved();
         job.step();
         // The first HTTPS request reads the system's certificates. Two
         // at once would each read them and swap them in under the
@@ -2021,6 +2050,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
                 bw.flush() catch return error.Network;
                 at += n;
                 job.sent.store(at, .release);
+                job.moved();
                 job.step();
             }
             bw.end() catch return error.Network;
@@ -2176,7 +2206,10 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
     // (what it decompresses to isn't said), nor of chunks. A download's
     // is the file's (`writeFile`).
     if (job.save == null and encoding == .identity and head.transfer_encoding != .chunked) {
-        if (head.content_length) |n| job.total.store(n, .release);
+        if (head.content_length) |n| {
+            job.total.store(n, .release);
+            job.moved();
+        }
     }
     const window: []u8 = if (encoding == .identity) &.{} else try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
@@ -2216,6 +2249,7 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         if (written == before) continue; // nothing read: no progress to show
         job.step();
         job.received.store(base + written, .release);
+        job.moved();
     }
     if (!ended) {
         // At the limit: a byte more is too large, and never reaches `sink`.
@@ -2308,6 +2342,7 @@ const Pipe = struct {
             p.adler.update(rest[0..n]);
             p.count += n;
             job.received.store(p.count, .release); // read, though not yet taken
+            job.moved();
             rest = rest[n..];
             job.step();
             if (first) if (net.waker) |w| w.wake();
@@ -3433,6 +3468,7 @@ test "review: an answer releases a wait blocked on the loop's waker" {
     const c = try t.server.accept();
     defer TestServer.done(c);
     _ = try c.readRequest();
+    _ = waker.take(); // its start's, a first change to show (#913)
     try testing.expect(!waker.take()); // nothing yet: the wait below blocks
     try c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     // A wait on the fd alone, as `Ui.run`'s: only the answer's wake can
@@ -3936,7 +3972,7 @@ test "download: out of memory starting one leaks nothing" {
     _ = try (try d.one()).result;
 }
 
-test "download: a stalled one asks the loop back in progress_ms, never at once" {
+test "download: a stalled one with no deadlines asks the loop nothing, never at once" {
     var d: DownloadCase = undefined;
     try d.init();
     defer d.deinit();
@@ -3945,9 +3981,9 @@ test "download: a stalled one asks the loop back in progress_ms, never at once" 
     defer TestServer.done(c);
     _ = try c.readRequest();
     try waitQuiet(&d.t.net);
-    try testing.expectEqual(1000 + progress_ms, d.t.net.poll(1000));
+    try testing.expectEqual(null, d.t.net.poll(1000));
     try testing.expect(!d.t.net.progressed(1000));
-    try testing.expectEqual(2000 + progress_ms, d.t.net.poll(2000));
+    try testing.expectEqual(null, d.t.net.poll(2000));
 }
 
 test "download: a 206 longer than its range is cut off and the part starts over next time" {
@@ -4967,13 +5003,16 @@ test "#913: an upload's sent bytes rise as the server takes them, to its length"
     defer t.deinit();
     t.server.smallReceive();
     var buf: [64]u8 = undefined;
-    const big = try testing.allocator.alloc(u8, 16 << 20);
+    // Past what the client's send buffer grows to (tcp_wmem's max, 4 MiB
+    // by default, rarely past 16 MiB) and the server's 1 MiB read: the
+    // sender stalls part way whatever the host's tuning.
+    const big = try testing.allocator.alloc(u8, 64 << 20);
     defer testing.allocator.free(big);
     @memset(big, 'x');
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/up"), .method = .PUT, .body = big }, 0);
     const c = try t.server.accept();
     defer TestServer.done(c);
-    try testing.expectEqualStrings("16777216", TestServer.headerOf(try c.readHead(), "content-length").?);
+    try testing.expectEqualStrings("67108864", TestServer.headerOf(try c.readHead(), "content-length").?);
     try c.discard(1 << 20);
     try waitQuiet(&t.net); // the sender stalls on the server's room
     const p = (try t.net.progress(t.arena.allocator()))[0];
@@ -5094,26 +5133,60 @@ test "#913: a request waiting to be tried again is listed at nothing; the next t
     _ = try (try t.one()).result;
 }
 
-test "#913: a fetch's bytes ask a frame at most every progress_ms, and poll looks again in that time" {
+test "#913: a fetch's bytes ask a frame at most every progress_ms; poll looks again only while they move, its next byte waking the loop" {
     var t: TestCase = try .init();
     defer t.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    t.net.waker = &waker;
     var buf: [64]u8 = undefined;
-    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .timeouts = .{ .connect_ms = 5000, .idle_ms = 5000, .total_ms = null } }, 0);
     const c = try t.server.accept();
     defer TestServer.done(c);
     _ = try c.readRequest();
     try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
     _ = try waitEntry(&t, hasReceived, 4);
+    try waitQuiet(&t.net);
     try testing.expect(t.net.progressed(1000));
+    try testing.expectEqual(1000 + progress_ms, t.net.poll(1000)); // moving: a look soon
     try testing.expect(!t.net.progressed(1050)); // too soon
     try testing.expect(!t.net.progressed(2000)); // nothing new since
-    const next = t.net.poll(2000).?;
-    try testing.expect(next > 2000 and next <= 2000 + progress_ms);
+    // Quiet: the idle deadline alone, not a look every progress_ms.
+    try testing.expectEqual(1000 + 5000, t.net.poll(2000)); // quiet since the poll at 1000
+    _ = waker.take();
     try c.send("4");
-    _ = try waitEntry(&t, hasReceived, 5);
+    for (0..5000) |_| {
+        if (waker.take()) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try testing.expectEqual(5, (try t.net.progress(t.arena.allocator()))[0].received);
     try testing.expect(t.net.progressed(2100));
     try c.send("56789");
     _ = try (try t.one()).result;
+}
+
+test "#913: a request body's length said is progress" {
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = testing.io;
+    var job: Job = .{
+        .net = &net,
+        .id = 1,
+        .owned = &.{},
+        .url = "",
+        .method = .POST,
+        .headers = &.{},
+        .body = null,
+        .timeouts = .{ .connect_ms = null, .idle_ms = null, .total_ms = null },
+        .limits = .{},
+        .started_ms = 0,
+        .since_ms = 0,
+    };
+    try net.jobs.append(testing.allocator, &job);
+    defer net.jobs.clearRetainingCapacity();
+    try testing.expect(!net.progressed(1000));
+    job.send_total.store(10, .release);
+    try testing.expect(net.progressed(2000));
 }
 
 test "#913: zui's own requests and a listen's connection are never listed nor ask frames" {
