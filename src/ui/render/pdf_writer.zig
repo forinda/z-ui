@@ -2123,3 +2123,22 @@ test "#954: a group through a transform that can't be drawn through writes nothi
         try testing.expect(got[5 * 100 + 5] != 0xffffffff);
     }
 }
+
+test "#956: a backdrop isn't drawn: the group is written as without one (its translucent fill kept)" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const blur = [_]DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 8, .y = 8 } } }, .{ .op = .{ .saturate = 1.8 } } };
+    var cmds = [_]Command{
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 50, .h = 100 }, .color = .hex(0xcc2200) } },
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 60, .h = 40 }, .backdrop = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 20, .y = 20, .w = 60, .h = 40 }, .color = .hexa(0xffffff60), .radius = .all(8) } },
+        .pop_group,
+    };
+    const with = try writeOne(&cmds, &glyphs, .{});
+    defer testing.allocator.free(with);
+    cmds[1].push_group.backdrop = &.{};
+    const without = try writeOne(&cmds, &glyphs, .{});
+    defer testing.allocator.free(without);
+    try testing.expectEqualStrings(without, with);
+    try testing.expect(std.mem.indexOf(u8, with, "/Image") == null);
+}

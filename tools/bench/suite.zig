@@ -15,7 +15,9 @@
 //!   at 2560×1600, scale 2 (HiDPI); `render_svg` and `render_pdf` the
 //!   SVG and PDF below drawn at 1024 px; `render_image_down` an 800×600
 //!   photo shrunk 4×: averaged into the image cache in warm-up, then
-//!   found there (its pixels hashed, the cached ones drawn).
+//!   found there (its pixels hashed, the cached ones drawn);
+//!   `render_backdrop_1080p` (#956) the photo over a 1920×1080 window,
+//!   a frosted panel over half of it.
 //! - damage: `damage_widgets`, the dirty rectangles between the widgets
 //!   frame and a copy with one rect changed in the middle.
 //! - text: `shape_latin` (a 16 KiB paragraph in Inter), `shape_code`
@@ -324,6 +326,15 @@ pub const Bench = struct {
             try s.build();
             try b.measure(.render, "render_image_down", &counting, &RenderOp(Picture){ .s = &s });
         }
+        if (b.wants(.render, "render_backdrop_1080p")) {
+            const img = try zui.media.png.decode(gpa, photo_png, .{});
+            defer img.deinit(gpa);
+            var s: Screen(Frosted) = undefined;
+            try s.init(gpa, b.io, if (b.tiny) 160 else 1920, if (b.tiny) 90 else 1080, 1, .{ .img = img });
+            defer s.deinit();
+            try s.build();
+            try b.measure(.render, "render_backdrop_1080p", &counting, &RenderOp(Frosted){ .s = &s });
+        }
     }
 };
 
@@ -478,6 +489,24 @@ const Picture = struct {
         const w: f32 = @floatFromInt(app.img.width / 4);
         const h: f32 = @floatFromInt(app.img.height / 4);
         try f.draw(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = w, .h = h }, .pixel_width = app.img.width, .pixel_height = app.img.height, .pixels = app.img.pixels } });
+    }
+};
+
+/// #956: the photo filling the window, a frosted panel over its middle
+/// (a rounded clip, its backdrop blurred σ 16 and saturated, a
+/// translucent fill and an edge): the backdrop copied, filtered and put
+/// back on every render.
+const Frosted = struct {
+    img: zui.media.png.Image,
+    const steps = [_]zui.DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 16, .y = 16 } } }, .{ .op = .{ .saturate = 1.6 } } };
+    pub fn build(app: *Frosted, f: *zui.Ui.Frame) !void {
+        try f.draw(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .pixel_width = app.img.width, .pixel_height = app.img.height, .pixels = app.img.pixels } });
+        const box: zui.DrawList.Rect = .{ .x = f.width * 0.25, .y = f.height * 0.25, .w = f.width * 0.5, .h = f.height * 0.5 };
+        const segs = try f.arena.create([18]zui.path.Segment);
+        try f.draw(.{ .push_group = .{ .bounds = box, .clip = .{ .segments = zui.path.roundedRect(segs, box, .all(16)), .paint = .{ .solid = .{ .r = 255, .g = 255, .b = 255 } } }, .backdrop = &steps } });
+        try f.draw(.{ .rect = .{ .bounds = box, .color = .{ .r = 255, .g = 255, .b = 255, .a = 72 }, .radius = .all(16) } });
+        try f.draw(.{ .border = .{ .bounds = box, .color = .{ .r = 255, .g = 255, .b = 255, .a = 128 }, .width = 1, .radius = .all(16) } });
+        try f.draw(.pop_group);
     }
 };
 

@@ -102,6 +102,12 @@ pub const FilterStep = struct {
         merge: struct { inputs: [max_merge]FilterInput = undefined, len: u8 = 0 },
         /// `in` on `in2` (feComposite).
         composite: CompositeOp,
+        /// Colors toward gray by a factor: 0 gray, 1 as they are, more
+        /// richer (feColorMatrix saturate, CSS `saturate()`; #956).
+        saturate: f32,
+        /// Colors times a factor in linear light: 0 black, 1 as they
+        /// are (feComponentTransfer linear, CSS `brightness()`; #956).
+        brightness: f32,
     },
 };
 

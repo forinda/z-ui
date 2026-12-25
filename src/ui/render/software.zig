@@ -127,8 +127,11 @@ pub fn renderThreaded(gpa: std.mem.Allocator, cmds_in: []const DrawList.Command,
     // on one thread.
     // ponytail: the whole list on one thread; a filtered group drawn
     // first and the bands after it if filters get common in big frames.
+    // So does a backdrop (#956): it reads what's around it.
+    // ponytail: bands reading a margin of `filter.reach` rows past their
+    // own would let backdrops draw on threads.
     const has_filter = for (cmds) |cmd| {
-        if (cmd == .push_group and cmd.push_group.filter.len > 0) break true;
+        if (cmd == .push_group and (cmd.push_group.filter.len > 0 or cmd.push_group.backdrop.len > 0)) break true;
     } else false;
     const shrunk = try gpa.alloc(?ImageCache.Shrunk, if (has_images) cmds.len else 0);
     defer gpa.free(shrunk);
@@ -628,6 +631,14 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             const px = try gpa.alloc(u32, w * h);
             errdefer gpa.free(px);
             @memset(px, 0);
+            // #956: the layer starts as what's beneath, filtered; the
+            // group draws over it and goes back as one.
+            if (g.backdrop.len > 0) {
+                const extent: Clip = .{ .x0 = surface.ox, .y0 = surface.oy, .x1 = surface.ox + surface.bmp.width, .y1 = surface.oy + surface.bmp.height };
+                // Damage grows the area drawn to hold all it reads
+                // (`damage.frosted`), so what's past it is this frame's too.
+                try frost(gpa, surface, extent, drawn, px, g.backdrop);
+            }
             const mask: ?[]u32 = if (g.mask != .none) try gpa.alloc(u32, w * h) else null;
             if (mask) |m| @memset(m, 0);
             groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .mask_kind = g.mask, .masking = g.mask != .none, .blend = g.blend, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
@@ -1402,6 +1413,39 @@ const Group = struct {
     outer: Clip,
     band: Rows,
 };
+
+/// Where `a` and `b` overlap (empty at `a`'s corner when they don't).
+fn meet(a: Clip, b: Clip) Clip {
+    const x0 = @max(a.x0, b.x0);
+    const y0 = @max(a.y0, b.y0);
+    return .{ .x0 = x0, .y0 = y0, .x1 = @max(x0, @min(a.x1, b.x1)), .y1 = @max(y0, @min(a.y1, b.y1)) };
+}
+
+/// #956: `layer`'s pixels (`px`) as `from` holds them under it, through
+/// `steps`: read from `within`, `filter.reach` past the layer each way
+/// (a blur brings in what's around), so the cost is the clip's.
+fn frost(gpa: std.mem.Allocator, from: Surface, within: Clip, layer: Clip, px: []u32, steps: []const DrawList.FilterStep) error{OutOfMemory}!void {
+    const m: i32 = @intFromFloat(@ceil(filters.reach(steps)) + 1);
+    const src = meet(.{ .x0 = layer.x0 -| m, .y0 = layer.y0 -| m, .x1 = layer.x1 +| m, .y1 = layer.y1 +| m }, within);
+    const sw: usize = @intCast(src.x1 - src.x0);
+    const sh: usize = @intCast(src.y1 - src.y0);
+    if (sw == 0 or sh == 0) return;
+    const buf = try gpa.alloc(u32, sw * sh);
+    defer gpa.free(buf);
+    const under = from.view(src);
+    for (0..sh) |y| @memcpy(buf[y * sw ..][0..sw], under.pixels[y * under.stride ..][0..sw]);
+    try filters.apply(gpa, buf, sw, sh, steps, 1);
+    // The layer's part of it (the layer lies within `within`).
+    const put = meet(layer, src);
+    const lw: usize = @intCast(layer.x1 - layer.x0);
+    const pw: usize = @intCast(put.x1 - put.x0);
+    for (@intCast(put.y0)..@intCast(put.y1)) |yy| {
+        const y: i32 = @intCast(yy);
+        const s = @as(usize, @intCast(y - src.y0)) * sw + @as(usize, @intCast(put.x0 - src.x0));
+        const d = @as(usize, @intCast(y - layer.y0)) * lw + @as(usize, @intCast(put.x0 - layer.x0));
+        @memcpy(px[d..][0..pw], buf[s..][0..pw]);
+    }
+}
 
 /// A mask pixel's luminance times its alpha (premultiplied sRGB, as SVG's
 /// luminance mask reads it: sRGB coefficients over the sRGB values).
@@ -3997,4 +4041,209 @@ test "#954: out of memory drawing through a transform is an error, nothing leake
         } else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
     try testing.expect(i > 10);
+}
+
+/// #956 test helper: `cmds` drawn whole on a black `w` × `h` bitmap.
+fn drawSized(gpa: std.mem.Allocator, w: i32, h: i32, cmds: []const DrawList.Command) ![]u32 {
+    const px = try gpa.alloc(u32, @intCast(w * h));
+    errdefer gpa.free(px);
+    @memset(px, black);
+    var b: Bitmap = .{ .pixels = px, .width = w, .height = h, .stride = @intCast(w) };
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    try render(gpa, cmds, &b, &r, &cache);
+    return px;
+}
+
+test "#956: a backdrop blurs what's beneath within the group; outside it nothing moves" {
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 1.5, .y = 1.5 } } }};
+    // White on the left half, black on the right; the group across the edge.
+    const cmds = [_]DrawList.Command{
+        whiteRect(0, 0, 16, 8),
+        .{ .push_group = .{ .bounds = .{ .x = 10, .y = 0, .w = 12, .h = 8 }, .backdrop = &blur } },
+        .pop_group,
+    };
+    const px = try drawSized(testing.allocator, 32, 8, &cmds);
+    defer testing.allocator.free(px);
+    for (0..8) |y| {
+        const row = px[y * 32 ..][0..32];
+        // Outside: as drawn.
+        for (row[0..10]) |p| try testing.expectEqual(0xffffffff, p);
+        for (row[22..]) |p| try testing.expectEqual(black, p);
+        // Inside, near the edge: mixed, lighter on the white side.
+        try testing.expect(row[15] != 0xffffffff and row[15] != black);
+        try testing.expect(row[16] != 0xffffffff and row[16] != black);
+        try testing.expect(level8(row[15]) > level8(row[16]));
+        // Far from it: as it was (the blur reads past the group's left edge).
+        try testing.expectEqual(0xffffffff, row[10]);
+        try testing.expectEqual(black, row[21]);
+    }
+    // Without the backdrop: nothing changes.
+    var plain = cmds;
+    plain[1].push_group.backdrop = &.{};
+    const none = try drawSized(testing.allocator, 32, 8, &plain);
+    defer testing.allocator.free(none);
+    for (0..8) |y| try testing.expectEqual(0xffffffff, none[y * 32 + 15]);
+}
+
+test "#956: a backdrop goes through the group's clip path and opacity; the group draws over it" {
+    const steps = [_]DrawList.FilterStep{.{ .op = .{ .saturate = 0 } }};
+    var seg: [18]path.Segment = undefined;
+    const round = path.roundedRect(&seg, .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .all(4));
+    const cmds = [_]DrawList.Command{
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .color = .hex(0xff0000) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .clip = .{ .segments = round, .paint = .{ .solid = white } }, .backdrop = &steps } },
+        .{ .rect = .{ .bounds = .{ .x = 3, .y = 3, .w = 2, .h = 2 }, .color = .hex(0x0000ff) } },
+        .pop_group,
+    };
+    const px = try draw(&cmds);
+    // A corner, outside the round clip: red as drawn.
+    try testing.expectEqual(0xffff0000, at(px, 0, 0));
+    // Inside: gray, and the group's own square over it.
+    const g = at(px, 1, 4);
+    try testing.expect(g >> 16 & 0xff == g & 0xff and g & 0xff > 0);
+    try testing.expectEqual(0xff0000ff, at(px, 4, 4));
+    // At half opacity: halfway between red and gray.
+    var half = cmds;
+    half[1].push_group.opacity = 128;
+    const h = at(try draw(&half), 1, 4);
+    try testing.expect(h >> 16 & 0xff > h & 0xff and h != 0xffff0000);
+}
+
+test "#956: a blur of 1e9 is bounded: the surface's pixels read, as the largest blur drawn" {
+    const huge = [_]DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 1e9, .y = std.math.inf(f32) } } }, .{ .op = .{ .brightness = std.math.nan(f32) } } };
+    const capped = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 1e6, .y = 0 } } }};
+    var cmds = [_]DrawList.Command{
+        whiteRect(0, 0, 32, 64),
+        .{ .push_group = .{ .bounds = .{ .x = -1e9, .y = 8, .w = 2e9, .h = 48 }, .backdrop = &huge } },
+        .pop_group,
+    };
+    const px = try drawSized(testing.allocator, 64, 64, &cmds);
+    defer testing.allocator.free(px);
+    cmds[1].push_group.backdrop = &capped;
+    const same = try drawSized(testing.allocator, 64, 64, &cmds);
+    defer testing.allocator.free(same);
+    try testing.expectEqualSlices(u32, same, px);
+    try testing.expectEqual(0xffffffff, px[0]);
+}
+
+/// #956 test scene: a picture (stripes and a disc), a frosted panel over
+/// it (a rounded clip, blurred, saturated, brightened, a translucent
+/// fill and an edge), a darker one beside it.
+fn frostScene(buf: []DrawList.Command, segs: *[2][18]path.Segment, steps: []const DrawList.FilterStep) []DrawList.Command {
+    // The background: a frame paints every pixel.
+    buf[0] = .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 220, .h = 120 }, .color = .hex(0x1e1e2e) } };
+    var n: usize = 1;
+    const colors = [_]u24{ 0xe64553, 0xfe640b, 0xdf8e1d, 0x40a02b, 0x179299, 0x1e66f5, 0x8839ef };
+    for (colors, 0..) |c, i| {
+        buf[n] = .{ .rect = .{ .bounds = .{ .x = @as(f32, @floatFromInt(i)) * 30, .y = 0, .w = 30, .h = 120 }, .color = .hex(c) } };
+        n += 1;
+    }
+    // ponytail: a square, not a disc: a rounded rect drawn in an area
+    // cutting its corner differs from it drawn whole (cornersOnly).
+    buf[n] = .{ .rect = .{ .bounds = .{ .x = 70, .y = 30, .w = 60, .h = 60 }, .color = .hex(0xffffff) } };
+    n += 1;
+    const panels = [_]struct { DrawList.Rect, u32 }{ .{ .{ .x = 16, .y = 16, .w = 90, .h = 88 }, 0xffffff60 }, .{ .{ .x = 114, .y = 16, .w = 90, .h = 88 }, 0x11111b70 } };
+    for (panels, 0..) |p, i| {
+        const box = p[0];
+        buf[n] = .{ .push_group = .{ .bounds = box, .clip = .{ .segments = path.roundedRect(&segs[i], box, .all(12)), .paint = .{ .solid = white } }, .backdrop = steps } };
+        buf[n + 1] = .{ .rect = .{ .bounds = box, .color = .hexa(@intCast(p[1])), .radius = .all(12) } };
+        buf[n + 2] = .{ .border = .{ .bounds = box, .color = .hexa(0xffffff80), .width = 1, .radius = .all(12) } };
+        buf[n + 3] = .pop_group;
+        n += 4;
+    }
+    return buf[0..n];
+}
+
+const frost_steps = [_]DrawList.FilterStep{
+    .{ .op = .{ .blur = .{ .x = 8, .y = 8 } } },
+    .{ .op = .{ .saturate = 1.8 } },
+    .{ .op = .{ .brightness = 1.1 } },
+};
+
+test "golden: #956 frosted panels over a picture" {
+    var buf: [32]DrawList.Command = undefined;
+    var segs: [2][18]path.Segment = undefined;
+    const scene = frostScene(&buf, &segs, &frost_steps);
+    const px = try drawSized(testing.allocator, 220, 120, scene);
+    defer testing.allocator.free(px);
+    try golden.expectMatches(.{ .pixels = px, .width = 220, .height = 120, .stride = 220 }, "software_backdrop");
+}
+
+test "#956: a backdrop drawn with threads at hand is the same as on one" {
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    var pool: std.Io.Threaded = .init(testing.allocator, .{});
+    defer pool.deinit();
+    var threads: Threads = .{ .count = 4, .io = pool.io() };
+    defer threads.deinit(testing.allocator);
+    var buf: [32]DrawList.Command = undefined;
+    var segs: [2][18]path.Segment = undefined;
+    const scene = frostScene(&buf, &segs, &frost_steps);
+    try expectThreadedSame(scene, 220, 300, .{ .x0 = 0, .y0 = 0, .x1 = 220, .y1 = 300 }, &cache, &threads);
+    try expectThreadedSame(scene, 220, 300, .{ .x0 = 0, .y0 = 10, .x1 = 220, .y1 = 110 }, &cache, &threads);
+}
+
+test "#956: a frame redrawn where damage says, under and around a backdrop, is the frame drawn whole" {
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var buf: [32]DrawList.Command = undefined;
+    var segs: [2][18]path.Segment = undefined;
+    const before = frostScene(&buf, &segs, &frost_steps);
+    const screen: damage.Area = .{ .x0 = 0, .y0 = 0, .x1 = 220, .y1 = 120 };
+    // A change beneath the first panel, just outside it; one inside the
+    // second; one far from both (a merged area then crosses a panel).
+    const changes = [_]struct { usize, DrawList.Command }{
+        .{ 1, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 12, .h = 120 }, .color = .hex(0x000000) } } },
+        .{ 14, .{ .rect = .{ .bounds = .{ .x = 114, .y = 16, .w = 90, .h = 88 }, .color = .hexa(0xff000040), .radius = .all(12) } } },
+        .{ 7, .{ .rect = .{ .bounds = .{ .x = 180, .y = 110, .w = 10, .h = 10 }, .color = .hex(0x000000) } } },
+    };
+    for (changes) |ch| {
+        var after_buf = buf;
+        const after = after_buf[0..before.len];
+        after[ch[0]] = ch[1];
+        const whole = try drawSized(testing.allocator, 220, 120, after);
+        defer testing.allocator.free(whole);
+        const part = try drawSized(testing.allocator, 220, 120, before);
+        defer testing.allocator.free(part);
+        var b: Bitmap = .{ .pixels = part, .width = 220, .height = 120, .stride = 220 };
+        const region = damage.diff(before, after, screen, &.{}) orelse return error.NoDamage;
+        for (region.slice()) |a| try renderArea(testing.allocator, after, &b, a, &r, &cache);
+        try testing.expectEqualSlices(u32, whole, part);
+    }
+}
+
+test "#956: out of memory drawing a backdrop is an error, nothing leaked" {
+    const steps = [_]DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 1, .y = 1 } } }, .{ .op = .{ .saturate = 0.5 } } };
+    const cmds = [_]DrawList.Command{
+        whiteRect(0, 0, 4, 8),
+        .{ .push_group = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .backdrop = &steps } },
+        whiteRect(3, 3, 1, 1),
+        .pop_group,
+    };
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        if (draw2(failing.allocator(), &cmds)) |_| {
+            try testing.expect(!failing.has_induced_failure);
+            break;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    // The layer, the copy beneath and the filter's working memory.
+    try testing.expect(i >= 3);
+}
+
+/// `draw` through `gpa`.
+fn draw2(gpa: std.mem.Allocator, cmds: []const DrawList.Command) !void {
+    var r = try Rasterizer.init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    var cache = GlyphCache.init(testing.allocator, 1 << 20);
+    defer cache.deinit();
+    var px: [W * W]u32 = @splat(black);
+    var b: Bitmap = .{ .pixels = &px, .width = W, .height = W, .stride = W };
+    try render(gpa, cmds, &b, &r, &cache);
 }

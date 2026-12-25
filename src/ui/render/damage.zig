@@ -26,6 +26,7 @@ const std = @import("std");
 const path = @import("path.zig");
 const subtree = @import("transform.zig");
 const DrawList = @import("DrawList.zig");
+const filters = @import("filter.zig");
 const Command = DrawList.Command;
 const FontStyle = DrawList.FontStyle;
 const Font = @import("../font/Font.zig");
@@ -260,7 +261,46 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
         if (placed_b) |area| if (area.meet(clip_b)) |hit| damage.add(spread_b orelse hit);
     }
     if (old.depth != 0 or new.depth != 0) return .of(screen);
-    return if (damage.len == 0) null else damage;
+    if (damage.len == 0) return null;
+    frosted(&damage, cur, screen);
+    return damage;
+}
+
+/// #956: a backdrop group shows what's beneath it as far as its steps
+/// read (`filter.reach`), and the renderer reads that only inside the
+/// area it draws. So an area touching that reach grows to hold all of
+/// it: a change beneath (or near) the group repaints it, and the group
+/// is drawn whole. Areas only grow, so each group is added once;
+/// `cmds` that don't nest are all of `screen`.
+fn frosted(r: *Region, cmds: []const Command, screen: Area) void {
+    const any = for (cmds) |c| {
+        if (c == .push_group and c.push_group.backdrop.len > 0) break true;
+    } else false;
+    if (!any) return;
+    while (true) {
+        var grew = false;
+        var c: Clips = .init(screen);
+        for (cmds) |cmd| {
+            c.follow(cmd) catch {
+                r.* = .of(screen);
+                return;
+            };
+            if (cmd != .push_group or cmd.push_group.backdrop.len == 0 or c.hidden) continue;
+            const m: i32 = @intFromFloat(@ceil(filters.reach(cmd.push_group.backdrop)) + 1);
+            const reads = Area.meet(.{ .x0 = c.clip.x0 -| m, .y0 = c.clip.y0 -| m, .x1 = c.clip.x1 +| m, .y1 = c.clip.y1 +| m }, screen) orelse continue;
+            var touched = false;
+            var held = false;
+            for (r.slice()) |a| {
+                touched = touched or a.meet(reads) != null;
+                held = held or (a.x0 <= reads.x0 and a.y0 <= reads.y0 and a.x1 >= reads.x1 and a.y1 >= reads.y1);
+            }
+            if (touched and !held) {
+                r.add(reads);
+                grew = true;
+            }
+        }
+        if (!grew) return;
+    }
 }
 
 /// Whether `a` (with image or path hash `a_sum`) draws the same as `b`.
@@ -326,6 +366,7 @@ fn hashStep(h: *std.hash.Wyhash, st: DrawList.FilterStep) void {
             for (m.inputs[0..@min(m.len, DrawList.max_merge)]) |in| input(h, in);
         },
         .composite => |op| h.update(&.{@backingInt(op)}),
+        .saturate, .brightness => |v| h.update(std.mem.asBytes(&v)),
     }
 }
 
@@ -519,6 +560,9 @@ pub const Tracker = struct {
         const c = change orelse return null;
         var area = t.owed[buffer];
         area.addRegion(c);
+        // Merged with what this buffer missed, an area may reach a
+        // backdrop it didn't.
+        frosted(&area, cmds, whole);
         t.owed[buffer] = .{};
         t.owed[1 - buffer].addRegion(c);
         return area;
@@ -1087,4 +1131,80 @@ test "#954: a group inside a scaled one clips where it's drawn" {
 test "#954: an inset shadow damages its box alone" {
     const s: Command = .{ .shadow = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .color = white, .blur = 8, .spread = 3, .inset = .{ .x = 2, .y = 2 } } };
     try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, bounds(s, &.{}).?);
+}
+
+test "#956: a change beneath a backdrop, or within its reach, repaints it and all it reads; one far off doesn't" {
+    const screen: Area = .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 };
+    // σ 2: the copy reaches 6 px past the group, and a pixel to spare.
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2, .y = 2 } } }};
+    const before = [_]Command{
+        rect(0, 0, 100, 80),
+        rect(30, 30, 4, 4),
+        rect(80, 70, 4, 4),
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 30, .h = 20 }, .backdrop = &blur } },
+        rect(25, 25, 2, 2),
+        .pop_group,
+    };
+    const all: Area = .{ .x0 = 13, .y0 = 13, .x1 = 57, .y1 = 47 };
+    // Beneath, inside it.
+    var under = before;
+    under[1] = rect(30, 31, 4, 4);
+    try testing.expectEqual(all, diff(&before, &under, screen, &.{}).?.bounds().?);
+    // Beneath, outside it but within its reach.
+    var near = before;
+    near[1] = rect(52, 30, 2, 2);
+    try testing.expectEqual(all, diff(&before, &near, screen, &.{}).?.bounds().?);
+    // Its own content: the same.
+    var inside = before;
+    inside[4] = rect(26, 25, 2, 2);
+    try testing.expectEqual(all, diff(&before, &inside, screen, &.{}).?.bounds().?);
+    // Far off: only itself.
+    var far = before;
+    far[2] = rect(81, 70, 4, 4);
+    try testing.expectEqual(Area{ .x0 = 80, .y0 = 70, .x1 = 85, .y1 = 74 }, try one(diff(&before, &far, screen, &.{})));
+    // Without the backdrop, only what changed.
+    var plain = before;
+    plain[3].push_group.backdrop = &.{};
+    var plain_under = plain;
+    plain_under[1] = rect(30, 31, 4, 4);
+    try testing.expectEqual(Area{ .x0 = 30, .y0 = 30, .x1 = 34, .y1 = 35 }, diff(&plain, &plain_under, screen, &.{}).?.bounds().?);
+    // The steps are part of the group: another blur is a change.
+    const wider = [_]DrawList.FilterStep{.{ .op = .{ .saturate = 0 } }};
+    var other = before;
+    other[3].push_group.backdrop = &wider;
+    try testing.expect(diff(&before, &other, screen, &.{}) != null);
+    // So is another factor.
+    const richer = [_]DrawList.FilterStep{.{ .op = .{ .saturate = 2 } }};
+    var again = other;
+    again[3].push_group.backdrop = &richer;
+    try testing.expect(diff(&other, &again, screen, &.{}) != null);
+}
+
+test "#956: a tracker's areas, both buffers' together, hold all a backdrop reads once they touch it" {
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2, .y = 2 } } }};
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    const red = Color.hex(0xff0000);
+    // Two strips above the group, apart each clear of what it reads,
+    // together (one area) across it.
+    var frame = [_]Command{
+        rect(0, 0, 100, 80),
+        rect(5, 5, 3, 10),
+        rect(60, 5, 3, 10),
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 30, .h = 20 }, .backdrop = &blur } },
+        .pop_group,
+    };
+    _ = try t.next(testing.allocator, &frame, 0, 100, 80, .{});
+    frame[2].rect.color = red;
+    _ = try t.next(testing.allocator, &frame, 1, 100, 80, .{});
+    frame[1].rect.color = red;
+    const r = (try t.next(testing.allocator, &frame, 0, 100, 80, .{})).?;
+    const reads: Area = .{ .x0 = 13, .y0 = 13, .x1 = 57, .y1 = 47 };
+    var touched = false;
+    var held = false;
+    for (r.slice()) |x| {
+        touched = touched or x.meet(reads) != null;
+        held = held or (x.x0 <= reads.x0 and x.y0 <= reads.y0 and x.x1 >= reads.x1 and x.y1 >= reads.y1);
+    }
+    try testing.expect(touched and held);
 }
