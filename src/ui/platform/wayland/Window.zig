@@ -7034,6 +7034,9 @@ test "#807: outputs by name; one removed is released and no longer found; hostil
     // A second output announced later: bound at once; a name past the cap cut.
     try f.server.request(reg, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
     try settle(&w);
+    // The bind goes out while that roundtrip waits, after its sync: a
+    // second one so the fake's own name for it ("DP-1") is in before ours.
+    try settle(&w);
     const second = w.outputs.items[1].id;
     try testing.expect(second != 0);
     const long_buf: [100]u8 = @splat('A');
