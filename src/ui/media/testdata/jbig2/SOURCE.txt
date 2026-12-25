@@ -48,6 +48,21 @@ poppler's (Ghostscript's for halftone); each matches zui's exactly.
                   ("Bad pattern bitmap" on the arithmetic dictionary)
   halftone_mmr    same      same
 
-Refinement's TPGRON is not among them: neither decoder read the test
-encoder's TPGRON as T.88 6.3.5.6 says, nor as each other, and zui
-refuses it (Unsupported).
+Where Ghostscript differs or refuses, the fault is jbig2dec's as far as
+we can tell, and zui and poppler are right:
+
+  refine          the regions sit at (2,2) and (17,3) with no reference
+                  segment; jbig2dec appears to refine them against the
+                  whole page at GRREFERENCEDX/DY 0 instead of the page's
+                  pixels under each region (T.88 7.4.7)
+  refagg          the refinement's adaptive pixel is at (-1,-1), which
+                  is causal; jbig2dec's own check refuses it
+  huffman         the difference is unexplained: this fixture rests on
+                  poppler alone
+
+Refinement's TPGRON (T.88 6.3.5.6: an SLTP context per template, a row
+typical when every pixel's 3 x 3 reference neighbourhood is one colour)
+is not among them: the test encoder writes TPGRON's flag only, never
+data coded with it, so no decoder's reading of it was checked. zui
+refuses it (Unsupported); `refineContext` builds contexts in jbig2dec's
+order, so jbig2dec is the reference for whoever implements it.

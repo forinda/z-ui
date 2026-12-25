@@ -432,9 +432,11 @@ const Decoder = struct {
         const info = try regionInfo(&r);
         const flags = try r.int(u8);
         const template: u1 = @intCast(flags & 1);
-        // ponytail: TPGRON (6.3.5.6) refused: on files of the test
-        // encoder's, poppler and Ghostscript read it apart from T.88's
-        // text and from each other; read it once a real file pins it.
+        // ponytail: TPGRON (6.3.5.6: an SLTP context per template, a
+        // 3 x 3 reference test a row) refused: no encoder here writes
+        // data coded with it, so nothing would check a reading of it;
+        // `text.refineContext` follows jbig2dec's order, the reference
+        // for whoever adds it.
         if (flags & 2 != 0) return error.Unsupported;
         var at: [2][2]i32 = .{ .{ -1, -1 }, .{ -1, -1 } };
         if (template == 0) for (&at) |*p| {
@@ -454,6 +456,7 @@ const Decoder = struct {
             break :blk b;
         };
         const cx = try d.ctx.zeroed(text.refine_contexts[template]);
+        try d.ctx.spend(cx.len);
         var mq: Mq = .init(body[r.at..]);
         const b = try text.refine(&d.ctx, &mq, cx, .{
             .w = info.w,
@@ -954,6 +957,19 @@ test "each region's fixed cost counts as work; regions an image are bounded" {
     _ = try decode(a, "", m.out.items, 1, 1, &budget);
     try m.region(.{ .rows = &.{"#"}, .mmr = true });
     try testing.expectError(error.TooLarge, decode(a, "", m.out.items, 1, 1, &budget));
+}
+
+test "#911 review: a refinement region's contexts count as work" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 600 refinements of template 0: 600 × 2^13 contexts, past 4 × 2^20.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(1, 1, 0);
+    const white = try test_jbig2.bitmapOf(a, &.{"."});
+    for (0..600) |_| try s.refinement(.{ .rows = &.{"#"}, .reference = white }, &.{});
+    var budget: usize = 1 << 30;
+    try testing.expectError(error.TooLarge, decode(a, "", s.out.items, 1, 1, &budget));
 }
 
 test "a striped page grows by doubling: stripes cost about the page, not its square" {

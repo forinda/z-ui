@@ -30,8 +30,10 @@
 //!
 //! Untrusted input: symbols are capped (`jbig2.max_symbols`), every
 //! bitmap charged before it's allocated, every symbol decoded and placed
-//! and every strip and export run counted as work (`jbig2.Ctx`); widths,
-//! heights and refinement sizes outside 0 to `jbig2.max_side` refused;
+//! and every strip and export run counted as work (`jbig2.Ctx`), rows
+//! too (a symbol 0 wide still costs its height); widths and heights
+//! outside 0 to `jbig2.max_side` refused, a refined instance's
+//! `Malformed`;
 //! positions are saturating `i64`s, placed clipped. A dictionary whose
 //! data runs out, or that says nonsense, is `Malformed`; a text region
 //! keeps what it placed.
@@ -114,7 +116,8 @@ pub const Refinement = struct {
 /// `refine_contexts`). Rows after the data ran out stay white.
 pub fn refine(ctx: *Ctx, mq: *Mq, cx: []u8, p: Refinement) Error!Bitmap {
     var b = try ctx.bitmap(p.w, p.h);
-    try ctx.spend(@as(u64, p.w) * p.h + 1);
+    // Rows cost too: a refinement 0 wide still steps through them.
+    try ctx.spend((@as(u64, p.w) + 1) * p.h + 1);
     for (0..b.h) |yu| {
         if (mq.ranOut()) break;
         for (0..b.w) |xu| {
@@ -393,7 +396,9 @@ fn refineInstance(c: *Coder, sym: *const Bitmap, p: Text) Error!Bitmap {
     const rdy = try c.value(.rdy, p.tables.rdy);
     const w = @as(i64, sym.w) + rdw;
     const h = @as(i64, sym.h) + rdh;
-    if (w < 0 or h < 0) return error.Malformed;
+    // Past `max_side` nonsense, as a negative size: the region keeps
+    // what it placed.
+    if (w < 0 or h < 0 or w > jbig2.max_side or h > jbig2.max_side) return error.Malformed;
     const params: Refinement = .{
         .w = @intCast(w),
         .h = @intCast(h),
@@ -467,6 +472,7 @@ pub fn dictionary(ctx: *Ctx, body: []const u8, input: []const Bitmap, tables: []
     if (!huff and refagg) try c.contexts(.ids, @as(u64, 2) << id_bits);
     if (refagg) try c.contexts(.gr, refine_contexts[rtemplate]);
     const gb = try ctx.zeroed(if (!huff and !refagg) jbig2.contexts[template] else 0);
+    try ctx.spend(gb.len);
     const widths = try ctx.alloc(u32, if (huff and !refagg) n_new else 0);
 
     var decoded: u32 = 0;
@@ -485,7 +491,8 @@ pub fn dictionary(ctx: *Ctx, body: []const u8, input: []const Bitmap, tables: []
             width += try c.int(.dw, dw) orelse break;
             if (decoded == n_new or width < 0) return error.Malformed;
             total_width += width;
-            if (width > jbig2.max_side or total_width > jbig2.max_side) return error.TooLarge;
+            // Only a collective bitmap is as wide as its class.
+            if (width > jbig2.max_side or (huff and !refagg and total_width > jbig2.max_side)) return error.TooLarge;
             try ctx.spend(1);
             const sym = &all[input.len + decoded];
             if (refagg) {
@@ -503,7 +510,7 @@ pub fn dictionary(ctx: *Ctx, body: []const u8, input: []const Bitmap, tables: []
                 widths[decoded] = @intCast(width);
             } else {
                 sym.* = try ctx.bitmap(width, height);
-                try ctx.spend(@as(u64, @intCast(width)) * @as(u64, @intCast(height)));
+                try ctx.spend((@as(u64, @intCast(width)) + 1) * @as(u64, @intCast(height)));
                 jbig2.decodeGeneric(sym, &c.mq, gb, template, false, at, null);
             }
             decoded += 1;
@@ -532,7 +539,9 @@ pub fn dictionary(ctx: *Ctx, body: []const u8, input: []const Bitmap, tables: []
         }
         i += len;
     }
-    return exported[0..k];
+    // 6.5.10: exactly SDNUMEXSYMS go out.
+    if (k != n_ex) return error.Malformed;
+    return exported;
 }
 
 /// A refinement and aggregate coded symbol (6.5.8.2): one earlier symbol
@@ -576,7 +585,7 @@ fn collective(c: *Coder, new: []Bitmap, widths: []const u32, first: u32, end: u3
     var x: i64 = 0;
     for (new[first..end], widths[first..end]) |*sym, w| {
         sym.* = try c.ctx.bitmap(w, height);
-        try c.ctx.spend(@as(u64, w) * height);
+        try c.ctx.spend((@as(u64, w) + 1) * height);
         for (0..height) |y| for (0..w) |dx| {
             if (bitmap.get(x + @as(i64, @intCast(dx)), @intCast(y)) == 1) sym.set(dx, y, 1);
         };
@@ -997,12 +1006,12 @@ test "#911: bombs: symbol, instance, pattern and grid counts, sizes and refineme
     try testing.expectError(error.TooLarge, test_jbig2.decodeAll(a, "", grid.out.items, 8, 8));
 }
 
-test "#911: a refined instance's size past max_side is TooLarge, a negative one Malformed" {
+test "#911: a refined instance's size past max_side or negative is Malformed, near 2^32 too, arithmetic and Huffman" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const sym = try test_jbig2.bitmapOf(a, &.{"#"});
-    for ([_]struct { i64, ?Error }{ .{ jbig2.max_side, error.TooLarge }, .{ -2, error.Malformed }, .{ 1, null } }) |c| {
+    for ([_]struct { i64, ?Error }{ .{ jbig2.max_side, error.Malformed }, .{ -2, error.Malformed }, .{ 1, null } }) |c| {
         var w: test_jbig2.BitWriter = .{ .gpa = a };
         for ([_]i64{ c[0], 0, 0, 0 }) |v| try test_jbig2.huffPut(&w, huffman.standard[14].lines, v);
         try test_jbig2.huffPut(&w, huffman.standard[0].lines, 0);
@@ -1026,6 +1035,104 @@ test "#911: a refined instance's size past max_side is TooLarge, a negative one 
     var order: [4]u32 = undefined;
     const rsize = huffman.table(lines, &order);
     try testing.expectError(error.Malformed, refineInstance(&coder, &sym, .{ .w = 8, .h = 8, .refine = true, .instances = 1, .symbols = &.{sym}, .id_bits = 0, .tables = .{ .rsize = &rsize } }));
+    // A width or height change near 2^32: arithmetic (A.2 reaches
+    // 2^32 + 4435), and Huffman through a custom table's upper range.
+    for ([_]bool{ false, true }) |tall| {
+        const e = try test_jbig2.Arith.create(a);
+        for ([_]i64{ if (tall) 0 else 1 << 32, if (tall) 1 << 32 else 0, 0, 0 }, [_]Int{ .rdw, .rdh, .rdx, .rdy }) |v, which| try e.int(which, v);
+        var ab: usize = 1 << 26;
+        var acx: Ctx = .{ .a = a, .budget = &ab, .max_work = 1 << 30 };
+        var ac: Coder = try .init(&acx, false, try e.e.finish());
+        try ac.contexts(.gr, refine_contexts[0]);
+        try testing.expectError(error.Malformed, refineInstance(&ac, &sym, .{ .w = 8, .h = 8, .refine = true, .instances = 1, .symbols = &.{sym}, .id_bits = 0 }));
+        var hw: test_jbig2.BitWriter = .{ .gpa = a };
+        try test_jbig2.huffPut(&hw, lines, if (tall) 0 else 1 << 32);
+        try test_jbig2.huffPut(&hw, lines, if (tall) 1 << 32 else 0);
+        for (0..2) |_| try test_jbig2.huffPut(&hw, huffman.standard[14].lines, 0);
+        var hb: usize = 1 << 26;
+        var hcx: Ctx = .{ .a = a, .budget = &hb, .max_work = 1 << 30 };
+        var hc: Coder = try .init(&hcx, true, hw.out.items);
+        try hc.contexts(.gr, refine_contexts[0]);
+        const big = huffman.table(lines, &order);
+        try testing.expectError(error.Malformed, refineInstance(&hc, &sym, .{ .w = 8, .h = 8, .refine = true, .instances = 1, .symbols = &.{sym}, .id_bits = 0, .tables = .{ .rdw = &big, .rdh = &big } }));
+    }
+}
+
+test "#911 review: a text region keeps what it placed before a refined instance past max_side" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sym = try test_jbig2.bitmapOf(a, &.{"#"});
+    const wide_row = try a.alloc(u8, jbig2.max_side + 1);
+    @memset(wide_row, '.');
+    const items = [_]test_jbig2.Item{ .{ .id = 0, .s = 0 }, .{ .id = 0, .s = 2, .refine = .{ .rows = &.{wide_row} } } };
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 8, 0);
+    try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+    try s.textRegion(.{ .w = 8, .h = 8, .refine = true, .strips = &.{.{ .t = 0, .items = &items }}, .symbols = &.{sym} }, &.{1});
+    var want: Model = try .init(a, 8, 8);
+    want.put(sym, 0, 0);
+    try testing.expectEqualSlices(u8, try want.pdf(a), try test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
+}
+
+test "#911 review: zero-width symbols of a tall height class cost their rows: generic, collective and refined" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hash = try test_jbig2.bitmapOf(a, &.{"#"});
+    const flat: [5]test_jbig2.Symbol = @splat(.{ .width = 0 });
+    const refs: [5]test_jbig2.Symbol = @splat(.{ .width = 0, .ref = .{ .id = 0 } });
+    for ([_]test_jbig2.Dictionary{
+        .{ .classes = &.{.{ .height = jbig2.max_side, .symbols = &flat }} },
+        .{ .huff = true, .classes = &.{.{ .height = jbig2.max_side, .symbols = &flat }} },
+        .{ .refagg = true, .input = &.{hash}, .exports = &.{ false, true, true, true, true, true }, .classes = &.{.{ .height = jbig2.max_side, .symbols = &refs }} },
+    }) |d| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(8, 8, 0);
+        try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+        try s.dictionary(d, if (d.refagg) &.{1} else &.{});
+        try testing.expectError(error.TooLarge, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
+    }
+}
+
+test "#911 review: only a Huffman collective bitmap's height class is held to max_side across" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const half = try a.alloc(u8, jbig2.max_side / 2 + 1);
+    @memset(half, '.');
+    const syms = [_]test_jbig2.Symbol{ .{ .rows = &.{half} }, .{ .rows = &.{half} } };
+    const refs = [_]test_jbig2.Symbol{ .{ .rows = &.{half}, .ref = .{ .id = 0 } }, .{ .rows = &.{half}, .ref = .{ .id = 0 } } };
+    const hash = try test_jbig2.bitmapOf(a, &.{"#"});
+    for ([_]bool{ false, true }) |huff| for ([_]bool{ false, true }) |refagg| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(8, 8, 0);
+        try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+        try s.dictionary(if (refagg) .{ .huff = huff, .refagg = true, .input = &.{hash}, .classes = &.{.{ .height = 1, .symbols = &refs }} } else .{ .huff = huff, .classes = &.{.{ .height = 1, .symbols = &syms }} }, if (refagg) &.{1} else &.{});
+        const got = test_jbig2.decodeAll(a, "", s.out.items, 8, 8);
+        if (huff and !refagg) try testing.expectError(error.TooLarge, got) else _ = try got;
+    };
+}
+
+test "#911 review: a dictionary exporting fewer symbols than it says is Malformed (6.5.10)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 8, 0);
+    try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{ .{ .rows = &.{"#"} }, .{ .rows = &.{"##"} } } }}, .exports = &.{ true, false }, .n_ex = 2 }, &.{});
+    try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
+}
+
+test "#911 review: a dictionary's generic contexts count as work" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 60 dictionaries of template 0: 60 × 2^16 contexts, past 4 × 2^20.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 8, 0);
+    for (0..60) |_| try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+    try testing.expectError(error.TooLarge, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
 }
 
 /// A fixture: its globals and embedded stream, its size.

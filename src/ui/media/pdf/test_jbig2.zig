@@ -646,7 +646,10 @@ pub const Stream = struct {
                 } else if (!p.huff) {
                     try genericInto(&e.a.e, &e.a.gb, &b, p.template, false, wide(p.at), null);
                 } else {
-                    for (row_bits.items, sym.rows) |*r, row| r.* = try std.mem.concat(s.gpa, u8, &.{ r.*, row });
+                    // A symbol of no rows (no width) adds nothing.
+                    if (sym.rows.len > 0) for (row_bits.items, sym.rows) |*r, row| {
+                        r.* = try std.mem.concat(s.gpa, u8, &.{ r.*, row });
+                    };
                 }
                 try all.append(s.gpa, b);
             }

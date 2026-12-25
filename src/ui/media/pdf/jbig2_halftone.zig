@@ -11,7 +11,8 @@
 //! Spec: ITU-T T.88 (06/2015) 6.6, 6.7, 7.4.4, 7.4.5, Annex C.5.
 //!
 //! Untrusted input: a dictionary's row of patterns is no wider than
-//! `jbig2.max_side`; the grid's cells and planes are charged as work
+//! `jbig2.max_side`, nor are the grid's sides; the grid's cells (a row
+//! one more) and planes are charged as work
 //! before they're decoded, and each pattern drawn too; every bitmap is
 //! charged before it's allocated. A pattern dictionary
 //! whose data runs out is `Malformed`; a halftone region keeps what its
@@ -72,12 +73,16 @@ pub fn region(ctx: *Ctx, body: []const u8, info: jbig2.Info, patterns: []const B
     const rx: i64 = try r.int(u16);
     const ry: i64 = try r.int(u16);
     if (op > 4 or patterns.len == 0) return error.Malformed;
+    // The loops below step through rows and columns: neither past
+    // `max_side`.
+    if (gw > jbig2.max_side or gh > jbig2.max_side) return error.TooLarge;
     const pw: i64 = patterns[0].w;
     const ph: i64 = patterns[0].h;
     const out = try ctx.bitmap(info.w, info.h);
     if (flags & 0x80 != 0) @memset(out.data, 0xff);
     const bpp = idBits(patterns.len);
-    const cells = @as(u64, gw) * gh;
+    // Rows cost too: a grid 0 wide still steps through them.
+    const cells = (@as(u64, gw) + 1) * gh;
     try ctx.spend(cells *| (@as(u64, bpp) + 1) +| if (mmr) 0 else jbig2.contexts[template]);
 
     // 6.6.5.1: cells whose pattern lands wholly outside the region.
@@ -186,4 +191,24 @@ test "#911: halftones: pattern dictionaries and gray-coded planes, every templat
     const one = try test_jbig2.bitmapOf(a, pats[0]);
     for ([_][2]i64{ .{ 0, 0 }, .{ 4, -3 }, .{ 3, 4 }, .{ 7, 1 } }) |p| want.put(one, p[0], p[1]);
     try testing.expectEqualSlices(u8, try want.pdf(a), try test_jbig2.decodeAll(a, "", s.out.items, 8, 6));
+}
+
+test "#911 review: a grid of no columns and many rows is refused past max_side, else decodes to nothing, its rows counted as work" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { u32, u32 }{ .{ 0, jbig2.max_side + 1 }, .{ jbig2.max_side + 1, 0 }, .{ 0, jbig2.max_side } }) |g| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(8, 8, 0);
+        try s.patternDictionary(.{ .w = 1, .h = 1, .patterns = &.{&.{"#"}} });
+        try s.halftone(.{ .w = 8, .h = 8, .gw = g[0], .gh = g[1], .gray = &.{}, .patterns = 1, .pw = 1, .ph = 1 }, &.{1});
+        const got = test_jbig2.decodeAll(a, "", s.out.items, 8, 8);
+        if (g[0] > jbig2.max_side or g[1] > jbig2.max_side) try testing.expectError(error.TooLarge, got) else try testing.expectEqualSlices(u8, &(@as([8]u8, @splat(0xff))), try got);
+    }
+    // Five of 2^20 rows: past 4 × 2^20 of work.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 8, 0);
+    try s.patternDictionary(.{ .w = 1, .h = 1, .patterns = &.{&.{"#"}} });
+    for (0..5) |_| try s.halftone(.{ .w = 8, .h = 8, .gw = 0, .gh = jbig2.max_side, .gray = &.{}, .patterns = 1, .pw = 1, .ph = 1 }, &.{1});
+    try testing.expectError(error.TooLarge, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
 }
