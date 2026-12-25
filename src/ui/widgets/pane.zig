@@ -72,8 +72,11 @@ pub fn split(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect,
     // line keeps that distance from the pointer, so a press alone
     // doesn't move it.
     const offset = try f.state(f32, id);
-    if (i.pressed) offset.* = (if (row) i.pressed_at.x else i.pressed_at.y) - start - old;
-    if (i.active) if (f.pointer) |p| {
+    // In the space it's laid out in (review of #997: a transform).
+    if (i.pressed) if (f.layoutPoint(i.pressed_at)) |p| {
+        offset.* = (if (row) p.x else p.y) - start - old;
+    };
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         const to = (if (row) p.x else p.y) - start - offset.*;
         if (@round(within(to, lo, hi)) != old) {
             want = to;
@@ -198,14 +201,13 @@ pub fn splitN(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         var want: ?f32 = null;
         var toggle = false;
         if (i.pressed) {
-            const p = if (row) i.pressed_at.x else i.pressed_at.y;
-            st.offset = p - at;
+            if (f.layoutPoint(i.pressed_at)) |q| st.offset = (if (row) q.x else q.y) - at;
             const t = pressTime(f);
             toggle = st.primed and t != 0 and t -% st.time <= common.doubleClickMs(f);
             st.primed = !toggle and t != 0;
             st.time = t;
         }
-        if (i.active) if (f.pointer) |p| {
+        if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
             const to = (if (row) p.x else p.y) - (start + before + line * @as(f32, @floatFromInt(k))) - st.offset;
             if (@round(within(to, lo, hi)) != lay.px[k]) want = to;
         };
@@ -378,7 +380,16 @@ fn paneSizes(f: *Ui.Frame, panes: []const Pane, total: f32) error{OutOfMemory}!S
 /// How a panel is built.
 pub const PanelOptions = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`),
+    /// for it and what it holds; its look (#952) its own box's alone:
+    /// `background`, `border`, `shadows` (a card); `backdrop` (#956)
+    /// what's beneath frosted under a translucent `background` in place
+    /// of the surface (a glass panel). With an `id` and a hover
+    /// variant it's a card (#953): hovered while the pointer is over it
+    /// or what it holds, or the keyboard's focus is in it. A card takes
+    /// no click itself and isn't a Tab stop: a card that opens
+    /// something holds a button (or is one) for it, so the keyboard and
+    /// a screen reader reach it.
     style: Ui.Style = .{},
     /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
@@ -404,12 +415,16 @@ pub const PanelView = struct {
     f: *Ui.Frame,
     /// The room inside it, below its title (pixels).
     rect: Rect,
+    style: common.Styled,
+    /// It's a card: `Frame.beginWithin` began.
+    within: bool = false,
 
     /// Ends the panel: the widgets built since are its children in the
     /// semantic tree.
     pub fn end(p: PanelView) void {
         p.f.endNode();
-        p.f.pop(); // beginPanel's style
+        p.style.end(); // beginPanel's style
+        if (p.within) p.f.endWithin();
     }
 };
 
@@ -417,13 +432,27 @@ pub const PanelView = struct {
 /// in the semantic tree (a screen reader reads them as its) and draw
 /// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
-    try f.pushStyle(opts.style);
-    errdefer f.pop();
+    // A card (#953): a style with a hover look, and an id, is hovered
+    // while the pointer is over it or what it holds
+    // (`Frame.beginWithin`), or the keyboard's focus is on what it held
+    // last frame (CSS's :hover and :focus-visible within).
+    // ponytail: a card isn't pressed or checked (CSS's :active).
+    const card = opts.id != .none and opts.style.states.hover != null;
+    const i = if (card) try f.beginWithin(opts.id, rect) else Interaction{};
+    errdefer if (card) f.endWithin();
+    const focus_in = card and !f.inert and f.focusVisible() and if (f.input) |in| in.holdsFocus(opts.id) else false;
+    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{ .hover = i.hovered or focus_in }, .{ .beneath = .surface });
+    errdefer st.end();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    // A translucent paint over the surface: it stays opaque, as a
+    // popup's (what `Theme.auditStyle` reads it over).
+    var box = st.look;
+    box.under = c.surface;
+    box.backdrop = common.backdropOf(f, opts.style);
+    try common.paintBox(f, rect, .all(radius), box, c.surface);
+    if (st.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {
@@ -431,7 +460,7 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
         try label.draw(f, .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = h }, opts.title, .{});
         top += h + @round(f.theme.spacing.sm * f.scale);
     }
-    return .{ .f = f, .rect = .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) } };
+    return .{ .f = f, .style = st, .within = card, .rect = .{ .x = rect.x + pad, .y = top, .w = @max(0, rect.w - 2 * pad), .h = @max(0, rect.y + rect.h - pad - top) } };
 }
 
 /// A status bar across `rect`: the `left` items from its start, the
@@ -534,6 +563,47 @@ test "dragging the divider moves it with the pointer, each pane kept to its mini
     f = try t.frame(200, 100, 1);
     p = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
     try testing.expectEqual(30, p[0].w);
+}
+
+test "review of #997: a divider under a transform follows the pointer as drawn, in split and splitN" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // Stretched twice and moved 100 px: a move alone would cancel out
+    // (the drag is relative to its press), a stretch doesn't.
+    const tr = @import("../render/path.zig").Transform.scaling(2, 1).then(.translation(100, 0));
+    var fr: f32 = 0.5;
+    var got: [2]Rect = undefined;
+    for (0..3) |k| {
+        if (k == 1) {
+            // The line at 100, drawn at 300.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 302, .y = 50 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 302, .y = 50 } });
+        }
+        if (k == 2) t.ui.addEvent(.{ .pointer_motion = .{ .x = 380, .y = 50 } }); // 140 laid out
+        var f = try t.frame(600, 100, 1);
+        try f.pushTransform(tr);
+        got = try sides(&f, &fr, .{ .min_a = 30, .min_b = 40 });
+        try f.popTransform();
+        try f.end();
+    }
+    try testing.expectEqual(139, got[0].w); // pressed 1 px right of the line
+    var panes = [_]Pane{ .{ .size = 1 }, .{ .size = 2, .min = 40 }, .{ .size = 1, .min = 30 } };
+    var r: []Rect = &.{};
+    for (0..3) |k| {
+        if (k == 1) {
+            // The second divider at 226, drawn at 552.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 552, .y = 50 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 552, .y = 50 } });
+        }
+        if (k == 2) t.ui.addEvent(.{ .pointer_motion = .{ .x = 492, .y = 50 } }); // 196 laid out
+        var f = try t.frame(800, 100, 1);
+        try f.pushTransform(tr);
+        r = try three(&f, &panes);
+        try f.popTransform();
+        try f.end();
+        if (k == 2) try testing.expectEqual(120, r[1].w);
+    }
 }
 
 test "a focused divider moves with the arrows, to the minimums with Home and End" {

@@ -340,7 +340,11 @@ const Decoder = struct {
         if (h.kind % 4 == 0) return d.keep(h.number, .{ .region = b });
         if (d.page == null) return error.Malformed;
         if (d.striped) try d.grow(@intCast(@min(@as(u64, info.y) + b.h, max_side + 1)));
-        combine(d.page.?, b, info.x, info.y, if (d.op_overridden) info.op else d.page_op);
+        // 7.4.8.5: regions take the page's operator unless it lets them
+        // override it; an immediate refinement of the page (no
+        // references) replaces what it refined either way.
+        const refines_page = (h.kind == 42 or h.kind == 43) and h.nrefs == 0;
+        combine(d.page.?, b, info.x, info.y, if (d.op_overridden or refines_page) info.op else d.page_op);
     }
 
     fn pageInfo(d: *Decoder, body: []const u8) Error!void {
@@ -474,16 +478,17 @@ pub fn regionInfo(r: *Reader) Error!Info {
     return .{ .w = try r.int(u32), .h = try r.int(u32), .x = try r.int(u32), .y = try r.int(u32), .op = try r.int(u8) & 7 };
 }
 
-/// An MMR-coded bitmap (T.6, 6.2.6) and the byte after its data.
-pub fn mmrBitmapEnd(ctx: *Ctx, coded: []const u8, w: u32, h: u32) Error!struct { Bitmap, usize } {
-    if (w == 0 or h == 0) return .{ try ctx.bitmap(w, h), 0 };
+/// An MMR-coded bitmap (T.6, 6.2.6), the byte after its data and
+/// whether every row was in it (`ccitt.Decoded.complete`).
+pub fn mmrBitmapEnd(ctx: *Ctx, coded: []const u8, w: u32, h: u32) Error!struct { Bitmap, usize, bool } {
+    if (w == 0 or h == 0) return .{ try ctx.bitmap(w, h), 0, true };
     if (w > max_side or h > max_side) return error.TooLarge;
     const got = ccitt.decodeEnd(ctx.a, coded, .{ .k = -1, .columns = w, .black_is_1 = true }, w, h, ctx.budget) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooLarge => return error.TooLarge,
         error.Malformed => return error.Malformed,
     };
-    return .{ .{ .w = w, .h = h, .stride = (@as(usize, w) + 7) / 8, .data = got.data }, got.end };
+    return .{ .{ .w = w, .h = h, .stride = (@as(usize, w) + 7) / 8, .data = got.data }, got.end, got.complete };
 }
 
 fn mmrBitmap(ctx: *Ctx, coded: []const u8, w: u32, h: u32) Error!Bitmap {

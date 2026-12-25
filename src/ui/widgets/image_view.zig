@@ -66,6 +66,8 @@ const State = struct {
     cy: f32 = 0,
     /// Where a drag began, and the centre then.
     grab: [4]f32 = .{ 0, 0, 0, 0 },
+    /// The press was mapped and set `grab`: the drag is on.
+    grabbed: bool = false,
     /// An animation's start and last frame time.
     start: ?i64 = null,
     last: i64 = 0,
@@ -121,12 +123,18 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         if (target != id or e != .scroll) continue;
         const notches = if (e.scroll.steps_y != 0) e.scroll.steps_y else e.scroll.y / 40;
         const to = std.math.clamp(z * std.math.pow(f32, step, -notches), fit, most);
-        const p = f.pointer orelse @TypeOf(f.pointer.?){ .x = mid_x, .y = mid_y };
+        // In the space it's laid out in (review of #997: a transform).
+        const p = if (f.pointer) |raw| f.layoutPoint(raw) orelse continue else @TypeOf(f.pointer.?){ .x = mid_x, .y = mid_y };
         zoomAt(st, z, to, p.x, p.y, mid_x, mid_y);
         z = to;
     };
-    if (i.pressed) st.grab = .{ i.pressed_at.x, i.pressed_at.y, st.cx, st.cy };
-    if (i.active) if (f.pointer) |p| {
+    if (i.pressed) {
+        const p = f.layoutPoint(i.pressed_at);
+        st.grabbed = p != null;
+        if (p) |q| st.grab = .{ q.x, q.y, st.cx, st.cy };
+    }
+    if (!i.active) st.grabbed = false;
+    if (i.active and st.grabbed) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         st.cx = st.grab[2] - (p.x - st.grab[0]) / z;
         st.cy = st.grab[3] - (p.y - st.grab[1]) / z;
     };
@@ -276,6 +284,27 @@ test "#240: the wheel zooms about the pointer: the image point under it stays th
     try f.end();
 }
 
+test "review of #997: a view moved by a transform zooms about the image point drawn under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var r: Result = undefined;
+    var img: Rect = undefined;
+    for (0..2) |k| {
+        // Image point (100, 50) is drawn at (150, 75).
+        if (k == 1) wheel(&t.ui, 150, 75, -2);
+        var f = try t.frame(400, 300, 1);
+        try f.pushTransform(.translation(100, 50));
+        r = try shown(&f, photo);
+        try f.popTransform();
+        try f.end();
+        img = imageRect(&f).bounds;
+    }
+    try testing.expect(r.zoom > 0.5);
+    try testing.expectApproxEqAbs(50, img.x + 100 * r.zoom, 0.01);
+    try testing.expectApproxEqAbs(25, img.y + 50 * r.zoom, 0.01);
+}
+
 test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, fit, show 100 % and pan" {
     var t: t_ui.TestUi = undefined;
     try t.init();
@@ -338,6 +367,39 @@ test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, f
     try f.end();
     try testing.expect(r.fitted);
     try testing.expectEqual(0.5, r.zoom);
+}
+
+test "review of #997: a press that can't be mapped (a singular transform) starts no drag: held after, the image stays" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    _ = try shown(&f, photo);
+    try f.end();
+    t_ui.click(&t.ui, 100, 50); // focus
+    f = try t.frame(300, 200, 1);
+    _ = try shown(&f, photo);
+    try f.end();
+    t_ui.key(&t.ui, .@"1");
+    f = try t.frame(300, 200, 1);
+    _ = try shown(&f, photo);
+    try f.end();
+    t_ui.key(&t.ui, .right); // panned since the last grab
+    f = try t.frame(300, 200, 1);
+    _ = try shown(&f, photo);
+    try f.end();
+    const before = imageRect(&f).bounds;
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 100, .y = 50 } });
+    t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 100, .y = 50 } });
+    f = try t.frame(300, 200, 1);
+    try f.pushTransform(.scaling(0, 0));
+    _ = try shown(&f, photo);
+    try f.popTransform();
+    try f.end();
+    f = try t.frame(300, 200, 1); // still held, the pointer where it was
+    _ = try shown(&f, photo);
+    try f.end();
+    try testing.expectEqual(before, imageRect(&f).bounds);
 }
 
 test "#240: past the grid zoom, pixels are squares (nearest) with a line between each; never past the most zoom" {

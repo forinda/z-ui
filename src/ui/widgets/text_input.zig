@@ -74,7 +74,9 @@ const edit = @import("edit.zig");
 /// How a text field is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) the box's (with `frame`): `background`, `border`,
+    /// `shadows`, `outline` its focused edge.
     style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
@@ -256,11 +258,20 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
     return .{ textAt(text, p, password), textAt(text, under, password) };
 }
 
+/// An event's x in the space the field is laid out in (review of #997:
+/// a transform around it, its style's own).
+fn localX(f: *const Ui.Frame, x: f32, y: f32) f32 {
+    return (f.layoutPoint(.{ .x = x, .y = y }) orelse return x).x;
+}
+
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     const id = f.id(src, opts.key);
+    // A field shows no hover of its own: only a style's hover variant.
+    // Its focused look whatever brought the focus, as its edge (#960).
+    const was = f.interaction(id);
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .hover = was.hovered and !opts.disabled and opts.style.states.hover != null, .focused = was.focused and !opts.disabled, .disabled = opts.disabled }, .{});
+    defer sty.end();
     // Its input never reaches debug clients (#943), disabled or not.
     if (opts.password) try f.sensitive.append(f.arena, id);
     const st = try f.state(State, id);
@@ -295,7 +306,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                     st.clicks = if (again) st.clicks % 3 + 1 else 1;
                     st.click_time = b.time;
                     st.click_at = .{ b.x, b.y };
-                    const at = try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password);
+                    const at = try pointed(f, text.items, size, localX(f, b.x, b.y) - x0 + st.scroll, opts.password);
                     // ponytail: a drag after a double or triple click leaves
                     // the selection (GTK grows it by words); add when asked.
                     st.dragging = st.clicks == 1;
@@ -319,13 +330,13 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
                 input = true;
                 took_focus = true;
                 f.focus(id); // routing already did (`Sense.paste`), unless built by hand
-                ed.move((try pointed(f, text.items, size, b.x - x0 + st.scroll, opts.password))[0], false);
+                ed.move((try pointed(f, text.items, size, localX(f, b.x, b.y) - x0 + st.scroll, opts.password))[0], false);
                 if (try f.pastePrimary()) |s| {
                     if (try ed.pasted(s)) ed.result.changed = true;
                 } else st.primary_pending = true;
             },
             .pointer_motion => |m| if (st.dragging and f.faces.len > 0) {
-                st.caret = (try pointed(f, text.items, size, m.x - x0 + st.scroll, opts.password))[0];
+                st.caret = (try pointed(f, text.items, size, localX(f, m.x, m.y) - x0 + st.scroll, opts.password))[0];
             },
             .pointer_leave => st.dragging = false,
             // The rest go to the field focused when each came (a Tab between
@@ -395,7 +406,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         .disabled = opts.disabled,
         .caret = .of(shownAt(text.items, st.caret, opts.password), shownAt(text.items, st.anchor, opts.password), shown.len),
     });
-    try draw(f, rect, i, st, text.items, shown, opts);
+    try draw(f, rect, i, st, text.items, shown, opts, sty.look);
     ed.result.id = id;
     ed.result.texts = texts;
     return ed.result;
@@ -408,14 +419,15 @@ fn textX(f: *const Ui.Frame, rect: Rect) f32 {
 
 /// Pointer, scrolling and drawing; `shown` is the text as drawn (bullets
 /// for a password).
-fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, shown_text: []const u8, opts: Options) error{OutOfMemory}!void {
+fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, shown_text: []const u8, opts: Options, look: common.Look) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-        if (i.focused) try common.focusEdge(f, rect, radius);
+        // Disabled, the theme's fill: it looks disabled.
+        try common.paintBox(f, rect, .all(radius), look.unless(opts.disabled), if (opts.disabled) c.surface else c.background);
+        if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        if (i.focused) try common.focusEdgeWith(f, rect, radius, look.outline);
     }
     if (f.faces.len == 0) return;
 
@@ -466,7 +478,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     // #937 review: a password's keys go to no input method (as GTK's
     // and Qt's IM modules go direct for a password purpose): none is told
     // it has a caret, so Wayland's text-input, XIM and fcitx/IBus leave it.
-    if (i.focused and !opts.password) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+    // Where the caret is drawn (#954): through the transforms open here.
+    if (i.focused and !opts.password) {
+        const drawn = f.drawnRect(caret);
+        f.text_area = .{ .x = drawn.x, .y = drawn.y, .w = drawn.w, .h = drawn.h };
+    }
 }
 
 /// The edits one frame's keys and text make.
@@ -1599,4 +1615,31 @@ test "#427: room kept at the end holds no text or caret; a field without a frame
         try testing.expect(t_ui.first(&f, .border) == null);
         for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.bounds, rect));
     }
+}
+
+test "review of #997: a field moved 100 px places its caret and drags a selection where its text is drawn" {
+    var fd: Field = undefined;
+    try fd.init("hello");
+    defer fd.deinit();
+    fd.opts.style = .{ .transform = .{ .translate = .{ 100, 0 } } };
+    try fd.frame();
+    try fd.press(fd.xOf(1) + 100, 0, .{});
+    try testing.expectEqual(1, fd.st().caret);
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = fd.xOf(1) + 100, .y = 20, .time = 5000 } });
+    fd.t.ui.addEvent(.{ .pointer_motion = .{ .x = fd.xOf(4) + 100, .y = 20 } });
+    fd.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = fd.xOf(4) + 100, .y = 20, .time = 5030 } });
+    try fd.frame();
+    try testing.expectEqual(1, fd.st().anchor);
+    try testing.expectEqual(4, fd.st().caret);
+}
+
+test "review of #954: a field moved by its style tells the input method where its caret is drawn" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    try fd.key(.right);
+    const at = fd.f.text_area.?.x;
+    fd.opts.style = .{ .transform = .{ .translate = .{ 50, 0 } } };
+    try fd.frame();
+    try testing.expectApproxEqAbs(at + 50, fd.f.text_area.?.x, 0.5);
 }

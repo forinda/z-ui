@@ -119,10 +119,12 @@ pub const Scroll = struct {
     fn drag(f: *const Ui.Frame, id: Id, track: Span, seen: Span, now_len: f32, view: f32, content: f64, grab: *f32, comptime along: enum { x, y }) ?f64 {
         const i = f.interaction(id);
         if (!i.active) return null;
-        const p = f.pointer orelse return null;
+        // In the space the bar is laid out in (review of #997).
+        const p = f.layoutPoint(f.pointer orelse return null) orelse return null;
         const pos = if (along == .x) p.x else p.y;
         if (i.pressed) {
-            const at = if (along == .x) i.pressed_at.x else i.pressed_at.y;
+            const q = f.layoutPoint(i.pressed_at) orelse return null;
+            const at = if (along == .x) q.x else q.y;
             const on_thumb = at >= seen.start and at < seen.start + seen.len;
             grab.* = if (on_thumb and seen.len > 0) (at - seen.start) / seen.len else 0.5;
             // Grabbed and not moved yet: nothing moves (even if a wheel
@@ -161,7 +163,7 @@ pub const Scroll = struct {
         const overlay = style.track.a == 0;
         const i = try f.interact(id, if (overlay) bar.thumb else bar.track, .{ .click = true });
         // Lit while held, or with the pointer on the thumb itself.
-        const on_thumb = if (f.pointer) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false;
+        const on_thumb = if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| p.x >= bar.thumb.x and p.x < bar.thumb.x + bar.thumb.w and p.y >= bar.thumb.y and p.y < bar.thumb.y + bar.thumb.h else false else false;
         const hot = i.active or (i.hovered and on_thumb);
         const radius = @min(bar.thumb.w, bar.thumb.h) / 2;
         if (style.track.a != 0) try f.draw(.{ .rect = .{ .bounds = bar.track, .color = style.track } });
@@ -394,6 +396,30 @@ test "pressing the track jumps there, then drags" {
     try testing.expectEqual(25, s.barRects(b).vertical.?.thumb.y);
     _ = try frameWithBars(&ui, &s, b, &.{.{ .pointer_motion = .{ .x = 105, .y = 41 } }});
     try testing.expectEqual(31, s.barRects(b).vertical.?.thumb.y);
+}
+
+test "review of #997: a scrollbar moved by a transform jumps and drags where it's drawn" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var s: Scroll = .{};
+    const b = barBounds(100, 550);
+    // Drawn 100 px down: the track at 110..160, the thumb 110..130.
+    const steps = [_]Event{
+        .{ .pointer_enter = .{ .x = 105, .y = 135 } },
+        .{ .pointer_button = .{ .button = .left, .pressed = true, .x = 105, .y = 135 } },
+        .{ .pointer_motion = .{ .x = 105, .y = 141 } },
+    };
+    const want = [_]f32{ 10, 25, 31 };
+    for (steps, want) |e, w| {
+        ui.addEvent(e);
+        var f = try ui.begin(200, 300, 1);
+        try f.pushTransform(.translation(0, 100));
+        try s.update(&f, testId(1), b);
+        try s.bars(&f, testId(1), b, test_style);
+        try f.popTransform();
+        try f.end();
+        try testing.expectEqual(w, s.barRects(b).vertical.?.thumb.y);
+    }
 }
 
 test "bars draw a track and a thumb, brighter under the pointer" {

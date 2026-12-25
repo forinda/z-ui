@@ -93,7 +93,8 @@ gpa: std.mem.Allocator,
 /// Where requests run: `Ui.run` sets it to its `io` when null. Requests
 /// need concurrency (`Io.Threaded`).
 io: ?Io = null,
-/// Woken when an answer is ready (`Ui.run` sets it).
+/// Nudged when an answer is ready (`Ui.run` sets it; #835: the loop
+/// wakes and builds only the window that hears it, `answered`).
 waker: ?*Waker = null,
 /// Created with the first request; its connections are kept for the
 /// next ones to the same host.
@@ -521,6 +522,9 @@ const Job = struct {
     save: ?Save = null,
     /// zui's own (`fetchOwn`): answered only through `takeOwn`.
     own: bool = false,
+    /// Nobody will take its answer (`discardOwn`): destroyed as it ends,
+    /// never put in `done`. Under `net.mutex`.
+    discard: bool = false,
     /// A streamed body's (`Request.stream`); null for a whole one.
     stream: ?Stream = null,
     /// `Request.retry`; `tries` made after the first. In `waiting`: the
@@ -570,7 +574,7 @@ const Job = struct {
     /// none wakes the loop to look.
     fn moved(job: *Job) void {
         if (job.own) return;
-        if (job.net.quiet.swap(false, .acq_rel)) if (job.net.waker) |w| w.wake();
+        if (job.net.quiet.swap(false, .acq_rel)) if (job.net.waker) |w| w.nudge();
     }
 
     const unknown = std.math.maxInt(u64);
@@ -671,8 +675,39 @@ pub fn dropOwn(net: *Net, id: u32) bool {
     const io = net.io orelse return true;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
+    return net.dropOwnLocked(id);
+}
+
+/// Ends own request `id` (`fetchOwn`) for good: an answer that came, or
+/// one waiting to be tried again, dropped now; one in flight stopped and
+/// destroyed as its task ends, never answered. Nothing of it is left to
+/// count against `max_requests`.
+pub fn discardOwn(net: *Net, id: u32) void {
+    // Released (no Io): no task runs, what's left is in `done`.
+    const io = net.io orelse {
+        _ = net.dropOwnLocked(id);
+        return;
+    };
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    for (net.jobs.items) |j| if (j.own and j.id == id) {
+        j.discard = true;
+        j.cancelled.store(true, .release);
+        j.stop.set(io);
+        return;
+    };
+    _ = net.dropOwnLocked(id);
+}
+
+fn dropOwnLocked(net: *Net, id: u32) bool {
     for (net.done.items, 0..) |j, i| if (j.own and j.id == id) {
         _ = net.done.orderedRemove(i);
+        j.destroy();
+        return true;
+    };
+    // One waiting to be tried again has no task: gone now, never sent again.
+    for (net.waiting.items, 0..) |j, i| if (j.own and j.id == id) {
+        _ = net.waiting.swapRemove(i);
         j.destroy();
         return true;
     };
@@ -1074,7 +1109,7 @@ pub fn cancel(net: *Net, id: u32) void {
         j.outcome = error.Cancelled;
         net.done.appendAssumeCapacity(j); // room made by fetch
         // No task left to wake the loop for its answer.
-        if (net.waker) |w| w.wake();
+        if (net.waker) |w| w.nudge();
         return;
     };
 }
@@ -1133,7 +1168,7 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
             j.outcome = error.Timeout;
             net.done.appendAssumeCapacity(j); // room made by fetch
             // No task left to wake the loop for its answer.
-            if (net.waker) |wk| wk.wake();
+            if (net.waker) |wk| wk.nudge();
             continue;
         }
         net.jobs.ensureUnusedCapacity(net.gpa, 1) catch {
@@ -1352,7 +1387,7 @@ pub fn takeChunks(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]cons
     // A finished stream has no task left to wake the loop: its next
     // chunk or its answer, the next turn's.
     for (net.done.items) |j| if (j.stream != null and j.head_sent) {
-        if (net.waker) |w| w.wake();
+        if (net.waker) |w| w.nudge();
         break;
     };
     return out;
@@ -1543,13 +1578,17 @@ fn finish(net: *Net, job: *Job) void {
         defer net.mutex.unlock(io);
         const i = std.mem.indexOfScalar(*Job, net.jobs.items, job).?; // put there by fetch
         _ = net.jobs.orderedRemove(i);
+        if (job.discard) {
+            job.destroy(); // nobody takes it (`discardOwn`)
+            return;
+        }
         if (retries(job)) {
             job.resetCounts(); // listed at nothing while it waits
             job.hint_ms = retryAfter(job);
             job.due_ms = null;
             net.waiting.appendAssumeCapacity(job); // room made by fetch
             log.info("request {d}: tried again ({d} of {d})", .{ job.id, job.tries + 1, job.retry.?.attempts });
-            if (net.waker) |w| w.wake(); // `poll` sets its time
+            if (net.waker) |w| w.nudge(); // `poll` sets its time
             return;
         }
         // Logged from copies: once in `done`, `take` may free it.
@@ -1559,7 +1598,7 @@ fn finish(net: *Net, job: *Job) void {
     }
     // Its id and error only: URLs and headers carry tokens.
     if (outcome) |_| {} else |err| log.info("request {d} failed: {t}", .{ id, err });
-    if (net.waker) |w| w.wake();
+    if (net.waker) |w| w.nudge();
 }
 
 /// Whether `job`, just ended, is tried again (`Request.retry`).
@@ -1638,7 +1677,7 @@ fn restart(net: *Net, job: *Job, now_ms: i64) void {
         _ = net.jobs.pop();
         job.outcome = error.Network;
         net.done.appendAssumeCapacity(job); // room made by fetch
-        if (net.waker) |w| w.wake();
+        if (net.waker) |w| w.nudge();
     };
 }
 
@@ -2048,6 +2087,8 @@ fn exchange(job: *Job, added: []const Header) Error!void {
                 const n = @min(b.len - at, 16 * 1024);
                 bw.writer.writeAll(b[at..][0..n]) catch return error.Network;
                 bw.flush() catch return error.Network;
+                // Through TLS's buffer too: `sent` is what the system took.
+                req.connection.?.flush() catch return error.Network;
                 at += n;
                 job.sent.store(at, .release);
                 job.moved();
@@ -2110,7 +2151,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
             net.mutex.lockUncancelable(net.io.?);
             job.head_ready = true;
             net.mutex.unlock(net.io.?);
-            if (net.waker) |w| w.wake();
+            if (net.waker) |w| w.nudge();
         }
         if (method == .HEAD or head.status < 200 or head.status == 204 or head.status == 304) {
             req.reader.state = .ready; // no body: nothing to drain
@@ -2345,7 +2386,7 @@ const Pipe = struct {
             job.moved();
             rest = rest[n..];
             job.step();
-            if (first) if (net.waker) |w| w.wake();
+            if (first) if (net.waker) |w| w.nudge();
         }
     }
 };
@@ -2728,6 +2769,23 @@ test "#805: a refused connection is tried again; a cancel while waiting answers 
     try testing.expectEqual(null, t.net.poll(1_000_000));
 }
 
+test "#835 review: dropOwn of an own request waiting to be tried again drops it: never sent again, nothing left" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    const id = try t.net.fetchOwn(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 10 } }, 0);
+    try waitRetrying(&t.net, 1);
+    try testing.expect(t.net.dropOwn(id));
+    try testing.expectEqual(0, t.net.waiting.items.len);
+    try testing.expectEqual(0, t.net.done.items.len);
+    try testing.expect(!t.net.busy());
+    try testing.expectEqual(null, t.net.poll(1_000_000));
+}
+
 test "#920 review: a cancel while waiting to try again wakes the loop for its answer" {
     var t: TestCase = try .init();
     defer t.deinit();
@@ -2743,7 +2801,7 @@ test "#920 review: a cancel while waiting to try again wakes the loop for its an
     try waitRetrying(&t.net, 1);
     _ = waker.take(); // the refusal's
     t.net.cancel(id);
-    try testing.expect(waker.take());
+    try testing.expect(woken(&waker));
     try testing.expectError(error.Cancelled, (try t.one()).result);
 }
 
@@ -2779,7 +2837,7 @@ test "#920 review: a wait to try again timing out in poll wakes the loop for its
     try waitRetrying(&t.net, 1);
     _ = waker.take(); // the refusal's
     _ = t.net.poll(100);
-    try testing.expect(waker.take());
+    try testing.expect(woken(&waker));
     try testing.expectError(error.Timeout, (try t.one()).result);
 }
 
@@ -2796,6 +2854,20 @@ test "#805: a request waiting to be tried again is cancelled by release, and fre
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .base_ms = 10 } }, 0);
     _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
     try waitRetrying(&t.net, 1); // left for deinit
+}
+
+test "review of #997: discardOwn after release (no Io) drops the own answer release left" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetchOwn(.{ .url = t.url(&buf, "/"), .retry = .{ .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1);
+    t.net.release();
+    try testing.expectEqual(1, t.net.done.items.len);
+    t.net.discardOwn(id);
+    try testing.expectEqual(0, t.net.done.items.len);
+    t.net.io = testing.io;
 }
 
 test "a 404 is an answer, not an error" {
@@ -2991,6 +3063,19 @@ fn firstDeadline(net: *Net) ?i64 {
 /// the work is blocked, waiting for the server.
 /// Test-only: waits in real time until the first job's progress has
 /// stood still a while, so a poll on a stepped clock sees it as final.
+/// Test-only: whether the loop was woken (#835: a nudge, the waker's fd
+/// readable; the flag without one), all of it taken.
+fn woken(w: *Waker) bool {
+    if (w.fd < 0) {
+        // Each flag swapped once: a nudge landing between them isn't lost.
+        const nudged = w.nudged.swap(false, .acq_rel);
+        return w.requested.swap(false, .acq_rel) or nudged;
+    }
+    var p = [_]std.os.linux.pollfd{.{ .fd = w.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
+    const r = std.os.linux.poll(&p, 1, 0) == 1;
+    return w.take() or r;
+}
+
 pub fn waitQuiet(net: *Net) !void {
     var last: u64 = std.math.maxInt(u64);
     var still: usize = 0;
@@ -3469,13 +3554,13 @@ test "review: an answer releases a wait blocked on the loop's waker" {
     defer TestServer.done(c);
     _ = try c.readRequest();
     _ = waker.take(); // its start's, a first change to show (#913)
-    try testing.expect(!waker.take()); // nothing yet: the wait below blocks
+    try testing.expect(!woken(&waker)); // nothing yet: the wait below blocks
     try c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     // A wait on the fd alone, as `Ui.run`'s: only the answer's wake can
     // end it (5 s is the test failing).
     var p = [_]std.os.linux.pollfd{.{ .fd = waker.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
     try testing.expectEqual(1, std.os.linux.poll(&p, 1, 5000));
-    try testing.expect(waker.take());
+    try testing.expect(!waker.take()); // a nudge (#835): the loop looks, no frame asked
     _ = try (try t.one()).result;
 }
 
@@ -4442,7 +4527,7 @@ test "#920 review: a finished stream with more than a frame's bytes left wakes t
     }
     _ = waker.take(); // its finishing's
     try testing.expectEqual(5, (try t.net.takeChunks(t.arena.allocator()))[0].data.len);
-    try testing.expect(waker.take());
+    try testing.expect(woken(&waker));
     try testing.expectEqual(1, (try t.net.takeChunks(t.arena.allocator()))[0].data.len);
     _ = try (try t.one()).result;
 }
@@ -5156,7 +5241,7 @@ test "#913: a fetch's bytes ask a frame at most every progress_ms; poll looks ag
     _ = waker.take();
     try c.send("4");
     for (0..5000) |_| {
-        if (waker.take()) break;
+        if (woken(&waker)) break;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     } else return error.TestTimedOut;
     try testing.expectEqual(5, (try t.net.progress(t.arena.allocator()))[0].received);

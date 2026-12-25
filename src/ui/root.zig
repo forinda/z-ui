@@ -45,6 +45,15 @@ pub const Theme = @import("core/theme.zig").Theme;
 /// (`Options.style`) or a region (`Frame.pushStyle`): colors, radius,
 /// padding, text size.
 pub const Style = @import("core/theme.zig").Style;
+/// A theme and named styles read from a ZON file (#957): `Styles.load`,
+/// `get`, `write`; `styles` also has `loadTheme` and `FileOf`.
+pub const Styles = @import("core/styles.zig").Styles;
+/// The styles file's format (#957): `load`, `loadTheme`, `FileOf`,
+/// `audit`, its bounds.
+pub const styles = @import("core/styles.zig");
+/// A styles file read again as it changes, its last good set kept and
+/// what's wrong shown in an error bar (#957).
+pub const LiveStyles = @import("builder/live_styles.zig").LiveStyles;
 /// The contrast audit's pairs as JSON, for tools outside Zig.
 pub const theme_pairs = @import("core/theme_pairs.zig");
 /// A widget ID (`Ui.Frame.id`).
@@ -96,6 +105,23 @@ pub const stats = @import("core/stats.zig");
 /// The app's timers, watched fds and posts from other threads, heard in
 /// frames (`Ui.sources`, `Ui.post`).
 pub const Sources = @import("core/Sources.zig");
+/// Reactive values (#834): a value set from any thread that builds again
+/// only the windows that read it (`State`), and one computed from others
+/// (`Derived`); `core/state.zig`.
+pub const state = @import("core/state.zig");
+/// A value set from any thread; frames reading it are built again when
+/// it changes (`state.State`).
+pub const State = state.State;
+/// A value computed from others, again only when one moved
+/// (`state.Derived`).
+pub const Derived = state.Derived;
+/// Data loaded from a server by key, as frames read it (#835): loading,
+/// loaded, stale, failed, retried, mutations rolled back when refused
+/// (`core/Resource.zig`).
+pub const Resource = @import("core/Resource.zig").Resource;
+/// Why a `Resource` key has no value: the fetch didn't start, the
+/// network failed, the status wasn't 2xx, or the body didn't parse.
+pub const ResourceFailure = @import("core/Resource.zig").Failure;
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
@@ -114,6 +140,8 @@ pub const DrawList = @import("render/DrawList.zig");
 /// Dirty rectangles: what changes between two draw lists (`damage.diff`),
 /// for a renderer of its own or a benchmark.
 pub const damage = @import("render/damage.zig");
+/// Transforms on any subtree (#954): `matrixAt`, `usable`, `groupBounds`.
+pub const transform = @import("render/transform.zig");
 /// Vector paths for the draw list's `path` command: segments (`Builder`:
 /// lines, curves, arcs), fills, strokes, gradients, transforms.
 pub const path = @import("render/path.zig");
@@ -346,6 +374,11 @@ pub const clipboard = @import("platform/formats.zig");
 /// A small typed settings store in a text file the user can edit:
 /// read with budgets, saved atomically (`Settings.load`, `save`).
 pub const Settings = @import("core/Settings.zig");
+/// An app's state, a plain struct, kept in a JSON file: typed,
+/// versioned (upgrade functions from older shapes), saved atomically
+/// after changes, a file that doesn't read kept aside (#838,
+/// `Persisted.load`, `changed`, `poll`, `save`).
+pub const Persisted = @import("core/Persisted.zig").Persisted;
 /// Media by name, loaded once off the frame thread and shared (#880,
 /// `Ui.assets`, `Frame.asset`).
 pub const Assets = @import("core/Assets.zig");
@@ -449,6 +482,8 @@ test {
     _ = @import("net/SignIn.zig");
     _ = @import("net/test_server.zig");
     _ = @import("core/Sources.zig");
+    _ = @import("core/state.zig");
+    _ = @import("core/Resource.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
@@ -568,6 +603,7 @@ test {
     _ = @import("render/Rasterizer.zig");
     _ = @import("render/DrawList.zig");
     _ = @import("render/path.zig");
+    _ = @import("render/transform.zig");
     _ = @import("render/software.zig");
     _ = @import("render/png.zig");
     _ = @import("render/pdf_writer.zig");
@@ -576,6 +612,9 @@ test {
     _ = @import("builder/builder.zig");
     _ = @import("builder/screen.zig");
     _ = @import("builder/live.zig");
+    _ = @import("builder/watch.zig");
+    _ = @import("builder/live_styles.zig");
+    _ = @import("core/styles.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");
@@ -611,6 +650,8 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("core/validate.zig");
+    _ = @import("core/value.zig");
+    _ = @import("core/Persisted.zig");
     _ = @import("widgets/label.zig");
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");

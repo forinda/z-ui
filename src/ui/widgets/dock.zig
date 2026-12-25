@@ -192,7 +192,7 @@ const State = struct {
     popup_part: usize = 0,
 };
 
-const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false };
+const Divider = struct { offset: f32 = 0, time: u32 = 0, primed: bool = false, grabbed: bool = false };
 
 /// A dock being built: its center, then each area shown (`next`).
 pub const DockView = struct {
@@ -624,14 +624,18 @@ fn divider(v: *DockView, e: Edge, room: Rect, length: f32, opts: Options) !void 
     }.of;
     var toggle = false;
     var want: ?f32 = null;
+    // In the space the dock is laid out in (review of #997).
     if (i.pressed) {
-        ds.offset = reach(e, room, i.pressed_at) - px;
+        const q = f.layoutPoint(i.pressed_at);
+        ds.grabbed = q != null;
+        if (q) |p| ds.offset = reach(e, room, p) - px;
         const t = pane.pressTime(f);
         toggle = ds.primed and t != 0 and t -% ds.time <= common.doubleClickMs(f);
         ds.primed = !toggle and t != 0;
         ds.time = t;
     }
-    if (i.active and !i.pressed) if (f.pointer) |p| {
+    if (!i.active) ds.grabbed = false;
+    if (i.active and !i.pressed and ds.grabbed) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         const w = reach(e, room, p) - ds.offset;
         // Below half its minimum it snaps hidden; out again, it's back.
         if (w < lo / 2) {
@@ -895,6 +899,9 @@ const Scene = struct {
     /// A dropdown in the center at its foot, its list opening over the
     /// bottom area.
     center_dropdown: bool = false,
+    /// The dock built through this (review of #997), in a window twice
+    /// as big.
+    moved: ?@import("../render/path.zig").Transform = null,
 
     fn stripActions(ctx: *anyopaque, f: *Ui.Frame, i: usize, rect: Rect) anyerror!void {
         const s: *Scene = @ptrCast(@alignCast(ctx));
@@ -918,7 +925,9 @@ const Scene = struct {
     }
 
     fn frame(s: *Scene) !void {
-        s.f = try s.t.frame(s.w, s.h, 1);
+        const big: f32 = if (s.moved != null) 2 else 1;
+        s.f = try s.t.frame(big * s.w, big * s.h, 1);
+        if (s.moved) |tr| try s.f.pushTransform(tr);
         var o = s.opts;
         if (s.actions) o.strip_actions = .{ .ctx = s, .build = stripActions };
         var v = try beginDock(&s.f, @src(), .{ .x = 0, .y = 0, .w = s.w, .h = s.h }, &s.d, o);
@@ -937,6 +946,7 @@ const Scene = struct {
         s.focus_after = null;
         try v.end();
         _ = try button.button(&s.f, @src(), .{ .x = 700, .y = 0, .w = 80, .h = 24 }, "Toolbar", .{});
+        if (s.moved != null) try s.f.popTransform();
         try s.f.end();
     }
 
@@ -1030,6 +1040,35 @@ test "#749: the divider is a separator with a range in percent; dragged, it resi
     const h = s.node(.region, "Terminal").?.bounds.h;
     try testing.expectEqual(@round(0.3 * 599) + 60, h);
     try testing.expectApproxEqAbs(h / 599, s.d.areas.get(.bottom).size, 0.002);
+}
+
+test "review of #997: a dock stretched by a transform resizes an area by the divider's drag as drawn" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.moved = .scaling(1, 2);
+    try s.frame();
+    try s.drag("Bottom Panel", 0, -120); // 60 laid out
+    try testing.expectEqual(@round(0.3 * 599) + 60, s.d.areas.get(.bottom).px);
+}
+
+test "review of #997: a divider pressed where it can't be mapped (a singular transform) isn't dragged after" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const px = s.d.areas.get(.bottom).px;
+    const b = s.node(.separator, "Bottom Panel").?.bounds;
+    const x = b.x + b.w / 2;
+    const y = b.y + b.h / 2;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } });
+    s.moved = .scaling(0, 0);
+    try s.frame();
+    s.moved = null;
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = x, .y = y - 60 } });
+    try s.frame();
+    try testing.expectEqual(px, s.d.areas.get(.bottom).px);
 }
 
 test "#749: dragged below half its minimum the area hides, dragged out again in the same drag it's back" {

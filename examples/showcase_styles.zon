@@ -1,0 +1,63 @@
+// The showcase's look (#957): named styles over the app's theme, read
+// at run time (`zui.Styles.load`) and, in a Debug run, again as this
+// file is saved (`zui.LiveStyles`). The file brings its own theme, the
+// dark preset: a frosted panel's tint has to read over whatever is
+// behind the glass, black or white, so its text and tint belong to one
+// scheme. Paints under text are translucent tints over that theme.
+.{
+    .theme = .{ .scheme = .dark, .colors = .{ .background = "#1e1e2e", .surface = "#181825", .text = "#cdd6f4", .text_muted = "#959bb3", .accent = "#89b4fa", .caret = "#f5e0dc", .selection = "#434c68", .selection_unfocused = "#313244", .border = "#7f849c", .control = "#313244", .control_hover = "#45475a", .on_accent = "#11111b", .scrollbar = "#6c7086d9", .scrollbar_hot = "#9399b2a0", .invalid = "#f38ba8", .warning = "#f9e2af" }, .syntax = .{ .keyword = .{ .color = "#cba6f7" }, .function = .{ .color = "#89b4fa" }, .type = .{ .color = "#f9e2af" }, .variable = .{ .color = "#cdd6f4" }, .constant = .{ .color = "#f38ba8" }, .string = .{ .color = "#a6e3a1" }, .number = .{ .color = "#fab387" }, .comment = .{ .color = "#9399b2", .italic = true }, .operator = .{ .color = "#89dceb" }, .punctuation = .{ .color = "#9399b2" }, .property = .{ .color = "#b4befe" }, .tag = .{ .color = "#cba6f7" }, .attribute = .{ .color = "#f9e2af" }, .namespace = .{ .color = "#b4befe" }, .macro = .{ .color = "#94e2d5" }, .escape = .{ .color = "#f5c2e7" }, .label = .{ .color = "#74c7ec" }, .@"error" = .{ .color = "#f38ba8" }, .heading = .{ .color = "#f38ba8", .bold = true }, .emphasis = .{ .color = "#f5c2e7", .italic = true }, .strong = .{ .color = "#fab387", .bold = true }, .link = .{ .color = "#74c7ec" }, .literal = .{ .color = "#a6e3a1" } } },
+    .styles = .{
+        .card = .{
+            .radius = 12,
+            .background = .{ .linear = .{ .angle = 160, .stops = .{
+                .{ .offset = 0, .color = "#89b4fa33" },
+                .{ .offset = 1, .color = "#cba6f726" },
+            } } },
+            .shadows = .{.{ .y = 4, .blur = 12, .color = "#00000033" }},
+            .states = .{ .hover = .{
+                .transform = .{ .translate = .{ 0, -3 } },
+                .shadows = .{.{ .y = 10, .blur = 24, .color = "#0000004d" }},
+            } },
+        },
+        .primary = .{
+            .radius = 18,
+            .background = .{ .linear = .{ .angle = 90, .stops = .{
+                .{ .offset = 0, .color = "#cba6f71a" },
+                .{ .offset = 1, .color = "#89b4fa1a" },
+            } } },
+            .shadows = .{.{ .y = 2, .blur = 6, .color = "#00000033" }},
+            .states = .{
+                .hover = .{ .background = .{ .linear = .{ .angle = 90, .stops = .{
+                    .{ .offset = 0, .color = "#cba6f726" },
+                    .{ .offset = 1, .color = "#89b4fa26" },
+                } } } },
+                .pressed = .{ .transform = .{ .scale = .{ 0.96, 0.96 } } },
+                .focused = .{ .outline = .{ .width = 2, .offset = 2 } },
+            },
+        },
+        .tilted = .{
+            .background = .{ .solid = "#fab38726" },
+            .transform = .{ .rotate = -4 },
+        },
+        .quiet = .{
+            .states = .{ .disabled = .{ .opacity = 0.6 } },
+        },
+        .choice = .{
+            // The chosen segment keeps the theme's accent fill, ringed in teal.
+            .states = .{ .checked = .{ .border = .{ .width = 2, .paint = .{ .solid = "#94e2d5" } } } },
+        },
+        .stage = .{
+            .radius = 16,
+            .background = .{ .radial = .{ .center = .{ .x = 0.2, .y = 0.3 }, .stops = .{
+                .{ .offset = 0, .color = "#f472b633" },
+                .{ .offset = 0.5, .color = "#8b5cf633" },
+                .{ .offset = 1, .color = "#0ea5e933" },
+            } } },
+        },
+        .frosted = .{
+            .line_height = 1.6,
+            .background = .{ .solid = "#1e1e2ef0" },
+            .backdrop = .{ .blur = 12, .saturate = 1.4 },
+        },
+    },
+}

@@ -1,0 +1,25 @@
+// The showcase's screen (#957): built-in widgets, every look by name
+// from showcase_styles.zon (`.style_name`), none in code.
+.{ .column = .{ .padding = .xl, .gap = .lg, .width = .grow, .children = .{
+    .{ .label = .{ .text = "Showcase", .role = .title } },
+    .{ .row = .{ .gap = .lg, .width = .grow, .children = .{
+        .{ .panel = .{ .title = "Ocean", .style_name = "card", .width = .grow, .gap = .sm, .children = .{
+            .{ .label = .{ .text = "Cards lift on hover." } },
+            .{ .button = .{ .text = "Open", .style_name = "primary", .on_click = .opened } },
+        } } },
+        .{ .panel = .{ .title = "Forest", .style_name = "card", .width = .grow, .gap = .sm, .children = .{
+            .{ .label = .{ .text = "Gradients and shadows." } },
+            .{ .button = .{ .text = "Explore", .style_name = "primary", .on_click = .explored } },
+        } } },
+    } } },
+    .{ .row = .{ .gap = .md, .children = .{
+        .{ .button = .{ .text = "Tilted", .style_name = "tilted" } },
+        .{ .button = .{ .text = "Unavailable", .style_name = "quiet", .disabled = true } },
+        .{ .segmented = .{ .labels = .{ "Day", "Week", "Month" }, .bind = .range, .label = "Range", .style_name = "choice" } },
+    } } },
+    .{ .panel = .{ .style_name = "stage", .width = .grow, .padding = .lg, .children = .{
+        .{ .panel = .{ .title = "Frosted glass", .style_name = "frosted", .width = .grow, .children = .{
+            .{ .label = .{ .text = "Text over a blurred backdrop, its lines 1.6 times their size apart, so a paragraph breathes.", .wrap = true } },
+        } } },
+    } } },
+} } }

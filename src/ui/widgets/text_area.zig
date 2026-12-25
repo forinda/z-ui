@@ -19,7 +19,7 @@
 //!   view; Home/End the line's ends, Ctrl the text's; Shift selects;
 //! - Backspace/Delete, Ctrl+A/C/X/V, and with a `TextHistory`,
 //!   Ctrl+Z to undo, Ctrl+Shift+Z or Ctrl+Y to redo;
-//! - a click places the caret, a drag selects; the wheel scrolls, and
+//! - a click places the caret, a drag or Shift+click selects; the wheel scrolls, and
 //!   the caret stays in view as it moves;
 //! - text selected becomes the primary selection (read-only too); a
 //!   middle click pastes it where it lands (not read-only).
@@ -82,6 +82,18 @@
 //! (`Result.fold_toggles`). A gutter's `Mark.fold` chevrons toggle them
 //! too. Screen readers get the whole text, hidden lines and all.
 //!
+//! Atomic ranges (`Options.atomic`, given each frame): bytes that act
+//! as one piece, a mention a chat input completed. No caret stops
+//! inside one (the main one, the others, the node's caret screen
+//! readers read): the arrows and word moves step over it, Backspace or
+//! Delete next to it or a selection reaching in removes it whole (one
+//! undo step), a click inside goes to its nearer edge, a drag or
+//! Shift+click to the edge away from the anchor; typing and a preedit go
+//! in at an edge. `chip` draws one as a pill behind its text (the
+//! theme's `control` under its `text`; edged in high contrast). The
+//! main caret and anchor come back in `Result.caret` and `anchor`, for
+//! a completion reading the word at the caret.
+//!
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/textbox/ (a textbox,
 //! multiline).
 // ponytail: spans are visual only: AT-SPI's Text.GetAttributeRun
@@ -116,7 +128,14 @@
 // wrapped once and then cached (an edit reshapes its paragraph): fine
 // for notes and pages of text, not megabytes (swala's rope); lines in
 // view only when an app needs more. Arrows move in logical order, as the text field's. No
-// double-click word selection or Shift+click.
+// double-click word selection.
+// ponytail: atomic ranges: a click's nearer edge is by bytes, not
+// pixels; a chip takes no room in the layout (its pill reaches 2 px past
+// the text, over a neighbouring glyph with no space between); an undo or
+// redo drops the ranges until the next frame (they were the text's
+// before it); screen readers read a chip as its text, unmarked. Add
+// pixel distance, padding through the shaper's advances, or an AT-SPI
+// attribute when an app asks.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -174,6 +193,29 @@ pub const Options = struct {
     /// or close one (`Result.unfold`, `Result.fold_toggles`), never
     /// changes the list.
     folds: []const Fold = &.{},
+    /// Byte ranges the carets never stop inside (`Atomic`): a mention,
+    /// a tag, a chip. Given each frame; borrowed for the call.
+    atomic: []const Atomic = &.{},
+};
+
+/// Bytes `start..end` of the text that act as one piece (a mention
+/// `@path` a chat input completed): no caret stops inside. The arrows
+/// and word moves step over it; Backspace or Delete next to it, or a
+/// selection reaching into it, removes it whole, as one undo step; a
+/// click inside puts the caret at its nearer edge, a drag or a
+/// Shift+click the edge away from the selection's other end; typing and
+/// a preedit go in at an edge, never inside. Offsets are into `text` as
+/// passed, cut to it and moved back to a character's start; an empty or
+/// reversed range is dropped, and so is one overlapping another kept
+/// (the earlier, then the longer, wins). Edits the area makes in a frame
+/// move the ranges after them (one an edit reaches into is gone); an
+/// undo or redo drops them until the next frame gives them again.
+pub const Atomic = struct {
+    start: usize,
+    end: usize,
+    /// Drawn as a chip: a rounded fill (`Theme.colors.control`) behind
+    /// its text.
+    chip: bool = false,
 };
 
 /// A folded line range: line `line` (from 0, a logical line: the text
@@ -378,6 +420,45 @@ fn resolveFolds(arena: std.mem.Allocator, folds: []const Fold, count: usize) err
     return out.items[0..n];
 }
 
+/// `ranges` over `text` (see `Atomic`): cut, the bad ones dropped,
+/// sorted, apart. In `arena`.
+fn resolveAtoms(arena: std.mem.Allocator, text: []const u8, ranges: []const Atomic) error{OutOfMemory}![]Atomic {
+    var out: std.ArrayList(Atomic) = .empty;
+    errdefer out.deinit(arena);
+    for (ranges) |r| {
+        const a = edit.boundary(text, r.start);
+        const b = edit.boundary(text, r.end);
+        if (a < b) try out.append(arena, .{ .start = a, .end = b, .chip = r.chip });
+    }
+    // By start, the longer first, then the caller's order (a stable sort).
+    std.mem.sort(Atomic, out.items, {}, struct {
+        fn before(_: void, x: Atomic, y: Atomic) bool {
+            return if (x.start != y.start) x.start < y.start else x.end > y.end;
+        }
+    }.before);
+    var n: usize = 0;
+    for (out.items) |r| if (n == 0 or r.start >= out.items[n - 1].end) {
+        out.items[n] = r;
+        n += 1;
+    };
+    out.shrinkRetainingCapacity(n);
+    return out.toOwnedSlice(arena);
+}
+
+/// The range of `atoms` (sorted, apart) with `p` strictly inside it.
+fn atomAt(atoms: []const Atomic, p: usize) ?Atomic {
+    // The last starting before `p`.
+    var a: usize = 0;
+    var b = atoms.len;
+    while (a < b) {
+        const mid = (a + b) / 2;
+        if (atoms[mid].start < p) a = mid + 1 else b = mid;
+    }
+    if (a == 0) return null;
+    const r = atoms[a - 1];
+    return if (p < r.end) r else null;
+}
+
 /// What happened to the area this frame.
 pub const Result = struct {
     /// The text changed.
@@ -397,6 +478,11 @@ pub const Result = struct {
     unfold: []const usize = &.{},
     /// Ctrl+Shift+[ and Ctrl+Shift+], in order. In the frame's arena.
     fold_toggles: []const FoldToggle = &.{},
+    /// The main caret and its selection's other end once this frame's
+    /// input is in (bytes into the text): where a completion reads the
+    /// word being typed.
+    caret: usize = 0,
+    anchor: usize = 0,
 };
 
 /// The text's lines on screen (`Result.visible`), top to bottom. A line
@@ -527,6 +613,12 @@ const Layout = struct {
     glyph_top: f32,
     baseline: f32,
     glyph_h: f32,
+    /// Where selections and span backgrounds go in a line, from its top.
+    band_top: f32,
+    band_h: f32,
+    /// Where carets go in a line: the glyphs' box within the line's.
+    caret_top: f32,
+    caret_h: f32,
 
     fn height(l: Layout) f32 {
         return l.line_h * @as(f32, @floatFromInt(l.lines.len));
@@ -688,12 +780,30 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds
             if (resume_at == null) break;
         }
     }
-    const m = metricsOf(f.faces, used.items, size);
+    const font = metricsOf(f.faces, used.items, size);
+    const m = measure.withLineHeight(font, size, f.theme.line_height);
     const line_h = @max(1, @ceil(m.height));
     const glyph_h = @ceil(m.ascent + m.descent);
     const glyph_top = @round((line_h - glyph_h) / 2);
     for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
-    return .{ .lines = lines.items, .count = count, .folds = spans.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+    // A style's line height (#959): selections fill the line box, so
+    // lines selected together touch; the font's line, its glyphs' box,
+    // as before. Carets kept inside the line box either way (the font's
+    // glyph box always is).
+    const boxed = measure.lineHeight(f.theme.line_height) != null;
+    return .{
+        .lines = lines.items,
+        .count = count,
+        .folds = spans.items,
+        .line_h = line_h,
+        .glyph_top = glyph_top,
+        .baseline = glyph_top + @round(m.ascent),
+        .glyph_h = glyph_h,
+        .band_top = if (boxed) 0 else glyph_top,
+        .band_h = if (boxed) line_h else glyph_h,
+        .caret_top = @max(0, glyph_top),
+        .caret_h = @min(glyph_h, line_h),
+    };
 }
 
 /// Whether any of `flats` conceals text in `from..to`.
@@ -911,6 +1021,7 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
 
     var ed: Editor = .{ .f = f, .gpa = gpa, .text = text, .st = st, .opts = opts, .width = inner.w, .view_h = inner.h };
     ed.result.id = id;
+    ed.atoms = try resolveAtoms(f.arena, text.items, opts.atomic);
     // The text changed under the carets: those it brought together are one.
     if (st.more_n > 0) ed.merge();
     // Where code puts it, even in a fold: it asks the fold open below.
@@ -921,71 +1032,81 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     }
     // A middle click focused it this frame.
     var took_focus = false;
-    if (f.faces.len > 0) for (f.events, 0..) |e, n| switch (e) {
-        .pointer_button => |b| if (b.button == .left) {
-            const on_area = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
-            if (b.pressed and on_area) {
-                const s = st.scroll;
-                const l = try ed.lines();
-                if (l.pillAt(f, b.x - inner.x + @as(f32, @floatCast(s.x)), b.y - inner.y + @as(f32, @floatCast(s.y)))) |fs| {
-                    // The placeholder: open it, the caret at its header's
-                    // end (VS Code's).
-                    try ed.askUnfold(fs.k);
-                    ed.place(.{ .at = fs.at }, false);
-                    continue;
-                }
-                // A middle-click paste still being read was for where
-                // the caret was: this press puts it elsewhere.
-                st.primary_pending = false;
-                // Alt adds a caret there (the main one, which a drag
-                // moves); a plain click leaves one.
-                if (b.mods.alt) ed.pushMain() else st.more_n = 0;
-                try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
-                ed.merge();
-                st.dragging = true;
-            } else if (!b.pressed) st.dragging = false;
-        } else if (!opts.disabled and !opts.read_only and common.middlePressed(f, n, id, i)) {
-            // A middle-click paste: the primary selection at the point,
-            // the area focused, the clipboard left alone.
-            took_focus = true;
-            f.focus(id); // routing already did (`Sense.paste`), unless built by hand
-            st.more_n = 0;
-            try ed.moveTo(try ed.pointAt(inner, b.x, b.y), false);
-            if (try f.pastePrimary()) |s| {
-                if (try ed.insert(s)) ed.result.changed = true;
-            } else st.primary_pending = true;
-        },
-        .pointer_motion => |m| if (st.dragging) {
-            try ed.moveTo(try ed.pointAt(inner, m.x, m.y), true);
-            // Merged before an edit later in the frame uses the ranges.
-            if (st.more_n > 0) ed.merge();
-        },
-        .pointer_leave => st.dragging = false,
-        else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
-            .text => |t| if (!opts.read_only and try ed.insert(t.slice())) {
-                ed.result.changed = true;
-            },
-            .preedit => |p| if (!opts.read_only) {
-                st.preedit = p;
-                ed.follow = true;
-            },
-            // The event doesn't say which read is in: each waits until
-            // its own gives text (as text_input.zig's, with its limit).
-            .paste => if (!opts.read_only) {
-                if (st.paste_pending) if (try f.paste()) |s| {
-                    st.paste_pending = false;
-                    if (try ed.insert(s)) ed.result.changed = true;
-                };
-                if (st.primary_pending) if (try f.pastePrimary()) |s| {
+    if (f.faces.len > 0) for (f.events, 0..) |e, n| {
+        // Code, a merge or a stale range may have put a caret inside.
+        ed.keepOut();
+        switch (e) {
+            .pointer_button => |b| if (b.button == .left) {
+                const on_area = if (f.targets.len == f.events.len) f.targets[n] == id and id != .none else i.pressed;
+                if (b.pressed and on_area) {
+                    const s = st.scroll;
+                    const l = try ed.lines();
+                    const at = local(f, b.x, b.y);
+                    if (l.pillAt(f, at.x - inner.x + @as(f32, @floatCast(s.x)), at.y - inner.y + @as(f32, @floatCast(s.y)))) |fs| {
+                        // The placeholder: open it, the caret at its header's
+                        // end (VS Code's).
+                        try ed.askUnfold(fs.k);
+                        ed.place(.{ .at = fs.at }, false);
+                        continue;
+                    }
+                    // A middle-click paste still being read was for where
+                    // the caret was: this press puts it elsewhere.
                     st.primary_pending = false;
+                    // Alt adds a caret there (the main one, which a drag
+                    // moves); a plain click leaves one.
+                    if (b.mods.alt) ed.pushMain() else st.more_n = 0;
+                    // Shift extends the main selection.
+                    const extend = b.mods.shift and !b.mods.alt;
+                    try ed.moveTo(try ed.pointAt(inner, at.x, at.y, extend), extend);
+                    ed.merge();
+                    st.dragging = true;
+                } else if (!b.pressed) st.dragging = false;
+            } else if (!opts.disabled and !opts.read_only and common.middlePressed(f, n, id, i)) {
+                // A middle-click paste: the primary selection at the point,
+                // the area focused, the clipboard left alone.
+                took_focus = true;
+                f.focus(id); // routing already did (`Sense.paste`), unless built by hand
+                st.more_n = 0;
+                const at = local(f, b.x, b.y);
+                try ed.moveTo(try ed.pointAt(inner, at.x, at.y, false), false);
+                if (try f.pastePrimary()) |s| {
                     if (try ed.insert(s)) ed.result.changed = true;
-                };
+                } else st.primary_pending = true;
             },
-            .key => |k| if (k.pressed) try ed.key(k),
-            else => {},
-        },
+            .pointer_motion => |m| if (st.dragging) {
+                const at = local(f, m.x, m.y);
+                try ed.moveTo(try ed.pointAt(inner, at.x, at.y, true), true);
+                // Merged before an edit later in the frame uses the ranges.
+                if (st.more_n > 0) ed.merge();
+            },
+            .pointer_leave => st.dragging = false,
+            else => if (!opts.disabled and common.sentTo(f, n, id, i)) switch (e) {
+                .text => |t| if (!opts.read_only and try ed.insert(t.slice())) {
+                    ed.result.changed = true;
+                },
+                .preedit => |p| if (!opts.read_only) {
+                    st.preedit = p;
+                    ed.follow = true;
+                },
+                // The event doesn't say which read is in: each waits until
+                // its own gives text (as text_input.zig's, with its limit).
+                .paste => if (!opts.read_only) {
+                    if (st.paste_pending) if (try f.paste()) |s| {
+                        st.paste_pending = false;
+                        if (try ed.insert(s)) ed.result.changed = true;
+                    };
+                    if (st.primary_pending) if (try f.pastePrimary()) |s| {
+                        st.primary_pending = false;
+                        if (try ed.insert(s)) ed.result.changed = true;
+                    };
+                },
+                .key => |k| if (k.pressed) try ed.key(k),
+                else => {},
+            },
+        }
     };
     if (!i.active) st.dragging = false;
+    ed.keepOut();
     // A drag or code may have taken the main caret over another.
     if (st.more_n > 0) ed.merge();
     // The caret or the selection's other end inside a fold (put there by
@@ -1026,6 +1147,8 @@ pub fn textArea(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         .caret = .of(shown.caret, shown.anchor, shown.value.len),
     });
     try draw(f, id, rect, inner, i, &ed);
+    ed.result.caret = st.caret;
+    ed.result.anchor = st.anchor;
     return ed.result;
 }
 
@@ -1049,6 +1172,65 @@ const Editor = struct {
     /// Folds to open (`Result.unfold`) and the fold keys, in the arena.
     unfold: std.ArrayList(usize) = .empty,
     toggles: std.ArrayList(FoldToggle) = .empty,
+    /// `opts.atomic` resolved (`resolveAtoms`), moved by the frame's
+    /// edits; in the arena.
+    atoms: []Atomic = &.{},
+
+    /// The carets moved out of the atomic ranges: a caret alone to the
+    /// nearer edge, a selection's ends outward, so it holds them whole.
+    fn keepOut(ed: *Editor) void {
+        if (ed.atoms.len == 0) return;
+        const out = struct {
+            fn of(atoms: []const Atomic, c: *Cursor) void {
+                if (c.caret == c.anchor) {
+                    const r = atomAt(atoms, c.caret) orelse return;
+                    c.caret = if (c.caret - r.start <= r.end - c.caret) r.start else r.end;
+                    c.anchor = c.caret;
+                    c.upstream = false;
+                    return;
+                }
+                const back = c.caret < c.anchor;
+                if (atomAt(atoms, c.caret)) |r| {
+                    c.caret = if (back) r.start else r.end;
+                    c.upstream = false;
+                }
+                if (atomAt(atoms, c.anchor)) |r| c.anchor = if (back) r.end else r.start;
+            }
+        }.of;
+        var main = ed.save();
+        const was = main;
+        out(ed.atoms, &main);
+        ed.load(main);
+        // Moved off its place: kept in view, as any caret code moves.
+        if (main.caret != was.caret or main.anchor != was.anchor) ed.follow = true;
+        for (ed.st.more[0..ed.st.more_n]) |*c| out(ed.atoms, c);
+        if (ed.st.more_n > 0) ed.merge();
+    }
+
+    /// `c` grown to hold every atomic range it reaches into.
+    fn widen(ed: *const Editor, c: *Spot) void {
+        if (atomAt(ed.atoms, c.lo)) |r| c.lo = r.start;
+        if (atomAt(ed.atoms, c.hi)) |r| c.hi = r.end;
+    }
+
+    /// The atomic ranges after the edits `cuts` made (each put `put`
+    /// bytes): those after an edit moved by it, one an edit reached
+    /// into gone. Nothing allocated.
+    fn moveAtoms(ed: *Editor, cuts: []const Spot, put: usize) void {
+        var n: usize = 0;
+        next: for (ed.atoms) |r| {
+            var delta: isize = 0;
+            for (cuts) |c| {
+                if (c.lo == c.hi and put == 0) continue;
+                if (c.hi <= r.start) {
+                    delta += @as(isize, @intCast(put)) - @as(isize, @intCast(c.hi - c.lo));
+                } else if (c.lo < r.end) continue :next;
+            }
+            ed.atoms[n] = .{ .start = @intCast(@as(isize, @intCast(r.start)) + delta), .end = @intCast(@as(isize, @intCast(r.end)) + delta), .chip = r.chip };
+            n += 1;
+        }
+        ed.atoms = ed.atoms[0..n];
+    }
 
     fn askUnfold(ed: *Editor, k: usize) error{OutOfMemory}!void {
         if (std.mem.indexOfScalar(usize, ed.unfold.items, k) == null) try ed.unfold.append(ed.f.arena, k);
@@ -1063,10 +1245,15 @@ const Editor = struct {
         return ed.lay.?;
     }
 
-    /// The caret nearest a point on screen.
-    fn pointAt(ed: *Editor, inner: Rect, x: f32, y: f32) error{OutOfMemory}!Place {
+    /// The caret nearest a point on screen, out of the atomic ranges:
+    /// at the nearer edge, or extending a selection the edge away from
+    /// its anchor.
+    fn pointAt(ed: *Editor, inner: Rect, x: f32, y: f32, extend: bool) error{OutOfMemory}!Place {
         const s = ed.st.scroll;
-        return (try ed.lines()).pointed(ed.text.items, x - inner.x + @as(f32, @floatCast(s.x)), y - inner.y + @as(f32, @floatCast(s.y)));
+        const p = (try ed.lines()).pointed(ed.text.items, x - inner.x + @as(f32, @floatCast(s.x)), y - inner.y + @as(f32, @floatCast(s.y)));
+        const r = atomAt(ed.atoms, p.at) orelse return p;
+        const end = if (extend) p.at > ed.st.anchor else r.end - p.at < p.at - r.start;
+        return .{ .at = if (end) r.end else r.start };
     }
 
     /// The caret moved, not by typing: the word being typed ends.
@@ -1084,8 +1271,10 @@ const Editor = struct {
     /// the fold runs to the text's end).
     fn moveTo(ed: *Editor, p: Place, extend: bool) error{OutOfMemory}!void {
         var to = p;
-        if (ed.opts.folds.len > 0) if ((try ed.lines()).foldAt(p.at)) |fs| {
-            to = .{ .at = if (p.at > ed.st.caret) fs.resume_at orelse fs.at else fs.at };
+        // Over an atomic range, the way it goes.
+        if (atomAt(ed.atoms, p.at)) |r| to = .{ .at = if (p.at > ed.st.caret) r.end else r.start };
+        if (ed.opts.folds.len > 0) if ((try ed.lines()).foldAt(to.at)) |fs| {
+            to = .{ .at = if (to.at > ed.st.caret) fs.resume_at orelse fs.at else fs.at };
         };
         ed.place(to, extend);
     }
@@ -1243,6 +1432,8 @@ const Editor = struct {
             st.more_n += 1;
         }
         ed.merge();
+        // The ranges were the text's before the step: unknown now.
+        ed.atoms = &.{};
         ed.lay = null;
         ed.follow = true;
         ed.result.changed = true;
@@ -1423,7 +1614,10 @@ const Editor = struct {
     fn selections(ed: *Editor) error{OutOfMemory}![]Spot {
         const ms = try ed.marks();
         const cuts = try ed.f.arena.alloc(Spot, ms.len);
-        for (ms, cuts) |mk, *c| c.* = .{ .lo = @min(mk.cur.caret, mk.cur.anchor), .hi = @max(mk.cur.caret, mk.cur.anchor), .mark = mk };
+        for (ms, cuts) |mk, *c| {
+            c.* = .{ .lo = @min(mk.cur.caret, mk.cur.anchor), .hi = @max(mk.cur.caret, mk.cur.anchor), .mark = mk };
+            ed.widen(c);
+        }
         return cuts;
     }
 
@@ -1441,6 +1635,8 @@ const Editor = struct {
                 (if (word) edit.wordRight(t, at) else edit.nextCluster(t, at));
             c.lo = @min(at, to);
             c.hi = @max(at, to);
+            // Next to an atomic range: it goes whole.
+            ed.widen(c);
             // Into a fold: open it rather than delete unseen text.
             if (ed.opts.folds.len > 0) if ((try ed.lines()).foldIn(c.lo, c.hi)) |fs| {
                 c.lo = at;
@@ -1514,6 +1710,7 @@ const Editor = struct {
             if (c.lo == c.hi and s.len == 0) continue;
             ed.text.replaceRangeAssumeCapacity(c.lo, c.hi - c.lo, s);
         }
+        ed.moveAtoms(cuts, s.len);
         // Each caret after what it put, moved by the edits before it.
         var buf: [max_carets]Mark = undefined;
         const ms = buf[0..cuts.len];
@@ -1637,25 +1834,38 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const nl_w = @round(f.theme.text_sizes.body * f.scale / 3);
     const base = if (ed.opts.disabled) c.text_muted else c.text;
     const under = underlineAt(f);
+    // Chips, moved past a preedit (shown at the caret, never inside one).
+    const atoms = try f.arena.dupe(Atomic, ed.atoms);
+    for (atoms) |*r| if (r.start >= st.caret) {
+        r.start += pre.len;
+        r.end += pre.len;
+    };
+    const chip_pad = @round(2 * f.scale);
     for (l.lines) |ln| {
         const top = oy + ln.y;
         if (top + l.line_h < rect.y or top > rect.y + rect.h) continue;
         const line_text = shown[ln.start..ln.end];
         const here_flats = within(flats, ln.start, ln.end);
+        // Under everything: a pill behind each piece of a chip's text.
+        for (atoms) |r| if (r.chip and r.start < ln.end and r.end > ln.start) for (try piecesOf(f.arena, ln, line_text, .{ .start = r.start, .end = r.end })) |sp| {
+            const pill: Rect = .{ .x = ox + ln.x + sp.x0 - chip_pad, .y = top + l.glyph_top, .w = sp.x1 - sp.x0 + 2 * chip_pad, .h = l.glyph_h };
+            try f.draw(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
+            if (f.theme.level == .aaa) try f.draw(.{ .border = .{ .bounds = pill, .color = c.border, .width = edge, .radius = .all(pill.h / 2) } });
+        };
         // Span backgrounds (search hits) under the selection, as editors
         // draw them.
         for (here_flats) |fl| if (fl.background) |bg| for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.band_top, .w = sp.x1 - sp.x0, .h = l.band_h }, .color = bg } });
         };
         for (sels.items) |sel| if (sel[0] <= ln.end and sel[1] > ln.start) {
             const a = @max(sel[0], ln.start) - ln.start;
             const b = @min(sel[1], ln.end) - ln.start;
             if (a < b) for (try hit.selection(f.arena, ln.run, line_text, a, b)) |sp| {
-                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.band_top, .w = sp.x1 - sp.x0, .h = l.band_h }, .color = sel_color } });
             };
             // The newline selected too: a sliver past the line's end.
             if (!ln.soft and sel[1] > ln.end and ln.end < shown.len) {
-                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.band_top, .w = nl_w, .h = l.band_h }, .color = sel_color } });
             }
         };
         const colored = try colorsIn(f.arena, here_flats, ln.start, ln.end, base, sels.items);
@@ -1672,15 +1882,20 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
             pill.y += oy;
             try f.draw(.{ .rect = .{ .bounds = pill, .color = c.control, .radius = .all(pill.h / 2) } });
             try icon.icon(f, pill, lucide.ellipsis, .{ .size = pill.h / f.scale, .color = c.text_muted });
-            if (i.hovered) if (f.pointer) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
+            if (i.hovered) if (f.pointer) |raw| if (f.layoutPoint(raw)) |pt| if (pt.x >= pill.x and pt.x < pill.x + pill.w and pt.y >= pill.y and pt.y < pill.y + pill.h) {
                 f.cursor = .pointer;
             };
         }
     }
-    if (shown.len == 0) {
-        try label.draw(f, .{ .x = ox, .y = oy, .w = inner.w, .h = l.line_h }, ed.opts.placeholder, .{ .color = c.text_muted });
+    if (shown.len == 0 and ed.opts.placeholder.len > 0) {
+        // On the first line's baseline, where typed text sits, at any
+        // line height (#959); past the area the clip cuts it.
+        const dir = bidi.paragraphDirection(ed.opts.placeholder);
+        const r = try f.textRun(f.faces, ed.opts.placeholder, f.theme.text_sizes.body * f.scale, dir);
+        const x = if (dir == .rtl or f.direction == .rtl) ox + inner.w - r.width else ox;
+        try text_run.draw(&f.list, f.arena, r, x, oy + l.baseline, c.text_muted);
     }
-    const caret: Rect = .{ .x = @round(ox + cp.x), .y = oy + cy32 + l.glyph_top, .w = edge, .h = l.glyph_h };
+    const caret: Rect = .{ .x = @round(ox + cp.x), .y = oy + cy32 + l.caret_top, .w = edge, .h = l.caret_h };
     if (pre.len > 0) {
         const ln = l.lines[cp.k];
         const a = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min(st.caret -| ln.start, ln.end - ln.start));
@@ -1692,14 +1907,24 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.caret_top, .w = edge, .h = l.caret_h }, .color = c.caret } });
         };
     }
     try f.draw(.pop_clip);
     ed.result.visible = try visibleOf(f.arena, l, oy, clip, .{ .at = st.caret, .n = pre.len }, cp.k);
     ed.result.visible.scroll_y = st.scroll.y;
     try st.scroll.bars(f, scroll_id, bounds, f.theme.scrollbar());
-    if (i.focused) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+    // Where it's drawn (review of #997: through a transform around it).
+    if (i.focused) {
+        const drawn = f.drawnRect(caret);
+        f.text_area = .{ .x = drawn.x, .y = drawn.y, .w = drawn.w, .h = drawn.h };
+    }
+}
+
+/// An event's point in the space the area is laid out in (review of
+/// #997: a transform around it).
+fn local(f: *const Ui.Frame, x: f32, y: f32) @import("../platform/event.zig").Event.Point {
+    return f.layoutPoint(.{ .x = x, .y = y }) orelse .{ .x = x, .y = y };
 }
 
 /// The logical lines of `l` (drawn with its top at `oy`) with a row in
@@ -1892,6 +2117,8 @@ const Area = struct {
     f: Ui.Frame = undefined,
     opts: Options = .{},
     last: Result = .{},
+    /// The area built moved this far right (a transform).
+    moved_by: ?f32 = null,
 
     /// Focused, the caret at the start.
     fn init(a: *Area, s: []const u8) !void {
@@ -1917,7 +2144,9 @@ const Area = struct {
         a.f.primary = a.prim.clipboard();
         var o = a.opts;
         o.history = &a.history;
+        if (a.moved_by) |d| try a.f.pushTransform(.translation(d, 0));
         a.last = try textArea(&a.f, here, box, testing.allocator, &a.text, o);
+        if (a.moved_by != null) try a.f.popTransform();
         try a.f.end();
     }
 
@@ -1954,6 +2183,20 @@ const Area = struct {
         return layout(&a.f, a.text.items, innerOf(&a.f, box).w, try flatten(a.f.arena, a.text.items, a.opts.spans), a.opts.folds);
     }
 };
+
+test "review of #997: an area moved 100 px places its caret where its text is drawn and tells the input method there" {
+    var a: Area = undefined;
+    try a.init("hello world, hello");
+    defer a.deinit();
+    try a.key(.end);
+    const at = a.f.text_area.?.x;
+    a.moved_by = 100;
+    try a.frame();
+    try testing.expectApproxEqAbs(at + 100, a.f.text_area.?.x, 0.5);
+    t_ui.click(&a.t.ui, box.x + 2 + 100, box.y + 2); // the drawn start
+    try a.frame();
+    try testing.expectEqual(0, a.caret());
+}
 
 test "typing goes in at the caret; Enter starts a new line; Ctrl+Enter submits" {
     var a: Area = undefined;
@@ -2013,6 +2256,142 @@ test "a paragraph wraps with the lines around it in place, empty ones included" 
     try testing.expectEqual(a.text.items.len, last.start); // after the final newline
     try testing.expectEqualStrings("end", a.text.items[l.lines[l.lines.len - 2].start..l.lines[l.lines.len - 2].end]);
     for (l.lines, 0..) |ln, k| try testing.expectEqual(l.line_h * @as(f32, @floatFromInt(k)), ln.y);
+}
+
+test "#959: at a style's line height (1, 1.5, 2) rows are its multiple of the size apart, glyphs centred; carets, clicks, Up/Down and selections follow the line box" {
+    for ([_]f32{ 1, 1.5, 2 }) |mult| {
+        var a: Area = undefined;
+        try a.init("first\nsecond\nthird");
+        defer a.deinit();
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const size = a.f.theme.text_sizes.body;
+        const l = try a.lines();
+        const line_h = @max(@ceil(mult * size), l.glyph_h); // never under the glyphs
+        try testing.expectEqual(line_h, l.line_h);
+        for (l.lines, 0..) |ln, k| try testing.expectEqual(line_h * @as(f32, @floatFromInt(k)), ln.y);
+        // The glyphs' box centred in the line, its baseline a whole pixel.
+        try testing.expectEqual(@round((line_h - l.glyph_h) / 2), l.glyph_top);
+        try testing.expectEqual(@round(l.baseline), l.baseline);
+        const inner = innerOf(&a.f, box);
+        try testing.expectEqual(line_h, a.last.visible.row_h);
+        try testing.expectEqual(l.baseline, a.last.visible.baseline);
+        var on_lines: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .glyph) {
+            const k = @round((c.glyph.y - inner.y - l.baseline) / line_h);
+            try testing.expectEqual(inner.y + k * line_h + l.baseline, c.glyph.y);
+            on_lines += 1;
+        };
+        try testing.expect(on_lines > 0);
+        // A click on the middle of the third line: its start.
+        t_ui.click(&a.t.ui, inner.x + 1, inner.y + 2 * line_h + line_h / 2);
+        try a.frame();
+        try testing.expectEqual(13, a.caret());
+        // Up keeps the column, a line up.
+        try a.key(.right);
+        try a.key(.up);
+        try testing.expectEqual(7, a.caret());
+        // The caret inside its line box.
+        var carets: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.caret)) {
+            try testing.expect(c.rect.bounds.y >= inner.y + line_h - 0.01);
+            try testing.expect(c.rect.bounds.y + c.rect.bounds.h <= inner.y + 2 * line_h + 0.01);
+            carets += 1;
+        };
+        try testing.expectEqual(1, carets);
+        // A selection over all three lines: each line's part its whole line
+        // box, touching the next, none overlapping.
+        a.st().anchor = 0;
+        a.st().caret = a.text.items.len;
+        try a.frame();
+        var tops: [8]f32 = undefined;
+        var n: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+            try testing.expectEqual(line_h, c.rect.bounds.h);
+            if (n == 0 or tops[n - 1] != c.rect.bounds.y) {
+                tops[n] = c.rect.bounds.y;
+                n += 1;
+            }
+        };
+        try testing.expectEqual(3, n);
+        for (tops[0..n], 0..) |y, k| try testing.expectEqual(inner.y + line_h * @as(f32, @floatFromInt(k)), y);
+    }
+}
+
+test "#959 review: a placeholder sits on the first line's baseline at line heights 1, 1.5 and 2, inside the area's clip" {
+    for ([_]?f32{ null, 1, 1.5, 2 }) |mult| {
+        var a: Area = undefined;
+        try a.init("");
+        defer a.deinit();
+        a.opts.placeholder = "Message";
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const l = try a.lines();
+        const inner = innerOf(&a.f, box);
+        var glyphs: usize = 0;
+        var clipped = false;
+        var depth: usize = 0;
+        for (a.f.list.commands.items) |c| switch (c) {
+            .push_clip => depth += 1,
+            .pop_clip => depth -= 1,
+            .glyph => |g| {
+                try testing.expectEqual(inner.y + l.baseline, g.y);
+                try testing.expectEqual(a.f.theme.colors.text_muted, g.color);
+                clipped = clipped or depth > 0;
+                glyphs += 1;
+            },
+            else => {},
+        };
+        try testing.expectEqual("Message".len, glyphs);
+        try testing.expect(clipped);
+    }
+}
+
+test "#959: with no line height set a text area lays out as it did: the font's line, selections in the glyphs' box" {
+    var a: Area = undefined;
+    try a.init("first\nsecond");
+    defer a.deinit();
+    const before = try a.lines();
+    const m = measure.lineMetricsFor(a.f.faces, "first", a.f.theme.text_sizes.body);
+    try testing.expectEqual(@max(1, @ceil(m.height)), before.line_h);
+    a.st().anchor = 0;
+    a.st().caret = a.text.items.len;
+    try a.frame();
+    for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+        try testing.expectEqual(before.glyph_h, c.rect.bounds.h);
+    };
+    // NaN or 0 are no line height.
+    for ([_]f32{ std.math.nan(f32), 0, -2 }) |bad| {
+        a.t.ui.theme.line_height = bad;
+        try a.frame();
+        try testing.expectEqual(before.line_h, (try a.lines()).line_h);
+    }
+}
+
+test "#959: in a font with a line gap, selections fill the glyphs' box with no line height set, the whole line box with one" {
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{}; // a line gap of 90 units, glyphs for A..C
+    defer tf.deinit();
+    var a: Area = undefined;
+    try a.init("ABC\nCBA");
+    defer a.deinit();
+    var gap = try Font.parse(try tf.build(false));
+    var faces = [_]Face{.{ .font = &gap, .id = try a.t.ui.glyphs.addFont(gap) }};
+    a.t.ui.faces = &faces;
+    a.st().anchor = 0;
+    a.st().caret = a.text.items.len;
+    for ([_]?f32{ null, 1.5 }) |mult| {
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const l = try a.lines();
+        try testing.expect(l.glyph_h < l.line_h or mult != null);
+        var n: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+            try testing.expectEqual(if (mult == null) l.glyph_h else l.line_h, c.rect.bounds.h);
+            n += 1;
+        };
+        try testing.expect(n >= 2);
+    }
 }
 
 test "Up and Down keep the column the caret had, across shorter lines" {
@@ -2859,6 +3238,42 @@ test "out of memory anywhere in frames with spans comes back as an error, leakin
             }
         }
     }.run, .{});
+}
+
+test "#959 golden: a wrapped label, a rich label with a link and a text area with a selection at line heights 1, 1.5 and 2; dark, light and high contrast, audited" {
+    const golden = @import("../render/golden.zig");
+    const audit = @import("../core/audit.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const rich = @import("rich_label.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var texts: [3]std.ArrayList(u8) = @splat(.empty);
+    defer for (&texts) |*x| x.deinit(testing.allocator);
+    for (&texts) |*x| try x.appendSlice(testing.allocator, "one line\ntwo lines\nthree");
+    const prose = "Lines spaced by the style, half above and half below.";
+    const spans = [_]rich.Span{.{ .start = 16, .end = 19, .link = "https://example.org" }};
+    inline for (.{ "line_height_dark", "line_height_light", "line_height_high_contrast_dark", "line_height_high_contrast_light" }, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        var f = try t.frame(480, 330, 1);
+        for ([_]f32{ 1, 1.5, 2 }, 0..) |mult, row| {
+            try f.pushStyle(.{ .line_height = mult });
+            defer f.pop();
+            const y: f32 = 10 + 110 * @as(f32, @floatFromInt(row));
+            try f.pushId(f.id(@src(), row));
+            defer f.popId();
+            try label.label(&f, .{ .x = 10, .y = y, .w = 140, .h = 100 }, prose, .{ .wrap = true });
+            _ = try rich.richLabel(&f, @src(), .{ .x = 165, .y = y, .w = 140, .h = 100 }, prose, &spans, .{});
+            _ = try textArea(&f, @src(), .{ .x = 320, .y = y, .w = 150, .h = 100 }, testing.allocator, &texts[row], .{ .label = "Notes", .select = .{ .anchor = 4, .caret = 13 } });
+        }
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        var found = try audit.audit(testing.allocator, audit.Input.fromFrame(&f, b));
+        defer found.deinit();
+        try found.expectAccessible(.{});
+    }
 }
 
 test "golden: syntax spans across a wrap and a right-to-left string, wavy underlines, a search hit under the selection; dark, light and high contrast" {
@@ -3852,4 +4267,366 @@ test "#734: a text area in a Ui without fonts draws nothing and says its value, 
     };
     try testing.expectEqualStrings("key=\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}", value);
     try f.end();
+}
+
+/// The point on screen where the caret at byte `at` is drawn, on its
+/// row's middle.
+fn bytePoint(a: *Area, at: usize) !struct { x: f32, y: f32 } {
+    const l = try a.lines();
+    const c = l.caretOf(a.text.items, .{ .at = at });
+    const inner = innerOf(&a.f, box);
+    return .{ .x = inner.x + c.x, .y = inner.y + l.lines[c.k].y + l.line_h / 2 };
+}
+
+fn nodeCaret(a: *Area) !@TypeOf(@as(@import("../core/semantics.zig").Node, undefined).caret) {
+    for (a.f.semantics.nodes.items) |n| if (n.role == .text_input) return n.caret;
+    return error.NoNode;
+}
+
+const mention = "hi @ada there"; // "@ada" is bytes 3..7
+const ada: []const Atomic = &.{.{ .start = 3, .end = 7, .chip = true }};
+
+test "#998: Result gives the main caret and anchor once the frame's input is in: a click and Shift+keys in one frame" {
+    var a: Area = undefined;
+    try a.init("hello world");
+    defer a.deinit();
+    const p = try bytePoint(&a, 5);
+    t_ui.click(&a.t.ui, p.x, p.y);
+    t_ui.keyWith(&a.t.ui, .right, .{ .shift = true });
+    t_ui.keyWith(&a.t.ui, .right, .{ .shift = true });
+    try a.frame();
+    try testing.expectEqual(7, a.last.caret);
+    try testing.expectEqual(5, a.last.anchor);
+    // Options.select sets them; the Result reads them back.
+    a.opts.select = .{ .anchor = 11, .caret = 6 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(6, a.last.caret);
+    try testing.expectEqual(11, a.last.anchor);
+}
+
+test "#998: the arrows and word moves step over an atomic range whole" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    a.place(3);
+    try a.key(.right);
+    try testing.expectEqual(7, a.caret());
+    try a.key(.left);
+    try testing.expectEqual(3, a.caret());
+    a.place(7);
+    try a.keyWith(.left, .{ .ctrl = true }); // a word move into "ada"
+    try testing.expectEqual(3, a.caret());
+    try a.keyWith(.right, .{ .shift = true });
+    try testing.expectEqual(7, a.last.caret);
+    try testing.expectEqual(3, a.last.anchor);
+    // From past its end, Left stops at its end; Backspace there takes
+    // the space alone.
+    a.place(8);
+    try a.key(.left);
+    try testing.expectEqual(7, a.caret());
+    a.place(8);
+    try a.key(.backspace);
+    try testing.expectEqualStrings("hi @adathere", a.text.items);
+}
+
+test "#998: Backspace or Delete next to a range removes it whole, one undo step; redo removes it again" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    a.place(7);
+    try a.key(.backspace);
+    try testing.expectEqualStrings("hi  there", a.text.items);
+    try testing.expectEqual(3, a.caret());
+    try a.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings(mention, a.text.items);
+    try testing.expectEqual(7, a.caret());
+    try a.keyWith(.z, .{ .ctrl = true, .shift = true });
+    try testing.expectEqualStrings("hi  there", a.text.items);
+    try a.keyWith(.z, .{ .ctrl = true });
+    a.place(3);
+    try a.key(.delete);
+    try testing.expectEqualStrings("hi  there", a.text.items);
+    // A selection reaching in, made by code, takes it whole too.
+    try a.keyWith(.z, .{ .ctrl = true });
+    a.opts.select = .{ .anchor = 0, .caret = 5 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(7, a.last.caret);
+    try a.key(.backspace);
+    try testing.expectEqualStrings(" there", a.text.items);
+    // An anchor inside goes outward too.
+    try a.keyWith(.z, .{ .ctrl = true });
+    a.opts.select = .{ .anchor = 5, .caret = 13 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(3, a.last.anchor);
+    a.opts.select = .{ .anchor = 5, .caret = 0 };
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqual(7, a.last.anchor);
+}
+
+test "#998: an undo drops the ranges for the rest of its frame: they were the text's before it" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    a.place(7);
+    try a.key(.backspace);
+    try testing.expectEqualStrings("hi  there", a.text.items);
+    a.opts.atomic = &.{.{ .start = 4, .end = 9 }}; // "there", as the caller now sees it
+    try a.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings(mention, a.text.items);
+    try testing.expectEqual(7, a.last.caret); // where it was, not moved by a stale range
+}
+
+test "#998: a caret put inside by code and typing in one frame: the text goes in at the nearer edge" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    a.opts.select = .{ .anchor = 5, .caret = 5 };
+    t_ui.typeText(&a.t.ui, "x");
+    try a.frame();
+    a.opts.select = null;
+    try testing.expectEqualStrings("hi x@ada there", a.text.items);
+    try testing.expectEqual(4, a.last.caret);
+}
+
+test "#998: a click inside puts the caret at the nearer edge; a drag and a Shift+click take the range whole" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    var p = try bytePoint(&a, 4);
+    t_ui.click(&a.t.ui, p.x, p.y);
+    try a.frame();
+    try testing.expectEqual(3, a.last.caret);
+    p = try bytePoint(&a, 6);
+    t_ui.click(&a.t.ui, p.x, p.y);
+    try a.frame();
+    try testing.expectEqual(7, a.last.caret);
+    // Shift+click from the start: the selection takes it.
+    a.place(0);
+    p = try bytePoint(&a, 4);
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = p.x, .y = p.y, .mods = .{ .shift = true } } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = p.x, .y = p.y, .mods = .{ .shift = true } } });
+    try a.frame();
+    try testing.expectEqual(0, a.last.anchor);
+    try testing.expectEqual(7, a.last.caret);
+    // A drag from the end back into it.
+    const from = try bytePoint(&a, 13);
+    const to = try bytePoint(&a, 6);
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = from.x, .y = from.y } });
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = from.x, .y = from.y } });
+    a.t.ui.addEvent(.{ .pointer_motion = .{ .x = to.x, .y = to.y } });
+    try a.frame();
+    try testing.expectEqual(13, a.last.anchor);
+    try testing.expectEqual(3, a.last.caret);
+    a.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = to.x, .y = to.y } });
+    try a.frame();
+}
+
+test "#998: a click inside and typing in one frame: the text goes in at the edge; a key after it steps over the moved range" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    const p = try bytePoint(&a, 4);
+    t_ui.click(&a.t.ui, p.x, p.y);
+    t_ui.typeText(&a.t.ui, "x");
+    t_ui.key(&a.t.ui, .right); // over "@ada", now at 4..8
+    try a.frame();
+    try testing.expectEqualStrings("hi x@ada there", a.text.items);
+    try testing.expectEqual(8, a.last.caret);
+    // A range removed is gone for the frame's later keys.
+    a.opts.atomic = &.{.{ .start = 4, .end = 8 }};
+    a.place(8);
+    t_ui.key(&a.t.ui, .backspace);
+    t_ui.key(&a.t.ui, .right);
+    try a.frame();
+    try testing.expectEqualStrings("hi x there", a.text.items);
+    try testing.expectEqual(5, a.last.caret);
+}
+
+test "#998: several carets stay out of ranges: each steps over, each Backspace removes its own whole" {
+    var a: Area = undefined;
+    try a.init("@a x @b y");
+    defer a.deinit();
+    a.opts.atomic = &.{ .{ .start = 0, .end = 2 }, .{ .start = 5, .end = 7 } };
+    a.place(0);
+    a.st().more[0] = .{ .caret = 5, .anchor = 5 };
+    a.st().more_n = 1;
+    try a.key(.right);
+    try expectCarets(&a, &.{ 2, 7 });
+    try a.key(.backspace);
+    try testing.expectEqualStrings(" x  y", a.text.items);
+    try expectCarets(&a, &.{ 0, 3 });
+    try a.keyWith(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("@a x @b y", a.text.items);
+    try expectCarets(&a, &.{ 2, 7 });
+    // Carets put inside by code are moved out, to the nearer edge.
+    a.place(1);
+    a.st().more[0] = .{ .caret = 6, .anchor = 6 };
+    a.st().more_n = 1;
+    try a.frame();
+    try expectCarets(&a, &.{ 0, 5 });
+}
+
+test "#998: ranges at the text's start and end" {
+    var a: Area = undefined;
+    try a.init("@a b @c");
+    defer a.deinit();
+    a.opts.atomic = &.{ .{ .start = 0, .end = 2 }, .{ .start = 5, .end = 7 } };
+    a.place(0);
+    try a.key(.right);
+    try testing.expectEqual(2, a.caret());
+    try a.keyWith(.end, .{ .ctrl = true });
+    try a.key(.left);
+    try testing.expectEqual(5, a.caret());
+    try a.key(.delete);
+    try testing.expectEqualStrings("@a b ", a.text.items);
+    a.place(2);
+    try a.key(.backspace);
+    try testing.expectEqualStrings(" b ", a.text.items);
+}
+
+test "#998: hostile ranges: past the end, reversed, empty, mid-character or overlapping are cut or dropped" {
+    const text = "a\u{e9}b@cd ef"; // é is bytes 1..3
+    const got = try resolveAtoms(testing.allocator, text, &.{
+        .{ .start = 9, .end = 400 }, // cut to 9..10
+        .{ .start = 6, .end = 4 }, // reversed
+        .{ .start = 5, .end = 5 }, // empty
+        .{ .start = 2, .end = 4 }, // mid-character: 1..4
+        .{ .start = 3, .end = 6 }, // overlaps the one before: dropped
+        .{ .start = 4, .end = 7, .chip = true }, // starts at its end: kept
+        .{ .start = 4, .end = 6 }, // inside one kept: dropped
+        .{ .start = std.math.maxInt(usize), .end = std.math.maxInt(usize) }, // past it all
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(Atomic, &.{
+        .{ .start = 1, .end = 4 },
+        .{ .start = 4, .end = 7, .chip = true },
+        .{ .start = 9, .end = 10 },
+    }, got);
+}
+
+test "#998: random ranges and keys never leave a caret inside a range kept" {
+    var a: Area = undefined;
+    try a.init("the quick @brown fox\njumps @over the lazy dog");
+    defer a.deinit();
+    var prng = std.Random.DefaultPrng.init(998);
+    const r = prng.random();
+    const keys = [_]Key{ .left, .right, .up, .down, .home, .end, .backspace, .delete };
+    for (0..200) |_| {
+        var ranges: [6]Atomic = undefined;
+        for (&ranges) |*x| x.* = .{ .start = r.uintAtMost(usize, a.text.items.len + 4), .end = r.uintAtMost(usize, a.text.items.len + 4) };
+        a.opts.atomic = &ranges;
+        if (r.boolean()) a.place(r.uintAtMost(usize, a.text.items.len));
+        t_ui.keyWith(&a.t.ui, keys[r.uintLessThan(usize, keys.len)], .{ .ctrl = r.boolean(), .shift = r.boolean() });
+        try a.frame();
+        // A frame with the ranges given for the text as it is now.
+        try a.frame();
+        const now = try resolveAtoms(testing.allocator, a.text.items, &ranges);
+        defer testing.allocator.free(now);
+        for (now) |x| for ([_]usize{ a.last.caret, a.last.anchor }) |p| try testing.expect(!(p > x.start and p < x.end));
+    }
+}
+
+test "review of #997: a range given around the caret moves it to an edge out of view: the view follows it" {
+    var lines: [200]u8 = undefined;
+    for (0..100) |k| lines[2 * k ..][0..2].* = "x\n".*;
+    var a: Area = undefined;
+    try a.init(&lines);
+    defer a.deinit();
+    a.st().scroll.y = 300;
+    a.place(60); // line 30
+    try a.frame();
+    try testing.expectEqual(300, a.st().scroll.y);
+    a.opts.atomic = &.{.{ .start = 0, .end = 160 }};
+    try a.frame();
+    try testing.expectEqual(0, a.last.caret);
+    try testing.expectEqual(0, a.st().scroll.y);
+}
+
+test "#998: screen readers get a caret outside ranges; a preedit shows at the edge, the chip after it" {
+    var a: Area = undefined;
+    try a.init(mention);
+    defer a.deinit();
+    a.opts.atomic = ada;
+    a.place(6);
+    try a.frame();
+    try testing.expectEqual(7, (try nodeCaret(&a)).?.at);
+    a.place(5);
+    try a.frame();
+    try testing.expectEqual(3, (try nodeCaret(&a)).?.at);
+    try testing.expectEqual(3, a.last.caret);
+    const chip = a.f.theme.colors.control;
+    const was = try rectsIn(&a.f, chip, 0, 1000);
+    try testing.expectEqual(1, was.len);
+    const before = was[0]; // the frame's arena goes with the next frame
+    a.t.ui.addEvent(.{ .preedit = Event.Preedit.init("xy", null) });
+    try a.frame();
+    const after = try rectsIn(&a.f, chip, 0, 1000);
+    try testing.expectEqual(1, after.len);
+    try testing.expect(after[0].x > before.x + 2);
+    try testing.expectEqual(before.w, after[0].w);
+}
+
+test "#998: out of memory anywhere in frames with atomic ranges comes back as an error, leaking nothing" {
+    try testing.checkAllAllocationFailures(t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try Font.parse(@import("../font/bundled.zig").sans);
+            var faces = [_]Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            var history = edit.TextHistory.init(gpa);
+            defer history.deinit();
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(gpa);
+            try text.appendSlice(gpa, mention);
+            for (0..4) |k| {
+                if (k == 1) t_ui.click(&ui, 40, 15);
+                if (k == 2) t_ui.key(&ui, .backspace);
+                if (k == 3) t_ui.keyWith(&ui, .z, .{ .ctrl = true });
+                var f = try ui.begin(300, 200, 1);
+                _ = try textArea(&f, here, box, gpa, &text, .{ .atomic = ada, .history = &history });
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "#998 golden: chips on a wrapped line, one selected, a caret after one; dark, light and high contrast, audited" {
+    const golden = @import("../render/golden.zig");
+    const audit = @import("../core/audit.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    inline for (.{ "text_area_chips_dark", "text_area_chips_light", "text_area_chips_high_contrast_dark", "text_area_chips_high_contrast_light" }, 0..) |name, k| {
+        var a: Area = undefined;
+        try a.init("ask @ada and @grace about the @compiler-backend before friday");
+        defer a.deinit();
+        a.t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        a.t.ui.high_contrast = k >= 2;
+        a.opts.label = "Message";
+        a.opts.atomic = &.{ .{ .start = 4, .end = 8, .chip = true }, .{ .start = 13, .end = 19, .chip = true }, .{ .start = 30, .end = 47, .chip = true } };
+        a.opts.select = .{ .anchor = 12, .caret = 19 };
+        try a.frame();
+        a.opts.select = null;
+        a.place(8);
+        a.f = try a.t.frame(300, 200, 1);
+        a.f.focus(a.last.id);
+        a.st().more[0] = .{ .caret = 12, .anchor = 19 };
+        a.st().more_n = 1;
+        _ = try textArea(&a.f, here, box, testing.allocator, &a.text, a.opts);
+        const b = try a.t.render(&a.f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        var found = try audit.audit(testing.allocator, audit.Input.fromFrame(&a.f, b));
+        defer found.deinit();
+        try found.expectAccessible(.{});
+    }
 }

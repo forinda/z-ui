@@ -58,6 +58,7 @@
 // texts, picked × options each frame: fine for hundreds.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Ui = @import("../core/Ui.zig");
 const Id = @import("../core/id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
@@ -76,8 +77,13 @@ const semantics = @import("../core/semantics.zig");
 
 /// How a combobox is built.
 pub const Options = struct {
-    /// Overrides for the theme's tokens (`Ui.Style`).
+    /// Overrides for the theme's tokens (`Ui.Style`); its look (#952)
+    /// the box's: `background`, `border`, `shadows`, `outline` its
+    /// focused edge, as a text field's. Its list keeps the theme.
     style: Ui.Style = .{},
+    /// A multi-select's chips' look (#952): `background`, `border`,
+    /// `shadows` (its tokens aren't read).
+    chip_style: Ui.Style = .{},
     /// Tells apart comboboxes built by the same call (in a loop).
     key: u64 = 0,
     /// What it chooses, for the semantic tree.
@@ -227,10 +233,32 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
     return .{ .chips = out, .field = l.rect(field), .height = @max(common.controlHeight(f), l.rect(root).h) };
 }
 
+/// A combobox's style for its field: its paints and states', less what
+/// the combobox's own scope applies once, the arrow's too (focused and
+/// disabled's transforms and opacity).
+fn fieldStyle(style: Ui.Style) Ui.Style {
+    var out: Ui.Style = .{ .background = style.background, .border = style.border, .shadows = style.shadows, .outline = style.outline, .states = style.states };
+    inline for (.{ "focused", "disabled" }) |name| if (@field(out.states, name)) |*v| {
+        v.transform = null;
+        v.opacity = null;
+    };
+    return out;
+}
+
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
+    // Focused (whatever brought it, as a field's edge): its field has
+    // the focus.
+    const field_src = @src();
+    const field_focused = !opts.disabled and f.interaction(Id.of(id, field_src, 0)).focused;
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .disabled = opts.disabled, .focused = field_focused }, .{});
+    defer sty.end();
+    // The chips' look, checked as a widget's own (`beginStyled`); its
+    // tokens aren't read, so none are pushed.
+    if (builtin.mode == .debug and !f.high_contrast and !opts.chip_style.isEmpty()) if (f.contrast_warned) |w| {
+        _ = w.checkStyle(f.theme, opts.chip_style, .{});
+    };
+    const chip_look: common.Look = .of(f, opts.chip_style);
     try f.pushId(id);
     defer f.popId();
     const st = try f.state(State, id);
@@ -250,8 +278,9 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         for (p.items, widths) |item, *w| w.* = chipWidth(f, item.items);
         const g = try chipLayout(f, rect.w, widths);
         field_rect = .{ .x = rect.x + g.field.x, .y = rect.y + g.field.y, .w = g.field.w, .h = g.field.h };
-        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+        // Disabled, the theme's fill: it looks disabled.
+        try common.paintBox(f, rect, .all(radius), sty.look.unless(opts.disabled), if (opts.disabled) c.surface else c.background);
+        if (sty.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         // A press on the box, between the chips, is the field's.
         const box_id: Id = .of(id, @src(), 0);
         const box = if (opts.disabled) Interaction{} else try f.interact(box_id, rect, .{ .click = true });
@@ -260,7 +289,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         var remove: ?usize = null;
         for (p.items, g.chips, 0..) |item, cr, k| {
             const chip: Rect = .{ .x = rect.x + cr.x, .y = rect.y + cr.y, .w = cr.w, .h = cr.h };
-            if (try drawChip(f, id, chip, item.items, k, opts.disabled)) remove = k;
+            if (try drawChip(f, id, chip, item.items, k, opts.disabled, chip_look)) remove = k;
         }
         try f.draw(.pop_clip);
         // Applied in event order with the keys below: the chip clicked
@@ -271,7 +300,6 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     // The field. Its keys come to `onKey` as it takes them, so the
     // combobox's edits (Escape, picks) and the field's go in event order.
     var field_node = f.semantics.nodes.items.len;
-    const field_src = @src();
     b.field = f.id(field_src, 0);
     b.seen = try f.arena.dupe(u8, text.items);
     try b.rank();
@@ -281,6 +309,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         .disabled = opts.disabled,
         .trailing = if (picked == null) arrow_w / s else 0,
         .frame = picked == null,
+        .style = if (picked == null) fieldStyle(opts.style) else .{},
         .on_key = if (opts.disabled) null else .{ .ctx = &b, .call = Builder.onKey },
     });
     std.debug.assert(b.field == typed.id);
@@ -294,7 +323,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     if (typed.changed) b.changed = true;
     // Typed after the last key.
     try b.typed();
-    if (picked != null and f.input.?.focused == typed.id) try common.focusEdge(f, rect, radius);
+    if (picked != null and f.input.?.focused == typed.id) try common.focusEdgeWith(f, rect, radius, sty.look.outline);
     for (f.events, 0..) |e, n| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left and n < f.targets.len and f.targets[n] == typed.id) {
         b.field_pressed = true;
     };
@@ -589,13 +618,13 @@ const Builder = struct {
 
 /// Draws chip `k` showing `text` in `rect` with its remove button;
 /// whether that was clicked.
-fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, disabled: bool) error{OutOfMemory}!bool {
+fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, disabled: bool, look: common.Look) error{OutOfMemory}!bool {
     const c = f.theme.colors;
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
     const gap = @round(f.theme.spacing.sm * s);
     const size = chipIcon(f);
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = .all(rect.h / 2) } });
+    try common.paintBox(f, rect, .all(rect.h / 2), look.unless(disabled), c.control);
     const x_rect: Rect = .{ .x = rect.x + rect.w - gap - size, .y = @round(rect.y + (rect.h - size) / 2), .w = size, .h = size };
     try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text_sizes.caption });
     const x_id: Id = .of(owner, @src(), k);
@@ -1421,5 +1450,27 @@ test "#936: on a surface of its own a combobox's list is a combo box's" {
             try testing.expectEqual(1, f.popup_asks.items.len);
             try testing.expectEqual(popup.Kind.combo, f.popup_asks.items[0].kind);
         }
+    }
+}
+
+test "review of #953: a focused combobox's state transform moves its field and arrow once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const opts: Options = .{ .label = "Country", .style = .{ .states = .{ .focused = .{ .transform = .{ .translate = .{ 10, 0 } } } } } };
+    for (0..3) |k| {
+        if (k == 1) t_ui.key(&t.ui, .tab);
+        var f = try t.frame(400, 300, 1);
+        _ = try combobox(&f, @src(), at_rect, testing.allocator, &text, &countries, opts);
+        if (k == 2) {
+            var turned: usize = 0;
+            for (f.list.commands.items) |c| if (c == .push_group and c.push_group.transform != null) {
+                turned += 1;
+            };
+            try testing.expectEqual(1, turned);
+        }
+        try f.end();
     }
 }

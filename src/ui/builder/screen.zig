@@ -688,8 +688,8 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
 /// Whether `src` holds only ZON's tokens (by `std.zig.Tokenizer`, the
 /// lexer Zig's parser reads), braces nested at most `limit` deep and a
 /// `-` only before a number: what the parser recurses on, bounded
-/// before it runs.
-fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
+/// before it runs. `zui.Styles.load` reads its files through it too.
+pub fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var minus = false;
@@ -848,6 +848,16 @@ fn drawn(t: *t_ui.TestUi, app: *All, from_file: ?Screen(All)) !struct { tree: []
     errdefer out.deinit();
     try semantics.write(f.semantics.nodes.items, &out.writer);
     return .{ .tree = try out.toOwnedSlice(), .commands = f.list.commands.items.len };
+}
+
+test "#951: a style is plain data a file holds: every look field ZON spells" {
+    // A pointer in `Style` (a state holding a style) would leave every
+    // node's `style` prop out of files without a word.
+    const holds = comptime blk: {
+        @setEvalBranchQuota(20_000);
+        break :blk zonable(@import("../core/theme.zig").Style);
+    };
+    try testing.expect(holds);
 }
 
 test "#850: a screen file draws what the chain building the same nodes draws, open dialog too" {
@@ -1260,4 +1270,43 @@ test "#882: a file's pictures by asset name draw what the chain draws; load and 
     defer for (trees) |x| testing.allocator.free(x);
     try testing.expectEqualStrings(trees[0], trees[1]);
     try testing.expect(std.mem.indexOf(u8, trees[1], "Report") != null);
+}
+
+test "#957: a file names a style (`.style_name = \"card\"`): the app's, drawn as the chain naming it draws" {
+    const Card = struct {
+        on: bool = false,
+        const Ui = builder.Ui(@This());
+        fn chain(_: *const @This(), ui: *Ui) void {
+            _ = ui.root().mount(.{ui.panel("Box").set(.style_name, "card").mount(.{ui.label("Inside")})});
+        }
+    };
+    const bytes =
+        \\.{ .column = .{ .children = .{ .{ .panel = .{ .title = "Box", .style_name = "card", .children = .{ .{ .label = .{ .text = "Inside" } } } } } } } }
+    ;
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var set: @import("../core/styles.zig").Styles = .{ .arena = .init(testing.allocator), .names = &.{"card"}, .styles = &.{.{ .radius = 13 }} };
+    defer set.deinit();
+    t.ui.styles = &set;
+    var l = try load(Card, testing.allocator, bytes, null);
+    defer l.deinit();
+    var app: Card = .{};
+    var counts: [2]usize = undefined;
+    for (&counts, 0..) |*c, i| {
+        var f = try t.frame(300, 200, 1);
+        if (i == 0) try builder.render(&f, &app, Card.chain) else try show(&f, &app, l.screen, .{});
+        c.* = 0;
+        for (f.list.commands.items) |cmd| if (cmd == .rect and cmd.rect.radius.top_left == 13) {
+            c.* += 1;
+        };
+        try f.end();
+    }
+    try testing.expect(counts[0] > 0);
+    try testing.expectEqual(counts[0], counts[1]);
+    // And written back as it was read.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(l.screen, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), ".style_name=\"card\"") != null);
 }

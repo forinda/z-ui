@@ -44,7 +44,10 @@ const Icon = @import("../icons/icons.zig").Icon;
 /// How a tab strip is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) each tab's: `background`, `border`, `shadows` (a
+    /// hovered tab keeps the theme's fill), `outline` the chosen tab's
+    /// focus ring.
     style: Ui.Style = .{},
     /// Tells apart strips built by the same call (in a loop).
     key: u64 = 0,
@@ -183,10 +186,10 @@ const State = struct {
 /// underline goes along. `selected` changes only once the whole frame
 /// is built: out of memory leaves it as it was.
 pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     const n = labels.len;
     const id = f.id(src, opts.key);
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .{ .text = &.{ .text, .text_muted }, .mark = .accent }); // the chosen tab and the rest; its underline
+    defer sty.end();
     const st = f.state(State, id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // the strip's own id
@@ -347,23 +350,29 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (can_close) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
-        if (hovered and !chosen) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control } });
+        const fill = hovered and !chosen;
+        // Its style in its state (#953): the chosen tab is checked, the
+        // keyboard's focused.
+        const part = try common.beginPart(f, tid, r, opts.style, .{ .hover = hovered, .pressed = ti.active and ti.hovered, .checked = chosen, .focused = chosen and i.focused and f.focusVisible() });
+        defer part.end();
+        const pc = f.theme.colors;
+        try common.paintBox(f, r, .{}, part.look.unless(fill), if (fill) pc.control else null);
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (can_close or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
-            try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
+            try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) pc.text else pc.text_muted });
             text_r.x += icon_size + bgap;
             text_r.w -= icon_size + bgap;
         }
-        try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) c.text else c.text_muted });
+        try label.draw(f, text_r, text, .{ .@"align" = .center, .color = if (chosen) pc.text else pc.text_muted });
         // Hovered, or the chosen tab with the keyboard: its close button,
         // when it has one.
         if (mod and !(can_close and (hovered or (chosen and i.focused)))) {
             // The dot in the close button's place, in the label's color.
             const d = @round(8 * s);
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) c.text else c.text_muted, .radius = .all(d / 2) } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(cr.x + (cr.w - d) / 2), .y = @round(cr.y + (cr.h - d) / 2), .w = d, .h = d }, .color = if (chosen) pc.text else pc.text_muted, .radius = .all(d / 2) } });
         } else if (can_close and (chosen or hovered)) {
-            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = c.control_hover, .radius = .all(f.theme.radii.sm * s) } });
-            try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) c.text else c.text_muted });
+            if (ci.hovered or ci.active) try f.draw(.{ .rect = .{ .bounds = cr, .color = pc.control_hover, .radius = .all(f.theme.radii.sm * s) } });
+            try icon.icon(f, cr, lucide.x, .{ .size = 16, .color = if (chosen) pc.text else pc.text_muted });
         }
         if (chosen) {
             // The underline slides from the tab chosen before: its place
@@ -371,10 +380,10 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             // resizes or scrolls takes it along at once.
             const h = @max(2, @round(2 * s));
             const u = between(rects, try common.glide(f, .of(id, @src(), 0), @floatFromInt(k)));
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = pc.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
-                try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
+                try common.focusOutline(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s, part.look.outline);
             }
         }
     }
@@ -653,6 +662,9 @@ const Strip = struct {
     /// Where the leftmost glyph is drawn.
     glyph_x: ?f32 = null,
 
+    /// The strip built moved this far right (a transform).
+    moved_by: ?f32 = null,
+
     fn init(x: *Strip) !void {
         x.* = .{};
         try x.t.init();
@@ -667,7 +679,9 @@ const Strip = struct {
 
     fn frame(x: *Strip) !void {
         var f = try x.t.frame(400, 100, 1);
+        if (x.moved_by) |d| try f.pushTransform(.translation(d, 0));
         x.r = try tabBar(&f, @src(), x.rect, x.labels, &x.sel, x.opts);
+        if (x.moved_by != null) try f.popTransform();
         @memcpy(x.closed[0..x.r.closed.len], x.r.closed);
         x.r.closed = x.closed[0..x.r.closed.len];
         try f.end();
@@ -1089,6 +1103,21 @@ test "#432: Ctrl+Shift+PageDown and PageUp move the chosen tab, the choice going
     t_ui.keyWith(&x.t.ui, .page_down, cs);
     try x.frame();
     try testing.expectEqual(null, x.r.moved);
+}
+
+test "review of #997: a strip moved by a transform puts a dragged tab in the gap drawn under the pointer" {
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.rect.w = 280;
+    x.moved_by = 100;
+    try x.frame();
+    const t1 = x.tab(1).bounds; // as drawn
+    try dragTab(&x, 0, t1.x + t1.w - 4); // past tab 1's middle
+    x.button(.left, t1.x + t1.w - 4, 10, false);
+    try x.frame();
+    try testing.expectEqual(@as(?Move, .{ .from = 0, .to = 1 }), x.r.moved);
 }
 
 /// Drags tab `from` to `to_x` (pixels), a frame per step.

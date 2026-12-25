@@ -54,6 +54,7 @@ const Font = @import("../font/Font.zig");
 const Command = DrawList.Command;
 const Rect = DrawList.Rect;
 const Transform = path.Transform;
+const subtree = @import("transform.zig");
 
 /// A page to write: what it draws and its size in pixels (the list's).
 pub const Page = struct {
@@ -308,6 +309,8 @@ const Group = struct {
     opacity: u8,
     blend: DrawList.Blend,
     mask: DrawList.Mask,
+    /// #954: what's inside drawn through it (`cm` before the form).
+    transform: ?Transform = null,
     /// The mask's form, once its commands ended.
     mask_form: ?u32 = null,
     /// What the group draws (the mask's commands until `end_mask`).
@@ -447,32 +450,30 @@ const Doc = struct {
                 }
             },
             .push_group => |g| {
+                // #954: through a transform that can't be drawn through,
+                // with those around it, nothing of it.
+                if (g.transform) |t| {
+                    const m = if (d.around()) |o| t.then(o) else t;
+                    // Its own too, as the renderer: a stretch the groups
+                    // around it undo isn't drawn there either.
+                    if (!subtree.usable(t) or !subtree.usable(m)) return matchingPop(cmds, i);
+                }
                 // A stroke clipping (its coverage, which PDF's `W` can't
                 // say) drawn as an image too.
                 const stroked = if (g.clip) |c| c.stroke != null else false;
                 if (g.filter.len > 0 or stroked) {
-                    // Its matching pop_group, else the list's end.
-                    var depth: usize = 0;
-                    var j = i;
-                    while (j < cmds.len) : (j += 1) switch (cmds[j]) {
-                        .push_group => depth += 1,
-                        .pop_group => {
-                            depth -= 1;
-                            if (depth == 0) break;
-                        },
-                        else => {},
-                    };
-                    const end = @min(j, cmds.len - 1);
+                    const end = matchingPop(cmds, i);
                     try d.raster(cmds[i .. end + 1], g.bounds);
                     return end;
                 }
-                try d.groups.append(d.a, .{ .bounds = g.bounds, .clip = g.clip, .opacity = g.opacity, .blend = g.blend, .mask = g.mask });
+                try d.groups.append(d.a, .{ .bounds = g.bounds, .clip = g.clip, .opacity = g.opacity, .blend = g.blend, .mask = g.mask, .transform = g.transform });
             },
             .end_mask => if (d.groups.items.len > 0) {
                 const g = &d.groups.items[d.groups.items.len - 1];
                 if (g.mask != .none and g.mask_form == null) {
                     while (g.clips > 0) : (g.clips -= 1) try g.buf.appendSlice(d.a, "Q\n");
-                    g.mask_form = try d.form(g.bounds, g.buf.items, true);
+                    const inv = if (g.transform) |t| t.inverse() else null;
+                    g.mask_form = try d.form(if (inv) |t| subtree.rectThrough(t, g.bounds) else g.bounds, g.buf.items, true);
                     g.buf = .empty;
                 }
             },
@@ -481,10 +482,40 @@ const Doc = struct {
         return i;
     }
 
+    /// The open groups' transforms composed: from the current space to
+    /// the page's; null when none turns it.
+    fn around(d: *const Doc) ?Transform {
+        var m: ?Transform = null;
+        var k = d.groups.items.len;
+        while (k > 0) {
+            k -= 1;
+            if (d.groups.items[k].transform) |o| m = if (m) |n| n.then(o) else o;
+        }
+        return m;
+    }
+
+    /// The pop_group matching the push_group at `i`, else the list's end.
+    fn matchingPop(cmds: []const Command, i: usize) usize {
+        var depth: usize = 0;
+        var j = i;
+        while (j < cmds.len) : (j += 1) switch (cmds[j]) {
+            .push_group => depth += 1,
+            .pop_group => {
+                depth -= 1;
+                if (depth == 0) break;
+            },
+            else => {},
+        };
+        return @min(j, cmds.len - 1);
+    }
+
     fn popGroup(d: *Doc) Error!void {
         var g = d.groups.pop().?;
         while (g.clips > 0) : (g.clips -= 1) try g.buf.appendSlice(d.a, "Q\n");
-        const f = try d.form(g.bounds, g.buf.items, false);
+        // Through a transform its form is in its own space: the bounds
+        // (the enclosing space's) taken back through it.
+        const inv = if (g.transform) |t| t.inverse() else null;
+        const f = try d.form(if (inv) |t| subtree.rectThrough(t, g.bounds) else g.bounds, g.buf.items, false);
         var gs: std.ArrayList(u8) = .empty;
         try gs.print(d.a, "<< /Type /ExtGState /ca {f} /CA {f} /BM /{s}", .{ num(@as(f32, @floatFromInt(g.opacity)) / 255), num(@as(f32, @floatFromInt(g.opacity)) / 255), blendName(g.blend) });
         // A mask that never ended masks nothing.
@@ -498,6 +529,12 @@ const Doc = struct {
             if (c.segments.len == 0) try d.emit("0 0 0 0 re ", .{}) else try d.segments(c.segments, c.transform);
             try d.emit("{s} n ", .{if (c.rule == .even_odd) "W*" else "W"});
         }
+        if (g.transform) |t| if (inv != null) {
+            // Clipped to its bounds where they are, as the renderer
+            // clips it: the form's box through a turn holds more.
+            try d.emit("{f} {f} {f} {f} re W n ", .{ num(g.bounds.x), num(g.bounds.y), num(g.bounds.w), num(g.bounds.h) });
+            try d.emit("{f} {f} {f} {f} {f} {f} cm ", .{ num(t.a), num(t.b), num(t.c), num(t.d), num(t.e), num(t.f) });
+        };
         try d.emit("/R{d} gs /R{d} Do Q\n", .{ state, f });
     }
 
@@ -765,11 +802,16 @@ const Doc = struct {
     /// (within the page), put there.
     fn raster(d: *Doc, cmds: []const Command, area: Rect) Error!void {
         if (!(std.math.isFinite(area.x) and std.math.isFinite(area.y) and std.math.isFinite(area.w) and std.math.isFinite(area.h))) return;
-        const x0 = @max(0, @floor(area.x));
-        const y0 = @max(0, @floor(area.y));
-        const x1 = @min(@ceil(d.width), @ceil(area.x + area.w));
-        const y1 = @min(@ceil(d.height), @ceil(area.y + area.h));
+        // The page in the current space: inside groups through a
+        // transform, the page taken back through it.
+        const paper: Rect = .{ .x = 0, .y = 0, .w = d.width, .h = d.height };
+        const sheet = if (d.around()) |m| (if (m.inverse()) |inv| subtree.rectThrough(inv, paper) else return) else paper;
+        const x0 = @max(@floor(sheet.x), @floor(area.x));
+        const y0 = @max(@floor(sheet.y), @floor(area.y));
+        const x1 = @min(@ceil(sheet.x + sheet.w), @ceil(area.x + area.w));
+        const y1 = @min(@ceil(sheet.y + sheet.h), @ceil(area.y + area.h));
         if (x1 <= x0 or y1 <= y0) return;
+        if ((x1 - x0) * (y1 - y0) > max_raster_pixels) return;
         const w: usize = @intFromFloat(x1 - x0);
         const h: usize = @intFromFloat(y1 - y0);
         if (w * h > max_raster_pixels or w * h > d.raster_left) return;
@@ -2059,4 +2101,140 @@ test "#813 security: a link's folder named through a symlink is judged by the fo
     var buf: [256]u8 = undefined;
     const at = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/sl", .{tmp.sub_path});
     try testing.expectEqual(0o1002, folderOwner(at).?.mode & 0o1002);
+}
+
+test "#954: a turned group's text stays text: written through `cm`, read back, drawn where the renderer draws it" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 22);
+    defer glyphs.deinit();
+    const sans = try glyphs.addFont(try Font.parse(bundled.sans));
+    var buf: [64]Command = undefined;
+    var cmds: std.ArrayList(Command) = .empty;
+    defer cmds.deinit(testing.allocator);
+    const turn = Transform.translation(-100, -50).then(.rotation(-15.0 * std.math.pi / 180.0)).then(.translation(100, 50));
+    try cmds.append(testing.allocator, .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 }, .color = .hex(0xffffff) } });
+    try cmds.append(testing.allocator, .{ .push_group = .{ .bounds = .{ .x = 20, .y = 10, .w = 160, .h = 80 }, .transform = turn } });
+    try cmds.append(testing.allocator, .{ .rect = .{ .bounds = .{ .x = 50, .y = 30, .w = 100, .h = 40 }, .color = .hex(0x88aaee), .radius = .all(4) } });
+    try cmds.appendSlice(testing.allocator, glyphRun(&buf, &glyphs, sans, "Turned", 70, 56, 18, .{}));
+    try cmds.append(testing.allocator, .pop_group);
+    const want = try rendered(cmds.items, 200, 100, &glyphs);
+    defer testing.allocator.free(want);
+    var text: []u8 = &.{};
+    defer testing.allocator.free(text);
+    const got = try roundTrip(cmds.items, 200, 100, &glyphs, &text);
+    defer testing.allocator.free(got);
+    // Read back as text (its lines split where the turned baseline
+    // crosses the reader's rows).
+    for ("Turned") |letter| try testing.expect(std.mem.indexOfScalar(u8, text, letter) != null);
+    try testing.expect(differing(want, got, 96) < 120);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try write(testing.allocator, &out.writer, &.{.{ .commands = cmds.items, .width = 200, .height = 100 }}, &glyphs, .{});
+    // Text and shapes as they are, through the turn: no image of them.
+    try testing.expect(std.mem.indexOf(u8, out.written(), "/Subtype /Image") == null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "/FontFile2") != null);
+}
+
+test "#954: a group through a transform that can't be drawn through writes nothing of it; the page still opens" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    for ([_]Transform{ .{ .a = std.math.nan(f32) }, .scaling(0, 0), .scaling(1e30, 1e30) }) |t| {
+        const cmds = [_]Command{
+            .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = t } },
+            .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .color = .hex(0x000000) } },
+            .pop_group,
+            .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .color = .hex(0x000000) } },
+        };
+        const got = try roundTrip(&cmds, 100, 100, &glyphs, null);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(0xffffffff, got[50 * 100 + 50]);
+        try testing.expect(got[5 * 100 + 5] != 0xffffffff);
+    }
+}
+
+test "#956: a backdrop isn't drawn: the group is written as without one (its translucent fill kept)" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const blur = [_]DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 8, .y = 8 } } }, .{ .op = .{ .saturate = 1.8 } } };
+    var cmds = [_]Command{
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 50, .h = 100 }, .color = .hex(0xcc2200) } },
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 60, .h = 40 }, .backdrop = &blur } },
+        .{ .rect = .{ .bounds = .{ .x = 20, .y = 20, .w = 60, .h = 40 }, .color = .hexa(0xffffff60), .radius = .all(8) } },
+        .pop_group,
+    };
+    const with = try writeOne(&cmds, &glyphs, .{});
+    defer testing.allocator.free(with);
+    cmds[1].push_group.backdrop = &.{};
+    const without = try writeOne(&cmds, &glyphs, .{});
+    defer testing.allocator.free(without);
+    try testing.expectEqualStrings(without, with);
+    try testing.expect(std.mem.indexOf(u8, with, "/Image") == null);
+}
+
+test "review of #954: nested transforms each drawn through but not together write nothing inside" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    // 1e3 each, 1e6 together: past `max_stretch`.
+    const deep = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .scaling(1e3, 1e3) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .scaling(1e3, 1e3) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1e-6, .h = 1e-6 }, .color = .hex(0x000000) } },
+        .pop_group,
+        .pop_group,
+    };
+    const with = try writeOne(&deep, &glyphs, .{});
+    defer testing.allocator.free(with);
+    // The inner group (1e6 composed) left out: one form, not two.
+    try testing.expectEqual(1, std.mem.count(u8, with, "/Subtype /Form"));
+}
+
+test "review of #997: a group whose own transform can't be drawn through writes nothing, however those around it compose" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    // 1e-3 then 1e5: 100 together, but 1e5 alone is past `max_stretch`.
+    const deep = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .scaling(1e-3, 1e-3) } },
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 1e5, .h = 1e5 }, .transform = .scaling(1e5, 1e5) } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 1e-3, .h = 1e-3 }, .color = .hex(0x000000) } },
+        .pop_group,
+        .pop_group,
+    };
+    const with = try writeOne(&deep, &glyphs, .{});
+    defer testing.allocator.free(with);
+    try testing.expectEqual(1, std.mem.count(u8, with, "/Subtype /Form"));
+}
+
+test "review of #997: a shadow inside a moved group is drawn where the group puts it on the page" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const cmds = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .transform = .translation(-200, 0) } },
+        .{ .shadow = .{ .bounds = .{ .x = 220, .y = 40, .w = 20, .h = 20 }, .color = .hex(0x000000), .blur = 0 } },
+        .pop_group,
+    };
+    const want = try rendered(&cmds, 100, 100, &glyphs);
+    defer testing.allocator.free(want);
+    try testing.expect(want[50 * 100 + 30] != 0xffffffff);
+    const got = try roundTrip(&cmds, 100, 100, &glyphs, null);
+    defer testing.allocator.free(got);
+    try testing.expect(got[50 * 100 + 30] != 0xffffffff);
+}
+
+test "review of #997: a turned group is clipped to its bounds on the page, not the box its form holds" {
+    var glyphs = GlyphCache.init(testing.allocator, 1 << 20);
+    defer glyphs.deinit();
+    const turn = Transform.translation(-30, -30).then(.rotation(std.math.pi / 4.0)).then(.translation(30, 30));
+    const cmds = [_]Command{
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 20, .h = 20 }, .opacity = 128, .transform = turn } },
+        .{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 60, .h = 60 }, .color = .hex(0x000000) } },
+        .pop_group,
+    };
+    const want = try rendered(&cmds, 60, 60, &glyphs);
+    defer testing.allocator.free(want);
+    const got = try roundTrip(&cmds, 60, 60, &glyphs, null);
+    defer testing.allocator.free(got);
+    // Outside the bounds, inside the turned box: paper.
+    try testing.expectEqual(0xffffffff, want[30 * 60 + 12]);
+    try testing.expectEqual(0xffffffff, got[30 * 60 + 12]);
+    // Inside: shaded.
+    try testing.expect(got[30 * 60 + 30] != 0xffffffff);
 }

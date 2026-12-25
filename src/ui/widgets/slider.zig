@@ -50,9 +50,10 @@ pub fn slider(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
     const old = value.*;
     var v = clamp(old, lo, hi);
     var moved = false;
-    // The pointer: where it pressed, then where it is while held.
-    var px: ?f32 = if (i.pressed) i.pressed_at.x else null;
-    if (i.active) if (f.pointer) |p| {
+    // The pointer: where it pressed, then where it is while held, in
+    // the space it's laid out in (review of #997: a transform).
+    var px: ?f32 = if (i.pressed) if (f.layoutPoint(i.pressed_at)) |p| p.x else null else null;
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| {
         px = p.x;
     };
     if (px) |x| {
@@ -173,6 +174,29 @@ test "a click on a slider's track sets the value there; dragging follows the poi
     // Still there, nothing changes.
     f = try t.frame(200, 100, 1);
     try testing.expect(!try volume(&f, &v, .{}));
+}
+
+test "review of #997: a slider moved by a transform takes the value drawn under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: f32 = 0;
+    const r = 7;
+    // Drawn 100 px right of `at`: a click 30% along what's drawn.
+    for (0..3) |k| {
+        if (k == 1) t_ui.click(&t.ui, 100 + at.x + r + (at.w - 2 * r) * 0.3, 20);
+        if (k == 2) {
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 100 + at.x + r, .y = 20 } });
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 100 + at.x + r + (at.w - 2 * r) * 0.6, .y = 20 } });
+        }
+        var f = try t.frame(300, 100, 1);
+        try f.pushTransform(.translation(100, 0));
+        _ = try volume(&f, &v, .{});
+        try f.popTransform();
+        try f.end();
+        if (k == 1) try testing.expectApproxEqAbs(3, v, 0.01);
+    }
+    try testing.expectApproxEqAbs(6, v, 0.01);
 }
 
 test "a focused slider moves by a step with the arrows, ten with Page Up/Down, to the ends with Home/End" {

@@ -587,13 +587,18 @@ fn keptText(view: *const PdfView, a: std.mem.Allocator, k: usize) error{OutOfMem
 
 fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, view: *PdfView, pages: []const Shown, in_view_at: []const usize) error{OutOfMemory}!void {
     for (f.events, 0..) |e, n| switch (e) {
-        .pointer_button => |b| if (b.button == .left) {
-            if (!b.pressed) {
+        .pointer_button => |raw| if (raw.button == .left) {
+            if (!raw.pressed) {
                 view.dragging = false;
                 continue;
             }
             const ours = if (f.targets.len == f.events.len) f.targets[n] == id else i.pressed;
             if (!ours) continue;
+            // In the space the pages are laid out in (review of #997).
+            const q = f.layoutPoint(.{ .x = raw.x, .y = raw.y }) orelse continue;
+            var b = raw;
+            b.x = q.x;
+            b.y = q.y;
             const pg = for (pages) |pg| {
                 if (inside(pg.paper, b.x, b.y)) break pg;
             } else null;
@@ -628,7 +633,8 @@ fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/in
                 },
             };
         },
-        .pointer_motion => |m| if (view.dragging) if (view.selection) |*sel| {
+        .pointer_motion => |raw| if (view.dragging) if (view.selection) |*sel| {
+            const m = f.layoutPoint(raw) orelse continue;
             for (pages) |pg| if (pg.k == sel.page) {
                 if (hitOn(pg, m.x, m.y)) |at| sel.caret = at;
             };
@@ -667,7 +673,7 @@ fn select(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/in
     // An I-beam over text.
     if (view.dragging) {
         f.cursor = .text;
-    } else if (i.hovered) if (f.pointer) |p| for (pages) |pg| if (try overText(f, pg, p.x, p.y)) {
+    } else if (i.hovered) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| for (pages) |pg| if (try overText(f, pg, p.x, p.y)) {
         f.cursor = .text;
         break;
     };
@@ -1026,6 +1032,8 @@ const Fixture = struct {
     io: bool = false,
     clip: t_ui.FakeClipboard = .{},
     prim: t_ui.FakeClipboard = .{},
+    /// The view built through this (review of #997), in a wider window.
+    moved: ?@import("../render/path.zig").Transform = null,
 
     fn init(x: *Fixture) !void {
         return x.initWith(try threePages());
@@ -1052,7 +1060,8 @@ const Fixture = struct {
     /// A frame: the view over 226 × 150 (a 200-point page fits at 1, with
     /// its gaps and the scrollbar).
     fn frame(x: *Fixture) !void {
-        x.f = try x.t.frame(300, 200, 1);
+        x.f = try x.t.frame(if (x.moved != null) 600 else 300, 200, 1);
+        if (x.moved) |tr| try x.f.pushTransform(tr);
         if (x.io) {
             x.f.io = testing.io;
             x.f.waker = &x.t.ui.waker;
@@ -1060,6 +1069,7 @@ const Fixture = struct {
         x.f.clipboard = x.clip.clipboard();
         x.f.primary = x.prim.clipboard();
         x.last = try pdfView(&x.f, @src(), .{ .x = 0, .y = 0, .w = 226, .h = 150 }, &x.view, x.opts);
+        if (x.moved != null) try x.f.popTransform();
         try x.f.end();
     }
 
@@ -1214,6 +1224,28 @@ test "#920 review: the same text selected again after the selection was cleared 
     releaseAt(&x.t.ui, 205, line_y, 5100);
     try x.frame();
     try testing.expectEqualStrings("Hello World", x.prim.text.items);
+}
+
+test "review of #997: a view moved by a transform selects the text drawn under a drag and a double click, the I-beam over it" {
+    var x: Fixture = undefined;
+    try x.init();
+    defer x.deinit();
+    x.moved = .translation(100, 0);
+    try x.frame();
+    // Drawn 100 px right of where it's laid out.
+    x.t.ui.addEvent(.{ .pointer_motion = .{ .x = 140, .y = line_y } });
+    try x.frame();
+    try testing.expectEqual(.text, x.f.cursor);
+    pressAt(&x.t.ui, 120, line_y, 1000, .{});
+    releaseAt(&x.t.ui, 305, line_y, 1100);
+    try x.frame();
+    try testing.expectEqualStrings("Hello World", try selected(&x));
+    for ([_]u32{ 2000, 2100 }) |time| {
+        pressAt(&x.t.ui, 175, line_y, time, .{});
+        releaseAt(&x.t.ui, 175, line_y, time + 10);
+        try x.frame();
+    }
+    try testing.expectEqualStrings("World", try selected(&x));
 }
 
 test "#904: a double click picks a word, a triple the line; Shift+click extends; Ctrl+A the page in view; Escape clears" {

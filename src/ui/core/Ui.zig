@@ -21,6 +21,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const DrawList = @import("../render/DrawList.zig");
+const subtree = @import("../render/transform.zig");
+const Transform2D = @import("../render/path.zig").Transform;
 const platform_frame = @import("../platform/frame.zig");
 /// zui's title bar and resize borders (`title_bar`): a widget the
 /// frame loop draws itself.
@@ -172,6 +174,7 @@ pub const Tray = tray_.Tray;
 /// What the user did with the tray icon (`Frame.tray_events`).
 pub const TrayEvent = tray_.Event;
 const Waker = @import("wake.zig");
+const reactive = @import("state.zig");
 pub const Assets = @import("Assets.zig");
 const Net = @import("../net/Net.zig");
 /// A request answered (`Frame.fetched`): its id and the response, or
@@ -207,6 +210,7 @@ const stats_ = @import("stats.zig");
 /// Theme tokens (core/theme.zig): `Ui.theme`, `Frame.theme`.
 pub const Theme = @import("theme.zig").Theme;
 const theme_ = @import("theme.zig");
+const zui_styles = @import("styles.zig");
 /// Overrides for some of a theme's tokens (`Frame.pushStyle`, widgets'
 /// `Options.style`).
 pub const Style = @import("theme.zig").Style;
@@ -244,6 +248,25 @@ icon_paths: icons.Cache,
 /// Fuzzy rankings kept across frames (`Frame.rank`): a palette's or a
 /// combobox's, made again only when its query or items change.
 ranks: fuzzy.Ranks,
+/// The `State`s and `Derived`s the window's last frame read (#834): a
+/// change to one builds that window again (`markReaders`). A window's
+/// own (`PerWindow`).
+reads: reactive.Reads,
+/// Bumped by every `State.set` (#834), from any thread: the loop looks
+/// at the windows' reads only when it moved since `epoch_seen`.
+state_epoch: std.atomic.Value(u64) = .init(0),
+epoch_seen: u64 = 0,
+/// Things the loop polls each turn (#835: `Resource`s, `Persisted`s):
+/// `addPoller`, `removePoller`.
+pollers: std.ArrayList(Poller) = .empty,
+/// The last sweep's mark (`sweepPollers`), and the frames begun then.
+sweep_mark: u32 = 0,
+swept_frames: u64 = 0,
+/// The windows open then (the main one counted unless gone).
+swept_windows: usize = 1,
+/// A poller asks the next `sweepPollers` to sweep even with no frame
+/// begun since (a `Resource` mutation ended: its key kept no longer).
+sweep_owed: bool = false,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -432,6 +455,13 @@ audited_theme: ?Theme = null,
 /// Contrast findings of pushed themes and styles warned of already
 /// (`Frame.pushTheme`, `pushStyle`): each once.
 contrast_warned: theme_.Warned = .{},
+/// The app's named styles and, when the file has one, its theme
+/// (`zui.Styles`, #957): the theme frames are built with in place of
+/// `theme`, and what `Frame.style` names. Borrowed; `zui.LiveStyles`
+/// swaps in the set it read last (`show`). Null for none.
+styles: ?*const zui_styles.Styles = null,
+/// The names `Frame.style` didn't find, warned of once each.
+style_missing: Missing = .{},
 /// The text area last sent to the window (`Frame.text_area`).
 text_area: ?Event.Area = null,
 /// Frames `run` has shown, and how long the last one took: for
@@ -856,9 +886,10 @@ const PerWindow = struct {
     edit_caps: EditCaps = .empty,
     debug_focus: Id = .none,
     debug_focus_found: bool = false,
+    reads: reactive.Reads,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
-        return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
+        return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa), .reads = .{ .gpa = gpa } };
     }
 
     fn deinit(p: *PerWindow, gpa: std.mem.Allocator) void {
@@ -868,6 +899,7 @@ const PerWindow = struct {
         p.drags.deinit();
         p.damage.deinit(gpa);
         p.title.deinit(gpa);
+        p.reads.deinit();
         deinitPopupDamage(&p.popup_damage, gpa);
     }
 };
@@ -972,6 +1004,13 @@ pub const Frame = struct {
     /// #831: where input goes is cut to (`pushInputClip`, a scroll
     /// view's viewport), each cut to the ones before it in its layer.
     input_clips: std.ArrayList(InputClip) = .empty,
+    /// #954: the transforms pushed (`pushTransform`) and not yet popped.
+    transforms: std.ArrayList(OpenTransform) = .empty,
+    /// #953: the regions where each `beginWithin` not yet ended began.
+    withins: std.ArrayList(usize) = .empty,
+    /// #953: an end that can't fail ran out of memory (a style's,
+    /// `widgets.common.Styled.end`): `end` fails with it.
+    out_of_memory: bool = false,
     /// The popups being built, innermost last: their state, for
     /// widgets/popup.zig (a submenu tells its menus where it is).
     popups: std.ArrayList(*anyopaque) = .empty,
@@ -1066,6 +1105,14 @@ pub const Frame = struct {
     /// Contrast findings warned of already, kept across frames (`Ui`'s);
     /// null in frames built by hand, which don't warn.
     contrast_warned: ?*theme_.Warned = null,
+    /// The app's named styles (`Ui.styles`), for `style`; null for none.
+    styles: ?*const zui_styles.Styles = null,
+    /// `Ui.styles` itself, for `zui.LiveStyles` to swap in the set it
+    /// read; null in frames built by hand.
+    styles_slot: ?*?*const zui_styles.Styles = null,
+    /// The names `style` didn't find (`Ui.style_missing`); null in frames
+    /// built by hand, which don't warn.
+    style_missing: ?*Missing = null,
     /// What the desktop says (`Ui.system`): reduced motion, caret blink,
     /// double-click time... All null in frames built by hand.
     system: *const System = &.{},
@@ -1278,6 +1325,9 @@ pub const Frame = struct {
     /// Where fuzzy rankings are kept; null in frames built by hand, where
     /// `rank` ranks into the arena.
     ranks: ?*fuzzy.Ranks = null,
+    /// Where the window's reads of `State`s are recorded (#834,
+    /// `State.get`); null in frames built by hand: nothing recorded.
+    reads: ?*reactive.Reads = null,
     /// `Ui.assets` (#880).
     assets: ?*Assets = null,
     /// For each of `events`, the widget it was routed to: for a scroll,
@@ -1555,7 +1605,10 @@ pub const Frame = struct {
         if (f.input_clips.items.len <= from) return;
         const c = f.input_clips.pop().?;
         if (f.input) |in| for (in.next.items[@min(c.regions_from, in.next.items.len)..]) |*r| {
-            r.rect = cut(c.rect, r.rect);
+            // #954: one drawn through a transform is cut where it's drawn.
+            if (r.inverse != null) {
+                r.clip = cut(c.rect, r.clip orelse c.rect);
+            } else r.rect = cut(c.rect, r.rect);
         };
         for (f.semantics.nodes.items[@min(c.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
             if (n.layer == c.layer) n.shown = cut(c.rect, n.shown orelse n.bounds);
@@ -1564,6 +1617,308 @@ pub const Frame = struct {
 
     /// A `pushInputClip` not popped yet.
     pub const InputClip = struct { rect: DrawList.Rect, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// #954: from here until `popTransform`, what's drawn goes through
+    /// `t` (`zui.transform.matrixAt` makes one from a `Style.Transform` and a
+    /// widget's rect): drawn moved, scaled, turned or sheared, its layout
+    /// unchanged (a transform is paint only, as CSS's). The widgets built
+    /// between are hit where they're drawn (the pointer through `t`'s
+    /// inverse) and their nodes' bounds are the box they're drawn in.
+    /// Nest them as anything else; popups opened inside aren't turned.
+    pub fn pushTransform(f: *Frame, t: Transform2D) error{OutOfMemory}!void {
+        try f.transforms.append(f.arena, .{
+            .t = t,
+            .composed = if (f.openTransform()) |outer| t.then(outer) else t,
+            .at = f.list.commands.items.len,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .nodes_from = f.semantics.nodes.items.len,
+            .layer = f.currentLayer(),
+        });
+        errdefer _ = f.transforms.pop();
+        // What's drawn inside is in its own space: nothing culled by the
+        // window's clips there.
+        try f.clips.append(f.arena, everywhere);
+        errdefer _ = f.clips.pop();
+        try f.draw(.{ .push_group = .{ .bounds = .{ .x = 0, .y = 0, .w = 0, .h = 0 }, .transform = t } });
+    }
+
+    const everywhere: DrawList.Rect = .{ .x = -1e9, .y = -1e9, .w = 2e9, .h = 2e9 };
+
+    /// Ends what `pushTransform` began: its group's bounds set to all it
+    /// draws through it, the regions and nodes built since placed where
+    /// they're drawn. Through a transform that can't be drawn through
+    /// (`transform.usable`: not finite, flat, stretching past
+    /// `max_stretch`), nothing inside draws, takes the pointer or has a
+    /// box; its widgets are still Tab stops.
+    pub fn popTransform(f: *Frame) error{OutOfMemory}!void {
+        const o = f.transforms.pop() orelse return;
+        _ = f.clips.pop();
+        try f.draw(.pop_group);
+        // Drawn through only when it and all of them together are (as
+        // the renderer draws, `transform.flatten`).
+        const ok = subtree.usable(o.t) and subtree.usable(o.composed);
+        const cmds = f.list.commands.items;
+        if (o.layer == f.currentLayer() and o.at < cmds.len and cmds[o.at] == .push_group) {
+            const fonts = if (f.glyphs) |g| g.fonts.items else &.{};
+            cmds[o.at].push_group.bounds = if (ok) subtree.groupBounds(o.t, cmds[o.at + 1 .. cmds.len - 1], fonts) else .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        }
+        // Nodes drawn wholly outside the clip around it are clipped.
+        const outer = f.clip();
+        // Through all the transforms open around it in its layer, once.
+        const least = subtree.leastStretch(o.composed);
+        const inv = if (ok) o.t.inverse() else null;
+        if (f.input) |in| for (in.next.items[@min(o.regions_from, in.next.items.len)..]) |*r| {
+            if (inv) |i| {
+                r.inverse = if (r.inverse) |e| i.then(e) else i;
+                if (r.clip) |c| r.clip = subtree.rectThrough(o.t, c);
+            } else {
+                r.rect.w = 0;
+                r.rect.h = 0;
+                r.inverse = null;
+                r.clip = null;
+            }
+        };
+        for (f.semantics.nodes.items[@min(o.nodes_from, f.semantics.nodes.items.len)..]) |*n| {
+            if (n.layer != o.layer) continue;
+            if (!ok) {
+                n.bounds.w = 0;
+                n.bounds.h = 0;
+                if (n.shown) |*sh| sh.* = n.bounds;
+                n.target = .{ 0, 0 };
+                n.state.clipped = true;
+                continue;
+            }
+            // An inner transform's pop gave it its target through all of them.
+            if (n.target == null) n.target = .{ n.bounds.w * least, n.bounds.h * least };
+            n.bounds = subtree.rectThrough(o.t, n.bounds);
+            if (n.shown) |sh| n.shown = subtree.rectThrough(o.t, sh);
+            if (outer) |c| if (!overlaps(c, n.bounds)) {
+                n.state.clipped = true;
+            };
+        }
+    }
+
+    /// A `pushTransform` not popped yet: where its group starts, and the
+    /// regions and nodes since.
+    /// `composed`: it and those open around it in its layer, from its
+    /// space to the layer's pixels.
+    pub const OpenTransform = struct { t: Transform2D, composed: Transform2D, at: usize, regions_from: usize, nodes_from: usize, layer: u32 };
+
+    /// #954: from the space widgets are built in now to their layer's
+    /// pixels: the transforms open in the current layer, all together;
+    /// null when none is.
+    pub fn openTransform(f: *const Frame) ?Transform2D {
+        const open = f.transforms.items;
+        if (open.len == 0 or open[open.len - 1].layer != f.currentLayer()) return null;
+        return open[open.len - 1].composed;
+    }
+
+    /// #954: `r` (where something is laid out now) as drawn: the box
+    /// holding it through the transforms open in the current layer. A
+    /// popup's anchor, a tooltip's widget.
+    pub fn drawnRect(f: *const Frame, r: DrawList.Rect) DrawList.Rect {
+        const t = f.openTransform() orelse return r;
+        return subtree.rectThrough(t, r);
+    }
+
+    /// Review of #997: `p`, a point in the layer's pixels (an event's,
+    /// `pointer`), in the space widgets are built in now: through the
+    /// inverses of the transforms open in the current layer that move
+    /// input (a state's, drawn only, doesn't). Null under one that
+    /// can't be drawn through (`transform.usable`): nothing there takes
+    /// the pointer. Where a widget works out a place from the pointer
+    /// (a caret, a row, a drop's gap).
+    pub fn layoutPoint(f: *const Frame, p: Event.Point) ?Event.Point {
+        const layer = f.currentLayer();
+        var q: DrawList.Point = .{ .x = p.x, .y = p.y };
+        for (f.transforms.items) |o| {
+            if (o.layer != layer or o.regions_from == std.math.maxInt(usize)) continue;
+            if (!subtree.usable(o.t) or !subtree.usable(o.composed)) return null;
+            q = (o.t.inverse() orelse return null).apply(q);
+        }
+        return .{ .x = q.x, .y = q.y };
+    }
+
+    /// #954 test helper: a frame with a button at `r` built through `t`
+    /// (its rect drawn too, a node described), after `events`.
+    fn transformedButton(ui: *Ui, r: DrawList.Rect, t: Transform2D, events: []const event.Event) !struct { clicked: bool, group: DrawList.Rect, node: DrawList.Rect } {
+        for (events) |e| ui.addEvent(e);
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(t);
+        const w = f.id(@src(), 0);
+        const got = try f.interact(w, r, .{ .click = true, .focus = true });
+        try f.draw(.{ .rect = .{ .bounds = r, .color = .hex(0xffffff) } });
+        try f.describe(.{ .id = w, .role = .button, .label = "OK", .bounds = r });
+        try f.popTransform();
+        try f.end();
+        var group: ?DrawList.Rect = null;
+        for (f.list.commands.items) |c| if (c == .push_group) {
+            group = c.push_group.bounds;
+        };
+        return .{ .clicked = got.clicked, .group = group.?, .node = f.semantics.nodes.items[0].bounds };
+    }
+
+    fn clickAt954(x: f32, y: f32) [3]event.Event {
+        return .{ .{ .pointer_motion = .{ .x = x, .y = y } }, .{ .pointer_button = .{ .button = .left, .pressed = true, .x = x, .y = y } }, .{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } } };
+    }
+
+    fn expectRect954(want: DrawList.Rect, got: DrawList.Rect, tol: f32) !void {
+        try std.testing.expectApproxEqAbs(want.x, got.x, tol);
+        try std.testing.expectApproxEqAbs(want.y, got.y, tol);
+        try std.testing.expectApproxEqAbs(want.w, got.w, tol);
+        try std.testing.expectApproxEqAbs(want.h, got.h, tol);
+    }
+
+    test "#954: a button built scaled about its middle is hit where it's drawn; its group and its node hold the drawn box" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        const grown = subtree.matrixAt(.{ .scale = .{ 1.5, 1.5 } }, r, 1); // 40..100 × 15..45
+        _ = try transformedButton(&ui, r, grown, &.{});
+        var got = try transformedButton(&ui, r, grown, &clickAt954(42, 17));
+        try std.testing.expect(got.clicked);
+        try expectRect954(.{ .x = 40, .y = 15, .w = 60, .h = 30 }, got.node, 0.01);
+        try std.testing.expect(got.group.x <= 40 and got.group.y <= 15 and got.group.x + got.group.w >= 100 and got.group.y + got.group.h >= 45);
+        try std.testing.expect(got.group.x >= 38 and got.group.x + got.group.w <= 102);
+        // Shrunk to half (60..80 × 25..35): its laid-out corner misses.
+        const shrunk = subtree.matrixAt(.{ .scale = .{ 0.5, 0.5 } }, r, 1);
+        _ = try transformedButton(&ui, r, shrunk, &.{});
+        got = try transformedButton(&ui, r, shrunk, &clickAt954(52, 22));
+        try std.testing.expect(!got.clicked);
+        got = try transformedButton(&ui, r, shrunk, &clickAt954(62, 27));
+        try std.testing.expect(got.clicked);
+        // Turned a quarter about its middle: 20 wide, 40 tall.
+        got = try transformedButton(&ui, r, subtree.matrixAt(.{ .rotate = 90 }, r, 1), &.{});
+        try expectRect954(.{ .x = 60, .y = 10, .w = 20, .h = 40 }, got.node, 0.01);
+        got = try transformedButton(&ui, r, subtree.matrixAt(.{ .rotate = 90 }, r, 1), &clickAt954(70, 12));
+        try std.testing.expect(got.clicked);
+    }
+
+    test "review of #997: a node's target size is its sides through the transforms composed, not each one's least in turn" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(.scaling(0.5, 2));
+        try f.pushTransform(.scaling(2, 0.5)); // together: none
+        try f.describe(.{ .id = f.id(@src(), 0), .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 48, .h = 48 } });
+        try f.popTransform();
+        try f.popTransform();
+        const t = f.semantics.nodes.items[0].target.?;
+        try f.end();
+        try std.testing.expectApproxEqAbs(48, t[0], 0.01);
+        try std.testing.expectApproxEqAbs(48, t[1], 0.01);
+    }
+
+    test "#954: built through a transform that can't be drawn through: no pointer, no box, nothing drawn; still a Tab stop" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        for ([_]Transform2D{ .{ .a = std.math.nan(f32) }, .scaling(0, 0), .scaling(1e30, 1e30), .{ .e = std.math.inf(f32) } }) |t| {
+            _ = try transformedButton(&ui, r, t, &.{});
+            const got = try transformedButton(&ui, r, t, &clickAt954(70, 30));
+            try std.testing.expect(!got.clicked);
+            try std.testing.expectEqual(0, got.node.w * got.node.h);
+            try std.testing.expectEqual(0, got.group.w * got.group.h);
+            try std.testing.expect(ui.input.next.items[0].sense.focus and ui.input.next.items[0].tab_stop);
+        }
+    }
+
+    test "#954: an input clip around a transform cuts where it's drawn; one inside cuts where it's laid out" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+        const S = struct {
+            fn frame(u: *Ui, rr: DrawList.Rect, inside: bool, events: []const event.Event) !bool {
+                for (events) |e| u.addEvent(e);
+                var f = try u.begin(200, 100, 1);
+                if (!inside) try f.pushInputClip(.{ .x = 0, .y = 0, .w = 45, .h = 100 });
+                try f.pushTransform(subtree.matrixAt(.{ .scale = .{ 1.5, 1.5 } }, rr, 1)); // 40..100
+                if (inside) try f.pushInputClip(.{ .x = 50, .y = 20, .w = 5, .h = 20 });
+                const got = try f.interact(f.id(@src(), 0), rr, .{ .click = true });
+                if (inside) f.popInputClip();
+                try f.popTransform();
+                if (!inside) f.popInputClip();
+                try f.end();
+                return got.clicked;
+            }
+        };
+        for ([_]bool{ false, true }) |inside| {
+            _ = try S.frame(&ui, r, inside, &.{});
+            try std.testing.expect(try S.frame(&ui, r, inside, &clickAt954(42, 30)));
+            _ = try S.frame(&ui, r, inside, &.{});
+            try std.testing.expect(!try S.frame(&ui, r, inside, &clickAt954(70, 30)));
+        }
+    }
+
+    test "review of #954: a node built through a transform is clipped where it's drawn; through one that can't be drawn through, clipped" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        const r: DrawList.Rect = .{ .x = 10, .y = 20, .w = 40, .h = 20 };
+        const S = struct {
+            fn clippedIn(u: *Ui, rr: DrawList.Rect, ts: []const Transform2D) !bool {
+                var f = try u.begin(200, 100, 1);
+                try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 60, .h = 100 } });
+                for (ts) |t| try f.pushTransform(t);
+                try f.describe(.{ .role = .button, .label = "OK", .bounds = rr });
+                for (ts) |_| try f.popTransform();
+                try f.draw(.pop_clip);
+                try f.end();
+                return f.semantics.nodes.items[0].state.clipped;
+            }
+        };
+        // Laid out in the clip, drawn there: not clipped.
+        try std.testing.expect(!try S.clippedIn(&ui, r, &.{.translation(5, 0)}));
+        // Moved out of it: clipped; so too nested.
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{.translation(100, 0)}));
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ .translation(50, 0), .translation(50, 0) }));
+        // Through a transform that can't be drawn through: clipped, at
+        // any level, and when each level can be but all of them can't.
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{.scaling(0, 0)}));
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ .identity, .scaling(0, 0) }));
+        const big = Transform2D.scaling(150, 150);
+        try std.testing.expect(try S.clippedIn(&ui, r, &.{ big, big }));
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(big);
+        try f.pushTransform(big);
+        try f.describe(.{ .role = .button, .label = "OK", .bounds = r });
+        try f.popTransform();
+        try f.popTransform();
+        try f.end();
+        try std.testing.expectEqual(0, f.semantics.nodes.items[0].bounds.w);
+    }
+
+    test "review of #954: drawnRect takes a rect through the transforms open in its layer" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(200, 100, 1);
+        const r: DrawList.Rect = .{ .x = 10, .y = 20, .w = 40, .h = 20 };
+        try std.testing.expectEqual(r, f.drawnRect(r));
+        try f.pushTransform(.translation(5, 0));
+        try f.pushTransform(.scaling(2, 2));
+        try expectRect954(.{ .x = 25, .y = 40, .w = 80, .h = 40 }, f.drawnRect(r), 1e-4);
+        try f.popTransform();
+        try f.popTransform();
+        try f.end();
+    }
+
+    test "#954: out of memory pushing and popping transforms leaks nothing" {
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+            fn f(gpa: std.mem.Allocator) !void {
+                var ui = Ui.init(gpa);
+                defer ui.deinit();
+                var fr = try ui.begin(200, 100, 1);
+                const r: DrawList.Rect = .{ .x = 50, .y = 20, .w = 40, .h = 20 };
+                try fr.pushTransform(subtree.matrixAt(.{ .rotate = 30 }, r, 1));
+                try fr.pushTransform(subtree.matrixAt(.{ .scale = .{ 2, 2 } }, r, 1));
+                _ = try fr.interact(fr.id(@src(), 0), r, .{ .click = true });
+                try fr.draw(.{ .rect = .{ .bounds = r, .color = .hex(0xffffff) } });
+                try fr.describe(.{ .role = .label, .label = "x", .bounds = r });
+                try fr.popTransform();
+                try fr.popTransform();
+                try fr.end();
+            }
+        }.f, .{});
+    }
 
     /// The `Node.layer` a node described now is given.
     fn currentLayer(f: *const Frame) u32 {
@@ -2063,6 +2418,9 @@ pub const Frame = struct {
             .list = f.list,
             .clips = f.clips,
             .input_clips = f.input_clips,
+            .transforms = f.transforms,
+            .withins = f.withins,
+            .out_of_memory = f.out_of_memory,
             .open_layers = f.open_layers,
             .scale = f.scale,
             .zoom = f.zoom,
@@ -2091,6 +2449,11 @@ pub const Frame = struct {
         f.list = .{};
         f.clips = .empty;
         f.input_clips = .empty;
+        // Review of #997: the window's transforms, cards and a deferred
+        // out of memory aren't the page's.
+        f.transforms = .empty;
+        f.withins = .empty;
+        f.out_of_memory = false;
         f.open_layers = .empty;
         // The window's input isn't the page's (a toast's Escape), nor its
         // dialogs (an inner one's end ending theirs) or focus group.
@@ -2128,6 +2491,9 @@ pub const Frame = struct {
             list: DrawList,
             clips: std.ArrayList(DrawList.Rect),
             input_clips: std.ArrayList(InputClip),
+            transforms: std.ArrayList(OpenTransform),
+            withins: std.ArrayList(usize),
+            out_of_memory: bool,
             open_layers: std.ArrayList(OpenLayer),
             scale: f32,
             zoom: f32,
@@ -2158,10 +2524,12 @@ pub const Frame = struct {
         /// (a dialog, toasts, popups built on it) go on the page over its
         /// own commands, as `Frame.end` puts a window's. The page's
         /// commands are in the frame's arena: print them this frame. Out
-        /// of memory gives the page up (`cancel`).
+        /// of memory gives the page up (`cancel`), an end on it that
+        /// couldn't fail running out too (`Frame.out_of_memory`).
         pub fn end(v: *PageView) error{OutOfMemory}!pdf_writer.Page {
             const f = v.f;
             errdefer v.cancel();
+            if (f.out_of_memory) return error.OutOfMemory;
             std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
             const layers = f.layers.items[@min(v.saved.layers_from, f.layers.items.len)..];
             for (std.enums.values(Layer)) |z| for (layers) |layer| if (layer.z == z) {
@@ -2180,6 +2548,9 @@ pub const Frame = struct {
             f.list = o.list;
             f.clips = o.clips;
             f.input_clips = o.input_clips;
+            f.transforms = o.transforms;
+            f.withins = o.withins;
+            f.out_of_memory = o.out_of_memory;
             f.open_layers = o.open_layers;
             f.scale = o.scale;
             f.zoom = o.zoom;
@@ -2511,6 +2882,7 @@ pub const Frame = struct {
     pub fn end(f: *Frame) error{OutOfMemory}!void {
         std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
         std.debug.assert(f.themes.items.len == 0); // a pushTheme without pop
+        if (f.out_of_memory) return error.OutOfMemory;
         // A drag shows whether the target under it takes it, and ends
         // when the button comes up (the targets saw the drop).
         if (f.drags) |d| if (d.active != null) {
@@ -2566,9 +2938,18 @@ pub const Frame = struct {
     /// the desktop's. Warned of as `pushTheme`. An empty style changes
     /// nothing (and costs nothing).
     pub fn pushStyle(f: *Frame, s: Style) error{OutOfMemory}!void {
-        if (s.isEmpty()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
+        if (!s.hasTokens()) return f.themes.append(f.arena, .{ f.theme, f.theme_source, f.theme_made });
         const base = if (f.theme_source) |src| (if (f.theme == f.theme_made) src else f.theme) else f.theme;
         try f.enterTheme(base.styled(s));
+    }
+
+    /// The app's style named `name` (`Ui.styles`, #957: a styles file's
+    /// `card`), for a widget's `Options.style`; null when there's none
+    /// of that name, warned of once a name (`core`).
+    pub fn style(f: *Frame, name: []const u8) ?Style {
+        if (f.styles) |set| if (set.get(name)) |st| return st;
+        if (builtin.mode == .debug) if (f.style_missing) |m| if (m.first(name)) log.warn("no style named \"{s}\"", .{name});
+        return null;
     }
 
     /// Makes `source` (and its `highContrast` in high contrast) the
@@ -2692,6 +3073,29 @@ pub const Frame = struct {
         };
     }
 
+    /// #953: from here until `endWithin`, the widgets built are `widget`'s
+    /// (a card's): it's hovered (`Interaction.hovered`) while the pointer
+    /// is over `rect` or one of them, as last frame placed them, and no
+    /// region above covers it (a popup's), CSS's `:hover` on a box.
+    /// Registered before what's inside, untransformed: a card a hover
+    /// scales or moves is found where it's laid out, so its state can't
+    /// flicker. It takes nothing else; regions pass through it. Returns
+    /// how it's interacted with.
+    pub fn beginWithin(f: *Frame, widget: Id, rect: DrawList.Rect) error{OutOfMemory}!routing.Interaction {
+        const in = f.input.?;
+        try f.withins.append(f.arena, in.next.items.len);
+        errdefer _ = f.withins.pop();
+        try in.add(.{ .id = widget, .rect = rect, .sense = .{ .within = true }, .tab_stop = false });
+        return f.interaction(widget);
+    }
+
+    /// Ends the innermost `beginWithin`.
+    pub fn endWithin(f: *Frame) void {
+        const start = f.withins.pop() orelse return;
+        const items = f.input.?.next.items;
+        if (start < items.len) items[start].extent = @intCast(items.len - start - 1);
+    }
+
     /// How `widget` is being interacted with this frame, without
     /// registering it (`interact` does both).
     pub fn interaction(f: *const Frame, widget: Id) routing.Interaction {
@@ -2801,13 +3205,15 @@ pub const Frame = struct {
                 return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
             }
         }.at;
+        // Review of #997: in the space `rect` is laid out in.
         for (f.events) |e| if (releases(e, d.active.?.byDrop())) |b| {
-            if (!inside(rect, b.x, b.y)) return null;
+            const here = f.layoutPoint(b) orelse return null;
+            if (!inside(rect, here.x, here.y)) return null;
             d.over = true;
             d.chosen = kind;
-            return .{ .payload = p, .at = b, .dropped = true };
+            return .{ .payload = p, .at = here, .dropped = true };
         };
-        const at = f.pointer orelse return null;
+        const at = f.layoutPoint(f.pointer orelse return null) orelse return null;
         if (!inside(rect, at.x, at.y)) return null;
         d.over = true;
         d.chosen = kind;
@@ -2970,7 +3376,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -3653,6 +4059,10 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.reads.deinit();
+    // A `Resource` or `Persisted` left attached would be polled after it went.
+    std.debug.assert(ui.pollers.items.len == 0);
+    ui.pollers.deinit(ui.gpa);
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -3866,6 +4276,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // view's pages): what started lands in this turn.
         if (!@hasField(W, "wake_fd")) ui.waker.settle(io);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
+        // A `State` was set (#834): the windows that read it.
+        const epoch = ui.state_epoch.load(.acquire);
+        if (epoch != ui.epoch_seen) {
+            ui.epoch_seen = epoch;
+            ui.markReaders(&main);
+        }
         // The app's timers came due, its fds are ready or a worker
         // posted: the next frame hears them.
         // ponytail: heard only in a frame built, and a hidden window
@@ -3879,6 +4295,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // A stepped clock (headless) waits for what it ended: the answer
         // comes on its own time, not after the clock ran out.
         if (!@hasField(W, "wake_fd")) ui.net.settle();
+        // What the app attached (#835): after the requests, whose answers
+        // a `Resource` takes; a value it changed builds its readers now.
+        _ = ui.pollPollers(ui.clock_ms);
+        if (ui.state_epoch.load(.acquire) != ui.epoch_seen) {
+            ui.epoch_seen = ui.state_epoch.load(.acquire);
+            ui.markReaders(&main);
+        }
         // Sign-ins: deadlines, device polls (their answers just taken).
         _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
@@ -4021,6 +4444,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
+        // What no window's last frame read goes (#835).
+        ui.sweepPollers();
         // The main window closed (or never was, #925), then the last
         // other: nothing left, unless one is still to open or a lock is
         // asked or held (its surfaces to come).
@@ -4067,6 +4492,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // A lock or unlock asked: done next turn, whatever was drawn.
             if (ui.windows.lock_ask != null) timeout = 0;
             if (ui.zone_reloaded) timeout = 0; // read in a frame: the next turn tells every window
+            if (ui.state_epoch.load(.acquire) != ui.epoch_seen) timeout = 0; // a State set since the turn looked (#834)
             if (a11y_busy) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // The soonest frame a window asked for on the wall clock.
             if (@hasDecl(W, "setWallTimer")) {
@@ -4097,6 +4523,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // run, or an answer came after this turn looked.
             const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
             if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy() or ui.waker.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // What the app attached, after the frames (which may have
+            // changed it) and after the look above (a request it waits
+            // for still in flight there: soon again, headless too).
+            if (ui.pollPollers(now)) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
+            if (ui.state_epoch.load(.acquire) != ui.epoch_seen) timeout = 0; // a value it changed: its readers next turn
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -4328,6 +4762,138 @@ fn timeChanged(ui: *Ui, main: *Loop) void {
     }
 }
 
+/// Something the frame loop polls each turn on its own thread (#835):
+/// `poll(ctx, now_ms)` at the frame clock (`Frame.time_ms`) returns when
+/// it wants to be polled again (null: only at the next turn); `sweep`,
+/// after frames were built, is told the mark every value the windows'
+/// last frames read now carries (`state.Version.mark`).
+pub const Poller = struct {
+    ctx: *anyopaque,
+    poll: *const fn (ctx: *anyopaque, now_ms: i64) ?i64,
+    sweep: ?*const fn (ctx: *anyopaque, mark: u32) void = null,
+};
+
+/// Polls `p` each turn of `run` until `removePoller` (#835): a
+/// `Resource`'s or a `Persisted`'s `attach`. Loop thread.
+pub fn addPoller(ui: *Ui, p: Poller) error{OutOfMemory}!void {
+    try ui.pollers.append(ui.gpa, p);
+}
+
+/// Stops polling what `addPoller` added with `ctx`. Loop thread.
+pub fn removePoller(ui: *Ui, ctx: *anyopaque) void {
+    for (ui.pollers.items, 0..) |p, i| if (p.ctx == ctx) {
+        _ = ui.pollers.orderedRemove(i);
+        return;
+    };
+}
+
+/// Polls every poller at `now_ms`; the soonest time one wants again.
+fn pollPollers(ui: *Ui, now_ms: i64) ?i64 {
+    var next: ?i64 = null;
+    // By index: a poll may add or remove one.
+    var i: usize = 0;
+    while (i < ui.pollers.items.len) {
+        const p = ui.pollers.items[i];
+        if (p.poll(p.ctx, now_ms)) |at| next = @min(next orelse at, at);
+        // One that removed itself: the next is at `i` now.
+        if (i < ui.pollers.items.len and ui.pollers.items[i].ctx == p.ctx) i += 1;
+    }
+    return next;
+}
+
+test "#835 review: a poller removing itself as it's polled leaves the next one polled that turn" {
+    const P = struct {
+        ui: *Ui,
+        polls: u32 = 0,
+        leaves: bool,
+        fn poll(ctx: *anyopaque, _: i64) ?i64 {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.polls += 1;
+            if (p.leaves) p.ui.removePoller(p);
+            return null;
+        }
+    };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a: P = .{ .ui = &ui, .leaves = true };
+    var b: P = .{ .ui = &ui, .leaves = false };
+    try ui.addPoller(.{ .ctx = &a, .poll = P.poll });
+    try ui.addPoller(.{ .ctx = &b, .poll = P.poll });
+    defer ui.removePoller(&b);
+    _ = ui.pollPollers(0);
+    try testing.expectEqual(1, a.polls);
+    try testing.expectEqual(1, b.polls);
+}
+
+test "review of #997: a window gone with no frame begun since the last sweep sweeps again" {
+    const P = struct {
+        sweeps: u32 = 0,
+        fn poll(_: *anyopaque, _: i64) ?i64 {
+            return null;
+        }
+        fn sweep(ctx: *anyopaque, _: u32) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.sweeps += 1;
+        }
+    };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p: P = .{};
+    try ui.addPoller(.{ .ctx = &p, .poll = P.poll, .sweep = P.sweep });
+    defer ui.removePoller(&p);
+    ui.frames_begun = 1;
+    ui.sweepPollers();
+    ui.sweepPollers();
+    try testing.expectEqual(1, p.sweeps);
+    ui.windows.main_gone = true; // its reads gone, no frame begun
+    ui.sweepPollers();
+    try testing.expectEqual(2, p.sweeps);
+    // A poller asking again (a mutation that kept a key ended).
+    ui.sweep_owed = true;
+    ui.sweepPollers();
+    ui.sweepPollers();
+    try testing.expectEqual(3, p.sweeps);
+}
+
+/// After frames were built: marks what every window's last frame read
+/// and tells the pollers, which drop what isn't marked. Not when a read
+/// was lost (out of memory): nothing is known unread then.
+fn sweepPollers(ui: *Ui) void {
+    // Frames begun, not shown: one that drew what was there still read.
+    // Or a window gone since (its reads with it), no frame begun.
+    const live = ui.windows.open.items.len + @intFromBool(!ui.windows.main_gone);
+    if ((ui.frames_begun == ui.swept_frames and live == ui.swept_windows and !ui.sweep_owed) or ui.pollers.items.len == 0) return;
+    ui.sweep_owed = false;
+    ui.swept_frames = ui.frames_begun;
+    ui.swept_windows = live;
+    const main_reads = !ui.windows.main_gone;
+    if (main_reads and ui.reads.lost) return;
+    for (ui.windows.open.items) |x| if (x.state.reads.lost) return;
+    ui.sweep_mark +%= 1;
+    if (ui.sweep_mark == 0) ui.sweep_mark = 1; // 0: never marked
+    if (main_reads) ui.reads.mark(ui.sweep_mark);
+    for (ui.windows.open.items) |x| x.state.reads.mark(ui.sweep_mark);
+    var i: usize = 0;
+    while (i < ui.pollers.items.len) : (i += 1) {
+        const p = ui.pollers.items[i];
+        if (p.sweep) |f| f(p.ctx, ui.sweep_mark);
+    }
+}
+
+/// The windows whose last frame read a `State` set since (#834), or
+/// lost track of what it read (out of memory), need a new frame.
+fn markReaders(ui: *Ui, main: *Loop) void {
+    if (!ui.windows.main_gone and ui.reads.changed()) main.touch();
+    for (ui.windows.open.items) |x| if (x.state.reads.changed()) x.loop.touch();
+}
+
+/// Drops every window's reads of `v` (#834): a `State` going away
+/// (`State.deinit`). Loop thread.
+pub fn forget(ui: *Ui, v: *const reactive.Version) void {
+    ui.reads.forget(v);
+    for (ui.windows.open.items) |x| x.state.reads.forget(v);
+}
+
 /// Every window needs a new frame (a wake, a theme change).
 fn markAll(ui: *Ui, main: *Loop) void {
     main.dirty = true;
@@ -4405,6 +4971,8 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!open) return false;
     window.retire();
     ui.windows.main_gone = true;
+    // Its reads go too: nothing it read is kept for it (#835's sweep).
+    ui.reads.clear();
     if (ui.debug) |d| d.note(.{ .window = .{ .window = 0, .open = false } });
     ui.ranks.dropWindow(@backingInt(WindowId.main));
     // What it held awake goes with it.
@@ -4770,6 +5338,11 @@ fn overlaps(a: DrawList.Rect, b: DrawList.Rect) bool {
     return b.x < a.x + a.w and b.x + b.w > a.x and b.y < a.y + a.h and b.y + b.h > a.y;
 }
 
+// The tests written inside `Frame` (#954's).
+test {
+    _ = Frame;
+}
+
 /// A window's clipboard, for frames: the window and its methods
 /// (`setClipboard`, `readClipboard`; for the primary selection
 /// `setPrimary`, `readPrimary`) with platform errors logged.
@@ -4868,6 +5441,22 @@ const Shot = struct {
     }
 };
 
+/// Names already warned of as missing (`Frame.style`), by hash.
+// ponytail: the first 32 names, then silence.
+pub const Missing = struct {
+    seen: [32]u64 = undefined,
+    len: usize = 0,
+
+    /// Whether `name` is new here: remembered then, while there's room.
+    fn first(m: *Missing, name: []const u8) bool {
+        const h = std.hash.Wyhash.hash(0, name);
+        if (std.mem.indexOfScalar(u64, m.seen[0..m.len], h) != null or m.len == m.seen.len) return false;
+        m.seen[m.len] = h;
+        m.len += 1;
+        return true;
+    }
+};
+
 /// Whether `window` is focused: its `activated`, for backends that have
 /// one; otherwise always.
 /// Now, in ms: a headless window's clock (tests step it), else the
@@ -4888,10 +5477,18 @@ fn auditTheme(ui: *Ui) usize {
 /// The theme frames draw with: `theme`, or its `highContrast` when the
 /// app (`high_contrast`) or else the desktop (`system.contrast`) asks.
 fn frameTheme(ui: *Ui) *const Theme {
-    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return &ui.theme;
-    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], ui.theme)) return &c[1];
-    ui.high_contrast_theme = .{ ui.theme, ui.theme.highContrast() };
+    const base = ui.baseTheme();
+    if (!(ui.high_contrast orelse (ui.system.contrast == .high))) return base;
+    if (ui.high_contrast_theme) |*c| if (std.meta.eql(c[0], base.*)) return &c[1];
+    ui.high_contrast_theme = .{ base.*, base.highContrast() };
     return &ui.high_contrast_theme.?[1];
+}
+
+/// The app's theme: its styles file's (`styles`) when it has one, else
+/// `theme`.
+fn baseTheme(ui: *const Ui) *const Theme {
+    if (ui.styles) |set| if (set.theme) |*t| return t;
+    return &ui.theme;
 }
 
 fn clockMs(io: std.Io, window: anytype) i64 {
@@ -5170,6 +5767,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     }
     // Rankings are each window's own: its frames sweep them.
     ui.ranks.beginFrame(@backingInt(ui.building));
+    // What this frame reads replaces what the last one did (#834).
+    ui.reads.clear();
     _ = ui.auditTheme();
     ui.frames_begun += 1;
     return .{
@@ -5224,8 +5823,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .pointer_before = before,
         .scale_before = scale_before,
         .theme = ui.frameTheme(),
-        .theme_source = &ui.theme,
+        .theme_source = ui.baseTheme(),
         .theme_made = ui.frameTheme(),
+        .styles = ui.styles,
+        .styles_slot = &ui.styles,
+        .style_missing = &ui.style_missing,
         .high_contrast = ui.high_contrast orelse (ui.system.contrast == .high),
         .accent = if (ui.follow_system) ui.system.accent else null,
         .contrast_warned = &ui.contrast_warned,
@@ -5240,6 +5842,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .runs = &ui.runs,
         .icon_paths = &ui.icon_paths,
         .ranks = &ui.ranks,
+        .reads = &ui.reads,
         .assets = &ui.assets,
         .targets = targets,
         .faces = ui.faces,
@@ -8254,6 +8857,51 @@ test "#812 review: a page given up (`cancel`, an errdefer) leaves the frame as i
     try f.end(); // its asserts: nothing left open
 }
 
+test "review of #997: a page whose deferred end ran out of memory is given up; the window's own flag is kept apart from the page's" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    // A style's end on the page that couldn't pop.
+    var page = try f.beginPage(400, 300);
+    f.out_of_memory = true;
+    try testing.expectError(error.OutOfMemory, page.end());
+    try testing.expect(!f.out_of_memory); // the page's, not the window's
+    try testing.expectEqual(1, f.scale);
+    // The window's own, set before the page, outlives a page that went well.
+    f.out_of_memory = true;
+    page = try f.beginPage(400, 300);
+    try testing.expect(!f.out_of_memory);
+    _ = try page.end();
+    try testing.expect(f.out_of_memory);
+    try testing.expectError(error.OutOfMemory, f.end());
+}
+
+test "review of #997: a page has transforms and cards of its own: the window's open ones neither move it nor are touched, cancelled too" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 200, 1);
+    try f.pushTransform(.translation(100, 0));
+    _ = try f.beginWithin(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 50, .h = 50 });
+    for (0..2) |k| {
+        var page = try f.beginPage(400, 300);
+        try testing.expectEqual(null, f.openTransform());
+        try testing.expectEqual(0, f.withins.items.len);
+        try f.pushTransform(.scaling(2, 2));
+        _ = try f.beginWithin(f.id(@src(), 1), .{ .x = 0, .y = 0, .w = 10, .h = 10 });
+        if (k == 0) page.cancel() else _ = try page.end();
+        try testing.expectEqual(1, f.transforms.items.len);
+        try testing.expectEqual(1, f.withins.items.len);
+        try testing.expectEqual(@as(f32, 100), f.openTransform().?.e);
+    }
+    f.endWithin();
+    try f.popTransform();
+    try f.end();
+}
+
 test "review of #961: a page hears none of the window's events, has a dialog stack and focus group of its own; the window's untouched, cancelled too" {
     const t_ui = @import("../widgets/test_ui.zig");
     const widgets = @import("../widgets/widgets.zig");
@@ -9072,6 +9720,54 @@ test "frames carry the app's theme, dark until it picks another" {
     try testing.expectEqual(.dark, hand.theme.scheme);
 }
 
+test "#957: an app's styles file: its theme the frames', high contrast made of it; Frame.style gives a named style, a missing one null, warned of once a name" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var set: zui_styles.Styles = .{ .arena = .init(testing.allocator), .theme = .light, .names = &.{"card"}, .styles = &.{.{ .radius = 12 }} };
+    defer set.deinit();
+    ui.styles = &set;
+    var f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(.light, f.theme.scheme);
+    try testing.expectEqual(@as(?f32, 12), f.style("card").?.radius);
+    try testing.expect(f.style("nope") == null);
+    try testing.expect(f.style("nope") == null);
+    try testing.expectEqual(@as(usize, if (builtin.mode == .debug) 1 else 0), ui.style_missing.len);
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.style("nope") == null);
+    try testing.expect(f.style("other") == null);
+    try testing.expectEqual(@as(usize, if (builtin.mode == .debug) 2 else 0), ui.style_missing.len); // each name once, across frames
+    // A style pushed in such a frame lays over the file's theme.
+    try f.pushStyle(.{ .radius = 3 });
+    try testing.expectEqual(.light, f.theme.scheme);
+    f.pop();
+    ui.high_contrast = true;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(set.theme.?.highContrast(), f.theme.*);
+    // High contrast made of the file's theme, never the app's made last.
+    ui.styles = null;
+    ui.theme = .light;
+    f = try ui.begin(10, 10, 1);
+    var other: zui_styles.Styles = .{ .arena = .init(testing.allocator), .theme = .dark };
+    defer other.deinit();
+    ui.styles = &other;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark.highContrast(), f.theme.*);
+    ui.theme = .dark;
+    // A set without a theme leaves the app's; none, no styles.
+    ui.high_contrast = null;
+    var bare = try zui_styles.Styles.load(testing.allocator, ".{ .styles = .{ .card = .{} } }", null);
+    defer bare.deinit();
+    ui.styles = &bare;
+    f = try ui.begin(10, 10, 1);
+    try testing.expectEqual(Theme.dark, f.theme.*);
+    ui.styles = null;
+    f = try ui.begin(10, 10, 1);
+    try testing.expect(f.style("card") == null);
+    // A frame made by hand has none.
+    var hand: Frame = .{ .arena = testing.allocator, .width = 1, .height = 1, .scale = 1 };
+    try testing.expect(hand.style("card") == null);
+}
+
 test "high contrast, the desktop's: frames draw with the theme's high-contrast form, the app's theme kept" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -9758,6 +10454,41 @@ test "two drops from other apps before a frame: each reaches the target with its
     while (w.nextEvent()) |e| ui.addEvent(e);
     for (0..4) |_| _ = try ui.buildFrame(&w, true, 8, 4, 1, &app, App.build);
     try testing.expectEqualStrings("ABC", app.got[0..app.got_len]);
+}
+
+test "review of #997: a drop target built through a transform takes a drop where it's drawn, at a point in its own space; none under one that can't be drawn" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 200, 60, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        t: Transform2D,
+        dropped: ?Event.Point = null,
+        fn build(app: *@This(), f: *Frame) !void {
+            try f.pushTransform(app.t);
+            if (f.dropTarget(.{ .x = 0, .y = 0, .w = 50, .h = 50 }, &.{"text/plain"})) |d| if (d.dropped) {
+                app.dropped = d.at;
+            };
+            try f.popTransform();
+        }
+    };
+    for ([_]Transform2D{ .translation(100, 0), .scaling(0, 0) }) |t| {
+        var app: App = .{ .t = t };
+        w.inject(.{ .drag_enter = .{ .x = 110, .y = 10, .text = true } });
+        while (w.nextEvent()) |e| ui.addEvent(e);
+        _ = try ui.buildFrame(&w, true, 200, 60, 1, &app, App.build);
+        try w.dropFrom("A", 110, 10);
+        while (w.nextEvent()) |e| ui.addEvent(e);
+        for (0..3) |_| _ = try ui.buildFrame(&w, true, 200, 60, 1, &app, App.build);
+        if (t.a == 0) {
+            try testing.expect(app.dropped == null);
+        } else {
+            try testing.expect(app.dropped != null);
+            try testing.expectApproxEqAbs(@as(f32, 10), app.dropped.?.x, 0.01);
+            try testing.expectApproxEqAbs(@as(f32, 10), app.dropped.?.y, 0.01);
+        }
+    }
 }
 
 test "another app's text, dropped while the target took text, isn't taken as files" {

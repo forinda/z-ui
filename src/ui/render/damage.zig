@@ -24,7 +24,9 @@
 
 const std = @import("std");
 const path = @import("path.zig");
+const subtree = @import("transform.zig");
 const DrawList = @import("DrawList.zig");
+const filters = @import("filter.zig");
 const Command = DrawList.Command;
 const FontStyle = DrawList.FontStyle;
 const Font = @import("../font/Font.zig");
@@ -231,14 +233,16 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
     for (prev[head..][0..extra_prev], head..) |c, i| {
         const clip = old.clip;
         const spread = old.spread;
+        const placed = old.place(prev_area(prev, prev_kept, i, fonts));
         old.follow(c) catch return .of(screen);
-        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
+        if (placed) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
     }
     for (cur[head..][0..extra_cur]) |c| {
         const clip = new.clip;
         const spread = new.spread;
+        const placed = new.place(bounds(c, fonts));
         new.follow(c) catch return .of(screen);
-        if (bounds(c, fonts)) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
+        if (placed) |area| if (area.meet(clip)) |hit| damage.add(spread orelse hit);
     }
     const from_prev = head + extra_prev;
     const from_cur = head + extra_cur;
@@ -248,14 +252,55 @@ fn diffWith(prev: []const Command, prev_kept: ?[]const Kept, cur: []const Comman
         const spread_a = old.spread;
         const spread_b = new.spread;
         const same_clip = old.same(new);
+        const placed_a = old.place(prev_area(prev, prev_kept, i, fonts));
+        const placed_b = new.place(bounds(b, fonts));
         old.follow(a) catch return .of(screen);
         new.follow(b) catch return .of(screen);
         if (same_clip and sameCommand(a, if (prev_kept) |x| x[i].sum else sum(a), b)) continue;
-        if (prev_area(prev, prev_kept, i, fonts)) |area| if (area.meet(clip_a)) |hit| damage.add(spread_a orelse hit);
-        if (bounds(b, fonts)) |area| if (area.meet(clip_b)) |hit| damage.add(spread_b orelse hit);
+        if (placed_a) |area| if (area.meet(clip_a)) |hit| damage.add(spread_a orelse hit);
+        if (placed_b) |area| if (area.meet(clip_b)) |hit| damage.add(spread_b orelse hit);
     }
     if (old.depth != 0 or new.depth != 0) return .of(screen);
-    return if (damage.len == 0) null else damage;
+    if (damage.len == 0) return null;
+    frosted(&damage, cur, screen);
+    return damage;
+}
+
+/// #956: a backdrop group shows what's beneath it as far as its steps
+/// read (`filter.reach`), and the renderer reads that only inside the
+/// area it draws. So an area touching that reach grows to hold all of
+/// it: a change beneath (or near) the group repaints it, and the group
+/// is drawn whole. Areas only grow, so each group is added once;
+/// `cmds` that don't nest are all of `screen`.
+fn frosted(r: *Region, cmds: []const Command, screen: Area) void {
+    const any = for (cmds) |c| {
+        if (c == .push_group and c.push_group.backdrop.len > 0) break true;
+    } else false;
+    if (!any) return;
+    while (true) {
+        var grew = false;
+        var c: Clips = .init(screen);
+        for (cmds) |cmd| {
+            c.follow(cmd) catch {
+                r.* = .of(screen);
+                return;
+            };
+            if (cmd != .push_group or cmd.push_group.backdrop.len == 0 or c.hidden) continue;
+            const m: i32 = @intFromFloat(@ceil(filters.reach(cmd.push_group.backdrop)) + 1);
+            const reads = Area.meet(.{ .x0 = c.clip.x0 -| m, .y0 = c.clip.y0 -| m, .x1 = c.clip.x1 +| m, .y1 = c.clip.y1 +| m }, screen) orelse continue;
+            var touched = false;
+            var held = false;
+            for (r.slice()) |a| {
+                touched = touched or a.meet(reads) != null;
+                held = held or (a.x0 <= reads.x0 and a.y0 <= reads.y0 and a.x1 >= reads.x1 and a.y1 >= reads.y1);
+            }
+            if (touched and !held) {
+                r.add(reads);
+                grew = true;
+            }
+        }
+        if (!grew) return;
+    }
 }
 
 /// Whether `a` (with image or path hash `a_sum`) draws the same as `b`.
@@ -284,6 +329,8 @@ fn sum(cmd: Command) u64 {
         if (g.clip) |c| h.update(std.mem.asBytes(&path.hash(c)));
         for (g.filter) |st| hashStep(&h, st);
         if (g.filter.len > 0) h.update(std.mem.asBytes(&g.filter_scale));
+        if (g.transform) |t| h.update(std.mem.asBytes(&t));
+        for (g.backdrop) |st| hashStep(&h, st);
         return h.final();
     }
     if (cmd != .image) return 0;
@@ -319,6 +366,7 @@ fn hashStep(h: *std.hash.Wyhash, st: DrawList.FilterStep) void {
             for (m.inputs[0..@min(m.len, DrawList.max_merge)]) |in| input(h, in);
         },
         .composite => |op| h.update(&.{@backingInt(op)}),
+        .saturate, .brightness => |v| h.update(std.mem.asBytes(&v)),
     }
 }
 
@@ -331,8 +379,21 @@ const Clips = struct {
     /// Inside a filtered group: all it shows (a blur reaches past what
     /// changed), what a change in it damages.
     spread: ?Area = null,
-    stack: [max_clips]struct { Area, Edges, ?Area } = undefined,
+    /// #954: inside groups drawn through transforms: from their space to
+    /// pixels; `hidden` past one that isn't drawn through.
+    t: ?path.Transform = null,
+    hidden: bool = false,
+    stack: [max_clips]struct { Area, Edges, ?Area, ?path.Transform, bool } = undefined,
     depth: usize = 0,
+
+    /// Where an area in the current space lands in pixels; null when
+    /// nothing there draws.
+    fn place(c: *const Clips, a: ?Area) ?Area {
+        if (c.hidden) return null;
+        const x = a orelse return null;
+        const t = c.t orelse return x;
+        return subtree.areaThrough(t, x);
+    }
 
     fn init(screen: Area) Clips {
         return .{ .clip = screen, .edges = .of(screen) };
@@ -342,22 +403,37 @@ const Clips = struct {
         switch (cmd) {
             .push_clip => |rc| {
                 if (c.depth == max_clips) return error.UnbalancedClip;
-                c.stack[c.depth] = .{ c.clip, c.edges, c.spread };
+                c.stack[c.depth] = .{ c.clip, c.edges, c.spread, c.t, c.hidden };
                 c.depth += 1;
-                c.edges = c.edges.cut(rc);
+                // Through a turn: the box holding it (a superset).
+                c.edges = c.edges.cut(if (c.t) |t| subtree.rectThrough(t, rc) else rc);
                 c.clip = c.edges.span(c.clip);
             },
-            // The renderer rounds a group's rect to whole pixels.
+            // The renderer rounds a group's rect to whole pixels; through
+            // a transform, out (`transform.flatten`'s bounds).
             .push_group => |g| {
-                const x0 = @round(g.bounds.x);
-                const y0 = @round(g.bounds.y);
-                try c.follow(.{ .push_clip = .{ .x = x0, .y = y0, .w = @round(g.bounds.x + g.bounds.w) - x0, .h = @round(g.bounds.y + g.bounds.h) - y0 } });
+                const b = if (c.t) |t| subtree.rectThrough(t, g.bounds) else g.bounds;
+                const out = c.t != null;
+                const x0 = if (out) @floor(b.x) else @round(b.x);
+                const y0 = if (out) @floor(b.y) else @round(b.y);
+                const x1 = if (out) @ceil(b.x + b.w) else @round(b.x + b.w);
+                const y1 = if (out) @ceil(b.y + b.h) else @round(b.y + b.h);
+                if (c.depth == max_clips) return error.UnbalancedClip;
+                c.stack[c.depth] = .{ c.clip, c.edges, c.spread, c.t, c.hidden };
+                c.depth += 1;
+                c.edges = c.edges.cut(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+                c.clip = c.edges.span(c.clip);
                 if (g.filter.len > 0 and c.spread == null) c.spread = c.clip;
+                if (g.transform) |gt| {
+                    const now = if (c.t) |t| gt.then(t) else gt;
+                    if (!subtree.usable(gt) or !subtree.usable(now)) c.hidden = true;
+                    c.t = now;
+                }
             },
             .pop_clip, .pop_group => {
                 if (c.depth == 0) return error.UnbalancedClip;
                 c.depth -= 1;
-                c.clip, c.edges, c.spread = c.stack[c.depth];
+                c.clip, c.edges, c.spread, c.t, c.hidden = c.stack[c.depth];
             },
             else => {},
         }
@@ -367,7 +443,8 @@ const Clips = struct {
     /// edge pixels are mixed back at its pop by its own coverage, so an
     /// outer clip moved changes what draws under the inner one.
     fn same(a: Clips, b: Clips) bool {
-        if (a.depth != b.depth or !std.meta.eql(a.clip, b.clip) or !std.meta.eql(a.edges, b.edges)) return false;
+        if (a.depth != b.depth or !std.meta.eql(a.clip, b.clip) or !std.meta.eql(a.edges, b.edges) or
+            !std.meta.eql(a.t, b.t) or a.hidden != b.hidden) return false;
         for (a.stack[0..a.depth], b.stack[0..b.depth]) |x, y| if (!std.meta.eql(x, y)) return false;
         return true;
     }
@@ -379,7 +456,8 @@ pub fn bounds(cmd: Command, fonts: []const Font) ?Area {
     return switch (cmd) {
         .rect => |c| .around(c.bounds),
         .border => |c| .around(c.bounds),
-        .shadow => |c| blk: {
+        // An inset shadow draws inside its box alone.
+        .shadow => |c| if (c.inset != null) .around(c.bounds) else blk: {
             const reach = c.spread + 1.5 * @max(0, c.blur); // spread, then 3 sigma
             break :blk .around(.{ .x = c.bounds.x - reach, .y = c.bounds.y - reach, .w = c.bounds.w + 2 * reach, .h = c.bounds.h + 2 * reach });
         },
@@ -486,6 +564,9 @@ pub const Tracker = struct {
         const c = change orelse return null;
         var area = t.owed[buffer];
         area.addRegion(c);
+        // Merged with what this buffer missed, an area may reach a
+        // backdrop it didn't.
+        frosted(&area, cmds, whole);
         t.owed[buffer] = .{};
         t.owed[1 - buffer].addRegion(c);
         return area;
@@ -990,4 +1071,154 @@ test "a glyph with a COLRv1 paint and a CBDT image: its bounds are the paint's, 
             try testing.expect(x >= area.x0 and x < area.x1 and y >= area.y0 and y < area.y1);
         };
     }
+}
+
+fn grp(b: DrawList.Rect, t: path.Transform) Command {
+    return .{ .push_group = .{ .bounds = b, .transform = t } };
+}
+
+fn tinted(x: f32, y: f32, w: f32, h: f32, c: Color) Command {
+    return .{ .rect = .{ .bounds = .{ .x = x, .y = y, .w = w, .h = h }, .color = c } };
+}
+
+test "#954: a change inside a scaled group damages where it's drawn, not where it's built" {
+    const b: DrawList.Rect = .{ .x = 20, .y = 20, .w = 10, .h = 10 };
+    const before = [_]Command{ grp(b, .scaling(2, 2)), rect(10, 10, 5, 5), .pop_group };
+    const after = [_]Command{ grp(b, .scaling(2, 2)), tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group };
+    const a = try one(diff(&before, &after, test_screen, &.{}));
+    try testing.expect(a.x0 <= 20 and a.y0 <= 20 and a.x1 >= 30 and a.y1 >= 30);
+    try testing.expect(a.x0 >= 18 and a.y0 >= 18 and a.x1 <= 32 and a.y1 <= 32);
+    // Nothing else changed: nothing damaged.
+    try testing.expectEqual(null, diff(&after, &after, test_screen, &.{}));
+    // A tracker keeps what's inside in the group's own space too.
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    _ = try t.next(testing.allocator, &before, 0, 100, 80, .{});
+    _ = try t.next(testing.allocator, &before, 1, 100, 80, .{});
+    const r = (try t.next(testing.allocator, &after, 0, 100, 80, .{})).?.bounds().?;
+    try testing.expect(r.x0 <= 20 and r.x1 >= 30 and r.x0 >= 18 and r.x1 <= 32);
+}
+
+test "#954: a group's transform changed in the same bounds is a change; clips inside follow it" {
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 40, .h = 40 };
+    const t1: path.Transform = .translation(10, 0);
+    const t2: path.Transform = .translation(30, 0);
+    const before = [_]Command{ grp(b, t1), rect(0, 0, 5, 5), .pop_group };
+    const after = [_]Command{ grp(b, t2), rect(0, 0, 5, 5), .pop_group };
+    try testing.expect(diff(&before, &after, test_screen, &.{}) != null);
+    // A clip inside a moved group clips where it's drawn: a change under
+    // it damages there.
+    const c1 = [_]Command{ grp(b, t2), .{ .push_clip = .{ .x = 0, .y = 0, .w = 3, .h = 3 } }, rect(0, 0, 5, 5), .pop_clip, .pop_group };
+    const c2 = [_]Command{ grp(b, t2), .{ .push_clip = .{ .x = 0, .y = 0, .w = 3, .h = 3 } }, tinted(0, 0, 5, 5, .hex(0x123456)), .pop_clip, .pop_group };
+    const a = try one(diff(&c1, &c2, test_screen, &.{}));
+    try testing.expect(a.x0 >= 29 and a.x1 <= 34 and a.x0 <= 30 and a.x1 >= 33);
+}
+
+test "#954: inside a transform that can't be drawn through, a change damages nothing" {
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 80 };
+    for ([_]path.Transform{ .{ .a = std.math.nan(f32) }, .scaling(0, 0), .scaling(1e30, 1e30) }) |t| {
+        const before = [_]Command{ grp(b, t), rect(10, 10, 5, 5), .pop_group };
+        const after = [_]Command{ grp(b, t), tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group };
+        try testing.expectEqual(null, diff(&before, &after, test_screen, &.{}));
+    }
+}
+
+test "#954: a group inside a scaled one clips where it's drawn" {
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 80 };
+    const inner: Command = .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 5, .h = 5 } } };
+    const before = [_]Command{ grp(b, .scaling(2, 2)), inner, rect(10, 10, 5, 5), .pop_group, .pop_group };
+    const after = [_]Command{ grp(b, .scaling(2, 2)), inner, tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group, .pop_group };
+    const a = try one(diff(&before, &after, test_screen, &.{}));
+    try testing.expect(a.x0 <= 20 and a.x1 >= 30 and a.x0 >= 18 and a.x1 <= 32);
+}
+
+test "review of #954: a group inside a scaled one is rounded out where it's drawn, as the renderer lays it" {
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 80 };
+    // 10..15 scaled 1.25: 12.5..18.75, the renderer's 12..19.
+    const inner: Command = .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 5, .h = 5 } } };
+    const before = [_]Command{ grp(b, .scaling(1.25, 1.25)), inner, rect(10, 10, 5, 5), .pop_group, .pop_group };
+    const after = [_]Command{ grp(b, .scaling(1.25, 1.25)), inner, tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group, .pop_group };
+    const a = try one(diff(&before, &after, test_screen, &.{}));
+    try testing.expect(a.x0 <= 12 and a.y0 <= 12 and a.x1 >= 19 and a.y1 >= 19);
+}
+
+test "#954: an inset shadow damages its box alone" {
+    const s: Command = .{ .shadow = .{ .bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .color = white, .blur = 8, .spread = 3, .inset = .{ .x = 2, .y = 2 } } };
+    try testing.expectEqual(Area{ .x0 = 10, .y0 = 10, .x1 = 30, .y1 = 30 }, bounds(s, &.{}).?);
+}
+
+test "#956: a change beneath a backdrop, or within its reach, repaints it and all it reads; one far off doesn't" {
+    const screen: Area = .{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 80 };
+    // σ 2: the copy reaches 6 px past the group, and a pixel to spare.
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2, .y = 2 } } }};
+    const before = [_]Command{
+        rect(0, 0, 100, 80),
+        rect(30, 30, 4, 4),
+        rect(80, 70, 4, 4),
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 30, .h = 20 }, .backdrop = &blur } },
+        rect(25, 25, 2, 2),
+        .pop_group,
+    };
+    const all: Area = .{ .x0 = 13, .y0 = 13, .x1 = 57, .y1 = 47 };
+    // Beneath, inside it.
+    var under = before;
+    under[1] = rect(30, 31, 4, 4);
+    try testing.expectEqual(all, diff(&before, &under, screen, &.{}).?.bounds().?);
+    // Beneath, outside it but within its reach.
+    var near = before;
+    near[1] = rect(52, 30, 2, 2);
+    try testing.expectEqual(all, diff(&before, &near, screen, &.{}).?.bounds().?);
+    // Its own content: the same.
+    var inside = before;
+    inside[4] = rect(26, 25, 2, 2);
+    try testing.expectEqual(all, diff(&before, &inside, screen, &.{}).?.bounds().?);
+    // Far off: only itself.
+    var far = before;
+    far[2] = rect(81, 70, 4, 4);
+    try testing.expectEqual(Area{ .x0 = 80, .y0 = 70, .x1 = 85, .y1 = 74 }, try one(diff(&before, &far, screen, &.{})));
+    // Without the backdrop, only what changed.
+    var plain = before;
+    plain[3].push_group.backdrop = &.{};
+    var plain_under = plain;
+    plain_under[1] = rect(30, 31, 4, 4);
+    try testing.expectEqual(Area{ .x0 = 30, .y0 = 30, .x1 = 34, .y1 = 35 }, diff(&plain, &plain_under, screen, &.{}).?.bounds().?);
+    // The steps are part of the group: another blur is a change.
+    const wider = [_]DrawList.FilterStep{.{ .op = .{ .saturate = 0 } }};
+    var other = before;
+    other[3].push_group.backdrop = &wider;
+    try testing.expect(diff(&before, &other, screen, &.{}) != null);
+    // So is another factor.
+    const richer = [_]DrawList.FilterStep{.{ .op = .{ .saturate = 2 } }};
+    var again = other;
+    again[3].push_group.backdrop = &richer;
+    try testing.expect(diff(&other, &again, screen, &.{}) != null);
+}
+
+test "#956: a tracker's areas, both buffers' together, hold all a backdrop reads once they touch it" {
+    const blur = [_]DrawList.FilterStep{.{ .op = .{ .blur = .{ .x = 2, .y = 2 } } }};
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    const red = Color.hex(0xff0000);
+    // Two strips above the group, apart each clear of what it reads,
+    // together (one area) across it.
+    var frame = [_]Command{
+        rect(0, 0, 100, 80),
+        rect(5, 5, 3, 10),
+        rect(60, 5, 3, 10),
+        .{ .push_group = .{ .bounds = .{ .x = 20, .y = 20, .w = 30, .h = 20 }, .backdrop = &blur } },
+        .pop_group,
+    };
+    _ = try t.next(testing.allocator, &frame, 0, 100, 80, .{});
+    frame[2].rect.color = red;
+    _ = try t.next(testing.allocator, &frame, 1, 100, 80, .{});
+    frame[1].rect.color = red;
+    const r = (try t.next(testing.allocator, &frame, 0, 100, 80, .{})).?;
+    const reads: Area = .{ .x0 = 13, .y0 = 13, .x1 = 57, .y1 = 47 };
+    var touched = false;
+    var held = false;
+    for (r.slice()) |x| {
+        touched = touched or x.meet(reads) != null;
+        held = held or (x.x0 <= reads.x0 and x.y0 <= reads.y0 and x.x1 >= reads.x1 and x.y1 >= reads.y1);
+    }
+    try testing.expect(touched and held);
 }

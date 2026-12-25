@@ -480,6 +480,13 @@ fn Merge(comptime parts: []const type) type {
                 attrs = attrs ++ .{a};
             }
         }
+        // A kind with a style takes one by name too (#957).
+        for (names) |n| if (std.mem.eql(u8, n, "style")) {
+            names = names ++ .{"style_name"};
+            types = types ++ .{[]const u8};
+            attrs = attrs ++ .{std.lang.Type.Struct.FieldAttributes{ .default_value_ptr = @ptrCast(&@as([]const u8, "")) }};
+            break;
+        };
         return @Struct(.auto, null, names, types[0..types.len], attrs[0..attrs.len]);
     }
 }
@@ -632,6 +639,10 @@ pub fn Ui(comptime App: type) type {
                 /// Sets prop `p` (one of `Props(k)`'s fields) to `v`.
                 pub fn set(n: This, comptime p: std.meta.FieldEnum(Props(k)), v: @FieldType(Props(k), @tagName(p))) This {
                     @field(propsOf(n.any), @tagName(p)) = n.ui.kept(v);
+                    // A style by name: the app's (`Frame.style`), else none.
+                    if (comptime std.mem.eql(u8, @tagName(p), "style_name")) if (v.len > 0) {
+                        propsOf(n.any).style = n.ui.f.style(v) orelse .{};
+                    };
                     return n;
                 }
 
@@ -752,19 +763,31 @@ pub fn Ui(comptime App: type) type {
             return l.rect(top).h;
         }
 
-        const Measure = struct { ui: *Self, a: *Any, extra: f32 };
+        const Measure = struct { ui: *Self, a: *Any, extra: f32, side: f32 = 0, style: Ui_.Style = .{} };
 
         /// `a`'s children's size in a column, `extra` added above them:
         /// what an own-room container takes when not sized.
         fn measured(ui: *Self, a: *Any, extra: f32) anyerror!layout.Content {
+            return ui.measuredIn(a, extra, 0, .{});
+        }
+
+        /// `measured`, the children `side` in from either edge too (a
+        /// panel's padding), in `style`'s tokens (its line height...):
+        /// layout asks their height after `place` popped it.
+        fn measuredIn(ui: *Self, a: *Any, extra: f32, side: f32, style: Ui_.Style) anyerror!layout.Content {
             const m = try ui.f.arena.create(Measure);
-            m.* = .{ .ui = ui, .a = a, .extra = extra };
+            m.* = .{ .ui = ui, .a = a, .extra = extra, .side = side, .style = style };
             const shown = shownKids(a);
             const l, const top = try ui.room(a, shown, .{ .x = 0, .y = 0, .w = 1e6, .h = 1e6 }, true, true);
-            return .{ .ctx = m, .max_width = l.rect(top).w, .min_width = 0, .height = struct {
+            return .{ .ctx = m, .max_width = l.rect(top).w + 2 * side, .min_width = 0, .height = struct {
                 fn height(ctx: *const anyopaque, width: f32) f32 {
                     const mm: *const Measure = @ptrCast(@alignCast(ctx));
-                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = width, .h = 1e6 }, false, true) catch |e| {
+                    mm.ui.f.pushStyle(mm.style) catch |e| {
+                        mm.ui.fail(e);
+                        return mm.extra;
+                    };
+                    defer mm.ui.f.pop();
+                    const ll, const t = mm.ui.room(mm.a, shownKids(mm.a), .{ .x = 0, .y = 0, .w = @max(0, width - 2 * mm.side), .h = 1e6 }, false, true) catch |e| {
                         mm.ui.fail(e);
                         return mm.extra;
                     };
@@ -1837,7 +1860,17 @@ pub fn Ui(comptime App: type) type {
                             st.padding = .{ .top = m.top, .bottom = m.bottom };
                         },
                         .form_field, .form_label, .form_errors => st.content = try a.form_content.?(ui, a),
-                        .scroll, .panel => st.content = try ui.measured(a, 0),
+                        .scroll => st.content = try ui.measured(a, 0),
+                        .panel => {
+                            // Its padding all round and its title over
+                            // the children, as `widgets.beginPanel` lays
+                            // them (in its style's tokens, pushed above).
+                            // ponytail: beginPanel's insets repeated; a
+                            // `widgets.panelInsets` once pane.zig has one.
+                            const pad = @round(f.theme.spacing.md * s);
+                            const title = if (a.text.len > 0) @round(f.theme.text_sizes.body * s * 1.5) + @round(f.theme.spacing.sm * s) else 0;
+                            st.content = try ui.measuredIn(a, 2 * pad + title, pad, p.style);
+                        },
                         .split => {
                             if (a.kids.items.len != 2) return error.SplitWithoutTwoPanes;
                             if (p.width.kind == .fit) st.width = .grow;
@@ -2373,6 +2406,8 @@ pub fn Ui(comptime App: type) type {
                         .panel => {
                             var o = optsOf(w.PanelOptions, p, 0);
                             o.title = a.text;
+                            // A card (a style with a hover look) needs an id.
+                            if (o.id == .none and o.style.states.hover != null) o.id = f.id(@src(), a.path);
                             const v = try w.beginPanel(f, r, o);
                             // Its inside failing: its node and style closed.
                             errdefer v.end();
@@ -5207,7 +5242,12 @@ test "builder #935: out of memory in a dock or a dock layout is an error from re
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
-    for ([_]@FieldType(Docks, "mode"){ .dock, .layout, .actions }) |m| try testing.checkAllAllocationFailures(testing.allocator, struct {
+    // The test allocator grows or shrinks in place only at its bucket's
+    // tip, so a remap's success (and an allocation more or fewer)
+    // depends on what came before: refused here, every run allocates
+    // alike.
+    var fixed: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    for ([_]@FieldType(Docks, "mode"){ .dock, .layout, .actions }) |m| try testing.checkAllAllocationFailures(fixed.allocator(), struct {
         fn run(gpa: std.mem.Allocator, tu: *t_ui.TestUi, mode: @FieldType(Docks, "mode")) !void {
             var app: Docks = .{ .gpa = gpa, .mode = mode };
             defer app.deinit();
@@ -5219,4 +5259,105 @@ test "builder #935: out of memory in a dock or a dock layout is an error from re
             try render(&f, &app, Docks.screen);
         }
     }.run, .{ &t, m });
+}
+
+const Named = struct {
+    name: []const u8 = "card",
+    fn screen(app: *const Named, ui: *Ui(Named)) void {
+        _ = ui.root().mount(.{
+            ui.panel("Box").set(.style_name, app.name).mount(.{ui.label("Inside")}),
+            ui.button("Go").set(.style_name, app.name),
+        });
+    }
+};
+
+/// Rects and borders drawn rounded at `r` px.
+fn roundedAt(f: *const Frame, r: f32) usize {
+    var n: usize = 0;
+    for (f.list.commands.items) |c| switch (c) {
+        .rect => |x| n += @intFromBool(x.radius.top_left == r),
+        .border => |x| n += @intFromBool(x.radius.top_left == r),
+        else => {},
+    };
+    return n;
+}
+
+test "#957: a style by name: the app's styles file's, as the style itself would draw; one it lacks draws unstyled, warned of once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var set: @import("../core/styles.zig").Styles = .{ .arena = .init(testing.allocator), .names = &.{"card"}, .styles = &.{.{ .radius = 13, .states = .{ .hover = .{ .opacity = 0.9 } } }} };
+    defer set.deinit();
+    t.ui.styles = &set;
+    var app: Named = .{};
+    var f = try t.frame(400, 300, 1);
+    try render(&f, &app, Named.screen);
+    // The panel's box and the button's, each with its edge.
+    try testing.expect(roundedAt(&f, 13) >= 2);
+    // A card: the panel with a hover look has an id.
+    const box = nodeOf(&f, .group, "Box") orelse return error.NoPanel;
+    try testing.expect(box.id != .none);
+    try f.end();
+    app.name = "missing";
+    for (0..2) |_| {
+        f = try t.frame(400, 300, 1);
+        try render(&f, &app, Named.screen);
+        try testing.expectEqual(0, roundedAt(&f, 13));
+        try testing.expect((nodeOf(&f, .group, "Box") orelse return error.NoPanel).id == .none);
+        try f.end();
+    }
+    try testing.expectEqual(@as(usize, if (@import("builtin").mode == .debug) 1 else 0), t.ui.style_missing.len);
+}
+
+const Stacked = struct {
+    fn screen(_: *const Stacked, ui: *Ui(Stacked)) void {
+        _ = ui.root().set(.gap, .sm).mount(.{
+            ui.panel("Box").set(.width, .grow).mount(.{ ui.label("One"), ui.button("Two") }),
+            ui.panel("Snug").mount(.{ui.button("A rather long label")}),
+            ui.button("After"),
+        });
+    }
+};
+
+test "#957: a panel sized by its content holds its title, padding and children: what follows comes after it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Stacked = .{};
+    var f = try t.frame(400, 300, 1);
+    try render(&f, &app, Stacked.screen);
+    const box = (nodeOf(&f, .group, "Box") orelse return error.NoPanel).bounds;
+    const two = (nodeOf(&f, .button, "Two") orelse return error.NoButton).bounds;
+    const after = (nodeOf(&f, .button, "After") orelse return error.NoButton).bounds;
+    try testing.expect(two.y + two.h <= box.y + box.h);
+    try testing.expect(two.x + two.w <= box.x + box.w);
+    const snug = (nodeOf(&f, .group, "Snug") orelse return error.NoPanel).bounds;
+    const long = (nodeOf(&f, .button, "A rather long label") orelse return error.NoButton).bounds;
+    try testing.expect(long.x + long.w <= snug.x + snug.w); // its width holds its padding too
+    try testing.expect(after.y >= snug.y + snug.h);
+    try f.end();
+}
+
+const Airy = struct {
+    fn screen(_: *const Airy, ui: *Ui(Airy)) void {
+        _ = ui.root().mount(.{
+            ui.panel("Box").set(.width, .grow).set(.style, .{ .line_height = 2 }).mount(.{
+                ui.label("one two three four five six seven eight nine ten eleven twelve").set(.wrap, true),
+            }),
+        });
+    }
+};
+
+test "#957: a panel sized by its content measures it in its style's tokens: a line height's lines fit inside" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: Airy = .{};
+    var f = try t.frame(160, 400, 1);
+    try render(&f, &app, Airy.screen);
+    const box = (nodeOf(&f, .group, "Box") orelse return error.NoPanel).bounds;
+    const words = (nodeOf(&f, .label, "one two three four five six seven eight nine ten eleven twelve") orelse return error.NoLabel).bounds;
+    try testing.expect(words.h > 3 * 2 * f.theme.text_sizes.body - 1); // lines 2× apart, wrapped
+    try testing.expect(words.y + words.h <= box.y + box.h);
+    try f.end();
 }

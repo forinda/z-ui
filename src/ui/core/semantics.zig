@@ -206,6 +206,11 @@ pub const Node = struct {
     /// stay whole, as GTK reports a widget's allocation; a screen
     /// reader's hit test looks only here.
     shown: ?Rect = null,
+    /// #954: built through a transform (`Frame.pushTransform`), its
+    /// box's sides as drawn at their least: where it was laid out times
+    /// the transform's least stretch (`bounds` is the box holding it
+    /// drawn, wider when turned). Null: `bounds`' sides.
+    target: ?[2]f32 = null,
     /// The numbers behind `value` for a widget holding a value in a range
     /// (slider, progress bar, number field, scrollbar); null for others.
     range: ?Range = null,

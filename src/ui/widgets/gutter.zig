@@ -465,6 +465,25 @@ test "numbers sit on each line's first row, on the text's baseline, right-aligne
     try testing.expectEqual(c.text, gl2[2].color);
 }
 
+test "#959: beside a text area at 1.5 line height, the numbers stay on the text's baselines, a line height apart" {
+    var p: Pair = undefined;
+    try p.init("one\nthe quick brown fox jumps over the lazy dog and on\nthree");
+    defer p.deinit();
+    p.t.ui.theme.line_height = 1.5;
+    try p.frame();
+    const v = p.shown;
+    const line_h = @ceil(1.5 * p.f.theme.text_sizes.body);
+    try testing.expectEqual(line_h, v.row_h);
+    try testing.expect(v.lines[1].rows > 1);
+    try testing.expectEqual(v.lines[0].y + line_h, v.lines[1].y);
+    const gl = try gutterGlyphs(&p.f);
+    try testing.expectEqual(3, gl.len);
+    for (gl, 0..) |g, k| {
+        try testing.expectEqual(v.lines[k].y + v.baseline, g.y);
+        try testing.expectEqual(areaGlyphY(&p.f, g.y).?, g.y);
+    }
+}
+
 test "a mono gutter beside sans text: the digits in mono, on the same baselines" {
     var p: Pair = undefined;
     try p.init("a\nb\nc");

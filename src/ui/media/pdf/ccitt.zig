@@ -71,6 +71,9 @@ pub const Decoded = struct {
     /// The byte after the last line, or after the EOFB (RTC) that
     /// follows it: JBIG2's halftone planes come one after another.
     end: usize,
+    /// Every line was read; else the data ran out, ended or broke
+    /// first, and the rows after are white.
+    complete: bool,
 };
 
 /// `decode`, also saying where the data ended.
@@ -95,6 +98,9 @@ pub fn decodeEnd(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, 
     var r: Bits = .{ .data = data };
     var ref_len: usize = 0; // the line above every first line: white
     var rows: usize = 0;
+    // Where the last line read ended: past the data, its code was made
+    // up of the zeros `Bits` reads there.
+    var line_end: u64 = 0;
     while (rows < height) : (rows += 1) {
         const row = rows;
         // Fill and end-of-line codes before the line; two in a row end
@@ -123,11 +129,12 @@ pub fn decodeEnd(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, 
         paint(out[row * stride ..][0..stride], cur_buf[0..n], @min(width, p.columns), !p.black_is_1);
         std.mem.swap([]u32, &ref_buf, &cur_buf);
         ref_len = n;
+        line_end = r.pos;
     }
     // Every line there: an EOFB after them is part of the data (T.88
     // 6.2.6: MMR data may end with one).
     if (rows == height and p.k < 0 and r.peek(24) == 0x001001) r.pos += 24;
-    return .{ .data = out, .end = @intCast(@min((r.pos + 7) / 8, data.len)) };
+    return .{ .data = out, .end = @intCast(@min((r.pos + 7) / 8, data.len)), .complete = rows == height and line_end <= @as(u64, data.len) * 8 };
 }
 
 /// Bits read most significant first; past the end, zeros.
@@ -441,6 +448,13 @@ test "every layout round-trips: Group 4, Group 3 one- and two-dimensional, EOLs,
     }
 }
 
+test "#997 review: the test encoder codes no rows as Group 4's EOFB alone" {
+    const data = try test_ccitt.encode(std.testing.allocator, &.{}, .{ .k = -1 });
+    defer std.testing.allocator.free(data);
+    // Two EOLs, 24 bits: 000000000001 000000000001.
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x10, 0x01 }, data);
+}
+
 test "byte-aligned lines: a line's padding and the next code's leading zeros aren't an EOL" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -514,7 +528,17 @@ test "#911: decodeEnd says where the data ended: after the EOFB, or after the la
     // An EOFB before the last line: it ends there.
     const short = try test_ccitt.encode(a, first[0..1], .{ .k = -1 });
     var budget: usize = 1 << 20;
-    try testing.expectEqual(short.len, (try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 3, &budget)).end);
+    const cut = try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 3, &budget);
+    try testing.expectEqual(short.len, cut.end);
+    // #996 review: and says it, so JBIG2's dictionaries can refuse it.
+    try testing.expect(!cut.complete);
+    try testing.expect((try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 1, &budget)).complete);
+    // A last line whose code runs past the data (the zeros after it made
+    // up) isn't complete; with that code all there it is.
+    const past = try decodeEnd(a, "\x2f", .{ .k = -1, .columns = 5 }, 5, 1, &budget);
+    try testing.expect(!past.complete);
+    const there = try decodeEnd(a, "\x2f\x00", .{ .k = -1, .columns = 5 }, 5, 1, &budget);
+    try testing.expect(there.complete);
 }
 
 test "BlackIs1, and an image narrower or wider than its coded lines" {

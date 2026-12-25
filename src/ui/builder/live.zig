@@ -13,175 +13,49 @@
 //!     // each frame:
 //!     try live.show(f, &app, App.slots);
 //!
+//! The watching (`recheck_ms`, the last good screen, the error bar) is
+//! `watch.zig`'s, shared with `zui.LiveStyles`.
+//!
 //! Spec: https://ziglang.org/documentation/master/#Zig-Object-Notation
-// ponytail: the file is looked at every `recheck_ms` while shown (a frame
-// asked for each look); inotify through `Sources` would wake only on a
-// change.
 
 const std = @import("std");
 const builder = @import("builder.zig");
 const file = @import("screen.zig");
 const Frame = @import("../core/Ui.zig").Frame;
-const info_bar = @import("../widgets/info_bar.zig");
-const Assets = @import("../core/Assets.zig");
-const log = std.log.scoped(.core);
+const Watch = @import("watch.zig").Watch;
 
-/// A screen file for `App`, read again when it changes.
+/// A screen file for `App`, read again when it changes: a `Watch` of
+/// screens (`recheck_ms`, `loaded`, `problem`, `revealed`...).
 pub fn Live(comptime App: type) type {
+    return Watch(Screens(App));
+}
+
+/// What `Live(App)` watches: screens of `App`.
+fn Screens(comptime App: type) type {
     return struct {
-        const Self = @This();
+        /// A screen file of `App`, loaded.
+        pub const Loaded = file.Loaded(App);
+        /// The largest file read.
+        pub const max_bytes = file.max_bytes;
 
-        gpa: std.mem.Allocator,
-        /// The file, copied.
-        path: [:0]u8,
-        /// How often the file is looked at, in ms of the frame clock.
-        recheck_ms: u32 = 500,
-        /// The last screen that loaded; null until one has.
-        loaded: ?file.Loaded(App) = null,
-        /// Why the file last read didn't load (its first error, and how
-        /// many more), kept while the bar slides out; null before any.
-        problem: ?[]u8 = null,
-        /// Whether the error bar shows: true while the file doesn't load,
-        /// until its close button hides it until the next problem.
-        revealed: bool = false,
-        /// The bar shows a failure still going on (not one fixed since):
-        /// the same again leaves a Close in place.
-        failing: bool = false,
-        /// The last look couldn't read the file.
-        unreadable: bool = false,
-        /// Times the file was read (a change seen, or the first look).
-        reads: u32 = 0,
-        stamp: ?Stamp = null,
-        checked_ms: ?i64 = null,
-        /// The screen replaced last: kept until the next is, as the
-        /// frame that showed it (and its tree, which screen readers
-        /// read) may still borrow its text.
-        old: ?file.Loaded(App) = null,
-        /// A failure seen once after a good screen: an editor's save
-        /// caught halfway, perhaps; shown only if the next look agrees.
-        doubt: bool = false,
-
-        /// How soon a failure is looked at again, in ms.
-        const doubt_ms = 50;
-
-        pub fn init(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!Self {
-            return .{ .gpa = gpa, .path = try gpa.dupeSentinel(u8, path, 0) };
+        /// Loads a screen from the file's bytes (`builder.load`).
+        pub fn load(gpa: std.mem.Allocator, bytes: []const u8, problem: *file.Problem) file.LoadError!Loaded {
+            return file.load(App, gpa, bytes, problem);
         }
 
-        pub fn deinit(l: *Self) void {
-            if (l.loaded) |*x| x.deinit();
-            if (l.old) |*x| x.deinit();
-            if (l.problem) |p| l.gpa.free(p);
-            l.gpa.free(l.path);
-            l.* = undefined;
-        }
-
-        /// Looks at the file when `recheck_ms` passed since the last look
-        /// (`now_ms` on the frame clock); changed, reads and loads it.
-        // ponytail: the look, the read and the parse are on the frame's
-        // thread (a screen file is small and local); on `Frame.io` as
-        // `Assets` does if a slow disk shows. Size and mtime only: a
-        // copy keeping its mtime (`cp -p`) isn't seen.
-        pub fn check(l: *Self, now_ms: i64) error{OutOfMemory}!void {
-            if (l.checked_ms) |t| if (now_ms - t < l.wait() and now_ms >= t) return;
-            l.checked_ms = now_ms;
-            // Out of memory: looked at again next frame.
-            errdefer l.checked_ms = null;
-            const st = Assets.fileStamp(fileIo(), l.path);
-            if (l.reads > 0 and !l.doubt and std.meta.eql(st, l.stamp)) return;
-            const bytes = try Assets.readWhole(l.gpa, fileIo(), l.path, file.max_bytes + 1);
-            defer if (bytes) |b| l.gpa.free(b);
-            if (bytes) |b| {
-                var problem: file.Problem = .{};
-                defer problem.deinit();
-                if (file.load(App, l.gpa, b, &problem)) |loaded| {
-                    if (l.old) |*x| x.deinit();
-                    l.old = l.loaded;
-                    l.loaded = loaded;
-                    l.doubt = false;
-                    // The bar slides out, its words kept till it's gone.
-                    l.revealed = false;
-                    l.failing = false;
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ParseZon => try l.failed("{f}", .{problem.fmt(l.path)}),
-                    else => try l.failed("{s}: {s}", .{ l.path, reasonOf(err) }),
-                }
-            } else {
-                // Still unreadable, its bar shown: a Close keeps it closed.
-                // One in doubt is confirmed whatever the last error was.
-                if (l.doubt or !(l.failing and l.unreadable)) try l.failed("{s}: can't be read", .{l.path});
-                l.unreadable = true;
-                // Read again next look: it may be readable then without
-                // its size or mtime changing (permissions, out of fds).
-                l.stamp = null;
-                l.reads += 1;
-                return;
-            }
-            l.stamp = st;
-            l.unreadable = false;
-            l.reads += 1;
-        }
-
-        /// How long until the next look.
-        fn wait(l: *const Self) u32 {
-            return if (l.doubt) @min(doubt_ms, l.recheck_ms) else l.recheck_ms;
-        }
-
-        /// A failure read: shown at once with no screen yet, else once a
-        /// second look agrees.
-        fn failed(l: *Self, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
-            if (l.loaded != null and !l.doubt) {
-                l.doubt = true;
-                return;
-            }
-            try l.fail(fmt, args);
-            l.doubt = false;
-        }
-
-        /// Shows why in the bar: the first line, and how many more.
-        fn fail(l: *Self, comptime fmt: []const u8, args: anytype) error{OutOfMemory}!void {
-            const text = try std.fmt.allocPrint(l.gpa, fmt, args);
-            defer l.gpa.free(text);
-            const body = std.mem.trimEnd(u8, text, "\n");
-            const first = std.mem.sliceTo(body, '\n');
-            // ZON's errors may have notes on lines of their own.
-            const more = std.mem.count(u8, body[first.len..], ": error: ");
-            const shown = if (more == 0) try l.gpa.dupe(u8, first) else try std.fmt.allocPrint(l.gpa, "{s} (and {d} more)", .{ first, more });
-            if (more > 0) log.info("{s}", .{body});
-            if (l.problem) |p| l.gpa.free(p);
-            l.problem = shown;
-            l.failing = true;
-            l.revealed = true;
-        }
+        /// Why a file didn't load, in words.
+        pub const reason = reasonOf;
 
         /// Shows the screen (`builder.show`) for `app` in the frame's
         /// client area, the file looked at again first when it's time,
         /// and an error bar across the top while it doesn't load or draw.
         // ponytail: the bar is built after the screen (`renderWith` paints
         // the whole window first), so its Close is the last Tab stop.
-        pub fn show(l: *Self, f: *Frame, app: anytype, slots: anytype) !void {
-            try l.check(f.time_ms);
-            const since = if (l.checked_ms) |t| f.time_ms -| t else 0;
-            f.redrawIn(@intCast(@max(0, @as(i64, l.wait()) - @max(0, since))));
-            const client = f.client;
-            const here = @src();
-            const s = f.scale;
-            const gap = @round(f.theme.spacing.md * s);
-            // At most half the window, its Close inside.
-            const bar: info_bar.Options = .{ .severity = .@"error", .max_height = client.h / 2 };
-            var h: f32 = 0;
-            const message = l.problem orelse "";
-            if (l.problem != null) {
-                const c = try info_bar.content(f, here, message, l.revealed, bar);
-                h = c.height(c.ctx, client.w - 2 * gap);
-            }
-            // Its margins grow with it, so the screen follows smoothly.
-            const g = gap * @min(1, h / @max(1, gap));
-            const top = if (h > 0) h + 2 * g else 0;
+        pub fn show(l: *Live(App), f: *Frame, app: anytype, slots: anytype) !void {
+            const bar = try l.beginBar(f);
             // The screen below the bar.
-            f.client = .{ .x = client.x, .y = client.y + top, .w = client.w, .h = client.h - top };
-            defer f.client = client;
+            f.client = bar.below;
+            defer f.client = bar.client;
             var origin: builder.Origin = .screen;
             if (l.loaded) |x| file.showFrom(f, app, x.screen, slots, &origin) catch |err| {
                 if (err == error.OutOfMemory or origin == .update) return err;
@@ -195,14 +69,11 @@ pub fn Live(comptime App: type) type {
                 l.old = bad;
                 if (l.loaded) |good| try file.show(f, app, good.screen, slots);
             } else try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
-            f.client = client;
-            // Read again: a screen that didn't draw replaced the text.
-            if (l.problem) |now| _ = try info_bar.infoBar(f, here, .{ .x = client.x + g, .y = client.y + g, .w = client.w - 2 * g, .h = h }, now, &l.revealed, bar);
+            f.client = bar.client;
+            try l.drawBar(f, bar);
         }
     };
 }
-
-const Stamp = Assets.Stamp;
 
 /// Why a file didn't load, in words.
 fn reasonOf(err: file.LoadError) []const u8 {
@@ -213,11 +84,6 @@ fn reasonOf(err: file.LoadError) []const u8 {
         error.Malformed => "not a screen file (something ZON doesn't have)",
         error.ParseZon, error.OutOfMemory => @errorName(err),
     };
-}
-
-/// What file calls block on off Linux.
-fn fileIo() std.Io {
-    return std.Io.Threaded.global_single_threaded.io();
 }
 
 const testing = std.testing;
@@ -412,7 +278,12 @@ test "#725: out of memory while reading or loading leaks nothing" {
             try testing.expect(live.loaded != null or live.problem != null);
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{sc.path("main.zon")});
+    // The test allocator grows or shrinks in place only at its bucket's
+    // tip, so a remap's success (and an allocation more or fewer)
+    // depends on what came before: refused here, every run allocates
+    // alike.
+    var fixed: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(fixed.allocator(), S.run, .{sc.path("main.zon")});
 }
 
 test "#725 review: a file that loads but doesn't draw (tabs without their pages) keeps the last good screen and says why" {

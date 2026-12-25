@@ -581,7 +581,11 @@ fn collective(c: *Coder, new: []Bitmap, widths: []const u32, first: u32, end: u3
         const b = try c.ctx.bitmap(total_width, height);
         @memcpy(b.data, try c.bits.bytes(b.data.len));
         break :blk b;
-    } else (try jbig2.mmrBitmapEnd(c.ctx, try c.bits.bytes(@intCast(size)), total_width, height))[0];
+    } else blk: {
+        const got = try jbig2.mmrBitmapEnd(c.ctx, try c.bits.bytes(@intCast(size)), total_width, height);
+        if (!got[2]) return error.Malformed;
+        break :blk got[0];
+    };
     var x: i64 = 0;
     for (new[first..end], widths[first..end]) |*sym, w| {
         sym.* = try c.ctx.bitmap(w, height);
@@ -1122,6 +1126,49 @@ test "#911 review: a dictionary exporting fewer symbols than it says is Malforme
     try s.page(8, 8, 0);
     try s.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{ .{ .rows = &.{"#"} }, .{ .rows = &.{"##"} } } }}, .exports = &.{ true, false }, .n_ex = 2 }, &.{});
     try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
+}
+
+test "#996 review: a Huffman dictionary's MMR collective bitmap ending before its rows is Malformed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // #997 review: 0 rows, the EOFB alone.
+    for ([_]?usize{ null, 1, 0 }) |rows| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(8, 8, 0);
+        try s.dictionary(.{ .classes = &.{.{ .height = 2, .symbols = &.{ .{ .rows = &.{ "#.", ".#" } }, .{ .rows = &.{ "##.", "..#" } } } }}, .huff = true, .mmr = true, .mmr_rows = rows }, &.{});
+        const got = test_jbig2.decodeAll(a, "", s.out.items, 8, 8);
+        if (rows == null) _ = try got else try testing.expectError(error.Malformed, got);
+    }
+}
+
+test "#996 review: an immediate refinement of the page replaces its pixels when regions may not override the page's operator (7.4.8.5)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const black = [_][]const u8{ "##", "##" };
+    const target = [_][]const u8{ ".#", "#." };
+    // A black page, OR its operator, refinements in it, not overridden.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.pageWith(2, 2, 0x06);
+    try s.refinement(.{ .rows = &target, .op = 4, .reference = try test_jbig2.bitmapOf(a, &black) }, &.{});
+    try s.segment(49, "", null);
+    var want: Model = try .init(a, 2, 2);
+    want.put(try test_jbig2.bitmapOf(a, &target), 0, 0);
+    try testing.expectEqualSlices(u8, try want.pdf(a), try test_jbig2.decodeAll(a, "", s.out.items, 2, 2));
+    // A generic region on it still takes the page's OR, so does a
+    // refinement of an intermediate region.
+    var all: Model = try .init(a, 2, 2);
+    all.put(try test_jbig2.bitmapOf(a, &black), 0, 0);
+    var t: test_jbig2.Stream = .{ .gpa = a };
+    try t.pageWith(2, 2, 0x06);
+    try t.region(.{ .rows = &target, .op = 4 });
+    try testing.expectEqualSlices(u8, try all.pdf(a), try test_jbig2.decodeAll(a, "", t.out.items, 2, 2));
+    var u: test_jbig2.Stream = .{ .gpa = a };
+    try u.pageWith(2, 2, 0x06);
+    try u.region(.{ .rows = &target, .intermediate = true });
+    try u.refinement(.{ .rows = &target, .op = 4, .reference = try test_jbig2.bitmapOf(a, &target) }, &.{1});
+    try testing.expectEqualSlices(u8, try all.pdf(a), try test_jbig2.decodeAll(a, "", u.out.items, 2, 2));
 }
 
 test "#911 review: a dictionary's generic contexts count as work" {

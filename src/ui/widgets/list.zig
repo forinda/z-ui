@@ -33,12 +33,16 @@ const Scroll = @import("../core/scroll.zig").Scroll;
 const Store = @import("../core/store.zig").Store;
 const Rect = @import("../render/DrawList.zig").Rect;
 const common = @import("common.zig");
+const Color = @import("../render/color.zig").Color;
 
 /// How a list is built: which one, what it holds, its rows' height,
 /// and whether it's a tree.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) each row's: `background`, `border`, `shadows`
+    /// (a selected or hovered row keeps the theme's fill), `outline` the
+    /// focused row's ring.
     style: Ui.Style = .{},
     /// Tells apart lists built by the same call (in a loop).
     key: u64 = 0,
@@ -154,6 +158,14 @@ pub const Row = struct {
 /// `beginList` put it (rows point at it).
 pub const List = struct {
     f: *Ui.Frame,
+    /// The list's style (`Options.style`), begun by `beginList` (#952);
+    /// each row's look is its own in the row's state (#953).
+    style: Ui.Style = .{},
+    styled: ?common.Styled = null,
+    /// The row being built's style, in its state.
+    row_style: ?common.Styled = null,
+    /// A press is held on the list.
+    active: bool = false,
     id: Id,
     scroll_id: Id,
     rect: Rect,
@@ -188,21 +200,31 @@ pub const List = struct {
     /// The next row in view, drawn selected or hovered; null after the last.
     pub fn next(l: *List) error{OutOfMemory}!?Row {
         const f = l.f;
-        if (l.in_row) {
-            f.endNode();
-            l.in_row = false;
-        }
+        l.endRow();
         if (l.at >= l.last) return null;
         const k = l.at;
         l.at += 1;
         const rect: Rect = .{ .x = l.rect.x - @as(f32, @floatCast(l.scroll.x)), .y = l.top(k), .w = l.row_w, .h = l.row_h };
         const selected = k >= l.low and k <= l.high;
-        const c = f.theme.colors;
-        if (selected) {
-            try f.draw(.{ .rect = .{ .bounds = rect, .color = if (f.focused and l.focused) c.selection else c.selection_unfocused } });
-        } else if (l.hovered) if (f.pointer) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
-            try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control } });
+        var under = false;
+        if (l.hovered) if (f.pointer) |raw| if (f.layoutPoint(raw)) |p| if (p.x >= rect.x and p.x < rect.x + rect.w and p.y >= rect.y and p.y < rect.y + rect.h and p.y >= l.rect.y and p.y < l.rect.y + l.rect.h) {
+            under = true;
         };
+        // Its style in its state (#953): chosen is checked; the row the
+        // keyboard is on focused.
+        const part = try common.beginPart(f, .of(l.id, @src(), k), rect, l.style, .{
+            .hover = under,
+            .pressed = under and l.active,
+            .checked = selected,
+            .focused = k == l.selected and l.focused and f.focusVisible(),
+        });
+        l.row_style = part;
+        const c = f.theme.colors;
+        var fill: ?Color = null;
+        if (selected) {
+            fill = if (f.focused and l.focused) c.selection else c.selection_unfocused;
+        } else if (under) fill = c.control;
+        try common.paintBox(f, rect, .{}, part.look.unless(fill != null), fill);
         try f.beginNode(.{ .role = if (l.grid) .row else if (l.tree) .treeitem else .list_item, .bounds = rect, .selected = selected });
         l.in_row = true;
         const open = f.semantics.open.items;
@@ -217,15 +239,22 @@ pub const List = struct {
         return l.rect.y + from_first * l.row_h - l.offset;
     }
 
+    /// The row built last: its node, then its style.
+    fn endRow(l: *List) void {
+        if (l.in_row) {
+            l.f.endNode();
+            l.in_row = false;
+        }
+        if (l.row_style) |p| p.end();
+        l.row_style = null;
+    }
+
     /// Ends the list: its scrollbar, and what happened. Call it once,
     /// even when building the rows failed: it ends `Options.style`.
     pub fn end(l: *List) Store.Error!Result {
         const f = l.f;
-        defer f.pop(); // beginList's style
-        if (l.in_row) {
-            f.endNode();
-            l.in_row = false;
-        }
+        defer if (l.styled) |st| st.end(); // beginList's style
+        l.endRow();
         if (l.gap) |g| {
             const y = if (g < l.count) l.top(g) else l.top(l.count - 1) + l.row_h;
             const thick = @max(2, @round(2 * f.scale));
@@ -234,7 +263,9 @@ pub const List = struct {
         if (l.focused and l.count > 0) {
             const y = l.top(l.selected);
             const in = @round(2 * f.scale);
-            try common.focusRing(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale);
+            // The selected row's ring, as its focused state says.
+            const ring = common.Look.of(f, l.style.resolve(.{ .focused = f.focusVisible(), .checked = l.low <= l.selected and l.selected <= l.high }).style).outline;
+            try common.focusOutline(f, .{ .x = l.rect.x + in, .y = y + in, .w = @max(0, l.rect.w - 2 * in), .h = @max(0, l.row_h - 2 * in) }, f.theme.radii.sm * f.scale, ring);
         }
         try f.draw(.pop_clip);
         f.endNode();
@@ -249,8 +280,8 @@ pub const List = struct {
 /// of this frame: the rows `next` gives already show their effect.
 pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in: Rect, count: usize, selected: *usize, opts: Options) Store.Error!List {
     // The style holds for the rows built until `end`, which pops it.
-    try f.pushStyle(opts.style);
-    errdefer f.pop();
+    const sty = try common.beginStyled(f, .none, rect_in, opts.style, .{}, .{ .text = &.{ .text, .text_muted } });
+    errdefer sty.end();
     const whole: Rect = .{ .x = rect_in.x, .y = rect_in.y, .w = @max(0, rect_in.w), .h = @max(0, rect_in.h) };
     // The rows' part: below the header, if any.
     const header = @min(whole.h, @max(0, @round(opts.header_h * f.scale)));
@@ -284,17 +315,18 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     const seen = try f.state(?usize, Id.of(id, @src(), 1));
     var moved = if (seen.*) |was| was != selected.* else !opts.focusable and selected.* > 0;
     // On the press, as list boxes do: where it went down is known only then.
-    if (i.pressed and count > 0) {
-        const k = index(@floor((@as(f64, i.pressed_at.y - rect.y) + scroll.y) / row_h), count);
+    // In the space the list is laid out in (review of #997: a transform).
+    if (i.pressed and count > 0) if (f.layoutPoint(i.pressed_at)) |at| {
+        const k = index(@floor((@as(f64, at.y - rect.y) + scroll.y) / row_h), count);
         if (k < count) {
             selected.* = k;
-            press = .{ .row = k, .x = i.pressed_at.x };
+            press = .{ .row = k, .x = at.x };
             result.pressed = k;
             if (opts.anchor) |a| if (!pressShift(f)) {
                 a.* = k;
             };
         }
-    }
+    };
     const page: usize = @max(1, @as(usize, @intFromFloat(@floor(rect.h / row_h))));
     for (f.events, 0..) |e, n| if (count > 0 and e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
@@ -394,6 +426,9 @@ pub fn beginList(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect_in
     try f.draw(.{ .push_clip = rect });
     return .{
         .f = f,
+        .style = opts.style,
+        .styled = sty,
+        .active = i.active,
         .id = id,
         .scroll_id = scroll_id,
         .rect = rect,
@@ -658,6 +693,42 @@ test "a press selects its row even when the release comes in a later frame" {
     x.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 50, .y = 65 } });
     try x.frame(10, .{});
     try testing.expectEqual(3, x.sel);
+}
+
+test "review of #997: a list moved by a transform selects and hovers the row drawn under the pointer" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var built: std.ArrayList(usize) = .empty;
+    defer built.deinit(testing.allocator);
+    var hovered: ?f32 = null;
+    for (0..3) |k| {
+        if (k == 1) {
+            // Row 1 is drawn at 120..140 down.
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 110, .y = 125 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 110, .y = 125 } });
+            t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = 110, .y = 125 } });
+        }
+        var f = try t.frame(300, 300, 1);
+        try f.pushTransform(.translation(100, 100));
+        var l = try beginList(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 60 }, 3, &sel, .{ .row_h = test_row_h });
+        while (try l.next()) |_| {}
+        _ = try l.end();
+        try f.popTransform();
+        try f.end();
+        // The hovered row's fill (row 1 is selected: row 2 then).
+        hovered = null;
+        for (f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, f.theme.colors.control) and c.rect.bounds.w == 100) {
+            hovered = c.rect.bounds.y;
+        };
+        if (k == 1) {
+            try testing.expectEqual(1, sel);
+            t.ui.addEvent(.{ .pointer_motion = .{ .x = 110, .y = 145 } });
+        }
+    }
+    try testing.expectEqual(1, sel);
+    try testing.expectEqual(@as(?f32, 40), hovered);
 }
 
 test "odd sizes don't panic: a negative height, the most rows there can be" {

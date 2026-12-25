@@ -30,6 +30,7 @@ const std = @import("std");
 const Ui = @import("Ui.zig");
 const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
+const Transform = @import("../render/path.zig").Transform;
 const Event = @import("../platform/event.zig").Event;
 const Mods = @import("../platform/key.zig").Mods;
 const Key = @import("../platform/key.zig").Key;
@@ -57,6 +58,11 @@ pub const Sense = struct {
     /// A middle press focuses it (a text field's middle-click paste), so
     /// keys and text after it in the same frame go to it.
     paste: bool = false,
+    /// #953: hovered while the pointer is over it or a region registered
+    /// inside its range (`Frame.beginWithin`, `Region.extent`), the
+    /// topmost there; takes nothing, not even hover, and passes all to
+    /// those beneath.
+    within: bool = false,
 };
 
 /// An interactive widget's area, in pixels.
@@ -69,6 +75,24 @@ pub const Region = struct {
     /// Tab may land on it. In a focus group only one member is (a
     /// roving tabindex): the others are reached with the arrow keys.
     tab_stop: bool = true,
+    /// #954: built inside `Frame.pushTransform`: `rect` is where it was
+    /// laid out, and this takes the window's pixels there (the
+    /// transforms' inverse), so it's hit where it's drawn.
+    inverse: ?Transform = null,
+    /// #954: an input clip (`Frame.pushInputClip`) around the
+    /// transforms, in the window's pixels.
+    clip: ?Rect = null,
+    /// #953: a `Sense.within` region's range: the regions after it that
+    /// are inside it.
+    extent: u32 = 0,
+
+    /// Whether the pointer at `p` (the window's pixels) is on it.
+    pub fn hits(r: Region, p: Event.Point) bool {
+        if (r.clip) |c| if (!contains(c, p)) return false;
+        const t = r.inverse orelse return contains(r.rect, p);
+        const q = t.apply(.{ .x = p.x, .y = p.y });
+        return contains(r.rect, .{ .x = q.x, .y = q.y });
+    }
 };
 
 /// How one widget is being interacted with this frame.
@@ -90,6 +114,9 @@ pub const Interaction = struct {
 /// pastes); past it a press is taken to come right after any event
 /// asked about. A list in the frame's arena if that ever matters.
 const max_focus_presses = 16;
+
+/// `Sense.within` regions hovered at once, at most (`Input.within_hovered`).
+pub const max_within = 8;
 
 /// Routing state, kept across frames.
 pub const Input = struct {
@@ -114,6 +141,12 @@ pub const Input = struct {
     /// Where `pressed` went down, in the frame's scale.
     pressed_at: Event.Point = .{ .x = 0, .y = 0 },
     focused: Id = .none,
+    /// #953: the `Sense.within` regions hovered (`Frame.beginWithin`),
+    /// innermost last.
+    // ponytail: 8 nested; past it the outer ones aren't hovered. A
+    // list if cards nest deeper.
+    within_hovered: [max_within]Id = undefined,
+    within_n: usize = 0,
     /// The focus came with the keyboard (Tab, Shift+Tab), not a press
     /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
     focus_by_key: bool = false,
@@ -250,8 +283,53 @@ pub const Input = struct {
                 else => {},
             }
         }
-        in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
+        const at = in.inRegions(pointer, pointer_scale);
+        in.hovered = in.topmost(at, null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
+        in.hoverWithin(at);
+    }
+
+    /// Whether a region with `s` takes no hover of its own: only
+    /// scrolls, right presses or a card's range (review of #953).
+    fn hoverless(s: Sense) bool {
+        var rest = s;
+        rest.scroll = false;
+        rest.context = false;
+        rest.within = false;
+        return std.meta.eql(rest, Sense{});
+    }
+
+    /// The `Sense.within` regions whose range holds the topmost region
+    /// at `p` taking hover (no blocking region above it), or that are
+    /// at `p` above it themselves, while no press is held outside them.
+    fn hoverWithin(in: *Input, p: ?Event.Point) void {
+        in.within_n = 0;
+        const q = p orelse return;
+        const regions = in.regions.items;
+        var top: ?usize = null;
+        var i = regions.len;
+        while (i > 0) {
+            i -= 1;
+            const r = regions[i];
+            if (r.hits(q) and !hoverless(r.sense)) {
+                top = i;
+                break;
+            }
+        }
+        for (regions, 0..) |r, k| {
+            if (!r.sense.within or in.within_n == max_within) continue;
+            const holds = if (top) |t| k <= t and t <= k + r.extent else false;
+            const above = (top == null or k > top.?) and r.hits(q);
+            if (!holds and !above) continue;
+            if (in.active != .none) {
+                const held = for (regions[k..@min(k + r.extent + 1, regions.len)]) |x| {
+                    if (x.id == in.active) break true;
+                } else false;
+                if (!held) continue;
+            }
+            in.within_hovered[in.within_n] = r.id;
+            in.within_n += 1;
+        }
     }
 
     /// A modifier (or lock) key alone: it doesn't show the focus ring,
@@ -318,11 +396,25 @@ pub const Input = struct {
         try in.next.append(in.gpa, r);
     }
 
+    /// Whether the focus is on a region in the range of `Sense.within`
+    /// region `id` (as of last frame): a card holding the focus, CSS's
+    /// `:focus-within`.
+    pub fn holdsFocus(in: *const Input, id: Id) bool {
+        if (id == .none or in.focused == .none) return false;
+        const regions = in.regions.items;
+        for (regions, 0..) |r, k| if (r.id == id and r.sense.within) {
+            for (regions[k + 1 .. @min(k + r.extent + 1, regions.len)]) |x| if (x.id == in.focused) return true;
+        };
+        return false;
+    }
+
     /// How `id` is being interacted with this frame.
     pub fn interaction(in: *const Input, id: Id) Interaction {
         if (id == .none) return .{};
         return .{
-            .hovered = in.hovered == id,
+            .hovered = in.hovered == id or for (in.within_hovered[0..in.within_n]) |w| {
+                if (w == id) break true;
+            } else false,
             .pressed = in.pressed == id,
             .pressed_at = if (in.pressed == id) in.pressed_at else .{ .x = 0, .y = 0 },
             .active = in.active == id,
@@ -355,10 +447,10 @@ pub const Input = struct {
         while (i > 0) {
             i -= 1;
             const r = in.regions.items[i];
-            if (!contains(r.rect, q)) continue;
+            if (!r.hits(q)) continue;
             const senses = if (sense) |which| switch (which) {
                 inline else => |field| @field(r.sense, @tagName(field)),
-            } else !std.meta.eql(r.sense, Sense{ .context = true });
+            } else !std.meta.eql(r.sense, Sense{ .context = true }) and !std.meta.eql(r.sense, Sense{ .within = true });
             if (senses) return r.id;
             if (r.sense.block) return .none;
         }
@@ -813,4 +905,99 @@ test "a trap keeps focus among the regions above it: Tab cycles there, and focus
     try testing.expectEqual(testId(21), in.focused); // wrapped, never beneath
     _ = try step(&in, arena.allocator(), &with_dialog, &.{shift_tab}, null);
     try testing.expectEqual(testId(22), in.focused);
+}
+
+test "#954: a region drawn through a transform is hit where it's drawn: the pointer through its inverse, then its clip" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    // Laid out at 50..60 × 50..60, drawn twice as big about its middle:
+    // 45..65 × 45..65.
+    const drawn = Transform.translation(-55, -55).then(.scaling(2, 2)).then(.translation(55, 55));
+    var scaled = button;
+    scaled.inverse = drawn.inverse().?;
+    const regions = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 47, .y = 63 });
+    try testing.expect(in.interaction(button.id).hovered);
+    // Shrunk to half instead (52.5..57.5): its laid-out corner misses.
+    scaled.inverse = Transform.translation(-55, -55).then(.scaling(0.5, 0.5)).then(.translation(55, 55)).inverse().?;
+    const half = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &half, &.{}, null);
+    _ = try step(&in, arena.allocator(), &half, &.{}, .{ .x = 51, .y = 51 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    try testing.expect(in.interaction(outer.id).hovered);
+    // Turned a quarter about (50, 50): 50..60 × 50..60 goes to 40..50 × 50..60.
+    scaled.inverse = Transform.translation(-50, -50).then(.rotation(std.math.pi / 2.0)).then(.translation(50, 50)).inverse().?;
+    const turned = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &turned, &.{}, null);
+    _ = try step(&in, arena.allocator(), &turned, &.{}, .{ .x = 45, .y = 55 });
+    try testing.expect(in.interaction(button.id).hovered);
+    _ = try step(&in, arena.allocator(), &turned, &.{}, .{ .x = 55, .y = 55 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    // An input clip around it, in the window's pixels: cut there.
+    scaled.clip = .{ .x = 40, .y = 50, .w = 5, .h = 10 };
+    const cut = [_]Region{ outer, scaled };
+    _ = try step(&in, arena.allocator(), &cut, &.{}, null);
+    _ = try step(&in, arena.allocator(), &cut, &.{}, .{ .x = 47, .y = 55 });
+    try testing.expect(!in.interaction(button.id).hovered);
+    _ = try step(&in, arena.allocator(), &cut, &.{}, .{ .x = 42, .y = 55 });
+    try testing.expect(in.interaction(button.id).hovered);
+}
+
+test "#954: two presses in a frame, one on a region drawn scaled: each where it was drawn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    var scaled = button;
+    scaled.inverse = Transform.translation(-55, -55).then(.scaling(2, 2)).then(.translation(55, 55)).inverse().?;
+    const regions = [_]Region{ outer, inner, scaled };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    const got = try step(&in, arena.allocator(), &regions, &.{ press(46, 46), release(46, 46), press(15, 15), release(15, 15) }, .{ .x = 15, .y = 15 });
+    try testing.expectEqual(button.id, got[0]);
+    try testing.expectEqual(inner.id, got[2]);
+}
+
+test "review of #953: a card is hovered under a region taking no hover (a scroll-only one over it), and over its own padding beneath it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const card: Region = .{ .id = testId(20), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .sense = .{ .within = true }, .tab_stop = false, .extent = 1 };
+    const inside: Region = .{ .id = testId(21), .rect = .{ .x = 10, .y = 10, .w = 20, .h = 20 }, .sense = .{ .click = true, .focus = true } };
+    // Registered after the card, out of its range: a wheel's region.
+    const wheel_r: Region = .{ .id = testId(22), .rect = .{ .x = 0, .y = 0, .w = 200, .h = 200 }, .sense = .{ .scroll = true } };
+    const regions = [_]Region{ card, inside, wheel_r };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 15, .y = 15 });
+    try testing.expect(in.interaction(card.id).hovered);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 80, .y = 80 });
+    try testing.expect(in.interaction(card.id).hovered);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, .{ .x = 150, .y = 150 });
+    try testing.expect(!in.interaction(card.id).hovered);
+    // A button over it, outside its range: not hovered.
+    const over: Region = .{ .id = testId(23), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .sense = .{ .click = true } };
+    const covered = [_]Region{ card, inside, over };
+    _ = try step(&in, arena.allocator(), &covered, &.{}, null);
+    _ = try step(&in, arena.allocator(), &covered, &.{}, .{ .x = 80, .y = 80 });
+    try testing.expect(!in.interaction(card.id).hovered);
+}
+
+test "review of #953: holdsFocus: a within region holds the focus while a region in its range has it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const card: Region = .{ .id = testId(30), .rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .sense = .{ .within = true }, .tab_stop = false, .extent = 1 };
+    const regions = [_]Region{ card, focusable(31, 10), focusable(32, 150) };
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    _ = try step(&in, arena.allocator(), &regions, &.{}, null);
+    try testing.expect(!in.holdsFocus(card.id));
+    in.focused = testId(31);
+    try testing.expect(in.holdsFocus(card.id));
+    in.focused = testId(32);
+    try testing.expect(!in.holdsFocus(card.id));
+    try testing.expect(!in.holdsFocus(testId(31)));
 }

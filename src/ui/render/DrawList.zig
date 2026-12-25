@@ -102,6 +102,12 @@ pub const FilterStep = struct {
         merge: struct { inputs: [max_merge]FilterInput = undefined, len: u8 = 0 },
         /// `in` on `in2` (feComposite).
         composite: CompositeOp,
+        /// Colors toward gray by a factor: 0 gray, 1 as they are, more
+        /// richer (feColorMatrix saturate, CSS `saturate()`; #956).
+        saturate: f32,
+        /// Colors times a factor in linear light: 0 black, 1 as they
+        /// are (feComponentTransfer linear, CSS `brightness()`; #956).
+        brightness: f32,
     },
 };
 
@@ -120,7 +126,12 @@ pub const Command = union(enum) {
     /// rounded by `radius` (grown by `spread` too), blurred by `blur`
     /// pixels: CSS box-shadow's blur radius, a Gaussian with sigma
     /// `blur / 2`. Draw it before its box.
-    shadow: struct { bounds: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{} },
+    ///
+    /// With `inset` (#952: CSS's `inset` box-shadow, its offset), drawn
+    /// inside `bounds` instead (the element's box, its corners `radius`):
+    /// where the box moved by `inset` and shrunk by `spread` doesn't
+    /// cover it, blurred. Draw it after the box's fill.
+    shadow: struct { bounds: Rect, color: Color, blur: f32, spread: f32 = 0, radius: Radii = .{}, inset: ?Point = null },
     /// Straight line with flat (butt) ends at `from` and `to`.
     line: struct { from: Point, to: Point, width: f32, color: Color },
     /// Premultiplied ARGB pixels (Bitmap layout), `pixel_width` ×
@@ -162,7 +173,14 @@ pub const Command = union(enum) {
     /// filter, then the clip path, the mask and the opacity. The steps'
     /// lengths (blurs, offsets) are times `filter_scale` in pixels: a
     /// document's units, drawn at any size.
-    push_group: struct { bounds: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: Mask = .none, filter: []const FilterStep = &.{}, filter_scale: f32 = 1, blend: Blend = .normal },
+    ///
+    /// With a `transform` (#954), the commands up to the matching
+    /// pop_group are in the group's own space and drawn through it to
+    /// pixels; `bounds` (in pixels) holds all they cover. With a
+    /// `backdrop` (#956), what's beneath within `bounds` goes through
+    /// those steps first (a frosted panel), then the group is drawn
+    /// over it.
+    push_group: struct { bounds: Rect, clip: ?path.Path = null, opacity: u8 = 255, mask: Mask = .none, filter: []const FilterStep = &.{}, filter_scale: f32 = 1, blend: Blend = .normal, transform: ?path.Transform = null, backdrop: []const FilterStep = &.{} },
     /// Ends a group's mask: what follows is what it masks.
     end_mask,
     pop_group,
@@ -187,7 +205,10 @@ pub fn clear(l: *DrawList) void {
 
 /// `c` moved by `dx`, `dy` pixels: drawn the same, elsewhere (a popup's
 /// commands, built in its window's pixels, onto its own surface). Whole
-/// pixels keep text and edges exactly as they were.
+/// pixels keep text and edges exactly as they were. A group's
+/// `transform` is moved too, so what it draws (each command inside moved
+/// as well) lands moved: T'(p + d) = T(p) + d. An inset shadow's offset
+/// stays.
 pub fn translated(c: Command, dx: f32, dy: f32) Command {
     const S = struct {
         fn rect(r: Rect, x: f32, y: f32) Rect {
@@ -231,6 +252,7 @@ pub fn translated(c: Command, dx: f32, dy: f32) Command {
         .push_group => |*v| {
             v.bounds = S.rect(v.bounds, dx, dy);
             if (v.clip) |cp| v.clip = S.shape(cp, dx, dy);
+            if (v.transform) |t| v.transform = path.Transform.translation(-dx, -dy).then(t).then(.translation(dx, dy));
         },
         .pop_clip, .pop_group, .end_mask => {},
     }
@@ -265,6 +287,23 @@ test "translated moves every kind of command, and their paths and clips, and not
     try testing.expectEqual(moved, g.bounds);
     try testing.expectEqual(9, g.opacity);
     try testing.expectEqual(path.Transform{ .a = 2, .e = 0, .f = 9 }, g.clip.?.transform);
+}
+
+test "a group's transform moved with its commands lands what it draws moved: T'(p + d) = T(p) + d" {
+    const r: Rect = .{ .x = 10, .y = 20, .w = 5, .h = 6 };
+    const turn: path.Transform = .{ .a = 0, .b = 2, .c = -3, .d = 0.5, .e = 7, .f = -4 };
+    const g = translated(.{ .push_group = .{ .bounds = r, .transform = turn } }, -3, 5).push_group;
+    const t2 = g.transform.?;
+    for ([_]Point{ .{ .x = 0, .y = 0 }, .{ .x = 4, .y = -1 }, .{ .x = -2.5, .y = 9 } }) |p| {
+        const want = turn.apply(p);
+        const got = t2.apply(.{ .x = p.x - 3, .y = p.y + 5 });
+        try testing.expectApproxEqAbs(want.x - 3, got.x, 1e-4);
+        try testing.expectApproxEqAbs(want.y + 5, got.y, 1e-4);
+    }
+    try testing.expectEqual(null, translated(.{ .push_group = .{ .bounds = r } }, -3, 5).push_group.transform);
+    // An inset shadow's offset is relative to its box: it stays.
+    const sh = translated(.{ .shadow = .{ .bounds = r, .color = .hex(0), .blur = 2, .inset = .{ .x = 1, .y = 2 } } }, -3, 5).shadow;
+    try testing.expectEqual(Point{ .x = 1, .y = 2 }, sh.inset.?);
 }
 
 test "a glyph moved by whole pixels lands on the row it would have: half-pixel baselines" {

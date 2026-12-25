@@ -686,8 +686,9 @@ fn areaEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, hsv: Hsv, sat: 
     var s = hsv.s;
     var v = hsv.v;
     var at: ?usize = null;
-    var pt: ?[2]f32 = if (i.pressed) .{ i.pressed_at.x, i.pressed_at.y } else null;
-    if (i.active) if (f.pointer) |q| {
+    // In the space it's laid out in (review of #997: a transform).
+    var pt: ?[2]f32 = if (i.pressed) if (f.layoutPoint(i.pressed_at)) |q| .{ q.x, q.y } else null else null;
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |q| {
         pt = .{ q.x, q.y };
     };
     if (pt) |q| {
@@ -737,8 +738,8 @@ fn onStep(x: f32) f32 {
 fn stripEdit(f: *const Ui.Frame, id: Id, i: Interaction, r: Rect, now: f32, lo: f32, hi: f32, wrap: bool) ?Edit(f32) {
     var v = now;
     var at: ?usize = null;
-    var px: ?f32 = if (i.pressed) i.pressed_at.x else null;
-    if (i.active) if (f.pointer) |q| {
+    var px: ?f32 = if (i.pressed) if (f.layoutPoint(i.pressed_at)) |q| q.x else null else null;
+    if (i.active) if (f.pointer) |raw| if (f.layoutPoint(raw)) |q| {
         px = q.x;
     };
     if (px) |x| {
@@ -1023,6 +1024,27 @@ test "#430: a click in the area sets saturation and value there; a drag follows;
     try testing.expectEqual(Color.hex(0xff0000), v); // the hue kept through black
     got = try picker(&t, &v, .{});
     try testing.expect(!got[1].changed);
+}
+
+test "review of #997: a picker moved by a transform takes the area's and the hue strip's points as drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Color = .hex(0xff0000);
+    var p: Parts = undefined;
+    for (0..3) |k| {
+        // Drawn 100 px right.
+        if (k == 1) t_ui.click(&t.ui, 100 + p.area.x + p.area.w / 2, p.area.y + p.area.h / 4);
+        if (k == 2) t_ui.click(&t.ui, 100 + p.hue.x + p.hue.w / 4, p.hue.y + p.hue.h / 2);
+        var f = try t.frame(400, 340, 1);
+        try f.pushTransform(.translation(100, 0));
+        _ = try colorPicker(&f, @src(), box, &v, .{});
+        p = try parts(&f, box, .{}, false);
+        try f.popTransform();
+        try f.end();
+        if (k == 1) try testing.expectEqual(Color.fromHsv(.{ .h = 0, .s = 0.5, .v = 0.75 }, 255), v);
+    }
+    try testing.expectApproxEqAbs(90, v.toHsv().h, 1);
 }
 
 test "#430: the hue survives grays: saturation 0, value 0, and a gray set by the app" {

@@ -39,7 +39,11 @@ pub fn dictionary(ctx: *Ctx, body: []const u8) Error![]const Bitmap {
     const w: u32 = @intCast(n * pw);
     try ctx.spend(@as(u64, w) * ph + if (mmr) 0 else jbig2.contexts[template]);
     // 6.7.5: the collective bitmap, A1 a pattern to the left.
-    const whole = if (mmr) (try jbig2.mmrBitmapEnd(ctx, body[r.at..], w, ph))[0] else blk: {
+    const whole = if (mmr) blk: {
+        const got = try jbig2.mmrBitmapEnd(ctx, body[r.at..], w, ph);
+        if (!got[2]) return error.Malformed;
+        break :blk got[0];
+    } else blk: {
         var b = try ctx.bitmap(w, ph);
         var mq: Mq = .init(body[r.at..]);
         const at = [4][2]i32{ .{ -@as(i32, pw), 0 }, .{ -3, -1 }, .{ 2, -2 }, .{ -2, -2 } };
@@ -191,6 +195,38 @@ test "#911: halftones: pattern dictionaries and gray-coded planes, every templat
     const one = try test_jbig2.bitmapOf(a, pats[0]);
     for ([_][2]i64{ .{ 0, 0 }, .{ 4, -3 }, .{ 3, 4 }, .{ 7, 1 } }) |p| want.put(one, p[0], p[1]);
     try testing.expectEqualSlices(u8, try want.pdf(a), try test_jbig2.decodeAll(a, "", s.out.items, 8, 6));
+}
+
+test "#996 review: an MMR pattern dictionary whose data ends before its rows is Malformed; a halftone region's planes keep what came" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One 1 x 1 pattern, no data; two 4 x 3 patterns, one row coded.
+    var s: test_jbig2.Stream = .{ .gpa = a };
+    try s.page(8, 8, 0);
+    try s.segment(16, "\x01\x01\x01\x00\x00\x00\x00", null);
+    try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", s.out.items, 8, 8));
+    const pats = [_][]const []const u8{ &.{ "#..#", ".##.", "####" }, &.{ "....", "#..#", ".##." } };
+    var t: test_jbig2.Stream = .{ .gpa = a };
+    try t.page(8, 8, 0);
+    try t.patternDictionary(.{ .w = 4, .h = 3, .patterns = &pats, .mmr = true, .rows_coded = 1 });
+    try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", t.out.items, 8, 8));
+    // #997 review: no rows coded, the EOFB alone.
+    var z: test_jbig2.Stream = .{ .gpa = a };
+    try z.page(8, 8, 0);
+    try z.patternDictionary(.{ .w = 4, .h = 3, .patterns = &pats, .mmr = true, .rows_coded = 0 });
+    try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", z.out.items, 8, 8));
+    // A halftone's MMR plane with no data: every cell gray 0.
+    var u: test_jbig2.Stream = .{ .gpa = a };
+    try u.page(8, 3, 0);
+    try u.patternDictionary(.{ .w = 4, .h = 3, .patterns = &pats, .mmr = true });
+    // Region information 8 x 3 at (0, 0) OR, MMR, a grid of 2 x 1 from
+    // (0, 0) stepping (4, 0).
+    try u.segmentRefs(22, &.{1}, "\x00\x00\x00\x08\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x01\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00", null);
+    var want: test_jbig2.Model = try .init(a, 8, 3);
+    for ([_]i64{ 0, 4 }) |x| want.put(try test_jbig2.bitmapOf(a, pats[0]), x, 0);
+    try testing.expectEqualSlices(u8, try want.pdf(a), try test_jbig2.decodeAll(a, "", u.out.items, 8, 3));
 }
 
 test "#911 review: a grid of no columns and many rows is refused past max_side, else decodes to nothing, its rows counted as work" {

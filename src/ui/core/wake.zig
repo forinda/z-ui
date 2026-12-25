@@ -30,6 +30,8 @@ pending: std.atomic.Value(u32) = .init(0),
 /// Readable while a wake is pending (Linux); -1 elsewhere or when the
 /// eventfd couldn't be made.
 fd: i32 = -1,
+/// A nudge without an eventfd, for tests to see (`nudge`).
+nudged: std.atomic.Value(bool) = .init(false),
 
 /// A waker with its eventfd (nonblocking, closed on exec). Without one
 /// (other platforms, or out of fds) wakes still count at the next turn.
@@ -60,6 +62,19 @@ pub fn wake(w: *Waker) void {
     }
 }
 
+/// Wakes a sleeping loop without asking for a frame (#834): the loop
+/// looks itself at what changed (a `State`'s readers) and builds only
+/// the windows that need one. Any thread; never blocks.
+pub fn nudge(w: *Waker) void {
+    if (w.fd < 0) {
+        // No eventfd (other platforms): the loop looks each turn anyway.
+        w.nudged.store(true, .release);
+        return;
+    }
+    const one: u64 = 1;
+    _ = linux.write(w.fd, std.mem.asBytes(&one), 8); // EAGAIN: already pending
+}
+
 /// Whether a wake came since the last `take`; clears it (and the fd).
 /// Loop thread only.
 pub fn take(w: *Waker) bool {
@@ -72,6 +87,7 @@ pub fn take(w: *Waker) bool {
         var n: u64 = undefined;
         _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: nothing written
     }
+    w.nudged.store(false, .release); // as the fd's read takes a nudge
     return w.requested.swap(false, .acq_rel);
 }
 
@@ -138,6 +154,17 @@ test "a wake split by a take (flag taken, fd written after) leaves nothing reada
     // every wait returns at once (a busy loop).
     _ = w.take();
     try testing.expect(!readable(w.fd, 0));
+}
+
+test "#834: a nudge wakes a sleeping loop (the fd readable) without asking for a frame" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var w: Waker = .init();
+    defer w.deinit();
+    const t = try std.Thread.spawn(.{}, nudge, .{&w});
+    try testing.expect(readable(w.fd, 5000));
+    t.join();
+    try testing.expect(!w.take()); // no frame asked
+    try testing.expect(!readable(w.fd, 0)); // and the fd cleared
 }
 
 test "#741: begin and done count background jobs; settle returns once the last is done; done wakes" {

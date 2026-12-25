@@ -745,6 +745,46 @@ fn normal(a: Point, b: Point, hw: f32) Point {
     return .{ .x = -d.y * hw, .y = d.x * hw };
 }
 
+/// The outline of `r` with its corners rounded by `radii`, clockwise on
+/// screen, into `buf`: a move, a line along each side and a quarter
+/// circle (one cubic) at each rounded corner, then a close. Radii are fit
+/// as CSS fits them (`software.fitRadii`: too big for a side, they shrink
+/// together; NaN and negative ones square). A rect with no width or
+/// height, or not finite, is no segments.
+pub fn roundedRect(buf: *[18]Segment, r: Rect, radii: DrawList.Radii) []const Segment {
+    if (!(r.w > 0 and r.h > 0) or !std.math.isFinite(r.x + r.y + r.w + r.h)) return buf[0..0];
+    const fit = @import("software.zig").fitRadii(r, radii);
+    const k = 0.5522847498; // a quarter circle's cubic handles, per radius
+    const x0 = r.x;
+    const y0 = r.y;
+    const x1 = r.x + r.w;
+    const y1 = r.y + r.h;
+    // Each corner: where its curve starts and ends, and the corner itself.
+    const corners = [4]struct { rad: f32, from: Point, at: Point, to: Point }{
+        .{ .rad = fit.top_right, .from = .{ .x = x1 - fit.top_right, .y = y0 }, .at = .{ .x = x1, .y = y0 }, .to = .{ .x = x1, .y = y0 + fit.top_right } },
+        .{ .rad = fit.bottom_right, .from = .{ .x = x1, .y = y1 - fit.bottom_right }, .at = .{ .x = x1, .y = y1 }, .to = .{ .x = x1 - fit.bottom_right, .y = y1 } },
+        .{ .rad = fit.bottom_left, .from = .{ .x = x0 + fit.bottom_left, .y = y1 }, .at = .{ .x = x0, .y = y1 }, .to = .{ .x = x0, .y = y1 - fit.bottom_left } },
+        .{ .rad = fit.top_left, .from = .{ .x = x0, .y = y0 + fit.top_left }, .at = .{ .x = x0, .y = y0 }, .to = .{ .x = x0 + fit.top_left, .y = y0 } },
+    };
+    var n: usize = 0;
+    buf[n] = .{ .move = corners[3].to };
+    n += 1;
+    for (corners) |c| {
+        buf[n] = .{ .line = c.from };
+        n += 1;
+        if (c.rad > 0) {
+            buf[n] = .{ .cubic = .{
+                .c1 = .{ .x = c.from.x + (c.at.x - c.from.x) * k, .y = c.from.y + (c.at.y - c.from.y) * k },
+                .c2 = .{ .x = c.to.x + (c.at.x - c.to.x) * k, .y = c.to.y + (c.at.y - c.to.y) * k },
+                .to = c.to,
+            } };
+            n += 1;
+        }
+    }
+    buf[n] = .close;
+    return buf[0 .. n + 1];
+}
+
 /// Where `p` may draw, in pixels: around every point it goes through
 /// (its curves stay within their control points), out by its stroke and
 /// a pixel; null when it draws nothing or has a point that isn't a
@@ -1013,6 +1053,36 @@ fn box(o: *const Outline) Rect {
         y1 = @max(y1, p.y);
     }
     return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+test "a rounded rect's corners fit its sides as CSS fits them" {
+    var buf: [18]Segment = undefined;
+    // 4 on every corner of a 10 x 4 box: the short sides hold 2 each.
+    const s = roundedRect(&buf, .{ .x = 1, .y = 2, .w = 10, .h = 4 }, .all(4));
+    try testing.expectEqual(10, s.len);
+    try testing.expectEqual(Segment{ .move = .{ .x = 3, .y = 2 } }, s[0]);
+    try testing.expectEqual(Segment{ .line = .{ .x = 9, .y = 2 } }, s[1]);
+    try testing.expectEqual(Point{ .x = 11, .y = 4 }, s[2].cubic.to);
+    try testing.expectEqual(Segment{ .line = .{ .x = 11, .y = 4 } }, s[3]);
+    try testing.expectEqual(Point{ .x = 9, .y = 6 }, s[4].cubic.to);
+    try testing.expectEqual(Point{ .x = 1, .y = 4 }, s[6].cubic.to);
+    try testing.expectEqual(Point{ .x = 3, .y = 2 }, s[8].cubic.to);
+    try testing.expectEqual(Segment.close, s[9]);
+    // Its outline fills the box, no further.
+    const b = bounds(.{ .segments = s, .paint = .{ .solid = .hex(0) } }).?;
+    try testing.expect(b.x >= 0 and b.x <= 1 and b.y >= 1 and b.y <= 2 and b.x + b.w <= 12 and b.y + b.h <= 7);
+    // Square corners are lines alone; uneven ones keep their own.
+    const sq = roundedRect(&buf, .{ .x = 0, .y = 0, .w = 6, .h = 6 }, .{});
+    try testing.expectEqual(6, sq.len);
+    try testing.expectEqual(Segment{ .line = .{ .x = 6, .y = 0 } }, sq[1]);
+    const tab = roundedRect(&buf, .{ .x = 0, .y = 0, .w = 20, .h = 10 }, .{ .top_left = 3, .top_right = 3 });
+    try testing.expectEqual(8, tab.len);
+    try testing.expectEqual(Segment{ .move = .{ .x = 3, .y = 0 } }, tab[0]);
+    try testing.expectEqual(Point{ .x = 20, .y = 3 }, tab[2].cubic.to);
+    try testing.expectEqual(Segment{ .line = .{ .x = 20, .y = 10 } }, tab[3]);
+    // Nothing for an empty or broken box.
+    try testing.expectEqual(0, roundedRect(&buf, .{ .x = 0, .y = 0, .w = 0, .h = 5 }, .all(2)).len);
+    try testing.expectEqual(0, roundedRect(&buf, .{ .x = std.math.nan(f32), .y = 0, .w = 5, .h = 5 }, .all(2)).len);
 }
 
 test "a builder's rect: move, three lines, close" {

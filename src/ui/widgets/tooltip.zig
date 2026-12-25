@@ -122,6 +122,9 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = opts.widget orelse widgetAt(in, rect);
+    // Where its widget is drawn (#954): through its own transforms closed
+    // already (a style's, `Styled.end`), then those open here.
+    const drawn = f.drawnRect(if (widget != .none) common.closedThrough(f, widget, rect) else rect);
     if (widget != .none and text.len > 0) try f.describeBy(widget, text);
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
@@ -130,8 +133,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // forgotten, dismissed or not), nor once a popup lies over the
     // widget: for a picture, over the centre of the part that shows.
     if (st.box != null and st.box_scale != f.scale) st.box = null;
-    const tip_free = if (region) !covered(in, widget, tip_id) else if (common.visible(f, rect)) |part| pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, .{ .x = part.x + part.w / 2, .y = part.y + part.h / 2 })) else false;
-    const on_tip = if (st.box) |b| if (in.inRegions(f.pointer, f.scale)) |q| in.regions_scale == f.scale and tip_free and onTip(b, rect, q) else false else false;
+    const tip_free = if (region) !covered(in, widget, tip_id) else if (common.visible(f, rect)) |seen| pointerOn(f, in, rect, @as(@import("../platform/event.zig").Event.Point, centreOf(f.drawnRect(seen)))) else false;
+    const on_tip = if (st.box) |b| if (in.inRegions(f.pointer, f.scale)) |q| in.regions_scale == f.scale and tip_free and onTip(b, drawn, q) else false else false;
     const over = on_widget or on_tip;
     const keyed = region and in.focused == widget and in.focus_by_key and !covered(in, widget, tip_id);
     // Dismissed until each cause it was shown by has ended; the focus
@@ -220,7 +223,10 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const room = @max(0, f.width - 2 * pad_x);
     const inner = @min(room, if (opts.max_width) |m| @min(lc.max_width, @round(m * s) - 2 * pad_x) else lc.max_width);
     const lines_h = if (f.faces.len == 0) 0 else lc.height(lc.ctx, inner);
-    const line = @ceil(measure.lineMetricsFor(f.faces, text, size).height);
+    // One line at the height its lines take: the style's line height
+    // when it wraps, as `label.content` measured them (#959).
+    const line_height = if (wraps) f.theme.textStyle(.caption).line_height else null;
+    const line = @ceil(measure.withLineHeight(measure.lineMetricsFor(f.faces, text, size), size, line_height).height);
     const one = lines_h <= line;
     const w = (if (one and !wraps) @ceil(measure.width(f.faces, text, size)) else inner) + 2 * pad_x;
     const h = @max(line, lines_h) + 2 * pad_y;
@@ -229,18 +235,19 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // On a surface of its own (no grab: it takes no input) the system
     // places it, past the window's edge if need be.
     const key = @backingInt(tip_id);
-    var box = popup.place(rect, w, h, screen, .below, gap);
+    var box = popup.place(drawn, w, h, screen, .below, gap);
     if (f.popupPlace(key)) |p| if (p.box) |b| {
         box = b;
     };
-    _ = try f.pushPopup(.tooltip, .{ .key = key, .anchor = rect, .width = w, .height = h, .side = .below, .gap = gap });
+    _ = try f.pushPopup(.tooltip, .{ .key = key, .anchor = drawn, .width = w, .height = h, .side = .below, .gap = gap });
     // It fades in each time it shows (`common.appear`).
     const fading = try common.beginFade(f, box, try common.appear(f, .of(tip_id, @src(), 0)));
     // Text on the text color: the contrast of text, in either theme.
     const c = f.theme.colors;
     try f.draw(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
-        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center });
+        // Wrapping, at the style's line height the box was sized by.
+        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center, .wrap = wraps });
     } else {
         try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .wrap = wraps });
     }
@@ -269,7 +276,7 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
 // last in it. A layer with none built before the rect (or that region
 // new this frame) can't place it: a popup over it isn't seen there.
 fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool {
-    const part = common.visible(f, rect) orelse return false;
+    const part = f.drawnRect(common.visible(f, rect) orelse return false);
     if (!(p.x >= part.x and p.x < part.x + part.w and p.y >= part.y and p.y < part.y + part.h)) return false;
     // Last frame's regions are in last frame's scale.
     const q = in.inRegions(p, f.scale).?;
@@ -285,7 +292,7 @@ fn pointerOn(f: *const Ui.Frame, in: *const Input, rect: Rect, p: anytype) bool 
         } else return true;
     };
     for (regions[from..]) |r| {
-        if (r.sense.block and q.x >= r.rect.x and q.x < r.rect.x + r.rect.w and q.y >= r.rect.y and q.y < r.rect.y + r.rect.h) return false;
+        if (r.sense.block and r.hits(.{ .x = q.x, .y = q.y })) return false;
     }
     return true;
 }
@@ -313,12 +320,24 @@ fn covered(in: *const Input, widget: Id, own: Id) bool {
     const at = for (regions, 0..) |r, i| {
         if (r.id == widget) break i;
     } else return false;
-    const w = regions[at].rect;
-    for (regions[at + 1 ..]) |r| {
-        if (!r.sense.block or r.id == own) continue;
-        if (r.rect.x < w.x + w.w and w.x < r.rect.x + r.rect.w and r.rect.y < w.y + w.h and w.y < r.rect.y + r.rect.h) return true;
+    const w = drawnOf(regions[at]);
+    for (regions[at + 1 ..]) |q| {
+        if (!q.sense.block or q.id == own) continue;
+        const r = drawnOf(q);
+        if (r.x < w.x + w.w and w.x < r.x + r.w and r.y < w.y + w.h and w.y < r.y + r.h) return true;
     }
     return false;
+}
+
+/// A region's rect where it was drawn (#954): through its inverse's inverse.
+fn drawnOf(r: @import("../core/input.zig").Region) Rect {
+    const inv = r.inverse orelse return r.rect;
+    const t = inv.inverse() orelse return r.rect;
+    return @import("../render/transform.zig").rectThrough(t, r.rect);
+}
+
+fn centreOf(r: Rect) @import("../platform/event.zig").Event.Point {
+    return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
 }
 
 /// Whether `widget` registered a region this frame.
@@ -1400,6 +1419,33 @@ test "#626: newlines start new lines; with no maximum width a tooltip stays on o
     try testing.expect(shown(&g).?.w > 240);
 }
 
+test "#959 review: at a line height under a font's own line, two lines still draw as two lines a line height apart, inside the box" {
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .line_gap = 1500 }; // a font's line far taller than its glyphs; A..C
+    defer tf.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const gap = try Font.parse(try tf.build(false));
+    var faces = [_]measure.Face{.{ .font = &gap, .id = try t.ui.glyphs.addFont(gap) }};
+    t.ui.faces = &faces;
+    t.ui.theme.line_height = 1;
+    const f = try restOn(&t, target, "A\nB", .{});
+    const box = shown(&f).?;
+    const size = f.theme.text_sizes.caption;
+    const want = @ceil(measure.withLineHeight(measure.lineMetricsFor(&faces, "A", size), size, 1).height);
+    var ys: [4]f32 = undefined;
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph and n < ys.len) {
+        try testing.expect(c.glyph.y > box.y and c.glyph.y < box.y + box.h);
+        ys[n] = c.glyph.y;
+        n += 1;
+    };
+    try testing.expectEqual(2, n);
+    try testing.expectEqual(want, ys[1] - ys[0]);
+}
+
 test "#626: a tall tooltip near the window's bottom shows above its widget; the pointer can move onto it and it stays" {
     var t: t_ui.TestUi = undefined;
     try t.init();
@@ -1561,4 +1607,95 @@ test "review of #719: in a window narrower than its maximum width a tooltip wrap
     const pad_y = @round(f.theme.spacing.xs);
     const lc = try label.content(&f, long_tip, .{ .size = f.theme.text_sizes.caption, .wrap = true });
     try testing.expect(box.h >= lc.height(lc.ctx, box.w - 2 * pad_x) + 2 * pad_y);
+}
+
+fn turnedTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 400, 1);
+    try f.pushTransform(.translation(0, 150));
+    try tooltip(&f, @src(), target, "Moved", .{ .widget = .none });
+    try f.popTransform();
+    try f.end();
+    return f;
+}
+
+test "review of #954: a tooltip through a transform shows where its widget is drawn, and is placed below that" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try turnedTip(&t, 0);
+    // Where it's laid out: nothing drawn there.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 60 } });
+    _ = try turnedTip(&t, 100);
+    var f = try turnedTip(&t, 5000);
+    try testing.expectEqual(null, shown(&f));
+    // Where it's drawn.
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 210 } });
+    _ = try turnedTip(&t, 5100);
+    f = try turnedTip(&t, 10000);
+    const r = shown(&f).?;
+    try testing.expect(r.y >= target.y + 150 + target.h);
+}
+
+test "review of #959: at a line height under a font's own line, one line draws inside the box too" {
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .line_gap = 1500 };
+    defer tf.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const gap = try Font.parse(try tf.build(false));
+    var faces = [_]measure.Face{.{ .font = &gap, .id = try t.ui.glyphs.addFont(gap) }};
+    t.ui.faces = &faces;
+    t.ui.theme.line_height = 1;
+    const f = try restOn(&t, target, "A", .{});
+    const box = shown(&f).?;
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        try testing.expect(c.glyph.y > box.y and c.glyph.y < box.y + box.h);
+        n += 1;
+    };
+    try testing.expectEqual(1, n);
+}
+
+fn movedButtonTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 400, 1);
+    _ = try @import("button.zig").button(&f, @src(), target, "Save", .{ .style = .{ .transform = .{ .translate = .{ 0, 150 } } } });
+    try tooltip(&f, @src(), target, "Moved", .{});
+    try f.end();
+    return f;
+}
+
+test "review of #954: a button moved by its own style gets its tooltip below where it's drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try movedButtonTip(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 210 } });
+    _ = try movedButtonTip(&t, 100);
+    const f = try movedButtonTip(&t, 5000);
+    try testing.expect(shown(&f).?.y >= target.y + 150 + target.h);
+}
+
+fn offPictureTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 300, 1);
+    try f.pushTransform(.translation(200, 0));
+    try tooltip(&f, @src(), .{ .x = -100, .y = 50, .w = 80, .h = 30 }, "Moved in", .{ .widget = .none });
+    try f.popTransform();
+    try f.end();
+    return f;
+}
+
+test "review of #954: a picture laid out off the window and moved into it shows its tooltip" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try offPictureTip(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 60 } });
+    _ = try offPictureTip(&t, 100);
+    const f = try offPictureTip(&t, 5000);
+    try testing.expect(shown(&f) != null);
 }
