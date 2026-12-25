@@ -255,6 +255,12 @@ reads: reactive.Reads,
 /// at the windows' reads only when it moved since `epoch_seen`.
 state_epoch: std.atomic.Value(u64) = .init(0),
 epoch_seen: u64 = 0,
+/// Things the loop polls each turn (#835: `Resource`s, `Persisted`s):
+/// `addPoller`, `removePoller`.
+pollers: std.ArrayList(Poller) = .empty,
+/// The last sweep's mark (`sweepPollers`), and the frames begun then.
+sweep_mark: u32 = 0,
+swept_frames: u64 = 0,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -3860,6 +3866,9 @@ pub fn deinit(ui: *Ui) void {
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
     ui.reads.deinit();
+    // A `Resource` or `Persisted` left attached would be polled after it went.
+    std.debug.assert(ui.pollers.items.len == 0);
+    ui.pollers.deinit(ui.gpa);
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -4092,6 +4101,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // A stepped clock (headless) waits for what it ended: the answer
         // comes on its own time, not after the clock ran out.
         if (!@hasField(W, "wake_fd")) ui.net.settle();
+        // What the app attached (#835): after the requests, whose answers
+        // a `Resource` takes; a value it changed builds its readers now.
+        _ = ui.pollPollers(ui.clock_ms);
+        if (ui.state_epoch.load(.acquire) != ui.epoch_seen) {
+            ui.epoch_seen = ui.state_epoch.load(.acquire);
+            ui.markReaders(&main);
+        }
         // Sign-ins: deadlines, device polls (their answers just taken).
         _ = try ui.sign_in.poll(&ui.net, ui.clock_ms);
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
@@ -4234,6 +4250,8 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
+        // What no window's last frame read goes (#835).
+        ui.sweepPollers();
         // The main window closed (or never was, #925), then the last
         // other: nothing left, unless one is still to open or a lock is
         // asked or held (its surfaces to come).
@@ -4311,6 +4329,14 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // run, or an answer came after this turn looked.
             const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
             if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy() or ui.waker.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
+            // What the app attached, after the frames (which may have
+            // changed it) and after the look above (a request it waits
+            // for still in flight there: soon again, headless too).
+            if (ui.pollPollers(now)) |due| {
+                const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
+                timeout = @min(timeout orelse left, left);
+            }
+            if (ui.state_epoch.load(.acquire) != ui.epoch_seen) timeout = 0; // a value it changed: its readers next turn
             // The app's next timer.
             if (ui.sources.nextDue()) |due| {
                 const left: i32 = @intCast(std.math.clamp(due - now, 0, std.math.maxInt(i32)));
@@ -4539,6 +4565,64 @@ fn timeChanged(ui: *Ui, main: *Loop) void {
         x.loop.touch();
         x.loop.zone_changed = true;
         x.loop.wall_deadline = null;
+    }
+}
+
+/// Something the frame loop polls each turn on its own thread (#835):
+/// `poll(ctx, now_ms)` at the frame clock (`Frame.time_ms`) returns when
+/// it wants to be polled again (null: only at the next turn); `sweep`,
+/// after frames were built, is told the mark every value the windows'
+/// last frames read now carries (`state.Version.mark`).
+pub const Poller = struct {
+    ctx: *anyopaque,
+    poll: *const fn (ctx: *anyopaque, now_ms: i64) ?i64,
+    sweep: ?*const fn (ctx: *anyopaque, mark: u32) void = null,
+};
+
+/// Polls `p` each turn of `run` until `removePoller` (#835): a
+/// `Resource`'s or a `Persisted`'s `attach`. Loop thread.
+pub fn addPoller(ui: *Ui, p: Poller) error{OutOfMemory}!void {
+    try ui.pollers.append(ui.gpa, p);
+}
+
+/// Stops polling what `addPoller` added with `ctx`. Loop thread.
+pub fn removePoller(ui: *Ui, ctx: *anyopaque) void {
+    for (ui.pollers.items, 0..) |p, i| if (p.ctx == ctx) {
+        _ = ui.pollers.orderedRemove(i);
+        return;
+    };
+}
+
+/// Polls every poller at `now_ms`; the soonest time one wants again.
+fn pollPollers(ui: *Ui, now_ms: i64) ?i64 {
+    var next: ?i64 = null;
+    // By index: a poll may add or remove one.
+    var i: usize = 0;
+    while (i < ui.pollers.items.len) : (i += 1) {
+        const p = ui.pollers.items[i];
+        if (p.poll(p.ctx, now_ms)) |at| next = @min(next orelse at, at);
+    }
+    return next;
+}
+
+/// After frames were built: marks what every window's last frame read
+/// and tells the pollers, which drop what isn't marked. Not when a read
+/// was lost (out of memory): nothing is known unread then.
+fn sweepPollers(ui: *Ui) void {
+    // Frames begun, not shown: one that drew what was there still read.
+    if (ui.frames_begun == ui.swept_frames or ui.pollers.items.len == 0) return;
+    ui.swept_frames = ui.frames_begun;
+    const main_reads = !ui.windows.main_gone;
+    if (main_reads and ui.reads.lost) return;
+    for (ui.windows.open.items) |x| if (x.state.reads.lost) return;
+    ui.sweep_mark +%= 1;
+    if (ui.sweep_mark == 0) ui.sweep_mark = 1; // 0: never marked
+    if (main_reads) ui.reads.mark(ui.sweep_mark);
+    for (ui.windows.open.items) |x| x.state.reads.mark(ui.sweep_mark);
+    var i: usize = 0;
+    while (i < ui.pollers.items.len) : (i += 1) {
+        const p = ui.pollers.items[i];
+        if (p.sweep) |f| f(p.ctx, ui.sweep_mark);
     }
 }
 

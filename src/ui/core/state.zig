@@ -29,12 +29,16 @@ const log = std.log.scoped(.core);
 /// the value's lock (the loop looks at it from its own thread).
 pub const Version = struct {
     n: std.atomic.Value(u64) = .init(1),
+    /// The last sweep that found a window's last frame reading it
+    /// (#835, `Ui.Poller.sweep`): what isn't marked, no window shows.
+    /// Loop thread.
+    mark: u32 = 0,
 };
 
 /// A version as a reader saw it: the reader is out of date once
 /// `version.n` moved past `seen`.
 pub const Seen = struct {
-    version: *const Version,
+    version: *Version,
     seen: u64,
 
     fn stale(s: Seen) bool {
@@ -76,6 +80,11 @@ pub const Reads = struct {
         if (r.lost) return true;
         for (r.list.items) |s| if (s.stale()) return true;
         return false;
+    }
+
+    /// Marks every value read with `m` (`Version.mark`, #835).
+    pub fn mark(r: *Reads, m: u32) void {
+        for (r.list.items) |s| s.version.mark = m;
     }
 
     /// Drops the reads of `v` (its value going away).

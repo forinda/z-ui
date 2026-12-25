@@ -28,13 +28,16 @@
 //! leaves the old file or the new one, never half of one. Changes are
 //! batched: `changed` asks for a save `Options.save_delay_ms` after the
 //! first change since the last save, `poll` makes it once that time
-//! comes, `deinit` makes any still owed.
+//! comes, `deinit` makes any still owed. `attach` hands the polling to
+//! a `Ui`'s frame loop (#835): changes made in frames are saved on its
+//! clock, `Frame.time_ms`, with no `poll` of the app's.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const paths = @import("../platform/paths.zig");
 const Assets = @import("Assets.zig");
 const value_mod = @import("value.zig");
+const Ui = @import("Ui.zig");
 const log = std.log.scoped(.core);
 
 /// The older shapes of an app's state.
@@ -152,6 +155,8 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// An upgraded file's bytes, kept as `<name>.v<upgraded_from>`
         /// by the first save.
         old: ?[]u8 = null,
+        /// The loop polling it (`attach`).
+        ui: ?*Ui = null,
 
         /// The state in `dir`/`name` (both copied): the defaults when
         /// there's no file; see the file's header for one that doesn't
@@ -211,6 +216,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// Frees the state, saving it first if a change wasn't (a failure
         /// logged).
         pub fn deinit(p: *Self) void {
+            if (p.ui) |u| u.removePoller(p);
             if (p.dirty and !p.read_only) p.save() catch |e| log.warn("state not saved: {t}", .{e});
             value_mod.freeValue(p.gpa, T, &p.value);
             if (p.old) |o| p.gpa.free(o);
@@ -236,6 +242,21 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             if (now_ms < at) return at;
             p.save() catch {};
             return null;
+        }
+
+        /// Has `ui`'s frame loop `poll` it each turn on its thread, so a
+        /// `changed` at `Frame.time_ms` is saved on time (#835), until
+        /// `deinit`. Keep it at one address from now on, and call
+        /// `changed` on the loop's thread. Once.
+        pub fn attach(p: *Self, ui: *Ui) error{OutOfMemory}!void {
+            std.debug.assert(p.ui == null);
+            try ui.addPoller(.{ .ctx = p, .poll = pollErased });
+            p.ui = ui;
+        }
+
+        fn pollErased(ctx: *anyopaque, now_ms: i64) ?i64 {
+            const p: *Self = @ptrCast(@alignCast(ctx));
+            return p.poll(now_ms);
         }
 
         /// Saves now (see the file's header); the file as it was on an
@@ -557,6 +578,37 @@ test "#838 Persisted: changes within the delay are one save, when the first chan
     try t.put("state.json", "mine");
     try testing.expectEqual(null, p.poll(5000));
     try t.expectFile("state.json", "mine");
+}
+
+test "#835 Persisted: attached, a change made in a frame is saved by the loop when its delay is up (headless)" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var t: Tmp = .init();
+    defer t.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .save_delay_ms = 1000 });
+    defer p.deinit();
+    try p.attach(&ui);
+    const App = struct {
+        p: *Plain,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            app.frames += 1;
+            if (app.frames != 1) return;
+            app.p.value.zoom = 5;
+            app.p.changed(f.time_ms);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(5000);
+    var app: App = .{ .p = &p };
+    try ui.run(testing.io, &win, &app, App.build);
+    // Saved while the loop ran (not by deinit), nothing owed after.
+    try testing.expect(!p.dirty);
+    const bytes = (try t.get("state.json")).?;
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"zoom\": 5") != null);
 }
 
 test "#838 Persisted: deinit saves a change still owed" {

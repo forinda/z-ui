@@ -109,6 +109,11 @@ pub const Sources = @import("core/Sources.zig");
 pub const state = @import("core/state.zig");
 pub const State = state.State;
 pub const Derived = state.Derived;
+/// Data loaded from a server by key, as frames read it (#835): loading,
+/// loaded, stale, failed, retried, mutations rolled back when refused
+/// (`core/Resource.zig`).
+pub const Resource = @import("core/Resource.zig").Resource;
+pub const ResourceFailure = @import("core/Resource.zig").Failure;
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.
 pub const animate = @import("core/animate.zig");
@@ -470,6 +475,7 @@ test {
     _ = @import("net/test_server.zig");
     _ = @import("core/Sources.zig");
     _ = @import("core/state.zig");
+    _ = @import("core/Resource.zig");
     _ = @import("core/stats.zig");
     _ = @import("core/animate.zig");
     _ = @import("core/locale.zig");
