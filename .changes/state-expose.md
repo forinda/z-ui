@@ -1,1 +1,0 @@
-**Shared state in the debug console**: one `zui.State` read by several windows builds each of them again when it is set. `state.expose("name")` lets `zui get`/`zui set` and zui-mcp read and set it (bools, integers, floats and enums).
