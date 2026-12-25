@@ -163,18 +163,25 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const radius = f.theme.radii.md * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as
     // soon as it's there, seen or not.
-    st.fading = (try common.beginFade(f, common.grow(rect, reach + 1), try common.appear(f, .of(id, @src(), 0)))).began;
+    // Painted as its style's transition has it now (`sty.look`); the
+    // fade holds those shadows too.
+    // ponytail: a native popup's margin is its style's shadows' at rest
+    // (asked before the style begins in its layer); an easing larger
+    // shadow is cut at its surface's edge.
+    const drawn = sty.look;
+    const drawn_reach = if (drawn.shadows.len == 0) reach else @max(reach, common.shadowReach(f, drawn.shadows));
+    st.fading = (try common.beginFade(f, common.grow(rect, drawn_reach + 1), try common.appear(f, .of(id, @src(), 0)))).began;
     // A soft shadow and a quiet edge a step off the surface, as GTK's
     // and Chromium's popovers; high contrast keeps the strong border.
-    if (look.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
-    var box = look;
+    if (drawn.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
+    var box = drawn;
     box.under = c.surface;
     // On a surface of its own nothing is beneath to frost: its paint
     // over the surface, opaque.
     if (!native) box.backdrop = common.backdropOf(f, opts.style);
     try common.paintBox(f, rect, .all(radius), box, c.surface);
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
-    if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    if (drawn.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
@@ -562,4 +569,28 @@ test "review of #954: a popup opened from inside a transform is placed next to i
     try f.popTransform();
     try f.end();
     try testing.expect(open);
+}
+
+test "review of #955: a popup paints the look its style's transition has now" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Color = @import("../render/color.zig").Color;
+    const a: Color = .hex(0x101020);
+    const b: Color = .hex(0x402040);
+    const lin: Ui.Style.Transition = .{ .curve = .linear(200) };
+    var open = true;
+    for ([_]Color{ a, a, b, b }, [_]i64{ 0, 1000, 1000, 1200 }, 0..) |col, ms, k| {
+        t.ui.clock_ms = ms;
+        var f = try t.frame(300, 300, 1);
+        const pop = (try beginPopup(&f, @src(), &open, r(10, 10, 40, 20), 80, 50, .{ .style = .{ .background = .{ .solid = col }, .transition = lin } })).?;
+        try pop.end();
+        var seen_b = false;
+        for (f.layers.items) |l| for (l.list.commands.items) |cmd| if (cmd == .rect and std.meta.eql(cmd.rect.color, b)) {
+            seen_b = true;
+        };
+        // The change to b starts from a: b shows once it's done.
+        try testing.expectEqual(k == 3, seen_b);
+        try f.end();
+    }
 }

@@ -30,6 +30,8 @@ pending: std.atomic.Value(u32) = .init(0),
 /// Readable while a wake is pending (Linux); -1 elsewhere or when the
 /// eventfd couldn't be made.
 fd: i32 = -1,
+/// A nudge without an eventfd, for tests to see (`nudge`).
+nudged: std.atomic.Value(bool) = .init(false),
 
 /// A waker with its eventfd (nonblocking, closed on exec). Without one
 /// (other platforms, or out of fds) wakes still count at the next turn.
@@ -64,7 +66,11 @@ pub fn wake(w: *Waker) void {
 /// looks itself at what changed (a `State`'s readers) and builds only
 /// the windows that need one. Any thread; never blocks.
 pub fn nudge(w: *Waker) void {
-    if (w.fd < 0) return;
+    if (w.fd < 0) {
+        // No eventfd (other platforms): the loop looks each turn anyway.
+        w.nudged.store(true, .release);
+        return;
+    }
     const one: u64 = 1;
     _ = linux.write(w.fd, std.mem.asBytes(&one), 8); // EAGAIN: already pending
 }

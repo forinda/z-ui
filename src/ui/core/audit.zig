@@ -270,7 +270,9 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
         .push_group => |g| {
             const outer: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
             const t: ?Transform = if (g.transform) |gt| (if (outer) |o| gt.then(o) else gt) else outer;
-            if (dead > 0 or (t != null and !subtree.usable(t.?))) dead += 1;
+            // As the renderer: its own transform and the one composed.
+            const own_bad = if (g.transform) |gt| !subtree.usable(gt) else false;
+            if (dead > 0 or own_bad or (t != null and !subtree.usable(t.?))) dead += 1;
             try groups.append(a, t);
             const around: f32 = if (alphas.items.len > 0) alphas.items[alphas.items.len - 1] else 1;
             try alphas.append(a, around * @as(f32, @floatFromInt(g.opacity)) / 255);
@@ -634,6 +636,14 @@ test "review of #954: text inside a transform that isn't drawn isn't read for co
         defer fs.deinit();
         try testing.expectEqual(found, count(fs, .contrast));
     }
+    // A group stretched past `max_stretch` inside one that shrinks it
+    // back: usable together, not alone, so not drawn.
+    const shrink = Transform.translation(-20, -60).then(.scaling(0.01, 0.01)).then(.translation(20, 60));
+    const grow = Transform.translation(-20, -60).then(.scaling(2e4, 2e4)).then(.translation(20, 60));
+    const nested = [_]DrawList.Command{ .{ .push_group = .{ .bounds = bounds, .transform = shrink } }, .{ .push_group = .{ .bounds = bounds, .transform = grow } }, glyph, .pop_group, .pop_group };
+    var fs = try audit(testing.allocator, .{ .nodes = &.{}, .regions = &.{}, .commands = &nested, .scale = 1, .bitmap = .{ .pixels = &px, .width = w, .height = h, .stride = w } });
+    defer fs.deinit();
+    try testing.expectEqual(0, count(fs, .contrast));
 }
 
 test "review of #954: target size of a turned control is its sides as drawn, not the box holding it" {

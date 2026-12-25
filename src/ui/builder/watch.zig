@@ -176,7 +176,7 @@ pub fn Watch(comptime Spec: type) type {
             const gap = @round(f.theme.spacing.md * f.scale);
             var h: f32 = 0;
             if (l.problem) |message| {
-                const c = try info_bar.content(f, barSrc(), message, l.revealed, barOptions(client));
+                const c = try info_bar.content(f, barSrc(), message, l.revealed, barOptions(l, client));
                 h = c.height(c.ctx, client.w - 2 * gap);
             }
             // Its margins grow with it, so what's below follows smoothly.
@@ -192,7 +192,7 @@ pub fn Watch(comptime Spec: type) type {
             const now = l.problem orelse return;
             const c = b.client;
             const g = b.margin;
-            _ = try info_bar.infoBar(f, barSrc(), .{ .x = c.x + g, .y = c.y + g, .w = c.w - 2 * g, .h = b.h }, now, &l.revealed, barOptions(c));
+            _ = try info_bar.infoBar(f, barSrc(), .{ .x = c.x + g, .y = c.y + g, .w = c.w - 2 * g, .h = b.h }, now, &l.revealed, barOptions(l, c));
         }
     };
 }
@@ -213,9 +213,10 @@ fn barSrc() std.builtin.SourceLocation {
     return @src();
 }
 
-/// At most half the client area, its Close inside.
-fn barOptions(client: Rect) info_bar.Options {
-    return .{ .severity = .@"error", .max_height = client.h / 2 };
+/// At most half the client area, its Close inside; keyed by the
+/// watcher's path, so two watchers' bars are two.
+fn barOptions(l: anytype, client: Rect) info_bar.Options {
+    return .{ .severity = .@"error", .max_height = client.h / 2, .key = std.hash.Wyhash.hash(0, l.path) };
 }
 
 /// What file calls block on off Linux.

@@ -74,7 +74,7 @@ pub const Options = struct {
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant) });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant), .paint = fillRole(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
@@ -87,7 +87,7 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
     const id = f.id(src, opts.key);
     const i = try route(f, id, rect, opts);
-    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant) });
+    const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, i, opts.disabled, false), .{ .text = fgRoles(opts.kind, opts.variant), .paint = fillRole(opts.kind, opts.variant) });
     defer st.end();
     const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
@@ -117,6 +117,13 @@ pub fn fgRole(kind: Kind, variant: Variant) @import("../core/theme.zig").Theme.R
 }
 
 /// `fgRole` as `Theme.StyleUse.text` takes it.
+/// A button's own fill as a plain role (`StyleUse.paint`): a filled
+/// one's `control`, a primary one's `accent`; an outline or flat one
+/// none.
+pub fn fillRole(kind: Kind, variant: Variant) ?@import("../core/theme.zig").Theme.Role {
+    return if (variant == .filled) (if (kind == .primary) .accent else .control) else null;
+}
+
 pub fn fgRoles(kind: Kind, variant: Variant) []const @import("../core/theme.zig").Theme.Role {
     return switch (fgRole(kind, variant)) {
         .on_accent => &.{.on_accent},
@@ -540,4 +547,15 @@ test "golden: #699 button variants, filled, outline and flat in each kind, one h
             try golden.expectMatches(b, name);
         }
     }
+}
+
+test "review of #953: a filled button's own fill is audited under a state's opacity: a hover of 0.3 with no background a finding" {
+    const Theme = @import("../core/theme.zig").Theme;
+    const style: Ui.Style = .{ .states = .{ .hover = .{ .opacity = 0.3 } } };
+    var buf: [16]Theme.StyleFinding = undefined;
+    for ([_]Kind{ .normal, .primary }) |kind| {
+        const use: Theme.StyleUse = .{ .text = fgRoles(kind, .filled), .paint = fillRole(kind, .filled) };
+        try std.testing.expect(Theme.dark.auditStyle(style, use, &buf).len > 0);
+    }
+    try std.testing.expectEqual(null, fillRole(.normal, .outline));
 }

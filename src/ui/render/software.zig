@@ -641,7 +641,7 @@ fn drawRows(gpa: std.mem.Allocator, cmds: []const DrawList.Command, target: *Bit
             }
             const mask: ?[]u32 = if (g.mask != .none) try gpa.alloc(u32, w * h) else null;
             if (mask) |m| @memset(m, 0);
-            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .mask_kind = g.mask, .masking = g.mask != .none, .blend = g.blend, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band };
+            groups[ng] = .{ .prev = surface, .pixels = px, .area = clip, .layer = drawn, .opacity = g.opacity, .clip = g.clip, .mask = mask, .mask_kind = g.mask, .masking = g.mask != .none, .blend = g.blend, .filter = g.filter, .filter_scale = g.filter_scale, .outer = outer, .band = outer_band, .replaces = g.backdrop.len > 0 };
             ng += 1;
             // A mask draws first, into a layer of its own.
             surface = .{ .bmp = .{ .pixels = mask orelse px, .width = @intCast(w), .height = @intCast(h), .stride = w }, .ox = drawn.x0, .oy = drawn.y0 };
@@ -1412,6 +1412,9 @@ const Group = struct {
     /// The clip and rows around it: where the layer goes.
     outer: Clip,
     band: Rows,
+    /// #956: a backdrop's layer starts as what's beneath: it takes that
+    /// pixel's place (by its coverage), not drawn over it again.
+    replaces: bool = false,
 };
 
 /// Where `a` and `b` overlap (empty at `a`'s corner when they don't).
@@ -1477,11 +1480,12 @@ fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Sur
     if (g.clip) |cp| cov = try pathCoverage(gpa, r, scratch, g.area, put, cp) orelse return;
     const dx: usize = @intCast(put.x0 - g.layer.x0);
     const dy: usize = @intCast(put.y0 - g.layer.y0);
+    const replaces = g.replaces and g.blend == .normal;
     for (0..ph) |y| for (0..pw) |x| {
         const i = (y + dy) * w + x + dx;
         const src = g.pixels[i];
         const a: u8 = @intCast(src >> 24);
-        if (a == 0) continue;
+        if (a == 0 and !replaces) continue;
         var m: u32 = g.opacity;
         if (cov) |c| {
             const px = put.x0 + @as(i32, @intCast(x)) - c.ox;
@@ -1491,6 +1495,18 @@ fn composite(gpa: std.mem.Allocator, r: *Rasterizer, scratch: *Scratch, dst: Sur
         }
         if (g.mask) |mk| m = (m * (if (g.mask_kind == .alpha) mk[i] >> 24 else luminance(mk[i])) + 127) / 255;
         if (m == 0) continue;
+        // A backdrop's pixel holds what was beneath already: it takes
+        // its place. Where the filter lost some of it (a blur at the
+        // surface's edge brings in nothing), drawn over it, so what was
+        // there still shows.
+        const at_px = &view.pixels[y * view.stride + x];
+        if (replaces and a >= at_px.* >> 24) {
+            const before = at_px.*;
+            at_px.* = src;
+            view.mixBack(@intCast(x), @intCast(y), before, @intCast(m));
+            continue;
+        }
+        if (a == 0) continue;
         const un = struct {
             fn f(v: u32, alpha: u8) u8 {
                 return @intCast(@min(255, ((v & 0xff) * 255 + alpha / 2) / alpha));
@@ -3873,6 +3889,25 @@ test "#954: an inset shadow turned half round: its offset turned with it" {
     try testing.expect(level(half, 30, 45) > 0xf0); // the bottom strip
     try testing.expectEqual(0, level(half, 18, 30));
     try testing.expectEqual(0, level(half, 30, 30));
+    // Blurred with no offset: what's outside the box blurs in, turned too.
+    const soft = try draw64(&.{ through(t), .{ .shadow = .{ .bounds = shadow_box, .color = white, .blur = 8, .inset = .{ .x = 0, .y = 0 } } }, .pop_group });
+    try testing.expect(level(soft, 16, 32) > 0x40);
+    try testing.expect(level(soft, 47, 32) > 0x40);
+}
+
+test "review of #956: a backdrop that changes nothing leaves a translucent layer beneath as it was" {
+    const steps = [_]DrawList.FilterStep{.{ .op = .{ .brightness = 1 } }};
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    const cmds = [_]DrawList.Command{
+        .{ .push_group = .{ .bounds = b } },
+        .{ .rect = .{ .bounds = b, .color = .hexa(0xffffff80) } },
+        .{ .push_group = .{ .bounds = b, .backdrop = &steps } },
+        .pop_group,
+        .pop_group,
+    };
+    const with = try draw(&cmds);
+    const without = try draw(&.{ cmds[0], cmds[1], cmds[4] });
+    try testing.expectEqual(at(without, 4, 4), at(with, 4, 4));
 }
 
 test "#954: inset shadows, and every command drawn through a transform, change no pixel outside their damage" {

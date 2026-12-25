@@ -5306,7 +5306,7 @@ test "#957: a style by name: the app's styles file's, as the style itself would 
         try testing.expect((nodeOf(&f, .group, "Box") orelse return error.NoPanel).id == .none);
         try f.end();
     }
-    try testing.expectEqual(1, t.ui.style_missing.len);
+    try testing.expectEqual(@as(usize, if (@import("builtin").mode == .debug) 1 else 0), t.ui.style_missing.len);
 }
 
 const Stacked = struct {

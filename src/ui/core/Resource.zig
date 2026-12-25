@@ -113,6 +113,9 @@ pub fn Resource(comptime T: type) type {
             refused: ?Failure = null,
             /// Fetch again once the mutation is answered.
             refetch: bool = false,
+            /// `fetch` began before the mutation since: its answer is
+            /// dropped (the key fetched again), whenever it lands.
+            fetch_stale: bool = false,
         };
 
         ui: *Ui,
@@ -174,7 +177,11 @@ pub fn Resource(comptime T: type) type {
         pub fn mutate(r: *Self, f: *Ui.Frame, key: []const u8, value: T, request: Net.Request) (error{Busy} || Net.FetchError)!void {
             const e = try r.entry(key);
             if (e.mutation != null) return error.Busy;
+            // A stream's head is never taken by `takeOwn`: it would wait forever.
+            if (request.stream != null) return error.InvalidRequest;
             e.mutation = try r.ui.net.fetchOwn(request, f.time_ms);
+            // A fetch begun before it predates it whenever it lands.
+            if (e.fetch != null) e.fetch_stale = true;
             e.previous = e.value;
             e.value = value;
             e.failure = null;
@@ -208,7 +215,8 @@ pub fn Resource(comptime T: type) type {
                 }) |got| {
                     e.fetch = null;
                     moved = true;
-                    if (e.mutation != null) e.refetch = true else r.land(e, got.result, now_ms);
+                    if (e.mutation != null or e.fetch_stale) e.refetch = true else r.land(e, got.result, now_ms);
+                    e.fetch_stale = false;
                 };
                 if (e.mutation) |id| if (net.takeOwn(id, arena.allocator()) catch blk: {
                     again = now_ms + retry_ms;
@@ -282,7 +290,10 @@ pub fn Resource(comptime T: type) type {
             return now_ms - e.at_ms >= r.opts.fresh_ms;
         }
 
+        /// Starts a fetch; a view it changes (a value or failure shown
+        /// stale or loading, a new failure to start) builds its readers.
         fn start(r: *Self, e: *Entry, key: []const u8, now_ms: i64) void {
+            const was = e.failure;
             e.fetch = r.ui.net.fetchOwn(.{
                 .url = key,
                 .headers = r.opts.headers,
@@ -292,8 +303,11 @@ pub fn Resource(comptime T: type) type {
             }, now_ms) catch |err| {
                 e.failure = .{ .start = err };
                 e.at_ms = now_ms;
+                const same = if (was) |x| x == .start and x.start == err else false;
+                if (!same) r.bump(e);
                 return;
             };
+            if (was != null or e.value != null) r.bump(e);
         }
 
         /// A fetch's answer.
@@ -681,6 +695,78 @@ test "Resource #835: a mutation answered 2xx fetches the key again; a fetch land
     v = try h.view(r, key);
     try expectLoaded(v, "three");
     try testing.expectEqual(null, v.refused);
+}
+
+test "review of #997: a fetch begun before a mutation that lands after it is accepted doesn't replace its value" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{});
+    defer r.deinit();
+    const key = h.url("/a");
+    try loadOne(&h, r, key);
+    var f = h.frame();
+    r.refresh(&f, key);
+    try r.mutate(&f, key, try Text.of(testing.allocator, "two"), .{ .url = key, .method = .POST, .body = "two" });
+    const a = try h.server.accept();
+    defer TestServer.done(a);
+    const b = try h.server.accept();
+    defer TestServer.done(b);
+    const get_conn, const post_conn = if (std.mem.startsWith(u8, try a.readRequest(), "GET")) .{ a, b } else .{ b, a };
+    _ = try b.readRequest();
+    // The mutation is accepted first, then the old fetch answers.
+    try post_conn.send("HTTP/1.1 204 No Content\r\n\r\n");
+    const e = r.entries.get(key).?;
+    for (0..5000) |_| {
+        _ = r.poll(h.now);
+        if (e.mutation == null) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try get_conn.send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold");
+    for (0..5000) |_| {
+        _ = r.poll(h.now);
+        if (e.refetch == false and e.fetch != null and !e.fetch_stale) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try testing.expectEqualStrings("two", (try h.view(r, key)).status.stale.text);
+    try h.serve("GET", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nthree");
+    try h.settle(r);
+    try expectLoaded(try h.view(r, key), "three");
+}
+
+test "review of #997: a fetch started on a loaded key builds its other readers again (it shows stale)" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{});
+    defer r.deinit();
+    const key = h.url("/a");
+    try loadOne(&h, r, key);
+    h.ui.reads.clear();
+    try expectLoaded(try h.view(r, key), "one"); // another window's read
+    var f = h.frame();
+    f.reads = null;
+    r.refresh(&f, key);
+    try testing.expect(h.ui.reads.changed());
+    try h.serve("GET", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+    try h.settle(r);
+}
+
+test "review of #997: a streamed mutation is refused before it's sent, the value not taken" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{});
+    defer r.deinit();
+    const key = h.url("/a");
+    var f = h.frame();
+    var v = try Text.of(testing.allocator, "x");
+    defer v.deinit(testing.allocator);
+    try testing.expectError(error.InvalidRequest, r.mutate(&f, key, v, .{ .url = key, .method = .POST, .body = "x", .stream = .{} }));
+    try testing.expect(!r.inFlight());
 }
 
 test "Resource #835: out of memory reading a key fails the read and leaks nothing" {

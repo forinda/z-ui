@@ -683,7 +683,11 @@ pub fn dropOwn(net: *Net, id: u32) bool {
 /// destroyed as its task ends, never answered. Nothing of it is left to
 /// count against `max_requests`.
 pub fn discardOwn(net: *Net, id: u32) void {
-    const io = net.io orelse return;
+    // Released (no Io): no task runs, what's left is in `done`.
+    const io = net.io orelse {
+        _ = net.dropOwnLocked(id);
+        return;
+    };
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     for (net.jobs.items) |j| if (j.own and j.id == id) {
@@ -2852,6 +2856,20 @@ test "#805: a request waiting to be tried again is cancelled by release, and fre
     try waitRetrying(&t.net, 1); // left for deinit
 }
 
+test "review of #997: discardOwn after release (no Io) drops the own answer release left" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetchOwn(.{ .url = t.url(&buf, "/"), .retry = .{ .base_ms = 10 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    try waitRetrying(&t.net, 1);
+    t.net.release();
+    try testing.expectEqual(1, t.net.done.items.len);
+    t.net.discardOwn(id);
+    try testing.expectEqual(0, t.net.done.items.len);
+    t.net.io = testing.io;
+}
+
 test "a 404 is an answer, not an error" {
     var t: TestCase = try .init();
     defer t.deinit();
@@ -3048,7 +3066,10 @@ fn firstDeadline(net: *Net) ?i64 {
 /// Test-only: whether the loop was woken (#835: a nudge, the waker's fd
 /// readable; the flag without one), all of it taken.
 fn woken(w: *Waker) bool {
-    if (w.fd < 0) return w.take();
+    if (w.fd < 0) {
+        const asked = w.take();
+        return w.nudged.swap(false, .acq_rel) or asked;
+    }
     var p = [_]std.os.linux.pollfd{.{ .fd = w.fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
     const r = std.os.linux.poll(&p, 1, 0) == 1;
     return w.take() or r;

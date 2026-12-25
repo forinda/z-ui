@@ -58,6 +58,9 @@ const Sets = struct {
     /// asks for that frame at once.
     pub fn show(l: *LiveStyles, f: *Frame) !void {
         const reads = l.reads;
+        // The frame's theme may be the set's, which a read replaces in
+        // place: a copy for the rest of the frame.
+        try keepTheme(f);
         const bar = try l.beginBar(f);
         try l.drawBar(f, bar);
         if (f.styles_slot) |slot| if (l.current()) |c| {
@@ -65,11 +68,27 @@ const Sets = struct {
         };
         if (l.reads != reads and l.current() != null) f.redrawIn(0);
     }
+
+    /// `f.theme` and `theme_source` copied into the frame's arena (the
+    /// made theme still told apart by pointer).
+    fn keepTheme(f: *Frame) error{OutOfMemory}!void {
+        const made = f.theme_made != null and f.theme == f.theme_made.?;
+        const t = try f.arena.create(@TypeOf(f.theme.*));
+        t.* = f.theme.*;
+        f.theme = t;
+        if (made) f.theme_made = t;
+        if (f.theme_source) |src| {
+            const c = try f.arena.create(@TypeOf(src.*));
+            c.* = src.*;
+            f.theme_source = c;
+        }
+    }
 };
 
 const testing = std.testing;
 const t_ui = @import("../widgets/test_ui.zig");
 const Color = @import("../render/color.zig").Color;
+const Theme = @import("../core/theme.zig").Theme;
 
 const good =
     \\.{ .styles = .{
@@ -222,4 +241,59 @@ test "#957: the set read is the app's (`Ui.styles`): the frame after a change dr
     try r.frame(&look, 616);
     try testing.expectEqual(Color.hex(0x445566), r.f.style("card").?.background.?.solid);
     try r.f.end();
+}
+
+test "review of #997: a reload dropping the theme leaves the frame's theme where it was, a copy of the one it drew with" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var lit = Theme.light;
+    lit.colors.background = .hex(0x123456);
+    var made: styles.Styles = .{ .arena = .init(testing.allocator), .theme = lit, .names = &.{}, .styles = &.{} };
+    defer made.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try made.write(&out.writer);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "look.zon", .data = out.written() });
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/look.zon", .{tmp.sub_path});
+    var look: LiveStyles = try .init(testing.allocator, path);
+    defer look.deinit();
+    var r: Run = .{};
+    try r.t.init();
+    defer r.t.deinit();
+    try r.frame(&look, 0);
+    try r.f.end();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "look.zon", .data = good });
+    r.f = try r.t.frame(400, 300, 1);
+    r.f.time_ms = 600;
+    try testing.expectEqual(Color.hex(0x123456), r.f.theme.colors.background); // the file's
+    try look.show(&r.f);
+    try testing.expect(look.current().?.theme == null); // read again
+    const at = @intFromPtr(r.f.theme);
+    const set = @intFromPtr(look.current().?);
+    try testing.expect(at < set or at >= set + @sizeOf(styles.Styles));
+    try testing.expectEqual(Color.hex(0x123456), r.f.theme.colors.background);
+    try r.f.end();
+}
+
+test "review of #997: two watchers' error bars have ids of their own" {
+    var a: LiveStyles = try .init(testing.allocator, "no/such/a.zon");
+    defer a.deinit();
+    var b: LiveStyles = try .init(testing.allocator, "no/such/b.zon");
+    defer b.deinit();
+    var r: Run = .{};
+    try r.t.init();
+    defer r.t.deinit();
+    r.t.ui.reduced_motion = true;
+    try r.frame(&a, 0);
+    try b.show(&r.f);
+    var ids: [2]u64 = undefined;
+    var n: usize = 0;
+    for (r.f.semantics.nodes.items) |x| if (x.role == .button and std.mem.eql(u8, x.label, "Close")) {
+        if (n < 2) ids[n] = @backingInt(x.id);
+        n += 1;
+    };
+    try r.f.end();
+    try testing.expectEqual(2, n);
+    try testing.expect(ids[0] != ids[1]);
 }

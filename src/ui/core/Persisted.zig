@@ -352,6 +352,11 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// Saves now (see the file's header); the file as it was on an
         /// error, which is also kept in `save_error`.
         pub fn save(p: *Self) SaveError!void {
+            // One in flight lands first: never over this one after.
+            if (p.saving) |sv| {
+                p.group.await(sv.io) catch {};
+                p.land(sv);
+            }
             p.due_at = null;
             if (p.read_only) return error.ReadOnly;
             write(p) catch |e| {
@@ -1002,8 +1007,11 @@ test "#838 Persisted: out of memory loading (as is and upgraded) or saving leave
             p.dirty = false; // nothing to save: deinit only frees
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, Load.run, .{ t.path(), "now.json" });
-    try testing.checkAllAllocationFailures(testing.allocator, Load.run, .{ t.path(), "old.json" });
+    // In-place resizes refused: whether one works depends on the test
+    // allocator's heap layout, which would change the allocation count.
+    var fixed: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(fixed.allocator(), Load.run, .{ t.path(), "now.json" });
+    try testing.checkAllAllocationFailures(fixed.allocator(), Load.run, .{ t.path(), "old.json" });
     try t.expectNoFile("old.json.v1");
     const Save = struct {
         fn run(gpa: std.mem.Allocator, dir: []const u8) !void {
@@ -1018,7 +1026,7 @@ test "#838 Persisted: out of memory loading (as is and upgraded) or saving leave
             };
         }
     };
-    try testing.checkAllAllocationFailures(testing.allocator, Save.run, .{t.path()});
+    try testing.checkAllAllocationFailures(fixed.allocator(), Save.run, .{t.path()});
 }
 
 /// Test-only: waits until `p`'s save in flight landed (5 s fails).
@@ -1059,6 +1067,27 @@ test "#835 review: attached, a save runs off the loop's thread; a change made wh
     try awaitSave(&ui);
     try testing.expectEqual(null, p.poll(2001));
     try testing.expect(!p.dirty);
+    const bytes = (try t.get("state.json")).?;
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"zoom\": 3") != null);
+}
+
+test "review of #997: save waits for the save in flight, so the older one never lands over it" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.running_io = testing.io;
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .save_delay_ms = 1000 });
+    defer p.deinit();
+    try p.attach(&ui);
+    p.value.zoom = 2;
+    p.changed(0);
+    try testing.expectEqual(null, p.poll(1000));
+    try testing.expect(p.saving != null);
+    p.value.zoom = 3;
+    try p.save();
+    try testing.expectEqual(null, p.saving); // landed first, not after
     const bytes = (try t.get("state.json")).?;
     defer testing.allocator.free(bytes);
     try testing.expect(std.mem.indexOf(u8, bytes, "\"zoom\": 3") != null);

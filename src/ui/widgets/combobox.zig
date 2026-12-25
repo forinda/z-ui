@@ -233,6 +233,18 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
     return .{ .chips = out, .field = l.rect(field), .height = @max(common.controlHeight(f), l.rect(root).h) };
 }
 
+/// A combobox's style for its field: its paints and states', less what
+/// the combobox's own scope applies once, the arrow's too (focused and
+/// disabled's transforms and opacity).
+fn fieldStyle(style: Ui.Style) Ui.Style {
+    var out: Ui.Style = .{ .background = style.background, .border = style.border, .shadows = style.shadows, .outline = style.outline, .states = style.states };
+    inline for (.{ "focused", "disabled" }) |name| if (@field(out.states, name)) |*v| {
+        v.transform = null;
+        v.opacity = null;
+    };
+    return out;
+}
+
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
     // Focused (whatever brought it, as a field's edge): its field has
@@ -297,7 +309,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         .disabled = opts.disabled,
         .trailing = if (picked == null) arrow_w / s else 0,
         .frame = picked == null,
-        .style = if (picked == null) .{ .background = opts.style.background, .border = opts.style.border, .shadows = opts.style.shadows, .outline = opts.style.outline, .states = opts.style.states } else .{},
+        .style = if (picked == null) fieldStyle(opts.style) else .{},
         .on_key = if (opts.disabled) null else .{ .ctx = &b, .call = Builder.onKey },
     });
     std.debug.assert(b.field == typed.id);
@@ -1438,5 +1450,27 @@ test "#936: on a surface of its own a combobox's list is a combo box's" {
             try testing.expectEqual(1, f.popup_asks.items.len);
             try testing.expectEqual(popup.Kind.combo, f.popup_asks.items[0].kind);
         }
+    }
+}
+
+test "review of #953: a focused combobox's state transform moves its field and arrow once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const opts: Options = .{ .label = "Country", .style = .{ .states = .{ .focused = .{ .transform = .{ .translate = .{ 10, 0 } } } } } };
+    for (0..3) |k| {
+        if (k == 1) t_ui.key(&t.ui, .tab);
+        var f = try t.frame(400, 300, 1);
+        _ = try combobox(&f, @src(), at_rect, testing.allocator, &text, &countries, opts);
+        if (k == 2) {
+            var turned: usize = 0;
+            for (f.list.commands.items) |c| if (c == .push_group and c.push_group.transform != null) {
+                turned += 1;
+            };
+            try testing.expectEqual(1, turned);
+        }
+        try f.end();
     }
 }

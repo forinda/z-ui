@@ -472,7 +472,11 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     // #937 review: a password's keys go to no input method (as GTK's
     // and Qt's IM modules go direct for a password purpose): none is told
     // it has a caret, so Wayland's text-input, XIM and fcitx/IBus leave it.
-    if (i.focused and !opts.password) f.text_area = .{ .x = caret.x, .y = caret.y, .w = caret.w, .h = caret.h };
+    // Where the caret is drawn (#954): through the transforms open here.
+    if (i.focused and !opts.password) {
+        const drawn = f.drawnRect(caret);
+        f.text_area = .{ .x = drawn.x, .y = drawn.y, .w = drawn.w, .h = drawn.h };
+    }
 }
 
 /// The edits one frame's keys and text make.
@@ -1605,4 +1609,15 @@ test "#427: room kept at the end holds no text or caret; a field without a frame
         try testing.expect(t_ui.first(&f, .border) == null);
         for (f.list.commands.items) |c| if (c == .rect) try testing.expect(!std.meta.eql(c.rect.bounds, rect));
     }
+}
+
+test "review of #954: a field moved by its style tells the input method where its caret is drawn" {
+    var fd: Field = undefined;
+    try fd.init("ab");
+    defer fd.deinit();
+    try fd.key(.right);
+    const at = fd.f.text_area.?.x;
+    fd.opts.style = .{ .transform = .{ .translate = .{ 50, 0 } } };
+    try fd.frame();
+    try testing.expectApproxEqAbs(at + 50, fd.f.text_area.?.x, 0.5);
 }

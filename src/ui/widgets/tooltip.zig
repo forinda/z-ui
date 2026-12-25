@@ -122,8 +122,9 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const st = try f.state(State, tip_id);
     const in = f.input.?;
     const widget = opts.widget orelse widgetAt(in, rect);
-    // Where its widget is drawn (#954): through the transforms open here.
-    const drawn = f.drawnRect(rect);
+    // Where its widget is drawn (#954): through its own transforms closed
+    // already (a style's, `Styled.end`), then those open here.
+    const drawn = f.drawnRect(if (widget != .none) common.closedThrough(f, widget, rect) else rect);
     if (widget != .none and text.len > 0) try f.describeBy(widget, text);
     const region = widget != .none and hasRegion(in, widget);
     const on_widget = if (region) in.hovered == widget else if (f.pointer) |p| pointerOn(f, in, rect, p) else false;
@@ -245,7 +246,8 @@ pub fn tooltip(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const c = f.theme.colors;
     try f.draw(.{ .rect = .{ .bounds = box, .color = c.text, .radius = .all(f.theme.radii.md * s) } });
     if (one) {
-        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center });
+        // Wrapping, at the style's line height the box was sized by.
+        try label.draw(f, box, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .@"align" = .center, .wrap = wraps });
     } else {
         try label.draw(f, .{ .x = box.x + pad_x, .y = box.y + pad_y, .w = @max(0, box.w - 2 * pad_x), .h = @max(0, box.h - 2 * pad_y) }, text, .{ .size = f.theme.text_sizes.caption, .color = c.background, .wrap = wraps });
     }
@@ -1633,4 +1635,67 @@ test "review of #954: a tooltip through a transform shows where its widget is dr
     f = try turnedTip(&t, 10000);
     const r = shown(&f).?;
     try testing.expect(r.y >= target.y + 150 + target.h);
+}
+
+test "review of #959: at a line height under a font's own line, one line draws inside the box too" {
+    const Font = @import("../font/Font.zig");
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{ .line_gap = 1500 };
+    defer tf.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const gap = try Font.parse(try tf.build(false));
+    var faces = [_]measure.Face{.{ .font = &gap, .id = try t.ui.glyphs.addFont(gap) }};
+    t.ui.faces = &faces;
+    t.ui.theme.line_height = 1;
+    const f = try restOn(&t, target, "A", .{});
+    const box = shown(&f).?;
+    var n: usize = 0;
+    for (f.list.commands.items) |c| if (c == .glyph) {
+        try testing.expect(c.glyph.y > box.y and c.glyph.y < box.y + box.h);
+        n += 1;
+    };
+    try testing.expectEqual(1, n);
+}
+
+fn movedButtonTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 400, 1);
+    _ = try @import("button.zig").button(&f, @src(), target, "Save", .{ .style = .{ .transform = .{ .translate = .{ 0, 150 } } } });
+    try tooltip(&f, @src(), target, "Moved", .{});
+    try f.end();
+    return f;
+}
+
+test "review of #954: a button moved by its own style gets its tooltip below where it's drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try movedButtonTip(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 60, .y = 210 } });
+    _ = try movedButtonTip(&t, 100);
+    const f = try movedButtonTip(&t, 5000);
+    try testing.expect(shown(&f).?.y >= target.y + 150 + target.h);
+}
+
+fn offPictureTip(t: *t_ui.TestUi, now: i64) !Ui.Frame {
+    t.ui.clock_ms = now;
+    var f = try t.frame(400, 300, 1);
+    try f.pushTransform(.translation(200, 0));
+    try tooltip(&f, @src(), .{ .x = -100, .y = 50, .w = 80, .h = 30 }, "Moved in", .{ .widget = .none });
+    try f.popTransform();
+    try f.end();
+    return f;
+}
+
+test "review of #954: a picture laid out off the window and moved into it shows its tooltip" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try offPictureTip(&t, 0);
+    t.ui.addEvent(.{ .pointer_motion = .{ .x = 120, .y = 60 } });
+    _ = try offPictureTip(&t, 100);
+    const f = try offPictureTip(&t, 5000);
+    try testing.expect(shown(&f) != null);
 }

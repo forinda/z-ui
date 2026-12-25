@@ -73,7 +73,7 @@ pub fn menuButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
     const id = f.id(src, opts.key);
     const name = if (text.len > 0) text else opts.label;
     {
-        const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, false), .{ .text = button.fgRoles(opts.kind, opts.variant) });
+        const st = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, false), .{ .text = button.fgRoles(opts.kind, opts.variant), .paint = button.fillRole(opts.kind, opts.variant) });
         defer st.end();
         const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), .{ opts.kind, opts.variant, st.look }, opts.disabled);
         const s = f.scale;
@@ -83,7 +83,8 @@ pub fn menuButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: 
         try common.chevron(f, rect.x + rect.w - pad - arrow, rect.y + rect.h / 2, 1, fg);
         try face(f, .{ .x = rect.x, .y = rect.y, .w = @max(0, rect.w - pad - 2 * arrow), .h = rect.h }, text, opts.icon, fg);
     }
-    return menuOf(f, id, try f.state(State, id), rect, items, menuName(text, opts));
+    // Under the button as drawn: its style's own transform, closed now.
+    return menuOf(f, id, try f.state(State, id), common.closedThrough(f, id, rect), items, menuName(text, opts));
 }
 
 /// What a split button did this frame.
@@ -99,8 +100,16 @@ pub const SplitResult = struct {
 pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, items: []const Item, opts: Options) !SplitResult {
     const id = f.id(src, opts.key);
     const arrow_id: Id = .of(id, @src(), 0);
-    const sty = try common.beginStyled(f, id, rect, opts.style, common.stateOf(f, f.interaction(id), opts.disabled, false), .{ .text = button.fgRoles(opts.kind, opts.variant) });
+    // The whole control's style: its own transform, disabled; each part
+    // its own state's look (`beginPart`), the disabled one's transform
+    // and opacity left to the whole.
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{ .disabled = opts.disabled }, .{ .text = button.fgRoles(opts.kind, opts.variant), .paint = button.fillRole(opts.kind, opts.variant) });
     var styled = true;
+    var part = opts.style;
+    if (part.states.disabled) |*v| {
+        v.transform = null;
+        v.opacity = null;
+    }
     defer if (styled) sty.end();
     const r = f.theme.radii.md * f.scale;
     const arrow_w = @min(rect.w / 2, @round(rect.h * 0.9));
@@ -111,8 +120,12 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The main part: a button; Alt+Down there opens the menu too.
     const i = if (opts.disabled) Interaction{} else try f.interact(id, main, .{ .click = true, .focus = true });
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = if (text.len > 0) text else opts.label, .bounds = main, .disabled = opts.disabled });
-    const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, .{ opts.kind, opts.variant, sty.look }, opts.disabled);
-    try face(f, main, text, opts.icon, fg);
+    {
+        const ps = try common.beginPart(f, .of(id, @src(), 1), main, part, common.stateOf(f, i, opts.disabled, false));
+        defer ps.end();
+        const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, .{ opts.kind, opts.variant, ps.look }, opts.disabled);
+        try face(f, main, text, opts.icon, fg);
+    }
     res.pressed = common.activated(f, id, i);
     const st = try f.state(State, arrow_id);
     if (!opts.disabled and altDown(f, id, i)) {
@@ -121,15 +134,19 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
 
     // The arrow: a menu button; a line parts it from the main part.
-    const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant, sty.look }, opts.disabled);
-    const line = @max(1, @round(f.scale));
-    try f.draw(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
-    try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
+    {
+        const ps = try common.beginPart(f, .of(id, @src(), 2), end, part, common.stateOf(f, f.interaction(arrow_id), opts.disabled, false));
+        defer ps.end();
+        const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant, ps.look }, opts.disabled);
+        const line = @max(1, @round(f.scale));
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
+        try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
+    }
     styled = false;
     sty.end();
-    // The menu under the whole button; the focus comes back on the part
-    // that opened it.
-    res.pick = try menuOf(f, if (st.by_main) id else arrow_id, st, rect, items, menuName(text, opts));
+    // The menu under the whole button as drawn; the focus comes back on
+    // the part that opened it.
+    res.pick = try menuOf(f, if (st.by_main) id else arrow_id, st, common.closedThrough(f, id, rect), items, menuName(text, opts));
     return res;
 }
 
@@ -437,4 +454,43 @@ test "golden: a menu button and a split button, dark, light and high contrast" {
             try golden.expectMatches(b, name);
         }
     }
+}
+
+test "review of #954: a menu button moved by its style opens its menu under where it's drawn, a split button's too" {
+    for ([_]bool{ false, true }) |split| {
+        var s: Scene = .{ .split = split, .opts = .{ .style = .{ .transform = .{ .translate = .{ 100, 100 } } } } };
+        try s.t.init();
+        defer s.t.deinit();
+        try s.frame();
+        const b = s.node(.button, if (split) "More Options" else "Sort").?.bounds;
+        try testing.expect(b.y >= 110); // drawn where it's moved
+        try s.clickOn(.button, if (split) "More Options" else "Sort");
+        try s.frame();
+        var m: ?Node = null;
+        for (s.f.semantics.nodes.items) |n| if (n.role == .menu) {
+            m = n;
+        };
+        try testing.expect(m.?.bounds.y >= 140);
+    }
+}
+
+test "review of #953: a split button's parts take their own states: the arrow hovered, the main part not" {
+    const base: @import("../render/color.zig").Color = .hex(0x313244);
+    const hovered: @import("../render/color.zig").Color = .hex(0x45475a);
+    var s: Scene = .{ .split = true, .opts = .{ .style = .{ .background = .{ .solid = base }, .states = .{ .hover = .{ .background = .{ .solid = hovered } } } } } };
+    try s.t.init();
+    defer s.t.deinit();
+    try s.frame();
+    s.t.ui.addEvent(.{ .pointer_motion = .{ .x = 116, .y = 25 } });
+    try s.frame();
+    const end = s.node(.button, "More Options").?.bounds;
+    const main = s.node(.button, "Save").?.bounds;
+    var main_fill: ?@import("../render/color.zig").Color = null;
+    var end_fill: ?@import("../render/color.zig").Color = null;
+    for (s.f.list.commands.items) |cmd| if (cmd == .rect) {
+        if (std.meta.eql(cmd.rect.bounds, main)) main_fill = cmd.rect.color;
+        if (std.meta.eql(cmd.rect.bounds, end)) end_fill = cmd.rect.color;
+    };
+    try testing.expectEqual(hovered, end_fill.?);
+    try testing.expectEqual(base, main_fill.?);
 }

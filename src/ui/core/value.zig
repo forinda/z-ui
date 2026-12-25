@@ -233,7 +233,13 @@ fn scalarFromJson(comptime S: type, j: std.json.Value) error{Malformed}!S {
                     std.math.nan(f64)
                 else
                     return error.Malformed,
-                else => return error.Malformed, // a number_string: past an f64
+                // Past an i64, as written: a float when it holds it.
+                .number_string => |t| blk: {
+                    const x = std.fmt.parseFloat(f64, t) catch return error.Malformed;
+                    if (std.math.isInf(x)) return error.Malformed;
+                    break :blk x;
+                },
+                else => return error.Malformed,
             };
             const out: S = @floatCast(f);
             // A finite number too large for the type isn't its infinity.
@@ -373,6 +379,10 @@ test "#838 value: shapes and numbers that don't fit are Malformed" {
     const ok = try readText(Strict, "{\"n\":255,\"f\":2,\"o\":null}");
     try testing.expectEqual(@as(u8, 255), ok.n);
     try testing.expectEqual(@as(f32, 2), ok.f);
+    // Past an i64 written as an integer: a float that holds it (review of #997).
+    const F = struct { f: f64 = 0 };
+    try testing.expectEqual(@as(f64, 9223372036854775808), (try readText(F, "{\"f\":9223372036854775808}")).f);
+    try testing.expectError(error.Malformed, readText(F, "{\"f\":1" ++ @as([400]u8, @splat('0')) ++ "}"));
 }
 
 test "#838 value: text that isn't UTF-8 isn't written" {

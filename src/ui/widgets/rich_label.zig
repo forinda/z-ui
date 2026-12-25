@@ -193,7 +193,7 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     var links: std.ArrayList(Clean) = .empty;
     for (clean) |c| if (c.span.link != null) try links.append(f.arena, c);
     const size = (opts.size orelse f.theme.text_sizes.body) * f.scale;
-    const laid: ?Laid = if (f.faces.len == 0) null else try lay(f, rect, text, clean, size);
+    const laid: ?Laid = if (f.faces.len == 0) null else try lay(f, rect, text, clean, size, f.theme.line_height);
 
     // Regions: the text (when selectable), then each link's parts over
     // it. A part outside the rect is clipped away: it takes nothing, and
@@ -423,11 +423,12 @@ fn ranges(arena: std.mem.Allocator, clean: []const Clean, from: usize, to: usize
 }
 
 /// The text's lines in `rect`, and where its links are.
-fn lay(f: *Ui.Frame, rect: Rect, text: []const u8, clean: []const Clean, size: f32) error{OutOfMemory}!Laid {
+/// `line_height`: the style's multiplier (`Theme.line_height`).
+fn lay(f: *Ui.Frame, rect: Rect, text: []const u8, clean: []const Clean, size: f32, line_height: ?f32) error{OutOfMemory}!Laid {
     const black: Color = .hex(0);
     const whole = try f.textRunStyled(f.faces, text, size, null, try ranges(f.arena, clean, 0, text.len, black, black, 0, 0));
     const wrapped = try f.wrapped(whole, rect.w);
-    const m = measure.withLineHeight(measure.lineMetricsFor(f.faces, text, size), size, f.theme.line_height);
+    const m = measure.withLineHeight(measure.lineMetricsFor(f.faces, text, size), size, line_height);
     const line_h = @max(1, @ceil(m.height));
     var lines: std.ArrayList(Line) = .empty;
     var parts: std.ArrayList(Part) = .empty;
@@ -528,7 +529,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, text: []const u8, clean: []const Clean
 pub fn content(f: *Ui.Frame, text: []const u8, spans: []const Span, opts: Options) error{OutOfMemory}!layout.Content {
     var c = try label.content(f, text, .{ .size = opts.size, .wrap = true });
     const m = try f.arena.create(Measured);
-    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text_sizes.body) * f.scale };
+    m.* = .{ .f = f, .text = text, .spans = try cleaned(f.arena, text, spans), .size = (opts.size orelse f.theme.text_sizes.body) * f.scale, .line_height = f.theme.line_height };
     c.ctx = m;
     c.height = Measured.height;
     return c;
@@ -539,14 +540,16 @@ const Measured = struct {
     text: []const u8,
     spans: []const Clean,
     size: f32,
+    /// The style's at `content`: a scope ended before layout asks.
+    line_height: ?f32,
 
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const m: *const Measured = @ptrCast(@alignCast(ctx));
         if (m.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.withLineHeight(measure.lineMetricsFor(m.f.faces, m.text, m.size), m.size, m.f.theme.line_height).height);
+        const line_h = @ceil(measure.withLineHeight(measure.lineMetricsFor(m.f.faces, m.text, m.size), m.size, m.line_height).height);
         // ponytail: out of memory measures as one line, as `label`'s:
         // layout callbacks can't fail, and the frame's arena is out.
-        const lines = lay(m.f, .{ .x = 0, .y = 0, .w = width, .h = 0 }, m.text, m.spans, m.size) catch return line_h;
+        const lines = lay(m.f, .{ .x = 0, .y = 0, .w = width, .h = 0 }, m.text, m.spans, m.size, m.line_height) catch return line_h;
         return line_h * @as(f32, @floatFromInt(lines.lines.len));
     }
 };
@@ -1108,4 +1111,18 @@ test "golden: links, styles and a selection, a wrapped link focused; dark, light
             try golden.expectMatches(b, name);
         }
     }
+}
+
+test "review of #959: content keeps the line height of the style it was made in, measured after the style ends" {
+    var r: Rich = undefined;
+    try r.init(.{});
+    defer r.deinit();
+    try r.frame();
+    try r.f.pushStyle(.{ .line_height = 2 });
+    const c = try content(&r.f, r.text, r.spans, .{});
+    r.f.pop();
+    r.t.ui.theme.line_height = 2;
+    const want = 3 * r.lineH();
+    r.t.ui.theme.line_height = null;
+    try testing.expectEqual(want, c.height(c.ctx, r.rect.w));
 }

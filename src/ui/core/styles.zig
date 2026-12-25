@@ -157,13 +157,14 @@ pub const Styles = struct {
     /// theme's (`theme: ...`), then each style's as the theme it makes
     /// over it (`style card: ...`; with no theme in the file, over both
     /// presets, `style card (over dark): ...`), a style's own findings
-    /// only (those its theme has too left out). Returns how many.
-    // ponytail: a style's tokens only (`Theme.styled`); its paints and
-    // states join once `Theme.auditStyle` (#952) is there.
+    /// only (those its theme has too left out), then its paints and the
+    /// looks its states make (`Theme.auditStyle`, text on what's beneath
+    /// a background, `.{}`'s use). Returns how many.
     pub fn audit(s: *const Styles, w: *std.Io.Writer) std.Io.Writer.Error!usize {
         var n: usize = 0;
         var buf: [Theme.max_findings]Theme.Finding = undefined;
         var base_buf: [Theme.max_findings]Theme.Finding = undefined;
+        var look_buf: [64]Theme.StyleFinding = undefined;
         if (s.theme) |*t| for (t.audit(&buf)) |x| {
             try w.print("theme: {f}\n", .{t.describe(x)});
             n += 1;
@@ -172,8 +173,15 @@ pub const Styles = struct {
         const one = [_]Theme{s.theme orelse .dark};
         const bases: []const Theme = if (s.theme != null) &one else &presets;
         for (s.names, s.styles) |name, st| {
-            if (!st.hasTokens()) continue;
             for (bases) |*base| {
+                for (base.auditStyle(st, .{}, &look_buf)) |x| {
+                    if (s.theme == null)
+                        try w.print("style {s} (over {t}): {f}\n", .{ name, base.scheme, x })
+                    else
+                        try w.print("style {s}: {f}\n", .{ name, x });
+                    n += 1;
+                }
+                if (!st.hasTokens()) continue;
                 const own = base.audit(&base_buf);
                 const made = base.styled(st);
                 for (made.audit(&buf)) |x| {
@@ -885,6 +893,21 @@ test "#957: a style whose tokens fall under a pair's minimum is named in the aud
     try testing.expect(std.mem.indexOf(u8, out.written(), "theme: text_muted on") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "style dim: text on background") != null);
     try testing.expect(std.mem.indexOf(u8, out.written(), "style dim: text_muted") == null);
+}
+
+test "review of #997: a style's paints and states are audited too, a style with no tokens as well" {
+    var s = try Styles.load(testing.allocator,
+        \\.{ .styles = .{
+        \\    .pale = .{ .background = .{ .solid = "#cdd6f4" } },
+        \\    .lit = .{ .states = .{ .hover = .{ .background = .{ .solid = "#cdd6f4" } } } },
+        \\} }
+    , null);
+    defer s.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try s.audit(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "style pale (over dark): text on a style's own background") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "style lit (over dark): text on a style's hover background") != null);
 }
 
 test "#957: bounds at their edges: a 64-byte name taken, 65 refused; a scale or opacity past either end refused" {

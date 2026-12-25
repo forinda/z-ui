@@ -118,12 +118,16 @@ pub fn reach(steps: []const Step) f32 {
         fn sigma(v: f32) f32 {
             return if (v > 0) 3 * f(v) else 0;
         }
+        /// An offset as `shift` moves it: by whole pixels.
+        fn moved(v: f32) f32 {
+            return @round(f(v));
+        }
     };
     var r: f32 = 0;
     for (steps[0..@min(steps.len, DrawList.max_filter_steps)]) |st| r += switch (st.op) {
         .blur => |b| @max(len.sigma(b.x), len.sigma(b.y)),
-        .offset => |o| @max(len.f(o.x), len.f(o.y)),
-        .drop_shadow => |d| @max(len.f(d.dx), len.f(d.dy)) + @max(len.sigma(d.x), len.sigma(d.y)),
+        .offset => |o| @max(len.moved(o.x), len.moved(o.y)),
+        .drop_shadow => |d| @max(len.moved(d.dx), len.moved(d.dy)) + @max(len.sigma(d.x), len.sigma(d.y)),
         else => 0,
     };
     return @min(r, max_reach);
@@ -563,4 +567,9 @@ test "#956: how far a filter reads past its region" {
     try testing.expectEqual(max_reach, reach(&.{.{ .op = .{ .blur = .{ .x = 1e30, .y = std.math.inf(f32) } } }}));
     try testing.expectEqual(@as(f32, 7), reach(&.{.{ .op = .{ .offset = .{ .x = 2, .y = -7 } } }}));
     try testing.expectEqual(max_reach, reach(&.{.{ .op = .{ .offset = .{ .x = 0, .y = std.math.inf(f32) } } }}));
+    // Each offset moves by whole pixels: sixteen half-pixel steps move 16.
+    const half: Step = .{ .op = .{ .offset = .{ .x = 0.5, .y = 0 } } };
+    const halves: [16]Step = @splat(half);
+    try testing.expectEqual(@as(f32, 16), reach(&halves));
+    try testing.expectEqual(@as(f32, 1 + 6), reach(&.{.{ .op = .{ .drop_shadow = .{ .dx = 0.5, .dy = 0, .x = 0, .y = 2, .color = .hex(0) } } }}));
 }

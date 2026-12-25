@@ -283,7 +283,10 @@ fn uniform(m: Transform) ?Uniform {
 pub fn leastStretch(m: Transform) f32 {
     const sum = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
     const det = m.a * m.d - m.b * m.c;
-    return @sqrt(@max(0, (sum - @sqrt(@max(0, sum * sum - 4 * det * det))) / 2));
+    // The larger by the sum (no cancellation), the smaller from it: their
+    // product is the determinant.
+    const most = @sqrt(@max(0, (sum + @sqrt(@max(0, sum * sum - 4 * det * det))) / 2));
+    return if (most > 0) @abs(det) / most else 0;
 }
 
 /// Largest glyph drawn through a scale as the glyph cache's own, in
@@ -437,8 +440,10 @@ fn shadowThrough(a: std.mem.Allocator, out: *std.ArrayList(Command), c: @FieldTy
             .bottom_right = @max(0, fit.bottom_right - s),
             .bottom_left = @max(0, fit.bottom_left - s),
         }) else &.{};
+        // The layer holds what the blur brings in from outside the box;
+        // the clip keeps it to the box.
         try out.append(a, .{ .push_group = .{
-            .bounds = whole(rectThrough(m, c.bounds)),
+            .bounds = whole(rectThrough(m, grow(c.bounds, if (sigma > 0) 3 * sigma + 1 else 0))),
             .clip = .{ .segments = try roundedSegments(a, c.bounds, c.radius), .paint = .{ .solid = .hex(0) }, .transform = m },
             .filter = filter,
         } });
@@ -493,10 +498,23 @@ fn glyphThrough(a: std.mem.Allocator, out: *std.ArrayList(Command), c: @FieldTyp
     };
     if (sink.failed) return error.OutOfMemory;
     if (segs.items.len == 0) return;
-    try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = m } });
     // Synthetic bold widens the ink to the right by its strength, as the
     // glyph cache does (and damage expects): the outline filled again
     // at steps of at most a pixel up to it, the last at the strength.
+    // Translucent, the copies are one path (non-zero: their union), so
+    // the alpha is laid once, as the cache's widened mask lays it.
+    if (c.synthetic.bold and c.color.a < 255) {
+        const strength = raster.boldStrength(c.size);
+        const steps: usize = @intFromFloat(@min(max_bold_steps, @max(1, @ceil(strength))));
+        const one = segs.items.len;
+        try segs.ensureTotalCapacity(a, one * (steps + 1));
+        for (1..steps + 1) |i| {
+            const dx = strength * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            for (segs.items[0..one]) |sg| segs.appendAssumeCapacity(movedBy(sg, dx));
+        }
+        return out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = m } });
+    }
+    try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = m } });
     if (c.synthetic.bold) {
         const strength = raster.boldStrength(c.size);
         const steps: usize = @intFromFloat(@min(max_bold_steps, @max(1, @ceil(strength))));
@@ -505,6 +523,22 @@ fn glyphThrough(a: std.mem.Allocator, out: *std.ArrayList(Command), c: @FieldTyp
             try out.append(a, .{ .path = .{ .segments = segs.items, .paint = .{ .solid = c.color }, .transform = Transform.translation(dx, 0).then(m) } });
         }
     }
+}
+
+/// `s` moved right by `dx`.
+fn movedBy(s: path.Segment, dx: f32) path.Segment {
+    const p = struct {
+        fn f(q: path.Point, by: f32) path.Point {
+            return .{ .x = q.x + by, .y = q.y };
+        }
+    }.f;
+    return switch (s) {
+        .move => |q| .{ .move = p(q, dx) },
+        .line => |q| .{ .line = p(q, dx) },
+        .quad => |q| .{ .quad = .{ .c = p(q.c, dx), .to = p(q.to, dx) } },
+        .cubic => |q| .{ .cubic = .{ .c1 = p(q.c1, dx), .c2 = p(q.c2, dx), .to = p(q.to, dx) } },
+        .close => .close,
+    };
 }
 
 /// Most copies of an outline a synthetic bold is filled with.
@@ -688,6 +722,35 @@ test "review of #954: leastStretch is the smaller singular value, turned or not"
     try testing.expectApproxEqAbs(@as(f32, 0.5), leastStretch(.{ .a = 1, .b = 0, .c = 0, .d = 0.5, .e = 0, .f = 0 }), 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 0.5), leastStretch(Transform.scaling(3, 0.5).then(.rotation(0.7))), 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 2), leastStretch(.scaling(2, 2)), 1e-6);
+    // Stretched far more one way than the other: no cancellation.
+    try testing.expectApproxEqRel(@as(f32, 0.01), leastStretch(.scaling(100, 0.01)), 1e-3);
+    try testing.expectApproxEqRel(@as(f32, 0.1), leastStretch(.scaling(1000, 0.1)), 1e-3);
+    try testing.expectEqual(@as(f32, 0), leastStretch(.scaling(0, 0)));
+}
+
+test "review of #954: a translucent synthetic bold turned is no heavier than the cache's: its alpha laid once" {
+    const software = @import("software.zig");
+    const Bitmap = @import("Bitmap.zig");
+    var tg: TestGlyphs = undefined;
+    try tg.init();
+    defer tg.deinit();
+    var r = try @import("Rasterizer.zig").init(testing.allocator, 1, 1);
+    defer r.deinit(testing.allocator);
+    const n = 400;
+    const px = try testing.allocator.alloc(u32, n * n);
+    defer testing.allocator.free(px);
+    const cmd: Command = .{ .glyph = .{ .font = 0, .id = tg.cache.fonts.items[0].glyphIndex('H'), .size = 200, .x = 100, .y = 300, .color = .hexa(0xffffff80), .synthetic = .{ .bold = true } } };
+    var most: [2]u32 = .{ 0, 0 };
+    for (&most, 0..) |*top, k| {
+        const t = Transform.translation(-200, -200).then(.rotation(0.001)).then(.translation(200, 200));
+        const turned = [_]Command{ .{ .push_group = .{ .bounds = groupBounds(t, &.{cmd}, tg.cache.fonts.items), .transform = t } }, cmd, .pop_group };
+        const plain = [_]Command{cmd};
+        @memset(px, 0xff000000);
+        var b: Bitmap = .{ .pixels = px, .width = n, .height = n, .stride = n };
+        try software.render(testing.allocator, if (k == 0) &plain else &turned, &b, &r, &tg.cache);
+        for (px) |p| top.* = @max(top.*, (p >> 8) & 0xff);
+    }
+    try testing.expect(most[1] <= most[0] + 2);
 }
 
 test "review of #954: a glyph scaled past what's cached is its outline; scaled within it, the cache's glyph" {

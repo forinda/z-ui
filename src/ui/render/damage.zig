@@ -409,15 +409,19 @@ const Clips = struct {
                 c.edges = c.edges.cut(if (c.t) |t| subtree.rectThrough(t, rc) else rc);
                 c.clip = c.edges.span(c.clip);
             },
-            // The renderer rounds a group's rect to whole pixels.
+            // The renderer rounds a group's rect to whole pixels; through
+            // a transform, out (`transform.flatten`'s bounds).
             .push_group => |g| {
                 const b = if (c.t) |t| subtree.rectThrough(t, g.bounds) else g.bounds;
-                const x0 = @round(b.x);
-                const y0 = @round(b.y);
+                const out = c.t != null;
+                const x0 = if (out) @floor(b.x) else @round(b.x);
+                const y0 = if (out) @floor(b.y) else @round(b.y);
+                const x1 = if (out) @ceil(b.x + b.w) else @round(b.x + b.w);
+                const y1 = if (out) @ceil(b.y + b.h) else @round(b.y + b.h);
                 if (c.depth == max_clips) return error.UnbalancedClip;
                 c.stack[c.depth] = .{ c.clip, c.edges, c.spread, c.t, c.hidden };
                 c.depth += 1;
-                c.edges = c.edges.cut(.{ .x = x0, .y = y0, .w = @round(b.x + b.w) - x0, .h = @round(b.y + b.h) - y0 });
+                c.edges = c.edges.cut(.{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
                 c.clip = c.edges.span(c.clip);
                 if (g.filter.len > 0 and c.spread == null) c.spread = c.clip;
                 if (g.transform) |gt| {
@@ -1126,6 +1130,16 @@ test "#954: a group inside a scaled one clips where it's drawn" {
     const after = [_]Command{ grp(b, .scaling(2, 2)), inner, tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group, .pop_group };
     const a = try one(diff(&before, &after, test_screen, &.{}));
     try testing.expect(a.x0 <= 20 and a.x1 >= 30 and a.x0 >= 18 and a.x1 <= 32);
+}
+
+test "review of #954: a group inside a scaled one is rounded out where it's drawn, as the renderer lays it" {
+    const b: DrawList.Rect = .{ .x = 0, .y = 0, .w = 100, .h = 80 };
+    // 10..15 scaled 1.25: 12.5..18.75, the renderer's 12..19.
+    const inner: Command = .{ .push_group = .{ .bounds = .{ .x = 10, .y = 10, .w = 5, .h = 5 } } };
+    const before = [_]Command{ grp(b, .scaling(1.25, 1.25)), inner, rect(10, 10, 5, 5), .pop_group, .pop_group };
+    const after = [_]Command{ grp(b, .scaling(1.25, 1.25)), inner, tinted(10, 10, 5, 5, .hex(0x123456)), .pop_group, .pop_group };
+    const a = try one(diff(&before, &after, test_screen, &.{}));
+    try testing.expect(a.x0 <= 12 and a.y0 <= 12 and a.x1 >= 19 and a.y1 >= 19);
 }
 
 test "#954: an inset shadow damages its box alone" {

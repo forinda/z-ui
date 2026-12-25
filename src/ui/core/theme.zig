@@ -475,6 +475,10 @@ pub const Theme = struct {
         /// against the style's own paint (or what's beneath) at 3:1, and
         /// `mark` not read on it.
         checked_mark: bool = false,
+        /// The widget's own fill where the style paints none (a filled
+        /// button's `control` or `accent`): its text read on it under a
+        /// state's opacity. Null: none drawn, nothing read.
+        paint: ?Role = null,
     };
 
     /// Where a style's look falls under its minimum (`auditStyle`).
@@ -596,7 +600,11 @@ pub const Theme = struct {
             if (p.background) |bg| {
                 for (use.text) |r| a.onPaint(.text, th.roleColor(r), bg, a.text_min);
                 if (!no_mark) if (use.mark) |m| a.onPaint(.mark, th.roleColor(m), bg, a.edge_min);
-            }
+            } else if (use.paint) |fill| if (a.opacity < 1) {
+                // The widget's own fill, faded with its text (at full
+                // opacity the theme's pairs say it).
+                for (use.text) |r| a.onPaint(.text, th.roleColor(r), .{ .solid = th.roleColor(fill) }, a.text_min);
+            };
             if (p.border) |b| a.paintOn(b.paint);
             if (p.outline) |o| {
                 const ring = o.color orelse th.colors.accent;
@@ -674,7 +682,10 @@ pub const Theme = struct {
             var f = fg;
             var b = bg;
             if (a.opacity < 1) {
-                f = a.beneath.mix(.{ .r = fg.r, .g = fg.g, .b = fg.b }, a.opacity * @as(f32, @floatFromInt(fg.a)) / 255);
+                // The ink on its paint first, then the layer faded over
+                // what's beneath, as the renderer puts a group back.
+                const inked = bg.mix(.{ .r = fg.r, .g = fg.g, .b = fg.b }, @as(f32, @floatFromInt(fg.a)) / 255);
+                f = a.beneath.mix(inked, a.opacity);
                 b = a.beneath.mix(bg, a.opacity);
             }
             return .{ .state = a.state, .with = a.with, .what = what, .fg = fg, .bg = bg, .ratio = mixedContrast(f, b), .min = m };
@@ -1962,6 +1973,28 @@ test "review of #953: auditStyle reads a state's opacity, and a backdrop's trans
     const dark = t.auditStyle(frosted, .{}, &buf);
     try testing.expect(dark.len >= 1);
     try testing.expect(dark[0].bg.r < 0x80);
+}
+
+test "review of #997: a state's opacity reads the widget's own fill when the style paints none" {
+    const t = Theme.light;
+    var buf: [16]Theme.StyleFinding = undefined;
+    const s: Style = .{ .states = .{ .hover = .{ .opacity = 0 } } };
+    // Without a fill said, nothing to read text on.
+    try testing.expectEqual(0, t.auditStyle(s, .{}, &buf).len);
+    // On the button's control fill, hovered it's gone.
+    const gone = t.auditStyle(s, .{ .paint = .control }, &buf);
+    try testing.expectEqual(1, gone.len);
+    try testing.expectEqual(.hover, gone[0].state.?);
+    // At rest it reads.
+    try testing.expectEqual(0, t.auditStyle(.{}, .{ .paint = .control }, &buf).len);
+}
+
+test "review of #997: translucent ink is laid over its paint before the state's opacity fades both" {
+    var a: Theme.StyleAudit = .{ .out = &.{}, .beneath = .hex(0x000000), .text_min = 4.5, .edge_min = 3, .opacity = 0.2 };
+    // Black at 90% on white, faded to a fifth over black: under 4.5:1.
+    try testing.expect(a.finding(.text, .hexa(0x000000e6), .hex(0xffffff), 4.5).ratio < 4.5);
+    a.opacity = 1;
+    try testing.expect(a.finding(.text, .hexa(0x000000e6), .hex(0xffffff), 4.5).ratio >= 4.5);
 }
 
 test "review of #953: a checked paint that's the mark is read against the paint it replaces, not under the accent" {

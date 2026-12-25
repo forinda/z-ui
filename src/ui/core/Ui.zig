@@ -262,6 +262,8 @@ pollers: std.ArrayList(Poller) = .empty,
 /// The last sweep's mark (`sweepPollers`), and the frames begun then.
 sweep_mark: u32 = 0,
 swept_frames: u64 = 0,
+/// The windows open then (the main one counted unless gone).
+swept_windows: usize = 1,
 /// The tray icon's pixmaps (`Frame.tray`), drawn when it changes.
 tray_icon: tray_.IconCache = .{},
 /// Scratch canvas for shapes, created on first render.
@@ -1659,7 +1661,8 @@ pub const Frame = struct {
         }
         // Nodes drawn wholly outside the clip around it are clipped.
         const outer = f.clip();
-        const least = subtree.leastStretch(o.t);
+        // Through all the transforms open around it in its layer, once.
+        const least = subtree.leastStretch(o.composed);
         const inv = if (ok) o.t.inverse() else null;
         if (f.input) |in| for (in.next.items[@min(o.regions_from, in.next.items.len)..]) |*r| {
             if (inv) |i| {
@@ -1682,8 +1685,8 @@ pub const Frame = struct {
                 n.state.clipped = true;
                 continue;
             }
-            const sides = n.target orelse .{ n.bounds.w, n.bounds.h };
-            n.target = .{ sides[0] * least, sides[1] * least };
+            // An inner transform's pop gave it its target through all of them.
+            if (n.target == null) n.target = .{ n.bounds.w * least, n.bounds.h * least };
             n.bounds = subtree.rectThrough(o.t, n.bounds);
             if (n.shown) |sh| n.shown = subtree.rectThrough(o.t, sh);
             if (outer) |c| if (!overlaps(c, n.bounds)) {
@@ -1768,6 +1771,21 @@ pub const Frame = struct {
         try expectRect954(.{ .x = 60, .y = 10, .w = 20, .h = 40 }, got.node, 0.01);
         got = try transformedButton(&ui, r, subtree.matrixAt(.{ .rotate = 90 }, r, 1), &clickAt954(70, 12));
         try std.testing.expect(got.clicked);
+    }
+
+    test "review of #997: a node's target size is its sides through the transforms composed, not each one's least in turn" {
+        var ui = Ui.init(std.testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(200, 100, 1);
+        try f.pushTransform(.scaling(0.5, 2));
+        try f.pushTransform(.scaling(2, 0.5)); // together: none
+        try f.describe(.{ .id = f.id(@src(), 0), .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 48, .h = 48 } });
+        try f.popTransform();
+        try f.popTransform();
+        const t = f.semantics.nodes.items[0].target.?;
+        try f.end();
+        try std.testing.expectApproxEqAbs(48, t[0], 0.01);
+        try std.testing.expectApproxEqAbs(48, t[1], 0.01);
     }
 
     test "#954: built through a transform that can't be drawn through: no pointer, no box, nothing drawn; still a Tab stop" {
@@ -4768,13 +4786,41 @@ test "#835 review: a poller removing itself as it's polled leaves the next one p
     try testing.expectEqual(1, b.polls);
 }
 
+test "review of #997: a window gone with no frame begun since the last sweep sweeps again" {
+    const P = struct {
+        sweeps: u32 = 0,
+        fn poll(_: *anyopaque, _: i64) ?i64 {
+            return null;
+        }
+        fn sweep(ctx: *anyopaque, _: u32) void {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.sweeps += 1;
+        }
+    };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p: P = .{};
+    try ui.addPoller(.{ .ctx = &p, .poll = P.poll, .sweep = P.sweep });
+    defer ui.removePoller(&p);
+    ui.frames_begun = 1;
+    ui.sweepPollers();
+    ui.sweepPollers();
+    try testing.expectEqual(1, p.sweeps);
+    ui.windows.main_gone = true; // its reads gone, no frame begun
+    ui.sweepPollers();
+    try testing.expectEqual(2, p.sweeps);
+}
+
 /// After frames were built: marks what every window's last frame read
 /// and tells the pollers, which drop what isn't marked. Not when a read
 /// was lost (out of memory): nothing is known unread then.
 fn sweepPollers(ui: *Ui) void {
     // Frames begun, not shown: one that drew what was there still read.
-    if (ui.frames_begun == ui.swept_frames or ui.pollers.items.len == 0) return;
+    // Or a window gone since (its reads with it), no frame begun.
+    const live = ui.windows.open.items.len + @intFromBool(!ui.windows.main_gone);
+    if ((ui.frames_begun == ui.swept_frames and live == ui.swept_windows) or ui.pollers.items.len == 0) return;
     ui.swept_frames = ui.frames_begun;
+    ui.swept_windows = live;
     const main_reads = !ui.windows.main_gone;
     if (main_reads and ui.reads.lost) return;
     for (ui.windows.open.items) |x| if (x.state.reads.lost) return;
@@ -9595,11 +9641,11 @@ test "#957: an app's styles file: its theme the frames', high contrast made of i
     try testing.expectEqual(@as(?f32, 12), f.style("card").?.radius);
     try testing.expect(f.style("nope") == null);
     try testing.expect(f.style("nope") == null);
-    try testing.expectEqual(1, ui.style_missing.len);
+    try testing.expectEqual(@as(usize, if (builtin.mode == .debug) 1 else 0), ui.style_missing.len);
     f = try ui.begin(10, 10, 1);
     try testing.expect(f.style("nope") == null);
     try testing.expect(f.style("other") == null);
-    try testing.expectEqual(2, ui.style_missing.len); // each name once, across frames
+    try testing.expectEqual(@as(usize, if (builtin.mode == .debug) 2 else 0), ui.style_missing.len); // each name once, across frames
     // A style pushed in such a frame lays over the file's theme.
     try f.pushStyle(.{ .radius = 3 });
     try testing.expectEqual(.light, f.theme.scheme);

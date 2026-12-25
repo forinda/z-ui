@@ -234,9 +234,12 @@ pub const Styled = struct {
     /// memory here (drawing the ends) fails the frame's `end`
     /// (`Frame.out_of_memory`), so `end` can be deferred.
     pub fn end(s: Styled) void {
-        if (s.faded) s.f.draw(.pop_group) catch {
-            s.f.out_of_memory = true;
-        };
+        if (s.faded) {
+            holdAll(s.f, s.look.fade);
+            s.f.draw(.pop_group) catch {
+                s.f.out_of_memory = true;
+            };
+        }
         for (0..s.moved) |_| s.f.popTransform() catch {
             s.f.out_of_memory = true;
         };
@@ -305,6 +308,8 @@ fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{
         const was = paintSnap(r.style.background);
         r = try ease(f, id, r, tr);
         easing = !std.meta.eql(was, paintSnap(r.style.background));
+        // Focused stays opaque as `resolve` keeps it: the ring shows at once.
+        if (st.focused) r.opacity = 1;
     };
     try f.pushStyle(r.style);
     var out: Styled = .{ .f = f, .look = .of(f, r.style) };
@@ -349,8 +354,62 @@ fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{
     return out;
 }
 
+/// `rect` through the transforms closed already around `id`'s region
+/// this frame (its style's own, `Styled.end` popped): where it's drawn
+/// in the space of the transforms still open (`Frame.drawnRect` takes
+/// it through those). No region, or none closed: `rect`.
+pub fn closedThrough(f: *const Ui.Frame, id: Id, rect: Rect) Rect {
+    const in = f.input orelse return rect;
+    var k = in.next.items.len;
+    while (k > 0) {
+        k -= 1;
+        const r = in.next.items[k];
+        if (r.id != id) continue;
+        const t = (r.inverse orelse return rect).inverse() orelse return rect;
+        return transform.rectThrough(t, rect);
+    }
+    return rect;
+}
+
 /// Where a `Look`'s opacity group starts (`Look.fade`).
 pub const FadeGroup = struct { at: usize, opacity: u8, layers: usize, transforms: usize };
+
+/// The opacity group `fade` began, still open in this list, grown to
+/// hold all drawn in it (a child's shadow past the box): opacity
+/// composites, it doesn't clip.
+fn holdAll(f: *Ui.Frame, fade: ?FadeGroup) void {
+    const fd = fade orelse return;
+    if (fd.layers != f.open_layers.items.len) return;
+    const cmds = f.list.commands.items;
+    // The innermost group open: a backdrop put before it moved it.
+    var depth: usize = 0;
+    var k = cmds.len;
+    while (k > 0) {
+        k -= 1;
+        switch (cmds[k]) {
+            .pop_group, .pop_clip => depth += 1,
+            .push_clip => if (depth == 0) return else {
+                depth -= 1;
+            },
+            .push_group => |g| if (depth == 0) {
+                if (g.opacity != fd.opacity or g.transform != null) return;
+                const fonts = if (f.glyphs) |gl| gl.fonts.items else &.{};
+                const all = transform.groupBounds(.{}, cmds[k + 1 ..], fonts);
+                if (all.w > 0 and all.h > 0) cmds[k].push_group.bounds = join(g.bounds, all);
+                return;
+            } else {
+                depth -= 1;
+            },
+            else => {},
+        }
+    }
+}
+
+fn join(a: Rect, b: Rect) Rect {
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    return .{ .x = x0, .y = y0, .w = @max(a.x + a.w, b.x + b.w) - x0, .h = @max(a.y + a.h, b.y + b.h) - y0 };
+}
 
 /// The transform just pushed takes `id`'s regions registered before it
 /// too (the widget's own `interact`, before its style; its node comes
@@ -995,6 +1054,17 @@ pub fn visible(f: *const Ui.Frame, rect: Rect) ?Rect {
             x1 = b.x + b.w;
             y1 = b.y + b.h;
         };
+    }
+    // The window (or popup) is in the window's pixels; inside a
+    // transform, rects and clips are where they're laid out: the window
+    // taken back there (a picture laid out off it, moved into it).
+    if (f.openTransform()) |t| {
+        const inv = t.inverse() orelse return null;
+        const back = transform.rectThrough(inv, .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 });
+        x0 = back.x;
+        y0 = back.y;
+        x1 = back.x + back.w;
+        y1 = back.y + back.h;
     }
     if (f.clips.items.len > from) {
         const c = f.clips.items[f.clips.items.len - 1];
@@ -3375,4 +3445,42 @@ test "review of #953: a combobox's box shows its style's focused variant once cl
     _ = try build(&t, ringed, &text);
     _ = try build(&t, ringed, &text);
     try tst.expectEqual(T.chosen, (try build(&t, ringed, &text)).?);
+}
+
+test "review of #955: keyboard focus shows a box faded by a transition whole at once, its ring too" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .background = .{ .solid = T.a }, .states = .{ .hover = .{ .opacity = 0 } }, .transition = T.lin };
+    _ = try T.at(&t, 0, s);
+    T.T.move(&t.ui, 30, 30);
+    _ = try T.at(&t, 1000, s);
+    _ = try T.at(&t, 1300, s); // settled, hovered, transparent
+    T.T.t_ui.key(&t.ui, .tab);
+    t.ui.clock_ms = 1300;
+    var f = try t.frame(200, 100, 1);
+    _ = try T.T.ok(&f, s);
+    for (f.list.commands.items) |cmd| if (cmd == .push_group) try tst.expectEqual(255, cmd.push_group.opacity);
+    try f.end();
+}
+
+test "review of #953: a state's opacity group holds what's drawn inside, a child's shadow past the box too" {
+    const T = t953;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .states = .{ .hover = .{ .opacity = 0.5 } } };
+    var f = try t.frame(300, 200, 1);
+    const box: Rect = .{ .x = 50, .y = 50, .w = 100, .h = 60 };
+    const sty = try beginStyled(&f, .of(.none, @src(), 0), box, s, .{ .hover = true }, .{});
+    try f.draw(.{ .shadow = .{ .bounds = .{ .x = 98, .y = 58, .w = 84, .h = 44 }, .color = .hex(0x000000), .blur = 0, .spread = 0, .radius = .all(0) } });
+    sty.end();
+    var group: ?DrawGroup = null;
+    for (f.list.commands.items) |c| if (c == .push_group) {
+        group = c.push_group;
+    };
+    try tst.expect(group.?.bounds.x + group.?.bounds.w >= 182);
+    try tst.expect(group.?.bounds.x <= 50 - shadowReach(&f, &.{}));
+    try f.end();
 }
