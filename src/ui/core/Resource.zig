@@ -64,6 +64,7 @@ pub fn Resource(comptime T: type) type {
         /// what it allocates comes from `gpa` and goes with `T.deinit`.
         pub const Parse = *const fn (gpa: std.mem.Allocator, body: []const u8) anyerror!T;
 
+        /// How a resource fetches and how long its values stay fresh.
         pub const Options = struct {
             /// How long a value is fresh: read later, it shows as `stale`
             /// while it is fetched again.
@@ -77,12 +78,15 @@ pub fn Resource(comptime T: type) type {
             headers: []const Net.Header = &.{},
         };
 
+        /// Where a key's value is.
         pub const Status = union(enum) {
             /// Nothing yet: the first fetch is on its way.
             loading,
+            /// The value, fresh.
             loaded: *const T,
             /// The value, older than `fresh_ms` or being fetched again.
             stale: *const T,
+            /// No value came: why.
             failed: Failure,
         };
 

@@ -67,10 +67,13 @@ pub fn Watch(comptime Spec: type) type {
         /// What it shows: `Spec`'s.
         pub const show = Spec.show;
 
+        /// Watches the file at `path` (copied); nothing is read until `check`.
         pub fn init(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!Self {
             return .{ .gpa = gpa, .path = try gpa.dupeSentinel(u8, path, 0) };
         }
 
+        /// Frees what it read and the path: data borrowed from `current`
+        /// is no longer valid.
         pub fn deinit(l: *Self) void {
             if (l.loaded) |*x| x.deinit();
             if (l.old) |*x| x.deinit();

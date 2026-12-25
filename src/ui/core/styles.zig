@@ -62,6 +62,10 @@ pub const max_scale = 16;
 /// The most a backdrop is blurred, in logical pixels.
 pub const max_backdrop_blur = 32;
 
+/// Why `Styles.load` refused a file: past `max_bytes` (or a style's
+/// stops or shadows past theirs), braces past
+/// `max_depth`, more than `max_styles`, a token ZON lacks, a value out of
+/// bounds, the ZON parser's errors (`Problem` says where), out of memory.
 pub const LoadError = error{ TooLarge, TooDeep, TooMany, Malformed, InvalidStyle, ParseZon, OutOfMemory };
 
 /// What was wrong with a file `load` refused, and where: as a screen
@@ -78,6 +82,7 @@ pub const Styles = struct {
     names: []const []const u8 = &.{},
     styles: []const Style = &.{},
 
+    /// Frees the set: its theme, names and styles go with it.
     pub fn deinit(s: *Styles) void {
         s.arena.deinit();
         s.* = undefined;

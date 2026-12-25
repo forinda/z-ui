@@ -211,6 +211,11 @@ test "#996 review: an MMR pattern dictionary whose data ends before its rows is 
     try t.page(8, 8, 0);
     try t.patternDictionary(.{ .w = 4, .h = 3, .patterns = &pats, .mmr = true, .rows_coded = 1 });
     try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", t.out.items, 8, 8));
+    // #997 review: no rows coded, the EOFB alone.
+    var z: test_jbig2.Stream = .{ .gpa = a };
+    try z.page(8, 8, 0);
+    try z.patternDictionary(.{ .w = 4, .h = 3, .patterns = &pats, .mmr = true, .rows_coded = 0 });
+    try testing.expectError(error.Malformed, test_jbig2.decodeAll(a, "", z.out.items, 8, 8));
     // A halftone's MMR plane with no data: every cell gray 0.
     var u: test_jbig2.Stream = .{ .gpa = a };
     try u.page(8, 3, 0);

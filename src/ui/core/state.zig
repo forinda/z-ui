@@ -12,7 +12,8 @@
 //!
 //! The model is the one signals libraries share (Solid's signals and
 //! memos, Preact's signals): versions, not callbacks; nothing runs on
-//! `set` but a counter and a wake.
+//! `set` but a counter and a wake. After Preact's signals:
+//! https://preactjs.com/guide/v10/signals/
 // ponytail: `T` is copied under a spin lock (plain data, no allocation);
 // a value with owned memory is the app's to keep alive. A `Derived`
 // remembers at most `max_inputs` inputs (past them it computes on every
@@ -97,6 +98,7 @@ pub const Reads = struct {
         r.list.shrinkRetainingCapacity(kept);
     }
 
+    /// Frees the list; the reads are empty after.
     pub fn deinit(r: *Reads) void {
         r.list.deinit(r.gpa);
         r.* = .{ .gpa = r.gpa };
@@ -167,6 +169,9 @@ pub fn State(comptime T: type) type {
         version: Version = .{},
         lock: std.atomic.Value(bool) = .init(false),
 
+        /// A value at version 1. `ui` is the `Ui` whose loop `set` wakes;
+        /// null: none is woken nor told (`set` only bumps the version, which
+        /// `Derived`s and `peek` see), and `deinit` drops no reads.
         pub fn init(ui: ?*Ui, value: T) Self {
             return .{ .ui = ui, .value = value };
         }

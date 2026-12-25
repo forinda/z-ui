@@ -33,13 +33,17 @@ pub fn Live(comptime App: type) type {
 /// What `Live(App)` watches: screens of `App`.
 fn Screens(comptime App: type) type {
     return struct {
+        /// A screen file of `App`, loaded.
         pub const Loaded = file.Loaded(App);
+        /// The largest file read.
         pub const max_bytes = file.max_bytes;
 
+        /// Loads a screen from the file's bytes (`builder.load`).
         pub fn load(gpa: std.mem.Allocator, bytes: []const u8, problem: *file.Problem) file.LoadError!Loaded {
             return file.load(App, gpa, bytes, problem);
         }
 
+        /// Why a file didn't load, in words.
         pub const reason = reasonOf;
 
         /// Shows the screen (`builder.show`) for `app` in the frame's

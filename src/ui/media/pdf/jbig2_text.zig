@@ -1132,7 +1132,8 @@ test "#996 review: a Huffman dictionary's MMR collective bitmap ending before it
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]?usize{ null, 1 }) |rows| {
+    // #997 review: 0 rows, the EOFB alone.
+    for ([_]?usize{ null, 1, 0 }) |rows| {
         var s: test_jbig2.Stream = .{ .gpa = a };
         try s.page(8, 8, 0);
         try s.dictionary(.{ .classes = &.{.{ .height = 2, .symbols = &.{ .{ .rows = &.{ "#.", ".#" } }, .{ .rows = &.{ "##.", "..#" } } } }}, .huff = true, .mmr = true, .mmr_rows = rows }, &.{});

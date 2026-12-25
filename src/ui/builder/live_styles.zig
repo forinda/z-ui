@@ -31,9 +31,12 @@ const Watch = @import("watch.zig").Watch;
 pub const LiveStyles = Watch(Sets);
 
 const Sets = struct {
+    /// A styles file, loaded.
     pub const Loaded = styles.Styles;
+    /// The largest file read.
     pub const max_bytes = styles.max_bytes;
 
+    /// Loads the set from the file's bytes (`Styles.load`).
     pub fn load(gpa: std.mem.Allocator, bytes: []const u8, problem: *styles.Problem) styles.LoadError!Loaded {
         return styles.Styles.load(gpa, bytes, problem);
     }

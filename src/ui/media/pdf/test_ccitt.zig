@@ -65,11 +65,12 @@ fn find(codes: []const ccitt.Code, length: u32) []const u8 {
 
 const eol_code = "000000000001";
 
-/// Codes `rows` (each as wide as the first). Caller frees the result.
+/// Codes `rows` (each as wide as the first; none: the end marks alone,
+/// with `end`). Caller frees the result.
 pub fn encode(gpa: std.mem.Allocator, rows: []const []const u8, opts: Options) ![]u8 {
     var w: Writer = .{ .gpa = gpa };
     errdefer w.out.deinit(gpa);
-    const columns: u32 = @intCast(rows[0].len);
+    const columns: u32 = if (rows.len == 0) 0 else @intCast(rows[0].len);
     var ref: std.ArrayList(u32) = .empty;
     defer ref.deinit(gpa);
     var cur: std.ArrayList(u32) = .empty;

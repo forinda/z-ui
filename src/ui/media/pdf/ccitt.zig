@@ -448,6 +448,13 @@ test "every layout round-trips: Group 4, Group 3 one- and two-dimensional, EOLs,
     }
 }
 
+test "#997 review: the test encoder codes no rows as Group 4's EOFB alone" {
+    const data = try test_ccitt.encode(std.testing.allocator, &.{}, .{ .k = -1 });
+    defer std.testing.allocator.free(data);
+    // Two EOLs, 24 bits: 000000000001 000000000001.
+    try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x10, 0x01 }, data);
+}
+
 test "byte-aligned lines: a line's padding and the next code's leading zeros aren't an EOL" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

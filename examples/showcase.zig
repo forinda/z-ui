@@ -19,6 +19,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zui = @import("zui");
 
+/// Info logs shown: the styles file's problems among them.
 pub const std_options: std.Options = .{ .log_level = .info };
 
 /// The styles file, built in: what a release build shows.
@@ -26,16 +27,21 @@ pub const styles_file = @embedFile("showcase_styles.zon");
 /// Where a Debug run reads it again as it changes.
 const styles_path = "examples/showcase_styles.zon";
 
+/// The showcase's state: what its screen binds and counts.
 pub const App = struct {
     /// The segmented control's choice: Day, Week, Month.
     range: usize = 1,
+    /// Times Open was pressed.
     opened: u32 = 0,
+    /// Times Explore was pressed.
     explored: u32 = 0,
     /// The styles file followed live, when it is.
     look: ?*zui.LiveStyles = null,
 
+    /// The screen's messages: its two buttons.
     pub const Msg = enum { opened, explored };
 
+    /// Counts a press.
     pub fn update(app: *App, msg: Msg) void {
         switch (msg) {
             .opened => app.opened += 1,
@@ -43,6 +49,7 @@ pub const App = struct {
         }
     }
 
+    /// The screen (`showcase.zon`), then the live styles file's bar.
     pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         f.title = "showcase";
         try zui.builder.show(f, app, @import("showcase.zon"), .{});
@@ -50,6 +57,7 @@ pub const App = struct {
     }
 };
 
+/// Opens the window and runs the showcase.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var ui = zui.Ui.init(gpa);

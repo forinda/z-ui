@@ -48,6 +48,8 @@ pub const Style = @import("core/theme.zig").Style;
 /// A theme and named styles read from a ZON file (#957): `Styles.load`,
 /// `get`, `write`; `styles` also has `loadTheme` and `FileOf`.
 pub const Styles = @import("core/styles.zig").Styles;
+/// The styles file's format (#957): `load`, `loadTheme`, `FileOf`,
+/// `audit`, its bounds.
 pub const styles = @import("core/styles.zig");
 /// A styles file read again as it changes, its last good set kept and
 /// what's wrong shown in an error bar (#957).
@@ -107,12 +109,18 @@ pub const Sources = @import("core/Sources.zig");
 /// only the windows that read it (`State`), and one computed from others
 /// (`Derived`); `core/state.zig`.
 pub const state = @import("core/state.zig");
+/// A value set from any thread; frames reading it are built again when
+/// it changes (`state.State`).
 pub const State = state.State;
+/// A value computed from others, again only when one moved
+/// (`state.Derived`).
 pub const Derived = state.Derived;
 /// Data loaded from a server by key, as frames read it (#835): loading,
 /// loaded, stale, failed, retried, mutations rolled back when refused
 /// (`core/Resource.zig`).
 pub const Resource = @import("core/Resource.zig").Resource;
+/// Why a `Resource` key has no value: the fetch didn't start, the
+/// network failed, the status wasn't 2xx, or the body didn't parse.
 pub const ResourceFailure = @import("core/Resource.zig").Failure;
 /// Values that move over time (`Ui.Frame.animate`): curves (`Curve`,
 /// `Bezier`) and their state.

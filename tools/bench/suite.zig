@@ -499,6 +499,7 @@ const Picture = struct {
 const Frosted = struct {
     img: zui.media.png.Image,
     const steps = [_]zui.DrawList.FilterStep{ .{ .op = .{ .blur = .{ .x = 16, .y = 16 } } }, .{ .op = .{ .saturate = 1.6 } } };
+    /// The photo, then the frosted panel over it.
     pub fn build(app: *Frosted, f: *zui.Ui.Frame) !void {
         try f.draw(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .pixel_width = app.img.width, .pixel_height = app.img.height, .pixels = app.img.pixels } });
         const box: zui.DrawList.Rect = .{ .x = f.width * 0.25, .y = f.height * 0.25, .w = f.width * 0.5, .h = f.height * 0.5 };
