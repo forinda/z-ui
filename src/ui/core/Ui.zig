@@ -12781,9 +12781,10 @@ test "#920 review: an image under a modal's trap doesn't take the focus; one abo
 }
 
 /// Test-only (#943 review): a debug server with no socket, its notes kept
-/// in `buf`.
-fn testDebugServer(buf: []u8) DebugServer {
-    return .{ .gpa = testing.allocator, .listener = -1, .path = testing.allocator.dupeSentinel(u8, "", 0) catch unreachable, .epoll = -1, .event_ring = .init(buf) };
+/// in `buf`. Linux only (the server's sockets): skipped elsewhere.
+fn testDebugServer(buf: []u8) !DebugServer {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    return .{ .gpa = testing.allocator, .listener = -1, .path = try testing.allocator.dupeSentinel(u8, "", 0), .epoll = -1, .event_ring = .init(buf) };
 }
 
 /// Test-only: the texts of `s`'s notes of kind `scope`, in order, holding
@@ -12814,7 +12815,7 @@ const LateNode = struct {
 test "#943 review: a focus noted before its widget had a node is noted again once it has one" {
     const Headless = @import("../platform/headless/Window.zig");
     var buf: [16 << 10]u8 = undefined;
-    var server = testDebugServer(&buf);
+    var server = try testDebugServer(&buf);
     defer server.deinit();
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
@@ -12842,7 +12843,7 @@ test "#943 review: a focus noted before its widget had a node is noted again onc
 test "#943 review: the keyboard moving between windows is noted: the one losing it first" {
     const Headless = @import("../platform/headless/Window.zig");
     var buf: [16 << 10]u8 = undefined;
-    var server = testDebugServer(&buf);
+    var server = try testDebugServer(&buf);
     defer server.deinit();
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
@@ -12879,7 +12880,7 @@ const SecretField = struct {
 test "#943 review: keys and presses to a password field are never noted, even the frame it is disabled" {
     const Headless = @import("../platform/headless/Window.zig");
     var buf: [16 << 10]u8 = undefined;
-    var server = testDebugServer(&buf);
+    var server = try testDebugServer(&buf);
     defer server.deinit();
     var w: Headless = try .open(testing.allocator, 80, 30, 1);
     defer w.close();
@@ -12914,7 +12915,7 @@ const FailingBuild = struct {
 test "#943 review: a frame whose build fails still lets go of the notes it held" {
     const Headless = @import("../platform/headless/Window.zig");
     var buf: [16 << 10]u8 = undefined;
-    var server = testDebugServer(&buf);
+    var server = try testDebugServer(&buf);
     defer server.deinit();
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();

@@ -7310,6 +7310,9 @@ test "#924: an output gone before its events, one below v3 gone (destroyed, not 
     try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
     try f.server.request(w.registry, 1, .{@as(u32, 30)});
     _ = try outputsNow(&w, arena);
+    // The bind and get_xdg_output went out after that roundtrip's sync,
+    // answered before the compositor read them: one more, so it has.
+    try settle(&w);
     try testing.expectEqual(2, f.xdg_outputs_len);
     const gone_out = f.xdg_outputs[1][1];
     const gone_xdg = f.xdg_outputs[1][0];
@@ -7323,6 +7326,7 @@ test "#924: an output gone before its events, one below v3 gone (destroyed, not 
     // release below v3).
     try f.server.request(w.registry, 0, .{ @as(u32, 31), "wl_output", @as(u32, 2) });
     _ = try outputsNow(&w, arena);
+    try settle(&w); // its get_xdg_output read (as above)
     const v2_out = f.xdg_outputs[2][1];
     const v2_xdg = f.xdg_outputs[2][0];
     try testing.expectEqual(2, (try outputsNow(&w, arena)).len);

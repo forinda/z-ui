@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) void {
     var found: [discover.max_found]discover.Found = undefined;
     const apps: cli.Apps = if (discover.runtimeDir(init.environ_map)) |runtime| blk: {
         const got = discover.listing(runtime, &found);
-        break :blk .{ .found = found[0..got.len], .total = got.total };
+        break :blk .{ .found = found[0..got.len], .total = got.total, .cut = got.cut };
     } else .{ .no_runtime = true };
 
     var out_buf: [16 << 10]u8 = undefined;

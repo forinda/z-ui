@@ -569,6 +569,42 @@ test "#945 devices: every app's about within 500 ms, one not answering still lis
     try testing.expectEqualStrings("", none.stdout());
 }
 
+test "#945 review: devices --json: one array, each app's about or null" {
+    const two = [_]discover.Found{ app("/r/zui/a.A-1.sock", "a.A", 1), app("/r/zui/b.B-2.sock", "b.B", 2) };
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+        .{ .method = "about", .path = "/r/zui/a.A-1.sock", .reply = .{ .err = error.TimedOut } },
+        .{ .method = "about", .path = "/r/zui/b.B-2.sock", .reply = .{ .result = "{\"title\":\"Bee\"}" } },
+    } };
+    defer fake.deinit();
+    var r = runIn(&fake, &two, &.{ "--json", "devices" });
+    defer r.deinit();
+    try testing.expectEqual(@as(u8, 0), r.code);
+    try testing.expectEqualStrings("[{\"app_id\":\"a.A\",\"pid\":1,\"path\":\"/r/zui/a.A-1.sock\",\"about\":null},{\"app_id\":\"b.B\",\"pid\":2,\"path\":\"/r/zui/b.B-2.sock\",\"about\":{\"title\":\"Bee\"}}]\n", r.stdout());
+    var none = runIn(&fake, &.{}, &.{ "--json", "devices" });
+    defer none.deinit();
+    try testing.expectEqualStrings("[]\n", none.stdout());
+}
+
+/// A buffered writer whose flush fails (a full disk).
+fn fullDisk(buf: []u8) std.Io.Writer {
+    return .{ .buffer = buf, .vtable = &.{ .drain = std.Io.Writer.failingDrain } };
+}
+
+test "#945 review: output that can't be flushed exits 1, help too" {
+    var fake: Fake = .{ .gpa = testing.allocator };
+    defer fake.deinit();
+    var out_buf: [16 << 10]u8 = undefined;
+    var err_buf: [4 << 10]u8 = undefined;
+    var out = fullDisk(&out_buf);
+    var err = fullDisk(&err_buf);
+    try testing.expectEqual(@as(u8, 1), cli.run(testing.allocator, &.{"--help"}, .{}, &fake, &out, &err));
+    var good: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer good.deinit();
+    var err2 = fullDisk(&err_buf);
+    // Usage (2) written to a stderr that fails stays 2.
+    try testing.expectEqual(@as(u8, 2), cli.run(testing.allocator, &.{"nonsense"}, .{}, &fake, &good.writer, &err2));
+}
+
 test "#945 out of memory anywhere exits 1, nothing leaked" {
     var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{.{ .method = "tree", .reply = .{ .result = tree_reply } }} };
     defer fake.deinit();
@@ -595,6 +631,8 @@ const Peer = struct {
     /// What it answers each connection's request with, then closes;
     /// null: reads it and never answers.
     answer: ?[]const u8,
+    /// After answering, read until the client hangs up instead of closing.
+    hold: bool = false,
     got: [256]u8 = undefined,
     got_len: usize = 0,
 
@@ -618,6 +656,10 @@ const Peer = struct {
         _ = linux.write(c, a.ptr, half);
         _ = linux.nanosleep(&.{ .sec = 0, .nsec = 20 * std.time.ns_per_ms }, null);
         _ = linux.write(c, a[half..].ptr, a.len - half);
+        if (p.hold) {
+            var b: [16]u8 = undefined;
+            _ = linux.read(c, &b, b.len);
+        }
     }
 };
 
@@ -680,6 +722,24 @@ test "#945 cli.Real: a follow's reply and notifications a line each, then the ap
         defer arena.deinit();
         const got = real.call(arena.allocator(), path2, "about", "{}", 50);
         _ = linux.shutdown(fd2, linux.SHUT.RDWR);
+        t.join();
+        try testing.expectError(error.TimedOut, got);
+    }
+
+    // #945 review: empty lines and a line that isn't the reply keep the
+    // reply's deadline.
+    var buf3: [discover.max_path]u8 = undefined;
+    const path3 = try rt.sub(&buf3, "blank.sock");
+    const fd3 = try listenAt(path3);
+    defer _ = linux.close(fd3);
+    var blank: Peer = .{ .fd = fd3, .answer = "\n{\"method\":\"log\"}\nnot json\n", .hold = true };
+    {
+        const t = try std.Thread.spawn(.{}, Peer.serve, .{&blank});
+        var quick: cli.Real = .{ .io = testing.io, .gpa = testing.allocator, .reply_ms = 200 };
+        var got_lines: Lines = .{ .gpa = testing.allocator };
+        defer got_lines.deinit();
+        const got = quick.follow(path3, "logs", "{\"follow\":true}", &got_lines);
+        _ = linux.shutdown(fd3, linux.SHUT.RDWR);
         t.join();
         try testing.expectError(error.TimedOut, got);
     }

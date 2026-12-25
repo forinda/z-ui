@@ -178,8 +178,9 @@ fn ours(st: linux.Statx, kind: u32) bool {
 
 /// `list`'s answer: how many went into `out`, and how many running apps
 /// the listing saw (more than `len` when `out` had no room for them all;
-/// at least that many past `max_scan` entries).
-pub const Listing = struct { len: usize = 0, total: usize = 0 };
+/// at least that many past `max_scan` entries; `cut` then: others may
+/// be running).
+pub const Listing = struct { len: usize = 0, total: usize = 0, cut: bool = false };
 
 /// The running apps' sockets in `<runtime>/zui`: how many went into
 /// `out` (`listing(...).len`).
@@ -214,6 +215,7 @@ pub fn listing(runtime: []const u8, out: []Found) Listing {
     var n: usize = 0;
     var total: usize = 0;
     var scanned: usize = 0;
+    var cut = false;
     var ents: [4096]u8 align(@alignOf(linux.dirent64)) = undefined;
     scan: while (true) {
         const got = linux.getdents64(fd, &ents, ents.len);
@@ -226,7 +228,10 @@ pub fn listing(runtime: []const u8, out: []Found) Listing {
             const raw = ents[at + @offsetOf(linux.dirent64, "name") .. at + reclen];
             at += reclen;
             scanned += 1;
-            if (scanned > max_scan) break :scan;
+            if (scanned > max_scan) {
+                cut = true;
+                break :scan;
+            }
             const name = raw[0 .. std.mem.indexOfScalar(u8, raw, 0) orelse continue];
             const parsed = parseName(name) orelse continue;
             var name_buf: [256]u8 = undefined;
@@ -259,7 +264,7 @@ pub fn listing(runtime: []const u8, out: []Found) Listing {
         }
     }
     std.mem.sort(Found, out[0..n], {}, Found.lessThan);
-    return .{ .len = n, .total = total };
+    return .{ .len = n, .total = total, .cut = cut };
 }
 
 /// No one listens at `path`: a nonblocking connect refused (a live
@@ -301,6 +306,8 @@ pub const Pick = union(enum) {
 pub fn pick(runtime: ?[]const u8, out: []Found) Pick {
     const dir = runtime orelse return .no_runtime;
     const got = listing(dir, out);
+    // The scan cut short: one or none seen isn't all there are.
+    if (got.cut and got.total <= 1) return .{ .several = got };
     return switch (got.total) {
         0 => .none,
         1 => if (got.len == 1) .{ .one = &out[0] } else .{ .several = got },
@@ -635,4 +642,29 @@ test "review of #944: pick: no runtime directory, none, the one, several (all to
     try testing.expectEqual(2, several.several.total);
     try testing.expectEqual(1, several.several.len);
     try testing.expectEqual(3, several.status());
+}
+
+test "#944 review: pick: a scan cut at max_scan with one app seen is several, not the one" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var rt: TestRuntime = .{};
+    try rt.init();
+    defer rt.deinit();
+    try ensureDir(rt.path);
+    var b: [max_path]u8 = undefined;
+    const fa = try bindAt(try socketPath(&b, rt.path, "org.a", linux.getpid()), true);
+    defer _ = linux.close(fa);
+    var db: [max_path]u8 = undefined;
+    const dir = try rt.sub(&db, "zui");
+    for (0..max_scan + 8) |i| {
+        var nb: [max_path]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&nb, "{s}/f{d}", .{ dir, i }, 0);
+        const rc = linux.openat(linux.AT.FDCWD, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, 0o600);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+        _ = linux.close(@intCast(rc));
+    }
+    var out: [max_found]Found = undefined;
+    const got = pick(rt.path, &out);
+    try testing.expectEqual(.several, std.meta.activeTag(got));
+    try testing.expect(got.several.cut);
+    try testing.expectEqual(3, got.status());
 }

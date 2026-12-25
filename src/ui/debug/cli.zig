@@ -70,6 +70,8 @@ pub const Apps = struct {
     total: usize = 0,
     /// No `XDG_RUNTIME_DIR` to look in (exit 2, as zui-mcp's).
     no_runtime: bool = false,
+    /// The listing stopped at `discover.max_scan` entries: others may run.
+    cut: bool = false,
 
     fn unlisted(a: Apps) usize {
         return a.total -| a.found.len;
@@ -89,9 +91,10 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, apps: Apps, fwd: an
         },
         error.WriteFailed => 1,
     };
-    out.flush() catch {};
-    err.flush() catch {};
-    return code;
+    // Both flushed; either failing (a full disk) fails the run.
+    const out_ok = if (out.flush()) true else |_| false;
+    const err_ok = if (err.flush()) true else |_| false;
+    return if (out_ok and err_ok) code else @max(code, 1);
 }
 
 const Error = error{ OutOfMemory, WriteFailed };
@@ -256,7 +259,7 @@ fn Cli(comptime Fwd: type) type {
                 count += 1;
             };
             // Unnamed, one listed of several running isn't the one.
-            if (count == 1 and (c.o.app != null or apps.unlisted() == 0)) {
+            if (count == 1 and (c.o.app != null or (apps.unlisted() == 0 and !apps.cut))) {
                 c.path = chosen.?.path();
                 c.name = try std.fmt.allocPrint(c.arena, "{s} (pid {d})", .{ chosen.?.appId(), chosen.?.pid });
                 return true;
@@ -274,6 +277,7 @@ fn Cli(comptime Fwd: type) type {
             try c.err.print("zui: {d} zui apps are running; name one with -a <app id|pid>:\n", .{if (c.o.app == null) @max(apps.total, count) else count});
             for (apps.found) |*a| if (c.names(a, by_pid)) try c.err.print("  {s}\t{d}\n", .{ a.appId(), a.pid });
             if (c.o.app == null and apps.unlisted() > 0) try c.err.print("  ({d} more not listed)\n", .{apps.unlisted()});
+            if (c.o.app == null and apps.cut) try c.err.print("  (and maybe more: past the {d} entries zui looks at)\n", .{discover.max_scan});
             return false;
         }
 
@@ -360,19 +364,47 @@ fn Cli(comptime Fwd: type) type {
 
         fn devices(c: *C, apps: Apps) Error!u8 {
             if (apps.unlisted() > 0) try c.err.print("zui: {d} apps running, the first {d} listed ({d} more)\n", .{ apps.total, apps.found.len, apps.unlisted() });
+            // `--json`: one array, each app with its `about` (null when
+            // it doesn't answer).
+            const Device = struct { app_id: []const u8, pid: i64, path: []const u8, about: ?std.json.Value };
+            var listed: std.ArrayList(Device) = .empty;
             for (apps.found) |*a| {
-                try c.out.print("{s}\t{d}\t", .{ a.appId(), a.pid });
                 const reply = c.fwd.call(c.arena, a.path(), "about", "{}", devices_timeout_ms) catch |e| {
                     if (e == error.OutOfMemory) return error.OutOfMemory;
-                    try c.out.writeAll("(not answering)\n");
+                    if (c.o.json) {
+                        try listed.append(c.arena, .{ .app_id = a.appId(), .pid = a.pid, .path = a.path(), .about = null });
+                    } else try c.out.print("{s}\t{d}\t(not answering)\n", .{ a.appId(), a.pid });
                     continue;
                 };
+                if (c.o.json) {
+                    const about = switch (reply) {
+                        .result => |r| try c.parsed(r),
+                        .failed => null,
+                    };
+                    try listed.append(c.arena, .{ .app_id = a.appId(), .pid = a.pid, .path = a.path(), .about = about });
+                    continue;
+                }
+                try c.out.print("{s}\t{d}\t", .{ a.appId(), a.pid });
                 const title = switch (reply) {
                     .result => |r| if (try c.parsed(r)) |v| field(v, "title", .string) orelse "" else "",
                     .failed => "",
                 };
                 try writeClean(c.out, title);
                 try c.out.writeByte('\n');
+            }
+            if (c.o.json) {
+                try c.out.writeByte('[');
+                for (listed.items, 0..) |d, i| {
+                    if (i > 0) try c.out.writeByte(',');
+                    try c.out.writeAll("{\"app_id\":");
+                    try writeString(c.out, d.app_id);
+                    try c.out.print(",\"pid\":{d},\"path\":", .{d.pid});
+                    try writeString(c.out, d.path);
+                    try c.out.writeAll(",\"about\":");
+                    if (d.about) |v| try writeValue(c.out, v, max_shown_depth) else try c.out.writeAll("null");
+                    try c.out.writeByte('}');
+                }
+                try c.out.writeAll("]\n");
             }
             return 0;
         }
@@ -977,13 +1009,29 @@ pub const Real = struct {
                 const text = std.mem.trimEnd(u8, pending.items[start..end], "\r");
                 start = end + 1;
                 scanned = start;
-                replied = true;
+                // The deadline holds until the reply itself (not a blank
+                // line, a notification or nonsense) has come.
+                if (!replied) replied = try isReply(r.gpa, text);
                 if (text.len > 0) try sink.line(text);
             }
             pending.replaceRangeAssumeCapacity(0, start, &.{});
             scanned = pending.items.len;
             if (pending.items.len > max_line) return error.BadReply;
         }
+    }
+
+    /// Whether `text` is the JSON-RPC reply to the request (id 1).
+    fn isReply(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+        if (text.len == 0) return false;
+        const v = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        defer v.deinit();
+        if (v.value != .object) return false;
+        const id = v.value.object.get("id") orelse return false;
+        if (id != .integer or id.integer != 1) return false;
+        return v.value.object.contains("result") or v.value.object.contains("error");
     }
 
     /// Waits until `fd` is ready for `events`, or the deadline (null:

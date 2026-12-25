@@ -2704,10 +2704,17 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
         for (ui.sent.items) |m| {
             // The debug server hears its tag (#943), never its payload;
             // an action once, as dispatchAt noted it.
-            if (f.debug) |d| if (!m.from_action) d.note(.{ .message = .{ .window = @backingInt(f.window_id), .tag = switch (@typeInfo(App.Msg)) {
-                .@"union", .@"enum" => @tagName(m.msg),
-                else => @typeName(App.Msg),
-            } } });
+            if (f.debug) |d| if (!m.from_action) d.note(.{
+                .message = .{
+                    .window = @backingInt(f.window_id),
+                    .tag = switch (@typeInfo(App.Msg)) {
+                        .@"enum" => @tagName(m.msg),
+                        // An untagged union has no tag to name.
+                        .@"union" => |u| if (u.tag_type != null) @tagName(m.msg) else @typeName(App.Msg),
+                        else => @typeName(App.Msg),
+                    },
+                },
+            });
             // `update(app, f, msg)`: the frame too, for what acts on it
             // (a form's `next` and `submit`, focus, the clipboard).
             const r = if (comptime U.param_types.len == 3) App.update(app, f, m.msg) else App.update(app, m.msg);
@@ -2980,6 +2987,43 @@ test "#943: the debug server hears each message's tag" {
     var heard: usize = 0;
     while (rd.record()) |r| if (std.mem.eql(u8, r.scope, "message")) {
         try testing.expect(std.mem.indexOf(u8, r.text, "\"tag\":\"clicked\"") != null);
+        heard += 1;
+    };
+    try testing.expectEqual(1, heard);
+}
+
+const Untagged = struct {
+    clicks: u32 = 0,
+    pub const Msg = union { clicked: u32 };
+    pub fn update(app: *Untagged, msg: Msg) void {
+        app.clicks += msg.clicked;
+    }
+    fn screen(_: *const Untagged, ui: *Ui(Untagged)) void {
+        _ = ui.root().mount(.{ui.button("Click me").on(.click, Msg{ .clicked = 1 })});
+    }
+};
+
+test "#943 review: an untagged union's message heard by its type's name" {
+    const Server = @import("../debug/Server.zig");
+    var buf: [8 << 10]u8 = undefined;
+    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = undefined, .epoll = -1, .event_ring = .init(&buf) };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.debug = &server;
+    var app: Untagged = .{};
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, Untagged.screen);
+    const c = center((nodeOf(&f, .button, "Click me") orelse return error.NoButton).bounds);
+    t_ui.click(&t.ui, c[0], c[1]);
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Untagged.screen);
+    try testing.expectEqual(1, app.clicks);
+    var out: [8 << 10]u8 = undefined;
+    var rd = server.event_ring.read(.{}, &out);
+    var heard: usize = 0;
+    while (rd.record()) |r| if (std.mem.eql(u8, r.scope, "message")) {
+        try testing.expect(std.mem.indexOf(u8, r.text, "Untagged.Msg") != null);
         heard += 1;
     };
     try testing.expectEqual(1, heard);
@@ -4139,6 +4183,7 @@ test "builder #866: toolbars, menus and buttons are built; actions they fire rea
 }
 
 test "#943 review: an action a builder app hears is noted once, as an action; its other messages as messages" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const Server = @import("../debug/Server.zig");
     var buf: [16 << 10]u8 = undefined;
     var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = try testing.allocator.dupeSentinel(u8, "", 0), .epoll = -1, .event_ring = .init(&buf) };

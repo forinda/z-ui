@@ -26,6 +26,7 @@ pub fn main(init: std.process.Init) !void {
                 std.log.err("{d} zui apps are running; name one's socket: zui-mcp <debug socket>", .{got.total});
                 for (found[0..got.len]) |*f| std.log.err("  {s} (pid {d}): {s}", .{ f.appId(), f.pid, f.path() });
                 if (got.total > got.len) std.log.err("  and {d} more", .{got.total - got.len});
+                if (got.cut) std.log.err("  (and maybe more: past the {d} entries zui looks at)", .{discover.max_scan});
             },
         }
         std.process.exit(picked.status());

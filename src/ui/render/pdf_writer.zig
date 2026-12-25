@@ -1766,7 +1766,12 @@ test "out of memory anywhere leaks nothing" {
         .{ .rect = .{ .bounds = .{ .x = 2, .y = 2, .w = 4, .h = 4 }, .color = .hex(0) } },
         .pop_group,
     };
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    // Every resize refused: whether the test allocator grows a block in
+    // place hangs on what ran before (16 KiB pages on macOS), and a
+    // resize refused falls back to an allocation, so the count would
+    // change from run to run (NondeterministicMemoryUsage).
+    var no_resize: std.testing.FailingAllocator = .init(testing.allocator, .{ .resize_fail_index = 0 });
+    try testing.checkAllAllocationFailures(no_resize.allocator(), struct {
         fn run(gpa: std.mem.Allocator, c: []const Command, g: *GlyphCache) !void {
             var out: std.Io.Writer.Allocating = .init(gpa);
             defer out.deinit();

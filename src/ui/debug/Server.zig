@@ -750,12 +750,16 @@ fn actsFor(s: *const Server, window: u32) []const Act {
 fn hashActions(actions: []const action.Action) u64 {
     var h: std.hash.Wyhash = .init(0);
     for (actions) |a| {
+        // Each text after its length: no two lists hash the same input.
+        h.update(std.mem.asBytes(&a.name.len));
         h.update(a.name);
-        h.update(&.{0});
+        h.update(std.mem.asBytes(&a.label.len));
         h.update(a.label);
         var buf: [64]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         if (a.shortcut) |sc| sc.format(&w) catch {};
+        h.update(&.{@intFromBool(a.shortcut != null)});
+        h.update(std.mem.asBytes(&w.buffered().len));
         h.update(w.buffered());
         h.update(&.{ 1, @intFromBool(a.enabled), if (a.checked) |c| @as(u8, @intFromBool(c)) else 2 });
     }
@@ -1726,4 +1730,10 @@ fn check(rc: usize) ListenError!usize {
         .NAMETOOLONG => error.NameTooLong,
         else => error.Unexpected,
     };
+}
+
+test "#946 review: the action hash tells a label from the shortcut after it" {
+    const joined = [_]action.Action{.{ .name = "save", .label = "SaveCtrl+S" }};
+    const apart = [_]action.Action{.{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) }};
+    try std.testing.expect(hashActions(&joined) != hashActions(&apart));
 }
