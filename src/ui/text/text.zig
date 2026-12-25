@@ -86,6 +86,8 @@ pub const script = @import("script.zig");
 /// Cursive joining (Arabic, Syriac, ...): each letter's form by its
 /// neighbours, for the shaper.
 pub const joining = @import("joining.zig");
+/// #796: vertical orientation of characters (UAX #50).
+pub const orientation = @import("orientation.zig");
 /// Indic scripts' shaping categories and syllables (Devanagari to
 /// Malayalam), for the Indic shaper (#404).
 pub const indic = @import("indic.zig");

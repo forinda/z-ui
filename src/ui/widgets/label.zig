@@ -25,6 +25,7 @@ const DrawList = @import("../render/DrawList.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const text_run = @import("../text/run.zig");
+const common = @import("common.zig");
 const wrap = @import("../text/wrap.zig");
 const linebreak = @import("../text/linebreak.zig");
 const grapheme = @import("../text/grapheme.zig");
@@ -55,6 +56,13 @@ pub const Options = struct {
     /// overlapping): a fuzzy match's letters. One line only: ignored
     /// when wrapping.
     highlight: []const text_run.Colored = &.{},
+    /// #796: top to bottom (`text.run.shapeVertical`): each paragraph a
+    /// column, the first at the right (CSS's `vertical-rl`), upright CJK
+    /// and sideways Latin; `align` along the columns. Not wrapped, nor
+    /// cut with an ellipsis: what doesn't fit is clipped.
+    // ponytail: no wrapping into more columns, no highlight; shaped each
+    // frame (not in the run cache).
+    vertical: bool = false,
 };
 
 const ellipsis = "\u{2026}";
@@ -74,6 +82,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     const size = (opts.size orelse style.size) * f.scale;
     const color = opts.color orelse style.color;
     const sh = try shaping(f, opts.weight orelse style.weight);
+    if (opts.vertical) return drawVertical(f, rect, text, size, color, sh, opts.@"align");
     const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
     // A style's line height for wrapped text (#959); one line keeps the
     // font's, as a button's or a menu's label sits in its control.
@@ -123,6 +132,43 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     if (clip) try f.draw(.pop_clip);
 }
 
+/// #796: `draw`'s vertical text: a column a paragraph from the right.
+fn drawVertical(f: *Ui.Frame, rect: Rect, text: []const u8, size: f32, color: Color, sh: Shaping, @"align": Align) error{OutOfMemory}!void {
+    const col = try columns(f, sh, text, size);
+    const total = col.width * @as(f32, @floatFromInt(col.runs.len));
+    const clip = total > rect.w or col.longest > rect.h;
+    if (clip) try f.draw(.{ .push_clip = rect });
+    // The start is the right; centred across when they fit.
+    var mid = if (total > rect.w) rect.x + rect.w - col.width / 2 else rect.x + (rect.w + total) / 2 - col.width / 2;
+    for (col.runs) |r| {
+        const top = switch (@"align") {
+            .start => rect.y,
+            .center => rect.y + (rect.h - r.width) / 2,
+            .end => rect.y + rect.h - r.width,
+        };
+        try text_run.drawVertical(&f.list, f.arena, r, @round(mid), @round(top), color);
+        mid -= col.width;
+    }
+    if (clip) try f.draw(.pop_clip);
+}
+
+/// A vertical label's columns: a paragraph each, shaped in the frame's
+/// arena, as wide as a line is high (whole pixels).
+const Columns = struct { runs: []const *const text_run.Run, width: f32, longest: f32 };
+
+fn columns(f: *Ui.Frame, sh: Shaping, text: []const u8, size: f32) error{OutOfMemory}!Columns {
+    var runs: std.ArrayList(*const text_run.Run) = .empty;
+    var longest: f32 = 0;
+    var paras = std.mem.splitScalar(u8, text, '\n');
+    while (paras.next()) |p| {
+        const r = try f.arena.create(text_run.Run);
+        r.* = try text_run.shapeVertical(f.arena, sh.faces, p, size);
+        longest = @max(longest, r.width);
+        try runs.append(f.arena, r);
+    }
+    return .{ .runs = runs.items, .width = @ceil(measure.lineMetricsFor(sh.metrics, text, size).height), .longest = longest };
+}
+
 /// A label's size for layout: its widths (whole pixels, rounded up), and
 /// its height at a width (`layout.Content`). Valid for the frame.
 pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
@@ -131,6 +177,11 @@ pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}
     c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .line_height = if (opts.wrap) style.line_height else null, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
     if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
     c.sh = try shaping(f, opts.weight orelse style.weight);
+    if (opts.vertical) {
+        const col = try columns(f, c.sh, text, c.size);
+        const w = col.width * @as(f32, @floatFromInt(col.runs.len));
+        return common.fixedContent(f, w, @ceil(col.longest));
+    }
     const lines = try splitLines(f, c.sh, text, c.size, std.math.inf(f32));
     var widest: f32 = 0;
     for (lines) |l| widest = @max(widest, l.width);
@@ -613,4 +664,91 @@ test "cut to as many bytes as it had, ellipsis and all: the ellipsis isn't highl
     try std.testing.expectEqual(0, lit);
     try std.testing.expectEqual(2, other);
     try f.end();
+}
+
+/// test/vertical's CJK font after the bundled sans, read at test time;
+/// the caller frees `data` and keeps `font` where `faces` points.
+const Cjk = struct {
+    data: []u8,
+    font: @import("../font/Font.zig"),
+    faces: [2]measure.Face = undefined,
+
+    fn load(c: *Cjk, t: *t_ui.TestUi) !void {
+        var dir = try std.Io.Dir.cwd().openDir(testing.io, "test/vertical", .{});
+        defer dir.close(testing.io);
+        c.data = try dir.readFileAlloc(testing.io, "NotoSansCJKjp-Subset.otf", testing.allocator, .limited(1 << 20));
+        c.font = try .parse(c.data);
+        c.faces = .{ t.faces[0], .{ .font = &c.font, .id = try t.ui.glyphs.addFont(c.font) } };
+        t.ui.faces = &c.faces;
+    }
+};
+
+test "#796: a vertical label sets each paragraph top to bottom, columns right to left, and says what it is" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var c: Cjk = undefined;
+    try c.load(&t);
+    defer testing.allocator.free(c.data);
+    var f = try t.frame(200, 200, 1);
+    const rect: Rect = .{ .x = 10, .y = 20, .w = 100, .h = 150 };
+    try label(&f, rect, "日本\n語", .{ .vertical = true });
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(1, n.len);
+    try testing.expectEqualStrings("日本\n語", n[0].label);
+    var xs: [3]f32 = undefined;
+    var ys: [3]f32 = undefined;
+    var k: usize = 0;
+    for (f.list.commands.items) |cmd| if (cmd == .glyph) {
+        xs[k] = cmd.glyph.x;
+        ys[k] = cmd.glyph.y;
+        k += 1;
+    };
+    try testing.expectEqual(3, k);
+    // The first column at the rect's right, the second left of it; each
+    // from the top, glyph under glyph a vertical advance apart.
+    try testing.expectEqual(xs[0], xs[1]);
+    try testing.expect(xs[2] < xs[0] and xs[0] < rect.x + rect.w);
+    try testing.expect(ys[1] > ys[0] and ys[0] > rect.y);
+    try testing.expectEqual(ys[0], ys[2]);
+    // Latin turns sideways: drawn through a quarter turn.
+    var g = try t.frame(200, 200, 1);
+    try label(&g, rect, "AB", .{ .vertical = true });
+    const grp = t_ui.first(&g, .push_group).?;
+    try testing.expectEqual(@as(f32, 1), grp.transform.?.b);
+    try testing.expectEqual(@as(f32, -1), grp.transform.?.c);
+}
+
+test "#796: a vertical label's content: as wide as its columns, as tall as its longest" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var c: Cjk = undefined;
+    try c.load(&t);
+    defer testing.allocator.free(c.data);
+    var f = try t.frame(200, 200, 1);
+    const one = try content(&f, "日本語", .{ .vertical = true });
+    const two = try content(&f, "日本語\n日", .{ .vertical = true });
+    try testing.expectEqual(one.max_width * 2, two.max_width);
+    try testing.expectEqual(two.max_width, two.min_width);
+    try testing.expectEqual(one.height(one.ctx, 0), two.height(two.ctx, 1000));
+    try testing.expect(one.height(one.ctx, 0) >= 3 * 14);
+}
+
+test "#796 golden: vertical labels, upright CJK and sideways Latin, dark and light" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var c: Cjk = undefined;
+    try c.load(&t);
+    defer testing.allocator.free(c.data);
+    const golden = @import("../render/golden.zig");
+    inline for (.{ "label_vertical_dark", "label_vertical_light" }, .{ Theme.dark, Theme.light }) |name, theme| {
+        t.ui.theme = theme;
+        var f = try t.frame(160, 220, 1);
+        try label(&f, .{ .x = 10, .y = 10, .w = 140, .h = 200 }, "縦書きのテキスト。\n「日本語」とABC 123", .{ .vertical = true, .size = 20 });
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+    }
 }

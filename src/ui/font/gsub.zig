@@ -330,6 +330,31 @@ const default_stages = [_]Stage{
     .{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "rclt".* }, .ligatures = &.{ "calt".*, "clig".*, "liga".* } },
 };
 
+/// #796: a vertical line's features, as HarfBuzz's for top-to-bottom
+/// text: the common ones and `vert`, none of the horizontal ones (`liga`,
+/// `clig`, `calt`, `rclt`).
+const vertical_stages = [_]Stage{.{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "vert".* } }};
+/// The same with `vrt2`, for a font without `vert` (`vrt2` holds its
+/// substitutions too).
+const vrt2_stages = [_]Stage{.{ .tags = &.{ "ccmp".*, "locl".*, "rlig".*, "vrt2".* } }};
+
+/// #796: `f`'s substitutions for upright glyphs in a vertical line
+/// (`run.shapeVertical`): `vertical_stages`, `vrt2_stages` where the
+/// font's script lists no `vert`.
+pub fn applyVertical(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item), script: []const [4]u8) error{OutOfMemory}!void {
+    const table = f.tables.gsub orelse return;
+    var one: [1]u16 = undefined;
+    const has_vert = otl.featureLookups(table, script, &.{"vert".*}, false, &one).len > 0;
+    _ = try applyWork(gpa, f, items, script, if (has_vert) &vertical_stages else &vrt2_stages, .{ .ligatures = false });
+}
+
+/// #796: whether `vert` (else `vrt2`) gives `glyph` a vertical form:
+/// a Tr character (UAX #50) stands upright then, else turns sideways.
+pub fn hasVerticalForm(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8, glyph: u16) error{OutOfMemory}!bool {
+    if (try wouldApply(gpa, f, script, "vert".*, &.{glyph}, true)) return true;
+    return wouldApply(gpa, f, script, "vrt2".*, &.{glyph}, true);
+}
+
 /// Joining scripts, as HarfBuzz's Arabic shaper orders them: the
 /// composition features, each joining form's feature on its own, the
 /// required ligatures (lam-alef), contextual alternates, then the rest

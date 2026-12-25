@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
+        for (vertical_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/vertical/{s}", .{name})));
         // Goldens (images and semantic trees) read at run time: a change
         // to one, or one added or removed, runs the tests again.
         for ([_][]const u8{ "src/ui/render/testdata/golden", "examples/testdata", "examples/testdata/golden" }) |dir| trackFiles(b, run_tests, dir);
@@ -537,6 +538,9 @@ fn trackFiles(b: *std.Build, run: *std.Build.Step.Run, sub: []const u8) void {
 
 /// The apps in examples/, by file name.
 /// test/indic's files `text/indic.zig`'s test reads.
+// #796: vertical text's HarfBuzz check and goldens' CJK font.
+const vertical_test_files = [_][]const u8{ "expected.txt", "NotoSansCJKjp-Subset.otf" };
+
 const indic_test_files = [_][]const u8{
     "expected.txt",                 "corpus.txt",                   "NotoSansDevanagari-Regular.ttf", "NotoSansBengali-Regular.ttf",
     "NotoSansGurmukhi-Regular.ttf", "NotoSansGujarati-Regular.ttf", "NotoSansOriya-Regular.ttf",      "NotoSansTamil-Regular.ttf",

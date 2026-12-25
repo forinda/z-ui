@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! An OpenType / TrueType font file: table directory, global metrics,
-//! character-to-glyph mapping (cmap) and horizontal advances (hmtx).
+//! character-to-glyph mapping (cmap) and horizontal advances (hmtx);
+//! vertical advances and origins (vhea, vmtx, VORG; #796).
 //!
 //! Fonts are untrusted input. Every read is bounds-checked; malformed data
 //! is error.InvalidFont at parse time or glyph 0 (.notdef) at lookup time,
@@ -13,7 +14,7 @@
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/otff
 //! (table directory), .../head, .../hhea, .../maxp, .../cmap, .../hmtx,
-//! .../glyf, .../loca, .../os2
+//! .../glyf, .../loca, .../os2, .../vhea, .../vmtx, .../vorg
 
 const std = @import("std");
 const Cff = @import("cff.zig").Cff;
@@ -53,6 +54,11 @@ cff: ?Cff,
 
 num_h_metrics: u16,
 hmtx: []const u8,
+/// #796: vertical metrics (vhea's long metric count, vmtx) when both are
+/// there and vmtx is as long as vhea says; else null.
+vmtx: ?VMetrics = null,
+/// #796: VORG (CFF fonts' vertical origins), when it reads whole.
+vorg: ?[]const u8 = null,
 cmap: Cmap,
 /// Tables later stages read; null when absent.
 tables: Tables,
@@ -108,6 +114,9 @@ const Cmap = union(enum) {
 
 /// A glyph's horizontal metrics, in font units.
 pub const HMetric = struct { advance: u16, lsb: i16 };
+
+/// #796: vmtx and how many of its metrics are long ones.
+pub const VMetrics = struct { table: []const u8, long: u16 };
 
 /// A point in font units, y up.
 pub const Point = struct { x: f32, y: f32 };
@@ -205,6 +214,8 @@ pub fn parseFace(data: []const u8, index: u32) Error!Font {
         .underline = if (findTable(data, dir, "post")) |post| underlineOf(post) else null,
         .num_h_metrics = num_h_metrics,
         .hmtx = hmtx,
+        .vmtx = vMetricsOf(findTable(data, dir, "vhea"), findTable(data, dir, "vmtx"), num_glyphs),
+        .vorg = if (findTable(data, dir, "VORG")) |v| vorgOf(v) else null,
         .cmap = if (findTable(data, dir, "cmap")) |c| pickCmap(c) else .none,
         .tables = .{
             .glyf = findTable(data, dir, "glyf"),
@@ -403,6 +414,63 @@ pub fn hMetric(f: *const Font, glyph: u16) HMetric {
         m.advance = @intFromFloat(std.math.clamp(a, 0, 65535));
     };
     return m;
+}
+
+/// #796: vmtx when vhea names a count of long metrics it holds, with a
+/// top side bearing for every other glyph.
+fn vMetricsOf(vhea: ?[]const u8, vmtx: ?[]const u8, num_glyphs: u16) ?VMetrics {
+    const long = be(u16, vhea orelse return null, 34) orelse return null;
+    const table = vmtx orelse return null;
+    if (long == 0 or long > num_glyphs) return null;
+    if (table.len < 4 * @as(usize, long) + 2 * @as(usize, num_glyphs - long)) return null;
+    return .{ .table = table, .long = long };
+}
+
+/// #796: VORG whose records are all there.
+fn vorgOf(v: []const u8) ?[]const u8 {
+    if ((be(u16, v, 0) orelse return null) != 1) return null;
+    const n = be(u16, v, 6) orelse return null;
+    if (v.len < 8 + 4 * @as(usize, n)) return null;
+    return v;
+}
+
+/// #796: how far the pen moves down a vertical line for a glyph, in
+/// design units: vmtx's advance, else the line's height (ascender less
+/// descender), as the issue's fallback and CSS's.
+pub fn vAdvance(f: *const Font, glyph: u16) u16 {
+    const m = f.vmtx orelse return f.lineHeight();
+    if (glyph >= f.num_glyphs) return 0;
+    return be(u16, m.table, 4 * @as(usize, @min(glyph, m.long - 1))).?;
+}
+
+/// The ascender less the descender, at least 0, at most 65535.
+fn lineHeight(f: *const Font) u16 {
+    return @intCast(std.math.clamp(@as(i32, f.ascender) - f.descender, 0, 65535));
+}
+
+/// #796: a glyph's vertical origin: how far above its baseline the top
+/// of its vertical line box is, in design units (HarfBuzz's
+/// `get_glyph_v_origin` y): VORG's, else vmtx's top side bearing above
+/// the glyph's top, else the ascender.
+pub fn vOriginY(f: *const Font, glyph: u16) i16 {
+    if (f.vorg) |v| {
+        const n = be(u16, v, 6).?;
+        var lo: usize = 0;
+        var hi: usize = n;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            const g = be(u16, v, 8 + 4 * mid).?;
+            if (g == glyph) return be(i16, v, 10 + 4 * mid).?;
+            if (g < glyph) lo = mid + 1 else hi = mid;
+        }
+        return be(i16, v, 4).?;
+    }
+    if (f.vmtx) |m| if (glyph < f.num_glyphs) if (f.glyphBox(glyph)) |box| {
+        const at = if (glyph < m.long) 4 * @as(usize, glyph) + 2 else 4 * @as(usize, m.long) + 2 * @as(usize, glyph - m.long);
+        const tsb = be(i16, m.table, at).?;
+        return @intCast(std.math.clamp(@as(i32, tsb) + box.y_max, -32768, 32767));
+    };
+    return f.ascender;
 }
 
 /// The glyph's bounding box, or null for empty glyphs (space). CFF
@@ -947,6 +1015,46 @@ test "parses global metrics" {
     try testing.expectEqual(-200, f.descender);
     try testing.expectEqual(90, f.line_gap);
     try testing.expect(f.long_loca);
+}
+
+test "#796: vertical metrics: vmtx's advances, VORG's origins; without them the line's height and the ascender" {
+    // vhea: numOfLongVerMetrics (offset 34) 2; vmtx: two long metrics
+    // (advance, top side bearing) then 6 bearings; VORG: default 880,
+    // glyph 3 at 900.
+    var vhea: [36]u8 = @splat(0);
+    std.mem.writeInt(u16, vhea[34..36], 2, .big);
+    var vmtx: [2 * 4 + 6 * 2]u8 = @splat(0);
+    std.mem.writeInt(u16, vmtx[0..2], 1000, .big);
+    std.mem.writeInt(u16, vmtx[4..6], 1200, .big);
+    const vorg = [_]u8{ 0, 1, 0, 0, 0x03, 0x70, 0, 1, 0, 3, 0x03, 0x84 };
+    var t: TestFont = .{ .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = &vmtx }, .{ .tag = "VORG", .data = &vorg } } };
+    defer t.deinit();
+    const f = try Font.parse(try t.build(false));
+    try testing.expectEqual(1000, f.vAdvance(0));
+    try testing.expectEqual(1200, f.vAdvance(1));
+    try testing.expectEqual(1200, f.vAdvance(7)); // past the long ones: the last's
+    try testing.expectEqual(880, f.vOriginY(0));
+    try testing.expectEqual(900, f.vOriginY(3));
+    // None of them: the line's height, origins at the ascender.
+    var plain: TestFont = .{};
+    defer plain.deinit();
+    const g = try Font.parse(try plain.build(false));
+    try testing.expectEqual(1000, g.vAdvance(1));
+    try testing.expectEqual(800, g.vOriginY(1));
+    // vmtx without VORG: the top side bearing over the glyph's top.
+    std.mem.writeInt(i16, vmtx[6..8], 50, .big);
+    var no_vorg: TestFont = .{ .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = &vmtx } } };
+    defer no_vorg.deinit();
+    const h = try Font.parse(try no_vorg.build(false));
+    try testing.expectEqual(50 + h.glyphBox(1).?.y_max, h.vOriginY(1));
+    // A vmtx shorter than vhea says, or a VORG cut short: not used.
+    for ([_]usize{ 0, 4, 19 }) |n| {
+        var cut: TestFont = .{ .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = vmtx[0..n] }, .{ .tag = "VORG", .data = vorg[0 .. n % 12] } } };
+        defer cut.deinit();
+        const c = try Font.parse(try cut.build(false));
+        try testing.expectEqual(1000, c.vAdvance(1));
+        try testing.expectEqual(800, c.vOriginY(3));
+    }
 }
 
 test "x-height comes from OS/2's sxHeight; a missing, old or short table gives none" {
