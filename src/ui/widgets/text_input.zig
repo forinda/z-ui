@@ -261,6 +261,8 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     try f.pushStyle(opts.style);
     defer f.pop();
     const id = f.id(src, opts.key);
+    // Its input never reaches debug clients (#943), disabled or not.
+    if (opts.password) try f.sensitive.append(f.arena, id);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });
     if (i.hovered or i.active) f.cursor = .text;

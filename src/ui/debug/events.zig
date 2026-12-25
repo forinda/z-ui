@@ -76,8 +76,9 @@ pub const Note = union(enum) {
     /// The keyboard focus moved to a widget: its node's role and label
     /// (null role: none, or a widget with no node).
     focus: struct { window: u32, role: ?semantics.Role, label: []const u8 = "" },
-    /// A window opened or closed.
-    window: struct { window: u32, open: bool, title: []const u8 = "" },
+    /// A window opened or closed; or (`active` set) one of the app's
+    /// windows got the keyboard (true) or lost it (false).
+    window: struct { window: u32, open: bool, active: ?bool = null, title: []const u8 = "" },
     /// An action fired (`action.dispatch`): its name.
     action: struct { window: u32, name: []const u8 },
     /// A message the builder's screen sent `App.update`: its tag.
@@ -116,6 +117,7 @@ pub fn write(w: *std.Io.Writer, n: Note) std.Io.Writer.Error!void {
         },
         .window => |x| {
             try w.print(",\"open\":{}", .{x.open});
+            if (x.active) |a| try w.print(",\"active\":{}", .{a});
             try field(w, "title", x.title);
         },
         .action => |a| try field(w, "name", a.name),

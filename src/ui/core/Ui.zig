@@ -307,6 +307,11 @@ app_id_copy: []u8 = &.{},
 /// The widget focused when the debug server was last told (#943), so a
 /// change is noted once; each window's own.
 debug_focus: Id = .none,
+/// It had a node then: one that hadn't is noted again once it has.
+debug_focus_found: bool = false,
+/// The window with the keyboard when the debug server was last told
+/// (`Windows.focused`).
+debug_keyboard: ?WindowId = .main,
 /// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
 /// `run` answers screen readers from the last frame's tree, sends them
 /// what each frame shown changed (`Bridge.frame`) and does what they ask
@@ -846,6 +851,7 @@ const PerWindow = struct {
     window_zoom: ?f32 = null,
     edit_caps: EditCaps = .empty,
     debug_focus: Id = .none,
+    debug_focus_found: bool = false,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -1298,6 +1304,9 @@ pub const Frame = struct {
     /// the builder's messages); null without one, and in a frame built
     /// again without its events (it heard nothing).
     debug: ?*DebugServer = null,
+    /// Widgets whose input the debug server is never told (#943 review:
+    /// a password field marks itself, disabled or not), in the arena.
+    sensitive: std.ArrayList(Id) = .empty,
     /// Which of the app's windows has the keyboard focus; null for none.
     focused_window: ?WindowId = .main,
     /// Large texts' edits from frames built and not shown (`Ui.edit_carry`).
@@ -3108,6 +3117,7 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     f.close_requested = ui.close_asked and !ui.hold_events;
     // Its actions and messages follow its input (`noteFrame`).
     if (ui.debug) |d| d.hold();
+    errdefer if (ui.debug) |d| d.release();
     try build(ctx, &f);
     if (f.zoom_to) |z| {
         if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
@@ -3156,6 +3166,7 @@ fn noteFrame(ui: *Ui, d: *DebugServer, f: *const Frame) void {
     if (!ui.hold_events) for (f.events, 0..) |e, n| {
         const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
         if (to != .none) {
+            if (std.mem.indexOfScalar(Id, f.sensitive.items, to) != null) continue;
             const node = nodeOf(ui.semantics, to);
             if (node) |x| if (x.role == .password_input) continue;
             if (node == null and (e == .key or e == .text or e == .preedit)) continue;
@@ -3164,10 +3175,23 @@ fn noteFrame(ui: *Ui, d: *DebugServer, f: *const Frame) void {
     };
     d.release();
     const focused = ui.input.focused;
-    if (focused == ui.debug_focus) return;
-    ui.debug_focus = focused;
     const node = if (focused == .none) null else nodeOf(ui.semantics, focused);
+    // Unchanged, unless it has the node it lacked when told.
+    if (focused == ui.debug_focus and (ui.debug_focus_found or node == null)) return;
+    ui.debug_focus = focused;
+    ui.debug_focus_found = node != null;
     d.note(.{ .focus = .{ .window = window, .role = if (node) |x| x.role else null, .label = if (node) |x| x.label else "" } });
+}
+
+/// Tells the debug server (#943 review) the keyboard moved between the
+/// app's windows: the one losing it first (one closed since, nothing).
+fn noteKeyboard(ui: *Ui, d: *DebugServer) void {
+    const now = ui.windows.focused;
+    const was = ui.debug_keyboard;
+    if (now == was) return;
+    ui.debug_keyboard = now;
+    if (was) |x| if (ui.windows.isOpen(x)) d.note(.{ .window = .{ .window = @backingInt(x), .open = true, .active = false } });
+    if (now) |x| d.note(.{ .window = .{ .window = @backingInt(x), .open = true, .active = true } });
 }
 
 fn nodeOf(nodes: []const Semantics.Node, id: Id) ?*const Semantics.Node {
@@ -3914,6 +3938,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         for (ui.windows.open.items) |x| if (ui.windows.focused == null and isFocused(@as(*W, @ptrCast(@alignCast(x.window))))) {
             ui.windows.focused = x.id;
         };
+        if (ui.debug) |d| ui.noteKeyboard(d);
         ui.building = .main;
         if (ui.windows.main_gone) {
             while (window.nextEvent()) |_| {} // no surface of its own: nobody's
@@ -12670,4 +12695,154 @@ test "#920 review: an image under a modal's trap doesn't take the focus; one abo
     const nodes = f.semantics.nodes.items;
     try testing.expect(!nodes[nodes.len - 2].state.takes_focus);
     try testing.expect(nodes[nodes.len - 1].state.takes_focus);
+}
+
+/// Test-only (#943 review): a debug server with no socket, its notes kept
+/// in `buf`.
+fn testDebugServer(buf: []u8) DebugServer {
+    return .{ .gpa = testing.allocator, .listener = -1, .path = testing.allocator.dupeSentinel(u8, "", 0) catch unreachable, .epoll = -1, .event_ring = .init(buf) };
+}
+
+/// Test-only: the texts of `s`'s notes of kind `scope`, in order, holding
+/// `has`, as one line each in `out`.
+fn testNotes(s: *DebugServer, scope: []const u8, has: []const u8, out: *std.ArrayList(u8)) !usize {
+    var buf: [16 << 10]u8 = undefined;
+    var rd = s.event_ring.read(.{}, &buf);
+    var n: usize = 0;
+    while (rd.record()) |r| if ((scope.len == 0 or std.mem.eql(u8, r.scope, scope)) and std.mem.indexOf(u8, r.text, has) != null) {
+        try out.appendSlice(testing.allocator, r.text);
+        try out.append(testing.allocator, '\n');
+        n += 1;
+    };
+    return n;
+}
+
+const LateNode = struct {
+    describe: bool = false,
+    fn build(app: *LateNode, f: *Frame) !void {
+        const id = f.id(@src(), 0);
+        const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 };
+        _ = try f.interact(id, r, .{ .focus = true });
+        if (f.input.?.focused != id) f.focus(id);
+        if (app.describe) try f.describe(.{ .id = id, .role = .button, .label = "Late", .bounds = r });
+    }
+};
+
+test "#943 review: a focus noted before its widget had a node is noted again once it has one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: LateNode = .{};
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(1, try testNotes(&server, "focus", "\"role\":null", &out));
+    app.describe = true;
+    w.inject(.pointer_leave);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    try testing.expectEqual(1, try testNotes(&server, "focus", "\"label\":\"Late\"", &out));
+    // Told once: later frames add nothing.
+    w.inject(.pointer_leave);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    try testing.expectEqual(2, try testNotes(&server, "focus", "", &out));
+}
+
+test "#943 review: the keyboard moving between windows is noted: the one losing it first" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: TwoWindows = .{};
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, TwoWindows.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(0, try testNotes(&server, "window", "\"active\"", &out));
+    w.activated = false;
+    ui.platformWindow(Headless, other).?.activated = true;
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(2, try testNotes(&server, "window", "\"active\"", &out));
+    const lost = std.mem.indexOf(u8, out.items, "\"window\":0,\"open\":true,\"active\":false") orelse return error.NoLeave;
+    const got = std.mem.indexOf(u8, out.items, "\"window\":1,\"open\":true,\"active\":true") orelse return error.NoEnter;
+    try testing.expect(lost < got);
+}
+
+const SecretField = struct {
+    text: std.ArrayList(u8) = .empty,
+    disabled: bool = false,
+    fn build(app: *SecretField, f: *Frame) !void {
+        const text_input = @import("../widgets/text_input.zig");
+        const r = try text_input.textInput(f, @src(), .{ .x = 0, .y = 0, .w = 60, .h = 20 }, testing.allocator, &app.text, .{ .password = true, .disabled = app.disabled });
+        if (!app.disabled and f.input.?.focused != r.id) f.focus(r.id);
+    }
+};
+
+test "#943 review: keys and presses to a password field are never noted, even the frame it is disabled" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 80, 30, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: SecretField = .{};
+    defer app.text.deinit(testing.allocator);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, SecretField.build);
+    app.disabled = true;
+    w.inject(.{ .key = .{ .sym = .backspace, .code = 14, .pressed = true } });
+    w.inject(.{ .pointer_motion = .{ .x = 5, .y = 5 } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 5, .y = 5 } });
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, SecretField.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(0, try testNotes(&server, "key", "backspace", &out));
+    // A press on it neither (a motion goes to no widget: told).
+    try testing.expectEqual(0, try testNotes(&server, "pointer", "\"pressed\":true", &out));
+    try testing.expectEqual(1, try testNotes(&server, "pointer", "pointer_motion", &out));
+}
+
+const FailingBuild = struct {
+    fn build(_: *FailingBuild, f: *Frame) !void {
+        if (f.debug) |d| d.note(.{ .action = .{ .window = 0, .name = "boom" } });
+        return error.Boom;
+    }
+};
+
+test "#943 review: a frame whose build fails still lets go of the notes it held" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: FailingBuild = .{};
+    w.advance(100);
+    try testing.expectError(error.Boom, ui.run(testing.io, &w, &app, FailingBuild.build));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(1, try testNotes(&server, "action", "boom", &out));
+    try testing.expect(!server.held);
 }

@@ -535,7 +535,9 @@ pub fn Ui(comptime App: type) type {
         dialogs: std.ArrayList(*Any) = .empty,
 
         /// `ack`: a dock layout's detach, heard once `update` took it.
-        const Sent = struct { at: usize, msg: Msg, ack: ?struct { heard: *?u16, value: u16 } = null };
+        /// `from_action`: an action `action.dispatchAt` heard, which
+        /// notes it to the debug server itself (#943).
+        const Sent = struct { at: usize, msg: Msg, ack: ?struct { heard: *?u16, value: u16 } = null, from_action: bool = false };
 
         const Any = struct {
             kind: Kind,
@@ -2687,7 +2689,7 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
         // A shortcut at its key's place among the frame's events; what
         // fired without one (a toolbar, a menu) after them.
         for (try @import("../core/action.zig").dispatchAt(f, ui.heard.items)) |t|
-            try ui.sent.append(f.arena, .{ .at = t.event orelse f.events.len, .msg = .{ .action = ui.heard.items[t.action].name } });
+            try ui.sent.append(f.arena, .{ .at = t.event orelse f.events.len, .msg = .{ .action = ui.heard.items[t.action].name }, .from_action = true });
     };
     if (comptime @hasDecl(App, "Msg")) {
         // In the order of the events behind them; a frame's own order
@@ -2700,8 +2702,9 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
         const U = @typeInfo(@TypeOf(App.update)).@"fn";
         const R = U.return_type.?;
         for (ui.sent.items) |m| {
-            // The debug server hears its tag (#943), never its payload.
-            if (f.debug) |d| d.note(.{ .message = .{ .window = @backingInt(f.window_id), .tag = switch (@typeInfo(App.Msg)) {
+            // The debug server hears its tag (#943), never its payload;
+            // an action once, as dispatchAt noted it.
+            if (f.debug) |d| if (!m.from_action) d.note(.{ .message = .{ .window = @backingInt(f.window_id), .tag = switch (@typeInfo(App.Msg)) {
                 .@"union", .@"enum" => @tagName(m.msg),
                 else => @typeName(App.Msg),
             } } });
@@ -4133,6 +4136,45 @@ test "builder #866: toolbars, menus and buttons are built; actions they fire rea
         }
     }{});
     try testing.expectEqual(Acts.Msg.main, app.log.items[app.log.items.len - 1]);
+}
+
+test "#943 review: an action a builder app hears is noted once, as an action; its other messages as messages" {
+    const Server = @import("../debug/Server.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = try testing.allocator.dupeSentinel(u8, "", 0), .epoll = -1, .event_ring = .init(&buf) };
+    defer server.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    t.ui.debug = &server;
+    var app: Acts = .{ .gpa = testing.allocator };
+    defer app.deinit();
+    try runActs(&t, &app, Nothing{});
+    // Ctrl+S (save) and a click on Run (`main`) in one frame.
+    try runActs(&t, &app, struct {
+        fn put(_: @This(), win: *Headless, nodes_: anytype) void {
+            win.inject(.{ .key = .{ .sym = .s, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+            clickOn(win, (nodeIn(nodes_, .button, "Run") catch unreachable).bounds);
+        }
+    }{});
+    try testing.expectEqualStrings("save ", app.names.items);
+    var out: [16 << 10]u8 = undefined;
+    var rd = server.event_ring.read(.{}, &out);
+    var actions: usize = 0;
+    var mains: usize = 0;
+    while (rd.record()) |r| {
+        if (std.mem.eql(u8, r.scope, "action")) {
+            try testing.expect(std.mem.indexOf(u8, r.text, "\"name\":\"save\"") != null);
+            actions += 1;
+        }
+        if (std.mem.eql(u8, r.scope, "message")) {
+            try testing.expect(std.mem.indexOf(u8, r.text, "\"tag\":\"main\"") != null);
+            mains += 1;
+        }
+    }
+    try testing.expectEqual(1, actions);
+    try testing.expectEqual(1, mains);
 }
 
 test "builder #866: a node's tooltip describes its widget" {
