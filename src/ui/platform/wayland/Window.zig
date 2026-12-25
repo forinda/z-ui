@@ -6232,7 +6232,7 @@ test "#795: our drag of the app's own kind over another of our windows is ours t
     const offer: u32 = 0xff00_0020;
     try enterOffer(&f, offer, "zui/tab", 70, w.surface);
     try settle(&w);
-    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try testing.expect((nextOf(&w, .drag_enter) orelse return error.TestUnexpectedResult).own);
     try w.acceptDrag("zui/tab");
     try f.server.request(f.data_device_id, 4, .{}); // drop
     try waitFor(&w, .drop);

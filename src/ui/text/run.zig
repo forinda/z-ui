@@ -134,6 +134,13 @@ pub const Run = struct {
 // sideways stretch is always left to right, and no `tate-chu-yoko`
 // (two digits upright together): CSS's further steps.
 pub fn shapeVertical(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32) error{OutOfMemory}!Run {
+    return shapeVerticalStyled(gpa, faces, all, size, .{});
+}
+
+/// `shapeVertical` all in `style` (review of #796): upright glyphs from
+/// each family's face of it, else made up (`Glyph.synthetic`), sideways
+/// stretches through `shapeStyled`.
+pub fn shapeVerticalStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8, size: f32, style: measure.Style) error{OutOfMemory}!Run {
     const text = all[0..@min(all.len, std.math.maxInt(u32))];
     if (faces.len == 0) return .{ .glyphs = &.{}, .width = 0, .size = size, .len = @intCast(text.len), .vertical = true };
     var glyphs: std.ArrayList(Glyph) = .empty;
@@ -143,21 +150,30 @@ pub fn shapeVertical(gpa: std.mem.Allocator, faces: []const Face, all: []const u
     var pen: f32 = 0;
     var at: usize = 0;
     while (at < text.len) {
-        const first = try uprightAt(gpa, faces, text, at);
+        const first = try uprightAt(gpa, faces, text, at, style);
+        // Its script: an upright stretch is one script's (review of
+        // #796), Common and Inherited joining any.
+        var run_script = ownScript(utf8.decode(text[at..]).cp);
         var end = at + utf8.decode(text[at..]).len;
         while (end < text.len) {
-            const next = try uprightAt(gpa, faces, text, end);
+            const next = try uprightAt(gpa, faces, text, end, style);
             if ((next == null) != (first == null)) break;
-            if (first != null and next.?.id != first.?.id) break;
+            if (first != null) {
+                if (next.?.face.id != first.?.face.id) break;
+                if (ownScript(utf8.decode(text[end..]).cp)) |sc| {
+                    if (run_script) |rs| if (rs != sc) break;
+                    run_script = sc;
+                }
+            }
             end += utf8.decode(text[end..]).len;
         }
-        if (first) |face| {
+        if (first) |up| {
+            const face = up.face;
             items.clearRetainingCapacity();
-            var tags: []const [4]u8 = &.{};
+            const tags = if (run_script) |sc| script.otTags(sc) else &.{};
             var i = at;
             while (i < end) {
                 const d = utf8.decode(text[i..]);
-                if (tags.len == 0) tags = script.otTags(script.of(d.cp));
                 try items.append(gpa, .{ .glyph = face.font.glyphIndex(d.cp), .byte = @intCast(i), .origin = @intCast(i) });
                 i += d.len;
             }
@@ -173,12 +189,14 @@ pub fn shapeVertical(gpa: std.mem.Allocator, faces: []const Face, all: []const u
                     .advance = advance,
                     .byte = it.byte,
                     .dx = -@as(f32, @floatFromInt(face.font.hMetric(it.glyph).advance)) * em / 2,
-                    .dy = @as(f32, @floatFromInt(face.font.vOriginY(it.glyph))) * em,
+                    .dy = @as(f32, @floatFromInt(try face.font.vOriginY(gpa, it.glyph))) * em,
+                    .synthetic = up.synthetic,
                 });
                 pen += advance;
             }
         } else {
-            const h = try shape(gpa, faces, text[at..end], size, .ltr);
+            const whole = [_]Colored{.{ .start = 0, .end = @intCast(end - at), .color = .hex(0), .style = style }};
+            const h = try shapeStyled(gpa, faces, text[at..end], size, .ltr, if (style.bold or style.italic) &whole else &.{});
             defer gpa.free(h.glyphs);
             try glyphs.ensureUnusedCapacity(gpa, h.glyphs.len);
             for (h.glyphs) |g| {
@@ -199,15 +217,27 @@ pub fn shapeVertical(gpa: std.mem.Allocator, faces: []const Face, all: []const u
     return .{ .glyphs = try glyphs.toOwnedSlice(gpa), .width = pen, .size = size, .len = @intCast(text.len), .vertical = true };
 }
 
-/// The face an upright code point at `at` is drawn in, null when it
-/// turns sideways (UAX #50: rotated, or Tr without a vertical form).
-fn uprightAt(gpa: std.mem.Allocator, faces: []const Face, text: []const u8, at: usize) error{OutOfMemory}!?Face {
+/// The face an upright code point at `at` is drawn in, in `style`, and
+/// what of the style it makes up; null when it turns sideways (UAX #50:
+/// rotated, or Tr without a vertical form).
+fn uprightAt(gpa: std.mem.Allocator, faces: []const Face, text: []const u8, at: usize, style: measure.Style) error{OutOfMemory}!?Upright {
     const cp = utf8.decode(text[at..]).cp;
     const o = orientation.of(cp);
     if (o == .rotated) return null;
-    const face, const glyph = measure.pick(faces, cp);
-    if (o.uprightAlone()) return face;
-    return if (try gsub.hasVerticalForm(gpa, face.font, script.otTags(script.of(cp)), glyph)) face else null;
+    const face, const glyph, const made = measure.pickStyled(faces, cp, style);
+    const up: Upright = .{ .face = face, .synthetic = made };
+    if (o.uprightAlone()) return up;
+    return if (try gsub.hasVerticalForm(gpa, face.font, script.otTags(script.of(cp)), glyph)) up else null;
+}
+
+const Upright = struct { face: Face, synthetic: measure.Style };
+
+/// A code point's script, null for Common, Inherited and Unknown.
+fn ownScript(cp: u21) ?script.Script {
+    return switch (script.of(cp)) {
+        .zyyy, .zinh, .zzzz => null,
+        else => |sc| sc,
+    };
 }
 
 /// The font of the face with GlyphCache id `id` (the first, if none).
@@ -975,9 +1005,14 @@ pub fn drawVertical(list: *DrawList, gpa: std.mem.Allocator, run: *const Run, x:
         }
         var end = i;
         while (end < run.glyphs.len and run.glyphs[end].sideways) end += 1;
-        const from = g.x;
-        const to = run.glyphs[end - 1].x + run.glyphs[end - 1].advance;
-        // What the turned glyphs cover, an em to spare each way.
+        // What the turned glyphs cover from their least to their most
+        // (review of #796: offsets and order as shaped), an em to spare.
+        var from = g.x + g.dx;
+        var to = from;
+        for (run.glyphs[i..end]) |s| {
+            from = @min(from, s.x + s.dx, s.x);
+            to = @max(to, s.x + s.dx + s.advance, s.x + s.advance);
+        }
         const em = run.size;
         try list.add(gpa, .{ .push_group = .{
             .bounds = .{ .x = x - em, .y = y + from - em, .w = 2 * em, .h = to - from + 2 * em },
@@ -2516,6 +2551,21 @@ test "#796: a vertical line turns what isn't upright sideways, shaped as a horiz
     // No faces: nothing, as `shape`.
     const none = try shapeVertical(gpa, &.{}, "A", 20);
     try testing.expectEqual(0, none.glyphs.len);
+}
+
+test "review of #796: a sideways stretch's group holds every glyph it turns, as shaped" {
+    const gpa = testing.allocator;
+    const f = try Font.parse(noto_sans_arabic);
+    const faces = [_]measure.Face{.{ .font = &f, .id = 3 }};
+    const r = try shapeVertical(gpa, &faces, "AVA", 20);
+    defer gpa.free(r.glyphs);
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    try drawVertical(&list, gpa, &r, 50, 10, .hex(0));
+    const b = list.commands.items[0].push_group.bounds;
+    for (r.glyphs) |g| {
+        try testing.expect(10 + g.x + g.dx >= b.y and 10 + g.x + g.dx + g.advance <= b.y + b.h);
+    }
 }
 
 test "#796: shaping a vertical line runs out of memory cleanly" {

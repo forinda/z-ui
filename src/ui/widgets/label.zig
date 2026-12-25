@@ -162,7 +162,7 @@ fn columns(f: *Ui.Frame, sh: Shaping, text: []const u8, size: f32) error{OutOfMe
     var paras = std.mem.splitScalar(u8, text, '\n');
     while (paras.next()) |p| {
         const r = try f.arena.create(text_run.Run);
-        r.* = try text_run.shapeVertical(f.arena, sh.faces, p, size);
+        r.* = try text_run.shapeVerticalStyled(f.arena, sh.faces, p, size, .{ .bold = sh.bold });
         longest = @max(longest, r.width);
         try runs.append(f.arena, r);
     }
@@ -711,6 +711,16 @@ test "#796: a vertical label sets each paragraph top to bottom, columns right to
     try testing.expect(xs[2] < xs[0] and xs[0] < rect.x + rect.w);
     try testing.expect(ys[1] > ys[0] and ys[0] > rect.y);
     try testing.expectEqual(ys[0], ys[2]);
+    // The weight kept (review of #796): made-up bold here, upright and
+    // sideways alike.
+    var b = try t.frame(200, 200, 1);
+    try label(&b, rect, "日A", .{ .vertical = true, .weight = .bold });
+    var bold: usize = 0;
+    for (b.list.commands.items) |cmd| if (cmd == .glyph) {
+        try testing.expect(cmd.glyph.synthetic.bold);
+        bold += 1;
+    };
+    try testing.expectEqual(2, bold);
     // Latin turns sideways: drawn through a quarter turn.
     var g = try t.frame(200, 200, 1);
     try label(&g, rect, "AB", .{ .vertical = true });

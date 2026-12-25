@@ -2010,7 +2010,7 @@ const Cross = struct {
     /// at (x, y); the origin told it was taken.
     fn dropOnOther(c: *Cross, x: f32, y: f32) !void {
         const o = c.other();
-        o.inject(.{ .drag_enter = .{ .x = x, .y = y } });
+        o.inject(.{ .drag_enter = .{ .x = x, .y = y, .own = true } });
         o.inject(.{ .drag_motion = .{ .x = x, .y = y } });
         try c.run();
         o.inject(.{ .drop = .{ .x = x, .y = y } });
@@ -2075,4 +2075,35 @@ test "#795: a tab dragged toward another window and dropped nowhere opens a wind
     c.w.finishDrag(.cancelled);
     try c.run();
     try testing.expectEqual(2, c.app.main.detached);
+}
+
+test "review of #795: another app's drag over the other window while ours is still kept isn't ours: nothing docks" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    const o = c.other();
+    o.inject(.{ .drag_enter = .{ .x = 150, .y = 120, .text = true } });
+    o.inject(.{ .drag_motion = .{ .x = 150, .y = 120 } });
+    try c.run();
+    o.inject(.{ .drop = .{ .x = 150, .y = 120 } });
+    try c.run();
+    try c.run();
+    try testing.expectEqual(null, c.app.other.stackOf(2));
+    try testing.expect(c.app.main.stackOf(2) != null);
+}
+
+test "review of #795: a drag another window handed over isn't handed out again as it leaves this one" {
+    var c: Cross = undefined;
+    try c.init();
+    defer c.deinit();
+    try c.dragOut();
+    const o = c.other();
+    o.inject(.{ .drag_enter = .{ .x = 150, .y = 120, .own = true } });
+    o.inject(.{ .pointer_motion = .{ .x = 150, .y = 120 } });
+    try c.run();
+    o.inject(.{ .pointer_motion = .{ .x = 900, .y = 120 } });
+    try c.run();
+    try c.run();
+    try testing.expectEqual(null, o.outgoing);
 }

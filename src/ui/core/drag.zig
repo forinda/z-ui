@@ -232,7 +232,10 @@ pub const Drags = struct {
             if (a.received) |r| {
                 if (std.mem.eql(u8, k, r)) return r;
             } else if (!a.outside) {
-                if (std.mem.eql(u8, k, a.kind)) return a.kind;
+                // Review of #795: from another window, a kind others know
+                // matches as the platform would (text's names, case aside).
+                const same = if (a.from != null and exportable(a.kind)) formats.matches(k, a.kind) else std.mem.eql(u8, k, a.kind);
+                if (same) return a.kind;
             } else if (a.uris and std.mem.eql(u8, k, uri_kind)) {
                 return uri_kind;
             } else if (a.text and std.mem.eql(u8, k, text_kind)) {
@@ -308,6 +311,17 @@ pub const UriIterator = struct {
 
 const testing = std.testing;
 const Ui = @import("Ui.zig");
+
+test "review of #795: a drag from another of the app's windows offering text matches text's other names, case aside; an app's kind only exactly" {
+    var d: Drags = .init(testing.allocator);
+    defer d.deinit();
+    try d.startFrom(1, .{ .kind = "text/plain;charset=utf-8", .data = "hi" });
+    try testing.expect(d.kindFor(&.{"text/plain"}) != null);
+    try testing.expect(d.kindFor(&.{"TEXT/PLAIN;charset=utf-8"}) != null);
+    try d.startFrom(1, .{ .kind = "application/x-zui-tab", .data = "" });
+    try testing.expectEqual(null, d.kindFor(&.{"APPLICATION/X-ZUI-TAB"}));
+    try testing.expect(d.kindFor(&.{"application/x-zui-tab"}) != null);
+}
 const Rect = @import("../render/DrawList.zig").Rect;
 
 const source_rect: Rect = .{ .x = 0, .y = 0, .w = 50, .h = 50 };

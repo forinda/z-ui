@@ -11,7 +11,7 @@
 //! language and territory ("en_GB"), else its language ("en", CLDR's
 //! American English), else zui's English (day first, ASCII).
 //!
-//! #797: every locale of CLDR's modern coverage (420), a build narrowing
+//! #797: every locale of CLDR's modern coverage (417; its three variants, which a `locale.Locale` can't name, left out), a build narrowing
 //! them to those it names (`-Dcldr-locales=en,de,fr-CA`: the others left
 //! out of the binary).
 //!
@@ -52,8 +52,23 @@ pub fn of(l: locale.Locale) ?*const Data {
     const terr = l.territory.slice();
     if (scr.len > 0 and terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}_{s}", .{ lang, scr, terr }) catch unreachable)) |d| return d;
     if (scr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, scr }) catch unreachable)) |d| return d;
-    if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, terr }) catch unreachable)) |d| return d;
+    if (terr.len > 0) if (find(std.fmt.bufPrint(&buf, "{s}_{s}", .{ lang, terr }) catch unreachable)) |d| {
+        // Review of #797: a territory's likely script never overrides
+        // one asked for ("zh_Hans_TW" isn't "zh_Hant").
+        if (scriptFits(d.id, scr)) return d;
+    };
     return find(lang);
+}
+
+/// Whether locale `id` is in script `scr` as far as its id says: no
+/// script asked, or none in the id, or the same one.
+fn scriptFits(id: []const u8, scr: []const u8) bool {
+    if (scr.len == 0) return true;
+    var parts = std.mem.splitScalar(u8, id, '_');
+    _ = parts.next();
+    const second = parts.next() orelse return true;
+    if (second.len != 4) return true; // a territory: the language's own script
+    return std.mem.eql(u8, second, scr);
 }
 
 fn find(id: []const u8) ?*const Data {
@@ -72,6 +87,12 @@ fn search(comptime T: type, items: []const T, id: []const u8) ?usize {
 }
 
 const Alias = struct { []const u8, []const u8 };
+
+/// Review of #797: tests of particular languages' data run on a build
+/// holding them all; a narrowed one (`-Dcldr-locales`) skips them.
+fn allHeld() !void {
+    if (build_options.cldr_locales.len != 0) return error.SkipZigTest;
+}
 
 /// The locales held: every one the tables have, or those the build
 /// names (`-Dcldr-locales=en,de-CH`, CLDR's ids with `-` or `_`), with
@@ -157,6 +178,7 @@ fn expectNumber(expected: []const u8, tag: []const u8, value: anytype, opts: num
 }
 
 test "dates as CLDR writes them: German, American and British English, French, Japanese, Russian, Arabic" {
+    try allHeld();
     const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     const t: calendar.PlainTime = .{ .hour = 9, .minute = 30 };
     const dt: calendar.PlainDateTime = .{ .date = d, .time = t };
@@ -183,6 +205,7 @@ test "dates as CLDR writes them: German, American and British English, French, J
 }
 
 test "#797: every modern locale, scripts and likely scripts: Serbian Latin, Montenegro, Welsh, Georgian, Traditional Chinese, Hong Kong, Kenya" {
+    try allHeld();
     const d: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 9 };
     try testing.expect(held.locales.len >= 400);
     try expectDate("9. decembar 2026.", "sr_Latn", d, .{ .date = .long });
@@ -214,6 +237,7 @@ fn expectDuration(expected: []const u8, tag: []const u8, d: calendar.Duration, s
 }
 
 test "#798: relative times in the user's language, plurals by zui.plural, as ICU 78 writes them (de, ru, ar, ja)" {
+    try allHeld();
     try expectPhrase("gestern", "de", -1, .day, .long);
     try expectPhrase("in 2 Tagen", "de", 2, .day, .long);
     try expectPhrase("vor 5 Stunden", "de", -5, .hour, .long);
@@ -239,6 +263,7 @@ test "#798: relative times in the user's language, plurals by zui.plural, as ICU
 }
 
 test "#798: durations in the user's language: units by zui.plural, joined by the language's unit lists" {
+    try allHeld();
     const d: calendar.Duration = .{ .hours = 1, .minutes = 30, .seconds = 5 };
     try expectDuration("1 Stunde, 30 Minuten und 5 Sekunden", "de", d, .long);
     try expectDuration("1 Std., 30 Min.", "de", .{ .hours = 1, .minutes = 30 }, .short); // two: the pair's own
@@ -265,6 +290,7 @@ test "#798: every locale's relative times and durations are text, every unit, wi
 }
 
 test "#798: ranges joined as the language joins them" {
+    try allHeld();
     const a: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 3 };
     const b: calendar.PlainDate = .{ .year = 2026, .month = 12, .day = 5 };
     var buf: [128]u8 = undefined;
@@ -305,6 +331,7 @@ test "every locale's patterns format every style, field set and clock" {
 }
 
 test "numbers as CLDR writes them" {
+    try allHeld();
     try expectNumber("1,234,567.891", "en_US", 1234567.891, .{});
     try expectNumber("1.234.567,891", "de_DE", 1234567.891, .{});
     try expectNumber("1\u{202f}234\u{202f}567,891", "fr", 1234567.891, .{});
@@ -327,4 +354,12 @@ test "first weekdays by territory" {
     try testing.expectEqual(.saturday, firstWeekday(locale.parse("ar_EG").?));
     try testing.expectEqual(.monday, firstWeekday(locale.parse("en").?)); // the world's
     try testing.expectEqual(.monday, firstWeekday(locale.parse("xx_QQ").?));
+}
+
+test "review of #797: a territory's likely script doesn't override one asked for" {
+    try testing.expect(!scriptFits("zh_Hant", "Hans"));
+    try testing.expect(scriptFits("zh_Hant", "Hant"));
+    try testing.expect(scriptFits("zh_Hant", ""));
+    try testing.expect(scriptFits("pt_PT", "Latn"));
+    try testing.expect(scriptFits("de", "Latn"));
 }

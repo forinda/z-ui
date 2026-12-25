@@ -2682,7 +2682,9 @@ fn dndEnterTarget(top: *Window) Error!void {
     switch (out.target) {
         .none => {},
         .ours => |o| {
-            o.w.push(.{ .drag_enter = top.dndKinds(o.at.x, o.at.y) });
+            var e = top.dndKinds(o.at.x, o.at.y);
+            e.own = true; // review of #795: one of the app's windows
+            o.w.push(.{ .drag_enter = e });
             // #949 review: its frame says whether it takes it
             // (`acceptDrag`): a drop waits for that, or the Status time.
             out.status_owed = true;
@@ -9455,8 +9457,12 @@ test "x11: #929: wait paces the other windows too: one due wakes it" {
     // A message the server sent first may end a wait early: wait again
     // until the other window is due. Paced by the first's 60 s alone, the
     // first wait would outlast the bound.
-    while (!o.canDraw() and Connection.now() - t < 5_000) _ = try w.wait(null);
+    // Review: a few messages at most come first; a wait that returned at
+    // once every time (not paced at all) would run past the count.
+    var waits: usize = 0;
+    while (!o.canDraw() and Connection.now() - t < 5_000 and waits < 16) : (waits += 1) _ = try w.wait(null);
     try testing.expect(Connection.now() - t < 5_000);
+    try testing.expect(waits < 16);
     try testing.expect(o.canDraw());
 }
 
@@ -12414,7 +12420,7 @@ test "x11: #933: a drag out brought back over the app's windows: drag_enter and 
     _ = takeAll(&w, &evs);
     try moveTo(f, &w, 120, 60, 0);
     try testing.expectEqual(1, sentMsgs(f, a.xdnd_leave, &out).len);
-    try testing.expectEqual(Event{ .drag_enter = .{ .x = 20, .y = 10, .text = true } }, takeAll(&w, &evs)[0]);
+    try testing.expectEqual(Event{ .drag_enter = .{ .x = 20, .y = 10, .text = true, .own = true } }, takeAll(&w, &evs)[0]);
     try moveTo(f, &w, 125, 60, 0);
     try testing.expectEqual(Event{ .drag_motion = .{ .x = 25, .y = 10 } }, takeAll(&w, &evs)[0]);
     try testing.expectEqual(Cursor.no_drop, w.dnd_cursor.?);

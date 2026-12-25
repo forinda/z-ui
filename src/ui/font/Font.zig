@@ -451,8 +451,10 @@ fn lineHeight(f: *const Font) u16 {
 /// #796: a glyph's vertical origin: how far above its baseline the top
 /// of its vertical line box is, in design units (HarfBuzz's
 /// `get_glyph_v_origin` y): VORG's, else vmtx's top side bearing above
-/// the glyph's top, else the ascender.
-pub fn vOriginY(f: *const Font, glyph: u16) i16 {
+/// the glyph's top (from its outline: a CFF glyph's, an instance's as
+/// varied; review of #796), else the ascender. `gpa` holds one glyph's
+/// points while its outline is read.
+pub fn vOriginY(f: *const Font, gpa: std.mem.Allocator, glyph: u16) error{OutOfMemory}!i16 {
     if (f.vorg) |v| {
         const n = be(u16, v, 6).?;
         var lo: usize = 0;
@@ -465,12 +467,43 @@ pub fn vOriginY(f: *const Font, glyph: u16) i16 {
         }
         return be(i16, v, 4).?;
     }
-    if (f.vmtx) |m| if (glyph < f.num_glyphs) if (f.glyphBox(glyph)) |box| {
+    if (f.vmtx) |m| if (glyph < f.num_glyphs) if (try f.glyphTop(gpa, glyph)) |top| {
         const at = if (glyph < m.long) 4 * @as(usize, glyph) + 2 else 4 * @as(usize, m.long) + 2 * @as(usize, glyph - m.long);
         const tsb = be(i16, m.table, at).?;
-        return @intCast(std.math.clamp(@as(i32, tsb) + box.y_max, -32768, 32767));
+        return @intCast(std.math.clamp(@as(i32, tsb) + top, -32768, 32767));
     };
     return f.ascender;
+}
+
+/// The top of a glyph's ink, in design units: a default instance's glyf
+/// header, else its outline's highest point (on or off the curve, as
+/// HarfBuzz's extents); null for an empty or unreadable glyph.
+fn glyphTop(f: *const Font, gpa: std.mem.Allocator, glyph: u16) error{OutOfMemory}!?i16 {
+    if (!f.varied and f.hasGlyf()) return if (f.glyphData(glyph)) |d| be(i16, d, 8) else null;
+    const Top = struct {
+        y: ?f32 = null,
+        fn see(t: *@This(), p: Point) void {
+            t.y = @max(t.y orelse p.y, p.y);
+        }
+        pub fn moveTo(t: *@This(), p: Point) void {
+            t.see(p);
+        }
+        pub fn lineTo(t: *@This(), p: Point) void {
+            t.see(p);
+        }
+        pub fn quadTo(t: *@This(), c: Point, p: Point) void {
+            t.see(c);
+            t.see(p);
+        }
+        pub fn close(_: *@This()) void {}
+    };
+    var top: Top = .{};
+    f.outline(gpa, glyph, &top) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const y = top.y orelse return null;
+    return @intFromFloat(std.math.clamp(@ceil(y), -32768, 32767));
 }
 
 /// The glyph's bounding box, or null for empty glyphs (space). CFF
@@ -1033,27 +1066,48 @@ test "#796: vertical metrics: vmtx's advances, VORG's origins; without them the 
     try testing.expectEqual(1000, f.vAdvance(0));
     try testing.expectEqual(1200, f.vAdvance(1));
     try testing.expectEqual(1200, f.vAdvance(7)); // past the long ones: the last's
-    try testing.expectEqual(880, f.vOriginY(0));
-    try testing.expectEqual(900, f.vOriginY(3));
+    try testing.expectEqual(880, try f.vOriginY(testing.allocator, 0));
+    try testing.expectEqual(900, try f.vOriginY(testing.allocator, 3));
     // None of them: the line's height, origins at the ascender.
     var plain: TestFont = .{};
     defer plain.deinit();
     const g = try Font.parse(try plain.build(false));
     try testing.expectEqual(1000, g.vAdvance(1));
-    try testing.expectEqual(800, g.vOriginY(1));
+    try testing.expectEqual(800, try g.vOriginY(testing.allocator, 1));
     // vmtx without VORG: the top side bearing over the glyph's top.
     std.mem.writeInt(i16, vmtx[6..8], 50, .big);
     var no_vorg: TestFont = .{ .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = &vmtx } } };
     defer no_vorg.deinit();
     const h = try Font.parse(try no_vorg.build(false));
-    try testing.expectEqual(50 + h.glyphBox(1).?.y_max, h.vOriginY(1));
+    try testing.expectEqual(50 + h.glyphBox(1).?.y_max, try h.vOriginY(testing.allocator, 1));
+    // A CFF glyph's top is its outline's, not the font's box (review of
+    // #796): the vertical origin moves with each glyph.
+    var cff: TestFont = .{ .cff = true, .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = &vmtx } } };
+    defer cff.deinit();
+    const k = try Font.parse(try cff.build(false));
+    var top: struct {
+        y: f32 = -1e9,
+        pub fn moveTo(s: *@This(), p: Point) void {
+            s.y = @max(s.y, p.y);
+        }
+        pub fn lineTo(s: *@This(), p: Point) void {
+            s.y = @max(s.y, p.y);
+        }
+        pub fn quadTo(s: *@This(), c: Point, p: Point) void {
+            s.y = @max(s.y, @max(c.y, p.y));
+        }
+        pub fn close(_: *@This()) void {}
+    } = .{};
+    try k.outline(testing.allocator, 1, &top);
+    try testing.expect(top.y < @as(f32, @floatFromInt(k.bbox.y_max)));
+    try testing.expectEqual(50 + @as(i32, @intFromFloat(@ceil(top.y))), try k.vOriginY(testing.allocator, 1));
     // A vmtx shorter than vhea says, or a VORG cut short: not used.
     for ([_]usize{ 0, 4, 19 }) |n| {
         var cut: TestFont = .{ .extra = &.{ .{ .tag = "vhea", .data = &vhea }, .{ .tag = "vmtx", .data = vmtx[0..n] }, .{ .tag = "VORG", .data = vorg[0 .. n % 12] } } };
         defer cut.deinit();
         const c = try Font.parse(try cut.build(false));
         try testing.expectEqual(1000, c.vAdvance(1));
-        try testing.expectEqual(800, c.vOriginY(3));
+        try testing.expectEqual(800, try c.vOriginY(testing.allocator, 3));
     }
 }
 

@@ -722,7 +722,7 @@ pub const Clipboard = struct {
                     // Our own may be a move only: either suits a drop here.
                     const actions: u32 = if (ours) op.action_copy | op.action_move else op.action_copy;
                     if (cb.device_version >= 3) try c.request(id, op.offer_set_actions, .{ actions, @as(u32, op.action_copy) });
-                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris, .png = png, .jpeg = jpeg } });
+                    events.push(.{ .drag_enter = .{ .x = x * scale, .y = y * scale, .text = o.text != null, .uris = o.uris, .png = png, .jpeg = jpeg, .own = ours } });
                 },
                 op.device_motion => {
                     _ = try r.uint(); // time

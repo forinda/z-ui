@@ -60,7 +60,13 @@ pub fn main(init: std.process.Init) !void {
         \\
     );
     var ids: std.ArrayList([]const u8) = .empty;
-    for (args[2..]) |a| try ids.append(arena, std.mem.span(a));
+    // Review of #797: a variant ("be-tarask", "ca-ES-valencia",
+    // "el-polyton") no `zui.locale.Locale` can name is left out.
+    // ponytail: until locales carry variants.
+    for (args[2..]) |a| {
+        const id = std.mem.span(a);
+        if (!hasVariant(id)) try ids.append(arena, id);
+    }
     std.mem.sort([]const u8, ids.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
@@ -261,6 +267,15 @@ fn capitalized(arena: std.mem.Allocator, word: []const u8) ![]const u8 {
     var buf: [4]u8 = undefined;
     const n = std.unicode.utf8Encode(up, &buf) catch return word;
     return std.mem.concat(arena, u8, &.{ buf[0..n], word[len..] });
+}
+
+/// Whether a CLDR id has a part past language, script and territory: one
+/// of five letters or more, or a digit then three.
+fn hasVariant(id: []const u8) bool {
+    var parts = std.mem.tokenizeAny(u8, id, "-_");
+    _ = parts.next();
+    while (parts.next()) |p| if (p.len >= 5 or (p.len == 4 and std.ascii.isDigit(p[0]))) return true;
+    return false;
 }
 
 fn readJson(arena: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) !Value {

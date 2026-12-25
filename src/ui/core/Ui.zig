@@ -3704,7 +3704,8 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
         window.cancelDrag();
     }
     const a = if (ui.drags.active) |*a| a else return;
-    if (a.outside or a.tried) return;
+    // Review of #795: one another window handed over is that window's.
+    if (a.outside or a.tried or a.from != null) return;
     const p = pointer orelse return;
     if (p.x >= 0 and p.y >= 0 and p.x < width and p.y < height) return;
     a.tried = true;
@@ -3714,18 +3715,29 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
     const exportable = drag.exportable(a.kind);
     if (!exportable and !ui.hasOtherWindows()) return;
     const data: []const u8 = if (exportable) a.data else "";
+    // Review of #795: the copy the other windows take kept first, so a
+    // drag handed out always has it; none for them, the drag stays in.
+    var kept: ?OwnDrag = null;
+    if (ui.hasOtherWindows()) {
+        const kind = ui.gpa.dupe(u8, a.kind) catch return;
+        const copy = ui.gpa.dupe(u8, a.data) catch {
+            ui.gpa.free(kind);
+            return;
+        };
+        kept = .{ .window = ui.building, .kind = kind, .data = copy, .actions = a.actions };
+    }
     a.exported = window.startDrag(&.{.{ .mime = a.kind, .data = data }}, a.actions, a.icon) catch |err| blk: {
         log.warn("drag and drop: handing a drag to other apps failed: {t}", .{err});
         break :blk false;
     };
-    if (!a.exported or !ui.hasOtherWindows()) return;
-    ui.dropOwnDrag();
-    const kind = ui.gpa.dupe(u8, a.kind) catch return;
-    const copy = ui.gpa.dupe(u8, a.data) catch {
-        ui.gpa.free(kind);
+    const k = kept orelse return;
+    if (!a.exported) {
+        ui.gpa.free(k.kind);
+        ui.gpa.free(k.data);
         return;
-    };
-    ui.own_drag = .{ .window = ui.building, .kind = kind, .data = copy, .actions = a.actions };
+    }
+    ui.dropOwnDrag();
+    ui.own_drag = k;
 }
 
 /// #795: a drag one of the app's windows handed out (`Ui.own_drag`).
@@ -5783,7 +5795,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         // The app's own drag back from outside stays the app's; one
         // another of its windows handed out is that window's (#795).
         .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) {
-            if (ui.own_drag) |o| if (o.window != ui.building) {
+            // Only a drag the platform says is ours (review of #795).
+            if (ui.own_drag) |o| if (d.own and o.window != ui.building) {
                 try ui.drags.startFrom(@backingInt(o.window), .{ .kind = o.kind, .data = o.data, .actions = o.actions });
                 continue;
             };

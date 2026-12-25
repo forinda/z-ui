@@ -346,7 +346,8 @@ pub fn formatDuration(w: *std.Io.Writer, d: Duration, style: DurationStyle, name
 /// What goes before the unit at `place` (from 1) of `shown`: the pair's
 /// own between two, the end's before the last of more, else the middle.
 fn separator(words: *const Words, s: usize, place: usize, shown: usize) []const u8 {
-    if (shown == 2) if (words.lists_two) |t| return t[s];
+    // Two units: the pair's own, else the middle's (never the end's).
+    if (shown == 2) return if (words.lists_two) |t| t[s] else words.lists[s];
     if (place + 1 == shown) if (words.lists_end) |e| return e[s];
     return words.lists[s];
 }
@@ -604,4 +605,18 @@ test "#587: equal at the precision shown: fractions to their digits, offsets to 
     const x = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 9, 0), &z1, .compatible);
     const y = try ZonedDateTime.fromLocal(at(ymd(2026, 1, 3), 11, 0), &z2, .compatible);
     try expectRange("09:00 \u{2013} 11:00 UTC+1", x, y, .{ .fields = .{ .hour = true, .minute = true, .zone = .offset } }, .dash);
+}
+
+test "review of #798: two units without a pair's own separator take the middle's, not the end's" {
+    var words = english;
+    words.lists_end = .{ " and ", " & ", " " };
+    var names = fmt.english;
+    names.range = words;
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatDuration(&w, .{ .hours = 1, .minutes = 30 }, .long, &names);
+    try std.testing.expectEqualStrings("1 hour, 30 minutes", w.buffered());
+    w = .fixed(&buf);
+    try formatDuration(&w, .{ .hours = 1, .minutes = 30, .seconds = 5 }, .long, &names);
+    try std.testing.expectEqualStrings("1 hour, 30 minutes and 5 seconds", w.buffered());
 }
