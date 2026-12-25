@@ -7606,6 +7606,87 @@ test "#925: connect: a lock and its surfaces with no toplevel; xdg_wm_base still
     try testing.expectEqualStrings("xdg_wm_base", diag.missing_global orelse return error.TestNoName);
 }
 
+test "#925: Ui.run on connect: no toplevel nor decoration asked; the layer drawn; the compositor closing it ends run" {
+    const Ui = @import("../../core/Ui.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4, .decoration = true, .activation = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main: u32 = 0,
+        layer: u32 = 0,
+        surface: u32 = 0,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            if (fr.window_id == .main) {
+                app.main += 1;
+                return;
+            }
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            const o = app.ui.platformWindow(Window, fr.window_id).?;
+            if (app.layer == 0) try app.fake.server.request(o.layer_surface, 1, .{}); // closed
+            app.layer = o.layer_surface;
+            app.surface = o.surface;
+        }
+    };
+    var app: App = .{ .fake = &f, .ui = &ui };
+    _ = try ui.openWindow(.{ .layer = .{ .width = 200, .height = 30 } });
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(0, app.main);
+    try testing.expect(app.layer != 0);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+    try testing.expectEqual(0, f.toplevel);
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2)); // no xdg_surface
+    try testing.expectEqual(0, countLogged(&f, f.decoration_manager, op.decoration_manager_get_toplevel_decoration));
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_activate));
+    try testing.expect(f.find(0, app.surface, op.surface_attach) != null); // drawn
+    try testing.expect(f.find(0, app.layer, 7) != null); // destroyed
+}
+
+test "#925: connect: activate and raise send nothing, there is no surface to name" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try w.activate("launcher-token");
+    try w.raise();
+    try settle(&w);
+    w.close();
+    f.join();
+    try testing.expect(f.activation_id != 0);
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_activate));
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_get_token));
+}
+
+test "#925: connect and a layer on it out of memory: an error, nothing leaked" {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .decoration = true, .activation = true };
+        defer f.closePool();
+        try f.init();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        // connect itself allocates nothing: it can't fail for memory.
+        var w = try Window.connect(failing.allocator(), f.client, null);
+        const done = if (w.openLayer(.{ .width = 200, .height = 30 })) |o| blk: {
+            o.close();
+            break :blk true;
+        } else |err| blk: {
+            try testing.expectEqual(error.OutOfMemory, err);
+            break :blk false;
+        };
+        w.close();
+        f.join();
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (done) break;
+    }
+    try testing.expect(i > 0);
+}
+
 /// How many requests to (object, opcode) the fake has seen.
 fn countLogged(f: *Fake, object: u32, opcode: u16) usize {
     var n: usize = 0;

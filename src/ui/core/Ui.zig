@@ -738,10 +738,10 @@ pub const Windows = struct {
     /// frame's `Frame.closeWindow` gives one); one asked for and not
     /// open yet never opens. The main window closes as another does
     /// (#563): `run` returns once no window is open. Nothing for one
-    /// closed already.
+    /// closed already, nor for a main window that never was (#925).
     pub fn close(ws: *Windows, id: WindowId) void {
         if (id == .main) {
-            ws.close_main = true;
+            if (!ws.main_gone) ws.close_main = true;
             return;
         }
         for (ws.queued.items, 0..) |q, i| if (q.id == id) {
@@ -3548,10 +3548,11 @@ pub fn openWindow(ui: *Ui, opts: WindowOptions) error{ OutOfMemory, TooManyWindo
     return ui.windows.openWindow(opts);
 }
 
-/// Asks to lock the session (#808) on `run`'s next turn, before `run`
-/// or from outside a frame: `Frame.lockSession`'s. With a window of no
-/// surface of its own (#925, `connect`) the lock's surfaces are all the
-/// app shows.
+/// Asks to lock the session (#808) on `run`'s next turn: before `run`,
+/// on its thread (a plain write: not from another thread while `run`
+/// goes, it wakes nothing). Inside a frame, `Frame.lockSession`. With a
+/// window of no surface of its own (#925, `connect`) the lock's
+/// surfaces are all the app shows.
 pub fn lockSession(ui: *Ui) void {
     ui.windows.lock_ask = true;
 }
@@ -3700,7 +3701,13 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// (`openWindow(.{ .layer })`) or the session lock (`lockSession`)
 /// asked before `run` are all it builds, the first open hearing what is
 /// no window's; it returns once none is open nor asked for and no lock
-/// is asked or held, after its first turn when nothing was asked.
+/// is asked or held, after its first turn when nothing was asked. A
+/// layer the compositor closes before its first configure (no output
+/// yet, at login) fails to open: with nothing else asked, `run`
+/// returns at startup.
+// ponytail: a layer failing for want of an output isn't waited on;
+// keep it queued until an output comes, as `syncLock` waits for one,
+// if a login-time panel needs it.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
     // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
@@ -10493,6 +10500,8 @@ const Surfaces = struct {
     main_open: ?bool = null,
     state: platform_frame.LockState = .none,
     unlock: bool = false,
+    /// A Quit shared by every window: closes the main one.
+    quit: bool = false,
 
     fn build(app: *Surfaces, f: *Frame) !void {
         if (f.window_id == .main) {
@@ -10518,6 +10527,7 @@ const Surfaces = struct {
             app.state = f.lockState();
             if (app.unlock) f.unlockSession();
         }
+        if (app.quit) f.closeWindowOf(.main);
     }
 
     fn at(app: *const Surfaces, id: WindowId) usize {
@@ -10623,6 +10633,33 @@ test "#925: Ui.lockSession before run with no main window: a lock surface an out
     try ui2.run(std.testing.io, &r, &app2, Surfaces.build);
     try testing.expect(!r.ended);
     try testing.expectEqual(0, app2.len + app2.main);
+}
+
+test "#925: closing the main window that isn't there, from a layer's or a lock surface's frame, ends nothing" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 1;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{ .quit = true };
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(w.ended); // ran its time out: the layer and the lock stay
+    try testing.expect(ui.windows.isOpen(a));
+    try testing.expectEqual(.locked, ui.windows.lock_state);
+    try testing.expectEqual(0, app.main);
+    // Unlocked and the layer ended: now run returns.
+    app.unlock = true;
+    ui.platformWindow(Headless, a).?.endLayer();
+    clickAt(ui.platformWindow(Headless, app.ids[1]).?, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, ui.windows.open.items.len);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try testing.expect(!w.ended);
 }
 
 test "#925: a lock with no output yet keeps run going; locking, then an output: its surface built" {
