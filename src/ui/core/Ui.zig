@@ -4110,9 +4110,8 @@ fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
         ws.next += 1;
         x.* = .{ .id = id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) }, .lock = true };
         x.loop.window_frame = windowFrameOf(w);
-        // Named for screen readers (its AT-SPI frame).
-        // ponytail: appended after the app's windows, so past
-        // `Bridge.max_windows` open a lock surface isn't exported.
+        // Named for screen readers (its AT-SPI frame), listed first
+        // while locked (`accessibleViews`, #926).
         x.state.title.appendSlice(ws.gpa, "Lock Screen") catch {};
         ws.open.appendAssumeCapacity(x);
     }
@@ -4274,9 +4273,7 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     // What it held awake goes with it.
     ui.keep_awake = .{};
     ui.syncAwake() catch {};
-    // ponytail: screen readers still see the main window's last tree
-    // (an AT-SPI frame with its nodes) until `run` ends; the bridge has
-    // no main window to take away yet.
+    // Screen readers no longer see it (`accessibleViews`, #926).
     return true;
 }
 
@@ -4791,14 +4788,29 @@ fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
 /// built), and the others' in `others`.
 fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
     var v = accessibleView(ui, focused);
+    const open = ui.windows.open.items;
+    // Locked (#926), the lock surfaces first, the one with the keyboard
+    // first of all: what the user sees; the app's windows after them.
+    const locked = ui.windows.lock_state == .locked;
+    const lead: ?usize = if (locked) for (open, 0..) |x, i| {
+        if (x.lock and x.loop.focused) break i;
+    } else null else null;
     var n: usize = 0;
-    for (ui.windows.open.items) |x| {
-        if (n == others.len) break;
+    for (0..3) |pass| for (open, 0..) |x, i| {
+        const take = switch (pass) {
+            0 => i == lead,
+            1 => locked and x.lock and i != lead,
+            else => !(locked and x.lock),
+        };
+        if (!take or n == others.len) continue;
         others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
         others[n].window = @backingInt(x.id);
         others[n].source = ui.text_source;
         n += 1;
-    }
+        if (pass < 2) v.main_at = @intCast(n);
+    };
+    // Gone (#563) or never there (#925): not one screen readers see.
+    if (ui.windows.main_gone) v.main_at = null;
     v.others = others[0..n];
     v.source = ui.text_source;
     return v;
