@@ -33,6 +33,11 @@ const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
 const animate = @import("../core/animate.zig");
 const Color = @import("../render/color.zig").Color;
+const builtin = @import("builtin");
+const path = @import("../render/path.zig");
+const Radii = @import("../render/DrawList.zig").Radii;
+const Style = @import("../core/theme.zig").Style;
+const Theme = @import("../core/theme.zig").Theme;
 
 /// Two presses closer than this (ms) are a double click: the desktop's
 /// time (`Frame.system.double_click_ms`), else GTK's default, 400.
@@ -115,6 +120,249 @@ pub fn focusEdge(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void 
     const w = @round(2 * f.scale);
     const r: Rect = .{ .x = rect.x - w, .y = rect.y - w, .w = rect.w + 2 * w, .h = rect.h + 2 * w };
     try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
+}
+
+/// The focus ring as a style's `outline` says (#952): `width` logical
+/// px (under 1, 2: a ring stays seen), `offset` out from `rect` (negative
+/// inside), in its color (null, or in high contrast, the accent); null
+/// is `focusRing`'s. Only once the keyboard is in use.
+pub fn focusOutline(f: *Ui.Frame, rect: Rect, radius: f32, outline: ?Style.Outline) error{OutOfMemory}!void {
+    if (!f.focusVisible()) return;
+    try focusEdgeWith(f, rect, radius, outline);
+}
+
+/// `focusEdge` as a style's `outline` says (`focusOutline`): a text
+/// control's focused edge, whatever brought the focus.
+pub fn focusEdgeWith(f: *Ui.Frame, rect: Rect, radius: f32, outline: ?Style.Outline) error{OutOfMemory}!void {
+    const o = outline orelse return focusEdge(f, rect, radius);
+    const wl = length(o.width);
+    const w = @max(1, @round((if (wl < 1) 2 else wl) * f.scale));
+    const off = @round(offsetOf(o.offset) * f.scale);
+    const inner = grow(rect, off);
+    if (!(inner.w > 0 and inner.h > 0)) return;
+    // In high contrast `Look.of` left its color out: the accent.
+    try f.draw(.{ .border = .{ .bounds = grow(inner, w), .color = o.color orelse f.theme.colors.accent, .width = w, .radius = .all(@max(0, radius + off) + w) } });
+}
+
+/// A widget's own look from its style (#952): what `paintBox` draws
+/// and `focusOutline` rings with. Its paints and shadows are dropped in
+/// high contrast, where the theme's fills and edges are drawn: an
+/// app's paint never lowers the contrast the theme holds to.
+pub const Look = struct {
+    background: ?Style.Paint = null,
+    border: ?Style.Border = null,
+    /// At most `Style.max_shadows`.
+    shadows: []const Style.Shadow = &.{},
+    outline: ?Style.Outline = null,
+    /// Drawn under `background`, after the outer shadows: what keeps a
+    /// translucent paint on a popup or dialog opaque.
+    under: ?Color = null,
+
+    /// `s`'s look in `f`: its paints in normal contrast; in high
+    /// contrast only its outline's width and offset.
+    pub fn of(f: *const Ui.Frame, s: Style) Look {
+        if (f.high_contrast) return .{ .outline = if (s.outline) |o| .{ .width = o.width, .offset = o.offset } else null };
+        return .{ .background = s.background, .border = s.border, .shadows = s.shadows[0..@min(s.shadows.len, Style.max_shadows)], .outline = s.outline };
+    }
+
+    /// This look without its background: a widget's own fill shown (a
+    /// selected row's, a hovered tab's).
+    pub fn bare(l: Look) Look {
+        var out = l;
+        out.background = null;
+        return out;
+    }
+};
+
+/// A style `beginStyled` started: its tokens laid over the theme until
+/// `end`, its look for the widget to draw.
+pub const Styled = struct {
+    f: *Ui.Frame,
+    look: Look,
+
+    /// Ends the style's tokens.
+    pub fn end(s: Styled) void {
+        s.f.pop();
+    }
+};
+
+/// Starts a widget's style (#952): its tokens laid over the theme
+/// (`Frame.pushStyle`) until `Styled.end`, and its look resolved for
+/// `rect` as `i` finds it. In debug builds the text it draws in role
+/// `fg` is checked against its paints (`Theme.auditStyle`), warned of
+/// once each. `id`, `rect` and `i` are for its states (#953).
+pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, i: Interaction, fg: Theme.Role) error{OutOfMemory}!Styled {
+    _ = id;
+    _ = rect;
+    _ = i;
+    if (builtin.mode == .debug and !f.high_contrast and !style.isEmpty()) if (f.contrast_warned) |w| {
+        _ = w.checkStyle(f.theme, style, fg);
+    };
+    try f.pushStyle(style);
+    return .{ .f = f, .look = .of(f, style) };
+}
+
+/// Lengths a style gives are cut to this many logical px.
+pub const max_length = 4096;
+
+/// A style's length: at least 0, at most `max_length`; NaN and
+/// infinities 0.
+fn length(v: f32) f32 {
+    return if (v > 0 and std.math.isFinite(v)) @min(v, max_length) else 0;
+}
+
+/// A style's offset: finite, within ±`max_length`; else 0.
+fn offsetOf(v: f32) f32 {
+    return if (std.math.isFinite(v)) std.math.clamp(v, -max_length, max_length) else 0;
+}
+
+/// Draws a widget's box `rect` (pixels) with corners `radii` as `look`
+/// says (#952): its outer shadows (the last listed lowest, CSS's order),
+/// its background (`fill` when it has none; a solid one a `rect`
+/// command, a gradient a path), its inset shadows, its border. An edge
+/// of the widget's own goes after it, when `look.border` is null.
+pub fn paintBox(f: *Ui.Frame, rect: Rect, radii: Radii, look: Look, fill: ?Color) error{OutOfMemory}!void {
+    if (!(rect.w > 0 and rect.h > 0)) return;
+    const s = f.scale;
+    var k = look.shadows.len;
+    while (k > 0) {
+        k -= 1;
+        const sh = look.shadows[k];
+        if (sh.inset) continue;
+        const moved: Rect = .{ .x = rect.x + @round(offsetOf(sh.x) * s), .y = rect.y + @round(offsetOf(sh.y) * s), .w = rect.w, .h = rect.h };
+        try f.draw(.{ .shadow = .{ .bounds = moved, .color = sh.color, .blur = length(sh.blur) * s, .spread = length(sh.spread) * s, .radius = radii } });
+    }
+    const background: ?Style.Paint = if (look.background) |p| switch (p) {
+        .solid => p,
+        inline else => |g| if (g.stops.len > 0) p else null,
+    } else null;
+    if (background != null) if (look.under) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
+    if (background) |p| switch (p) {
+        .solid => |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } }),
+        else => {
+            const buf = try f.arena.create([18]path.Segment);
+            try f.draw(.{ .path = .{ .segments = path.roundedRect(buf, rect, radii), .paint = try paintAt(f, p, rect) } });
+        },
+    } else if (fill) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
+    k = look.shadows.len;
+    while (k > 0) {
+        k -= 1;
+        const sh = look.shadows[k];
+        if (!sh.inset) continue;
+        try f.draw(.{ .shadow = .{ .bounds = rect, .color = sh.color, .blur = length(sh.blur) * s, .spread = length(sh.spread) * s, .radius = radii, .inset = .{ .x = @round(offsetOf(sh.x) * s), .y = @round(offsetOf(sh.y) * s) } } });
+    }
+    if (look.border) |b| try paintBorder(f, rect, radii, b);
+}
+
+/// How far past its box `shadows` reach, in pixels (their offset,
+/// spread and 3 sigma of blur): a popup's margin on a surface of its
+/// own.
+pub fn shadowReach(f: *const Ui.Frame, shadows: []const Style.Shadow) f32 {
+    var r: f32 = 0;
+    for (shadows) |sh| if (!sh.inset) {
+        r = @max(r, (@max(@abs(offsetOf(sh.x)), @abs(offsetOf(sh.y))) + length(sh.spread) + 1.5 * length(sh.blur)) * f.scale);
+    };
+    return @ceil(r);
+}
+
+/// A border's width in pixels: none for 0, else at least one, whole.
+fn borderWidth(f: *const Ui.Frame, w: f32) f32 {
+    const l = length(w);
+    return if (l > 0) @max(1, @round(l * f.scale)) else 0;
+}
+
+/// `b` inside `rect`: one width and a color a `border` command; else
+/// the box less its inside, each side inset by its width and each inner
+/// corner's radius less the wider side beside it: the inside wound the
+/// other way, so where a side of no width puts the two edges on each
+/// other they cancel exactly (even-odd would count a half-covered pixel
+/// twice, a seam).
+fn paintBorder(f: *Ui.Frame, rect: Rect, radii: Radii, b: Style.Border) error{OutOfMemory}!void {
+    const w = if (b.sides) |sd| sd else @as([4]f32, @splat(b.width));
+    const top = borderWidth(f, w[0]);
+    const right = borderWidth(f, w[1]);
+    const bottom = borderWidth(f, w[2]);
+    const left = borderWidth(f, w[3]);
+    if (top + right + bottom + left == 0) return;
+    if (top == right and top == bottom and top == left and b.paint == .solid)
+        return f.draw(.{ .border = .{ .bounds = rect, .color = b.paint.solid, .width = top, .radius = radii } });
+    const buf = try f.arena.create([36]path.Segment);
+    const outer = path.roundedRect(buf[0..18], rect, radii).len;
+    const in: Rect = .{ .x = rect.x + left, .y = rect.y + top, .w = rect.w - left - right, .h = rect.h - top - bottom };
+    const fit = @import("../render/software.zig").fitRadii(rect, radii);
+    const inner_radii: Radii = .{
+        .top_left = @max(0, fit.top_left - @max(left, top)),
+        .top_right = @max(0, fit.top_right - @max(right, top)),
+        .bottom_right = @max(0, fit.bottom_right - @max(right, bottom)),
+        .bottom_left = @max(0, fit.bottom_left - @max(left, bottom)),
+    };
+    var hole_buf: [18]path.Segment = undefined;
+    const hole = path.roundedRect(&hole_buf, in, inner_radii);
+    const back = reverse(hole, buf[outer..][0..hole.len]);
+    const paint: path.Paint = switch (b.paint) {
+        .solid => |c| .{ .solid = c },
+        else => try paintAt(f, b.paint, rect),
+    };
+    try f.draw(.{ .path = .{ .segments = buf[0 .. outer + back.len], .paint = paint } });
+}
+
+/// `segs`, one closed contour of a move, lines and cubics and a close
+/// (`path.roundedRect`'s), wound the other way, into `out`.
+fn reverse(segs: []const path.Segment, out: []path.Segment) []const path.Segment {
+    if (segs.len < 2) return out[0..0];
+    const start = segs[0].move;
+    const n = segs.len - 2; // less the move and the close
+    out[0] = .{ .move = start };
+    var k = n;
+    while (k > 0) : (k -= 1) {
+        const before = if (k == 1) start else switch (segs[k - 1]) {
+            .line => |p| p,
+            .cubic => |c| c.to,
+            else => unreachable,
+        };
+        out[n - k + 1] = switch (segs[k]) {
+            .line => .{ .line = before },
+            .cubic => |c| .{ .cubic = .{ .c1 = c.c2, .c2 = c.c1, .to = before } },
+            else => unreachable,
+        };
+    }
+    out[n + 1] = .close;
+    return out[0 .. n + 2];
+}
+
+/// A style's paint at `rect` (pixels), its stops copied into the
+/// frame's arena (at most `Style.max_stops`, offsets held to 0..1): a
+/// linear one along its angle (non-finite: 180, top to bottom), its
+/// line as long as CSS's so the corners take the end stops; a radial
+/// one a circle around its center, its radius a fraction of half the
+/// box's diagonal.
+fn paintAt(f: *Ui.Frame, p: Style.Paint, rect: Rect) error{OutOfMemory}!path.Paint {
+    const given = switch (p) {
+        .solid => |c| return .{ .solid = c },
+        .linear => |g| g.stops,
+        .radial => |g| g.stops,
+    };
+    const stops = try f.arena.dupe(path.Stop, given[0..@min(given.len, Style.max_stops)]);
+    for (stops) |*st| st.offset = if (st.offset >= 0) @min(st.offset, 1) else 0;
+    const cx = rect.x + rect.w / 2;
+    const cy = rect.y + rect.h / 2;
+    return switch (p) {
+        .solid => unreachable,
+        .linear => |g| blk: {
+            const deg = if (std.math.isFinite(g.angle)) g.angle else 180;
+            const a = std.math.degreesToRadians(@mod(deg, 360));
+            const dx = @sin(a);
+            const dy = -@cos(a);
+            const half = (@abs(rect.w * dx) + @abs(rect.h * dy)) / 2;
+            break :blk .{ .linear = .{ .from = .{ .x = cx - dx * half, .y = cy - dy * half }, .to = .{ .x = cx + dx * half, .y = cy + dy * half }, .gradient = .{ .stops = stops } } };
+        },
+        .radial => |g| blk: {
+            const fx = if (std.math.isFinite(g.center.x)) std.math.clamp(g.center.x, -16, 16) else 0.5;
+            const fy = if (std.math.isFinite(g.center.y)) std.math.clamp(g.center.y, -16, 16) else 0.5;
+            const r = if (std.math.isFinite(g.radius)) std.math.clamp(g.radius, 0, 16) else 1;
+            break :blk .{ .radial = .{ .center = .{ .x = rect.x + rect.w * fx, .y = rect.y + rect.h * fy }, .radius = r * @sqrt(rect.w * rect.w + rect.h * rect.h) / 2, .gradient = .{ .stops = stops } } };
+        },
+    };
 }
 
 /// The smallest target a control takes, in logical px: WCAG 2.2's 2.5.8
@@ -600,4 +848,441 @@ test "#960: Ui.focus_visible always: the ring shows after a click too" {
     s.clickOn(s.bounds(.button, "One"));
     try s.frame();
     try std.testing.expect(t_ui.ringed(&s.f, s.bounds(.button, "One")));
+}
+
+const tst = std.testing;
+const t952 = struct {
+    const t_ui = @import("test_ui.zig");
+    const button_mod = @import("button.zig");
+    const box: Rect = .{ .x = 10, .y = 10, .w = 100, .h = 20 };
+    // Under the dark theme's text, readable.
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0x313244) }, .{ .offset = 1, .color = .hex(0x1e1e2e) } };
+
+    /// One button, from one call site: one id.
+    fn ok(f: *Ui.Frame, at: Rect, style: Style) !bool {
+        return button_mod.button(f, @src(), at, "OK", .{ .style = style });
+    }
+
+    fn painted(t: *t_ui.TestUi, look: Look, fill: ?Color) !Ui.Frame {
+        var f = try t.frame(200, 100, 1);
+        try paintBox(&f, box, .all(4), look, fill);
+        return f;
+    }
+};
+
+test "#952: a linear background is a path of the rounded box, its line along the angle as CSS's, the corners on the end stops" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Want = struct { angle: f32, from: path.Point, to: path.Point };
+    const h2 = std.math.sqrt1_2;
+    // 45 degrees on 100 x 20: the line half (100 + 20) / sqrt 2 / 2 long.
+    const half45: f32 = (100 + 20) * @as(f32, h2) / 2;
+    for ([_]Want{
+        .{ .angle = 180, .from = .{ .x = 60, .y = 10 }, .to = .{ .x = 60, .y = 30 } },
+        .{ .angle = 90, .from = .{ .x = 10, .y = 20 }, .to = .{ .x = 110, .y = 20 } },
+        .{ .angle = 0, .from = .{ .x = 60, .y = 30 }, .to = .{ .x = 60, .y = 10 } },
+        .{ .angle = 45, .from = .{ .x = 60 - half45 * h2, .y = 20 + half45 * h2 }, .to = .{ .x = 60 + half45 * h2, .y = 20 - half45 * h2 } },
+        .{ .angle = 450, .from = .{ .x = 10, .y = 20 }, .to = .{ .x = 110, .y = 20 } },
+        .{ .angle = std.math.nan(f32), .from = .{ .x = 60, .y = 10 }, .to = .{ .x = 60, .y = 30 } },
+        .{ .angle = std.math.inf(f32), .from = .{ .x = 60, .y = 10 }, .to = .{ .x = 60, .y = 30 } },
+    }) |w| {
+        const f = try T.painted(&t, .{ .background = .{ .linear = .{ .angle = w.angle, .stops = &T.stops } } }, .hex(0x123456));
+        try tst.expectEqual(null, T.t_ui.first(&f, .rect)); // the paint, not the fill
+        const p = T.t_ui.first(&f, .path).?;
+        var buf: [18]path.Segment = undefined;
+        try tst.expectEqualSlices(path.Segment, path.roundedRect(&buf, T.box, .all(4)), p.segments);
+        const lin = p.paint.linear;
+        try tst.expectApproxEqAbs(w.from.x, lin.from.x, 1e-3);
+        try tst.expectApproxEqAbs(w.from.y, lin.from.y, 1e-3);
+        try tst.expectApproxEqAbs(w.to.x, lin.to.x, 1e-3);
+        try tst.expectApproxEqAbs(w.to.y, lin.to.y, 1e-3);
+        try tst.expectEqualSlices(path.Stop, &T.stops, lin.gradient.stops);
+        try tst.expect(lin.gradient.stops.ptr != &T.stops); // copied: the app's may go
+    }
+    // A radial one: a circle from its center, the radius a fraction of
+    // half the diagonal.
+    const f = try T.painted(&t, .{ .background = .{ .radial = .{ .center = .{ .x = 0, .y = 1 }, .radius = 0.5, .stops = &T.stops } } }, null);
+    const r = T.t_ui.first(&f, .path).?.paint.radial;
+    try tst.expectEqual(path.Point{ .x = 10, .y = 30 }, r.center);
+    try tst.expectApproxEqAbs(@sqrt(@as(f32, 100 * 100 + 20 * 20)) / 4, r.radius, 1e-3);
+}
+
+test "#952: a translucent paint on a popup or dialog goes over its surface, after its shadows" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const shadows = [_]Style.Shadow{.{ .y = 2, .blur = 4, .color = .hexa(0x00000040) }};
+    const f = try T.painted(&t, .{ .background = .{ .solid = .hexa(0x3366ff40) }, .shadows = &shadows, .under = .hex(0x222222) }, .hex(0x222222));
+    const cmds = f.list.commands.items;
+    try tst.expectEqual(3, cmds.len);
+    try tst.expect(cmds[0] == .shadow);
+    try tst.expectEqual(Color.hex(0x222222), cmds[1].rect.color);
+    try tst.expectEqual(Color.hexa(0x3366ff40), cmds[2].rect.color);
+    // A popup styled so: the same.
+    var open = true;
+    var g = try t.frame(300, 200, 1);
+    const p = (try @import("popup.zig").beginPopup(&g, @src(), &open, .{ .x = 10, .y = 10, .w = 40, .h = 20 }, 120, 60, .{ .style = .{ .background = .{ .solid = .hexa(0x3366ff40) }, .shadows = &shadows } })).?;
+    try p.end();
+    var under: ?usize = null;
+    for (g.layers.items[g.layers.items.len - 1].list.commands.items, 0..) |c, k| if (c == .rect) {
+        if (under == null) {
+            try tst.expectEqual(g.theme.colors.surface, c.rect.color);
+            under = k;
+        } else {
+            try tst.expectEqual(Color.hexa(0x3366ff40), c.rect.color);
+            break;
+        }
+    };
+    try tst.expect(under != null);
+}
+
+test "#952: a disabled styled button shows the theme's disabled fill, not its paint" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 100, 1);
+    _ = try T.button_mod.button(&f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "OK", .{ .disabled = true, .style = .{ .background = .{ .linear = .{ .stops = &T.stops } } } });
+    try tst.expectEqual(null, T.t_ui.first(&f, .path));
+    try tst.expectEqual(f.theme.colors.control, T.t_ui.first(&f, .rect).?.color);
+}
+
+test "#952: a solid background is the same rect command a fill is; no look draws just the fill" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const a = try T.painted(&t, .{ .background = .{ .solid = .hex(0x336699) } }, .hex(0x123456));
+    const want: @FieldType(@import("../render/DrawList.zig").Command, "rect") = .{ .bounds = T.box, .color = .hex(0x336699), .radius = .all(4) };
+    try tst.expectEqual(1, a.list.commands.items.len);
+    try tst.expectEqual(want, a.list.commands.items[0].rect);
+    const b = try T.painted(&t, .{}, .hex(0x336699));
+    try tst.expectEqual(1, b.list.commands.items.len);
+    try tst.expectEqual(want, b.list.commands.items[0].rect);
+    const c = try T.painted(&t, .{}, null);
+    try tst.expectEqual(0, c.list.commands.items.len);
+    // A gradient of no stops paints nothing: the fill shows.
+    const d = try T.painted(&t, .{ .background = .{ .linear = .{ .stops = &.{} } } }, .hex(0x336699));
+    try tst.expectEqual(want, d.list.commands.items[0].rect);
+}
+
+test "#952: a border of per-side widths is the box less its inside, each side its width, an inner corner its radius less the wider side" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const red: Color = .hex(0xe01b24);
+    var f = try t.frame(120, 40, 1);
+    const sq: Rect = .{ .x = 10, .y = 10, .w = 40, .h = 20 };
+    try paintBox(&f, sq, .{}, .{ .border = .{ .sides = .{ 1, 4, 2, 8 }, .paint = .{ .solid = red } } }, null);
+    const p = T.t_ui.first(&f, .path).?;
+    try tst.expectEqual(path.FillRule.non_zero, p.rule);
+    const b = try t.render(&f);
+    defer tst.allocator.free(b.pixels);
+    const bg = b.pixels[0];
+    const ink = b.pixels[20 * b.stride + 10];
+    try tst.expect(ink != bg);
+    // Across the middle row: 8 px of left edge, the inside, 4 px of right.
+    for (10..50) |x| {
+        const want = x < 18 or x >= 46;
+        try tst.expectEqual(want, b.pixels[20 * b.stride + x] == ink);
+    }
+    // Down the middle column: 1 px of top, 2 of bottom.
+    for (10..30) |y| {
+        const want = y < 11 or y >= 28;
+        try tst.expectEqual(want, b.pixels[y * b.stride + 30] == ink);
+    }
+    // Rounded: the hole's top-left corner is 10 less the left's 8.
+    var g = try t.frame(120, 40, 1);
+    try paintBox(&g, sq, .all(10), .{ .border = .{ .sides = .{ 2, 2, 2, 8 }, .paint = .{ .solid = red } } }, null);
+    const segs = T.t_ui.first(&g, .path).?.segments;
+    var buf: [18]path.Segment = undefined;
+    const outer = path.roundedRect(&buf, sq, .all(10)).len;
+    // The outer fit to 10 (20 high), the hole 16 high from y 12: its
+    // top-left corner 10 - 8 = 2, so it starts 2 in from x 18.
+    try tst.expectEqual(path.Segment{ .move = .{ .x = 20, .y = 12 } }, segs[outer]);
+    // The wider side beside a corner takes its radius: a top of 8.
+    var top8 = try t.frame(120, 40, 1);
+    try paintBox(&top8, sq, .all(10), .{ .border = .{ .sides = .{ 8, 2, 2, 2 }, .paint = .{ .solid = red } } }, null);
+    try tst.expectEqual(path.Segment{ .move = .{ .x = 14, .y = 18 } }, T.t_ui.first(&top8, .path).?.segments[outer]);
+    // A width under a pixel is a pixel; 0 is none.
+    var thin = try t.frame(120, 40, 1);
+    try paintBox(&thin, sq, .{}, .{ .border = .{ .width = 0.3, .paint = .{ .solid = red } } }, null);
+    try tst.expectEqual(1, T.t_ui.first(&thin, .border).?.width);
+    // Sides of no width draw nothing, not even a seam where the inside's
+    // edge lies on the box's (a field's bottom line, round corners).
+    var z = try t.frame(120, 40, 1);
+    try paintBox(&z, sq, .all(8), .{ .border = .{ .sides = .{ 0, 0, 2, 0 }, .paint = .{ .solid = red } } }, null);
+    const zb = try t.render(&z);
+    defer tst.allocator.free(zb.pixels);
+    for (0..40) |y| for (0..120) |x| {
+        if (y >= 22) continue; // the bottom line and its corners, tapering up
+        try tst.expectEqual(zb.pixels[0], zb.pixels[y * zb.stride + x]);
+    };
+    try tst.expect(zb.pixels[29 * zb.stride + 30] != zb.pixels[0]);
+    // One width and a solid paint: the border command.
+    var h = try t.frame(120, 40, 2);
+    try paintBox(&h, sq, .all(3), .{ .border = .{ .width = 1.5, .paint = .{ .solid = red } } }, null);
+    try tst.expectEqual(@as(@FieldType(@import("../render/DrawList.zig").Command, "border"), .{ .bounds = sq, .color = red, .width = 3, .radius = .all(3) }), T.t_ui.first(&h, .border).?);
+}
+
+test "#952: shadows: outer ones under the box (the last listed lowest), moved by their offset in logical px; inset ones after its fill; damage takes their blur and spread" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const shadows = [_]Style.Shadow{
+        .{ .y = 2, .blur = 4, .color = .hexa(0x00000040) },
+        .{ .x = 1, .y = 6, .blur = 12, .spread = 3, .color = .hexa(0x00000020) },
+        .{ .y = 1, .blur = 2, .color = .hexa(0xffffff40), .inset = true },
+    };
+    var f = try t.frame(200, 100, 2);
+    try paintBox(&f, T.box, .all(4), .{ .shadows = &shadows }, .hex(0x336699));
+    const cmds = f.list.commands.items;
+    try tst.expectEqual(4, cmds.len);
+    try tst.expectEqual(Color.hexa(0x00000020), cmds[0].shadow.color);
+    try tst.expectEqual(Rect{ .x = 12, .y = 22, .w = 100, .h = 20 }, cmds[0].shadow.bounds);
+    try tst.expectEqual(24, cmds[0].shadow.blur);
+    try tst.expectEqual(6, cmds[0].shadow.spread);
+    try tst.expectEqual(null, cmds[0].shadow.inset);
+    try tst.expectEqual(Rect{ .x = 10, .y = 14, .w = 100, .h = 20 }, cmds[1].shadow.bounds);
+    try tst.expect(cmds[2] == .rect);
+    try tst.expectEqual(T.box, cmds[3].shadow.bounds);
+    try tst.expectEqual(path.Point{ .x = 0, .y = 2 }, cmds[3].shadow.inset.?);
+    // What a frame with them damages: the box, out to each shadow's
+    // spread and 3 sigma (1.5 blur) past its offset.
+    const damage = @import("../render/damage.zig");
+    const region = damage.diff(&.{}, cmds, .{ .x0 = 0, .y0 = 0, .x1 = 200, .y1 = 100 }, &.{}).?;
+    var all: ?damage.Area = null;
+    for (region.areas[0..region.len]) |a| all = .join(all, a);
+    try tst.expectEqual(0, all.?.x0); // to the window's edge
+    try tst.expect(all.?.y1 >= 22 + 20 + 6 + 36);
+    const one = damage.bounds(cmds[0], &.{}).?;
+    try tst.expect(one.x0 <= 12 - 42 and one.x1 >= 112 + 42 and one.y0 <= 22 - 42);
+    // At most `max_shadows`.
+    const many: [Style.max_shadows + 2]Style.Shadow = @splat(.{ .blur = 1, .color = .hexa(0x00000010) });
+    var g = try t.frame(200, 100, 1);
+    const look: Look = .of(&g, .{ .shadows = &many });
+    try tst.expectEqual(Style.max_shadows, look.shadows.len);
+}
+
+test "#952: hostile lengths and paints: NaN, negative and infinite widths, blurs, spreads and offsets are 0; a broken angle 180; stops past max_stops dropped, offsets held to 0..1" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const shadows = [_]Style.Shadow{
+        .{ .x = nan, .y = inf, .blur = -inf, .spread = nan, .color = .hexa(0x00000040) },
+        .{ .x = 1e30, .blur = 1e30, .spread = -5, .color = .hexa(0x00000040) },
+    };
+    var many: [Style.max_stops + 3]path.Stop = @splat(.{ .offset = 0.5, .color = .hex(0xffffff) });
+    many[0].offset = nan;
+    many[1].offset = -2;
+    many[2].offset = 9;
+    var f = try t.frame(200, 100, 1);
+    try paintBox(&f, T.box, .all(4), .{
+        .shadows = &shadows,
+        .background = .{ .radial = .{ .center = .{ .x = nan, .y = inf }, .radius = nan, .stops = &many } },
+        .border = .{ .width = nan, .paint = .{ .solid = .hex(0) } },
+    }, null);
+    const cmds = f.list.commands.items;
+    try tst.expectEqual(3, cmds.len); // two shadows and the paint; the border none
+    try tst.expectEqual(Rect{ .x = 10 + max_length, .y = 10, .w = 100, .h = 20 }, cmds[0].shadow.bounds);
+    try tst.expectEqual(max_length, cmds[0].shadow.blur);
+    try tst.expectEqual(0, cmds[0].shadow.spread);
+    try tst.expectEqual(T.box, cmds[1].shadow.bounds);
+    try tst.expectEqual(0, cmds[1].shadow.blur);
+    try tst.expectEqual(0, cmds[1].shadow.spread);
+    const r = cmds[2].path.paint.radial;
+    try tst.expectEqual(path.Point{ .x = 60, .y = 20 }, r.center);
+    try tst.expectApproxEqAbs(@sqrt(@as(f32, 100 * 100 + 20 * 20)) / 2, r.radius, 1e-3);
+    try tst.expectEqual(Style.max_stops, r.gradient.stops.len);
+    try tst.expectEqual(0, r.gradient.stops[0].offset);
+    try tst.expectEqual(0, r.gradient.stops[1].offset);
+    try tst.expectEqual(1, r.gradient.stops[2].offset);
+    // An outline of no or broken width still rings (2 px); a broken
+    // offset is none.
+    t.ui.focus_visible = .always;
+    var g = try t.frame(200, 100, 1);
+    try focusOutline(&g, T.box, 0, .{ .width = nan, .offset = inf });
+    try tst.expectEqual(2, T.t_ui.first(&g, .border).?.width);
+    try tst.expectEqual(grow(T.box, 2), T.t_ui.first(&g, .border).?.bounds);
+    // A box with no room draws nothing.
+    var h = try t.frame(200, 100, 1);
+    try paintBox(&h, .{ .x = 0, .y = 0, .w = nan, .h = 5 }, .{}, .{ .shadows = &shadows }, .hex(0));
+    try tst.expectEqual(0, h.list.commands.items.len);
+}
+
+test "#952: a style's outline rings a keyboard focus at its width, offset and color; after a click, none; in high contrast its color the accent" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const green: Color = .hex(0x26a269);
+    const style: Style = .{ .outline = .{ .width = 3, .offset = 2, .color = green } };
+    const at: Rect = .{ .x = 20, .y = 20, .w = 80, .h = 30 };
+    var f = try t.frame(200, 100, 2);
+    _ = try T.ok(&f, at, style);
+    T.t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 2);
+    _ = try T.ok(&f, at, style);
+    const ring = T.t_ui.first(&f, .border).?;
+    try tst.expectEqual(green, ring.color);
+    try tst.expectEqual(6, ring.width); // 3 logical px at 2x
+    try tst.expectEqual(grow(at, 4 + 6), ring.bounds); // out by its offset, then its width
+    try tst.expectEqual(DrawRadii.all(f.theme.radii.md * 2 + 4 + 6), ring.radius);
+    // A click: focused, no ring (#960).
+    T.t_ui.click(&t.ui, 30, 30);
+    f = try t.frame(200, 100, 2);
+    _ = try T.ok(&f, at, style);
+    try tst.expect(f.semantics.nodes.items[0].state.focused);
+    try tst.expectEqual(null, T.t_ui.first(&f, .border));
+    // High contrast: its width and offset, the theme's accent.
+    t.ui.high_contrast = true;
+    T.t_ui.key(&t.ui, .tab);
+    T.t_ui.keyWith(&t.ui, .tab, .{ .shift = true });
+    f = try t.frame(200, 100, 2);
+    _ = try T.ok(&f, at, style);
+    const hc = T.t_ui.first(&f, .border).?;
+    try tst.expectEqual(f.theme.colors.accent, hc.color);
+    try tst.expectEqual(6, hc.width);
+}
+
+const DrawRadii = Radii;
+
+test "#952: high contrast drops a style's paints and shadows: the theme's fill and edge drawn" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const shadows = [_]Style.Shadow{.{ .y = 2, .blur = 4, .color = .hexa(0x00000040) }};
+    const style: Style = .{ .background = .{ .linear = .{ .stops = &T.stops } }, .border = .{ .width = 2, .paint = .{ .solid = .hex(0x888888) } }, .shadows = &shadows };
+    const at: Rect = .{ .x = 20, .y = 20, .w = 80, .h = 30 };
+    var f = try t.frame(200, 100, 1);
+    _ = try T.button_mod.button(&f, @src(), at, "OK", .{ .style = style });
+    try tst.expect(T.t_ui.first(&f, .path) != null);
+    try tst.expect(T.t_ui.first(&f, .shadow) != null);
+    t.ui.high_contrast = true;
+    f = try t.frame(200, 100, 1);
+    _ = try T.button_mod.button(&f, @src(), at, "OK", .{ .style = style });
+    try tst.expectEqual(null, T.t_ui.first(&f, .path));
+    try tst.expectEqual(null, T.t_ui.first(&f, .shadow));
+    try tst.expectEqual(null, T.t_ui.first(&f, .border));
+    try tst.expectEqual(f.theme.colors.control, T.t_ui.first(&f, .rect).?.color);
+    _ = try T.button_mod.button(&f, @src(), .{ .x = 0, .y = 0, .w = 1, .h = 1 }, "", .{ .key = 1, .variant = .outline, .style = style });
+    try tst.expectEqual(f.theme.colors.border, T.t_ui.first(&f, .border).?.color); // an outline's own edge
+}
+
+test "#952: two styled buttons: a click on one and a Tab to the other in one frame each do theirs" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const shadows = [_]Style.Shadow{.{ .y = 2, .blur = 6, .color = .hexa(0x00000040) }};
+    const style: Style = .{ .background = .{ .linear = .{ .angle = 90, .stops = &T.stops } }, .shadows = &shadows, .border = .{ .sides = .{ 1, 1, 3, 1 }, .paint = .{ .solid = .hex(0x8a8a8a) } } };
+    const one: Rect = .{ .x = 10, .y = 10, .w = 80, .h = 30 };
+    const two: Rect = .{ .x = 110, .y = 10, .w = 80, .h = 30 };
+    var hits: [2]bool = .{ false, false };
+    for (0..2) |frame| {
+        if (frame == 1) {
+            T.t_ui.click(&t.ui, 20, 20);
+            T.t_ui.key(&t.ui, .tab);
+        }
+        var f = try t.frame(200, 60, 1);
+        hits[0] = try T.button_mod.button(&f, @src(), one, "One", .{ .style = style });
+        hits[1] = try T.button_mod.button(&f, @src(), two, "Two", .{ .style = style, .key = 1 });
+        if (frame == 1) try tst.expect(f.semantics.nodes.items[1].state.focused);
+    }
+    try tst.expectEqual([2]bool{ true, false }, hits);
+}
+
+test "#952: out of memory anywhere in a styled button's frames comes back as an error, leaking nothing" {
+    try std.testing.checkAllAllocationFailures(t952.t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const sans = try @import("../font/Font.zig").parse(@import("../font/bundled.zig").sans);
+            var faces = [_]measure.Face{.{ .font = &sans, .id = try ui.glyphs.addFont(sans) }};
+            ui.faces = &faces;
+            const shadows = [_]Style.Shadow{ .{ .y = 2, .blur = 6, .color = .hexa(0x00000040) }, .{ .y = 1, .blur = 2, .color = .hexa(0xffffff40), .inset = true } };
+            const style: Style = .{ .background = .{ .radial = .{ .stops = &t952.stops } }, .shadows = &shadows, .border = .{ .sides = .{ 1, 2, 3, 4 }, .paint = .{ .linear = .{ .stops = &t952.stops } } }, .outline = .{ .width = 3 } };
+            for (0..3) |k| {
+                if (k == 1) t952.t_ui.key(&ui, .tab);
+                var f = try ui.begin(200, 60, 1);
+                _ = try t952.button_mod.button(&f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 30 }, "OK", .{ .style = style });
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+/// Each widget that takes a style's look, styled: gradients, per-side
+/// borders, shadows, an outline on the focused button.
+fn styledScene(f: *Ui.Frame, gpa: std.mem.Allocator, text: *std.ArrayList(u8)) !void {
+    const dark = f.theme.scheme == .dark;
+    const soft = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x454a62) else .hex(0xffffff) }, .{ .offset = 1, .color = if (dark) .hex(0x262a3a) else .hex(0xdfe3ec) } };
+    const glow = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x3d4766) else .hex(0xf4f7ff) }, .{ .offset = 1, .color = if (dark) .hex(0x1e2233) else .hex(0xd3dcf0) } };
+    const quiet = [_]path.Stop{ .{ .offset = 0, .color = if (dark) .hex(0x313244) else .hex(0xffffff) }, .{ .offset = 1, .color = if (dark) .hex(0x1e1e2e) else .hex(0xeceff4) } };
+    const edge: Color = if (dark) .hex(0x7f849c) else .hex(0x8c8fa1);
+    const lift = [_]Style.Shadow{ .{ .y = 3, .blur = 8, .color = .hexa(0x00000050) }, .{ .y = 1, .blur = 2, .color = .hexa(0x00000030) } };
+    const card: Style = .{ .background = .{ .linear = .{ .angle = 135, .stops = &glow } }, .shadows = &lift, .border = .{ .width = 1, .paint = .{ .solid = edge } } };
+    const button = @import("button.zig");
+    _ = try button.button(f, @src(), .{ .x = 16, .y = 14, .w = 100, .h = 30 }, "Gradient", .{ .style = .{
+        .background = .{ .linear = .{ .stops = &soft } },
+        .border = .{ .sides = .{ 1, 1, 3, 1 }, .paint = .{ .solid = edge } },
+        .outline = .{ .width = 3, .offset = 2, .color = f.theme.colors.text },
+    } });
+    _ = try button.button(f, @src(), .{ .x = 132, .y = 14, .w = 100, .h = 30 }, "Radial", .{ .style = .{ .background = .{ .radial = .{ .center = .{ .x = 0.3, .y = 0.2 }, .stops = &glow } }, .shadows = &lift } });
+    _ = try button.button(f, @src(), .{ .x = 248, .y = 14, .w = 100, .h = 30 }, "Edged", .{ .variant = .outline, .style = .{ .border = .{ .width = 2, .paint = .{ .linear = .{ .angle = 90, .stops = &.{ .{ .offset = 0, .color = edge }, .{ .offset = 1, .color = f.theme.colors.accent } } } } } } });
+    var span: usize = 1;
+    _ = try @import("segmented.zig").segmented(f, @src(), .{ .x = 16, .y = 60, .w = 216, .h = 30 }, &.{ "Day", "Week", "Month" }, &span, .{ .label = "Span", .style = .{ .border = .{ .width = 1, .paint = .{ .solid = edge } }, .shadows = &lift } });
+    var on = false;
+    _ = try @import("segmented.zig").toggleButton(f, @src(), .{ .x = 248, .y = 60, .w = 100, .h = 30 }, "Bold", &on, .{ .style = .{ .background = .{ .linear = .{ .stops = &soft } } } });
+    _ = try @import("text_input.zig").textInput(f, @src(), .{ .x = 16, .y = 106, .w = 216, .h = 30 }, gpa, text, .{ .label = "Name", .style = .{ .border = .{ .sides = .{ 0, 0, 2, 0 }, .paint = .{ .solid = f.theme.colors.accent } } } });
+    var tab: usize = 0;
+    _ = try @import("tabs.zig").tabs(f, @src(), .{ .x = 248, .y = 106, .w = 156, .h = 30 }, &.{ "One", "Two" }, &tab, .{ .style = .{ .background = .{ .linear = .{ .stops = &quiet } } } });
+    const p = try @import("pane.zig").beginPanel(f, .{ .x = 16, .y = 152, .w = 216, .h = 60 }, .{ .title = "Card", .style = card });
+    p.end();
+    var row: usize = 0;
+    var l = try @import("list.zig").beginList(f, @src(), .{ .x = 248, .y = 152, .w = 156, .h = 60 }, 2, &row, .{ .label = "Rows", .row_h = 30, .style = .{ .border = .{ .sides = .{ 0, 0, 1, 0 }, .paint = .{ .solid = edge } }, .background = .{ .linear = .{ .angle = 90, .stops = &soft } } } });
+    while (try l.next()) |r| try @import("label.zig").label(f, r.rect, if (r.index == 0) "First" else "Second", .{});
+    _ = try l.end();
+}
+
+test "golden: #952 paint slots on each widget that takes them, dark, light and high contrast (paints dropped); audited" {
+    const T = t952;
+    var t: T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(tst.allocator);
+    try text.appendSlice(tst.allocator, "Ada");
+    const names = .{ "paint_slots_dark", "paint_slots_light", "paint_slots_high_contrast_dark", "paint_slots_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        t.ui.input.focused = .none; // each shows the first button's outline
+        for (0..2) |frame| {
+            if (frame == 1) T.t_ui.key(&t.ui, .tab);
+            var f = try t.frame(420, 228, 1);
+            try styledScene(&f, tst.allocator, &text);
+            if (frame == 0) {
+                try f.end();
+                continue;
+            }
+            const b = try t.render(&f);
+            defer tst.allocator.free(b.pixels);
+            try @import("../render/golden.zig").expectMatches(b, name);
+            const audit = @import("../core/audit.zig");
+            var found = try audit.audit(tst.allocator, audit.Input.fromFrame(&f, b));
+            defer found.deinit();
+            try found.expectAccessible(.{});
+        }
+    }
 }

@@ -16,6 +16,11 @@ const label = @import("label.zig");
 
 /// How a dialog is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens, for it and what it holds; its
+    /// look (#952) its panel's: `background` (over the surface: it stays
+    /// opaque), `border`, `shadows` in place of its own. The backdrop
+    /// stays.
+    style: Ui.Style = .{},
     /// Tells apart dialogs built by the same call (in a loop).
     key: u64 = 0,
     /// Shown at the top, and its name in the semantic tree.
@@ -59,7 +64,6 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     st.id = id;
 
     const s = f.scale;
-    const c = f.theme.colors;
     const area = f.client;
     try f.pushLayer(.modal);
     try f.dialogs.append(f.arena, st);
@@ -71,10 +75,15 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     const pw = @min(w, area.w);
     const ph = @min(h, area.h);
     const panel: Rect = .{ .x = @round(area.x + (area.w - pw) / 2), .y = @round(area.y + (area.h - ph) / 2), .w = pw, .h = ph };
+    // Its style, until `end`.
+    const sty = try common.beginStyled(f, id, panel, opts.style, .{}, .text);
+    errdefer sty.end();
     const radius = f.theme.radii.lg * s;
-    try f.draw(.{ .shadow = .{ .bounds = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
-    try f.draw(.{ .rect = .{ .bounds = panel, .color = c.surface, .radius = .all(radius) } });
-    try f.draw(.{ .border = .{ .bounds = panel, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+    var box = sty.look;
+    box.under = f.theme.colors.surface;
+    if (box.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
+    try common.paintBox(f, panel, .all(radius), box, f.theme.colors.surface);
+    if (box.border == null) try f.draw(.{ .border = .{ .bounds = panel, .color = f.theme.colors.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
     st.nodes_from = f.semantics.nodes.items.len;
     try f.beginNode(.{ .role = .dialog, .label = if (opts.title.len > 0) opts.title else opts.label, .bounds = panel });
     const pad = @round(f.theme.spacing.lg * s);
@@ -111,6 +120,7 @@ pub fn onTop(f: *Ui.Frame) bool {
 /// its content: a popup or a dialog in it takes the Escape first.
 fn endDialog(f: *Ui.Frame) error{OutOfMemory}!void {
     const st: *State = @ptrCast(@alignCast(f.dialogs.pop() orelse unreachable)); // an end without beginDialog
+    f.pop(); // beginDialog's style
     f.popId();
     // Escape is the dialog's on top (its backdrop the topmost trap), when
     // no popup over it took it.

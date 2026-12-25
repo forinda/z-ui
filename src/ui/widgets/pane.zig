@@ -378,7 +378,9 @@ fn paneSizes(f: *Ui.Frame, panes: []const Pane, total: f32) error{OutOfMemory}!S
 /// How a panel is built.
 pub const PanelOptions = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`),
+    /// for it and what it holds; its look (#952) its own box's alone:
+    /// `background`, `border`, `shadows` (a card).
     style: Ui.Style = .{},
     /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
@@ -417,13 +419,13 @@ pub const PanelView = struct {
 /// in the semantic tree (a screen reader reads them as its) and draw
 /// with its `style` (a sidebar in another tone).
 pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemory}!PanelView {
-    try f.pushStyle(opts.style);
-    errdefer f.pop();
+    const st = try common.beginStyled(f, opts.id, rect, opts.style, .{}, .text);
+    errdefer st.end();
     try f.beginNode(.{ .id = opts.id, .role = opts.role, .label = opts.title, .bounds = rect });
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
-    try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    try common.paintBox(f, rect, .all(radius), st.look, c.surface);
+    if (st.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);
     var top = rect.y + pad;
     if (opts.title.len > 0) {

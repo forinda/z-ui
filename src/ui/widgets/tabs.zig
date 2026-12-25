@@ -44,7 +44,10 @@ const Icon = @import("../icons/icons.zig").Icon;
 /// How a tab strip is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) each tab's: `background`, `border`, `shadows` (a
+    /// hovered tab keeps the theme's fill), `outline` the chosen tab's
+    /// focus ring.
     style: Ui.Style = .{},
     /// Tells apart strips built by the same call (in a loop).
     key: u64 = 0,
@@ -183,10 +186,10 @@ const State = struct {
 /// underline goes along. `selected` changes only once the whole frame
 /// is built: out of memory leaves it as it was.
 pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, selected: *usize, opts: Options) error{OutOfMemory}!Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     const n = labels.len;
     const id = f.id(src, opts.key);
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text_muted); // the weaker: tabs not chosen
+    defer sty.end();
     const st = f.state(State, id) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateTypeMismatch => unreachable, // the strip's own id
@@ -347,7 +350,8 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
         if (can_close) try f.describe(.{ .id = cid, .role = .button, .label = try std.fmt.allocPrint(f.arena, "Close {s}", .{text}), .bounds = cr });
         f.endNode();
         const hovered = ti.hovered or ci.hovered;
-        if (hovered and !chosen) try f.draw(.{ .rect = .{ .bounds = r, .color = c.control } });
+        const fill = hovered and !chosen;
+        try common.paintBox(f, r, .{}, if (fill) sty.look.bare() else sty.look, if (fill) c.control else null);
         var text_r: Rect = .{ .x = r.x, .y = r.y, .w = if (can_close or mod) r.w - bsize - bgap else r.w, .h = r.h };
         if (iconOf(opts, k)) |ic| {
             try icon.icon(f, .{ .x = r.x + pad, .y = @round(r.y + (r.h - icon_size) / 2), .w = icon_size, .h = icon_size }, ic, .{ .color = if (chosen) c.text else c.text_muted });
@@ -374,7 +378,7 @@ pub fn tabBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
             try f.draw(.{ .rect = .{ .bounds = .{ .x = u.x, .y = r.y + r.h - h, .w = u.w, .h = h }, .color = c.accent } });
             if (i.focused) {
                 const in = @round(3 * s);
-                try common.focusRing(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s);
+                try common.focusOutline(f, .{ .x = r.x + in, .y = r.y + in, .w = @max(0, r.w - 2 * in), .h = @max(0, r.h - 2 * in) }, f.theme.radii.sm * s, sty.look.outline);
             }
         }
     }

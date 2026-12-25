@@ -76,8 +76,13 @@ const semantics = @import("../core/semantics.zig");
 
 /// How a combobox is built.
 pub const Options = struct {
-    /// Overrides for the theme's tokens (`Ui.Style`).
+    /// Overrides for the theme's tokens (`Ui.Style`); its look (#952)
+    /// the box's: `background`, `border`, `shadows`, `outline` its
+    /// focused edge, as a text field's. Its list keeps the theme.
     style: Ui.Style = .{},
+    /// A multi-select's chips' look (#952): `background`, `border`,
+    /// `shadows` (its tokens aren't read).
+    chip_style: Ui.Style = .{},
     /// Tells apart comboboxes built by the same call (in a loop).
     key: u64 = 0,
     /// What it chooses, for the semantic tree.
@@ -229,8 +234,9 @@ fn chipLayout(f: *Ui.Frame, width: f32, widths: []const f32) error{OutOfMemory}!
 
 /// A combobox (`picked` null) or a multi-select.
 fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), picked: ?*std.ArrayList(std.ArrayList(u8)), options: []const []const u8, opts: Options) !Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text);
+    defer sty.end();
+    const chip_look: common.Look = .of(f, opts.chip_style);
     try f.pushId(id);
     defer f.popId();
     const st = try f.state(State, id);
@@ -250,8 +256,8 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         for (p.items, widths) |item, *w| w.* = chipWidth(f, item.items);
         const g = try chipLayout(f, rect.w, widths);
         field_rect = .{ .x = rect.x + g.field.x, .y = rect.y + g.field.y, .w = g.field.w, .h = g.field.h };
-        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
+        try common.paintBox(f, rect, .all(radius), sty.look, if (opts.disabled) c.surface else c.background);
+        if (sty.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(s)), .radius = .all(radius) } });
         // A press on the box, between the chips, is the field's.
         const box_id: Id = .of(id, @src(), 0);
         const box = if (opts.disabled) Interaction{} else try f.interact(box_id, rect, .{ .click = true });
@@ -260,7 +266,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         var remove: ?usize = null;
         for (p.items, g.chips, 0..) |item, cr, k| {
             const chip: Rect = .{ .x = rect.x + cr.x, .y = rect.y + cr.y, .w = cr.w, .h = cr.h };
-            if (try drawChip(f, id, chip, item.items, k, opts.disabled)) remove = k;
+            if (try drawChip(f, id, chip, item.items, k, opts.disabled, chip_look)) remove = k;
         }
         try f.draw(.pop_clip);
         // Applied in event order with the keys below: the chip clicked
@@ -281,6 +287,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
         .disabled = opts.disabled,
         .trailing = if (picked == null) arrow_w / s else 0,
         .frame = picked == null,
+        .style = if (picked == null) .{ .background = opts.style.background, .border = opts.style.border, .shadows = opts.style.shadows, .outline = opts.style.outline } else .{},
         .on_key = if (opts.disabled) null else .{ .ctx = &b, .call = Builder.onKey },
     });
     std.debug.assert(b.field == typed.id);
@@ -294,7 +301,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     if (typed.changed) b.changed = true;
     // Typed after the last key.
     try b.typed();
-    if (picked != null and f.input.?.focused == typed.id) try common.focusEdge(f, rect, radius);
+    if (picked != null and f.input.?.focused == typed.id) try common.focusEdgeWith(f, rect, radius, sty.look.outline);
     for (f.events, 0..) |e, n| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left and n < f.targets.len and f.targets[n] == typed.id) {
         b.field_pressed = true;
     };
@@ -589,13 +596,13 @@ const Builder = struct {
 
 /// Draws chip `k` showing `text` in `rect` with its remove button;
 /// whether that was clicked.
-fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, disabled: bool) error{OutOfMemory}!bool {
+fn drawChip(f: *Ui.Frame, owner: Id, rect: Rect, text: []const u8, k: usize, disabled: bool, look: common.Look) error{OutOfMemory}!bool {
     const c = f.theme.colors;
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
     const gap = @round(f.theme.spacing.sm * s);
     const size = chipIcon(f);
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control, .radius = .all(rect.h / 2) } });
+    try common.paintBox(f, rect, .all(rect.h / 2), look, c.control);
     const x_rect: Rect = .{ .x = rect.x + rect.w - gap - size, .y = @round(rect.y + (rect.h - size) / 2), .w = size, .h = size };
     try label.draw(f, .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, x_rect.x - gap - rect.x - pad), .h = rect.h }, text, .{ .size = f.theme.text_sizes.caption });
     const x_id: Id = .of(owner, @src(), k);

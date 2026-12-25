@@ -44,7 +44,9 @@ const button = @import("button.zig");
 /// How a segmented control or toggle group is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) the track's: `background`, `border`, `shadows`,
+    /// and `outline` each segment's focus ring.
     style: Ui.Style = .{},
     /// Tells apart controls built by the same call (in a loop).
     key: u64 = 0,
@@ -58,7 +60,9 @@ pub const Options = struct {
 /// How a toggle button is built.
 pub const ToggleOptions = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) the button's box while off (on, the accent's
+    /// fill over it), as `button.Options.style`.
     style: Ui.Style = .{},
     /// Tells apart toggle buttons built by the same call (in a loop).
     key: u64 = 0,
@@ -79,12 +83,12 @@ pub fn content(f: *Ui.Frame, labels: []const []const u8) error{OutOfMemory}!layo
 /// equally wide. `current` is the chosen segment's index (pulled back
 /// inside the list); true when it changed.
 pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, current: *usize, opts: Options) error{OutOfMemory}!bool {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     const old = current.*;
     current.* = @min(current.*, labels.len -| 1);
     const gid = f.id(src, opts.key);
-    try track(f, rect);
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .text);
+    defer st.end();
+    try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .radio_group, .label = opts.label });
     // Every segment has its say first, then all are drawn: a click on
     // the last unchooses the first, already passed. An arrow's move
@@ -125,7 +129,7 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         // Sliding, the label's ink is for what's behind its middle: the
         // fill or the track.
         const ink: f32 = if (!sliding) lit else if (@abs(at - @as(f32, @floatFromInt(k))) < 0.5) 1 else 0;
-        try draw(f, id, slot, text, if (sliding) 0 else lit, ink, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false);
+        try draw(f, id, slot, text, if (sliding) 0 else lit, ink, if (opts.disabled) .{} else f.interaction(id), opts.disabled, false, st.look);
     }
     f.endFocusGroup();
     return current.* != old and labels.len > 0;
@@ -136,17 +140,17 @@ pub fn segmented(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 /// `labels`). Returns true when any was turned on or off this frame:
 /// read `on` for which (a key and a click in one frame can turn two).
 pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, labels: []const []const u8, on: []bool, opts: Options) error{OutOfMemory}!bool {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     std.debug.assert(on.len == labels.len);
     const gid = f.id(src, opts.key);
-    try track(f, rect);
+    const st = try common.beginStyled(f, gid, rect, opts.style, .{}, .text);
+    defer st.end();
+    try track(f, rect, st.look);
     try f.beginFocusGroup(gid, .{ .role = .toolbar, .label = opts.label, .orientation = .horizontal });
     var flipped = false;
     for (labels, on, 0..) |text, *lit, k| {
         const id = memberId(gid, k);
         const slot = slotOf(rect, labels.len, k);
-        if (try toggle(f, id, slot, text, lit, opts.disabled, false)) flipped = true;
+        if (try toggle(f, id, slot, text, lit, opts.disabled, false, st.look)) flipped = true;
     }
     f.endFocusGroup();
     return flipped;
@@ -156,19 +160,21 @@ pub fn toggleGroup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
 /// centered. Flips `on` and returns true when clicked, or Space or Enter
 /// is pressed while focused.
 pub fn toggleButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, on: *bool, opts: ToggleOptions) error{OutOfMemory}!bool {
-    try f.pushStyle(opts.style);
-    defer f.pop();
-    return toggle(f, f.id(src, opts.key), rect, text, on, opts.disabled, true);
+    const id = f.id(src, opts.key);
+    const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .text);
+    defer st.end();
+    return toggle(f, id, rect, text, on, opts.disabled, true, st.look);
 }
 
 /// One toggle button over `slot`; `alone`, with a background of its own
 /// (no track behind it).
-fn toggle(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, on: *bool, disabled: bool, alone: bool) error{OutOfMemory}!bool {
+fn toggle(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, on: *bool, disabled: bool, alone: bool, look: common.Look) error{OutOfMemory}!bool {
     const i = try route(f, id, slot, disabled);
     const flipped = !disabled and common.activated(f, id, i);
     if (flipped) on.* = !on.*;
     try f.describe(.{ .id = if (disabled) .none else id, .role = .toggle_button, .label = text, .bounds = slot, .disabled = disabled, .pressed = on.* });
-    try face(f, id, slot, text, on.*, i, disabled, alone);
+    const t = try common.transition(f, .of(id, @src(), 0), on.*);
+    try draw(f, id, slot, text, t, t, i, disabled, alone, look);
     return flipped;
 }
 
@@ -183,9 +189,10 @@ fn route(f: *Ui.Frame, id: Id, slot: Rect, disabled: bool) error{OutOfMemory}!In
     return f.interact(id, slot, .{ .click = true, .focus = true });
 }
 
-/// The group's track: a control-colored bar behind the segments.
-fn track(f: *Ui.Frame, rect: Rect) error{OutOfMemory}!void {
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = f.theme.colors.control, .radius = .all(f.theme.radii.md * f.scale) } });
+/// The group's track: a control-colored bar behind the segments, or
+/// what a style's look paints (#952).
+fn track(f: *Ui.Frame, rect: Rect, look: common.Look) error{OutOfMemory}!void {
+    try common.paintBox(f, rect, .all(f.theme.radii.md * f.scale), look, f.theme.colors.control);
 }
 
 /// Segment `k` of `n` across `rect`, on whole pixels.
@@ -211,12 +218,13 @@ fn inset(f: *const Ui.Frame, r: Rect) Rect {
 /// drawn the same way (toolbar.zig).
 pub fn face(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, lit: bool, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
     const t = try common.transition(f, .of(id, @src(), 0), lit);
-    try draw(f, id, slot, text, t, t, i, disabled, alone);
+    try draw(f, id, slot, text, t, t, i, disabled, alone, .{});
 }
 
 /// `face` with the accent fill at `fill` (0..1: none to all) and the
-/// label `ink` of the way from the text color to on_accent.
-fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32, i: Interaction, disabled: bool, alone: bool) error{OutOfMemory}!void {
+/// label `ink` of the way from the text color to on_accent. Alone, the
+/// box is `look`'s (#952); on a track, `look` gives only the focus ring.
+fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32, i: Interaction, disabled: bool, alone: bool, look: common.Look) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const r = if (alone) slot else inset(f, slot);
@@ -224,9 +232,12 @@ fn draw(f: *Ui.Frame, id: Id, slot: Rect, text: []const u8, fill: f32, ink: f32,
     // Beneath the accent: the hover color fading in, on the track or
     // over the control's own background.
     const under: ?Color = if (alone) c.control.mix(c.control_hover, hot) else if (hot > 0) c.control_hover.fade(hot) else null;
-    if (fill < 1) if (under) |color| try f.draw(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
+    if (alone) {
+        // Disabled, the theme's fill: it looks disabled.
+        try common.paintBox(f, r, .all(radius), if (disabled) look.bare() else look, if (fill < 1) under else null);
+    } else if (fill < 1) if (under) |color| try f.draw(.{ .rect = .{ .bounds = r, .color = color, .radius = .all(radius) } });
     if (fill > 0) try f.draw(.{ .rect = .{ .bounds = r, .color = (if (disabled) c.border else c.accent).fade(fill), .radius = .all(radius) } });
-    if (i.focused) try common.focusRing(f, slot, radius);
+    if (i.focused) try common.focusOutline(f, slot, radius, look.outline);
     const fg = if (disabled) c.text_muted else c.text.mix(c.on_accent, ink);
     try label.draw(f, r, text, .{ .@"align" = .center, .color = fg });
 }

@@ -453,6 +453,81 @@ pub const Theme = struct {
         if (found.len > 0) return error.TestUnexpectedResult;
     }
 
+    /// Where a style's text falls under its minimum (`auditStyle`).
+    pub const StyleFinding = struct {
+        /// The state whose look it is (#953); null the style's own.
+        state: ?std.meta.FieldEnum(Style.States) = null,
+        /// Its text on a paint, or its focus ring on the background.
+        what: enum { text, outline } = .text,
+        /// The text's color, and the paint's color it is read on: the
+        /// least contrasting stop, over the theme's background.
+        fg: Color,
+        bg: Color,
+        ratio: f32,
+        min: f32,
+
+        /// One line: `text on a style's background is 2.01:1, under
+        /// 4.5:1 (WCAG 1.4.3; #777777 on #ffffff)`.
+        pub fn format(x: StyleFinding, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            if (x.what == .outline) return w.print("a style's focus ring on the background is {d:.2}:1, under {d}:1 (WCAG 1.4.11; #{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
+                x.ratio, x.min, x.fg.r, x.fg.g, x.fg.b, x.bg.r, x.bg.g, x.bg.b,
+            });
+            try w.print("text on a style's {s} background is {d:.2}:1, under {d}:1 (WCAG {s}; #{x:0>2}{x:0>2}{x:0>2} on #{x:0>2}{x:0>2}{x:0>2})", .{
+                if (x.state) |st| @tagName(st) else "own", x.ratio, x.min,  if (x.min > 4.5) "1.4.6" else "1.4.3",
+                x.fg.r,                                    x.fg.g,  x.fg.b, x.bg.r,
+                x.bg.g,                                    x.bg.b,
+            });
+        }
+    };
+
+    /// Checks the text a widget draws in role `fg` (`text`, or
+    /// `on_accent` on a primary button) against each background `s`
+    /// paints, its own and each state's (#952, #953): a gradient by its
+    /// least contrasting stop, a translucent paint over this theme's
+    /// background; 4.5:1, or 7:1 at `.aaa`. `t` is the theme the widget
+    /// is in (`s`'s colors are laid over it). Its outline's color, when
+    /// it gives one, against the background: 3:1 (4.5:1 at `.aaa`).
+    /// Writes those under into `buf`; returns the part written.
+    pub fn auditStyle(t: *const Theme, s: Style, fg: Role, buf: []StyleFinding) []StyleFinding {
+        const own = t.styled(.{ .colors = s.colors });
+        const min: f32 = if (t.level == .aaa) 7 else 4.5;
+        var n: usize = 0;
+        const Check = struct {
+            fn one(th: *const Theme, ink: Color, p: Style.Paint, m: f32, state: ?std.meta.FieldEnum(Style.States), out: []StyleFinding, len: *usize) void {
+                if (len.* == out.len) return;
+                const stops: []const path.Stop = switch (p) {
+                    .solid => |c| &.{.{ .offset = 0, .color = c }},
+                    .linear => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+                    .radial => |g| g.stops[0..@min(g.stops.len, Style.max_stops)],
+                };
+                var worst: ?StyleFinding = null;
+                for (stops) |stop| {
+                    const bg = th.colors.background.mix(.{ .r = stop.color.r, .g = stop.color.g, .b = stop.color.b }, @as(f32, @floatFromInt(stop.color.a)) / 255);
+                    const ratio = mixedContrast(ink, bg);
+                    if (worst == null or ratio < worst.?.ratio) worst = .{ .state = state, .fg = ink, .bg = bg, .ratio = ratio, .min = m };
+                }
+                if (worst) |x| if (x.ratio < m) {
+                    out[len.*] = x;
+                    len.* += 1;
+                };
+            }
+        };
+        if (s.background) |p| Check.one(t, own.roleColor(fg), p, min, null, buf, &n);
+        if (s.outline) |o| if (o.color) |oc| {
+            const ring_min: f32 = if (t.level == .aaa) 4.5 else 3;
+            const ratio = mixedContrast(oc, t.colors.background);
+            if (ratio < ring_min and n < buf.len) {
+                buf[n] = .{ .what = .outline, .fg = oc, .bg = t.colors.background, .ratio = ratio, .min = ring_min };
+                n += 1;
+            }
+        };
+        inline for (@typeInfo(Style.States).@"struct".field_names) |name| if (@field(s.states, name)) |v| {
+            const in = own.styled(.{ .colors = v.colors });
+            if (v.background orelse s.background) |p| Check.one(t, in.roleColor(fg), p, min, @field(std.meta.FieldEnum(Style.States), name), buf, &n);
+        };
+        return buf[0..n];
+    }
+
     /// `comptime Theme.assertReadable(my_theme)`: a compile error naming
     /// the first pair under its minimum, with its ratio.
     pub fn assertReadable(comptime t: Theme) void {
@@ -875,6 +950,27 @@ pub const Warned = struct {
             w.len += 1;
             n += 1;
             log.warn("style contrast: {f}", .{t.describe(x)});
+        }
+        return n;
+    }
+
+    /// Audits a widget's own look (`Theme.auditStyle`, #952) and warns
+    /// of each finding not warned of before, by its state and colors.
+    /// Returns how many it warned of.
+    pub fn checkStyle(w: *Warned, t: *const Theme, s: Style, fg: Theme.Role) usize {
+        var buf: [2 + @typeInfo(Style.States).@"struct".field_names.len]Theme.StyleFinding = undefined;
+        var n: usize = 0;
+        for (t.auditStyle(s, fg, &buf)) |x| {
+            var h = std.hash.Wyhash.init(1);
+            h.update(if (x.state) |st| @tagName(st) else "own");
+            h.update(@tagName(x.what));
+            h.update(&.{ x.fg.r, x.fg.g, x.fg.b, x.fg.a, x.bg.r, x.bg.g, x.bg.b, x.bg.a });
+            const key = h.final();
+            if (std.mem.indexOfScalar(u64, w.seen[0..w.len], key) != null or w.len == max) continue;
+            w.seen[w.len] = key;
+            w.len += 1;
+            n += 1;
+            log.warn("style contrast: {f}", .{x});
         }
         return n;
     }
@@ -1353,6 +1449,55 @@ test "a style's tokens and its look: hasTokens and isEmpty, slices by their leng
     try testing.expectEqual(null, Theme.dark.textStyle(.body).line_height);
     try testing.expectEqual(1.5, Theme.dark.styled(.{ .line_height = 1.5 }).textStyle(.caption).line_height);
     try testing.expectEqual(Theme.dark, Theme.dark.styled(.{ .shadows = &shadows, .transform = .{ .rotate = 3 } }));
+}
+
+test "#952: auditStyle reads a gradient by its least contrasting stop, each state's background too, and warns of each once" {
+    testing.log_level = .err; // its warnings are expected
+    // Dark text (light theme's) on a stop of #767676 is about 4.5:1 to
+    // white, far less to near-black: #303030 under #1e1e1e text is ~1.4.
+    const t = Theme.light;
+    const stops = [_]path.Stop{ .{ .offset = 0, .color = .hex(0xffffff) }, .{ .offset = 1, .color = .hex(0x303030) }, .{ .offset = 0.5, .color = .hex(0xeeeeee) } };
+    var buf: [8]Theme.StyleFinding = undefined;
+    const found = t.auditStyle(.{ .background = .{ .linear = .{ .stops = &stops } } }, .text, &buf);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqual(null, found[0].state);
+    try testing.expectEqual(Color.hex(0x303030), found[0].bg);
+    try testing.expect(found[0].ratio < 2 and found[0].min == 4.5);
+    // A readable paint: nothing; at .aaa, 7:1 asked.
+    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .solid = .hex(0xffffff) } }, .text, &buf).len);
+    const mid: Style = .{ .background = .{ .solid = .hex(0x8a8a8a) } };
+    // #8a8a8a under high contrast's black text is about 6:1: past 4.5,
+    // short of the 7 asked there.
+    try testing.expectEqual(0x00, t.highContrast().colors.text.r);
+    const hc = t.highContrast().auditStyle(mid, .text, &buf);
+    try testing.expectEqual(1, hc.len);
+    try testing.expectEqual(7, hc[0].min);
+    try testing.expect(hc[0].ratio > 4.5);
+    // A state's background, or a state's colors over the style's.
+    const st: Style = .{ .background = .{ .solid = .hex(0xffffff) }, .states = .{ .hover = .{ .background = .{ .solid = .hex(0x202020) } }, .pressed = .{ .colors = .{ .text = .hex(0xf0f0f0) } } } };
+    const sf = t.auditStyle(st, .text, &buf);
+    try testing.expectEqual(2, sf.len);
+    try testing.expectEqual(.hover, sf[0].state.?);
+    try testing.expectEqual(.pressed, sf[1].state.?);
+    // A translucent paint is read over the theme's background: half
+    // black over white is mid gray.
+    const half = t.auditStyle(.{ .background = .{ .solid = .hexa(0x00000080) } }, .text, &buf);
+    try testing.expectEqual(1, half.len);
+    try testing.expect(half[0].bg.r > 0x60 and half[0].bg.r < 0xd0);
+    // Stops past `max_stops` aren't drawn, so aren't read.
+    var many: [Style.max_stops + 1]path.Stop = @splat(.{ .offset = 0, .color = .hex(0xffffff) });
+    many[Style.max_stops].color = .hex(0x000000);
+    try testing.expectEqual(0, t.auditStyle(.{ .background = .{ .radial = .{ .stops = &many } } }, .text, &buf).len);
+    // An outline's own color against the background, 3:1.
+    const ring = t.auditStyle(.{ .outline = .{ .color = .hex(0xdddddd) } }, .text, &buf);
+    try testing.expectEqual(1, ring.len);
+    try testing.expect(ring[0].what == .outline and ring[0].min == 3);
+    try testing.expectEqual(0, t.auditStyle(.{ .outline = .{ .color = .hex(0x1e66f5) } }, .text, &buf).len);
+    // Warned once a finding, not every frame; a full buffer stops.
+    var w: Warned = .{};
+    try testing.expectEqual(2, w.checkStyle(&t, st, .text));
+    try testing.expectEqual(0, w.checkStyle(&t, st, .text));
+    try testing.expectEqual(1, t.auditStyle(st, .text, buf[0..1]).len);
 }
 
 test "a style overrides only the colors it names" {

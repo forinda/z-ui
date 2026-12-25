@@ -74,7 +74,9 @@ const edit = @import("edit.zig");
 /// How a text field is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// its look (#952) the box's (with `frame`): `background`, `border`,
+    /// `shadows`, `outline` its focused edge.
     style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
@@ -258,9 +260,9 @@ fn pointed(f: *Ui.Frame, text: []const u8, size: f32, x: f32, password: bool) er
 
 /// A text field over `rect` (pixels) editing `text` (grown with `gpa`).
 pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, gpa: std.mem.Allocator, text: *std.ArrayList(u8), opts: Options) !Result {
-    try f.pushStyle(opts.style);
-    defer f.pop();
     const id = f.id(src, opts.key);
+    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), .text);
+    defer sty.end();
     // Its input never reaches debug clients (#943), disabled or not.
     if (opts.password) try f.sensitive.append(f.arena, id);
     const st = try f.state(State, id);
@@ -395,7 +397,7 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         .disabled = opts.disabled,
         .caret = .of(shownAt(text.items, st.caret, opts.password), shownAt(text.items, st.anchor, opts.password), shown.len),
     });
-    try draw(f, rect, i, st, text.items, shown, opts);
+    try draw(f, rect, i, st, text.items, shown, opts, sty.look);
     ed.result.id = id;
     ed.result.texts = texts;
     return ed.result;
@@ -408,14 +410,14 @@ fn textX(f: *const Ui.Frame, rect: Rect) f32 {
 
 /// Pointer, scrolling and drawing; `shown` is the text as drawn (bullets
 /// for a password).
-fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, shown_text: []const u8, opts: Options) error{OutOfMemory}!void {
+fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, shown_text: []const u8, opts: Options, look: common.Look) error{OutOfMemory}!void {
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     const edge = @max(1, @round(f.scale));
     if (opts.frame) {
-        try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
-        try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-        if (i.focused) try common.focusEdge(f, rect, radius);
+        try common.paintBox(f, rect, .all(radius), look, if (opts.disabled) c.surface else c.background);
+        if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
+        if (i.focused) try common.focusEdgeWith(f, rect, radius, look.outline);
     }
     if (f.faces.len == 0) return;
 

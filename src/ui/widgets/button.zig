@@ -47,7 +47,10 @@ pub const Variant = enum {
 /// How a button is built.
 pub const Options = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
-    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`).
+    /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`);
+    /// and its look (#952): `background` for its fill, `border` for its
+    /// edge, `shadows`, `outline` for its focus ring (dropped in high
+    /// contrast, but the outline's width and offset).
     style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
@@ -69,9 +72,11 @@ pub const Options = struct {
 
 /// A button with `text` centered in `rect` (pixels). True when pressed.
 pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!bool {
-    try f.pushStyle(opts.style);
-    defer f.pop();
-    const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
+    const id = f.id(src, opts.key);
+    const i = try route(f, id, rect, opts);
+    const st = try common.beginStyled(f, id, rect, opts.style, i, fgRole(opts.kind, opts.variant));
+    defer st.end();
+    const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try label.draw(f, rect, text, .{ .@"align" = .center, .color = fg });
     return pressed;
 }
@@ -80,48 +85,67 @@ pub fn button(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect
 /// point, as `icon` takes them; `text` says what it does (for the
 /// semantic tree, as a tooltip would).
 pub fn iconButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, what: anytype, text: []const u8, opts: Options) error{OutOfMemory}!bool {
-    try f.pushStyle(opts.style);
-    defer f.pop();
-    const pressed, const fg = try base(f, f.id(src, opts.key), rect, text, opts);
+    const id = f.id(src, opts.key);
+    const i = try route(f, id, rect, opts);
+    const st = try common.beginStyled(f, id, rect, opts.style, i, fgRole(opts.kind, opts.variant));
+    defer st.end();
+    const pressed, const fg = try base(f, id, i, rect, text, opts, st.look);
     try icon.icon(f, rect, what, .{ .size = f.theme.text_sizes.title, .color = fg, .directional = opts.directional });
     return pressed;
 }
 
-/// The part both buttons share: routing, background, focus ring and the
+/// A button's routing: none while disabled.
+fn route(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, opts: Options) error{OutOfMemory}!@import("../core/input.zig").Interaction {
+    return if (opts.disabled) .{} else f.interact(id, rect, .{ .click = true, .focus = true });
+}
+
+/// The part both buttons share: background, focus ring and the
 /// semantic node. Returns whether it was pressed and the color for what
 /// it shows.
-fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!struct { bool, Color } {
-    const i = if (opts.disabled) @import("../core/input.zig").Interaction{} else try f.interact(id, rect, .{ .click = true, .focus = true });
+fn base(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, rect: Rect, text: []const u8, opts: Options, look: common.Look) error{OutOfMemory}!struct { bool, Color } {
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = text, .bounds = rect, .disabled = opts.disabled, .busy = opts.busy });
     const radius = f.theme.radii.md * f.scale;
-    const fg = try paint(f, id, i, rect, .all(radius), opts.kind, opts.variant, opts.disabled);
+    const fg = try paint(f, id, i, rect, .all(radius), opts.kind, opts.variant, opts.disabled, look);
     return .{ !opts.disabled and common.activated(f, id, i), fg };
 }
 
+/// The color role a button's label is drawn in: on_accent on a filled
+/// primary button, else the text's (an outline or flat primary's accent
+/// is checked by the theme's own audit).
+pub fn fgRole(kind: Kind, variant: Variant) @import("../core/theme.zig").Theme.Role {
+    return if (kind == .primary and variant == .filled) .on_accent else .text;
+}
+
 /// A button's background, edge and focus ring for `kind` and `variant`
-/// (menu buttons' too); hover and press fade the fill in and out.
-/// Returns the color for what it shows.
-pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, rect: Rect, radii: Radii, kind: Kind, variant: Variant, disabled: bool) error{OutOfMemory}!Color {
+/// (menu buttons' too); hover and press fade the fill in and out. A
+/// style's `look` (#952, `common.paintBox`) takes the fill's place
+/// with its background (hover and press then change nothing until its
+/// states, #953), the edge's with its border, and adds its shadows and
+/// its outline; disabled, the theme's disabled fill shows instead of its
+/// background, so a disabled button looks it. Returns the color for
+/// what it shows.
+pub fn paint(f: *Ui.Frame, id: @import("../core/id.zig").Id, i: @import("../core/input.zig").Interaction, rect: Rect, radii: Radii, kind: Kind, variant: Variant, disabled: bool, look: common.Look) error{OutOfMemory}!Color {
     const c = f.theme.colors;
     const role: Color = if (kind == .primary) c.accent else c.text;
+    const box = if (disabled) look.bare() else look;
     switch (variant) {
         .filled => {
             const bg = if (disabled) c.control else switch (kind) {
                 .normal => try common.hoverFill(f, id, i),
                 .primary => c.accent,
             };
-            try f.draw(.{ .rect = .{ .bounds = rect, .color = bg, .radius = radii } });
+            try common.paintBox(f, rect, radii, box, bg);
         },
         .outline, .flat => {
             const t = if (disabled) 0 else try common.transition(f, .of(id, @src(), 0), i.hovered or i.active);
-            if (t > 0) try f.draw(.{ .rect = .{ .bounds = rect, .color = c.control.fade(t), .radius = radii } });
-            if (variant == .outline) {
+            try common.paintBox(f, rect, radii, box, if (t > 0) c.control.fade(t) else null);
+            if (variant == .outline and look.border == null) {
                 const edge = if (disabled or kind == .normal) c.border else c.accent;
                 try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = radii } });
             }
         },
     }
-    if (i.focused) try common.focusRing(f, rect, f.theme.radii.md * f.scale);
+    if (i.focused) try common.focusOutline(f, rect, f.theme.radii.md * f.scale, look.outline);
     return if (disabled) c.text_muted else if (variant == .filled and kind == .primary) c.on_accent else role;
 }
 

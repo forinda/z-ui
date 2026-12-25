@@ -50,6 +50,10 @@ pub const placeAligned = platform_frame.placeAligned;
 
 /// How a popup is built.
 pub const Options = struct {
+    /// Overrides for the theme's tokens, for it and what it holds; its
+    /// look (#952) its box's: `background` (over the surface: a popup
+    /// stays opaque), `border`, `shadows` in place of its own.
+    style: Ui.Style = .{},
     /// Tells apart popups built by the same call (in a loop).
     key: u64 = 0,
     side: Side = .below,
@@ -141,20 +145,28 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     }
     try f.popups.append(f.arena, st);
     const blur = 16 * f.scale;
+    const look: common.Look = .of(f, opts.style);
+    // What its shadows reach past it: its own, or a style's.
+    const reach = if (look.shadows.len == 0) 1.5 * blur else common.shadowReach(f, look.shadows);
     // A menu takes the pointer and keys while open (a grab); its shadow
     // is drawn on its surface around it.
-    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(1.5 * blur + 1) });
+    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(reach + 1) });
+    // Its style, until `end` (the layer's: popped before it).
+    const sty = try common.beginStyled(f, id, rect, opts.style, .{}, .text);
+    errdefer sty.end();
     const c = f.theme.colors;
     const radius = f.theme.radii.md * f.scale;
     // It fades in, shadow and all (`common.appear`); it takes input as
     // soon as it's there, seen or not.
-    st.fading = (try common.beginFade(f, common.grow(rect, 1.5 * blur + 1), try common.appear(f, .of(id, @src(), 0)))).began;
+    st.fading = (try common.beginFade(f, common.grow(rect, reach + 1), try common.appear(f, .of(id, @src(), 0)))).began;
     // A soft shadow and a quiet edge a step off the surface, as GTK's
     // and Chromium's popovers; high contrast keeps the strong border.
-    try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
-    try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface, .radius = .all(radius) } });
+    if (look.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
+    var box = look;
+    box.under = c.surface;
+    try common.paintBox(f, rect, .all(radius), box, c.surface);
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
-    try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
+    if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     // Takes nothing itself, but nothing passes through it.
     _ = try f.interact(id, rect, .{ .block = true });
     try f.beginNode(.{ .id = id, .role = opts.role, .label = opts.label, .value = opts.value, .bounds = rect });
@@ -177,6 +189,7 @@ pub const PopupView = struct {
 fn endPopup(f: *Ui.Frame) error{OutOfMemory}!void {
     const st: *State = @ptrCast(@alignCast(f.popups.pop().?)); // an end without beginPopup
     f.endNode();
+    f.pop(); // beginPopup's style
     try (common.Fade{ .f = f, .began = st.fading }).end();
     try f.popLayer();
 }

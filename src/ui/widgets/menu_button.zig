@@ -34,6 +34,10 @@ const Item = menu.Item;
 const Pick = menu.Pick;
 
 pub const Options = struct {
+    /// Overrides for the theme's tokens and its look (#952), as
+    /// `button.Options.style`: both parts of a split button, each its
+    /// box (their shadows each their own). Its menu keeps the theme.
+    style: Ui.Style = .{},
     /// Tells apart widgets built by the same call (in a loop).
     key: u64 = 0,
     /// An icon before the text; with empty text, the button is the icon
@@ -68,13 +72,17 @@ const State = struct {
 pub fn menuButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, items: []const Item, opts: Options) !?Pick {
     const id = f.id(src, opts.key);
     const name = if (text.len > 0) text else opts.label;
-    const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), .{ opts.kind, opts.variant }, opts.disabled);
-    const s = f.scale;
-    const pad = @round(f.theme.spacing.md * s);
-    const arrow = @round(4 * s);
-    // The chevron at the end; the icon and text centered in the rest.
-    try common.chevron(f, rect.x + rect.w - pad - arrow, rect.y + rect.h / 2, 1, fg);
-    try face(f, .{ .x = rect.x, .y = rect.y, .w = @max(0, rect.w - pad - 2 * arrow), .h = rect.h }, text, opts.icon, fg);
+    {
+        const st = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), button.fgRole(opts.kind, opts.variant));
+        defer st.end();
+        const fg = try opener(f, id, rect, name, .all(f.theme.radii.md * f.scale), .{ opts.kind, opts.variant, st.look }, opts.disabled);
+        const s = f.scale;
+        const pad = @round(f.theme.spacing.md * s);
+        const arrow = @round(4 * s);
+        // The chevron at the end; the icon and text centered in the rest.
+        try common.chevron(f, rect.x + rect.w - pad - arrow, rect.y + rect.h / 2, 1, fg);
+        try face(f, .{ .x = rect.x, .y = rect.y, .w = @max(0, rect.w - pad - 2 * arrow), .h = rect.h }, text, opts.icon, fg);
+    }
     return menuOf(f, id, try f.state(State, id), rect, items, menuName(text, opts));
 }
 
@@ -91,6 +99,9 @@ pub const SplitResult = struct {
 pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, text: []const u8, items: []const Item, opts: Options) !SplitResult {
     const id = f.id(src, opts.key);
     const arrow_id: Id = .of(id, @src(), 0);
+    const sty = try common.beginStyled(f, id, rect, opts.style, f.interaction(id), button.fgRole(opts.kind, opts.variant));
+    var styled = true;
+    defer if (styled) sty.end();
     const r = f.theme.radii.md * f.scale;
     const arrow_w = @min(rect.w / 2, @round(rect.h * 0.9));
     const main: Rect = .{ .x = rect.x, .y = rect.y, .w = rect.w - arrow_w, .h = rect.h };
@@ -100,7 +111,7 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     // The main part: a button; Alt+Down there opens the menu too.
     const i = if (opts.disabled) Interaction{} else try f.interact(id, main, .{ .click = true, .focus = true });
     try f.describe(.{ .id = if (opts.disabled) .none else id, .role = .button, .label = if (text.len > 0) text else opts.label, .bounds = main, .disabled = opts.disabled });
-    const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, .{ opts.kind, opts.variant }, opts.disabled);
+    const fg = try fill(f, id, i, main, .{ .top_left = r, .bottom_left = r }, .{ opts.kind, opts.variant, sty.look }, opts.disabled);
     try face(f, main, text, opts.icon, fg);
     res.pressed = common.activated(f, id, i);
     const st = try f.state(State, arrow_id);
@@ -110,10 +121,12 @@ pub fn splitButton(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
     }
 
     // The arrow: a menu button; a line parts it from the main part.
-    const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant }, opts.disabled);
+    const afg = try opener(f, arrow_id, end, opts.arrow_label, .{ .top_right = r, .bottom_right = r }, .{ opts.kind, opts.variant, sty.look }, opts.disabled);
     const line = @max(1, @round(f.scale));
     try f.draw(.{ .rect = .{ .bounds = .{ .x = end.x, .y = end.y + @round(rect.h / 4), .w = line, .h = rect.h - 2 * @round(rect.h / 4) }, .color = f.theme.colors.border } });
     try common.chevron(f, end.x + end.w / 2, end.y + end.h / 2, 1, afg);
+    styled = false;
+    sty.end();
     // The menu under the whole button; the focus comes back on the part
     // that opened it.
     res.pick = try menuOf(f, if (st.by_main) id else arrow_id, st, rect, items, menuName(text, opts));
@@ -138,12 +151,12 @@ fn opener(f: *Ui.Frame, id: Id, rect: Rect, name: []const u8, radii: Radii, look
     return fill(f, id, i, rect, radii, look, disabled);
 }
 
-/// A part's background and focus ring; the color for what it shows.
-/// A part's kind and variant.
-const Look = struct { button.Kind, button.Variant };
+/// A part's kind, variant and its style's look.
+const Look = struct { button.Kind, button.Variant, common.Look };
 
+/// A part's background and focus ring; the color for what it shows.
 fn fill(f: *Ui.Frame, id: Id, i: Interaction, rect: Rect, radii: Radii, look: Look, disabled: bool) !@import("../render/color.zig").Color {
-    return button.paint(f, id, i, rect, radii, look[0], look[1], disabled);
+    return button.paint(f, id, i, rect, radii, look[0], look[1], disabled, look[2]);
 }
 
 /// The icon and text, together centered in `rect`.
