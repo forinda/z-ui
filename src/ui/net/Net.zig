@@ -522,6 +522,9 @@ const Job = struct {
     save: ?Save = null,
     /// zui's own (`fetchOwn`): answered only through `takeOwn`.
     own: bool = false,
+    /// Nobody will take its answer (`discardOwn`): destroyed as it ends,
+    /// never put in `done`. Under `net.mutex`.
+    discard: bool = false,
     /// A streamed body's (`Request.stream`); null for a whole one.
     stream: ?Stream = null,
     /// `Request.retry`; `tries` made after the first. In `waiting`: the
@@ -672,8 +675,35 @@ pub fn dropOwn(net: *Net, id: u32) bool {
     const io = net.io orelse return true;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
+    return net.dropOwnLocked(id);
+}
+
+/// Ends own request `id` (`fetchOwn`) for good: an answer that came, or
+/// one waiting to be tried again, dropped now; one in flight stopped and
+/// destroyed as its task ends, never answered. Nothing of it is left to
+/// count against `max_requests`.
+pub fn discardOwn(net: *Net, id: u32) void {
+    const io = net.io orelse return;
+    net.mutex.lockUncancelable(io);
+    defer net.mutex.unlock(io);
+    for (net.jobs.items) |j| if (j.own and j.id == id) {
+        j.discard = true;
+        j.cancelled.store(true, .release);
+        j.stop.set(io);
+        return;
+    };
+    _ = net.dropOwnLocked(id);
+}
+
+fn dropOwnLocked(net: *Net, id: u32) bool {
     for (net.done.items, 0..) |j, i| if (j.own and j.id == id) {
         _ = net.done.orderedRemove(i);
+        j.destroy();
+        return true;
+    };
+    // One waiting to be tried again has no task: gone now, never sent again.
+    for (net.waiting.items, 0..) |j, i| if (j.own and j.id == id) {
+        _ = net.waiting.swapRemove(i);
         j.destroy();
         return true;
     };
@@ -1544,6 +1574,10 @@ fn finish(net: *Net, job: *Job) void {
         defer net.mutex.unlock(io);
         const i = std.mem.indexOfScalar(*Job, net.jobs.items, job).?; // put there by fetch
         _ = net.jobs.orderedRemove(i);
+        if (job.discard) {
+            job.destroy(); // nobody takes it (`discardOwn`)
+            return;
+        }
         if (retries(job)) {
             job.resetCounts(); // listed at nothing while it waits
             job.hint_ms = retryAfter(job);
@@ -2727,6 +2761,23 @@ test "#805: a refused connection is tried again; a cancel while waiting answers 
     const got = try t.one();
     try testing.expectEqual(id, got.id);
     try testing.expectError(error.Cancelled, got.result);
+    try testing.expect(!t.net.busy());
+    try testing.expectEqual(null, t.net.poll(1_000_000));
+}
+
+test "#835 review: dropOwn of an own request waiting to be tried again drops it: never sent again, nothing left" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const url = t.url(&buf, "/");
+    const other: TestServer = try .start(testing.io);
+    t.server.stop();
+    t.server = other;
+    const id = try t.net.fetchOwn(.{ .url = url, .retry = .{ .attempts = 5, .base_ms = 10 } }, 0);
+    try waitRetrying(&t.net, 1);
+    try testing.expect(t.net.dropOwn(id));
+    try testing.expectEqual(0, t.net.waiting.items.len);
+    try testing.expectEqual(0, t.net.done.items.len);
     try testing.expect(!t.net.busy());
     try testing.expectEqual(null, t.net.poll(1_000_000));
 }

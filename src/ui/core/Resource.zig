@@ -31,8 +31,8 @@
 // frame times: parse off it if so); stale keys are fetched again when
 // read, not on a timer; one mutation a key; the key is the URL with
 // `Options.headers` for all (no request function); no cache shared
-// between resources; answers to requests cancelled at `deinit` stay in
-// `Net` until it ends.
+// between resources; bodies are held to 1 MiB by default (`Options.limits`)
+// and parsed whole (a streaming parse if apps need bigger ones).
 
 const std = @import("std");
 const Ui = @import("Ui.zig");
@@ -70,7 +70,8 @@ pub fn Resource(comptime T: type) type {
             fresh_ms: u32 = 30_000,
             /// Each fetch's retries (`Net.Request.retry`); null: once.
             retry: ?Net.Retry = .{},
-            limits: Net.Limits = .{},
+            /// A body past `body_bytes` (1 MiB) is `failed(net TooLarge)`.
+            limits: Net.Limits = .{ .body_bytes = 1 << 20 },
             timeouts: Net.Timeouts = .{},
             /// Sent with every fetch; borrowed for the resource's life.
             headers: []const Net.Header = &.{},
@@ -121,8 +122,6 @@ pub fn Resource(comptime T: type) type {
         /// By key (owned); entries at stable addresses (reads point at
         /// their versions).
         entries: std.StringArrayHashMapUnmanaged(*Entry) = .empty,
-        /// Requests of keys gone, cancelled: their answers dropped.
-        orphans: std.ArrayList(u32) = .empty,
 
         /// A resource polled by `ui`'s loop until `deinit`.
         pub fn init(ui: *Ui, gpa: std.mem.Allocator, parse: Parse, opts: Options) error{OutOfMemory}!*Self {
@@ -138,13 +137,13 @@ pub fn Resource(comptime T: type) type {
             r.ui.removePoller(r);
             const net = &r.ui.net;
             for (r.entries.keys(), r.entries.values()) |k, e| {
-                for ([_]?u32{ e.fetch, e.mutation }) |id| if (id) |x| if (!net.dropOwn(x)) net.cancel(x);
+                // Nothing left in `Net`: an answer still coming is
+                // destroyed as it lands (`discardOwn`).
+                for ([_]?u32{ e.fetch, e.mutation }) |id| if (id) |x| net.discardOwn(x);
                 r.ui.forget(&e.version);
                 r.drop(k, e);
             }
-            for (r.orphans.items) |x| if (!net.dropOwn(x)) net.cancel(x);
             r.entries.deinit(r.gpa);
-            r.orphans.deinit(r.gpa);
             r.gpa.destroy(r);
         }
 
@@ -195,10 +194,6 @@ pub fn Resource(comptime T: type) type {
         /// thread); when to look again (out of memory: soon).
         pub fn poll(r: *Self, now_ms: i64) ?i64 {
             const net = &r.ui.net;
-            var i: usize = 0;
-            while (i < r.orphans.items.len) {
-                if (net.dropOwn(r.orphans.items[i])) _ = r.orphans.swapRemove(i) else i += 1;
-            }
             var again: ?i64 = null;
             var arena: std.heap.ArenaAllocator = .init(r.gpa);
             defer arena.deinit();
@@ -244,16 +239,13 @@ pub fn Resource(comptime T: type) type {
                 i -= 1;
                 const e = r.entries.values()[i];
                 if (e.version.mark == mark or e.mutation != null) continue;
-                if (e.fetch) |id| {
-                    if (!r.ui.net.dropOwn(id)) {
-                        // Room first: an id not kept would never be dropped.
-                        r.orphans.ensureUnusedCapacity(r.gpa, 1) catch continue;
-                        r.ui.net.cancel(id);
-                        r.orphans.appendAssumeCapacity(id);
-                    }
-                }
-                r.drop(r.entries.keys()[i], e);
+                // Waiting to be tried again or in flight: never sent again,
+                // its answer never kept.
+                if (e.fetch) |id| r.ui.net.discardOwn(id);
+                // Out of the map first: it may hash the key it removes.
+                const k = r.entries.keys()[i];
                 r.entries.swapRemoveAt(i);
+                r.drop(k, e);
             }
         }
 
@@ -279,7 +271,13 @@ pub fn Resource(comptime T: type) type {
         }
 
         fn due(r: *const Self, e: *const Entry, now_ms: i64) bool {
-            if (e.failure) |x| if (x == .start) return true;
+            // Not started, or a parse out of memory: nothing the server
+            // said, so not held to `fresh_ms`.
+            if (e.failure) |x| switch (x) {
+                .start => return true,
+                .parse => |err| if (err == error.OutOfMemory) return true,
+                else => {},
+            };
             if (e.value == null and e.failure == null) return true;
             return now_ms - e.at_ms >= r.opts.fresh_ms;
         }
@@ -568,11 +566,12 @@ test "Resource #835: a sweep drops the keys not marked (cancelling a fetch), kee
     r.sweep(7);
     try testing.expectEqual(1, r.entries.count());
     try testing.expect(r.entries.get(h.url("/kept")) != null);
-    try testing.expectEqual(1, r.orphans.items.len);
-    // The cancelled one's answer dropped once it lands.
+    // The cancelled one destroyed as it ends: nothing of it kept.
     for (0..5000) |_| {
-        _ = r.poll(h.now);
-        if (r.orphans.items.len == 0) break;
+        h.ui.net.mutex.lockUncancelable(testing.io);
+        const left = h.ui.net.jobs.items.len + h.ui.net.done.items.len;
+        h.ui.net.mutex.unlock(testing.io);
+        if (left == 1) break; // /kept's
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     } else return error.TestTimedOut;
     var f = h.frame();
@@ -779,4 +778,80 @@ test "Resource #835: in run, an answer builds again only the window that read th
     try testing.expectEqual(0, app.after);
     try testing.expectEqual(1, r.entries.count());
     try testing.expect(r.entries.get(app.keys[1]) != null);
+}
+
+test "#835 review: resources freed mid-request 70 times leave nothing in Net; the next fetch still starts" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    // Bodies are kept to a mebibyte unless the app says otherwise.
+    try testing.expectEqual(1 << 20, (Res.Options{}).limits.body_bytes);
+    for (0..70) |_| {
+        const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{ .retry = null });
+        _ = try h.view(r, h.url("/a")); // never answered
+        r.deinit();
+        for (0..5000) |_| {
+            if (!h.ui.net.busy()) break;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        } else return error.TestTimedOut;
+    }
+    try testing.expectEqual(0, h.ui.net.done.items.len);
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{});
+    defer r.deinit();
+    try testing.expect((try h.view(r, h.url("/b"))).status == .loading);
+}
+
+test "#835 review: a key swept while its fetch waits to be tried again is never sent again" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const key = h.url("/a");
+    // Nobody listens there any more: refused, parked to be tried again.
+    const other: TestServer = try .start(testing.io);
+    h.server.stop();
+    h.server = other;
+    const r = try Res.init(&h.ui, testing.allocator, Text.parse, .{ .retry = .{ .attempts = 5, .base_ms = 10 } });
+    defer r.deinit();
+    _ = try h.view(r, key);
+    for (0..5000) |_| {
+        h.ui.net.mutex.lockUncancelable(testing.io);
+        const parked = h.ui.net.waiting.items.len;
+        h.ui.net.mutex.unlock(testing.io);
+        if (parked == 1) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    h.ui.reads.clear();
+    h.ui.reads.mark(3);
+    r.sweep(3);
+    try testing.expectEqual(0, r.entries.count());
+    try testing.expectEqual(0, h.ui.net.waiting.items.len);
+    try testing.expectEqual(null, h.ui.net.poll(1_000_000));
+    try testing.expect(!h.ui.net.busy());
+    try testing.expectEqual(0, h.ui.net.done.items.len);
+}
+
+test "#835 review: a parse out of memory is transient: the next read fetches again" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var h: H = undefined;
+    try h.init();
+    defer h.deinit();
+    const Oom = struct {
+        fn parse(gpa: std.mem.Allocator, body: []const u8) anyerror!Text {
+            if (std.mem.eql(u8, body, "oom")) return error.OutOfMemory;
+            return Text.parse(gpa, body);
+        }
+    };
+    const r = try Res.init(&h.ui, testing.allocator, Oom.parse, .{});
+    defer r.deinit();
+    const key = h.url("/a");
+    _ = try h.view(r, key);
+    try h.serve("GET", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\noom");
+    try h.settle(r);
+    _ = try h.view(r, key); // the same instant: fetched again
+    try testing.expect(r.inFlight());
+    try h.serve("GET", "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+    try h.settle(r);
+    try expectLoaded(try h.view(r, key), "one");
 }

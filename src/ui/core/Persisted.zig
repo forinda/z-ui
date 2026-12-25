@@ -30,7 +30,10 @@
 //! first change since the last save, `poll` makes it once that time
 //! comes, `deinit` makes any still owed. `attach` hands the polling to
 //! a `Ui`'s frame loop (#835): changes made in frames are saved on its
-//! clock, `Frame.time_ms`, with no `poll` of the app's.
+//! clock, `Frame.time_ms`, with no `poll` of the app's; the state is
+//! written as JSON on the loop's thread and the file (its syncs and
+//! rename) in a task on `run`'s `Io`, one at a time, so the frames never
+//! wait for the disk.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -53,6 +56,12 @@ pub const Options = struct {
     /// How long after the first change a save comes.
     save_delay_ms: u32 = 1000,
 };
+
+/// A file's deepest nesting of objects and arrays, and its most values
+/// (each object, array, key, string, number, literal): past either it
+/// doesn't read, before a tree is made of it.
+pub const max_depth = 64;
+pub const max_values = 1 << 16;
 
 /// A file name's longest.
 pub const max_name = 255;
@@ -112,9 +121,10 @@ else
 
 /// An app's state of type `T` (a struct whose fields all have defaults,
 /// of what `value.zig` holds) kept in a file; see the file's header.
-// ponytail: saves run on the caller's thread (an fsync each; the loop
-// thread once `attach` polls them); two processes on one file aren't
-// guarded (`Ui.singleInstance`); no maps or unions in `T`.
+// ponytail: saves run on the caller's thread (an fsync each) unless
+// attached inside `run`; `deinit` waits for a save in flight on the Io it
+// was started on (free a state before that Io goes); two processes on
+// one file aren't guarded (`Ui.singleInstance`); no maps or unions in `T`.
 pub fn Persisted(comptime T: type, comptime spec: Spec) type {
     const shapes = spec.versions ++ [_]type{T};
     comptime {
@@ -157,6 +167,10 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         old: ?[]u8 = null,
         /// The loop polling it (`attach`).
         ui: ?*Ui = null,
+        /// The save in flight on the loop's `Io` (attached), its task in
+        /// `group`; taken by `poll` once `landed`.
+        saving: ?*Saving = null,
+        group: std.Io.Group = .init,
 
         /// The state in `dir`/`name` (both copied): the defaults when
         /// there's no file; see the file's header for one that doesn't
@@ -217,6 +231,10 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// logged).
         pub fn deinit(p: *Self) void {
             if (p.ui) |u| u.removePoller(p);
+            if (p.saving) |sv| {
+                p.group.await(sv.io) catch {};
+                p.land(sv);
+            }
             if (p.dirty and !p.read_only) p.save() catch |e| log.warn("state not saved: {t}", .{e});
             value_mod.freeValue(p.gpa, T, &p.value);
             if (p.old) |o| p.gpa.free(o);
@@ -238,10 +256,82 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// `save_error`, tried again at the next `changed`); the time the
         /// next is due, or null when none is owed.
         pub fn poll(p: *Self, now_ms: i64) ?i64 {
+            if (p.saving) |sv| {
+                // In flight: its landing wakes the loop to look again.
+                if (!sv.landed.load(.acquire)) return null;
+                p.group.await(sv.io) catch {};
+                p.land(sv);
+            }
             const at = p.due_at orelse return null;
             if (now_ms < at) return at;
-            p.save() catch {};
+            const u = p.ui orelse {
+                p.save() catch {};
+                return null;
+            };
+            const io = u.running_io orelse {
+                p.save() catch {};
+                return null;
+            };
+            p.start(u, io);
             return null;
+        }
+
+        /// A save in flight: the bytes to write, what came of it.
+        const Saving = struct {
+            io: std.Io,
+            waker: *@import("wake.zig"),
+            bytes: []u8,
+            /// The upgraded file's bytes, null once kept (`write`).
+            old: ?[]u8,
+            result: SaveError!void = {},
+            landed: std.atomic.Value(bool) = .init(false),
+        };
+
+        /// Starts a save on `io` (the loop's): the JSON made here, the
+        /// file written by a task. A failure to start is a save's failure.
+        fn start(p: *Self, u: *Ui, io: std.Io) void {
+            p.due_at = null;
+            if (p.read_only) return;
+            const bytes = p.serialize() catch |e| return p.failed(e);
+            const sv = p.gpa.create(Saving) catch {
+                p.gpa.free(bytes);
+                return p.failed(error.OutOfMemory);
+            };
+            sv.* = .{ .io = io, .waker = &u.waker, .bytes = bytes, .old = p.old };
+            p.old = null;
+            p.dirty = false; // a change from now on is the next save's
+            u.waker.begin();
+            p.group.concurrent(io, saveTask, .{ p, sv }) catch {
+                saveTask(p, sv); // no task to run it on: here, then
+                p.land(sv);
+                return;
+            };
+            p.saving = sv;
+        }
+
+        fn saveTask(p: *Self, sv: *Saving) void {
+            sv.result = writeBytes(sv.io, p.dir, p.name, p.upgraded_from, sv.bytes, &sv.old, p.gpa);
+            const waker = sv.waker; // `sv` may be gone once landed
+            sv.landed.store(true, .release);
+            waker.nudge();
+            waker.done(false);
+        }
+
+        /// A save that came back: its error kept, the change still owed.
+        fn land(p: *Self, sv: *Saving) void {
+            p.saving = null;
+            p.old = sv.old;
+            if (sv.result) |_| {
+                p.save_error = null;
+            } else |e| p.failed(e);
+            p.gpa.free(sv.bytes);
+            p.gpa.destroy(sv);
+        }
+
+        fn failed(p: *Self, e: SaveError) void {
+            log.warn("state not saved: {t}", .{e});
+            p.save_error = e;
+            p.dirty = true; // tried again at the next `changed`
         }
 
         /// Has `ui`'s frame loop `poll` it each turn on its thread, so a
@@ -264,7 +354,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         pub fn save(p: *Self) SaveError!void {
             p.due_at = null;
             if (p.read_only) return error.ReadOnly;
-            p.write() catch |e| {
+            write(p) catch |e| {
                 log.warn("state not saved: {t}", .{e});
                 p.save_error = e;
                 return e;
@@ -274,6 +364,13 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         }
 
         fn write(p: *Self) SaveError!void {
+            const bytes = try p.serialize();
+            defer p.gpa.free(bytes);
+            try writeBytes(p.io, p.dir, p.name, p.upgraded_from, bytes, &p.old, p.gpa);
+        }
+
+        /// The file's bytes (owned), within `Options.max_bytes`.
+        fn serialize(p: *const Self) SaveError![]u8 {
             var out: std.Io.Writer.Allocating = .init(p.gpa);
             defer out.deinit();
             var w: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .whitespace = .indent_2 } };
@@ -283,30 +380,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             };
             out.writer.writeByte('\n') catch return error.OutOfMemory;
             if (out.written().len > p.opts.max_bytes) return error.TooLarge;
-            var d = try std.Io.Dir.cwd().createDirPathOpen(p.io, p.dir, .{ .permissions = paths.private_dir });
-            defer d.close(p.io);
-            if (p.old) |old| {
-                // The file as it was before the upgrade, once; an earlier
-                // one stays.
-                var b: [max_name + 16]u8 = undefined;
-                const kept = std.fmt.bufPrint(&b, "{s}.v{d}", .{ p.name, p.upgraded_from.? }) catch unreachable;
-                var file = try d.createFileAtomic(p.io, kept, .{ .permissions = private_file });
-                defer file.deinit(p.io);
-                try file.file.writeStreamingAll(p.io, old);
-                try file.file.sync(p.io);
-                file.link(p.io) catch |e| switch (e) {
-                    error.PathAlreadyExists => {},
-                    else => return e,
-                };
-                p.gpa.free(old);
-                p.old = null;
-            }
-            var file = try d.createFileAtomic(p.io, p.name, .{ .permissions = private_file, .replace = true });
-            defer file.deinit(p.io);
-            try file.file.writeStreamingAll(p.io, out.written());
-            try file.file.sync(p.io);
-            try file.replace(p.io);
-            syncDir(p.io, d);
+            return out.toOwnedSlice() catch error.OutOfMemory;
         }
 
         fn writeFile(w: *std.json.Stringify, v: *const T) value_mod.WriteError!void {
@@ -328,6 +402,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// `bytes` read (untrusted): its version's shape upgraded to `T`.
         fn read(gpa: std.mem.Allocator, bytes: []const u8, max: usize) error{OutOfMemory}!Read {
             if (bytes.len > max) return .broken;
+            if (!bounded(bytes)) return .broken;
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             // Duplicate keys are an error (std.json's default).
@@ -374,6 +449,59 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             return upgrade(gpa, k + 1, &next);
         }
     };
+}
+
+/// Writes `bytes` as `dir`/`name` (see the file's header): a temporary
+/// file synced, renamed over it, the directory synced. `old.*`, an
+/// upgraded file's bytes, first kept as `<name>.v<from>` (never over an
+/// earlier one), then freed and null. Any thread: it reads only what it's
+/// given.
+fn writeBytes(io: std.Io, dir: []const u8, name: []const u8, from: ?u32, bytes: []const u8, old: *?[]u8, gpa: std.mem.Allocator) SaveError!void {
+    var d = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{ .permissions = paths.private_dir });
+    defer d.close(io);
+    if (old.*) |o| {
+        var b: [max_name + 16]u8 = undefined;
+        const kept = std.fmt.bufPrint(&b, "{s}.v{d}", .{ name, from.? }) catch unreachable;
+        var file = try d.createFileAtomic(io, kept, .{ .permissions = private_file });
+        defer file.deinit(io);
+        try file.file.writeStreamingAll(io, o);
+        try file.file.sync(io);
+        file.link(io) catch |e| switch (e) {
+            error.PathAlreadyExists => {},
+            else => return e,
+        };
+        gpa.free(o);
+        old.* = null;
+    }
+    var file = try d.createFileAtomic(io, name, .{ .permissions = private_file, .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, bytes);
+    try file.file.sync(io);
+    try file.replace(io);
+    syncDir(io, d);
+}
+
+/// Whether `bytes` (untrusted) stay within `max_depth` and `max_values`:
+/// a scan with no tree, so a file of brackets costs a bit a level. JSON
+/// that doesn't scan is false too.
+fn bounded(bytes: []const u8) bool {
+    // The scanner's stack (a bit a level) in a buffer of its own: past
+    // it is past `max_depth` anyway, and nothing here can run out.
+    var stack: [256]u8 = undefined; // a first growth is 65 bytes: 520 levels
+    var fixed: std.heap.FixedBufferAllocator = .init(&stack);
+    var sc: std.json.Scanner = .initCompleteInput(fixed.allocator(), bytes);
+    var values: usize = 0;
+    while (true) {
+        const tok = sc.next() catch return false;
+        switch (tok) {
+            .end_of_document => return true,
+            .object_begin, .array_begin => if (sc.stackHeight() > max_depth) return false,
+            .string, .number, .true, .false, .null => {},
+            else => continue, // ends and pieces of one value
+        }
+        values += 1;
+        if (values > max_values) return false;
+    }
 }
 
 /// Renames `name` in `dir`, a file that doesn't read, to the first of
@@ -638,6 +766,8 @@ test "#838 Persisted: a temporary file left by a crash is ignored, a failed save
     var d = try t.tmp.dir.openDir(testing.io, "data", .{ .iterate = true });
     defer d.close(testing.io);
     try d.setPermissions(testing.io, .fromMode(0o500));
+    // Put back whatever fails, before the directory is removed.
+    defer d.setPermissions(testing.io, .fromMode(0o700)) catch {};
     p.value.zoom = 6;
     p.changed(0);
     try testing.expectEqual(null, p.poll(5000));
@@ -875,4 +1005,128 @@ test "#838 Persisted: out of memory loading (as is and upgraded) or saving leave
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Save.run, .{t.path()});
+}
+
+/// Test-only: waits until `p`'s save in flight landed (5 s fails).
+fn awaitSave(ui: *Ui) !void {
+    for (0..5000) |_| {
+        if (!ui.waker.busy()) return;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+test "#835 review: attached, a save runs off the loop's thread; a change made while it's in flight is saved after it" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.running_io = testing.io; // as `run` sets it
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .save_delay_ms = 1000 });
+    defer p.deinit();
+    try p.attach(&ui);
+    p.value.zoom = 2;
+    p.changed(0);
+    try testing.expectEqual(null, p.poll(1000)); // started, not waited for
+    try testing.expect(p.saving != null);
+    p.value.zoom = 3;
+    p.changed(1000);
+    try awaitSave(&ui);
+    try testing.expectEqual(@as(?i64, 2000), p.poll(1500)); // the first landed
+    try testing.expectEqual(null, p.saving);
+    try testing.expectEqual(null, p.save_error);
+    try testing.expect(p.dirty);
+    {
+        const bytes = (try t.get("state.json")).?;
+        defer testing.allocator.free(bytes);
+        try testing.expect(std.mem.indexOf(u8, bytes, "\"zoom\": 2") != null);
+    }
+    try testing.expectEqual(null, p.poll(2000));
+    try awaitSave(&ui);
+    try testing.expectEqual(null, p.poll(2001));
+    try testing.expect(!p.dirty);
+    const bytes = (try t.get("state.json")).?;
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.indexOf(u8, bytes, "\"zoom\": 3") != null);
+}
+
+test "#835 review: attached, a save that fails lands as save_error, the change still owed, and the loop runs on (headless)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var t: Tmp = .init();
+    defer t.deinit();
+    var d = try t.tmp.dir.openDir(testing.io, "data", .{ .iterate = true });
+    defer d.close(testing.io);
+    try d.setPermissions(testing.io, .fromMode(0o500));
+    defer d.setPermissions(testing.io, .fromMode(0o700)) catch {};
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .save_delay_ms = 1000 });
+    defer {
+        p.dirty = false; // nothing for deinit to try
+        p.deinit();
+    }
+    try p.attach(&ui);
+    const App = struct {
+        p: *Plain,
+        frames: u32 = 0,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            app.frames += 1;
+            if (app.frames == 1) {
+                app.p.value.zoom = 5;
+                app.p.changed(f.time_ms);
+                f.redrawIn(3000); // a frame after the save's time
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(5000);
+    var app: App = .{ .p = &p };
+    try ui.run(testing.io, &win, &app, App.build);
+    try testing.expect(app.frames >= 2); // built on after the save failed
+    _ = p.poll(win.clock); // a landing the last turn didn't take
+    try testing.expect(p.save_error != null);
+    try testing.expect(p.dirty);
+}
+
+test "#835 review: a file nested past 64 levels or of more than 65536 values doesn't read (kept aside), a mebibyte of [ too" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    const deep = try nested(70);
+    defer testing.allocator.free(deep);
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(testing.allocator);
+    try many.appendSlice(testing.allocator, "{\"version\":1,\"value\":{},\"x\":[");
+    for (0..65536) |_| try many.appendSlice(testing.allocator, "0,");
+    try many.appendSlice(testing.allocator, "0]}");
+    const brackets = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(brackets);
+    @memset(brackets, '[');
+    for ([_][]const u8{ deep, many.items, brackets }, 0..) |bytes, k| {
+        var b: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&b, "s{d}.json", .{k});
+        try t.put(name, bytes);
+        var p = try Plain.load(testing.allocator, testing.io, t.path(), name, .{});
+        defer p.deinit();
+        try testing.expect(p.problem.? == .kept_aside);
+    }
+    // At the limits it reads.
+    const ok = try nested(62);
+    defer testing.allocator.free(ok);
+    try t.put("ok.json", ok);
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "ok.json", .{});
+    defer p.deinit();
+    try testing.expectEqual(null, p.problem);
+}
+
+/// Test-only: a state file with `n` arrays nested beside its value.
+fn nested(n: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    try out.appendSlice(testing.allocator, "{\"version\":1,\"value\":{},\"x\":");
+    try out.appendNTimes(testing.allocator, '[', n);
+    try out.appendNTimes(testing.allocator, ']', n);
+    try out.append(testing.allocator, '}');
+    return out.toOwnedSlice(testing.allocator);
 }

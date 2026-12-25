@@ -4598,11 +4598,37 @@ fn pollPollers(ui: *Ui, now_ms: i64) ?i64 {
     var next: ?i64 = null;
     // By index: a poll may add or remove one.
     var i: usize = 0;
-    while (i < ui.pollers.items.len) : (i += 1) {
+    while (i < ui.pollers.items.len) {
         const p = ui.pollers.items[i];
         if (p.poll(p.ctx, now_ms)) |at| next = @min(next orelse at, at);
+        // One that removed itself: the next is at `i` now.
+        if (i < ui.pollers.items.len and ui.pollers.items[i].ctx == p.ctx) i += 1;
     }
     return next;
+}
+
+test "#835 review: a poller removing itself as it's polled leaves the next one polled that turn" {
+    const P = struct {
+        ui: *Ui,
+        polls: u32 = 0,
+        leaves: bool,
+        fn poll(ctx: *anyopaque, _: i64) ?i64 {
+            const p: *@This() = @ptrCast(@alignCast(ctx));
+            p.polls += 1;
+            if (p.leaves) p.ui.removePoller(p);
+            return null;
+        }
+    };
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var a: P = .{ .ui = &ui, .leaves = true };
+    var b: P = .{ .ui = &ui, .leaves = false };
+    try ui.addPoller(.{ .ctx = &a, .poll = P.poll });
+    try ui.addPoller(.{ .ctx = &b, .poll = P.poll });
+    defer ui.removePoller(&b);
+    _ = ui.pollPollers(0);
+    try testing.expectEqual(1, a.polls);
+    try testing.expectEqual(1, b.polls);
 }
 
 /// After frames were built: marks what every window's last frame read
@@ -4717,6 +4743,8 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!open) return false;
     window.retire();
     ui.windows.main_gone = true;
+    // Its reads go too: nothing it read is kept for it (#835's sweep).
+    ui.reads.clear();
     if (ui.debug) |d| d.note(.{ .window = .{ .window = 0, .open = false } });
     ui.ranks.dropWindow(@backingInt(WindowId.main));
     // What it held awake goes with it.

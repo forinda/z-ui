@@ -227,7 +227,13 @@ pub fn State(comptime T: type) type {
         }
 
         fn acquire(s: *Self) void {
-            while (s.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            // A yield now and then, as `log.Ring`'s: a holder preempted
+            // on a busy core gets to run.
+            var spins: u32 = 0;
+            while (s.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                spins += 1;
+                if (spins % 128 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
         }
 
         fn release(s: *Self) void {
