@@ -45,6 +45,13 @@ pub const Theme = @import("core/theme.zig").Theme;
 /// (`Options.style`) or a region (`Frame.pushStyle`): colors, radius,
 /// padding, text size.
 pub const Style = @import("core/theme.zig").Style;
+/// A theme and named styles read from a ZON file (#957): `Styles.load`,
+/// `get`, `write`; `styles` also has `loadTheme` and `FileOf`.
+pub const Styles = @import("core/styles.zig").Styles;
+pub const styles = @import("core/styles.zig");
+/// A styles file read again as it changes, its last good set kept and
+/// what's wrong shown in an error bar (#957).
+pub const LiveStyles = @import("builder/live_styles.zig").LiveStyles;
 /// The contrast audit's pairs as JSON, for tools outside Zig.
 pub const theme_pairs = @import("core/theme_pairs.zig");
 /// A widget ID (`Ui.Frame.id`).
@@ -591,6 +598,9 @@ test {
     _ = @import("builder/builder.zig");
     _ = @import("builder/screen.zig");
     _ = @import("builder/live.zig");
+    _ = @import("builder/watch.zig");
+    _ = @import("builder/live_styles.zig");
+    _ = @import("core/styles.zig");
     _ = @import("font/Font.zig");
     _ = @import("font/kern.zig");
     _ = @import("font/otl.zig");

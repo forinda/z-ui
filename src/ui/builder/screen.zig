@@ -688,8 +688,8 @@ pub fn load(comptime App: type, gpa: std.mem.Allocator, bytes: []const u8, probl
 /// Whether `src` holds only ZON's tokens (by `std.zig.Tokenizer`, the
 /// lexer Zig's parser reads), braces nested at most `limit` deep and a
 /// `-` only before a number: what the parser recurses on, bounded
-/// before it runs.
-fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
+/// before it runs. `zui.Styles.load` reads its files through it too.
+pub fn shallow(src: [:0]const u8, limit: usize) error{ TooDeep, Malformed }!void {
     var tokens: std.zig.Tokenizer = .init(src);
     var depth: usize = 0;
     var minus = false;
