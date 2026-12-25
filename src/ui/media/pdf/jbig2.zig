@@ -6,32 +6,56 @@
 //! segments read first.
 //!
 //! A page is drawn from regions combined into it (OR, AND, XOR, XNOR or
-//! REPLACE). This file decodes generic regions, the region a scanner's
-//! encoder writes for a whole page or a stripe: either arithmetic coded
-//! (the MQ coder, Annex E, `media/mq.zig`: each pixel in a context of
-//! the pixels above and to its left, templates 0 to 3 with their
-//! adaptive pixels, and typical prediction copying a row like the one
-//! above) or MMR coded
-//! (T.6, `ccitt.zig`).
+//! REPLACE). Segments may refer to earlier ones by number, the globals'
+//! too: what they give (symbols, patterns, tables, intermediate regions)
+//! is kept here until the image is done.
 //!
-//! Spec: ITU-T T.88 (06/2015) 6.2 (generic region decoding), 7
-//! (segments), Annex E (the arithmetic decoder); ISO 32000-1 (PDF 1.7)
-//! 7.4.7.
+//! - Generic regions (6.2): arithmetic coded (the MQ coder, Annex E,
+//!   `media/mq.zig`: each pixel in a context of the pixels above and to
+//!   its left, templates 0 to 3 with their adaptive pixels, and typical
+//!   prediction copying a row like the one above) or MMR coded (T.6,
+//!   `ccitt.zig`); immediate or intermediate (kept for a refinement).
+//! - Refinement regions (6.3, 7.4.7): a region coded against a reference,
+//!   an intermediate region or the page under it (`jbig2_text.zig`).
+//! - Symbol dictionaries and text regions (6.4, 6.5, 7.4.2, 7.4.3):
+//!   symbols coded once, then placed in strips (`jbig2_text.zig`), with
+//!   the arithmetic integer coders (Annex A) or Huffman tables (Annex B,
+//!   standard or from table segments, `jbig2_huffman.zig`).
+//! - Pattern dictionaries and halftone regions (6.6, 6.7, 7.4.4, 7.4.5):
+//!   a grid of gray values, each a pattern (`jbig2_halftone.zig`).
 //!
-//! Untrusted input: the page and every region are charged to the
-//! caller's budget before they're allocated, and all regions' pixels
-//! together are held to a few pages' worth; every length and offset is
-//! checked, and malformed segments are `Malformed`.
-//! ponytail: symbol dictionaries, text regions, halftone and pattern
-//! regions, refinement and the extended templates are `Unsupported`
-//! (the image isn't drawn); encoders that use them are symbol-coding
-//! ones (jbig2enc's `-s`). Each pixel's context is read pixel by pixel;
-//! a rolling context per row (pdf.js's, jbig2dec's) is the upgrade if
-//! big scans show in profiles.
+//! Spec: ITU-T T.88 (06/2015) 6 (decoding procedures), 7 (segments),
+//! Annexes A, B, C and E; ISO 32000-1 (PDF 1.7) 7.4.7.
+//!
+//! Untrusted input: every bitmap (page, region, symbol, pattern, plane)
+//! is charged to the caller's budget before it's allocated, and the work
+//! of every region, symbol, placement and pattern drawn is held to a few
+//! pages' worth (`Ctx.spend`); symbols, referred-to segments and kept
+//! results are capped by named constants, patterns by `max_side`; every length
+//! and offset is checked, and malformed segments are `Malformed`.
+//! Dictionaries and tables that run out are `Malformed` (the image isn't
+//! drawn); text and halftone regions keep what they placed.
+//! ponytail: the extended templates of generic regions (EXTTEMPLATE),
+//! symbol dictionaries reusing an earlier one's coding contexts and
+//! refinement regions' typical prediction (TPGRON) are `Unsupported`;
+//! encoders rarely write them. Globals are decoded again
+//! for each image that names them (a cache by object in `File` if shared
+//! dictionaries show in profiles). Each pixel's context is read pixel by
+//! pixel; a rolling context per row (pdf.js's, jbig2dec's) is the
+//! upgrade if big scans show in profiles.
 
 const std = @import("std");
 const ccitt = @import("ccitt.zig");
 const Mq = @import("../mq.zig").Mq;
+const huffman = @import("jbig2_huffman.zig");
+const text = @import("jbig2_text.zig");
+const halftone = @import("jbig2_halftone.zig");
+
+test {
+    _ = huffman;
+    _ = text;
+    _ = halftone;
+}
 
 /// Why an image couldn't be decoded.
 pub const Error = error{
@@ -43,15 +67,25 @@ pub const Error = error{
     TooLarge,
 } || std.mem.Allocator.Error;
 
-/// The most pixels a page or region side may have.
+/// The most pixels a page, region, symbol or pattern side may have.
 pub const max_side = 1 << 20;
 
-/// The most generic regions an image may have.
+/// The most region and dictionary segments an image may have.
 pub const max_regions = 1024;
 
-/// The most bytes an image's `JBIG2Globals` stream may decode to: only
-/// its page information is drawn from (dictionaries are skipped).
-pub const max_globals = 1 << 16;
+/// The most bytes an image's `JBIG2Globals` stream may decode to (its
+/// symbol dictionaries are what's big).
+pub const max_globals = 1 << 20;
+
+/// The most results (dictionaries, tables, intermediate regions) kept
+/// for later segments.
+pub const max_saved = max_regions;
+
+/// The most segments a segment may refer to.
+pub const max_refs = 64;
+
+/// The most symbols a dictionary or text region may have.
+pub const max_symbols = 1 << 16;
 
 /// Decodes the segments of `globals` then `data` into `height` rows of
 /// `width` pixels, each row `(width + 7) / 8` bytes, most significant
@@ -61,12 +95,16 @@ pub const max_globals = 1 << 16;
 /// `budget` (bytes).
 pub fn decode(a: std.mem.Allocator, globals: []const u8, data: []const u8, width: u32, height: u32, budget: *usize) Error![]u8 {
     if (width > max_side or height > max_side) return error.TooLarge;
-    var d: Decoder = .{ .a = a, .budget = budget, .width = width, .height = height };
+    var d: Decoder = .{
+        .ctx = .{ .a = a, .budget = budget, .max_work = @max(@as(u64, width) * height, 1 << 20) * 4 },
+        .width = width,
+        .height = height,
+    };
     try d.segments(globals);
     if (!d.ended) try d.segments(data);
     const stride = (@as(usize, width) + 7) / 8;
     const bytes = std.math.mul(usize, stride, height) catch return error.TooLarge;
-    try d.charge(bytes);
+    try d.ctx.charge(bytes);
     const out = try a.alloc(u8, bytes);
     @memset(out, 0xff);
     const page = d.page orelse return out;
@@ -97,18 +135,73 @@ pub const Bitmap = struct {
     }
 };
 
-const Decoder = struct {
+/// What decoding draws on: memory charged to the caller's budget before
+/// it's allocated, and work held to a cap.
+pub const Ctx = struct {
     a: std.mem.Allocator,
     budget: *usize,
+    /// Pixels decoded, placed and drawn, contexts cleared, symbols and
+    /// strips read: past `max_work`, `TooLarge` (a stream of many small
+    /// or huge regions, or a symbol placed a million times).
+    work: u64 = 0,
+    max_work: u64,
+
+    pub fn charge(c: *Ctx, bytes: u64) Error!void {
+        if (bytes > c.budget.*) return error.TooLarge;
+        c.budget.* -= @intCast(bytes);
+    }
+
+    pub fn spend(c: *Ctx, units: u64) Error!void {
+        c.work +|= units;
+        if (c.work > c.max_work) return error.TooLarge;
+    }
+
+    /// `n` zeroed bytes, charged.
+    pub fn zeroed(c: *Ctx, n: u64) Error![]u8 {
+        try c.charge(n);
+        const b = try c.a.alloc(u8, @intCast(n));
+        @memset(b, 0);
+        return b;
+    }
+
+    /// `n` items, charged.
+    pub fn alloc(c: *Ctx, T: type, n: u64) Error![]T {
+        try c.charge(std.math.mul(u64, n, @sizeOf(T)) catch return error.TooLarge);
+        return c.a.alloc(T, @intCast(n));
+    }
+
+    /// A white `w` × `h` bitmap, charged; sides past `max_side`
+    /// `TooLarge`, under 0 `Malformed`.
+    pub fn bitmap(c: *Ctx, w: i64, h: i64) Error!Bitmap {
+        if (w < 0 or h < 0) return error.Malformed;
+        if (w > max_side or h > max_side) return error.TooLarge;
+        const stride: usize = @intCast(@divFloor(w + 7, 8));
+        return .{ .w = @intCast(w), .h = @intCast(h), .stride = stride, .data = try c.zeroed(stride * @as(u64, @intCast(h))) };
+    }
+};
+
+/// A region segment's information field (7.4.1).
+pub const Info = struct { w: u32, h: u32, x: u32, y: u32, op: u8 };
+
+/// What a segment leaves for later ones.
+const Saved = struct {
+    number: u32,
+    what: union(enum) {
+        symbols: []const Bitmap,
+        patterns: []const Bitmap,
+        table: huffman.Table,
+        region: Bitmap,
+    },
+};
+
+const Decoder = struct {
+    ctx: Ctx,
     /// The image's own size (its dictionary's, not the stream's): no
     /// page is larger.
     width: u32,
     height: u32,
-    /// Region pixels decoded and contexts cleared, all regions
-    /// together: past a few images' worth, `TooLarge` (a stream of
-    /// many small or huge regions).
-    work: u64 = 0,
     regions: u32 = 0,
+    saved: std.ArrayList(Saved) = .empty,
     page: ?Bitmap = null,
     /// The page's height wasn't given: it grows with its regions and
     /// stripes.
@@ -119,11 +212,6 @@ const Decoder = struct {
     page_op: u8 = 0,
     op_overridden: bool = false,
     ended: bool = false,
-
-    fn charge(d: *Decoder, bytes: usize) Error!void {
-        if (bytes > d.budget.*) return error.TooLarge;
-        d.budget.* -= bytes;
-    }
 
     fn segments(d: *Decoder, bytes: []const u8) Error!void {
         var r: Reader = .{ .bytes = bytes };
@@ -138,27 +226,121 @@ const Decoder = struct {
                 len = try unknownLength(bytes[r.at..]);
             }
             const body = try r.take(len);
-            try d.segment(h.kind, body, h.length == 0xffffffff);
+            try d.segment(h, body, h.length == 0xffffffff);
         }
     }
 
-    fn segment(d: *Decoder, kind: u8, body: []const u8, unknown: bool) Error!void {
-        switch (kind) {
+    fn segment(d: *Decoder, h: Header, body: []const u8, unknown: bool) Error!void {
+        switch (h.kind) {
             48 => try d.pageInfo(body),
-            38, 39 => try d.genericRegion(body, unknown),
+            36, 38, 39 => try d.genericRegion(h, body, unknown),
+            40, 42, 43 => try d.refinementRegion(h, body),
+            0 => try d.symbolDictionary(h, body),
+            4, 6, 7 => try d.textRegion(h, body),
+            16 => try d.patternDictionary(h, body),
+            20, 22, 23 => try d.halftoneRegion(h, body),
+            53 => try d.keep(h.number, .{ .table = try huffman.parse(d.ctx.a, body, d.ctx.budget) }),
             50 => if (d.striped) {
                 // End of stripe: the page is at least that tall.
                 var r: Reader = .{ .bytes = body };
                 try d.grow(try r.int(u32) +| 1);
             },
             49, 51 => d.ended = true,
-            // Dictionaries and tables (only text, halftone and coded
-            // regions use them), profiles, extensions and intermediate
-            // regions (only refinement uses them): nothing to draw.
-            0, 16, 36, 52, 53, 62 => {},
-            4, 6, 7, 20, 22, 23, 40, 42, 43 => return error.Unsupported,
+            // Profiles and extensions: nothing to draw.
+            52, 62 => {},
             else => return error.Malformed,
         }
+    }
+
+    fn keep(d: *Decoder, number: u32, what: @FieldType(Saved, "what")) Error!void {
+        if (d.saved.items.len == max_saved) return error.TooLarge;
+        try d.ctx.charge(@sizeOf(Saved));
+        try d.saved.append(d.ctx.a, .{ .number = number, .what = what });
+    }
+
+    /// What segment `number` left; null when none did.
+    fn find(d: *const Decoder, number: u32) ?*const Saved {
+        var i = d.saved.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (d.saved.items[i].number == number) return &d.saved.items[i];
+        }
+        return null;
+    }
+
+    /// One more region or dictionary segment.
+    fn count(d: *Decoder) Error!void {
+        d.regions += 1;
+        if (d.regions > max_regions) return error.TooLarge;
+    }
+
+    /// The symbols of the dictionaries `h` refers to, in order, and its
+    /// tables; anything else it refers to `Malformed`.
+    fn inputs(d: *Decoder, h: Header, tables: *[max_refs]*const huffman.Table) Error!struct { []const Bitmap, []const *const huffman.Table } {
+        var n: u64 = 0;
+        var t: usize = 0;
+        for (h.refs[0..h.nrefs]) |ref| switch ((d.find(ref) orelse return error.Malformed).what) {
+            .symbols => |s| n += s.len,
+            .table => |*tb| {
+                tables[t] = tb;
+                t += 1;
+            },
+            else => return error.Malformed,
+        };
+        if (n > max_symbols) return error.TooLarge;
+        const all = try d.ctx.alloc(Bitmap, n);
+        var at: usize = 0;
+        for (h.refs[0..h.nrefs]) |ref| switch (d.find(ref).?.what) {
+            .symbols => |s| {
+                @memcpy(all[at..][0..s.len], s);
+                at += s.len;
+            },
+            else => {},
+        };
+        return .{ all, tables[0..t] };
+    }
+
+    fn symbolDictionary(d: *Decoder, h: Header, body: []const u8) Error!void {
+        try d.count();
+        var tables: [max_refs]*const huffman.Table = undefined;
+        const in = try d.inputs(h, &tables);
+        try d.keep(h.number, .{ .symbols = try text.dictionary(&d.ctx, body, in[0], in[1]) });
+    }
+
+    fn textRegion(d: *Decoder, h: Header, body: []const u8) Error!void {
+        try d.count();
+        var r: Reader = .{ .bytes = body };
+        const info = try regionInfo(&r);
+        var tables: [max_refs]*const huffman.Table = undefined;
+        const in = try d.inputs(h, &tables);
+        const b = try text.region(&d.ctx, body[r.at..], info, in[0], in[1]);
+        try d.place(h, b, info);
+    }
+
+    fn patternDictionary(d: *Decoder, h: Header, body: []const u8) Error!void {
+        try d.count();
+        try d.keep(h.number, .{ .patterns = try halftone.dictionary(&d.ctx, body) });
+    }
+
+    fn halftoneRegion(d: *Decoder, h: Header, body: []const u8) Error!void {
+        try d.count();
+        var r: Reader = .{ .bytes = body };
+        const info = try regionInfo(&r);
+        if (h.nrefs == 0) return error.Malformed;
+        const patterns = switch ((d.find(h.refs[0]) orelse return error.Malformed).what) {
+            .patterns => |p| p,
+            else => return error.Malformed,
+        };
+        try d.place(h, try halftone.region(&d.ctx, body[r.at..], info, patterns), info);
+    }
+
+    /// Puts a region's bitmap on the page, or keeps an intermediate one
+    /// (types 4, 20, 36, 40) for a refinement.
+    fn place(d: *Decoder, h: Header, b: Bitmap, info: Info) Error!void {
+        if (h.kind % 4 == 0) return d.keep(h.number, .{ .region = b });
+        if (d.page == null) return error.Malformed;
+        if (d.striped) try d.grow(@intCast(@min(@as(u64, info.y) + b.h, max_side + 1)));
+        combine(d.page.?, b, info.x, info.y, if (d.op_overridden) info.op else d.page_op);
     }
 
     fn pageInfo(d: *Decoder, body: []const u8) Error!void {
@@ -195,8 +377,8 @@ const Decoder = struct {
             // after stripe costs about the page, not its square.
             const room = @min(@max(rows, 2 * page.h), d.height);
             const bytes = std.math.mul(usize, page.stride, room) catch return error.TooLarge;
-            try d.charge(bytes);
-            const data = try d.a.alloc(u8, bytes);
+            try d.ctx.charge(bytes);
+            const data = try d.ctx.a.alloc(u8, bytes);
             @memcpy(data[0..page.data.len], page.data);
             @memset(data[page.data.len..], if (d.default_pixel == 1) 0xff else 0);
             page.data = data;
@@ -206,72 +388,135 @@ const Decoder = struct {
 
     /// `unknown`: the segment's length wasn't given, so its data ends
     /// with a marker and the rows it has.
-    fn genericRegion(d: *Decoder, body: []const u8, unknown: bool) Error!void {
+    fn genericRegion(d: *Decoder, h: Header, body: []const u8, unknown: bool) Error!void {
         if (d.page == null) return error.Malformed;
         var r: Reader = .{ .bytes = body };
-        const w = try r.int(u32);
-        var h = try r.int(u32);
-        const x = try r.int(u32);
-        const y = try r.int(u32);
-        const op = try r.int(u8) & 7;
+        var info = try regionInfo(&r);
         const flags = try r.int(u8);
         const mmr = flags & 1 != 0;
         const template: u2 = @intCast(flags >> 1 & 3);
         const tpgdon = flags & 8 != 0;
         if (flags & 16 != 0) return error.Unsupported; // extended template
-        var at: [4][2]i8 = undefined;
+        var at: [4][2]i32 = undefined;
         if (!mmr) for (0..if (template == 0) 4 else 1) |i| {
-            at[i] = .{ @bitCast(try r.int(u8)), @bitCast(try r.int(u8)) };
+            at[i] = .{ try r.int(i8), try r.int(i8) };
         };
         var coded = body[r.at..];
         if (unknown) {
             if (coded.len < 6) return error.Malformed;
-            h = std.mem.readInt(u32, coded[coded.len - 4 ..][0..4], .big);
+            info.h = std.mem.readInt(u32, coded[coded.len - 4 ..][0..4], .big);
             coded = coded[0 .. coded.len - 6];
         }
-        if (w == 0 or h == 0) return;
-        if (w > max_side or h > max_side) return error.TooLarge;
-        d.regions += 1;
-        if (d.regions > max_regions) return error.TooLarge;
-        d.work += @as(u64, w) * h + if (mmr) 0 else contexts[template];
-        if (d.work > @max(@as(u64, d.width) * d.height, 1 << 20) * 4) return error.TooLarge;
-        const stride = (@as(usize, w) + 7) / 8;
-        const bytes = std.math.mul(usize, stride, h) catch return error.TooLarge;
-        var region: Bitmap = .{ .w = w, .h = h, .stride = stride, .data = &.{} };
-        if (mmr) {
-            region.data = try ccitt.decode(d.a, coded, .{ .k = -1, .columns = w, .black_is_1 = true }, w, h, d.budget);
-        } else {
-            try d.charge(bytes);
-            region.data = try d.a.alloc(u8, bytes);
-            @memset(region.data, 0);
-            try d.charge(contexts[template]);
-            const cx = try d.a.alloc(u8, contexts[template]);
-            @memset(cx, 0);
-            decodeGeneric(&region, coded, cx, template, tpgdon, at);
-        }
-        if (d.striped) try d.grow(@intCast(@min(@as(u64, y) + h, max_side + 1)));
-        combine(d.page.?, region, x, y, if (d.op_overridden) op else d.page_op);
+        if (info.w == 0 or info.h == 0) return;
+        if (info.w > max_side or info.h > max_side) return error.TooLarge;
+        try d.count();
+        try d.ctx.spend(@as(u64, info.w) * info.h + if (mmr) 0 else contexts[template]);
+        const region = if (mmr)
+            try mmrBitmap(&d.ctx, coded, info.w, info.h)
+        else blk: {
+            var b = try d.ctx.bitmap(info.w, info.h);
+            const cx = try d.ctx.zeroed(contexts[template]);
+            var mq: Mq = .init(coded);
+            decodeGeneric(&b, &mq, cx, template, tpgdon, at, null);
+            break :blk b;
+        };
+        try d.place(h, region, info);
+    }
+
+    /// A refinement region (7.4.7): coded against the intermediate region
+    /// it refers to, else the page under it.
+    fn refinementRegion(d: *Decoder, h: Header, body: []const u8) Error!void {
+        if (d.page == null) return error.Malformed;
+        try d.count();
+        var r: Reader = .{ .bytes = body };
+        const info = try regionInfo(&r);
+        const flags = try r.int(u8);
+        const template: u1 = @intCast(flags & 1);
+        // ponytail: TPGRON (6.3.5.6) refused: on files of the test
+        // encoder's, poppler and Ghostscript read it apart from T.88's
+        // text and from each other; read it once a real file pins it.
+        if (flags & 2 != 0) return error.Unsupported;
+        var at: [2][2]i32 = .{ .{ -1, -1 }, .{ -1, -1 } };
+        if (template == 0) for (&at) |*p| {
+            p.* = .{ try r.int(i8), try r.int(i8) };
+        };
+        const reference = if (h.nrefs > 0) switch ((d.find(h.refs[0]) orelse return error.Malformed).what) {
+            .region => |b| b,
+            else => return error.Malformed,
+        } else blk: {
+            // The page's pixels where the region goes.
+            if (d.striped) try d.grow(@intCast(@min(@as(u64, info.y) + info.h, max_side + 1)));
+            var b = try d.ctx.bitmap(info.w, info.h);
+            try d.ctx.spend(@as(u64, info.w) * info.h);
+            for (0..b.h) |y| for (0..b.w) |x| {
+                if (d.page.?.get(@as(i64, info.x) + @as(i64, @intCast(x)), @as(i64, info.y) + @as(i64, @intCast(y))) == 1) b.set(x, y, 1);
+            };
+            break :blk b;
+        };
+        const cx = try d.ctx.zeroed(text.refine_contexts[template]);
+        var mq: Mq = .init(body[r.at..]);
+        const b = try text.refine(&d.ctx, &mq, cx, .{
+            .w = info.w,
+            .h = info.h,
+            .template = template,
+            .reference = &reference,
+            .at = at,
+        });
+        try d.place(h, b, info);
     }
 };
 
-const Header = struct { kind: u8, length: u32 };
+/// A region segment's information field (7.4.1).
+pub fn regionInfo(r: *Reader) Error!Info {
+    return .{ .w = try r.int(u32), .h = try r.int(u32), .x = try r.int(u32), .y = try r.int(u32), .op = try r.int(u8) & 7 };
+}
 
-/// A segment header (7.2): its number, flags, the segments it refers
-/// to (skipped), its page and its data's length.
+/// An MMR-coded bitmap (T.6, 6.2.6) and the byte after its data.
+pub fn mmrBitmapEnd(ctx: *Ctx, coded: []const u8, w: u32, h: u32) Error!struct { Bitmap, usize } {
+    if (w == 0 or h == 0) return .{ try ctx.bitmap(w, h), 0 };
+    if (w > max_side or h > max_side) return error.TooLarge;
+    const got = ccitt.decodeEnd(ctx.a, coded, .{ .k = -1, .columns = w, .black_is_1 = true }, w, h, ctx.budget) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return error.TooLarge,
+        error.Malformed => return error.Malformed,
+    };
+    return .{ .{ .w = w, .h = h, .stride = (@as(usize, w) + 7) / 8, .data = got.data }, got.end };
+}
+
+fn mmrBitmap(ctx: *Ctx, coded: []const u8, w: u32, h: u32) Error!Bitmap {
+    return (try mmrBitmapEnd(ctx, coded, w, h))[0];
+}
+
+const Header = struct {
+    number: u32,
+    kind: u8,
+    length: u32,
+    refs: [max_refs]u32 = undefined,
+    nrefs: u8 = 0,
+};
+
+/// A segment header (7.2): its number, flags, the segments it refers to
+/// (each earlier, else `Malformed`), its page and its data's length.
 fn header(r: *Reader) Error!Header {
-    const number = try r.int(u32);
+    var h: Header = .{ .number = try r.int(u32), .kind = undefined, .length = undefined };
     const flags = try r.int(u8);
     const refs = try r.int(u8);
-    var count: u64 = refs >> 5;
-    if (count == 7) {
+    var n: u64 = refs >> 5;
+    if (n == 7) {
         r.at -= 1;
-        count = try r.int(u32) & 0x1fffffff;
-        _ = try r.take(std.math.cast(usize, (count + 8) / 8) orelse return error.Malformed);
-    } else if (count > 4) return error.Malformed;
-    const size: u64 = if (number <= 256) 1 else if (number <= 65536) 2 else 4;
-    _ = try r.take(std.math.cast(usize, count * size) orelse return error.Malformed);
+        n = try r.int(u32) & 0x1fffffff;
+        if (n > max_refs) return error.TooLarge;
+        _ = try r.take(@intCast((n + 8) / 8)); // retention bits
+    } else if (n > 4) return error.Malformed;
+    h.nrefs = @intCast(n);
+    for (h.refs[0..h.nrefs]) |*ref| {
+        ref.* = if (h.number <= 256) try r.int(u8) else if (h.number <= 65536) try r.int(u16) else try r.int(u32);
+        if (ref.* >= h.number) return error.Malformed;
+    }
     _ = try r.take(if (flags & 64 != 0) 4 else 1); // page association
-    return .{ .kind = flags & 63, .length = try r.int(u32) };
+    h.kind = flags & 63;
+    h.length = try r.int(u32);
+    return h;
 }
 
 /// The length of an immediate generic region of unknown length: its
@@ -289,26 +534,30 @@ fn unknownLength(rest: []const u8) Error!u32 {
     return std.math.cast(u32, end) orelse error.Malformed;
 }
 
-/// Puts `region` on `page` at (x, y) with operator `op` (0 OR, 1 AND,
-/// 2 XOR, 3 XNOR, 4 REPLACE), clipped to the page.
-fn combine(page: Bitmap, region: Bitmap, x: u32, y: u32, op: u8) void {
+/// Puts `region` on `page` with its corner at (x, y) and operator `op`
+/// (0 OR, 1 AND, 2 XOR, 3 XNOR, 4 REPLACE), clipped to the page.
+pub fn combine(page: Bitmap, region: Bitmap, x: i64, y: i64, op: u8) void {
     var p = page;
-    if (x >= page.w or y >= page.h) return;
-    const w = @min(region.w, page.w - x);
-    const h = @min(region.h, page.h - y);
-    for (0..h) |ry| for (0..w) |rx| {
-        const s = region.get(@intCast(rx), @intCast(ry));
-        const px = x + rx;
-        const py = y + ry;
-        const t = page.get(@intCast(px), @intCast(py));
-        p.set(px, py, switch (op) {
-            0 => s | t,
-            1 => s & t,
-            2 => s ^ t,
-            3 => ~(s ^ t),
-            else => s,
-        });
-    };
+    const x0 = @max(x, 0);
+    const y0 = @max(y, 0);
+    const x1 = @min(x +| region.w, page.w);
+    const y1 = @min(y +| region.h, page.h);
+    if (x0 >= x1 or y0 >= y1) return;
+    var py = y0;
+    while (py < y1) : (py += 1) {
+        var px = x0;
+        while (px < x1) : (px += 1) {
+            const s = region.get(px - x, py - y);
+            const t = page.get(px, py);
+            p.set(@intCast(px), @intCast(py), switch (op) {
+                0 => s | t,
+                1 => s & t,
+                2 => s ^ t,
+                3 => ~(s ^ t),
+                else => s,
+            });
+        }
+    }
 }
 
 /// Each template's typical prediction context (6.2.5.7, "SLTP").
@@ -317,8 +566,8 @@ const sltp_context = [4]u16{ 0x9b25, 0x0795, 0x00e5, 0x0195 };
 /// The context of pixel (x, y) of `b` in `template` (6.2.5.3): its
 /// neighbours above and to its left, the adaptive pixels `at` at their
 /// fixed bits (as T.88's figures number them).
-fn context(b: *const Bitmap, x: i64, y: i64, template: u2, at: [4][2]i8) u16 {
-    const N = struct { i8, i8 };
+fn context(b: *const Bitmap, x: i64, y: i64, template: u2, at: [4][2]i32) u16 {
+    const N = struct { i32, i32 };
     // Each template's pixels, most significant bit first; null stands
     // for the next adaptive pixel.
     const t0 = [_]?N{ null, .{ -1, -2 }, .{ 0, -2 }, .{ 1, -2 }, null, null, .{ -2, -1 }, .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 }, .{ 2, -1 }, null, .{ -4, 0 }, .{ -3, 0 }, .{ -2, 0 }, .{ -1, 0 } };
@@ -347,13 +596,14 @@ fn context(b: *const Bitmap, x: i64, y: i64, template: u2, at: [4][2]i8) u16 {
 }
 
 /// How many contexts each template's pixels make (16, 13, 10, 10 bits).
-const contexts = [4]u32{ 1 << 16, 1 << 13, 1 << 10, 1 << 10 };
+pub const contexts = [4]u32{ 1 << 16, 1 << 13, 1 << 10, 1 << 10 };
 
-/// Generic region decoding with the arithmetic coder (6.2.5.7).
-/// `cx`: the template's contexts, zeroed. Rows after the data ran out
-/// (the coder would read 0xFF forever) aren't decoded.
-fn decodeGeneric(b: *Bitmap, data: []const u8, cx: []u8, template: u2, tpgdon: bool, at: [4][2]i8) void {
-    var mq: Mq = .init(data);
+/// Generic region decoding with the arithmetic coder (6.2.5.7) from
+/// `mq`, which a dictionary's symbols or a halftone's planes share.
+/// `cx`: the template's contexts. Pixels `skip` marks are left white
+/// (USESKIP); rows after the data ran out (the coder would read 0xFF
+/// forever) aren't decoded.
+pub fn decodeGeneric(b: *Bitmap, mq: *Mq, cx: []u8, template: u2, tpgdon: bool, at: [4][2]i32, skip: ?*const Bitmap) void {
     var ltp: u1 = 0;
     for (0..b.h) |y| {
         if (mq.ranOut()) return;
@@ -365,23 +615,24 @@ fn decodeGeneric(b: *Bitmap, data: []const u8, cx: []u8, template: u2, tpgdon: b
             }
         }
         for (0..b.w) |x| {
+            if (skip) |s| if (s.get(@intCast(x), @intCast(y)) == 1) continue;
             const c = context(b, @intCast(x), @intCast(y), template, at);
             if (mq.bit(&cx[c]) == 1) b.set(x, y, 1);
         }
     }
 }
 
-const Reader = struct {
+pub const Reader = struct {
     bytes: []const u8,
     at: usize = 0,
 
-    fn take(r: *Reader, n: usize) Error![]const u8 {
+    pub fn take(r: *Reader, n: usize) Error![]const u8 {
         if (n > r.bytes.len - r.at) return error.Malformed;
         defer r.at += n;
         return r.bytes[r.at..][0..n];
     }
 
-    fn int(r: *Reader, comptime T: type) Error!T {
+    pub fn int(r: *Reader, comptime T: type) Error!T {
         return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
     }
 };
@@ -467,7 +718,7 @@ test "generic regions round-trip: every template, adaptive pixels, typical predi
 test "each template's adaptive pixels sit at T.88's bits, wherever they're moved" {
     var data: [8 * 2]u8 = undefined;
     var b: Bitmap = .{ .w = 16, .h = 8, .stride = 2, .data = &data };
-    const at = [4][2]i8{ .{ 5, -1 }, .{ -6, -2 }, .{ 3, -3 }, .{ -8, 0 } };
+    const at = [4][2]i32{ .{ 5, -1 }, .{ -6, -2 }, .{ 3, -3 }, .{ -8, 0 } };
     // Template 0: A1 to A4 at bits 4, 10, 11, 15; the others: A1 at 3,
     // 2 and 4 (Figures 3 to 6).
     const bits = [_]struct { u2, usize, u4 }{ .{ 0, 0, 4 }, .{ 0, 1, 10 }, .{ 0, 2, 11 }, .{ 0, 3, 15 }, .{ 1, 0, 3 }, .{ 2, 0, 2 }, .{ 3, 0, 4 } };
@@ -557,21 +808,21 @@ test "#920 review: without the page's override, regions combine by the page's ow
     try testing.expectEqualSlices(u8, &.{0x00}, try decodeTest(a, "", o.out.items, 8, 1));
 }
 
-test "symbol coding and refinement are Unsupported; nonsense is Malformed" {
+test "#911: nonsense is Malformed: short segments, references to later or missing segments or the wrong kind; extended templates Unsupported" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]u8{ 4, 6, 7, 20, 22, 23, 40, 42, 43 }) |kind| {
+    for ([_]u8{ 0, 4, 6, 7, 16, 20, 22, 23, 40, 42, 43, 53 }) |kind| {
         var s: test_jbig2.Stream = .{ .gpa = a };
         try s.page(8, 8, 0);
-        try s.segment(kind, "whatever", null);
-        try testing.expectError(error.Unsupported, decodeTest(a, "", s.out.items, 8, 8));
+        try s.segment(kind, "\x00\x00\x01", null);
+        try testing.expectError(error.Malformed, decodeTest(a, "", s.out.items, 8, 8));
     }
-    var s: test_jbig2.Stream = .{ .gpa = a };
-    try s.page(8, 8, 0);
-    // A symbol dictionary on its own draws nothing and is fine.
-    try s.segment(0, "symbols", null);
-    try testing.expectEqualSlices(u8, &(@as([8]u8, @splat(0xff))), try decodeTest(a, "", s.out.items, 8, 8));
+    // A segment of an unknown kind.
+    var unknown: test_jbig2.Stream = .{ .gpa = a };
+    try unknown.page(8, 8, 0);
+    try unknown.segment(9, "", null);
+    try testing.expectError(error.Malformed, decodeTest(a, "", unknown.out.items, 8, 8));
     // A region before its page; an extended template.
     var early: test_jbig2.Stream = .{ .gpa = a };
     try early.region(.{ .rows = &.{"#"} });
@@ -581,6 +832,44 @@ test "symbol coding and refinement are Unsupported; nonsense is Malformed" {
     try ext.region(.{ .rows = &.{"#"}, .mmr = true });
     ext.out.items[11 + 19 + 11 + 17] |= 16; // the region's flags
     try testing.expectError(error.Unsupported, decodeTest(a, "", ext.out.items, 8, 8));
+    // A refinement of itself, of a later segment, of one that left
+    // nothing (the page), of a dictionary.
+    const ref: test_jbig2.Refinement = .{ .rows = &.{"#"}, .reference = try test_jbig2.bitmapOf(a, &.{"#"}) };
+    for ([_]u32{ 1, 9, 0 }) |to| {
+        var s: test_jbig2.Stream = .{ .gpa = a };
+        try s.page(8, 8, 0);
+        try s.refinement(ref, &.{to});
+        try testing.expectError(error.Malformed, decodeTest(a, "", s.out.items, 8, 8));
+    }
+    var dict: test_jbig2.Stream = .{ .gpa = a };
+    try dict.page(8, 8, 0);
+    try dict.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+    try dict.refinement(ref, &.{1});
+    try testing.expectError(error.Malformed, decodeTest(a, "", dict.out.items, 8, 8));
+    // A halftone over symbols, a text region over patterns.
+    var ht: test_jbig2.Stream = .{ .gpa = a };
+    try ht.page(8, 8, 0);
+    try ht.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+    try ht.halftone(.{ .w = 8, .h = 8, .gw = 1, .gh = 1, .gray = &.{&.{0}}, .patterns = 1, .pw = 1, .ph = 1 }, &.{1});
+    try testing.expectError(error.Malformed, decodeTest(a, "", ht.out.items, 8, 8));
+    var tp: test_jbig2.Stream = .{ .gpa = a };
+    try tp.page(8, 8, 0);
+    try tp.patternDictionary(.{ .w = 1, .h = 1, .patterns = &.{&.{"#"}} });
+    try tp.textRegion(.{ .w = 8, .h = 8, .strips = &.{}, .symbols = &.{} }, &.{1});
+    try testing.expectError(error.Malformed, decodeTest(a, "", tp.out.items, 8, 8));
+    // A segment of the page's stream referring to its own number, which
+    // a globals segment has.
+    var gd: test_jbig2.Stream = .{ .gpa = a, .number = 1 };
+    try gd.dictionary(.{ .classes = &.{.{ .height = 1, .symbols = &.{.{ .rows = &.{"#"} }} }} }, &.{});
+    var own: test_jbig2.Stream = .{ .gpa = a };
+    try own.page(8, 8, 0);
+    try own.textRegion(.{ .w = 8, .h = 8, .strips = &.{.{ .t = 0, .items = &.{.{ .id = 0, .s = 0 }} }}, .symbols = &.{try test_jbig2.bitmapOf(a, &.{"#"})} }, &.{1});
+    try testing.expectError(error.Malformed, decodeTest(a, gd.out.items, own.out.items, 8, 8));
+    // A halftone referring to nothing.
+    var none: test_jbig2.Stream = .{ .gpa = a };
+    try none.page(8, 8, 0);
+    try none.halftone(.{ .w = 8, .h = 8, .gw = 1, .gh = 1, .gray = &.{&.{0}}, .patterns = 1, .pw = 1, .ph = 1 }, &.{});
+    try testing.expectError(error.Malformed, decodeTest(a, "", none.out.items, 8, 8));
 }
 
 test "budgets: the page and regions are charged before they're allocated, and regions' work is bounded" {
