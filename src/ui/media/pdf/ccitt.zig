@@ -71,6 +71,9 @@ pub const Decoded = struct {
     /// The byte after the last line, or after the EOFB (RTC) that
     /// follows it: JBIG2's halftone planes come one after another.
     end: usize,
+    /// Every line was read; else the data ran out, ended or broke
+    /// first, and the rows after are white.
+    complete: bool,
 };
 
 /// `decode`, also saying where the data ended.
@@ -127,7 +130,7 @@ pub fn decodeEnd(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, 
     // Every line there: an EOFB after them is part of the data (T.88
     // 6.2.6: MMR data may end with one).
     if (rows == height and p.k < 0 and r.peek(24) == 0x001001) r.pos += 24;
-    return .{ .data = out, .end = @intCast(@min((r.pos + 7) / 8, data.len)) };
+    return .{ .data = out, .end = @intCast(@min((r.pos + 7) / 8, data.len)), .complete = rows == height };
 }
 
 /// Bits read most significant first; past the end, zeros.
@@ -514,7 +517,11 @@ test "#911: decodeEnd says where the data ended: after the EOFB, or after the la
     // An EOFB before the last line: it ends there.
     const short = try test_ccitt.encode(a, first[0..1], .{ .k = -1 });
     var budget: usize = 1 << 20;
-    try testing.expectEqual(short.len, (try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 3, &budget)).end);
+    const cut = try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 3, &budget);
+    try testing.expectEqual(short.len, cut.end);
+    // #996 review: and says it, so JBIG2's dictionaries can refuse it.
+    try testing.expect(!cut.complete);
+    try testing.expect((try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 1, &budget)).complete);
 }
 
 test "BlackIs1, and an image narrower or wider than its coded lines" {

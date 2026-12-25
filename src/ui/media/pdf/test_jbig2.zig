@@ -656,7 +656,7 @@ pub const Stream = struct {
             try e.val(.dw, dw, null);
             if (p.huff and !p.refagg) {
                 if (p.mmr and row_bits.items.len > 0 and row_bits.items[0].len > 0) {
-                    const coded = try test_ccitt.encode(s.gpa, row_bits.items, .{ .k = -1 });
+                    const coded = try test_ccitt.encode(s.gpa, row_bits.items[0 .. p.mmr_rows orelse row_bits.items.len], .{ .k = -1 });
                     try huffPut(&e.w, bmsize, @intCast(coded.len));
                     try e.w.bytes(coded);
                 } else {
@@ -709,7 +709,7 @@ pub const Stream = struct {
             try rows.append(s.gpa, row.items);
         }
         if (p.mmr) {
-            try d.appendSlice(s.gpa, try test_ccitt.encode(s.gpa, rows.items, .{ .k = -1 }));
+            try d.appendSlice(s.gpa, try test_ccitt.encode(s.gpa, rows.items[0 .. p.rows_coded orelse rows.items.len], .{ .k = -1 }));
         } else {
             const b = try bitmapOf(s.gpa, rows.items);
             const a = try Arith.create(s.gpa);
@@ -808,6 +808,8 @@ pub const Dictionary = struct {
     exports: []const bool = &.{},
     /// Huffman collective bitmaps MMR coded (else plain).
     mmr: bool = false,
+    /// MMR coding only this many of a collective bitmap's rows.
+    mmr_rows: ?usize = null,
     /// Huffman: DH 0, 1 or 3 (custom), DW 0, 1 or 3, BMSIZE and AGGINST
     /// 3 for custom: the tables of `custom`.
     sel: [4]u2 = @splat(0),
@@ -868,6 +870,7 @@ pub const Patterns = struct {
     patterns: []const []const []const u8,
     mmr: bool = false,
     template: u2 = 0,
+    rows_coded: ?usize = null,
 };
 
 /// A halftone region: a grid of gray values over `patterns` patterns of

@@ -2048,6 +2048,8 @@ fn exchange(job: *Job, added: []const Header) Error!void {
                 const n = @min(b.len - at, 16 * 1024);
                 bw.writer.writeAll(b[at..][0..n]) catch return error.Network;
                 bw.flush() catch return error.Network;
+                // Through TLS's buffer too: `sent` is what the system took.
+                req.connection.?.flush() catch return error.Network;
                 at += n;
                 job.sent.store(at, .release);
                 job.moved();
