@@ -41,6 +41,14 @@
 //! URL the part came from after redirects: only a 206 for exactly that
 //! range, to the file's end, is appended, anything else starts over).
 //!
+//! Every app request's progress (`progress`, `Frame.transfers`): the
+//! body's bytes received (decompressed, as the app gets them) of its
+//! `Content-Length` when the body isn't compressed or chunked, and the
+//! request body's bytes sent of its length; atomics the work stores and
+//! the frame reads, nothing allocated as bytes come. Frames are asked
+//! every `progress_ms` while they move (`progressed`); once a look saw
+//! none move, the next change wakes the loop (`Job.moved`).
+//!
 //! Headers and URLs are never logged: they carry tokens.
 //!
 //! Spec: https://www.rfc-editor.org/rfc/rfc9110 (HTTP semantics; §14,
@@ -49,6 +57,12 @@
 // ponytail: a stream's unread bytes are one buffer, shifted down on
 // each take (at most `unread_bytes` moved a frame). A ring buffer if
 // big buffers show in frame times.
+// ponytail: progress counts the decompressed body, so a compressed
+// one has no total. Wire bytes against its Content-Length if apps want
+// a bar for gzip bodies.
+// ponytail: `sent` is what the system took (after each flush), not
+// what the server acknowledged: up to the socket's buffer ahead. Read
+// TCP_INFO's unacked bytes if a bar must be exact.
 // ponytail: the app's `Ui.gpa` is used from worker threads: it must be
 // thread-safe (std's DebugAllocator and smp_allocator are). A locked
 // allocator of our own if an app's isn't.
@@ -103,6 +117,13 @@ web_sockets: std.ArrayList(*sockets.Socket) = .empty,
 next_id: u32 = 1,
 /// When `progressed` last said so, on the frame clock.
 reported_ms: i64 = std.math.minInt(i32),
+/// `progressed` last saw something move: `poll` looks again in
+/// `progress_ms`. The frame thread's.
+moving: bool = false,
+/// `progressed` last saw nothing move (or nothing has yet): the work
+/// wakes the loop at the next change (`Job.moved`), so a quiet request
+/// asks nothing of it.
+quiet: std.atomic.Value(bool) = .init(true),
 /// Tests' look at a download about to be synced and put in place.
 test_before_commit: if (builtin.is_test) ?*const fn (*Net, u32) void else void = if (builtin.is_test) null else {},
 
@@ -349,14 +370,35 @@ pub const Downloaded = struct {
     result: Error!Saved,
 };
 
-/// A download in flight (`Frame.downloading`).
+/// A request in flight (`Frame.transfers`; downloads also in
+/// `Frame.downloading`): what came and what went so far.
 pub const Progress = struct {
+    /// What `fetch` or `download` returned.
     id: u32,
-    /// Bytes in its file so far, a resumed part included: a resumed
-    /// download's first frame starts partway.
+    /// Bytes of the body received so far, as the app gets them:
+    /// decompressed, a download's resumed part included (a resumed
+    /// download's first frame starts partway). 0 again on each redirect
+    /// and while a request waits to be tried again.
     received: u64,
-    /// The whole file's size, when the server said.
+    /// The whole body's size, when the server said: its `Content-Length`,
+    /// unless the body is compressed (then null: what it decompresses to
+    /// isn't said) or chunked; a download's whole file.
     total: ?u64,
+    /// Bytes of the request's body handed to the system so far.
+    sent: u64 = 0,
+    /// The request body's length; null for a request without one (a GET,
+    /// a download, the GET after a 303).
+    send_total: ?u64 = null,
+    /// A download's (`download`), not a fetch's.
+    download: bool = false,
+
+    /// `sent` of `send_total`, for an upload's `widgets.progress`; 1 for
+    /// an empty body, null for a request without one.
+    pub fn sentFraction(p: Progress) ?f32 {
+        const t = p.send_total orelse return null;
+        if (t == 0) return 1;
+        return @floatCast(@as(f64, @floatFromInt(@min(p.sent, t))) / @as(f64, @floatFromInt(t)));
+    }
 
     /// `received` of `total`, for `widgets.progress`; 1 for an empty
     /// file. Null when the total isn't known: an indeterminate bar
@@ -373,9 +415,9 @@ pub const Progress = struct {
     }
 };
 
-/// How often a frame is asked while downloads move (`poll`): only when
-/// bytes or the total came, to every window; nothing animates, so reduced motion
-/// changes nothing.
+/// How often a frame is asked while requests move (`poll`): only when
+/// bytes came or went or a total came, to every window; nothing
+/// animates, so reduced motion changes nothing.
 pub const progress_ms = 100;
 /// The longest download path.
 pub const max_path = 4096 - ".part".len - 1;
@@ -396,9 +438,6 @@ const Save = struct {
     key: []u8 = &.{},
     resumable: bool,
     expected: ?[32]u8,
-    /// Written by the work, read by the frame (`progress`).
-    received: std.atomic.Value(u64) = .init(0),
-    total: std.atomic.Value(u64) = .init(unknown),
     /// The commit point, shared with `cancel`: the work moves it from
     /// `open` to `placing` just before it syncs and renames the part;
     /// a cancel that got there first (`cancelled`) leaves the
@@ -420,7 +459,6 @@ const Save = struct {
     sha256: [32]u8 = @splat(0),
     resumed: u64 = 0,
 
-    const unknown = std.math.maxInt(u64);
     const Commit = enum(u8) { open, placing, cancelled };
 };
 
@@ -460,9 +498,18 @@ const Job = struct {
     /// `connected` as `poll` last saw it: a change restarts the budget.
     seen_connected: bool = false,
     since_ms: i64,
-    /// A download's `received` and `total` as `progressed` last saw them.
+    /// Written by the work, read by the frame (`progress`): the body's
+    /// bytes received and its total, the request body's bytes sent and
+    /// its length; `unknown` for a total not said.
+    received: std.atomic.Value(u64) = .init(0),
+    total: std.atomic.Value(u64) = .init(unknown),
+    sent: std.atomic.Value(u64) = .init(0),
+    send_total: std.atomic.Value(u64) = .init(unknown),
+    /// The counts as `progressed` last saw them.
     reported: u64 = 0,
-    reported_total: u64 = Save.unknown,
+    reported_total: u64 = unknown,
+    reported_sent: u64 = 0,
+    reported_send_total: u64 = unknown,
     /// What came, written by the work before it sets `stop`.
     outcome: Error!void = {},
     status: u16 = 0,
@@ -517,6 +564,23 @@ const Job = struct {
 
     fn step(job: *Job) void {
         _ = job.progress.fetchAdd(1, .release);
+    }
+
+    /// After a count changed: the first change since `progressed` saw
+    /// none wakes the loop to look.
+    fn moved(job: *Job) void {
+        if (job.own) return;
+        if (job.net.quiet.swap(false, .acq_rel)) if (job.net.waker) |w| w.wake();
+    }
+
+    const unknown = std.math.maxInt(u64);
+
+    /// Nothing received or sent yet: a new hop, a try parked.
+    fn resetCounts(job: *Job) void {
+        job.received.store(0, .release);
+        job.total.store(unknown, .release);
+        job.sent.store(0, .release);
+        job.send_total.store(unknown, .release);
     }
 };
 
@@ -1032,7 +1096,8 @@ fn cancels(j: *Job) bool {
 /// (the frame clock) and ends those past one: answered `Timeout`, unless
 /// the work finished before it could be stopped (its answer kept).
 /// Returns when the next deadline is, if any: call again then. While
-/// downloads run, that is at most `progress_ms` away (`progressed`).
+/// the app's requests move, that is at most `progress_ms` away
+/// (`progressed`); quiet, their next change wakes the loop instead.
 pub fn poll(net: *Net, now_ms: i64) ?i64 {
     var next: ?i64 = null;
     for ([_]?i64{ net.pollSources(now_ms), net.pollJobs(now_ms), sockets.poll(net, now_ms) }) |d| {
@@ -1080,8 +1145,9 @@ fn pollJobs(net: *Net, now_ms: i64) ?i64 {
         net.restart(j, now_ms);
     }
     for (net.jobs.items) |j| {
-        if (j.save != null) {
-            // The next look for progress: never now, or a stall spins.
+        if (!j.own and net.moving) {
+            // The next look for progress while it moves: never now, or a
+            // stall spins. Quiet, the work wakes the loop (`Job.moved`).
             const at = net.reported_ms + progress_ms;
             next = @min(next orelse std.math.maxInt(i64), if (at > now_ms) at else now_ms + progress_ms);
         }
@@ -1116,34 +1182,56 @@ fn deadlineOf(j: *const Job) ?i64 {
     return due;
 }
 
-/// Whether a download moved (or its total came) since this last said so, at most every
-/// `progress_ms` on the frame clock: a frame to show it.
+/// Whether an app's request moved (bytes came or went, or its total
+/// came) since this last said so, at most every `progress_ms` on the
+/// frame clock: a frame to show it. zui's own requests never.
 pub fn progressed(net: *Net, now_ms: i64) bool {
     const io = net.io orelse return false;
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     if (now_ms < net.reported_ms + progress_ms) return false;
+    // Quiet first, then the counts: a change stored after this look
+    // wakes the loop (`Job.moved`), one before it is seen here.
+    net.quiet.store(true, .release);
     var moved = false;
-    for (net.jobs.items) |j| if (j.save) |*sv| {
-        const r = sv.received.load(.acquire);
-        const t = sv.total.load(.acquire);
-        if (r != j.reported or t != j.reported_total) moved = true;
+    for ([_][]const *Job{ net.jobs.items, net.waiting.items }) |list| for (list) |j| if (!j.own) {
+        const r = j.received.load(.acquire);
+        const t = j.total.load(.acquire);
+        const s = j.sent.load(.acquire);
+        const st = j.send_total.load(.acquire);
+        if (r != j.reported or t != j.reported_total or s != j.reported_sent or st != j.reported_send_total) moved = true;
         j.reported = r;
         j.reported_total = t;
+        j.reported_sent = s;
+        j.reported_send_total = st;
     };
-    if (moved) net.reported_ms = now_ms;
+    net.moving = moved;
+    if (moved) {
+        net.reported_ms = now_ms;
+        net.quiet.store(false, .release); // `poll` looks again soon
+    }
     return moved;
 }
 
-/// The downloads in flight, into `arena`.
+/// The app's requests in flight (`fetch`, `download`; those waiting to
+/// be tried again at nothing), into `arena`; zui's own never. Read
+/// without waiting on the work: each counter as it stands.
 pub fn progress(net: *Net, arena: std.mem.Allocator) error{OutOfMemory}![]const Progress {
     const io = net.io orelse return &.{};
     net.mutex.lockUncancelable(io);
     defer net.mutex.unlock(io);
     var out: std.ArrayList(Progress) = .empty;
-    for (net.jobs.items) |j| if (j.save) |*sv| {
-        const total = sv.total.load(.acquire);
-        try out.append(arena, .{ .id = j.id, .received = sv.received.load(.acquire), .total = if (total == Save.unknown) null else total });
+    for ([_][]const *Job{ net.jobs.items, net.waiting.items }) |list| for (list) |j| if (!j.own) {
+        const total = j.total.load(.acquire);
+        const send_total = j.send_total.load(.acquire);
+        try out.append(arena, .{
+            .id = j.id,
+            .received = j.received.load(.acquire),
+            .total = if (total == Job.unknown) null else total,
+            .sent = j.sent.load(.acquire),
+            .send_total = if (send_total == Job.unknown) null else send_total,
+            .download = j.save != null,
+        });
     };
     return out.items;
 }
@@ -1456,6 +1544,7 @@ fn finish(net: *Net, job: *Job) void {
         const i = std.mem.indexOfScalar(*Job, net.jobs.items, job).?; // put there by fetch
         _ = net.jobs.orderedRemove(i);
         if (retries(job)) {
+            job.resetCounts(); // listed at nothing while it waits
             job.hint_ms = retryAfter(job);
             job.due_ms = null;
             net.waiting.appendAssumeCapacity(job); // room made by fetch
@@ -1796,8 +1885,9 @@ fn writeFile(job: *Job, sv: *Save, req: *http.Client.Request, head: http.Client.
         file.setLength(io, 0) catch return error.File;
         if (sv.resumable) writeResume(job, sv, head);
     }
-    sv.total.store(total orelse Save.unknown, .release);
-    sv.received.store(base, .release);
+    job.total.store(total orelse Job.unknown, .release);
+    job.received.store(base, .release);
+    job.moved();
     var file_buf: [64 * 1024]u8 = undefined;
     var fw = file.writer(io, &file_buf);
     fw.pos = base;
@@ -1913,6 +2003,10 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         // stays compressed, as curl saves it.
         if (job.save != null) own.accept_encoding = .{ .override = "identity" };
         job.connected.store(false, .release);
+        // Each hop's counts its own: a redirect's body isn't the answer's.
+        job.resetCounts();
+        if (method.requestHasBody()) job.send_total.store(if (body) |b| b.len else 0, .release);
+        job.moved();
         job.step();
         // The first HTTPS request reads the system's certificates. Two
         // at once would each read them and swap them in under the
@@ -1955,6 +2049,8 @@ fn exchange(job: *Job, added: []const Header) Error!void {
                 bw.writer.writeAll(b[at..][0..n]) catch return error.Network;
                 bw.flush() catch return error.Network;
                 at += n;
+                job.sent.store(at, .release);
+                job.moved();
                 job.step();
             }
             bw.end() catch return error.Network;
@@ -2106,6 +2202,15 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         .zstd, .compress => return error.BadResponse, // not offered
     }
     if (encoding == .identity) if (head.content_length) |n| if (n > limit) return error.TooLarge;
+    // A total said, and as the app gets it: not of a compressed body
+    // (what it decompresses to isn't said), nor of chunks. A download's
+    // is the file's (`writeFile`).
+    if (job.save == null and encoding == .identity and head.transfer_encoding != .chunked) {
+        if (head.content_length) |n| {
+            job.total.store(n, .release);
+            job.moved();
+        }
+    }
     const window: []u8 = if (encoding == .identity) &.{} else try gpa.alloc(u8, std.compress.flate.max_window_len);
     defer gpa.free(window);
     // Done with std's framing: its chunk parser takes sizes that
@@ -2143,7 +2248,8 @@ fn readBody(job: *Job, req: *http.Client.Request, head: http.Client.Response.Hea
         if (job.stop.isSet()) return error.Cancelled;
         if (written == before) continue; // nothing read: no progress to show
         job.step();
-        if (job.save) |*sv| sv.received.store(base + written, .release);
+        job.received.store(base + written, .release);
+        job.moved();
     }
     if (!ended) {
         // At the limit: a byte more is too large, and never reaches `sink`.
@@ -2235,6 +2341,8 @@ const Pipe = struct {
             p.crc.update(rest[0..n]);
             p.adler.update(rest[0..n]);
             p.count += n;
+            job.received.store(p.count, .release); // read, though not yet taken
+            job.moved();
             rest = rest[n..];
             job.step();
             if (first) if (net.waker) |w| w.wake();
@@ -2871,6 +2979,14 @@ test "nothing listening is a network error" {
     try testing.expectError(error.Network, (try t.one()).result);
 }
 
+/// The first request's deadline as `poll` last set it (`poll` itself
+/// returns the next look for progress first while an app's request runs).
+fn firstDeadline(net: *Net) ?i64 {
+    net.mutex.lockUncancelable(testing.io);
+    defer net.mutex.unlock(testing.io);
+    return deadlineOf(net.jobs.items[0]);
+}
+
 /// Waits (real time) until request `i`'s progress stays put for 20 ms:
 /// the work is blocked, waiting for the server.
 /// Test-only: waits in real time until the first job's progress has
@@ -2901,10 +3017,12 @@ test "a server that answers nothing times out on the frame clock" {
     defer TestServer.done(c);
     _ = try c.readRequest();
     try waitQuiet(&t.net);
-    try testing.expectEqual(6000, t.net.poll(5000)); // what it did since is seen at 5000
-    try testing.expectEqual(6000, t.net.poll(5999));
+    _ = t.net.poll(5000);
+    try testing.expectEqual(6000, firstDeadline(&t.net)); // what it did since is seen at 5000
+    _ = t.net.poll(5999);
+    try testing.expectEqual(6000, firstDeadline(&t.net));
     try testing.expect(!t.net.answered());
-    try testing.expectEqual(null, t.net.poll(6000));
+    _ = t.net.poll(6000);
     try testing.expectError(error.Timeout, (try t.one()).result);
 }
 
@@ -3205,7 +3323,8 @@ test "review: sending a body counts as progress under the idle timeout, not conn
     const c = try t.server.accept(); // the head, not the body: the sender stalls
     defer TestServer.done(c);
     try waitQuiet(&t.net);
-    try testing.expectEqual(10_000, t.net.poll(0));
+    _ = t.net.poll(0);
+    try testing.expectEqual(10_000, firstDeadline(&t.net));
 }
 
 test "review: a gzip body whose check doesn't match, or with bytes after it, is a bad response" {
@@ -3323,6 +3442,7 @@ test "review: connecting, then sending, restarts the quiet budget at the poll th
         .limits = .{},
         .started_ms = 0,
         .since_ms = 0,
+        .own = true, // no look for progress: poll says the deadline
     };
     try net.jobs.append(testing.allocator, &job);
     defer net.jobs.clearRetainingCapacity();
@@ -3348,6 +3468,7 @@ test "review: an answer releases a wait blocked on the loop's waker" {
     const c = try t.server.accept();
     defer TestServer.done(c);
     _ = try c.readRequest();
+    _ = waker.take(); // its start's, a first change to show (#913)
     try testing.expect(!waker.take()); // nothing yet: the wait below blocks
     try c.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     // A wait on the fd alone, as `Ui.run`'s: only the answer's wake can
@@ -3517,6 +3638,8 @@ test "download: the file saved through its .part, progress by its length, identi
     try testing.expectEqual(4, got[0].received);
     try testing.expectEqual(10, got[0].total.?);
     try testing.expectApproxEqAbs(0.4, got[0].fraction().?, 0.001);
+    try testing.expect(got[0].download);
+    try testing.expectEqual(null, got[0].send_total);
     try c.send("456789");
     const saved = try (try d.one()).result;
     try testing.expect(saved.ok());
@@ -3849,7 +3972,7 @@ test "download: out of memory starting one leaks nothing" {
     _ = try (try d.one()).result;
 }
 
-test "download: a stalled one asks the loop back in progress_ms, never at once" {
+test "download: a stalled one with no deadlines asks the loop nothing, never at once" {
     var d: DownloadCase = undefined;
     try d.init();
     defer d.deinit();
@@ -3858,9 +3981,9 @@ test "download: a stalled one asks the loop back in progress_ms, never at once" 
     defer TestServer.done(c);
     _ = try c.readRequest();
     try waitQuiet(&d.t.net);
-    try testing.expectEqual(1000 + progress_ms, d.t.net.poll(1000));
+    try testing.expectEqual(null, d.t.net.poll(1000));
     try testing.expect(!d.t.net.progressed(1000));
-    try testing.expectEqual(2000 + progress_ms, d.t.net.poll(2000));
+    try testing.expectEqual(null, d.t.net.poll(2000));
 }
 
 test "download: a 206 longer than its range is cut off and the part starts over next time" {
@@ -4786,4 +4909,351 @@ test "listen: refused at once as fetch refuses" {
     try testing.expectError(error.InvalidUrl, t.net.listen(.{ .url = "ftp://x/" }, 0));
     try testing.expectError(error.InvalidHeader, t.net.listen(.{ .url = "http://x/", .headers = &.{.{ .name = "Last-Event-ID", .value = "1" }} }, 0));
     try testing.expectEqual(0, t.net.sources.items.len);
+}
+
+/// Waits (real time, at most 5 s) until one request is listed and
+/// `ok(it, want)`; returns it.
+fn waitEntry(t: *TestCase, comptime ok: fn (Progress, u64) bool, want: u64) !Progress {
+    for (0..5000) |_| {
+        const got = try t.net.progress(t.arena.allocator());
+        if (got.len == 1 and ok(got[0], want)) return got[0];
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.TestTimedOut;
+}
+
+fn hasReceived(p: Progress, n: u64) bool {
+    return p.received == n;
+}
+
+fn hasSent(p: Progress, n: u64) bool {
+    return p.sent == n;
+}
+
+test "#913: sentFraction: null without a body, 1 for an empty one, held to 1" {
+    try testing.expectEqual(null, (Progress{ .id = 1, .received = 0, .total = null }).sentFraction());
+    try testing.expectEqual(1, (Progress{ .id = 1, .received = 0, .total = null, .send_total = 0 }).sentFraction().?);
+    try testing.expectApproxEqAbs(0.25, (Progress{ .id = 1, .received = 0, .total = null, .sent = 1, .send_total = 4 }).sentFraction().?, 0.001);
+    try testing.expectEqual(1, (Progress{ .id = 1, .received = 0, .total = null, .sent = 9, .send_total = 4 }).sentFraction().?);
+}
+
+test "#913: a fetch's progress rises as its body arrives, of its Content-Length; unlisted once answered" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+    const p = try waitEntry(&t, hasReceived, 4);
+    try testing.expectEqual(id, p.id);
+    try testing.expectEqual(10, p.total.?);
+    try testing.expectApproxEqAbs(0.4, p.fraction().?, 0.001);
+    try testing.expect(!p.download);
+    try testing.expectEqual(0, p.sent);
+    try testing.expectEqual(null, p.send_total);
+    try c.send("456789");
+    try testing.expectEqualStrings("0123456789", (try (try t.one()).result).body);
+    try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+}
+
+test "#913: chunked and read-to-close bodies rise with no total" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    // Chunks over a Content-Length too: the chunks frame it (RFC 9112 §6.3).
+    for ([_][]const u8{ "Transfer-Encoding: chunked\r\n\r\n4\r\n0123\r\n", "Transfer-Encoding: chunked\r\nContent-Length: 50\r\n\r\n4\r\n0123\r\n", "Connection: close\r\n\r\n0123" }, [_][]const u8{ "2\r\n45\r\n0\r\n\r\n", "2\r\n45\r\n0\r\n\r\n", "45" }) |first, last| {
+        _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\n");
+        try c.send(first);
+        const p = try waitEntry(&t, hasReceived, 4);
+        try testing.expectEqual(null, p.total);
+        try testing.expectEqual(null, p.fraction());
+        try c.send(last);
+        c.close();
+        try testing.expectEqualStrings("012345", (try (try t.one()).result).body);
+    }
+}
+
+test "#913: a gzip body counts its decompressed bytes, its total unknown" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    var gz: [128]u8 = undefined;
+    const body, const second = gzipTwo(&gz, "hello ", "world", false);
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    var resp: [256]u8 = undefined;
+    try c.send(try std.fmt.bufPrint(&resp, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body[0..second] }));
+    const p = try waitEntry(&t, hasReceived, 6);
+    try testing.expectEqual(null, p.total);
+    try c.send(body[second..]);
+    try testing.expectEqualStrings("hello world", (try (try t.one()).result).body);
+}
+
+test "#913: an upload's sent bytes rise as the server takes them, to its length" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t: TestCase = try .init();
+    defer t.deinit();
+    t.server.smallReceive();
+    var buf: [64]u8 = undefined;
+    // Past what the client's send buffer grows to (tcp_wmem's max, 4 MiB
+    // by default, rarely past 16 MiB) and the server's 1 MiB read: the
+    // sender stalls part way whatever the host's tuning.
+    const big = try testing.allocator.alloc(u8, 64 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/up"), .method = .PUT, .body = big }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    try testing.expectEqualStrings("67108864", TestServer.headerOf(try c.readHead(), "content-length").?);
+    try c.discard(1 << 20);
+    try waitQuiet(&t.net); // the sender stalls on the server's room
+    const p = (try t.net.progress(t.arena.allocator()))[0];
+    try testing.expectEqual(big.len, p.send_total.?);
+    try testing.expect(p.sent > 0 and p.sent < big.len);
+    try testing.expect(p.sentFraction().? > 0 and p.sentFraction().? < 1);
+    try testing.expect(t.net.progressed(1000)); // bytes went, none came
+    try c.discard(big.len - (1 << 20));
+    try testing.expectEqual(1, (try waitEntry(&t, hasSent, big.len)).sentFraction().?);
+    try c.send("HTTP/1.1 204 No Content\r\n\r\n");
+    try testing.expectEqual(204, (try (try t.one()).result).status);
+}
+
+test "#913: each redirect's counts start over: a 307 sends the body again, a 303's GET none; a redirect's length is never the total" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/form"), .method = .POST, .body = "a=1" }, 0);
+    {
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try testing.expectEqual(3, (try waitEntry(&t, hasSent, 3)).send_total.?);
+        try c.send("HTTP/1.1 307 Temporary Redirect\r\nLocation: /again\r\nContent-Length: 0\r\n\r\n");
+    }
+    {
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        try testing.expect(std.mem.startsWith(u8, try c.readRequest(), "POST /again "));
+        try testing.expectEqual(3, (try waitEntry(&t, hasSent, 3)).send_total.?);
+        try c.send("HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 50\r\n\r\n");
+    }
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    try testing.expect(std.mem.startsWith(u8, try c.readRequest(), "GET /done "));
+    // Set before the request went: nothing sent, nothing of the 303's.
+    const p = (try t.net.progress(t.arena.allocator()))[0];
+    try testing.expectEqual(null, p.send_total);
+    try testing.expectEqual(0, p.sent);
+    try testing.expectEqual(null, p.total);
+    try testing.expectEqual(0, p.received);
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+    try testing.expectEqual(10, (try waitEntry(&t, hasReceived, 4)).total.?);
+    try c.send("456789");
+    _ = try (try t.one()).result;
+}
+
+test "#913: a streamed body's received counts what it read, paused at unread_bytes" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .stream = .{ .unread_bytes = 8 } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    const all = "abcdefghijklmnopqrst";
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" ++ all);
+    try waitPaused(&t.net);
+    const p = (try t.net.progress(t.arena.allocator()))[0];
+    try testing.expectEqual(8, p.received);
+    try testing.expectEqual(20, p.total.?);
+    var s: Streamed = .{};
+    try waitChunks(&t, &s, 20);
+    try testing.expectEqualStrings(all, s.data.items);
+    _ = try (try t.one()).result;
+}
+
+test "#913: a cancel or an idle timeout ends it: listed until it ends, then not" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    {
+        const id = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npart");
+        _ = try waitEntry(&t, hasReceived, 4);
+        t.net.cancel(id);
+        try testing.expectError(error.Cancelled, (try t.one()).result);
+        try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+    }
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .timeouts = .{ .idle_ms = 1000, .total_ms = null } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01");
+    _ = try waitEntry(&t, hasReceived, 2);
+    try waitQuiet(&t.net);
+    _ = t.net.poll(5000);
+    try testing.expectEqual(2, (try waitEntry(&t, hasReceived, 2)).received);
+    _ = t.net.poll(6000);
+    try testing.expectError(error.Timeout, (try t.one()).result);
+    try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+}
+
+test "#913: a request waiting to be tried again is listed at nothing; the next try counts anew" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const id = try t.net.fetch(.{ .url = t.url(&buf, "/"), .retry = .{ .attempts = 2, .base_ms = 1000 } }, 0);
+    _ = try t.answer("HTTP/1.1 503 Busy\r\nRetry-After: 1\r\nContent-Length: 4\r\n\r\nbusy");
+    try waitRetrying(&t.net, 1);
+    const p = try t.net.progress(t.arena.allocator());
+    try testing.expectEqual(1, p.len);
+    try testing.expectEqual(id, p[0].id);
+    try testing.expectEqual(0, p[0].received);
+    try testing.expectEqual(null, p[0].total);
+    try testing.expectEqual(0, p[0].sent);
+    _ = t.net.poll(0); // its time set
+    _ = t.net.poll(1000); // sent again
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+    try testing.expectEqual(10, (try waitEntry(&t, hasReceived, 4)).total.?);
+    try c.send("456789");
+    _ = try (try t.one()).result;
+}
+
+test "#913: a fetch's bytes ask a frame at most every progress_ms; poll looks again only while they move, its next byte waking the loop" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var waker: Waker = .init();
+    defer waker.deinit();
+    t.net.waker = &waker;
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .timeouts = .{ .connect_ms = 5000, .idle_ms = 5000, .total_ms = null } }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+    _ = try waitEntry(&t, hasReceived, 4);
+    try waitQuiet(&t.net);
+    try testing.expect(t.net.progressed(1000));
+    try testing.expectEqual(1000 + progress_ms, t.net.poll(1000)); // moving: a look soon
+    try testing.expect(!t.net.progressed(1050)); // too soon
+    try testing.expect(!t.net.progressed(2000)); // nothing new since
+    // Quiet: the idle deadline alone, not a look every progress_ms.
+    try testing.expectEqual(1000 + 5000, t.net.poll(2000)); // quiet since the poll at 1000
+    _ = waker.take();
+    try c.send("4");
+    for (0..5000) |_| {
+        if (waker.take()) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    try testing.expectEqual(5, (try t.net.progress(t.arena.allocator()))[0].received);
+    try testing.expect(t.net.progressed(2100));
+    try c.send("56789");
+    _ = try (try t.one()).result;
+}
+
+test "#913: a request body's length said is progress" {
+    var net: Net = .init(testing.allocator);
+    defer net.deinit();
+    net.io = testing.io;
+    var job: Job = .{
+        .net = &net,
+        .id = 1,
+        .owned = &.{},
+        .url = "",
+        .method = .POST,
+        .headers = &.{},
+        .body = null,
+        .timeouts = .{ .connect_ms = null, .idle_ms = null, .total_ms = null },
+        .limits = .{},
+        .started_ms = 0,
+        .since_ms = 0,
+    };
+    try net.jobs.append(testing.allocator, &job);
+    defer net.jobs.clearRetainingCapacity();
+    try testing.expect(!net.progressed(1000));
+    job.send_total.store(10, .release);
+    try testing.expect(net.progressed(2000));
+}
+
+test "#913: zui's own requests and a listen's connection are never listed nor ask frames" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    const own = try t.net.fetchOwn(.{ .url = t.url(&buf, "/own"), .method = .POST, .body = "x=1" }, 0);
+    {
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+        try waitQuiet(&t.net);
+        try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+        try testing.expect(!t.net.progressed(1000));
+        try c.send("456789");
+    }
+    for (0..5000) |_| {
+        if (try t.net.takeOwn(own, t.arena.allocator())) |_| break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.TestTimedOut;
+    const l = try t.net.listen(.{ .url = t.url(&buf, "/events") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send(event_stream_head ++ "data: hi\n\n");
+    _ = try waitEvents(&t, 10, 2);
+    try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+    try testing.expect(!t.net.progressed(2000));
+    t.net.unlisten(l);
+}
+
+test "#913: a body promising more than it sends is a network error, listed at what came until it ends" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .limits = .{ .body_bytes = 20 } }, 0);
+    {
+        const c = try t.server.accept();
+        defer TestServer.done(c);
+        _ = try c.readRequest();
+        try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n012");
+        try testing.expectEqual(10, (try waitEntry(&t, hasReceived, 3)).total.?);
+    }
+    try testing.expectError(error.Network, (try t.one()).result);
+    try testing.expectEqual(0, (try t.net.progress(t.arena.allocator())).len);
+}
+
+test "#913: out of memory listing progress fails whole, nothing changed" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    _ = try c.readRequest();
+    try c.send("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123");
+    _ = try waitEntry(&t, hasReceived, 4);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn list(gpa: std.mem.Allocator, net: *Net) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const got = try net.progress(arena.allocator());
+            try testing.expectEqual(4, got[0].received);
+        }
+    }.list, .{&t.net});
+    try testing.expectEqual(4, (try waitEntry(&t, hasReceived, 4)).received);
+    try c.send("456789");
+    _ = try (try t.one()).result;
 }

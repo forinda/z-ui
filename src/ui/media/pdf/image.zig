@@ -688,7 +688,7 @@ test "CCITT fax images: Group 4 and Group 3 samples, BlackIs1, a stencil, Column
     try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 4 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /CCITTFaxDecode /DecodeParms << /K -1 >>", g4)}, red));
 }
 
-test "JBIG2 images: the page from the globals, the region from the image; symbol coding left out" {
+test "JBIG2 images: the page from the globals, the region from the image; #911: a dictionary in the globals, a text region of its symbols" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -702,10 +702,21 @@ test "JBIG2 images: the page from the globals, the region from the image; symbol
         try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ g.out.items.len, g.out.items }),
     }, red)).?;
     try testing.expectEqualSlices(u32, &.{ k, w, k, w, k, w }, img.pixels);
-    var t: test_jbig2.Stream = .{ .gpa = a };
+    // The symbols in the globals (segment 0), placed by the image's
+    // text region (the page segment 1, the region 2).
+    var gd: test_jbig2.Stream = .{ .gpa = a };
+    const sym = [_]test_jbig2.Symbol{ .{ .rows = &.{ "#.", ".#" } }, .{ .rows = &.{ "#", "#" } } };
+    try gd.dictionary(.{ .classes = &.{.{ .height = 2, .symbols = &sym }} }, &.{});
+    var t: test_jbig2.Stream = .{ .gpa = a, .number = 1 };
     try t.page(3, 2, 0);
-    try t.segment(6, "a text region", null);
-    try testing.expectEqual(null, try testImage(&arena, &.{try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode", t.out.items)}, red));
+    const syms = [_]jbig2.Bitmap{ try test_jbig2.bitmapOf(a, sym[0].rows), try test_jbig2.bitmapOf(a, sym[1].rows) };
+    const items = [_]test_jbig2.Item{ .{ .id = 1, .s = 0 }, .{ .id = 0, .s = 1 } };
+    try t.textRegion(.{ .w = 3, .h = 2, .strips = &.{.{ .t = 0, .items = &items }}, .symbols = &syms }, &.{0});
+    const text = (try testImage(&arena, &.{
+        try imageStream(a, "/Width 3 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 3 0 R >>", t.out.items),
+        try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ gd.out.items.len, gd.out.items }),
+    }, red)).?;
+    try testing.expectEqualSlices(u32, &.{ k, k, w, k, w, k }, text.pixels);
 }
 
 test "#920 review: a JBIG2 image of many small regions isn't refused for its segments' headers" {

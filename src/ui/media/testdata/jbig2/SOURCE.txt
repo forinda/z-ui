@@ -1,0 +1,68 @@
+JBIG2 embedded streams (ITU-T T.88, as PDF's JBIG2Decode holds them)
+written by zui's own test encoder (src/ui/media/pdf/test_jbig2.zig,
+built from the spec apart from the decoder), each with the picture an
+independent decoder made of it:
+
+  <name>.jb2    the image's stream
+  text.glob     text's JBIG2Globals (its symbol dictionary)
+  <name>.pbm    the picture (binary PBM, 1 black)
+
+  text            an arithmetic symbol dictionary in the globals; two text
+                  regions of its symbols with refined instances (both
+                  refinement templates), two-row strips, the bottom left
+                  corner, an S offset, OR and XOR
+  transposed      template 1 symbols; a transposed text region, the top
+                  right corner, four-row strips, XOR
+  huffman         a Huffman dictionary, height classes as MMR collective
+                  bitmaps; a Huffman text region with symbol ID codes, a
+                  custom DS table (a table segment), refined instances
+  refagg          refinement and aggregate coded symbols, some of the
+                  symbols it was given exported, arithmetic
+  refagg_huffman  the same, Huffman
+  refine          a generic region, refined in two places (refinement
+                  regions over the page, templates 0 and 1)
+  halftone        an arithmetic pattern dictionary and halftone region, a
+                  turned grid with skipped cells
+  halftone_mmr    the same with MMR, the grid square
+
+Made by `ZUI_JBIG2_FIXTURES=<dir> zig build test -Dtest-filter="#911"`
+(the test "#911: the fixtures" writes each stream, a one-page PDF showing
+it at 72 dpi and zui's decode into <dir>), then
+
+  pdfimages <name>.pdf pop_<name>          (poppler 26.01)
+  gs -dSAFER -dBATCH -dNOPAUSE -sDEVICE=pbmraw -r72 -o gs_<name>.pbm <name>.pdf
+                                           (Ghostscript 10.06, jbig2dec)
+
+and compared pixel by pixel with zui's decode. The .pbm committed is
+poppler's (Ghostscript's for halftone); each matches zui's exactly.
+
+  name            poppler   Ghostscript
+  text            same      same
+  transposed      same      same
+  huffman         same      differs (37 pixels, from row 14)
+  refagg          same      refuses ("adaptive template pixel is out of
+                            field" on the refinement)
+  refagg_huffman  same      refuses (its symbol ID run code table)
+  refine          same      differs (231 pixels)
+  halftone        refuses   same
+                  ("Bad pattern bitmap" on the arithmetic dictionary)
+  halftone_mmr    same      same
+
+Where Ghostscript differs or refuses, the fault is jbig2dec's as far as
+we can tell, and zui and poppler are right:
+
+  refine          the regions sit at (2,2) and (17,3) with no reference
+                  segment; jbig2dec appears to refine them against the
+                  whole page at GRREFERENCEDX/DY 0 instead of the page's
+                  pixels under each region (T.88 7.4.7)
+  refagg          the refinement's adaptive pixel is at (-1,-1), which
+                  is causal; jbig2dec's own check refuses it
+  huffman         the difference is unexplained: this fixture rests on
+                  poppler alone
+
+Refinement's TPGRON (T.88 6.3.5.6: an SLTP context per template, a row
+typical when every pixel's 3 x 3 reference neighbourhood is one colour)
+is not among them: the test encoder writes TPGRON's flag only, never
+data coded with it, so no decoder's reading of it was checked. zui
+refuses it (Unsupported); `refineContext` builds contexts in jbig2dec's
+order, so jbig2dec is the reference for whoever implements it.

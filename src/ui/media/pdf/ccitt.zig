@@ -62,6 +62,19 @@ pub const max_columns = 1 << 20;
 /// result with `a` (caller owns it) and charges what it allocates to
 /// `budget` (bytes), `TooLarge` when that's short.
 pub fn decode(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, height: u32, budget: *usize) Error![]u8 {
+    return (try decodeEnd(a, data, p, width, height, budget)).data;
+}
+
+/// What `decodeEnd` gives: the rows and where the coded data ended.
+pub const Decoded = struct {
+    data: []u8,
+    /// The byte after the last line, or after the EOFB (RTC) that
+    /// follows it: JBIG2's halftone planes come one after another.
+    end: usize,
+};
+
+/// `decode`, also saying where the data ended.
+pub fn decodeEnd(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, height: u32, budget: *usize) Error!Decoded {
     if (p.columns < 1 or p.columns > max_columns or width > max_columns) return error.Malformed;
     const stride = (@as(usize, width) + 7) / 8;
     const out_bytes = std.math.mul(usize, stride, height) catch return error.TooLarge;
@@ -81,7 +94,9 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, hei
 
     var r: Bits = .{ .data = data };
     var ref_len: usize = 0; // the line above every first line: white
-    for (0..height) |row| {
+    var rows: usize = 0;
+    while (rows < height) : (rows += 1) {
+        const row = rows;
         // Fill and end-of-line codes before the line; two in a row end
         // the data (Group 4's EOFB, Group 3's RTC). Byte-aligned lines
         // without EOLs are read from their byte, so a line's padding
@@ -109,7 +124,10 @@ pub fn decode(a: std.mem.Allocator, data: []const u8, p: Params, width: u32, hei
         std.mem.swap([]u32, &ref_buf, &cur_buf);
         ref_len = n;
     }
-    return out;
+    // Every line there: an EOFB after them is part of the data (T.88
+    // 6.2.6: MMR data may end with one).
+    if (rows == height and p.k < 0 and r.peek(24) == 0x001001) r.pos += 24;
+    return .{ .data = out, .end = @intCast(@min((r.pos + 7) / 8, data.len)) };
 }
 
 /// Bits read most significant first; past the end, zeros.
@@ -473,6 +491,30 @@ test "the data's end (EOFB, RTC) ends the image: bytes after it aren't lines" {
         defer testing.allocator.free(got);
         try testing.expectEqualSlices(u8, &.{ 0x6f, 0x9f, 0xff, 0xff }, got);
     }
+}
+
+test "#911: decodeEnd says where the data ended: after the EOFB, or after the last line without one" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = [_][]const u8{ "#..#....##", ".##......#", "##########" };
+    const second = [_][]const u8{ "....#.....", "#.#.#.#.#." };
+    for ([_]bool{ true, false }) |end| {
+        const one = try test_ccitt.encode(a, &first, .{ .k = -1, .end = end });
+        const two = try test_ccitt.encode(a, &second, .{ .k = -1 });
+        const both = try std.mem.concat(a, u8, &.{ one, two });
+        var budget: usize = 1 << 20;
+        const got = try decodeEnd(a, both, .{ .k = -1, .columns = 10 }, 10, 3, &budget);
+        try testing.expectEqual(one.len, got.end);
+        try testing.expectEqualSlices(u8, try packRows(a, &first, 10, false), got.data);
+        const next = try decodeEnd(a, both[got.end..], .{ .k = -1, .columns = 10 }, 10, 2, &budget);
+        try testing.expectEqualSlices(u8, try packRows(a, &second, 10, false), next.data);
+        try testing.expectEqual(two.len, next.end);
+    }
+    // An EOFB before the last line: it ends there.
+    const short = try test_ccitt.encode(a, first[0..1], .{ .k = -1 });
+    var budget: usize = 1 << 20;
+    try testing.expectEqual(short.len, (try decodeEnd(a, short, .{ .k = -1, .columns = 10 }, 10, 3, &budget)).end);
 }
 
 test "BlackIs1, and an image narrower or wider than its coded lines" {

@@ -4,7 +4,8 @@
 //! thread. The test starts a request (which runs on a worker), accepts
 //! the connection here, reads what was asked and writes whatever bytes
 //! it likes back: a well-formed answer, a slow one, a malformed head, a
-//! body cut short. Nothing leaves the machine.
+//! body cut short, an upload read slowly (`readHead`, `discard`,
+//! `smallReceive`). Nothing leaves the machine.
 //!
 //! Spec: https://www.rfc-editor.org/rfc/rfc9112 (HTTP/1.1 messages).
 
@@ -20,6 +21,18 @@ listener: Io.net.Server,
 pub fn start(io: Io) !Server {
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     return .{ .io = io, .listener = try address.listen(io, .{ .reuse_address = true }) };
+}
+
+/// Gives connections accepted from now on a small receive buffer (4 KiB
+/// asked, the kernel's least at most), so a client's upload waits on
+/// the test's reads, not on the kernel's room. Linux only; elsewhere
+/// nothing.
+pub fn smallReceive(s: *Server) void {
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        const size: i32 = 4096;
+        _ = linux.setsockopt(s.listener.socket.handle, linux.SOL.SOCKET, linux.SO.RCVBUF, std.mem.asBytes(&size), @sizeOf(i32));
+    }
 }
 
 pub fn stop(s: *Server) void {
@@ -69,6 +82,27 @@ pub const Conn = struct {
         r.toss(len);
         try r.discardAll(body);
         return c.head_buf[0..len];
+    }
+
+    /// Reads one request's head only, its body left unread (an upload
+    /// the server is slow to take): the head's text, valid until the
+    /// next read.
+    pub fn readHead(c: *Conn) ![]const u8 {
+        const r = &c.reader.interface;
+        var len: usize = 0;
+        while (true) {
+            try r.fill(len + 1);
+            len += 1;
+            if (std.mem.endsWith(u8, r.buffered()[0..len], "\r\n\r\n")) break;
+        }
+        @memcpy(c.head_buf[0..len], r.buffered()[0..len]);
+        r.toss(len);
+        return c.head_buf[0..len];
+    }
+
+    /// Reads and drops `n` bytes (of a body `readHead` left).
+    pub fn discard(c: *Conn, n: usize) !void {
+        try c.reader.interface.discardAll(n);
     }
 
     /// Writes `bytes` as they are.
