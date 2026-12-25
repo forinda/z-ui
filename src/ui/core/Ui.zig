@@ -486,6 +486,9 @@ default_sans: ?*@import("../font/sans.zig").Sans = null,
 warned_no_faces: bool = false,
 /// The time frames are built at (`Frame.time_ms`), in ms; `run` sets it.
 clock_ms: i64 = 0,
+/// The app's sign-in (#836), for screens to read as `Frame.session`;
+/// null: none. The app keeps it and calls its `update`.
+session: ?*const @import("Session.zig") = null,
 /// The wall clock frames are built at (`Frame.now`): a headless
 /// window's (`wall_ns` moved by its clock), else the system's real-time
 /// clock; `run` sets it.
@@ -1243,6 +1246,9 @@ pub const Frame = struct {
     downloading: []const Net.Progress = &.{},
     /// Where `fetch` sends requests; null in frames built by hand.
     net: ?*Net = null,
+    /// The app's sign-in (`Ui.session`, #836): its status and token for
+    /// screens to read; null when the app set none.
+    session: ?*const @import("Session.zig") = null,
     /// Sign-ins (`signIn`) that ended since the last frame, oldest first,
     /// each id once; in the frame's arena.
     signed_in: []const SignedIn = &.{},
@@ -5810,6 +5816,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .transfers = transfers,
         .downloading = downloading,
         .net = &ui.net,
+        .session = ui.session,
         .signed_in = signed_in,
         .signing_in = signing_in,
         .sign_in = &ui.sign_in,
