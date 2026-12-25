@@ -352,6 +352,11 @@ pub const clipboard = @import("platform/formats.zig");
 /// A small typed settings store in a text file the user can edit:
 /// read with budgets, saved atomically (`Settings.load`, `save`).
 pub const Settings = @import("core/Settings.zig");
+/// An app's state, a plain struct, kept in a JSON file: typed,
+/// versioned (upgrade functions from older shapes), saved atomically
+/// after changes, a file that doesn't read kept aside (#838,
+/// `Persisted.load`, `changed`, `poll`, `save`).
+pub const Persisted = @import("core/Persisted.zig").Persisted;
 /// Media by name, loaded once off the frame thread and shared (#880,
 /// `Ui.assets`, `Frame.asset`).
 pub const Assets = @import("core/Assets.zig");
@@ -618,6 +623,8 @@ test {
     _ = @import("core/layout.zig");
     _ = @import("core/semantics.zig");
     _ = @import("core/validate.zig");
+    _ = @import("core/value.zig");
+    _ = @import("core/Persisted.zig");
     _ = @import("widgets/label.zig");
     _ = @import("widgets/image_view.zig");
     _ = @import("widgets/pdf_view.zig");

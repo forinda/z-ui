@@ -205,6 +205,7 @@ const Ui = @import("../core/Ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 const Id = @import("../core/id.zig").Id;
 const validate = @import("../core/validate.zig");
+const value_mod = @import("../core/value.zig");
 const semantics = @import("../core/semantics.zig");
 const layout = @import("../core/layout.zig");
 const measure = @import("../text/measure.zig");
@@ -218,6 +219,14 @@ const log = std.log.scoped(.core);
 const PathSegment = validate.PathSegment;
 const Rule = validate.Rule;
 const FieldState = field_mod.FieldState;
+const Kind = value_mod.Kind;
+const kindOf = value_mod.kindOf;
+const Elem = value_mod.Elem;
+const textOf = value_mod.textOf;
+const dupeValue = value_mod.dupeValue;
+const freeValue = value_mod.freeValue;
+const eqlValue = value_mod.eqlValue;
+const hashValue = value_mod.hashValue;
 
 /// When a field's error shows.
 pub const Show = enum {
@@ -273,9 +282,6 @@ pub const FieldOptions = struct {
     /// (`widgets.FieldOptions.label_rect`).
     label_rect: ?Rect = null,
 };
-
-/// What a form path is checked as, at compile time.
-const Kind = enum { text, list, record, scalar };
 
 /// One segment of a path: a field's name, or every row of a list.
 const Seg = union(enum) { field: []const u8, each };
@@ -1560,23 +1566,6 @@ fn lineText(a: std.mem.Allocator, label: []const u8, path: []const PathSegment, 
     return out.written();
 }
 
-/// What `kind` a type is in a form's values.
-fn kindOf(comptime S: type) Kind {
-    if (S == std.ArrayList(u8)) return .text;
-    return switch (@typeInfo(S)) {
-        .@"struct" => if (@hasField(S, "items") and @hasField(S, "capacity") and @typeInfo(@FieldType(S, "items")) == .pointer and
-            S == std.ArrayList(@typeInfo(@FieldType(S, "items")).pointer.child)) .list else .record,
-        .bool, .int, .float, .@"enum" => .scalar,
-        .optional => |o| if (kindOf(o.child) == .scalar) .scalar else @compileError("zui.Form: an optional holds a scalar, not " ++ @typeName(o.child)),
-        else => @compileError("zui.Form: a value can't be a " ++ @typeName(S)),
-    };
-}
-
-/// A list's row type.
-fn Elem(comptime S: type) type {
-    return @typeInfo(@FieldType(S, "items")).pointer.child;
-}
-
 const Parsed = struct { steps: []const Seg = &.{}, err: ?[]const u8 = null };
 
 /// `path` read against `S`: its steps, or what's wrong with it. Names
@@ -1701,116 +1690,6 @@ fn visitRules(comptime S: type, comptime steps: []const Seg, v: *const S, arena:
 fn messageText(arena: std.mem.Allocator, issue: validate.Issue) error{OutOfMemory}![]const u8 {
     var buf: [validate.max_message]u8 = undefined;
     return arena.dupe(u8, validate.message(issue, &buf));
-}
-
-/// A value as the rules read it: text as is, a number as `{d}` (`{e}`
-/// past `buf`), a bool "true" or "", an enum its tag's name, null "".
-fn textOf(comptime S: type, v: S, buf: *[64]u8) []const u8 {
-    if (comptime kindOf(S) == .text) return v.items;
-    if (comptime kindOf(S) == .list) {
-        // A multi-select's texts, joined: `required` is "pick one".
-        // ponytail: cut at 64 bytes, so a length rule past that sees
-        // 64; a count rule (pick at most n) when asked.
-        var n: usize = 0;
-        for (v.items, 0..) |item, k| for ([_][]const u8{ if (k > 0) ", " else "", item.items }) |part| {
-            const take = @min(part.len, buf.len - n);
-            @memcpy(buf[n..][0..take], part[0..take]);
-            n += take;
-        };
-        return buf[0..n];
-    }
-    return switch (@typeInfo(S)) {
-        .bool => if (v) "true" else "",
-        .int => std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable, // an int fits 64 bytes
-        .float => std.fmt.bufPrint(buf, "{d}", .{v}) catch std.fmt.bufPrint(buf, "{e}", .{v}) catch unreachable,
-        .@"enum" => @tagName(v),
-        .optional => |o| if (v) |inner| textOf(o.child, inner, buf) else "",
-        else => comptime unreachable, // kindOf allows nothing else
-    };
-}
-
-/// A deep copy of `v` (text and rows new, from `gpa`); all or nothing.
-fn dupeValue(gpa: std.mem.Allocator, comptime S: type, v: S) error{OutOfMemory}!S {
-    switch (comptime kindOf(S)) {
-        .scalar => return v,
-        .text => {
-            var out: S = .empty;
-            try out.appendSlice(gpa, v.items);
-            return out;
-        },
-        .list => {
-            var out: S = .empty;
-            errdefer freeValue(gpa, S, &out);
-            try out.ensureTotalCapacityPrecise(gpa, v.items.len);
-            for (v.items) |row| out.appendAssumeCapacity(try dupeValue(gpa, Elem(S), row));
-            return out;
-        },
-        .record => {
-            var out: S = v;
-            const info = @typeInfo(S).@"struct";
-            var done: usize = 0;
-            errdefer inline for (info.field_names, info.field_types, 0..) |name, FT, k| if (k < done) freeValue(gpa, FT, &@field(out, name));
-            inline for (info.field_names, info.field_types, 0..) |name, FT, k| {
-                @field(out, name) = try dupeValue(gpa, FT, @field(v, name));
-                done = k + 1;
-            }
-            return out;
-        },
-    }
-}
-
-/// Frees what `dupeValue` made; `v` is left empty.
-fn freeValue(gpa: std.mem.Allocator, comptime S: type, v: *S) void {
-    switch (comptime kindOf(S)) {
-        .scalar => {},
-        .text => v.deinit(gpa),
-        .list => {
-            for (v.items) |*row| freeValue(gpa, Elem(S), row);
-            v.deinit(gpa);
-        },
-        .record => inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, FT| freeValue(gpa, FT, &@field(v, name)),
-    }
-}
-
-/// Whether `a` and `b` hold the same values, deeply.
-fn eqlValue(comptime S: type, a: *const S, b: *const S) bool {
-    switch (comptime kindOf(S)) {
-        .scalar => return std.meta.eql(a.*, b.*),
-        .text => return std.mem.eql(u8, a.items, b.items),
-        .list => {
-            if (a.items.len != b.items.len) return false;
-            for (a.items, b.items) |*x, *y| if (!eqlValue(Elem(S), x, y)) return false;
-            return true;
-        },
-        .record => {
-            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, FT| if (!eqlValue(FT, &@field(a, name), &@field(b, name))) return false;
-            return true;
-        },
-    }
-}
-
-/// Feeds `v`'s values, deeply, to `h`.
-fn hashValue(comptime S: type, v: *const S, h: *std.hash.Wyhash) void {
-    switch (comptime kindOf(S)) {
-        .scalar => {
-            var buf: [64]u8 = undefined;
-            const t = textOf(S, v.*, &buf);
-            h.update(std.mem.asBytes(&t.len));
-            h.update(t);
-            // null and false read "" as an empty text would: tell them
-            // apart from 0.
-            if (@typeInfo(S) == .optional) h.update(&.{@intFromBool(v.* == null)});
-        },
-        .text => {
-            h.update(std.mem.asBytes(&v.items.len));
-            h.update(v.items);
-        },
-        .list => {
-            h.update(std.mem.asBytes(&v.items.len));
-            for (v.items) |*row| hashValue(Elem(S), row, h);
-        },
-        .record => inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |name, FT| hashValue(FT, &@field(v, name), h),
-    }
 }
 
 /// The hash of the value at `path` (from a server: untrusted) in `v`, or
