@@ -9452,7 +9452,10 @@ test "x11: #929: wait paces the other windows too: one due wakes it" {
     w.next_frame_ms = Connection.now() + 60_000;
     o.next_frame_ms = Connection.now() + 30;
     const t = Connection.now();
-    _ = try w.wait(null);
+    // A message the server sent first may end a wait early: wait again
+    // until the other window is due. Paced by the first's 60 s alone, the
+    // first wait would outlast the bound.
+    while (!o.canDraw() and Connection.now() - t < 5_000) _ = try w.wait(null);
     try testing.expect(Connection.now() - t < 5_000);
     try testing.expect(o.canDraw());
 }
