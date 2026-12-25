@@ -49,7 +49,8 @@
 //! is accepted as the first type we offered when the app's targets take
 //! it, and its drop is a `drop` event with nothing read (the app has its
 //! data) and the offer finished; over another window's it is read like
-//! another client's drop.
+//! another client's drop, unless it offers no type we read (an app's own
+//! kind, #795): then it is ours there too, dropped with nothing read.
 //!
 //! The primary selection (selected text, pasted by a middle click) is
 //! the same machinery over its own objects
@@ -704,12 +705,15 @@ pub const Clipboard = struct {
                     const o = cb.find(id) orelse return true; // no data, or not announced
                     // While our drag out goes, a drag here is it; over
                     // the surface it started from the app has its data,
-                    // over another window's it is read like any other.
+                    // over another window's it is read like any other,
+                    // unless it is of no type we read: the app's own kind,
+                    // whose data the app has too (#795).
                     const ours = cb.out.source != 0;
-                    const own = ours and surface == cb.out.origin;
                     const png = o.pick(&.{formats.png}) != null;
                     const jpeg = o.pick(&.{formats.jpeg}) != null;
-                    if (!own and o.text == null and !o.uris and !png and !jpeg) {
+                    const readable = o.text != null or o.uris or png or jpeg;
+                    const own = ours and (surface == cb.out.origin or !readable);
+                    if (!own and !readable) {
                         cb.forget(c, id); // nothing we take
                         return true;
                     }

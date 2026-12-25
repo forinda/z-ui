@@ -155,11 +155,16 @@ pub const Drags = struct {
         icon: ?Bitmap = null,
         exported: bool = false,
         tried: bool = false,
+        /// #795: the app's own drag from another of its windows (that
+        /// window's id), handed to the platform there: a copy of its
+        /// payload, let go by the `drop` event the platform sends here.
+        from: ?u32 = null,
 
-        /// Whether it is let go by a `drop` event (another app's, or the
-        /// app's own out and back), not a button release.
+        /// Whether it is let go by a `drop` event (another app's, the
+        /// app's own out and back, or from another of its windows), not
+        /// a button release.
         pub fn byDrop(a: Active) bool {
-            return a.outside or a.exported;
+            return a.outside or a.exported or a.from != null;
         }
     };
 
@@ -196,6 +201,13 @@ pub const Drags = struct {
         const pixels = try gpa.alloc(u32, w * @as(usize, @intCast(b.height)));
         for (0..@intCast(b.height)) |y| @memcpy(pixels[y * w ..][0..w], b.pixels[y * b.stride ..][0..w]);
         return .{ .pixels = pixels, .width = b.width, .height = b.height, .stride = w };
+    }
+
+    /// #795: starts the drag another of the app's windows (`window`)
+    /// handed out, now over this one: a copy of its payload.
+    pub fn startFrom(d: *Drags, window: u32, p: Payload) error{OutOfMemory}!void {
+        try d.start(.none, p);
+        d.active.?.from = window;
     }
 
     /// Starts a drag from another app offering what `e` says (its data

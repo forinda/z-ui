@@ -382,6 +382,10 @@ sign_in: SignIn,
 sources: Sources,
 /// The drag in progress (`Frame.dragSource`, `Frame.dropTarget`).
 drags: drag.Drags,
+/// #795: the app's own drag one of its windows handed to the platform,
+/// for its other windows to see when it comes over them (a copy of the
+/// payload, owned); null once that window's drag ended.
+own_drag: ?OwnDrag = null,
 /// The theme frames are built with (`Frame.theme`; in high contrast,
 /// its `highContrast`: `high_contrast`): set it to switch. While
 /// `follow_system` is on and a desktop is connected (`connectDesktop`),
@@ -3198,6 +3202,24 @@ pub const Frame = struct {
         return d.payload();
     }
 
+    /// #795: the window the drag in progress came from, when another
+    /// of the app's windows handed it out; null for one from here or
+    /// from another app.
+    pub fn draggedFrom(f: *const Frame) ?WindowId {
+        const d = f.drags orelse return null;
+        const a = d.active orelse return null;
+        return if (a.from) |w| @fromBackingInt(@intCast(w)) else null;
+    }
+
+    /// Whether the drag in progress left this window and went to the
+    /// platform (other apps, or the app's other windows): its button
+    /// coming up isn't heard here; how it ended is (`dragEnded`).
+    pub fn dragHandedOut(f: *const Frame) bool {
+        const d = f.drags orelse return false;
+        const a = d.active orelse return false;
+        return a.exported;
+    }
+
     /// A drop target over `rect` taking payloads of `kinds`: the drag
     /// when one it takes is over it (show where it would land), with
     /// `dropped` when its button came up here; null otherwise.
@@ -3686,11 +3708,41 @@ fn dragOut(ui: *Ui, window: anytype, pointer: ?Event.Point, width: f32, height: 
     const p = pointer orelse return;
     if (p.x >= 0 and p.y >= 0 and p.x < width and p.y < height) return;
     a.tried = true;
-    if (!drag.exportable(a.kind)) return;
-    a.exported = window.startDrag(&.{.{ .mime = a.kind, .data = a.data }}, a.actions, a.icon) catch |err| blk: {
+    // #795: a kind of the app's own goes out only toward its other
+    // windows, with no data (they have it, `own_drag`); other apps see a
+    // type they don't know.
+    const exportable = drag.exportable(a.kind);
+    if (!exportable and !ui.hasOtherWindows()) return;
+    const data: []const u8 = if (exportable) a.data else "";
+    a.exported = window.startDrag(&.{.{ .mime = a.kind, .data = data }}, a.actions, a.icon) catch |err| blk: {
         log.warn("drag and drop: handing a drag to other apps failed: {t}", .{err});
         break :blk false;
     };
+    if (!a.exported or !ui.hasOtherWindows()) return;
+    ui.dropOwnDrag();
+    const kind = ui.gpa.dupe(u8, a.kind) catch return;
+    const copy = ui.gpa.dupe(u8, a.data) catch {
+        ui.gpa.free(kind);
+        return;
+    };
+    ui.own_drag = .{ .window = ui.building, .kind = kind, .data = copy, .actions = a.actions };
+}
+
+/// #795: a drag one of the app's windows handed out (`Ui.own_drag`).
+pub const OwnDrag = struct { window: WindowId, kind: []u8, data: []u8, actions: drag.Actions };
+
+fn dropOwnDrag(ui: *Ui) void {
+    const o = ui.own_drag orelse return;
+    ui.gpa.free(o.kind);
+    ui.gpa.free(o.data);
+    ui.own_drag = null;
+}
+
+/// Whether the app has a window open besides the one being built.
+fn hasOtherWindows(ui: *const Ui) bool {
+    if (ui.building != .main and !ui.windows.main_gone) return true;
+    for (ui.windows.open.items) |x| if (x.id != ui.building and !x.close_now and !x.lock) return true;
+    return false;
 }
 
 /// How many of `q`'s events one frame takes: all of them, unless a drop
@@ -4089,6 +4141,7 @@ pub fn deinit(ui: *Ui) void {
     ui.store.deinit();
     ui.input.deinit();
     ui.drags.deinit();
+    ui.dropOwnDrag();
     ui.damage.deinit(ui.gpa);
     deinitPopupDamage(&ui.popup_damage, ui.gpa);
     ui.title.deinit(ui.gpa);
@@ -5727,9 +5780,16 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     ui.drags.ended = null;
     var released = false;
     for (events) |e| switch (e) {
-        // The app's own drag back from outside stays the app's.
-        .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) try ui.drags.startOutside(d),
-        .drag_leave => if (ui.drags.active) |a| if (a.outside) ui.drags.stop(),
+        // The app's own drag back from outside stays the app's; one
+        // another of its windows handed out is that window's (#795).
+        .drag_enter => |d| if (ui.drags.active == null or !ui.drags.active.?.exported) {
+            if (ui.own_drag) |o| if (o.window != ui.building) {
+                try ui.drags.startFrom(@backingInt(o.window), .{ .kind = o.kind, .data = o.data, .actions = o.actions });
+                continue;
+            };
+            try ui.drags.startOutside(d);
+        },
+        .drag_leave => if (ui.drags.active) |a| if (a.outside or a.from != null) ui.drags.stop(),
         // Its source hears how a drag out ended; one dropped in the app
         // already ended.
         .drag_end => |outcome| if (ui.drags.active) |a| if (a.exported) {
@@ -5761,6 +5821,9 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
             break;
         }
     };
+    // #795: the drag this window handed out ended here (or its window
+    // went): the others no longer see it.
+    if (ui.own_drag) |o| if ((o.window == ui.building and (ui.drags.active == null or !ui.drags.active.?.exported)) or !ui.windows.isOpen(o.window)) ui.dropOwnDrag();
     // Only a frame that will be built counts (state unused for a frame
     // is dropped).
     ui.store.beginFrame();

@@ -6224,6 +6224,27 @@ test "#548: our drag from one window dropped on another: its data is read, as an
     f.join();
 }
 
+test "#795: our drag of the app's own kind over another of our windows is ours there: entered, dropped with nothing read, finished" {
+    var f: Fake = undefined;
+    var w: Window = undefined;
+    const o = try twoDragWindows(&f, &w);
+    try testing.expect(try o.startDrag(&.{.{ .mime = "zui/tab", .data = "" }}, .{}, null));
+    const offer: u32 = 0xff00_0020;
+    try enterOffer(&f, offer, "zui/tab", 70, w.surface);
+    try settle(&w);
+    try testing.expect(nextOf(&w, .drag_enter) != null);
+    try w.acceptDrag("zui/tab");
+    try f.server.request(f.data_device_id, 4, .{}); // drop
+    try waitFor(&w, .drop);
+    try settle(&w);
+    try testing.expectEqual(null, f.find(0, offer, 1)); // no receive
+    try testing.expect(f.find(0, offer, 3) != null); // finish
+    try testing.expectEqual(null, w.dropData());
+    w.close();
+    o.close();
+    f.join();
+}
+
 test "#548: only the window a drag is over says whether it takes it" {
     var f: Fake = undefined;
     var w: Window = undefined;
