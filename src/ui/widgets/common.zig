@@ -21,7 +21,7 @@
 // kept by the popup when one is asked for.
 // ponytail: a style's transition (#955) is one curve for every property
 // (CSS's per-property durations and delays left out); paints of other
-// kinds or stop counts, a border or a background coming or going, and
+// kinds or stop counts, a border coming or going and
 // an outline switch at once. Add per-property curves when a style asks.
 // ponytail: a backdrop (#956) inside a group of its own (a popup fading
 // in, a box at an opacity under 1) frosts that group's empty layer, so
