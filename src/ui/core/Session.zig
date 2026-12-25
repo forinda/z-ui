@@ -166,6 +166,9 @@ pub fn signIn(s: *Session, f: *Ui.Frame, opts: Ui.SignInOptions) !void {
 /// kept in the keyring. `body` is a token response (RFC 6749 §5.1).
 pub fn adopt(s: *Session, f: *Ui.Frame, body: []const u8) !void {
     s.dropFetch(f);
+    // A sign-in still under way would replace this one: it's let go.
+    if (s.sign_in_id) |id| f.cancelSignIn(id);
+    s.sign_in_id = null;
     try s.take(f, body, false);
 }
 
@@ -198,7 +201,13 @@ pub fn signOut(s: *Session, f: *Ui.Frame) void {
 /// hears answers.
 pub fn update(s: *Session, f: *Ui.Frame) !void {
     if (s.owed != .none and s.secret_id == null and f.now().epochSeconds() >= s.owed_at_s) {
-        if (s.owed == .store and s.token != null) s.store(f) else s.forget(f);
+        switch (s.owed) {
+            .store => if (s.token != null) s.store(f) else {
+                s.owed = .none;
+            },
+            .delete => s.forget(f),
+            .none => {},
+        }
     }
     for (f.secrets) |a| if (s.secret_id != null and a.id == s.secret_id.?) {
         s.secret_id = null;
@@ -347,7 +356,9 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
         }
         return;
     };
-    if (a.op != .look_up) {
+    // Only the op owed, done, settles it: a store answering never
+    // settles a delete still owed.
+    if ((a.op == .store and s.owed == .store) or (a.op == .delete and s.owed == .delete)) {
         s.owed = .none;
         s.owed_tries = 0;
     }
@@ -372,7 +383,9 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
 
 fn store(s: *Session, f: *Ui.Frame) void {
     const t = s.token orelse return;
-    s.owed = .none;
+    // An op this one replaces: its answer is nobody's.
+    s.secret_id = null;
+    if (s.owed == .store) s.owed = .none;
     const blob = toJson(f.arena, t) catch |e| return s.owe(f, .store, e);
     defer std.crypto.secureZero(u8, blob);
     s.secret_id = f.storeSecret(s.opts.key, blob, "Sign-in") catch |e| {
@@ -383,13 +396,16 @@ fn store(s: *Session, f: *Ui.Frame) void {
     };
 }
 
-/// A keyring op to ask again after a backoff; none when there is no
-/// keyring (nothing could be kept there either).
+/// A keyring op to ask again after a backoff. A store with no keyring
+/// isn't owed (nothing kept anywhere); a delete always is: an earlier run
+/// may have left a copy there.
 fn owe(s: *Session, f: *Ui.Frame, what: @TypeOf(s.owed), e: anyerror) void {
-    if (e == error.NoKeyring) {
-        s.owed = .none;
+    if (e == error.NoKeyring and what == .store) {
+        if (s.owed == .store) s.owed = .none;
         return;
     }
+    // A delete owed stays owed whatever else fails.
+    if (s.owed == .delete and what == .store) return;
     s.owed = what;
     const wait = @min(s.opts.retry_s << @min(s.owed_tries, 7), 3600);
     s.owed_at_s = f.now().epochSeconds() + wait;
@@ -399,6 +415,7 @@ fn owe(s: *Session, f: *Ui.Frame, what: @TypeOf(s.owed), e: anyerror) void {
 /// Deletes the keyring's copy; one that doesn't go through is asked
 /// again (`owe`).
 fn forget(s: *Session, f: *Ui.Frame) void {
+    s.secret_id = null;
     s.owed = .none;
     s.secret_id = f.deleteSecret(s.opts.key) catch |e| {
         log.info("session: the keyring's copy can't be deleted now ({t})", .{e});
@@ -844,23 +861,30 @@ test "#836 review: a keyring store or delete that fails is asked again after a b
     h.secrets = &.{.{ .id = 6, .op = .delete, .result = error.Dismissed }};
     try s.update(&h);
     try testing.expect(s.signOutIncomplete());
-    try testing.expectEqual(t.now_s + 60, s.owed_at_s); // the second try waits longer
+    const first_wait = s.owed_at_s - t.now_s;
+    try testing.expect(first_wait > 30); // later tries wait longer
     var k = t.frame();
     s.restore(&k);
     try testing.expectEqual(Status.signed_out, s.status);
     try testing.expect(s.secret_id == null);
-    // Its time come, asked again (here no keyring is there: nothing owed).
-    t.now_s += 60;
+    // Its time come, asked again: no keyring now, so still owed (an
+    // earlier run may have left a copy), later still.
+    t.now_s += first_wait;
     var m = t.frame();
     try s.update(&m);
-    try testing.expect(s.owed == .none and !s.signOutIncomplete());
-    // A store that worked clears what was owed.
-    s.owed = .delete;
+    try testing.expect(s.signOutIncomplete());
+    try testing.expectEqual(t.now_s + first_wait * 2, s.owed_at_s);
+    // A store's answer never settles a delete owed; the delete's does.
     s.secret_id = 9;
     var n = t.frame();
     n.secrets = &.{.{ .id = 9, .op = .store, .result = null }};
     try s.update(&n);
-    try testing.expect(s.owed == .none);
+    try testing.expect(s.signOutIncomplete());
+    s.secret_id = 10;
+    var o = t.frame();
+    o.secrets = &.{.{ .id = 10, .op = .delete, .result = null }};
+    try s.update(&o);
+    try testing.expect(!s.signOutIncomplete() and s.owed_tries == 0);
 }
 
 test "#836 review: a new identity drops a refresh still on its way" {
