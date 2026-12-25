@@ -527,6 +527,12 @@ const Layout = struct {
     glyph_top: f32,
     baseline: f32,
     glyph_h: f32,
+    /// Where selections and span backgrounds go in a line, from its top.
+    band_top: f32,
+    band_h: f32,
+    /// Where carets go in a line: the glyphs' box within the line's.
+    caret_top: f32,
+    caret_h: f32,
 
     fn height(l: Layout) f32 {
         return l.line_h * @as(f32, @floatFromInt(l.lines.len));
@@ -688,12 +694,30 @@ fn layout(f: *Ui.Frame, text: []const u8, width: f32, flats: []const Flat, folds
             if (resume_at == null) break;
         }
     }
-    const m = metricsOf(f.faces, used.items, size);
+    const font = metricsOf(f.faces, used.items, size);
+    const m = measure.withLineHeight(font, size, f.theme.line_height);
     const line_h = @max(1, @ceil(m.height));
     const glyph_h = @ceil(m.ascent + m.descent);
     const glyph_top = @round((line_h - glyph_h) / 2);
     for (lines.items, 0..) |*ln, k| ln.y = line_h * @as(f32, @floatFromInt(k));
-    return .{ .lines = lines.items, .count = count, .folds = spans.items, .line_h = line_h, .glyph_top = glyph_top, .baseline = glyph_top + @round(m.ascent), .glyph_h = glyph_h };
+    // A style's line height (#959): selections fill the line box, so
+    // lines selected together touch; the font's line, its glyphs' box,
+    // as before. Carets kept inside the line box either way (the font's
+    // glyph box always is).
+    const boxed = measure.lineHeight(f.theme.line_height) != null;
+    return .{
+        .lines = lines.items,
+        .count = count,
+        .folds = spans.items,
+        .line_h = line_h,
+        .glyph_top = glyph_top,
+        .baseline = glyph_top + @round(m.ascent),
+        .glyph_h = glyph_h,
+        .band_top = if (boxed) 0 else glyph_top,
+        .band_h = if (boxed) line_h else glyph_h,
+        .caret_top = @max(0, glyph_top),
+        .caret_h = @min(glyph_h, line_h),
+    };
 }
 
 /// Whether any of `flats` conceals text in `from..to`.
@@ -1645,17 +1669,17 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         // Span backgrounds (search hits) under the selection, as editors
         // draw them.
         for (here_flats) |fl| if (fl.background) |bg| for (try piecesOf(f.arena, ln, line_text, fl)) |sp| {
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = bg } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.band_top, .w = sp.x1 - sp.x0, .h = l.band_h }, .color = bg } });
         };
         for (sels.items) |sel| if (sel[0] <= ln.end and sel[1] > ln.start) {
             const a = @max(sel[0], ln.start) - ln.start;
             const b = @min(sel[1], ln.end) - ln.start;
             if (a < b) for (try hit.selection(f.arena, ln.run, line_text, a, b)) |sp| {
-                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.glyph_top, .w = sp.x1 - sp.x0, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + sp.x0, .y = top + l.band_top, .w = sp.x1 - sp.x0, .h = l.band_h }, .color = sel_color } });
             };
             // The newline selected too: a sliver past the line's end.
             if (!ln.soft and sel[1] > ln.end and ln.end < shown.len) {
-                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.glyph_top, .w = nl_w, .h = l.glyph_h }, .color = sel_color } });
+                try f.draw(.{ .rect = .{ .bounds = .{ .x = ox + ln.x + ln.run.width, .y = top + l.band_top, .w = nl_w, .h = l.band_h }, .color = sel_color } });
             }
         };
         const colored = try colorsIn(f.arena, here_flats, ln.start, ln.end, base, sels.items);
@@ -1680,7 +1704,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     if (shown.len == 0) {
         try label.draw(f, .{ .x = ox, .y = oy, .w = inner.w, .h = l.line_h }, ed.opts.placeholder, .{ .color = c.text_muted });
     }
-    const caret: Rect = .{ .x = @round(ox + cp.x), .y = oy + cy32 + l.glyph_top, .w = edge, .h = l.glyph_h };
+    const caret: Rect = .{ .x = @round(ox + cp.x), .y = oy + cy32 + l.caret_top, .w = edge, .h = l.caret_h };
     if (pre.len > 0) {
         const ln = l.lines[cp.k];
         const a = ox + ln.x + hit.caretX(ln.run, shown[ln.start..ln.end], @min(st.caret -| ln.start, ln.end - ln.start));
@@ -1692,7 +1716,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
         try f.draw(.{ .rect = .{ .bounds = caret, .color = c.caret } });
         for (ms) |mk| if (!mk.main) {
             const at = l.caretOf(shown, .{ .at = mk.cur.caret, .up = mk.cur.upstream });
-            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.glyph_top, .w = edge, .h = l.glyph_h }, .color = c.caret } });
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = @round(ox + at.x), .y = oy + l.lines[at.k].y + l.caret_top, .w = edge, .h = l.caret_h }, .color = c.caret } });
         };
     }
     try f.draw(.pop_clip);
@@ -2013,6 +2037,113 @@ test "a paragraph wraps with the lines around it in place, empty ones included" 
     try testing.expectEqual(a.text.items.len, last.start); // after the final newline
     try testing.expectEqualStrings("end", a.text.items[l.lines[l.lines.len - 2].start..l.lines[l.lines.len - 2].end]);
     for (l.lines, 0..) |ln, k| try testing.expectEqual(l.line_h * @as(f32, @floatFromInt(k)), ln.y);
+}
+
+test "#959: at a style's line height (1, 1.5, 2) rows are its multiple of the size apart, glyphs centred; carets, clicks, Up/Down and selections follow the line box" {
+    for ([_]f32{ 1, 1.5, 2 }) |mult| {
+        var a: Area = undefined;
+        try a.init("first\nsecond\nthird");
+        defer a.deinit();
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const size = a.f.theme.text_sizes.body;
+        const line_h = @ceil(mult * size);
+        const l = try a.lines();
+        try testing.expectEqual(line_h, l.line_h);
+        for (l.lines, 0..) |ln, k| try testing.expectEqual(line_h * @as(f32, @floatFromInt(k)), ln.y);
+        // The glyphs' box centred in the line, its baseline a whole pixel.
+        try testing.expectEqual(@round((line_h - l.glyph_h) / 2), l.glyph_top);
+        try testing.expectEqual(@round(l.baseline), l.baseline);
+        const inner = innerOf(&a.f, box);
+        try testing.expectEqual(line_h, a.last.visible.row_h);
+        try testing.expectEqual(l.baseline, a.last.visible.baseline);
+        var on_lines: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .glyph) {
+            const k = @round((c.glyph.y - inner.y - l.baseline) / line_h);
+            try testing.expectEqual(inner.y + k * line_h + l.baseline, c.glyph.y);
+            on_lines += 1;
+        };
+        try testing.expect(on_lines > 0);
+        // A click on the middle of the third line: its start.
+        t_ui.click(&a.t.ui, inner.x + 1, inner.y + 2 * line_h + line_h / 2);
+        try a.frame();
+        try testing.expectEqual(13, a.caret());
+        // Up keeps the column, a line up.
+        try a.key(.right);
+        try a.key(.up);
+        try testing.expectEqual(7, a.caret());
+        // The caret inside its line box.
+        var carets: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.caret)) {
+            try testing.expect(c.rect.bounds.y >= inner.y + line_h - 0.01);
+            try testing.expect(c.rect.bounds.y + c.rect.bounds.h <= inner.y + 2 * line_h + 0.01);
+            carets += 1;
+        };
+        try testing.expectEqual(1, carets);
+        // A selection over all three lines: each line's part its whole line
+        // box, touching the next, none overlapping.
+        a.st().anchor = 0;
+        a.st().caret = a.text.items.len;
+        try a.frame();
+        var tops: [8]f32 = undefined;
+        var n: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+            try testing.expectEqual(line_h, c.rect.bounds.h);
+            if (n == 0 or tops[n - 1] != c.rect.bounds.y) {
+                tops[n] = c.rect.bounds.y;
+                n += 1;
+            }
+        };
+        try testing.expectEqual(3, n);
+        for (tops[0..n], 0..) |y, k| try testing.expectEqual(inner.y + line_h * @as(f32, @floatFromInt(k)), y);
+    }
+}
+
+test "#959: with no line height set a text area lays out as it did: the font's line, selections in the glyphs' box" {
+    var a: Area = undefined;
+    try a.init("first\nsecond");
+    defer a.deinit();
+    const before = try a.lines();
+    const m = measure.lineMetricsFor(a.f.faces, "first", a.f.theme.text_sizes.body);
+    try testing.expectEqual(@max(1, @ceil(m.height)), before.line_h);
+    a.st().anchor = 0;
+    a.st().caret = a.text.items.len;
+    try a.frame();
+    for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+        try testing.expectEqual(before.glyph_h, c.rect.bounds.h);
+    };
+    // NaN or 0 are no line height.
+    for ([_]f32{ std.math.nan(f32), 0, -2 }) |bad| {
+        a.t.ui.theme.line_height = bad;
+        try a.frame();
+        try testing.expectEqual(before.line_h, (try a.lines()).line_h);
+    }
+}
+
+test "#959: in a font with a line gap, selections fill the glyphs' box with no line height set, the whole line box with one" {
+    const TestFont = @import("../font/test_font.zig").TestFont;
+    var tf: TestFont = .{}; // a line gap of 90 units, glyphs for A..C
+    defer tf.deinit();
+    var a: Area = undefined;
+    try a.init("ABC\nCBA");
+    defer a.deinit();
+    var gap = try Font.parse(try tf.build(false));
+    var faces = [_]Face{.{ .font = &gap, .id = try a.t.ui.glyphs.addFont(gap) }};
+    a.t.ui.faces = &faces;
+    a.st().anchor = 0;
+    a.st().caret = a.text.items.len;
+    for ([_]?f32{ null, 1.5 }) |mult| {
+        a.t.ui.theme.line_height = mult;
+        try a.frame();
+        const l = try a.lines();
+        try testing.expect(l.glyph_h < l.line_h or mult != null);
+        var n: usize = 0;
+        for (a.f.list.commands.items) |c| if (c == .rect and std.meta.eql(c.rect.color, a.f.theme.colors.selection)) {
+            try testing.expectEqual(if (mult == null) l.glyph_h else l.line_h, c.rect.bounds.h);
+            n += 1;
+        };
+        try testing.expect(n >= 2);
+    }
 }
 
 test "Up and Down keep the column the caret had, across shorter lines" {
@@ -2859,6 +2990,41 @@ test "out of memory anywhere in frames with spans comes back as an error, leakin
             }
         }
     }.run, .{});
+}
+
+test "#959 golden: a wrapped label, a rich label with a link and a text area with a selection at line heights 1, 1.5 and 2; dark and light, audited" {
+    const golden = @import("../render/golden.zig");
+    const audit = @import("../core/audit.zig");
+    const Theme = @import("../core/theme.zig").Theme;
+    const rich = @import("rich_label.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var texts: [3]std.ArrayList(u8) = @splat(.empty);
+    defer for (&texts) |*x| x.deinit(testing.allocator);
+    for (&texts) |*x| try x.appendSlice(testing.allocator, "one line\ntwo lines\nthree");
+    const prose = "Lines spaced by the style, half above and half below.";
+    const spans = [_]rich.Span{.{ .start = 16, .end = 19, .link = "https://example.org" }};
+    inline for (.{ "line_height_dark", "line_height_light" }, 0..) |name, k| {
+        t.ui.theme = if (k == 0) Theme.dark else Theme.light;
+        var f = try t.frame(480, 330, 1);
+        for ([_]f32{ 1, 1.5, 2 }, 0..) |mult, row| {
+            try f.pushStyle(.{ .line_height = mult });
+            defer f.pop();
+            const y: f32 = 10 + 110 * @as(f32, @floatFromInt(row));
+            try f.pushId(f.id(@src(), row));
+            defer f.popId();
+            try label.label(&f, .{ .x = 10, .y = y, .w = 140, .h = 100 }, prose, .{ .wrap = true });
+            _ = try rich.richLabel(&f, @src(), .{ .x = 165, .y = y, .w = 140, .h = 100 }, prose, &spans, .{});
+            _ = try textArea(&f, @src(), .{ .x = 320, .y = y, .w = 150, .h = 100 }, testing.allocator, &texts[row], .{ .label = "Notes", .select = .{ .anchor = 4, .caret = 13 } });
+        }
+        const b = try t.render(&f);
+        defer testing.allocator.free(b.pixels);
+        try golden.expectMatches(b, name);
+        var found = try audit.audit(testing.allocator, audit.Input.fromFrame(&f, b));
+        defer found.deinit();
+        try found.expectAccessible(.{});
+    }
 }
 
 test "golden: syntax spans across a wrap and a right-to-left string, wavy underlines, a search hit under the selection; dark, light and high contrast" {

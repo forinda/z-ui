@@ -75,7 +75,9 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
     const color = opts.color orelse style.color;
     const sh = try shaping(f, opts.weight orelse style.weight);
     const lines = try splitLines(f, sh, text, size, if (opts.wrap) rect.w else std.math.inf(f32));
-    const m = measure.lineMetricsFor(sh.metrics, text, size);
+    // A style's line height for wrapped text (#959); one line keeps the
+    // font's, as a button's or a menu's label sits in its control.
+    const m = measure.withLineHeight(measure.lineMetricsFor(sh.metrics, text, size), size, if (opts.wrap) style.line_height else null);
     const line_h = @ceil(m.height);
     const total = line_h * @as(f32, @floatFromInt(lines.len));
     const clip = total > rect.h;
@@ -126,7 +128,7 @@ pub fn draw(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{Out
 pub fn content(f: *Ui.Frame, text: []const u8, opts: Options) error{OutOfMemory}!layout.Content {
     const c = try f.arena.create(Measured);
     const style = f.theme.textStyle(opts.role);
-    c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
+    c.* = .{ .f = f, .text = text, .size = (opts.size orelse style.size) * f.scale, .wrap = opts.wrap, .line_height = if (opts.wrap) style.line_height else null, .sh = .{ .faces = f.faces, .bold = false, .metrics = f.faces } };
     if (f.faces.len == 0) return .{ .ctx = c, .max_width = 0, .min_width = 0, .height = Measured.height };
     c.sh = try shaping(f, opts.weight orelse style.weight);
     const lines = try splitLines(f, c.sh, text, c.size, std.math.inf(f32));
@@ -144,12 +146,14 @@ const Measured = struct {
     text: []const u8,
     size: f32,
     wrap: bool,
+    /// The style's line height, wrapping (`measure.withLineHeight`).
+    line_height: ?f32,
     sh: Shaping,
 
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const c: *const Measured = @ptrCast(@alignCast(ctx));
         if (c.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.lineMetricsFor(c.sh.metrics, c.text, c.size).height);
+        const line_h = @ceil(measure.withLineHeight(measure.lineMetricsFor(c.sh.metrics, c.text, c.size), c.size, c.line_height).height);
         // ponytail: out of memory measures as one line; layout callbacks
         // can't fail. Frames are arena-backed, so it means the arena is.
         const lines = splitLines(c.f, c.sh, c.text, c.size, if (c.wrap) width else std.math.inf(f32)) catch return line_h;
@@ -450,6 +454,37 @@ test "a wrapping label breaks between words, line under line; newlines always br
     var g = try t.frame(200, 200, 1);
     try label(&g, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "a\nb", .{});
     try testing.expectEqual(2, baselines(&g, &buf).len);
+}
+
+test "#959: a wrapping label's lines a line height apart (the style's multiplier of its size, whole pixels), glyphs centred in each; its content follows; one line keeps the font's" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var buf: [8]f32 = undefined;
+    const font = measure.lineMetricsFor(&t.faces, "one", 14);
+    for ([_]f32{ 1, 1.5, 2 }) |mult| {
+        t.ui.theme.line_height = mult;
+        const line_h = @ceil(mult * 14);
+        var f = try t.frame(200, 200, 1);
+        // Tall enough for the block to sit at the top: its first baseline
+        // half the leading down.
+        try label(&f, .{ .x = 0, .y = 0, .w = 50, .h = 3 * line_h }, "one two three", .{ .wrap = true });
+        const ys = baselines(&f, &buf);
+        try testing.expectEqual(3, ys.len);
+        try testing.expectEqual(line_h, ys[1] - ys[0]);
+        try testing.expectEqual(line_h, ys[2] - ys[1]);
+        try testing.expectEqual(@round((line_h - font.ascent - font.descent) / 2 + font.ascent), ys[0]);
+        for (ys) |y| try testing.expectEqual(@round(y), y);
+        const c = try content(&f, "one two three", .{ .wrap = true });
+        try testing.expectEqual(3 * line_h, c.height(c.ctx, 50));
+        // Not wrapping: the font's line, as buttons and menus draw theirs.
+        const n = try content(&f, "a\nb", .{});
+        try testing.expectEqual(2 * @ceil(font.height), n.height(n.ctx, 100));
+        var g = try t.frame(200, 200, 1);
+        try label(&g, .{ .x = 0, .y = 0, .w = 200, .h = 200 }, "a\nb", .{});
+        const two = baselines(&g, &buf);
+        try testing.expectEqual(@ceil(font.height), two[1] - two[0]);
+    }
 }
 
 test "a label's content: its widths for layout, and its height at a width" {

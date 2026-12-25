@@ -427,7 +427,7 @@ fn lay(f: *Ui.Frame, rect: Rect, text: []const u8, clean: []const Clean, size: f
     const black: Color = .hex(0);
     const whole = try f.textRunStyled(f.faces, text, size, null, try ranges(f.arena, clean, 0, text.len, black, black, 0, 0));
     const wrapped = try f.wrapped(whole, rect.w);
-    const m = measure.lineMetricsFor(f.faces, text, size);
+    const m = measure.withLineHeight(measure.lineMetricsFor(f.faces, text, size), size, f.theme.line_height);
     const line_h = @max(1, @ceil(m.height));
     var lines: std.ArrayList(Line) = .empty;
     var parts: std.ArrayList(Part) = .empty;
@@ -543,7 +543,7 @@ const Measured = struct {
     fn height(ctx: *const anyopaque, width: f32) f32 {
         const m: *const Measured = @ptrCast(@alignCast(ctx));
         if (m.f.faces.len == 0) return 0;
-        const line_h = @ceil(measure.lineMetricsFor(m.f.faces, m.text, m.size).height);
+        const line_h = @ceil(measure.withLineHeight(measure.lineMetricsFor(m.f.faces, m.text, m.size), m.size, m.f.theme.line_height).height);
         // ponytail: out of memory measures as one line, as `label`'s:
         // layout callbacks can't fail, and the frame's arena is out.
         const lines = lay(m.f, .{ .x = 0, .y = 0, .w = width, .h = 0 }, m.text, m.spans, m.size) catch return line_h;
@@ -607,7 +607,7 @@ const Rich = struct {
     }
 
     fn lineH(r: *const Rich) f32 {
-        return @ceil(measure.lineMetricsFor(&r.t.faces, r.text, 14).height);
+        return @ceil(measure.withLineHeight(measure.lineMetricsFor(&r.t.faces, r.text, 14), 14, r.t.ui.theme.line_height).height);
     }
 
     /// The middle of line `k` (from 0), in y.
@@ -783,6 +783,44 @@ test "a link split over two lines: both parts take clicks and both are outlined 
     r.click(r.xIn("See the user", 1), r.lineY(0), 5000, .{});
     try r.frame();
     try testing.expectEqual(0, r.activated().len);
+}
+
+test "#959: at a style's line height, lines a line height apart on whole pixels, clicks hit the line under them, a focused link outlined in its line box; content follows" {
+    for ([_]f32{ 1, 1.5, 2 }) |mult| {
+        var r: Rich = undefined;
+        try r.init(.{});
+        defer r.deinit();
+        r.t.ui.theme.line_height = mult;
+        try r.frame();
+        const line_h = @ceil(mult * 14);
+        try testing.expectEqual(line_h, r.lineH());
+        var ys: [8]f32 = undefined;
+        var n: usize = 0;
+        for (r.f.list.commands.items) |c| if (c == .glyph and (n == 0 or ys[n - 1] != c.glyph.y)) {
+            ys[n] = c.glyph.y;
+            n += 1;
+        };
+        try testing.expectEqual(3, n);
+        const m = measure.lineMetricsFor(&r.t.faces, r.text, 14);
+        try testing.expectEqual(r.rect.y + @round((line_h - m.ascent - m.descent) / 2 + m.ascent), ys[0]);
+        for (1..n) |k| try testing.expectEqual(line_h, ys[k] - ys[k - 1]);
+        // "manual", the link's second part, on the second line.
+        r.click(r.rect.x + 2, r.lineY(1), 1000, .{});
+        try r.frame();
+        try testing.expectEqualSlices(usize, &.{1}, r.activated());
+        t_ui.key(&r.t.ui, .escape); // the keyboard in use: rings show
+        try r.frame();
+        var rings: usize = 0;
+        const w = 2; // the ring's width at scale 1, outside the line box
+        for (r.f.list.commands.items) |c| if (c == .border and std.meta.eql(c.border.color, r.f.theme.colors.accent)) {
+            try testing.expectEqual(r.rect.y + @as(f32, @floatFromInt(rings)) * line_h - w, c.border.bounds.y);
+            try testing.expectEqual(line_h + 2 * w, c.border.bounds.h);
+            rings += 1;
+        };
+        try testing.expectEqual(2, rings);
+        const c = try content(&r.f, r.text, r.spans, .{});
+        try testing.expectEqual(3 * line_h, c.height(c.ctx, r.rect.w));
+    }
 }
 
 test "the pointer over a link is a hand; over selectable text an I-beam; elsewhere the default" {

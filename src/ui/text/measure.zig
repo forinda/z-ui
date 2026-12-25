@@ -99,6 +99,31 @@ pub fn lineMetricsFor(faces: []const Face, text: []const u8, size: f32) LineMetr
     return m;
 }
 
+/// The most a line height multiplier is taken as (`withLineHeight`):
+/// past it, lines a hundred sizes apart say nothing more.
+pub const max_line_height: f32 = 100;
+
+/// `mult` as `withLineHeight` takes it: null for NaN, infinite or not
+/// above 0, held to `max_line_height`.
+pub fn lineHeight(mult: ?f32) ?f32 {
+    const k = mult orelse return null;
+    if (!std.math.isFinite(k) or !(k > 0)) return null;
+    return @min(k, max_line_height);
+}
+
+/// `m` with its line `height` set to `mult` times `size` (pixels),
+/// rounded up to a whole pixel (CSS's unitless `line-height`): the
+/// ascent and descent kept, so a line's glyphs sit centred in it with
+/// half the extra (or missing) space above and half below (CSS's
+/// half-leading). A value under the glyphs' height is taken, as CSS's:
+/// lines overlap. Null, NaN, infinite or not above 0: `m` as it is.
+pub fn withLineHeight(m: LineMetrics, size: f32, mult: ?f32) LineMetrics {
+    const k = lineHeight(mult) orelse return m;
+    var out = m;
+    out.height = @max(1, @ceil(k * size));
+    return out;
+}
+
 /// Line metrics with no face to ask (a `Ui` without `faces`): a line
 /// 1.25 times the size, as `common.controlHeight` takes it, a fifth of it
 /// below the baseline.
@@ -319,6 +344,22 @@ test "#648: with no faces, text measures 0 wide, draws nothing and has line metr
     defer list.deinit(testing.allocator);
     try testing.expectEqual(3, try draw(&list, testing.allocator, &.{}, "File", 3, 20, 14, .{ .r = 0, .g = 0, .b = 0 }));
     try testing.expectEqual(0, list.commands.items.len);
+}
+
+test "#959: a line height multiplier sets a line's height to whole pixels, glyphs kept; NaN, infinite or 0 and under leave it" {
+    const m: LineMetrics = .{ .ascent = 13.5, .descent = 3.4, .height = 20.4 };
+    const at15 = withLineHeight(m, 14, 1.5);
+    try testing.expectEqual(21, at15.height);
+    try testing.expectEqual(m.ascent, at15.ascent);
+    try testing.expectEqual(m.descent, at15.descent);
+    try testing.expectEqual(28, withLineHeight(m, 14, 2).height);
+    try testing.expectEqual(14, withLineHeight(m, 14, 1).height); // under the glyphs' 16.9: lines overlap
+    try testing.expectEqual(15, withLineHeight(m, 14.2, 1).height); // rounded up
+    try testing.expectEqual(1400, withLineHeight(m, 14, 1e9).height); // held to max_line_height
+    for ([_]?f32{ null, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 0, -1 }) |bad| {
+        try testing.expectEqual(m, withLineHeight(m, 14, bad));
+    }
+    try testing.expectEqual(1, withLineHeight(m, 14, 1e-9).height); // never under a pixel
 }
 
 test "line metrics scale with size" {
