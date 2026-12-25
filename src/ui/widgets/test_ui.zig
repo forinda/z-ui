@@ -119,6 +119,21 @@ pub fn firstIn(cmds: []const DrawList.Command, comptime tag: std.meta.Tag(DrawLi
     return null;
 }
 
+/// Whether `f` draws a focus ring (`common.focusRing`: an accent edge 2
+/// logical px wide), within `in` when given.
+pub fn ringed(f: *const Ui.Frame, in: ?DrawList.Rect) bool {
+    const w = @round(2 * f.scale);
+    for (f.list.commands.items) |c| if (c == .border) {
+        const b = c.border;
+        if (b.width != w or !std.meta.eql(b.color, f.theme.colors.accent)) continue;
+        const r = in orelse return true;
+        const cx = b.bounds.x + b.bounds.w / 2;
+        const cy = b.bounds.y + b.bounds.h / 2;
+        if (cx >= r.x and cx <= r.x + r.w and cy >= r.y and cy <= r.y + r.h) return true;
+    };
+    return false;
+}
+
 const Event = @import("../platform/event.zig").Event;
 const Key = @import("../platform/key.zig").Key;
 

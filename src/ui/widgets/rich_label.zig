@@ -770,6 +770,10 @@ test "a link split over two lines: both parts take clicks and both are outlined 
     try r.frame();
     try testing.expectEqualSlices(usize, &.{1}, r.activated());
     try testing.expect(r.node(.link, 0).?.state.focused);
+    try testing.expect(!t_ui.ringed(&r.f, null)); // clicked: no ring (#960)
+    t_ui.key(&r.t.ui, .escape); // the keyboard in use: rings show
+    try r.frame();
+    try testing.expect(r.node(.link, 0).?.state.focused);
     var rings: usize = 0;
     for (r.f.list.commands.items) |c| if (c == .border and std.meta.eql(c.border.color, r.f.theme.colors.accent)) {
         rings += 1;

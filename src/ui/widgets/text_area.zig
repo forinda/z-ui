@@ -1585,7 +1585,7 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     const edge = @max(1, @round(f.scale));
     try f.draw(.{ .rect = .{ .bounds = rect, .color = if (ed.opts.disabled) c.surface else c.background, .radius = .all(radius) } });
     try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-    if (i.focused) try common.focusRing(f, rect, radius);
+    if (i.focused) try common.focusEdge(f, rect, radius);
     if (f.faces.len == 0) return;
 
     // The preedit goes in at the caret, for show.

@@ -102,8 +102,16 @@ pub fn toggled(f: *const Ui.Frame, id: Id, i: Interaction) bool {
 }
 
 /// Draws the focus ring: the accent, 2 logical pixels wide, just outside
-/// `rect`, its corners following `radius` (pixels).
+/// `rect`, its corners following `radius` (pixels); only once the
+/// keyboard is in use (`Frame.focusVisible`, #960).
 pub fn focusRing(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void {
+    if (!f.focusVisible()) return;
+    try focusEdge(f, rect, radius);
+}
+
+/// The focus ring drawn whatever brought the focus: a text control's
+/// focused edge, kept after a click as GTK's entries keep theirs (#960).
+pub fn focusEdge(f: *Ui.Frame, rect: Rect, radius: f32) error{OutOfMemory}!void {
     const w = @round(2 * f.scale);
     const r: Rect = .{ .x = rect.x - w, .y = rect.y - w, .w = rect.w + 2 * w, .h = rect.h + 2 * w };
     try f.draw(.{ .border = .{ .bounds = r, .color = f.theme.colors.accent, .width = w, .radius = .all(radius + w) } });
@@ -395,4 +403,201 @@ test "#841: the theme's control height sets every control's height; a style sets
     try std.testing.expectEqual(from_text, controlHeight(&f));
     f.pop();
     try f.end();
+}
+
+/// #960's scene: a control of each family, a text field and a button
+/// after them.
+const FocusScene = struct {
+    t: @import("test_ui.zig").TestUi = undefined,
+    f: Ui.Frame = undefined,
+    tab: usize = 0,
+    seg: usize = 0,
+    checked: bool = false,
+    row: usize = 0,
+    day: ?@import("../time/time.zig").PlainDate = .{ .year = 2026, .month = 12, .day = 9 },
+    text: std.ArrayList(u8) = .empty,
+    /// Given the focus by the app (`Frame.focus`) at the frame's end.
+    focus_to: ?Id = null,
+
+    fn init(s: *FocusScene) !void {
+        s.* = .{};
+        try s.t.init();
+        s.t.ui.reduced_motion = true;
+    }
+
+    fn deinit(s: *FocusScene) void {
+        s.text.deinit(std.testing.allocator);
+        s.t.deinit();
+    }
+
+    fn frame(s: *FocusScene) !void {
+        const w = @import("widgets.zig");
+        s.f = try s.t.frame(800, 600, 1);
+        const f = &s.f;
+        _ = try w.button(f, @src(), .{ .x = 10, .y = 10, .w = 80, .h = 24 }, "One", .{});
+        _ = try w.button(f, @src(), .{ .x = 10, .y = 40, .w = 80, .h = 24 }, "Two", .{});
+        _ = try w.tabs(f, @src(), .{ .x = 10, .y = 80, .w = 200, .h = 30 }, &.{ "Tab A", "Tab B" }, &s.tab, .{});
+        _ = try w.segmented(f, @src(), .{ .x = 10, .y = 120, .w = 200, .h = 30 }, &.{ "Seg A", "Seg B" }, &s.seg, .{});
+        _ = try w.checkbox(f, @src(), .{ .x = 10, .y = 160, .w = 200, .h = 24 }, "Wrap", &s.checked, .{});
+        var l = try w.beginList(f, @src(), .{ .x = 10, .y = 200, .w = 200, .h = 100 }, 3, &s.row, .{});
+        while (try l.next()) |r| try f.describe(.{ .role = .label, .label = "Row", .bounds = r.rect });
+        _ = try l.end();
+        _ = try w.calendar(f, @src(), .{ .x = 300, .y = 10, .w = 300, .h = 300 }, &s.day, .{ .today = .{ .year = 2026, .month = 12, .day = 9 } });
+        _ = try w.textInput(f, @src(), .{ .x = 10, .y = 320, .w = 200, .h = 30 }, std.testing.allocator, &s.text, .{ .label = "Name" });
+        if (s.focus_to) |id| f.focus(id);
+        s.focus_to = null;
+        try f.end();
+    }
+
+    fn bounds(s: *const FocusScene, role: @import("../core/semantics.zig").Role, label: []const u8) Rect {
+        for (s.f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) return n.bounds;
+        std.debug.panic("no {t} {s}", .{ role, label });
+    }
+
+    fn clickOn(s: *FocusScene, r: Rect) void {
+        @import("test_ui.zig").click(&s.t.ui, r.x + r.w / 2, r.y + r.h / 2);
+    }
+
+    /// Whether the focused node is `label`.
+    fn focusedIs(s: *const FocusScene, label: []const u8) bool {
+        for (s.f.semantics.nodes.items) |n| if (n.state.focused) return std.mem.eql(u8, n.label, label);
+        return false;
+    }
+};
+
+test "#960: a click focuses a button without its ring; Tab shows it on the next; a click hides it again" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.clickOn(s.bounds(.button, "One"));
+    try s.frame();
+    try std.testing.expect(s.focusedIs("One"));
+    try std.testing.expect(!t_ui.ringed(&s.f, null));
+    t_ui.key(&s.t.ui, .tab);
+    try s.frame();
+    try std.testing.expect(s.focusedIs("Two"));
+    try std.testing.expect(t_ui.ringed(&s.f, s.bounds(.button, "Two")));
+    s.clickOn(s.bounds(.button, "One"));
+    try s.frame();
+    try std.testing.expect(s.focusedIs("One"));
+    try std.testing.expect(!t_ui.ringed(&s.f, null));
+}
+
+test "#960: tabs, segments, checkboxes, list rows and calendar days: no ring after a click, a ring after a key, none after a click again" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const Case = struct { role: @import("../core/semantics.zig").Role, label: []const u8 };
+    const cases = [_]Case{
+        .{ .role = .tab, .label = "Tab A" },
+        .{ .role = .radio, .label = "Seg A" },
+        .{ .role = .checkbox, .label = "Wrap" },
+        .{ .role = .label, .label = "Row" }, // in the first row
+        .{ .role = .gridcell, .label = "Wednesday 9 December 2026" },
+    };
+    for (cases) |c| {
+        const r = s.bounds(c.role, c.label);
+        s.clickOn(r);
+        try s.frame();
+        std.testing.expect(!t_ui.ringed(&s.f, null)) catch |e| {
+            std.debug.print("{s}: ringed after a click\n", .{c.label});
+            return e;
+        };
+        // A key that moves nothing (Escape): the keyboard is in use.
+        t_ui.key(&s.t.ui, .escape);
+        try s.frame();
+        std.testing.expect(t_ui.ringed(&s.f, r)) catch |e| {
+            std.debug.print("{s}: no ring after a key\n", .{c.label});
+            return e;
+        };
+        s.clickOn(r);
+        try s.frame();
+        try std.testing.expect(!t_ui.ringed(&s.f, null));
+    }
+}
+
+test "#960: a modifier pressed alone keeps the ring hidden; the app moving the focus keeps the flag as it is" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const one = s.bounds(.button, "One");
+    s.clickOn(one);
+    try s.frame();
+    for ([_]Key{ .shift_left, .control_right, .alt_left, .super_left }) |k| {
+        t_ui.key(&s.t.ui, k);
+        try s.frame();
+        try std.testing.expect(!t_ui.ringed(&s.f, null));
+    }
+    // The app gives the focus to Two (after a click): still hidden.
+    s.focus_to = s.f.semantics.nodes.items[1].id;
+    try s.frame();
+    try s.frame();
+    try std.testing.expect(s.focusedIs("Two"));
+    try std.testing.expect(!t_ui.ringed(&s.f, null));
+    // After a key, an app's move shows it.
+    t_ui.key(&s.t.ui, .escape);
+    s.focus_to = s.f.semantics.nodes.items[0].id;
+    try s.frame();
+    try s.frame();
+    try std.testing.expect(s.focusedIs("One"));
+    try std.testing.expect(t_ui.ringed(&s.f, one));
+}
+
+test "#960: two events in one frame: a click then Tab shows the ring, Tab then a click hides it" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const one = s.bounds(.button, "One");
+    s.clickOn(one);
+    t_ui.key(&s.t.ui, .tab);
+    try s.frame();
+    try std.testing.expect(s.focusedIs("Two"));
+    try std.testing.expect(t_ui.ringed(&s.f, s.bounds(.button, "Two")));
+    t_ui.key(&s.t.ui, .tab);
+    s.clickOn(one);
+    try s.frame();
+    try std.testing.expect(s.focusedIs("One"));
+    try std.testing.expect(!t_ui.ringed(&s.f, null));
+    // A right press (a context menu's) hides it too, the focus kept.
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try std.testing.expect(t_ui.ringed(&s.f, one));
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .right, .pressed = true, .x = 700, .y = 500 } });
+    s.t.ui.addEvent(.{ .pointer_button = .{ .button = .right, .pressed = false, .x = 700, .y = 500 } });
+    try s.frame();
+    try std.testing.expect(s.focusedIs("One"));
+    try std.testing.expect(!t_ui.ringed(&s.f, null));
+}
+
+test "#960: a text field keeps its focused edge after a click" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    const r = s.bounds(.text_input, "Name");
+    s.clickOn(r);
+    try s.frame();
+    try std.testing.expect(s.focusedIs("Name"));
+    try std.testing.expect(t_ui.ringed(&s.f, r));
+}
+
+test "#960: Ui.focus_visible always: the ring shows after a click too" {
+    const t_ui = @import("test_ui.zig");
+    var s: FocusScene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.t.ui.focus_visible = .always;
+    try s.frame();
+    s.clickOn(s.bounds(.button, "One"));
+    try s.frame();
+    try std.testing.expect(t_ui.ringed(&s.f, s.bounds(.button, "One")));
 }

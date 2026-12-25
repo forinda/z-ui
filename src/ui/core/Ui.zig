@@ -357,6 +357,9 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// When focused controls show their focus ring (`Frame.focusVisible`):
+/// `auto` only once the keyboard is in use, `always` after a click too.
+focus_visible: enum { auto, always } = .auto,
 /// Which way frames flow (`Frame.direction`): the app's choice, else
 /// null, the user's language's (`locale`).
 direction: ?locales.Direction = null,
@@ -1048,6 +1051,8 @@ pub const Frame = struct {
     /// The app's choice about motion (`Ui.reduced_motion`): null follows
     /// `system`. Read it through `reduceMotion`.
     reduced_motion: ?bool = null,
+    /// `Ui.focus_visible` is `always`. Read it through `focusVisible`.
+    focus_visible_always: bool = false,
     /// Which way this frame flows: right to left for Arabic, Hebrew,
     /// Persian, Urdu... (`Ui.direction`, else `Ui.locale`'s). Give it to
     /// a `layout.Layout` (`.direction`) to mirror rows; labels put
@@ -2824,6 +2829,15 @@ pub const Frame = struct {
     /// (`System.reduceMotion`: reduced motion, or animations off).
     pub fn reduceMotion(f: *const Frame) bool {
         return f.reduced_motion orelse f.system.reduceMotion();
+    }
+
+    /// Whether a focused control draws its focus ring this frame: once
+    /// the keyboard is in use in this window, not after a click
+    /// (`Input.focus_visible`), unless `Ui.focus_visible` is `always`.
+    pub fn focusVisible(f: *const Frame) bool {
+        if (f.focus_visible_always) return true;
+        const in = f.input orelse return false;
+        return in.focus_visible;
     }
 
     /// The desktop's clock (`System.clock_24h`), for times a widget
@@ -5080,6 +5094,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .contrast_warned = &ui.contrast_warned,
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
+        .focus_visible_always = ui.focus_visible == .always,
         .direction = ui.direction orelse if (ui.locale) |l| l.direction() else .ltr,
         .store = &ui.store,
         .input = &ui.input,

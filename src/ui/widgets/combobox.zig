@@ -294,7 +294,7 @@ fn build(f: *Ui.Frame, id: Id, rect: Rect, gpa: std.mem.Allocator, text: *std.Ar
     if (typed.changed) b.changed = true;
     // Typed after the last key.
     try b.typed();
-    if (picked != null and f.input.?.focused == typed.id) try common.focusRing(f, rect, radius);
+    if (picked != null and f.input.?.focused == typed.id) try common.focusEdge(f, rect, radius);
     for (f.events, 0..) |e, n| if (e == .pointer_button and e.pointer_button.pressed and e.pointer_button.button == .left and n < f.targets.len and f.targets[n] == typed.id) {
         b.field_pressed = true;
     };

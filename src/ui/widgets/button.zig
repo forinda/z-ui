@@ -435,7 +435,7 @@ test "#699: a flat button: no fill or edge until hovered; pressed by a click and
     try testing.expect(try ok(&f, .{ .variant = .flat }));
     try testing.expectEqual(c.control, t_ui.first(&f, .rect).?.color); // under the pointer
     try testing.expectEqual(c.text, t_ui.first(&f, .glyph).?.color);
-    try testing.expect(t_ui.first(&f, .border) != null); // the focus ring, from the click
+    try testing.expectEqual(null, t_ui.first(&f, .border)); // no focus ring after a click (#960)
     try testing.expectEqual(.button, f.semantics.nodes.items[0].role);
 }
 

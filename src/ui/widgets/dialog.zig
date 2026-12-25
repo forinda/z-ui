@@ -391,3 +391,35 @@ test "a dialog closed by Escape leaves the semantic tree in that frame" {
     try testing.expectEqual(null, node(&f, "Outer"));
     try testing.expectEqual(null, node(&f, "Outer button"));
 }
+
+test "#960: a dialog opened after a click shows its first control unringed; opened by a shortcut, ringed" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: App = .{};
+    var f = try frame(&t, &app);
+    t_ui.click(&t.ui, 200, 150);
+    f = try frame(&t, &app);
+    app.open = true;
+    f = try frame(&t, &app);
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "OK").?.state.focused);
+    try testing.expect(!t_ui.ringed(&f, null));
+    t_ui.key(&t.ui, .escape);
+    f = try frame(&t, &app);
+    try testing.expect(!app.open);
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "Beneath").?.state.focused);
+    try testing.expect(t_ui.ringed(&f, null)); // Escape was a key
+    // A click again, then Ctrl+O opening it: the keyboard is in use.
+    t_ui.click(&t.ui, 200, 150);
+    f = try frame(&t, &app);
+    t_ui.keyWith(&t.ui, .o, .{ .ctrl = true });
+    f = try frame(&t, &app);
+    app.open = true;
+    f = try frame(&t, &app);
+    f = try frame(&t, &app);
+    try testing.expect(node(&f, "OK").?.state.focused);
+    try testing.expect(t_ui.ringed(&f, node(&f, "OK").?.bounds));
+}

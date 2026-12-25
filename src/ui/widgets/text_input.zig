@@ -413,7 +413,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     if (opts.frame) {
         try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
         try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-        if (i.focused) try common.focusRing(f, rect, radius);
+        if (i.focused) try common.focusEdge(f, rect, radius);
     }
     if (f.faces.len == 0) return;
 
