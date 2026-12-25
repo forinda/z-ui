@@ -32,6 +32,7 @@ const Id = @import("id.zig").Id;
 const Rect = @import("../render/DrawList.zig").Rect;
 const Event = @import("../platform/event.zig").Event;
 const Mods = @import("../platform/key.zig").Mods;
+const Key = @import("../platform/key.zig").Key;
 
 /// What a region responds to.
 pub const Sense = struct {
@@ -116,6 +117,11 @@ pub const Input = struct {
     /// The focus came with the keyboard (Tab, Shift+Tab), not a press
     /// or the app: a focused widget's tooltip shows (WAI-ARIA tooltip).
     focus_by_key: bool = false,
+    /// The focus ring shows (`Frame.focusVisible`, CSS's
+    /// `:focus-visible`, GTK's `GtkWindow:focus-visible`): on at any key
+    /// press but a modifier's alone, off at a pointer press (mouse, a
+    /// touch's tap, a pen's tip); the app moving the focus keeps it.
+    focus_visible: bool = false,
     /// This frame's presses that set the focus (to the widget it was on
     /// too), by event index, in order: `focusPressAfter`.
     focus_presses: [max_focus_presses]u32 = undefined,
@@ -179,6 +185,15 @@ pub const Input = struct {
             target.* = .none;
             const at = in.inRegions(pointer, pointer_scale);
             switch (e) {
+                .pointer_button => |b| if (b.pressed) {
+                    in.focus_visible = false;
+                },
+                .key => |k| if (k.pressed and !isModifier(k.sym)) {
+                    in.focus_visible = true;
+                },
+                else => {},
+            }
+            switch (e) {
                 .pointer_button => |b| if (b.button == .right) {
                     if (b.pressed) target.* = in.topmost(at, .context);
                 } else if (b.button == .middle) {
@@ -237,6 +252,15 @@ pub const Input = struct {
         }
         in.hovered = in.topmost(in.inRegions(pointer, pointer_scale), null);
         if (in.active != .none and in.hovered != in.active) in.hovered = .none;
+    }
+
+    /// A modifier (or lock) key alone: it doesn't show the focus ring,
+    /// as GTK's `gdk_key_event_is_modifier`.
+    fn isModifier(k: Key) bool {
+        return switch (k) {
+            .shift_left, .shift_right, .control_left, .control_right, .alt_left, .alt_right, .super_left, .super_right, .alt_gr, .caps_lock, .num_lock, .scroll_lock => true,
+            else => false,
+        };
     }
 
     /// Notes that the press at event `n` set the focus.

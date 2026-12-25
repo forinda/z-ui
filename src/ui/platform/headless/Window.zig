@@ -156,6 +156,12 @@ foreign_activatable: bool = true,
 foreign_watched: u32 = 0,
 foreign_changes: u32 = 0,
 foreign_activated: ?WindowFrame.ForeignWindow.Id = null,
+/// The outputs a compositor would list (#924): null where the system
+/// can't say (X11); set by `setOutputs`. The first window's. Times
+/// `watchOutputs` was called and the list changed.
+outputs: ?[]const WindowFrame.Output = null,
+outputs_watched: u32 = 0,
+output_changes: u32 = 0,
 /// Whether it makes layer surfaces (#807), as wlroots and KWin do; the
 /// first window's.
 layer_shell: bool = true,
@@ -255,6 +261,16 @@ pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
 pub fn open(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!Window {
     var w: Window = .{ .gpa = gpa };
     try w.resize(width, height, scale);
+    return w;
+}
+
+/// A first window with no window of its own (#925), as a Wayland
+/// window's `connect`: retired from the start, for layer and lock
+/// surfaces alone; `width` × `height` pixels at `scale` the size a layer
+/// side of 0 and lock surfaces take.
+pub fn connect(gpa: std.mem.Allocator, width: i32, height: i32, scale: f32) Error!Window {
+    var w = try open(gpa, width, height, scale);
+    w.retire();
     return w;
 }
 
@@ -645,6 +661,38 @@ pub fn foreignWindows(w: *const Window, arena: std.mem.Allocator) error{OutOfMem
 
 pub fn foreignChanges(w: *const Window) u32 {
     return w.root().foreign_changes;
+}
+
+/// Sets the outputs a compositor lists (borrowed), or none (null): a
+/// change a frame shows, as an output added or removed.
+pub fn setOutputs(w: *Window, list: ?[]const WindowFrame.Output) void {
+    const first = w.root();
+    first.outputs = list;
+    first.output_changes +%= 1;
+}
+
+/// As a Wayland window's: whether outputs are listed at all.
+pub fn canListOutputs(w: *const Window) bool {
+    return w.root().outputs != null;
+}
+
+/// Counts the watch (`outputs_watched`), as a Wayland window binds the
+/// outputs; they then come (a change).
+pub fn watchOutputs(w: *Window) Error!void {
+    const first = w.root();
+    first.outputs_watched += 1;
+    if (first.outputs != null) first.output_changes +%= 1;
+}
+
+/// The outputs listed, copied into `arena`; none when unwatched.
+pub fn outputList(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const WindowFrame.Output {
+    const first = w.root();
+    if (first.outputs_watched == 0) return &.{};
+    return arena.dupe(WindowFrame.Output, first.outputs orelse &.{});
+}
+
+pub fn outputChanges(w: *const Window) u32 {
+    return w.root().output_changes;
 }
 
 /// Records the window asked to be focused (`foreign_activated`): false

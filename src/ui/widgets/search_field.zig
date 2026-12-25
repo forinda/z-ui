@@ -122,7 +122,7 @@ pub fn searchField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect:
         .search = true,
         .on_key = if (opts.disabled) null else .{ .ctx = &esc, .call = Escape.onKey },
     });
-    if (f.input) |inp| if (inp.focused == id) try common.focusRing(f, rect, radius);
+    if (f.input) |inp| if (inp.focused == id) try common.focusEdge(f, rect, radius);
 
     // Told after the delay, or at once on Enter or emptied.
     var res: Result = .{ .id = r.id, .submitted = r.submitted };

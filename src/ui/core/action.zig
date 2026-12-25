@@ -134,6 +134,9 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     f.fired.clearRetainingCapacity();
     f.dispatched = true;
+    // The debug server hears each (#943) and keeps the list (#946).
+    if (f.debug) |d| d.seeActions(@backingInt(f.window_id), f.serial, actions);
+    if (f.debug) |d| for (out.items) |h| d.note(.{ .action = .{ .window = @backingInt(f.window_id), .name = actions[h.action].name } });
     return out.items;
 }
 
@@ -180,6 +183,7 @@ pub fn keyName(k: Key) []const u8 {
     return switch (k) {
         .unknown => "?",
         .escape => "Esc",
+        .alt_gr => "AltGr",
         .enter => "Enter",
         .tab => "Tab",
         .backspace => "Backspace",

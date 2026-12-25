@@ -4,7 +4,7 @@
 //! specification) that exposes a zui app's debug server (`Server.zig`) as
 //! tools for agents. It speaks MCP's stdio transport: JSON-RPC 2.0, one
 //! message per line on stdin/stdout. The agent starts it (`zui-mcp
-//! <socket>`); each tool call is forwarded to the app's debug socket as the
+//! <socket>`, or with no argument for the one app running, #944); each tool call is forwarded to the app's debug socket as the
 //! method of the same name, its arguments as params.
 //!
 //! Handled: `initialize`, `ping`, `tools/list`, `tools/call`;
@@ -52,6 +52,14 @@ const tools = [_]Tool{
     .{ .name = "wait_idle", .description = "Waits until the app has handled all input and drawn its last frame.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
     .{ .name = "windows", .description = "The app's open windows: id (0 is the main one), title, width and height (pixels), and whether it has the keyboard focus. The other tools take a window id.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "logs", .description = "The app's recent log lines, oldest first (the last few thousand kept): seq, time (ms since 1970), level, scope (wayland, x11, core, net...), text. Filter by the least level, by scopes, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\",\"enum\":[\"error\",\"warning\",\"info\",\"debug\"],\"description\":\"the least severe level wanted; debug by default\"},\"scopes\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"only these scopes; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}}}" },
+    .{ .name = "events", .description = "What the app heard and did lately, oldest first: input as frames took it (pointer, scroll, key, touch, pen, gesture, resize, close, drag, paste; no clipboard data, no text typed), frames shown (build, render, present ns, damage), focus moving (role, label), windows opening and closing, actions fired, the builder's messages and portal answers (what and outcome). Each: seq, time (ms since 1970), kind, window, and its fields. Filter by kinds and window, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"pointer\",\"scroll\",\"key\",\"touch\",\"pen\",\"gesture\",\"resize\",\"close\",\"drag\",\"paste\",\"frame\",\"focus\",\"window\",\"action\",\"message\",\"portal\"]},\"description\":\"only these kinds; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}," ++ window ++ "}}" },
+    .{ .name = "about", .description = "Which app this is: its app id, pid, zui version, the main window's title and how many windows are open.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "actions", .description = "The app's named actions as the window's last frame had them: name, label, shortcut (as menus show it, \"Ctrl+S\"; null for none), enabled, checked (null for one that doesn't toggle).", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
+    .{ .name = "fire", .description = "Runs one of the app's actions by name in the window's next frame, as a menu item would. A disabled or unknown one is refused.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"the action's name, from actions\"}," ++ window ++ "},\"required\":[\"name\"]}" },
+    .{ .name = "values", .description = "The values the app shows its console: name, kind (bool, int, float, text), value, and whether it can be set.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
+    .{ .name = "get", .description = "One of the app's values by name: kind, value, whether it can be set (text past 4096 bytes is cut, cut: true).", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}" },
+    .{ .name = "set", .description = "Sets one of the app's values by name, before its next frame: a value of its kind (a bool, an integer, a number, text of at most 4096 bytes); the app may refuse it.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\",\"number\",\"string\"],\"description\":\"of the value's kind, as values says\"}},\"required\":[\"name\",\"value\"]}" },
 };
 
 /// What an MCP server says of itself, and the tools it has.
@@ -66,7 +74,7 @@ pub const Info = struct {
 /// zui-mcp's.
 const zui_info: Info = .{
     .name = "zui-mcp",
-    .instructions = "Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.",
+    .instructions = "Drives a running zui app (such as swala) through its debug server: look with screenshot and tree, act with click, type, key and scroll, then wait_idle before looking again; logs shows what the app logged. Positions are pixels. An app with several windows: windows lists them; pass a window id to the others.",
     .tools = &tools,
 };
 

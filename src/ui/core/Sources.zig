@@ -88,7 +88,9 @@ pub const SpawnOptions = struct {
     /// #931: the child's environment; null, the app's. Either way
     /// without `DESKTOP_STARTUP_ID`: a launcher's startup notification
     /// is the app's alone (the spec: a launchee unsets it), so a child
-    /// that opens a window never ends or takes it over. Null where the
+    /// that opens a window never ends or takes it over. The app's
+    /// without `ZUI_DEBUG` too (review of #944: a zui child would start
+    /// a debug server of its own); a given one keeps it. Null where the
     /// app's can't be read (no /proc, past 1 MiB): `SpawnFailed`.
     environ: ?*const std.process.Environ.Map = null,
 };
@@ -652,12 +654,12 @@ fn release(s: *Sources) void {
 }
 
 /// The app's environment `block` (NUL-ended `KEY=value` entries, as
-/// /proc/self/environ) as a map without `DESKTOP_STARTUP_ID`; null when
-/// it has none (the child takes the app's as it is).
-fn withoutStartupId(gpa: std.mem.Allocator, block: []const u8) error{OutOfMemory}!?std.process.Environ.Map {
+/// /proc/self/environ) as a map without the `dropped` keys; null when
+/// it has none of them (the child takes the app's as it is).
+fn withoutDropped(gpa: std.mem.Allocator, block: []const u8) error{OutOfMemory}!?std.process.Environ.Map {
     var it = std.mem.splitScalar(u8, block, 0);
     const has = while (it.next()) |e| {
-        if (std.mem.startsWith(u8, e, startup_key ++ "=")) break true;
+        if (droppedEntry(e)) break true;
     } else false;
     if (!has) return null;
     var m: std.process.Environ.Map = .init(gpa);
@@ -665,18 +667,30 @@ fn withoutStartupId(gpa: std.mem.Allocator, block: []const u8) error{OutOfMemory
     it.reset();
     while (it.next()) |e| {
         const eq = std.mem.indexOfScalar(u8, e, '=') orelse continue;
-        if (!std.process.Environ.Map.validateKeyForPut(e[0..eq]) or std.mem.eql(u8, e[0..eq], startup_key)) continue;
+        if (!std.process.Environ.Map.validateKeyForPut(e[0..eq]) or droppedEntry(e)) continue;
         try m.put(e[0..eq], e[eq + 1 ..]);
     }
     return m;
 }
 
+fn droppedEntry(e: []const u8) bool {
+    for (dropped) |k| {
+        if (e.len > k.len and std.mem.startsWith(u8, e, k) and e[k.len] == '=') return true;
+    }
+    return false;
+}
+
+/// What the app's own environment never hands a child: a launcher's
+/// startup id (#931), and `ZUI_DEBUG` (review of #944: a zui child would
+/// start a debug server of its own, and tools finding one app find two).
+const dropped = [_][]const u8{ startup_key, "ZUI_DEBUG" };
+
 /// What a launcher's startup notification travels in (#931).
 const startup_key = "DESKTOP_STARTUP_ID";
 
-/// The environment a child starts with (#931): `given` or the app's,
-/// without `startup_key`; null when that's `given` (or the app's) as it
-/// is. The app's is read from /proc/self/environ (what the process
+/// The environment a child starts with (#931): `given` without
+/// `startup_key`, or the app's without the `dropped` keys; null when
+/// that's `given` (or the app's) as it is. The app's is read from /proc/self/environ (what the process
 /// started with); past `max_environ_bytes` or unreadable `SpawnFailed`,
 /// so a startup id never goes on unchecked.
 // ponytail: /proc holds the environment the process started with; a
@@ -700,7 +714,7 @@ fn childEnviron(gpa: std.mem.Allocator, given: ?*const std.process.Environ.Map, 
         log.info("spawn: the app's environment is past {d} bytes; pass SpawnOptions.environ", .{max_environ_bytes});
         return error.SpawnFailed;
     }
-    return withoutStartupId(gpa, block);
+    return withoutDropped(gpa, block);
 }
 
 /// The most of the app's environment read for a child.
@@ -1048,12 +1062,12 @@ test "#931: a child's environment never holds DESKTOP_STARTUP_ID, the rest as gi
     try testing.expectEqual(.SUCCESS, linux.errno(n));
     try testing.expectEqualStrings("none,bar", out[0..n]);
     // The app's own block, as /proc gives it: left alone without one.
-    var m = (try withoutStartupId(testing.allocator, "A=1\x00DESKTOP_STARTUP_ID=x\x00noequals\x00B=2=3\x00")).?;
+    var m = (try withoutDropped(testing.allocator, "A=1\x00DESKTOP_STARTUP_ID=x\x00noequals\x00B=2=3\x00")).?;
     defer m.deinit();
     try testing.expectEqual(2, m.count());
     try testing.expectEqualStrings("1", m.get("A").?);
     try testing.expectEqualStrings("2=3", m.get("B").?);
-    try testing.expectEqual(null, try withoutStartupId(testing.allocator, "A=1\x00XDESKTOP_STARTUP_ID=x\x00DESKTOP_STARTUP_IDX=y\x00"));
+    try testing.expectEqual(null, try withoutDropped(testing.allocator, "A=1\x00XDESKTOP_STARTUP_ID=x\x00DESKTOP_STARTUP_IDX=y\x00"));
 }
 
 test "#931: the app's environment unread (no /proc, past its bound): no spawn, never one with DESKTOP_STARTUP_ID unchecked; a given one still goes" {
@@ -1072,6 +1086,27 @@ test "#931: the app's environment unread (no /proc, past its bound): no spawn, n
     defer env.deinit();
     try env.put("FOO", "bar");
     try testing.expectEqual(null, try childEnviron(testing.allocator, &env, "/nonexistent/zui/environ"));
+}
+
+test "review of #944: the app's ZUI_DEBUG never reaches a child (its own debug server); a given environment's does" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var m = (try withoutDropped(testing.allocator, "A=1\x00ZUI_DEBUG=1\x00B=2\x00")).?;
+    defer m.deinit();
+    try testing.expectEqual(2, m.count());
+    try testing.expect(!m.contains("ZUI_DEBUG"));
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "environ", .data = "ZUI_DEBUG=1\x00FOO=bar\x00" });
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/environ", .{tmp.sub_path}, 0);
+    var child = (try childEnviron(testing.allocator, null, path)).?;
+    defer child.deinit();
+    try testing.expect(!child.contains("ZUI_DEBUG"));
+    try testing.expectEqualStrings("bar", child.get("FOO").?);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("ZUI_DEBUG", "1");
+    try testing.expectEqual(null, try childEnviron(testing.allocator, &env, path)); // the app asked for it
 }
 
 test "#633: an exit code and a signal; a write to a child that's gone is BrokenPipe, no SIGPIPE" {

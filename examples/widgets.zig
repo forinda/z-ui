@@ -90,6 +90,15 @@ pub const App = struct {
     /// picture it opened, shown in a dialog of its own.
     open_dialog: ?u32 = null,
     image_open: bool = false,
+    /// File › Print… (Ctrl+P): the print dialog until it answers, then
+    /// the job until it's done (#812). File › Export as PDF…
+    /// (Ctrl+Shift+E): the save dialog until it answers (#813). Both
+    /// put the Code tab's text on pages (`codePages`).
+    print_dialog: ?u32 = null,
+    print_job: ?u32 = null,
+    export_dialog: ?u32 = null,
+    /// What printing and exporting say: unavailable, failed, saved.
+    toasts: zui.widgets.Toasts = .{},
     prefs: zui.widgets.Preferences = .{},
     /// Its Files page: the expander row and its switch row, and the
     /// Network sub-page's switch.
@@ -135,8 +144,21 @@ pub const App = struct {
                 if (is(name, "zoom_reset")) f.setZoom(1);
                 if (is(name, "preferences")) app.prefs_open = true;
                 // The file chosen becomes the asset "opened" (#883).
-                if (is(name, "open_image")) app.open_dialog = f.openMedia("opened", .{ .title = "Open Image" }) catch |e| blk: {
+                // Each of these three asks once at a time: their actions
+                // are disabled meanwhile, but two presses in one frame
+                // are both heard before the frame built after them.
+                if (is(name, "open_image") and app.open_dialog == null) app.open_dialog = f.openMedia("opened", .{ .title = "Open Image" }) catch |e| blk: {
                     std.log.info("no file dialog: {t}", .{e});
+                    break :blk null;
+                };
+                if (is(name, "print") and app.print_dialog == null and app.print_job == null) app.print_dialog = f.print(.{ .title = "Print Code" }) catch |e| blk: {
+                    std.log.info("no print dialog: {t}", .{e});
+                    _ = app.toasts.show("Printing isn't available", .{});
+                    break :blk null;
+                };
+                if (is(name, "export_pdf") and app.export_dialog == null) app.export_dialog = f.exportPdf(.{ .title = "Export as PDF", .current_name = "code.pdf" }) catch |e| blk: {
+                    std.log.info("no file dialog: {t}", .{e});
+                    _ = app.toasts.show("Exporting isn't available", .{});
                     break :blk null;
                 };
             },
@@ -156,6 +178,7 @@ pub const App = struct {
             app.open_dialog = null;
             app.image_open = c.result == .chosen;
         };
+        try printAndExport(app, f);
         // The theme is the frame's, for every widget built in it. The
         // switch changes it after it was used: zui builds a frame that
         // took input again before showing it, so it shows at once.
@@ -188,13 +211,15 @@ pub const App = struct {
             .{ .name = "zoom_out", .label = "Zoom Out", .shortcut = .ctrl(.kp_subtract) },
             .{ .name = "zoom_in", .label = "Zoom In", .shortcut = .{ .key = .equal, .mods = .{ .ctrl = true, .shift = true } } },
             .{ .name = "preferences", .label = "Preferences…", .shortcut = .ctrl(.comma) },
-            .{ .name = "open_image", .label = "Open Image…", .shortcut = .ctrl(.o) },
+            .{ .name = "open_image", .label = "Open Image…", .shortcut = .ctrl(.o), .enabled = app.open_dialog == null },
+            .{ .name = "print", .label = "Print…", .shortcut = .ctrl(.p), .enabled = app.print_dialog == null and app.print_job == null },
+            .{ .name = "export_pdf", .label = "Export as PDF…", .shortcut = .{ .key = .e, .mods = .{ .ctrl = true, .shift = true } }, .enabled = app.export_dialog == null },
             // The menus' own words for the toolbar's actions: not heard
-            // apart (`acts[..13]` is), fired by the same names.
+            // apart (`acts[..15]` is), fired by the same names.
             .{ .name = "light", .label = "Light theme", .checked = app.light },
             .{ .name = "wrap", .label = "Wrap text", .checked = app.wrap },
         }) catch return;
-        ui.actions(acts[0..13]);
+        ui.actions(acts[0..15]);
         const dark = f.theme.scheme == .dark;
         // In its own tone: a style on the panel holds for every widget
         // in it (Catppuccin's crust on dark; on light a paler surface).
@@ -206,8 +231,8 @@ pub const App = struct {
         const row_h: zui.layout.Size = .fixed(h);
         _ = ui.root().mount(.{
             ui.menuBar(&.{
-                .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
-                .{ .label = "View", .items = &.{ .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+                .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
+                .{ .label = "View", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[16] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
             }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
             // Sidebar and main area, with a divider to drag. The panes
             // may shrink past what they hold, so the status bar stays in
@@ -272,6 +297,7 @@ pub const App = struct {
             ui.dialog("Opened Image", .image_open).set(.width, .fixed(480)).set(.height, .fixed(360)).mount(.{
                 ui.picture("opened").set(.label, "The opened image").set(.width, .grow).set(.height, .grow),
             }),
+            ui.toasts(.toasts),
             ui.aboutDialog(.{
                 .name = "widgets",
                 .icon = zui.icons.lucide.layout_grid,
@@ -455,6 +481,87 @@ fn notes(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     if (app.history == null) app.history = .init(app.gpa);
     _ = try zui.widgets.textArea(f, @src(), body, app.gpa, &app.notes, .{ .placeholder = "Write a note", .history = &app.history.? });
     return std.fmt.allocPrint(f.arena, "{d} bytes", .{app.notes.items.len});
+}
+
+/// File › Print…'s and Export as PDF…'s answers: the Code tab's text
+/// on pages of the size the print dialog chose (A4 for a file), printed
+/// or saved; what goes wrong a toast.
+fn printAndExport(app: *App, f: *zui.Ui.Frame) !void {
+    const text = if (app.code.items.len > 0) app.code.items else code_text;
+    for (f.print_setups) |p| if (p.id == app.print_dialog) {
+        app.print_dialog = null;
+        switch (p.result) {
+            .cancelled => {},
+            .failed => _ = app.toasts.show("Printing failed", .{}),
+            .prepared => app.print_job = f.printPages(p.token, "Code", try codePages(f, p.page_setup, text)) catch |e| blk: {
+                std.log.info("can't print: {t}", .{e});
+                _ = app.toasts.show("Printing failed", .{});
+                break :blk null;
+            },
+        }
+    };
+    for (f.printed) |p| if (p.id == app.print_job) {
+        app.print_job = null;
+        if (p.result == .failed) _ = app.toasts.show("Printing failed", .{});
+    };
+    for (f.chosen) |c| if (c.id == app.export_dialog) {
+        app.export_dialog = null;
+        switch (c.result) {
+            .chosen => {},
+            .cancelled => continue,
+            .failed => {
+                _ = app.toasts.show("Couldn't save the PDF", .{});
+                continue;
+            },
+        }
+        const at = c.paths[0];
+        f.savePdf(at, try codePages(f, .{}, text), .{}) catch |e| {
+            std.log.info("can't save the PDF: {t}", .{e});
+            _ = app.toasts.show(saveProblem(e), .{});
+            continue;
+        };
+        _ = app.toasts.show(try std.fmt.allocPrint(f.arena, "Saved {s}", .{std.fs.path.basename(at)}), .{});
+    };
+}
+
+/// What a toast says when an export can't be saved: why, where it's
+/// something the user can do about.
+fn saveProblem(err: zui.Ui.SavePdfError) []const u8 {
+    return switch (err) {
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => "Couldn't save the PDF: the folder can't be written to",
+        error.NoSpaceLeft, error.DiskQuota => "Couldn't save the PDF: the disk is full",
+        error.FileNotFound, error.NotDir => "Couldn't save the PDF: the folder isn't there",
+        else => "Couldn't save the PDF",
+    };
+}
+
+/// `text` on pages of `setup`'s size: a line a row within its
+/// printable area (a page is drawn in the light theme: dark on white); a line too long for
+/// the width cut with an ellipsis. In the frame's arena.
+// ponytail: long lines are cut, not wrapped, and tabs aren't expanded;
+// an app printing documents wraps them (`label`'s `wrap`) and breaks
+// pages by the wrapped lines.
+fn codePages(f: *zui.Ui.Frame, setup: zui.portal.print.PageSetup, text: []const u8) ![]zui.pdf_writer.Page {
+    const size = 11; // 8¼ pt at 96 to the inch
+    const row = @ceil(zui.text.lineMetricsFor(f.faces, "", size).height);
+    const area = setup.printable();
+    const size_px = setup.pageSize();
+    const rows: usize = @max(1, @as(usize, @intFromFloat(@floor(area.h / row))));
+    var pages: std.ArrayList(zui.pdf_writer.Page) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var next = lines.next();
+    while (next != null) {
+        var page = try f.beginPage(size_px.width, size_px.height);
+        var i: usize = 0;
+        while (i < rows) : (i += 1) {
+            const line = next orelse break;
+            const y = area.y + @as(f32, @floatFromInt(i)) * row;
+            try zui.widgets.label(f, .{ .x = area.x, .y = y, .w = area.w, .h = row }, line, .{ .size = size });
+            next = lines.next();
+        }
+        try pages.append(f.arena, try page.end());
+    }
+    return pages.items;
 }
 
 const code_text =
@@ -1834,4 +1941,185 @@ test "widgets (#639): Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window's content
         try ui.run(testing.io, &w, &app, App.build);
         try testing.expectApproxEqAbs(c.zoom, ui.zoom, 0.001);
     }
+}
+
+test "widgets: File › Print… (Ctrl+P) and Export as PDF… (Ctrl+Shift+E); without a desktop each says so in a toast" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .menuitem, "File").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqualStrings("Ctrl+P", (find(&ui, .menuitem, "Print…") orelse return error.NoPrint).shortcut);
+    try testing.expectEqualStrings("Ctrl+Shift+E", (find(&ui, .menuitem, "Export as PDF…") orelse return error.NoExport).shortcut);
+    // Both keys in one frame: a toast each (the menu closed first).
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .p, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+    w3.inject(.{ .key = .{ .sym = .e, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(find(&ui, .status, "Printing isn't available") != null);
+    try testing.expect(find(&ui, .status, "Exporting isn't available") != null);
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w3.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+}
+
+test "widgets: the Code tab's text on pages: a line a row within the printable area, as many pages as it takes, readable as text" {
+    const gpa = testing.allocator;
+    const T = struct {
+        got: [2]usize = .{ 0, 0 },
+        first: []u8 = &.{},
+        last: []u8 = &.{},
+        fn build(t: *@This(), f: *zui.Ui.Frame) !void {
+            if (t.first.len > 0) return; // the first frame alone
+            const one = try codePages(f, .{}, code_text);
+            t.got[0] = one.len;
+            var long: std.ArrayList(u8) = .empty;
+            defer long.deinit(f.arena);
+            for (0..200) |i| try long.print(f.arena, "line {d}\n", .{i});
+            const many = try codePages(f, .{}, long.items);
+            t.got[1] = many.len;
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            try zui.pdf_writer.write(testing.allocator, &out.writer, many, f.glyphs.?, .{});
+            var d = try zui.media.pdf.Document.open(testing.allocator, out.written(), .{});
+            defer d.deinit();
+            t.first = try d.textOf(testing.allocator, 0);
+            t.last = try d.textOf(testing.allocator, many.len - 1);
+            // Within the printable area of an A4 page.
+            const r = (zui.portal.print.PageSetup{}).printable();
+            for (many[0].commands) |c| switch (c) {
+                .glyph => |g| try testing.expect(g.x >= r.x - 1 and g.x <= r.x + r.w and g.y >= r.y and g.y <= r.y + r.h),
+                else => {},
+            };
+        }
+    };
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var t: T = .{};
+    defer gpa.free(t.first);
+    defer gpa.free(t.last);
+    var w: zui.headless.Window = try .open(gpa, 100, 100, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &t, T.build);
+    try testing.expectEqual(1, t.got[0]);
+    try testing.expect(t.got[1] >= 2 and t.got[1] <= 5);
+    try testing.expect(std.mem.startsWith(u8, t.first, "line 0\nline 1\n"));
+    try testing.expect(std.mem.endsWith(u8, t.last, "line 199"));
+}
+
+test "widgets: File › Print…, Export as PDF… and Open Image… do nothing while their dialog or job is under way, and are disabled" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    // A job printing (its dialog answered), an export's and an open's dialog up.
+    var app: App = .{ .print_job = 7, .export_dialog = 8, .open_dialog = 9 };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    // Twice each in one frame: without a desktop, one heard would say so in a toast.
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    for (0..2) |_| {
+        w2.inject(.{ .key = .{ .sym = .p, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        w2.inject(.{ .key = .{ .sym = .p, .code = 0, .mods = .{ .ctrl = true }, .pressed = false } });
+        w2.inject(.{ .key = .{ .sym = .e, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = true } });
+        w2.inject(.{ .key = .{ .sym = .e, .code = 0, .mods = .{ .ctrl = true, .shift = true }, .pressed = false } });
+        w2.inject(.{ .key = .{ .sym = .o, .code = 0, .mods = .{ .ctrl = true }, .pressed = true } });
+        w2.inject(.{ .key = .{ .sym = .o, .code = 0, .mods = .{ .ctrl = true }, .pressed = false } });
+    }
+    try ui.run(testing.io, &w2, &app, App.build);
+    try testing.expectEqual(7, app.print_job);
+    try testing.expectEqual(null, app.print_dialog);
+    try testing.expectEqual(8, app.export_dialog);
+    try testing.expectEqual(9, app.open_dialog);
+    try testing.expect(find(&ui, .status, "Printing isn't available") == null);
+    try testing.expect(find(&ui, .status, "Exporting isn't available") == null);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, find(&ui, .menuitem, "File").?.bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    for ([_][]const u8{ "Print…", "Export as PDF…", "Open Image…" }) |label|
+        try testing.expect((find(&ui, .menuitem, label) orelse return error.NoItem).state.disabled);
+}
+
+/// `App.build` hearing `answers` in its first frame, as if the desktop gave them.
+const Answered = struct {
+    app: *App,
+    setups: []const zui.Ui.PrintSetup = &.{},
+    chosen: []const zui.Ui.Chosen = &.{},
+    done: bool = false,
+    fn build(a: *Answered, f: *zui.Ui.Frame) !void {
+        if (!a.done) {
+            f.print_setups = a.setups;
+            f.chosen = a.chosen;
+            a.done = true;
+        }
+        try App.build(a.app, f);
+    }
+};
+
+test "widgets: a print dialog that failed says printing failed, not that it isn't there" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{ .print_dialog = 7 };
+    var a: Answered = .{ .app = &app, .setups = &.{.{ .id = 7, .result = .failed }} };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &a, Answered.build);
+    try testing.expectEqual(null, app.print_dialog);
+    try testing.expect(find(&ui, .status, "Printing failed") != null);
+    try testing.expect(find(&ui, .status, "Printing isn't available") == null);
+}
+
+test "widgets: an export dialog that failed says so; one cancelled says nothing" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{ .export_dialog = 8 };
+    var a: Answered = .{ .app = &app, .chosen = &.{.{ .id = 8, .result = .failed }} };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &a, Answered.build);
+    try testing.expectEqual(null, app.export_dialog);
+    try testing.expect(find(&ui, .status, "Couldn't save the PDF") != null);
+
+    var ui2 = zui.Ui.init(gpa);
+    defer ui2.deinit();
+    var app2: App = .{ .export_dialog = 8 };
+    var a2: Answered = .{ .app = &app2, .chosen = &.{.{ .id = 8, .result = .cancelled }} };
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    try ui2.run(testing.io, &w2, &a2, Answered.build);
+    try testing.expectEqual(null, app2.export_dialog);
+    try testing.expect(find(&ui2, .status, "Couldn't save the PDF") == null);
+}
+
+test "widgets: an export that can't be saved says why: a folder it can't write to, a full disk" {
+    try testing.expectEqualStrings("Couldn't save the PDF: the folder can't be written to", saveProblem(error.AccessDenied));
+    try testing.expectEqualStrings("Couldn't save the PDF: the folder can't be written to", saveProblem(error.PermissionDenied));
+    try testing.expectEqualStrings("Couldn't save the PDF: the folder can't be written to", saveProblem(error.ReadOnlyFileSystem));
+    try testing.expectEqualStrings("Couldn't save the PDF: the disk is full", saveProblem(error.NoSpaceLeft));
+    try testing.expectEqualStrings("Couldn't save the PDF: the disk is full", saveProblem(error.DiskQuota));
+    try testing.expectEqualStrings("Couldn't save the PDF: the folder isn't there", saveProblem(error.FileNotFound));
+    try testing.expectEqualStrings("Couldn't save the PDF", saveProblem(error.OutOfMemory));
+    // End to end: a folder that isn't there.
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{ .export_dialog = 8 };
+    var a: Answered = .{ .app = &app, .chosen = &.{.{ .id = 8, .result = .chosen, .paths = &.{"/nonexistent-zui-folder/code.pdf"} }} };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &a, Answered.build);
+    try testing.expectEqual(null, app.export_dialog);
+    try testing.expect(find(&ui, .status, "Couldn't save the PDF: the folder isn't there") != null);
 }

@@ -261,6 +261,8 @@ pub fn textInput(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     try f.pushStyle(opts.style);
     defer f.pop();
     const id = f.id(src, opts.key);
+    // Its input never reaches debug clients (#943), disabled or not.
+    if (opts.password) try f.sensitive.append(f.arena, id);
     const st = try f.state(State, id);
     const i: Interaction = if (opts.disabled) .{} else try f.interact(id, rect, .{ .click = true, .focus = true, .scroll = opts.scroll, .paste = true });
     if (i.hovered or i.active) f.cursor = .text;
@@ -413,7 +415,7 @@ fn draw(f: *Ui.Frame, rect: Rect, i: Interaction, st: *State, text: []const u8, 
     if (opts.frame) {
         try f.draw(.{ .rect = .{ .bounds = rect, .color = if (opts.disabled) c.surface else c.background, .radius = .all(radius) } });
         try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = edge, .radius = .all(radius) } });
-        if (i.focused) try common.focusRing(f, rect, radius);
+        if (i.focused) try common.focusEdge(f, rect, radius);
     }
     if (f.faces.len == 0) return;
 

@@ -1804,3 +1804,21 @@ test "golden: a dock area's strip with its panel's actions, a tab that doesn't c
         try found.expectAccessible(.{});
     }
 }
+
+test "#960: a dock strip's tab clicked shows no ring; a key shows it; a click hides it again" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    s.clickOn(.tab, "Terminal");
+    try s.frame();
+    try testing.expectEqualStrings("Panels", s.focused()); // the strip
+    try testing.expect(!t_ui.ringed(&s.f, null));
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try testing.expect(t_ui.ringed(&s.f, s.node(.tab, "Terminal").?.bounds));
+    s.clickOn(.tab, "Terminal");
+    try s.frame();
+    try testing.expect(!t_ui.ringed(&s.f, null));
+}

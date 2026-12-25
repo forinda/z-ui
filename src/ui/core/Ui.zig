@@ -44,6 +44,7 @@ const time = @import("../time/time.zig");
 const locales = @import("locale.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+const Values = @import("../debug/Values.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
@@ -63,6 +64,8 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
     chosen: std.ArrayList(Chosen) = .empty,
     picked: std.ArrayList(PickedColor) = .empty,
     pick_color_news: bool = false,
+    prepared: std.ArrayList(PrintSetup) = .empty,
+    printed: std.ArrayList(Printed) = .empty,
     shortcuts: struct { activated: std.ArrayList(void) = .empty } = .{},
     tray: struct {
         events: std.ArrayList(TrayEvent) = .empty,
@@ -111,6 +114,13 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
         return false;
     }
     pub fn clearPicked(_: *@This()) void {}
+    pub fn preparePrint(_: *@This(), _: PrintOptions) print_portal.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn printPdf(_: *@This(), _: []const u8, _: ?u32, _: bool, _: []const u8) print_portal.Error!u32 {
+        return error.NoPortal;
+    }
+    pub fn clearPrints(_: *@This()) void {}
 };
 /// Secrets in the desktop's keyring (`Frame.storeSecret`, `Frame.secrets`).
 const secrets = @import("../platform/portal/secrets.zig");
@@ -129,6 +139,19 @@ pub const FileChooserMode = file_chooser.Mode;
 pub const Chosen = file_chooser.Chosen;
 /// A color picked from the screen (`Frame.picked_colors`).
 pub const PickedColor = @import("../platform/portal/screenshot.zig").Picked;
+const print_portal = @import("../platform/portal/print.zig");
+const pdf_writer = @import("../render/pdf_writer.zig");
+/// What the print dialog shows (`Frame.print`).
+pub const PrintOptions = print_portal.Options;
+/// What the user chose in the print dialog (`Frame.print_setups`): the
+/// token, settings and page setup `Frame.printPages` prints with.
+pub const PrintSetup = print_portal.Prepared;
+/// How pages sent to print went (`Frame.printed`).
+pub const Printed = print_portal.Printed;
+/// What printing pages fails with (`Frame.printPages`).
+pub const PrintError = print_portal.Error || pdf_writer.Error;
+/// What saving pages as a PDF file fails with (`Frame.savePdf`).
+pub const SavePdfError = pdf_writer.SaveError || error{ NoIo, InvalidOptions };
 /// What a frame keeps the session from doing (`Frame.keepAwake`).
 pub const Inhibit = @import("../platform/portal/inhibit.zig").Inhibit;
 const notification = @import("../platform/portal/notification.zig");
@@ -271,6 +294,28 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The debug server `run` started for `ZUI_DEBUG` (#944), at
+/// `$XDG_RUNTIME_DIR/zui/<app_id>-<pid>.sock`: `deinit` ends it.
+debug_owned: ?*DebugServer = null,
+/// `run` looked at `ZUI_DEBUG` already: once a `Ui`.
+debug_tried: bool = false,
+/// The app's values a debug client reads and sets (#946,
+/// `zui.debug.Values`): `run` hands them to the debug server.
+values: Values,
+/// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
+/// what the debug socket is named by (#944; empty, the program's name).
+/// `singleInstance` sets it to a copy of its own when empty.
+app_id: []const u8 = "",
+/// `singleInstance`'s copy of its id (`deinit` frees it).
+app_id_copy: []u8 = &.{},
+/// The widget focused when the debug server was last told (#943), so a
+/// change is noted once; each window's own.
+debug_focus: Id = .none,
+/// It had a node then: one that hadn't is noted again once it has.
+debug_focus_found: bool = false,
+/// The window with the keyboard when the debug server was last told
+/// (`Windows.focused`).
+debug_keyboard: ?WindowId = .main,
 /// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
 /// `run` answers screen readers from the last frame's tree, sends them
 /// what each frame shown changed (`Bridge.frame`) and does what they ask
@@ -332,6 +377,9 @@ system: System = .{},
 /// default, follows the desktop (`system.reduceMotion()`).
 /// `Frame.reduceMotion`.
 reduced_motion: ?bool = null,
+/// When focused controls show their focus ring (`Frame.focusVisible`):
+/// `auto` only once the keyboard is in use, `always` after a click too.
+focus_visible: enum { auto, always } = .auto,
 /// Which way frames flow (`Frame.direction`): the app's choice, else
 /// null, the user's language's (`locale`).
 direction: ?locales.Direction = null,
@@ -455,6 +503,9 @@ confirm_close: bool = false,
 /// window list is watched from then on. Logged once when there's none.
 foreign_asked: bool = false,
 foreign_logged: bool = false,
+/// The outputs are watched: a frame listed them (`Frame.outputs`) and
+/// the system could.
+outputs_asked: bool = false,
 /// The events taken this turn of `run` hold a close the user asked for
 /// (`Frame.close_requested`).
 close_asked: bool = false,
@@ -633,6 +684,8 @@ pub const Windows = struct {
     lock_state: platform_frame.LockState = .none,
     /// A frame asked for the window list (`Frame.foreignWindows`).
     foreign_want: bool = false,
+    /// A frame listed the outputs (`Frame.outputs`).
+    outputs_want: bool = false,
 
     /// Most windows open or asked for at once, besides the main one.
     pub const max = 16;
@@ -694,10 +747,10 @@ pub const Windows = struct {
     /// frame's `Frame.closeWindow` gives one); one asked for and not
     /// open yet never opens. The main window closes as another does
     /// (#563): `run` returns once no window is open. Nothing for one
-    /// closed already.
+    /// closed already, nor for a main window that never was (#925).
     pub fn close(ws: *Windows, id: WindowId) void {
         if (id == .main) {
-            ws.close_main = true;
+            if (!ws.main_gone) ws.close_main = true;
             return;
         }
         for (ws.queued.items, 0..) |q, i| if (q.id == id) {
@@ -801,6 +854,8 @@ const PerWindow = struct {
     awake_reason: []const u8 = "",
     window_zoom: ?f32 = null,
     edit_caps: EditCaps = .empty,
+    debug_focus: Id = .none,
+    debug_focus_found: bool = false,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -857,6 +912,8 @@ const Loop = struct {
     /// The window list's changes last heard (`foreignChanges`): a frame
     /// shows each.
     foreign_changes: u32 = 0,
+    /// The outputs' changes last heard (`outputChanges`, #924).
+    output_changes: u32 = 0,
     /// The last frame took input (or an answer): the app's state may
     /// have changed, so its other windows are built again too.
     acted: bool = false,
@@ -945,6 +1002,12 @@ pub const Frame = struct {
     /// regions kept, but no hover, press, click, focus or key reaches
     /// them, this frame's events included.
     inert: bool = false,
+    /// While a page is drawn (`beginPage`): where its semantic nodes
+    /// start (`describeBy`, `relate` and `setBusy` look no further back);
+    /// `focus` (and so `focusAfter`) does nothing then.
+    page_nodes: ?usize = null,
+    /// Pages begun this frame: each page's ids are under one of its own.
+    pages: u32 = 0,
     /// Size in pixels, and pixels per logical unit: the window's scale
     /// times the zoom.
     width: f32,
@@ -1009,6 +1072,8 @@ pub const Frame = struct {
     /// The app's choice about motion (`Ui.reduced_motion`): null follows
     /// `system`. Read it through `reduceMotion`.
     reduced_motion: ?bool = null,
+    /// `Ui.focus_visible` is `always`. Read it through `focusVisible`.
+    focus_visible_always: bool = false,
     /// Which way this frame flows: right to left for Arabic, Hebrew,
     /// Persian, Urdu... (`Ui.direction`, else `Ui.locale`'s). Give it to
     /// a `layout.Layout` (`.direction`) to mirror rows; labels put
@@ -1056,6 +1121,11 @@ pub const Frame = struct {
     /// This frame asked for them, and which to focus after it.
     foreign_asked: bool = false,
     foreign_activate: ?platform_frame.ForeignWindow.Id = null,
+    /// The compositor's outputs (`outputs`): as `foreign_window`.
+    outputs_window: ?*const anyopaque = null,
+    outputs_read: *const fn (*const anyopaque, std.mem.Allocator) error{OutOfMemory}![]const platform_frame.Output = undefined,
+    outputs_list: ?[]const platform_frame.Output = null,
+    outputs_asked: bool = false,
     /// The user asked to close the window since the last frame: the
     /// compositor (Alt+F4, its title bar) or zui's close button. With
     /// `Ui.confirm_close` the window stays until `closeWindow`; without,
@@ -1075,6 +1145,18 @@ pub const Frame = struct {
     /// Colors picked from the screen (`pickColor`) answered since the
     /// last frame, oldest first.
     picked_colors: []const PickedColor = &.{},
+    /// Print dialogs (`print`) answered since the last frame, oldest
+    /// first: what the user chose, to draw the pages by
+    /// (`PrintSetup.page_setup`) and print (`printPages`); in the
+    /// frame's arena: one kept past the frame (`PrintOptions.last`) is
+    /// a `PrintSetup.dupe` into memory of the app's own.
+    print_setups: []const PrintSetup = &.{},
+    /// Pages sent to print (`printPages`) answered since the last frame,
+    /// oldest first.
+    printed: []const Printed = &.{},
+    /// The glyph cache text is drawn from (`Ui.glyphs`), for `printPages`;
+    /// null in frames built by hand.
+    glyphs: ?*GlyphCache = null,
     /// Actions the user picked on the app's notifications (`notify`)
     /// since the last frame, oldest first: each heard once.
     notification_actions: []const NotificationAction = &.{},
@@ -1214,6 +1296,10 @@ pub const Frame = struct {
     /// Names of the actions surfaces chose this frame (`fire`), oldest
     /// first, until `action.dispatch` takes them.
     fired: std.ArrayList([]const u8) = .empty,
+    /// A debug client fired actions for this frame (#946, review): `run`
+    /// builds it again without them before it's shown, as for input
+    /// (`fired` itself is emptied by `action.dispatch`).
+    debug_fired: bool = false,
     /// `action.dispatch` ran: this frame's shortcuts and activations
     /// were heard.
     dispatched: bool = false,
@@ -1222,6 +1308,13 @@ pub const Frame = struct {
     /// Which of the app's windows this frame is for: `.main`, or one
     /// `openWindow` opened. `run` calls the app's `build` for each.
     window_id: WindowId = .main,
+    /// The debug server told what the frame does (#943: actions fired,
+    /// the builder's messages); null without one, and in a frame built
+    /// again without its events (it heard nothing).
+    debug: ?*DebugServer = null,
+    /// Widgets whose input the debug server is never told (#943 review:
+    /// a password field marks itself, disabled or not), in the arena.
+    sensitive: std.ArrayList(Id) = .empty,
     /// Which of the app's windows has the keyboard focus; null for none.
     focused_window: ?WindowId = .main,
     /// Large texts' edits from frames built and not shown (`Ui.edit_carry`).
@@ -1323,6 +1416,22 @@ pub const Frame = struct {
             return true;
         };
         return false;
+    }
+
+    /// The compositor's outputs (#924, monitors): connector name (what
+    /// `WindowOptions.layer`'s `output` takes), description, logical
+    /// size, scale. The first call starts listing them, so it's empty
+    /// until the compositor sends them; a frame is built at each change
+    /// (one added, removed or changed). Null where the platform can't say
+    /// (X11 for now). Wayland: wl_output, logical sizes from
+    /// xdg-output where offered; `primary` null. Out of memory: none
+    /// listed this frame.
+    pub fn outputs(f: *Frame) ?[]const platform_frame.Output {
+        f.outputs_asked = true;
+        if (f.windows) |ws| ws.outputs_want = true;
+        const window = f.outputs_window orelse return null;
+        if (f.outputs_list == null) f.outputs_list = f.outputs_read(window, f.arena) catch &.{};
+        return f.outputs_list;
     }
 
     /// Asks the system to bring window `which` to the front and focus it
@@ -1857,6 +1966,248 @@ pub const Frame = struct {
         return d.pickColor();
     }
 
+    /// Shows the desktop's print dialog (GTK's, KDE's) through the Print
+    /// portal. Returns at once with the dialog's id; a later frame's
+    /// `print_setups` has what the user chose (or cancelled, failed):
+    /// draw the pages at its `page_setup.pageSize()` (`beginPage`) and
+    /// send them with `printPages`. `InvalidOptions` when a string isn't
+    /// UTF-8 without NULs (nothing sent); `NoPortal` without
+    /// `Ui.connectDesktop` or off Linux.
+    pub fn print(f: *Frame, options: PrintOptions) print_portal.Error!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        return d.preparePrint(options);
+    }
+
+    /// Prints `pages` (`beginPage`'s) as one PDF through the Print
+    /// portal, with the `token` of a print dialog's answer
+    /// (`PrintSetup.token`: printed as the user chose there, without
+    /// asking again), or null to let the portal ask. Returns at once with
+    /// the job's id; a later frame's `printed` says how it went.
+    /// `InvalidOptions` with no pages (nothing written); `NoPortal`
+    /// without `Ui.connectDesktop`, off Linux, the bus gone or where it
+    /// can't pass files (asked before the PDF is written).
+    // ponytail: the PDF is written on the frame's thread; a long
+    // document stalls a frame, so move it to `io` if they get long.
+    // Every page goes: the printer applies the ranges, copies and
+    // layout the user chose.
+    pub fn printPages(f: *Frame, token: ?u32, title: []const u8, pages: []const pdf_writer.Page) PrintError!u32 {
+        if (builtin.os.tag != .linux) return error.NoPortal;
+        const d = f.desktop orelse return error.NoPortal;
+        const glyphs = f.glyphs orelse return error.NoPortal;
+        if (pages.len == 0) return error.InvalidOptions;
+        if (!d.canPrint()) return error.NoPortal; // before the PDF is made
+        var out: std.Io.Writer.Allocating = .init(d.gpa);
+        defer out.deinit();
+        try pdf_writer.write(d.gpa, &out.writer, pages, glyphs, .{});
+        return d.printPdf(title, token, true, out.written());
+    }
+
+    /// Shows the desktop's save dialog for a PDF (#813): `chooseFile`'s
+    /// `.save` with a "PDF" filter (`*.pdf`, `application/pdf`) first,
+    /// before `options`' own, and "Untitled.pdf" suggested unless
+    /// `current_name` says otherwise. Returns the dialog's id; the frame
+    /// whose `chosen` has it, chosen, writes the pages there with
+    /// `savePdf`: the path as the portal chose it, a name typed without
+    /// ".pdf" kept so (GTK's dialog doesn't add it, and the user
+    /// confirmed that name, an overwrite included: never save beside it
+    /// under a name they didn't see). Errors as `chooseFile`'s.
+    pub fn exportPdf(f: *Frame, options: FileChooser) file_chooser.Error!u32 {
+        var opts = options;
+        if (opts.current_name.len == 0) opts.current_name = "Untitled.pdf";
+        const filters = try f.arena.alloc(file_chooser.Filter, 1 + options.filters.len);
+        filters[0] = pdf_filter;
+        @memcpy(filters[1..], options.filters);
+        opts.filters = filters;
+        return f.chooseFile(.save, opts);
+    }
+
+    const pdf_filter: file_chooser.Filter = .{ .name = "PDF", .globs = &.{"*.pdf"}, .mimes = &.{"application/pdf"} };
+
+    /// Writes `pages` (`beginPage`'s) as a PDF file at `path` (an
+    /// `exportPdf` dialog's choice), atomically (`pdf_writer.save`):
+    /// on failure the file there is as it was; a symlink there is
+    /// followed, the file it names replaced keeping its mode. On the frame's thread,
+    /// through `io`; `NoIo` outside `Ui.run`, `InvalidOptions` for no
+    /// pages.
+    // ponytail: written on the frame's thread, as `printPages`; a long
+    // document stalls a frame.
+    pub fn savePdf(f: *Frame, path: []const u8, pages: []const pdf_writer.Page, options: pdf_writer.Options) SavePdfError!void {
+        if (pages.len == 0) return error.InvalidOptions; // no reader takes a PDF of no pages
+        const io = f.io orelse return error.NoIo;
+        const glyphs = f.glyphs orelse return error.NoIo;
+        return pdf_writer.save(io, glyphs.gpa, path, pages, glyphs, options); // Ui's allocator: the document needn't outlive the call
+    }
+
+    /// Starts a page to print, `width` × `height` pixels at 96 to the
+    /// inch (`print_portal.PageSetup.pageSize`): what is drawn until
+    /// `PageView.end` goes on the page, not the window, at scale 1, its
+    /// client area the whole page, in the light theme (its high contrast
+    /// in high contrast), motion cut. Widgets built on it take no input,
+    /// move no focus, leave no input regions, Tab stops or semantic nodes
+    /// behind, ask no frames, and have ids (and so state) of their own
+    /// under the page's; its layers (a dialog, toasts) are drawn on it.
+    /// One page at a time. Give it up with `PageView.cancel` (an
+    /// `errdefer`) when building it fails.
+    pub fn beginPage(f: *Frame, width: f32, height: f32) error{OutOfMemory}!PageView {
+        std.debug.assert(f.page_nodes == null); // one page at a time
+        var v: PageView = .{ .f = f, .width = width, .height = height, .saved = .{
+            .list = f.list,
+            .clips = f.clips,
+            .input_clips = f.input_clips,
+            .open_layers = f.open_layers,
+            .scale = f.scale,
+            .zoom = f.zoom,
+            .width = f.width,
+            .height = f.height,
+            .client = f.client,
+            .inert = try f.beginInert(),
+            .events = f.events,
+            .dialogs = f.dialogs,
+            .focus_group = f.focus_group,
+            .nodes_from = f.semantics.nodes.items.len,
+            .regions_from = if (f.input) |in| in.next.items.len else 0,
+            .layers_from = f.layers.items.len,
+            .popups_from = f.popups.items.len,
+            .open_from = f.semantics.open.items.len,
+            .scopes_from = f.scopes.items.len,
+            .themes_from = f.themes.items.len,
+            .theme = .{ f.theme, f.theme_source, f.theme_made },
+            .popup_native = f.popup_native,
+            .escape_taken = f.escape_taken,
+            .reduced_motion = f.reduced_motion,
+            .redraw = f.redraw,
+            .redraw_in = f.redraw_in,
+            .redraw_at = f.redraw_at,
+        } };
+        f.list = .{};
+        f.clips = .empty;
+        f.input_clips = .empty;
+        f.open_layers = .empty;
+        // The window's input isn't the page's (a toast's Escape), nor its
+        // dialogs (an inner one's end ending theirs) or focus group.
+        f.events = &.{};
+        f.targets = &.{};
+        f.dialogs = .empty;
+        f.focus_group = null;
+        f.scale = 1;
+        f.zoom = 1;
+        f.width = width;
+        f.height = height;
+        f.client = .{ .x = 0, .y = 0, .w = width, .h = height };
+        // Its popups on it, not on surfaces of their own; drawn as they
+        // end up (a fade's first frame would print faded).
+        f.popup_native = false;
+        f.reduced_motion = true;
+        f.page_nodes = v.saved.nodes_from;
+        errdefer v.cancel();
+        // Its widgets' ids, and so their state, its own: not the window's.
+        try f.pushId(f.id(@src(), f.pages));
+        f.pages +%= 1;
+        // On paper: dark text on white.
+        try f.enterTheme(Theme.light);
+        return v;
+    }
+
+    /// A page being drawn (`beginPage`).
+    pub const PageView = struct {
+        f: *Frame,
+        width: f32,
+        height: f32,
+        saved: Saved,
+
+        const Saved = struct {
+            list: DrawList,
+            clips: std.ArrayList(DrawList.Rect),
+            input_clips: std.ArrayList(InputClip),
+            open_layers: std.ArrayList(OpenLayer),
+            scale: f32,
+            zoom: f32,
+            width: f32,
+            height: f32,
+            client: DrawList.Rect,
+            inert: Inert,
+            events: []const Event,
+            dialogs: std.ArrayList(*anyopaque),
+            focus_group: ?focus_group.Open,
+            nodes_from: usize,
+            regions_from: usize,
+            layers_from: usize,
+            popups_from: usize,
+            open_from: usize,
+            scopes_from: usize,
+            themes_from: usize,
+            theme: [3]?*const Theme,
+            popup_native: bool,
+            escape_taken: bool,
+            reduced_motion: ?bool,
+            redraw: bool,
+            redraw_in: ?u32,
+            redraw_at: ?time.Instant,
+        };
+
+        /// Ends the page: the frame draws to the window again. Its layers
+        /// (a dialog, toasts, popups built on it) go on the page over its
+        /// own commands, as `Frame.end` puts a window's. The page's
+        /// commands are in the frame's arena: print them this frame. Out
+        /// of memory gives the page up (`cancel`).
+        pub fn end(v: *PageView) error{OutOfMemory}!pdf_writer.Page {
+            const f = v.f;
+            errdefer v.cancel();
+            std.debug.assert(f.open_layers.items.len == 0); // a pushLayer without popLayer
+            const layers = f.layers.items[@min(v.saved.layers_from, f.layers.items.len)..];
+            for (std.enums.values(Layer)) |z| for (layers) |layer| if (layer.z == z) {
+                try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
+            };
+            const page: pdf_writer.Page = .{ .commands = f.list.commands.items, .width = v.width, .height = v.height };
+            v.cancel();
+            return page;
+        }
+
+        /// Gives the page up (an `errdefer` after `beginPage`): the frame
+        /// is as it was before it, whatever was left open on it.
+        pub fn cancel(v: *PageView) void {
+            const f = v.f;
+            const o = v.saved;
+            f.list = o.list;
+            f.clips = o.clips;
+            f.input_clips = o.input_clips;
+            f.open_layers = o.open_layers;
+            f.scale = o.scale;
+            f.zoom = o.zoom;
+            f.width = o.width;
+            f.height = o.height;
+            f.client = o.client;
+            f.endInert(o.inert);
+            f.events = o.events;
+            f.dialogs = o.dialogs;
+            f.focus_group = o.focus_group;
+            cutTo(&f.layers, o.layers_from);
+            cutTo(&f.popups, o.popups_from);
+            cutTo(&f.semantics.open, o.open_from);
+            cutTo(&f.scopes, o.scopes_from);
+            cutTo(&f.themes, o.themes_from);
+            f.theme = o.theme[0].?;
+            f.theme_source = o.theme[1];
+            f.theme_made = o.theme[2];
+            f.popup_native = o.popup_native;
+            f.escape_taken = o.escape_taken;
+            f.reduced_motion = o.reduced_motion;
+            // Not on screen: no frames for it.
+            f.redraw = o.redraw;
+            f.redraw_in = o.redraw_in;
+            f.redraw_at = o.redraw_at;
+            f.page_nodes = null;
+            // Not on screen: nothing to read, point at or Tab to.
+            cutTo(&f.semantics.nodes, o.nodes_from);
+            if (f.input) |in| cutTo(&in.next, o.regions_from);
+        }
+
+        fn cutTo(list: anytype, n: usize) void {
+            list.shrinkRetainingCapacity(@min(n, list.items.len));
+        }
+    };
+
     /// Shows `n` outside the window: a title, a body, an icon, a
     /// priority, up to 3 buttons. The same `id` again replaces it. When
     /// the user clicks it (`default_action`) or a button, a later frame's
@@ -2014,8 +2365,9 @@ pub const Frame = struct {
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;
+        const from = f.page_nodes orelse 0;
         var i = f.semantics.nodes.items.len;
-        while (i > 0) {
+        while (i > from) {
             i -= 1;
             const n = &f.semantics.nodes.items[i];
             if (n.id == which) return n;
@@ -2287,6 +2639,7 @@ pub const Frame = struct {
     /// shortcut). Events already routed this frame keep their target;
     /// the next ones go to `widget`, while a frame registers it.
     pub fn focus(f: *Frame, widget: Id) void {
+        if (f.page_nodes != null) return; // a page isn't on screen
         f.input.?.focused = widget;
         f.input.?.focus_by_key = false;
     }
@@ -2518,6 +2871,15 @@ pub const Frame = struct {
         return f.reduced_motion orelse f.system.reduceMotion();
     }
 
+    /// Whether a focused control draws its focus ring this frame: once
+    /// the keyboard is in use in this window, not after a click
+    /// (`Input.focus_visible`), unless `Ui.focus_visible` is `always`.
+    pub fn focusVisible(f: *const Frame) bool {
+        if (f.focus_visible_always) return true;
+        const in = f.input orelse return false;
+        return in.focus_visible;
+    }
+
     /// The desktop's clock (`System.clock_24h`), for times a widget
     /// shows: pass it as `time.format`'s `clock` where the app chose
     /// none. Null: the desktop says nothing, the language's stands.
@@ -2600,7 +2962,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -2610,10 +2972,43 @@ pub const Options = struct {
     /// `Ui` whose app set no `faces`. Off, the fonts aren't in the
     /// binary, and a frame drawing text with no faces logs it once.
     bundled_sans: bool = true,
+    /// When `run` starts a debug server for `ZUI_DEBUG` (#944): `auto`
+    /// in Debug builds only, so a release app is never debuggable by
+    /// the variable alone; `allow` in any build; `never` not at all (a
+    /// server the app starts itself, `Ui.debug`, still runs).
+    debug_server: DebugServer.Mode = .auto,
 };
 
 /// The app's `zui_options`, else the defaults.
 pub const app_options: Options = if (@hasDecl(@import("root"), "zui_options")) @import("root").zui_options else .{};
+
+/// #944: `ZUI_DEBUG` may start a debug server in this build at all; not,
+/// and none of it is compiled in.
+const debug_built = builtin.os.tag == .linux and switch (app_options.debug_server) {
+    .auto => builtin.mode == .debug,
+    .allow => true,
+    .never => false,
+};
+
+/// #944: the debug server `ZUI_DEBUG` in `env` asks for, where tools
+/// find it; anything in the way logged at info, never failing the app.
+fn startDebug(ui: *Ui, env: *const std.process.Environ.Map) void {
+    if (!DebugServer.wanted(app_options.debug_server, builtin.mode == .debug, env)) return;
+    const s = ui.gpa.create(DebugServer) catch {
+        log.info("debug server: out of memory, not started", .{});
+        return;
+    };
+    s.* = (DebugServer.listenRuntime(ui.gpa, env, ui.app_id) catch |err| {
+        log.info("debug server not started: {t}", .{err});
+        ui.gpa.destroy(s);
+        return;
+    }) orelse {
+        ui.gpa.destroy(s);
+        return;
+    };
+    ui.debug_owned = s;
+    ui.debug = s;
+}
 
 /// #888: zui's bundled sans as `faces` when the app set none, set up
 /// once and owned by the `Ui`; nothing when it set its own.
@@ -2699,6 +3094,16 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         }.read;
         f.foreign_activatable = window.canActivateForeign();
     };
+    if (@hasDecl(@TypeOf(window.*), "outputList")) if (window.canListOutputs()) {
+        const W = @TypeOf(window.*);
+        f.outputs_window = window;
+        f.outputs_read = struct {
+            fn read(w: *const anyopaque, arena: std.mem.Allocator) error{OutOfMemory}![]const platform_frame.Output {
+                const win: *const W = @ptrCast(@alignCast(w));
+                return win.outputList(arena); // empty until watched
+            }
+        }.read;
+    };
     // Portal dialogs this frame asks for open over its window
     // (xdg-foreign); none where the window can't say.
     if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
@@ -2730,6 +3135,9 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;
     f.close_requested = ui.close_asked and !ui.hold_events;
+    // Its actions and messages follow its input (`noteFrame`).
+    if (ui.debug) |d| d.hold();
+    errdefer if (ui.debug) |d| d.release();
     try build(ctx, &f);
     if (f.zoom_to) |z| {
         if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
@@ -2765,7 +3173,67 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.drawn_popups = f.native_layers.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
+    if (ui.debug) |d| ui.noteFrame(d, &f);
     return f;
+}
+
+/// Tells the debug server (#943) the input frame `f` took and where the
+/// focus went: nothing routed to a password field (its keys too), nor
+/// keys or text to a widget the tree doesn't show.
+fn noteFrame(ui: *Ui, d: *DebugServer, f: *const Frame) void {
+    const window = @backingInt(ui.building);
+    d.held = false; // the input first, then what its widgets did
+    if (!ui.hold_events) for (f.events, 0..) |e, n| {
+        const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
+        if (to != .none) {
+            if (std.mem.indexOfScalar(Id, f.sensitive.items, to) != null) continue;
+            const node = nodeOf(ui.semantics, to);
+            if (node) |x| if (x.role == .password_input) continue;
+            if (node == null and (e == .key or e == .text or e == .preedit)) continue;
+        }
+        d.note(.{ .input = .{ .window = window, .event = e } });
+    };
+    d.release();
+    const focused = ui.input.focused;
+    const node = if (focused == .none) null else nodeOf(ui.semantics, focused);
+    // Unchanged, unless it has the node it lacked when told.
+    if (focused == ui.debug_focus and (ui.debug_focus_found or node == null)) return;
+    ui.debug_focus = focused;
+    ui.debug_focus_found = node != null;
+    d.note(.{ .focus = .{ .window = window, .role = if (node) |x| x.role else null, .label = if (node) |x| x.label else "" } });
+}
+
+/// Tells the debug server (#943 review) the keyboard moved between the
+/// app's windows: the one losing it first (one closed since, nothing).
+fn noteKeyboard(ui: *Ui, d: *DebugServer) void {
+    const now = ui.windows.focused;
+    const was = ui.debug_keyboard;
+    if (now == was) return;
+    ui.debug_keyboard = now;
+    if (was) |x| if (ui.windows.isOpen(x)) d.note(.{ .window = .{ .window = @backingInt(x), .open = true, .active = false } });
+    if (now) |x| d.note(.{ .window = .{ .window = @backingInt(x), .open = true, .active = true } });
+}
+
+fn nodeOf(nodes: []const Semantics.Node, id: Id) ?*const Semantics.Node {
+    for (nodes) |*x| if (x.id == id) return x;
+    return null;
+}
+
+/// The portals' answers a frame hears, as the debug server is told them
+/// (#943): what was asked and how it went, never what came with it.
+fn notePortals(d: *DebugServer, window: u32, opened: []const Opened, chosen: []const Chosen, picked: []const PickedColor, setups: []const PrintSetup, printed: []const Printed, actions: []const NotificationAction, answers: []const secrets.Answer) void {
+    for (opened) |o| d.note(.{ .portal = .{ .window = window, .what = "open", .outcome = @tagName(o.result) } });
+    for (chosen) |c| d.note(.{ .portal = .{ .window = window, .what = "file_chooser", .outcome = @tagName(c.result) } });
+    for (picked) |p| d.note(.{ .portal = .{ .window = window, .what = "pick_color", .outcome = @tagName(p.result) } });
+    for (setups) |p| d.note(.{ .portal = .{ .window = window, .what = "print_setup", .outcome = @tagName(p.result) } });
+    for (printed) |p| d.note(.{ .portal = .{ .window = window, .what = "print", .outcome = @tagName(p.result) } });
+    for (actions) |_| d.note(.{ .portal = .{ .window = window, .what = "notification", .outcome = "action" } });
+    for (answers) |a| {
+        const outcome = if (a.result) |_| "ok" else |err| @errorName(err);
+        d.note(.{ .portal = .{ .window = window, .what = switch (a.op) {
+            inline else => |op| "secret_" ++ @tagName(op),
+        }, .outcome = outcome } });
+    }
 }
 
 /// Holds off what any window's last frame asked (`Frame.keepAwake`):
@@ -2849,7 +3317,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
+    return actsOn(f.events) or f.debug_fired or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -2877,6 +3345,16 @@ fn syncForeign(ui: *Ui, window: anytype, f: *const Frame, activate: ?platform_fr
         }
     }
     if (activate) |id| _ = try window.activateForeign(id);
+}
+
+/// Starts listing the outputs the first time a frame asks for them
+/// (`Frame.outputs`) and the system can list them (a later frame's ask
+/// when it can't yet).
+fn syncOutputs(ui: *Ui, window: anytype, f: *const Frame) !void {
+    if ((f.outputs_asked or ui.windows.outputs_want) and !ui.outputs_asked and window.canListOutputs()) {
+        try window.watchOutputs();
+        ui.outputs_asked = true;
+    }
 }
 
 /// Sends the desktop the shortcuts frame `f` asked to bind
@@ -3014,6 +3492,11 @@ pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfM
 // (a named mutex and a pipe, NSApplication's open events) come with
 // those backends (#467, #468).
 pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []const u8, args: []const []const u8) error{OutOfMemory}!Instance {
+    if (ui.app_id.len == 0) { // #944: the debug socket's name
+        ui.gpa.free(ui.app_id_copy);
+        ui.app_id_copy = try ui.gpa.dupe(u8, app_id);
+        ui.app_id = ui.app_id_copy;
+    }
     if (builtin.os.tag != .linux) return .first;
     for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
     try ui.connectDesktop(env);
@@ -3109,6 +3592,15 @@ pub fn openWindow(ui: *Ui, opts: WindowOptions) error{ OutOfMemory, TooManyWindo
     return ui.windows.openWindow(opts);
 }
 
+/// Asks to lock the session (#808) on `run`'s next turn: before `run`,
+/// on its thread (a plain write: not from another thread while `run`
+/// goes, it wakes nothing). Inside a frame, `Frame.lockSession`. With a
+/// window of no surface of its own (#925, `connect`) the lock's
+/// surfaces are all the app shows.
+pub fn lockSession(ui: *Ui) void {
+    ui.windows.lock_ask = true;
+}
+
 /// The platform window of `id`, a window `run` opened, as type `W` (the
 /// type of the window `run` was given): to inject into it in tests, or
 /// call what zui doesn't (`setAppId`). Null for the main window (the
@@ -3147,6 +3639,12 @@ pub fn post(ui: *Ui, p: Sources.Post) error{QueueFull}!void {
 
 /// Frees everything the UI holds.
 pub fn deinit(ui: *Ui) void {
+    if (ui.debug_owned) |s| {
+        s.deinit();
+        ui.gpa.destroy(s);
+    }
+    ui.gpa.free(ui.app_id_copy);
+    ui.values.deinit();
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -3241,6 +3739,20 @@ pub fn renderArea(ui: *Ui, f: *const Frame, target: *Bitmap, area: Damage.Area) 
 /// returns when the last closes. Windows still open when `run` returns
 /// stay for the next `run` (on the same type of window) or `deinit`,
 /// which closes them.
+///
+/// No main window (#925): a platform window with no surface of its own
+/// (Wayland's `connect`, `connectFromEnv`; headless `connect`) is a
+/// main window closed from the start: the layer surfaces
+/// (`openWindow(.{ .layer })`) or the session lock (`lockSession`)
+/// asked before `run` are all it builds, the first open hearing what is
+/// no window's; it returns once none is open nor asked for and no lock
+/// is asked or held, after its first turn when nothing was asked. A
+/// layer the compositor closes before its first configure (no output
+/// yet, at login) fails to open: with nothing else asked, `run`
+/// returns at startup.
+// ponytail: a layer failing for want of an output isn't waited on;
+// keep it queued until an output comes, as `syncLock` waits for one,
+// if a login-time panel needs it.
 pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: anytype) !void {
     const W = @TypeOf(window.*);
     // `zui.Window`, Wayland's or X11's (#789): its backend, once, so
@@ -3251,7 +3763,17 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
-    if (@hasDecl(W, "setDecorations")) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
+    // A window with no surface of its own (#925: `connect`, an app of
+    // layer or lock surfaces alone): no main window, ever; `run` goes on
+    // while one of those is open or asked for.
+    if (@hasField(W, "retired") and window.retired and !ui.windows.main_gone) {
+        ui.windows.main_gone = true;
+        ui.ranks.dropWindow(@backingInt(WindowId.main));
+        if (ui.windows.queued.items.len == 0 and ui.windows.lock_ask == null) {
+            log.info("no main window and no surface asked for (Ui.openWindow with a layer, Ui.lockSession): nothing to run", .{});
+        }
+    }
+    if (@hasDecl(W, "setDecorations") and !ui.windows.main_gone) try window.setDecorations(if (ui.title_bar == .app) .client else .server);
     main.window_frame = windowFrameOf(window);
     // The accessibility bridge left calls or replies for the next turn.
     var a11y_busy = false;
@@ -3307,6 +3829,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         ui.timedate_tried = true;
         if (window.zoneEnv()) |env| ui.timedate = try Timedate.open(ui.gpa, env);
     }
+    // #944: `ZUI_DEBUG` starts a debug server once, unless the app has
+    // one; one the app started told the app's id for `about`.
+    if (comptime debug_built and @hasDecl(W, "zoneEnv")) if (ui.debug == null and !ui.debug_tried) {
+        ui.debug_tried = true;
+        if (window.zoneEnv()) |env| ui.startDebug(env);
+    };
+    if (ui.debug) |d| if (d.appId().len == 0) d.setAppId(ui.app_id);
     // Other windows left open by an earlier run were of this type.
     for (ui.windows.open.items) |x| std.debug.assert(x.kind == kindOf(W));
     ui.windows.close_main = false;
@@ -3362,6 +3891,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // need the others.
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
+            d.values = &ui.values;
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);
@@ -3398,7 +3928,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 d.shortcuts.news = false;
                 ui.hearLoop(&main).touch();
             }
-            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
+            if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.prepared.items.len > 0 or d.printed.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
@@ -3430,6 +3960,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         for (ui.windows.open.items) |x| if (ui.windows.focused == null and isFocused(@as(*W, @ptrCast(@alignCast(x.window))))) {
             ui.windows.focused = x.id;
         };
+        if (ui.debug) |d| ui.noteKeyboard(d);
         ui.building = .main;
         if (ui.windows.main_gone) {
             while (window.nextEvent()) |_| {} // no surface of its own: nobody's
@@ -3453,6 +3984,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const x = ui.windows.open.items[i];
             if (x.close_now) {
                 ui.ranks.dropWindow(@backingInt(x.id));
+                if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(x.id), .open = false } });
                 ui.windows.closeAt(i);
                 ui.a11y_others = true;
                 try ui.syncAwake(); // what it asked goes with it
@@ -3465,6 +3997,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             ui.building = .main;
             if (try closed) {
                 ui.ranks.dropWindow(@backingInt(x.id));
+                if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(x.id), .open = false } });
                 ui.windows.closeAt(i);
                 ui.a11y_others = true;
                 try ui.syncAwake();
@@ -3480,9 +4013,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
-        // The main window closed, then the last other: nothing left,
-        // unless one it asked for is still to open.
-        if (ui.windows.main_gone and ui.windows.open.items.len == 0 and ui.windows.queued.items.len == 0) return;
+        // The main window closed (or never was, #925), then the last
+        // other: nothing left, unless one is still to open or a lock is
+        // asked or held (its surfaces to come).
+        if (ui.windows.main_gone and ui.windows.open.items.len == 0 and ui.windows.queued.items.len == 0 and
+            ui.windows.lock_ask == null and ui.windows.lock_state == .none) return;
         // Screen readers hear what the other windows' frames changed,
         // and which opened or closed, with every window's state in place.
         if (ui.a11y_others) if (builtin.os.tag == .linux) if (ui.accessibility) |a| {
@@ -3653,6 +4188,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             }
         };
         ws.open.appendAssumeCapacity(x);
+        if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(q.id), .open = true, .title = o.title } });
     }
 }
 
@@ -3703,9 +4239,8 @@ fn syncLock(ui: *Ui, window: anytype) error{OutOfMemory}!bool {
         ws.next += 1;
         x.* = .{ .id = id, .window = w, .kind = kindOf(W), .close_fn = S.close, .state = .init(ws.gpa), .loop = .{ .focused = isFocused(w) }, .lock = true };
         x.loop.window_frame = windowFrameOf(w);
-        // Named for screen readers (its AT-SPI frame).
-        // ponytail: appended after the app's windows, so past
-        // `Bridge.max_windows` open a lock surface isn't exported.
+        // Named for screen readers (its AT-SPI frame), listed first
+        // while locked (`accessibleViews`, #926).
         x.state.title.appendSlice(ws.gpa, "Lock Screen") catch {};
         ws.open.appendAssumeCapacity(x);
     }
@@ -3862,13 +4397,14 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!open) return false;
     window.retire();
     ui.windows.main_gone = true;
+    if (ui.debug) |d| d.note(.{ .window = .{ .window = 0, .open = false } });
     ui.ranks.dropWindow(@backingInt(WindowId.main));
     // What it held awake goes with it.
     ui.keep_awake = .{};
     ui.syncAwake() catch {};
-    // ponytail: screen readers still see the main window's last tree
-    // (an AT-SPI frame with its nodes) until `run` ends; the bridge has
-    // no main window to take away yet.
+    // Screen readers no longer see it (`accessibleViews`, #926): told
+    // this turn, as it draws no more frames.
+    ui.a11y_others = true;
     return true;
 }
 
@@ -3970,6 +4506,11 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         loop.foreign_changes = window.foreignChanges();
         loop.dirty = true;
     }
+    // So do the outputs (#924).
+    if (@hasDecl(W, "outputChanges") and window.outputChanges() != loop.output_changes) {
+        loop.output_changes = window.outputChanges();
+        loop.dirty = true;
+    }
     // So does a new zoom (the app's, or the main window's it follows).
     if (ui.zoomNow() != loop.zoom) {
         loop.zoom = ui.zoomNow();
@@ -3997,6 +4538,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         const size = window.reported_size;
         const f = try ui.buildFrame(window, loop.focused, @floatFromInt(size.width), @floatFromInt(size.height), size.scale, ctx, build);
         if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, f.foreign_activate);
+        if (@hasDecl(W, "watchOutputs")) try ui.syncOutputs(window, &f);
         if (f.close_window or !ui.confirm_close or ended) return true;
     }
     if (loop.dirty and window.canDraw()) {
@@ -4044,6 +4586,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // This frame is shown: its edits (carried ones too) go with it.
         ui.dropEdits(ui.building);
         if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, held_activate);
+        if (@hasDecl(W, "watchOutputs")) try ui.syncOutputs(window, &f);
         if (quit) return true;
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
         try window.setCursor(f.cursor);
@@ -4099,6 +4642,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.frames_shown += 1;
             ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
             ui.frame_times.add(ui.last_frame);
+            if (ui.debug) |d| d.note(.{ .frame = .{
+                .window = @backingInt(ui.building),
+                .build_ns = ui.last_frame.build_ns,
+                .render_ns = ui.last_frame.render_ns,
+                .present_ns = ui.last_frame.present_ns,
+                .damage_px = area.?.pixels(),
+                .areas = @intCast(area.?.len),
+            } });
         }
         log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
             px.width,                   px.height,                 px.scale,
@@ -4126,6 +4677,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // began with (#534).
         ui.input.split = false;
         if (@hasDecl(W, "watchForeign")) try ui.syncForeign(window, &f, f.foreign_activate);
+        if (@hasDecl(W, "watchOutputs")) try ui.syncOutputs(window, &f);
         if (f.close_window) return true;
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
@@ -4367,14 +4919,29 @@ fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
 /// built), and the others' in `others`.
 fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
     var v = accessibleView(ui, focused);
+    const open = ui.windows.open.items;
+    // Lock surfaces open (#926: locking, locked, or not yet closed after
+    // an unlock), they come first, the one with the keyboard first of
+    // all: what the user sees; the app's windows after them.
+    const lead: ?usize = for (open, 0..) |x, i| {
+        if (x.lock and x.loop.focused) break i;
+    } else null;
     var n: usize = 0;
-    for (ui.windows.open.items) |x| {
-        if (n == others.len) break;
+    for (0..3) |pass| for (open, 0..) |x, i| {
+        const take = switch (pass) {
+            0 => i == lead,
+            1 => x.lock and i != lead,
+            else => !x.lock,
+        };
+        if (!take or n == others.len) continue;
         others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
         others[n].window = @backingInt(x.id);
         others[n].source = ui.text_source;
         n += 1;
-    }
+        if (pass < 2) v.main_at = @intCast(n);
+    };
+    // Gone (#563) or never there (#925): not one screen readers see.
+    if (ui.windows.main_gone) v.main_at = null;
     v.others = others[0..n];
     v.source = ui.text_source;
     return v;
@@ -4450,6 +5017,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var opened: []const Opened = &.{};
     var chosen: []const Chosen = &.{};
     var picked_colors: []const PickedColor = &.{};
+    var print_setups: []const PrintSetup = &.{};
+    var printed: []const Printed = &.{};
     var actions: []const NotificationAction = &.{};
     var activations: []const Activation = &.{};
     var tray_events: []const TrayEvent = &.{};
@@ -4471,6 +5040,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         d.clearChosen();
         picked_colors = try arena.dupe(PickedColor, d.picked.items);
         d.clearPicked();
+        const setups = try arena.alloc(PrintSetup, d.prepared.items.len);
+        for (setups, d.prepared.items) |*to, from| to.* = try from.dupe(arena);
+        print_setups = setups;
+        printed = try arena.dupe(Printed, d.printed.items);
+        d.clearPrints();
         actions = try arena.dupe(NotificationAction, d.actions.items);
         d.actions.clearRetainingCapacity();
         // A sign-in's scheme redirect is zui's too (its token already
@@ -4502,6 +5076,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // And by a held rebuild of the frame that heard them, which hears
     // nothing: they live one frame, not until the next input.
     if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
+    // The debug server hears that the portals answered, never with what.
+    if (ui.debug) |dbg| if (!ui.hold_events) notePortals(dbg, @backingInt(ui.building), opened, chosen, picked_colors, print_setups, printed, actions, secret_answers);
     // Requests answered too.
     // Chunks first: a stream's answer waits for its last one.
     const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
@@ -4514,6 +5090,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const signing_in = try ui.sign_in.pending(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
+    // Actions a debug client fired for this window (#946), before the frame's own.
+    const debug_fired: std.ArrayList([]const u8) = if (ui.hold_events) .empty else if (ui.debug) |d| try d.takeFired(@backingInt(ui.building), arena) else .empty;
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -4595,9 +5173,15 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
+        .debug = if (ui.hold_events) null else ui.debug,
+        .fired = debug_fired,
+        .debug_fired = debug_fired.items.len > 0,
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,
+        .print_setups = print_setups,
+        .printed = printed,
+        .glyphs = &ui.glyphs,
         .notification_actions = actions,
         .activations = activations,
         .tray_events = tray_events,
@@ -4631,6 +5215,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .contrast_warned = &ui.contrast_warned,
         .system = &ui.system,
         .reduced_motion = ui.reduced_motion,
+        .focus_visible_always = ui.focus_visible == .always,
         .direction = ui.direction orelse if (ui.locale) |l| l.direction() else .ltr,
         .store = &ui.store,
         .input = &ui.input,
@@ -7229,6 +7814,132 @@ test "#810: without a window list, foreignWindows is null and nothing is watched
     try testing.expectEqual(0, win.foreign_watched);
 }
 
+test "#924: a frame listing the outputs starts the watch and sees them once they come; a change builds every window without input" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const one = [_]platform_frame.Output{.{ .name = "DP-1", .width = 1707, .height = 960, .scale = 1.5 }};
+    const two = [_]platform_frame.Output{ one[0], .{ .name = "HDMI-1", .description = "TV", .width = 1920, .height = 1080 } };
+    // A frame that never asks: nothing watched.
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var win: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer win.close();
+        win.setOutputs(&one);
+        const Quiet = struct {
+            fn build(_: *@This(), _: *Frame) !void {}
+        };
+        var q: Quiet = .{};
+        try ui.run(std.testing.io, &win, &q, Quiet.build);
+        try testing.expectEqual(0, win.outputs_watched);
+    }
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.setOutputs(&one);
+    win.advance(1000);
+    const App = struct {
+        win: *Headless,
+        two: []const platform_frame.Output,
+        first: usize = 99,
+        main_last: usize = 0,
+        other_last: usize = 0,
+        other: ?WindowId = null,
+        changed: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            const list = f.outputs() orelse return error.TestNoList;
+            if (f.window_id != .main) {
+                app.other_last = list.len;
+                return;
+            }
+            if (app.first == 99) app.first = list.len;
+            app.main_last = list.len;
+            if (app.other == null) app.other = try f.openWindow(.{ .width = 4, .height = 4 });
+            if (list.len == 1 and app.other_last == 1 and !app.changed) {
+                try testing.expectEqualStrings("DP-1", list[0].name);
+                try testing.expectEqual(1.5, list[0].scale);
+                app.changed = true;
+                app.win.setOutputs(app.two); // a monitor plugged in
+            }
+        }
+    };
+    var app: App = .{ .win = &win, .two = &two };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(0, app.first); // asked, not yet watched
+    try testing.expect(app.changed);
+    try testing.expectEqual(2, app.main_last);
+    try testing.expectEqual(2, app.other_last);
+    try testing.expectEqual(1, win.outputs_watched);
+}
+
+test "#924: asked only by the frame that took input, the outputs are still watched; without outputs, null and nothing watched" {
+    const Headless = @import("../platform/headless/Window.zig");
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var win: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer win.close();
+        win.setOutputs(&.{});
+        const App = struct {
+            fn build(_: *@This(), f: *Frame) !void {
+                for (f.events) |e| if (e == .key) {
+                    _ = f.outputs();
+                };
+            }
+        };
+        var app: App = .{};
+        win.advance(1000);
+        win.inject(.{ .key = .{ .code = 30, .pressed = true } });
+        try ui.run(std.testing.io, &win, &app, App.build);
+        try testing.expectEqual(1, win.outputs_watched);
+    }
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const App = struct {
+        nulls: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.outputs() == null) app.nulls += 1;
+        }
+    };
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.nulls > 0);
+    try testing.expectEqual(0, win.outputs_watched);
+    // A frame begun outside `run` has no window to ask.
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectEqual(null, f.outputs());
+    try f.end();
+}
+
+test "#924: outputs the system lists only after a frame first asked are watched once they come" {
+    const Headless = @import("../platform/headless/Window.zig");
+    const one = [_]platform_frame.Output{.{ .name = "DP-1", .width = 1920, .height = 1080 }};
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    const App = struct {
+        win: *Headless,
+        one: []const platform_frame.Output,
+        nulls: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            if (f.outputs() != null) return;
+            app.nulls += 1;
+            // The system's list comes after the first asking frame.
+            if (app.nulls == 1) f.redrawIn(10) else app.win.setOutputs(app.one);
+        }
+    };
+    var app: App = .{ .win = &win, .one = &one };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.nulls);
+    try testing.expectEqual(1, win.outputs_watched);
+    const listed = try win.outputList(testing.allocator);
+    defer testing.allocator.free(listed);
+    try testing.expectEqual(1, listed.len);
+}
+
 test "without a desktop, notifying says there's no portal" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();
@@ -7330,6 +8041,526 @@ test "a file chosen from a frame: the portal's answer wakes the loop and the nex
     try testing.expectEqual(app.id, app.heard[1][0].id);
     try testing.expectEqual(.chosen, app.heard[1][0].result);
     try testing.expectEqualStrings("/home/me/notes today.txt", app.heard[1][0].paths[0]);
+}
+
+test "#812: without a desktop, printing says there's no portal" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.NoPortal, f.print(.{ .title = "Report" }));
+    try testing.expectError(error.NoPortal, f.printPages(null, "Report", &.{}));
+    try testing.expectEqual(0, f.print_setups.len);
+    try testing.expectEqual(0, f.printed.len);
+}
+
+test "#812: a page is drawn apart from the window: at scale 1, no node, region, Tab stop or command left behind, its button deaf" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    // The same widget on the window and the page (an app printing what
+    // it shows): the page's has an id of its own.
+    const Same = struct {
+        fn button(f: *Frame, label: []const u8) !bool {
+            return widgets.button(f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, label, .{});
+        }
+    };
+    var pressed: [2][2]bool = undefined;
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.click(&t.ui, 10, 10);
+        var f = try t.frame(200, 100, 2);
+        pressed[frame][0] = try Same.button(&f, "Window");
+        try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 50, .h = 50 } });
+        const commands = f.list.commands.items.len;
+        const nodes = f.semantics.nodes.items.len;
+        const regions = f.input.?.next.items.len;
+        var page = try f.beginPage(400, 300);
+        try testing.expectEqual(1, f.scale);
+        try testing.expectEqual(400, f.client.w);
+        try testing.expectEqual(null, f.clip()); // the window's clip isn't the page's
+        try testing.expectEqual(0, f.list.commands.items.len);
+        try widgets.label(&f, .{ .x = 20, .y = 40, .w = 200, .h = 20 }, "Page", .{});
+        pressed[frame][1] = try Same.button(&f, "Page");
+        try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 10, .h = 10 } }); // left open: the page's own
+        const got = try page.end();
+        try testing.expectEqual(400, got.width);
+        try testing.expectEqual(300, got.height);
+        try testing.expect(got.commands.len > 2);
+        try testing.expectEqual(2, f.scale);
+        try testing.expectEqual(200, f.client.w);
+        try testing.expectEqual(50, f.clip().?.w);
+        try testing.expectEqual(commands, f.list.commands.items.len);
+        try testing.expectEqual(nodes, f.semantics.nodes.items.len);
+        try testing.expectEqual(regions, f.input.?.next.items.len);
+        try testing.expect(!f.inert);
+        try f.draw(.pop_clip);
+        try f.end();
+    }
+    try testing.expectEqualSlices(bool, &.{ true, false }, &pressed[1]);
+}
+
+test "#812 review: a page's widgets are its own: the window's dialog, focus and nodes untouched; the page's dialog and toasts drawn on it, over it, nothing of them in the window" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Built = struct {
+        // One call on the window and on the page: one `@src()`.
+        fn dialog(f: *Frame, open: *bool) !void {
+            if (try widgets.beginDialog(f, @src(), open, 120, 80, .{ .title = "Sure?" })) |d| {
+                _ = try widgets.button(f, @src(), d.rect, "OK", .{});
+                try d.end();
+            }
+        }
+    };
+    var window_open = true;
+    var toasts: widgets.Toasts = .{};
+    for (0..2) |frame| {
+        if (frame == 1) t_ui.key(&t.ui, .escape);
+        _ = toasts.show("Saved", .{});
+        var f = try t.frame(300, 200, 1);
+        _ = try widgets.button(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, "Window", .{});
+        const button_node = f.semantics.nodes.items.len - 1;
+        const button_id = f.semantics.nodes.items[button_node].id;
+        const focused = f.input.?.focused;
+        var page_open = true;
+        var page = try f.beginPage(400, 300);
+        try widgets.label(&f, .{ .x = 0, .y = 0, .w = 100, .h = 20 }, "Page", .{});
+        const base = f.list.commands.items.len;
+        try Built.dialog(&f, &page_open);
+        _ = try widgets.toasts(&f, @src(), &toasts);
+        try f.describeBy(button_id, "from the page");
+        f.focus(button_id);
+        const got = try page.end();
+        // Its dialog isn't the window's: the window's Escape isn't its.
+        try testing.expect(page_open);
+        try testing.expect(!f.escape_taken);
+        var backdrop: ?usize = null;
+        for (got.commands, 0..) |c, i| if (c == .rect and c.rect.color.a == 0x80 and c.rect.bounds.w == 400) {
+            backdrop = i;
+        };
+        try testing.expect(backdrop.? >= base); // over the page's own
+        try testing.expectEqual(0, f.layers.items.len);
+        try testing.expectEqual(0, f.dialogs.items.len);
+        try testing.expectEqual(focused, f.input.?.focused);
+        try testing.expectEqualStrings("", f.semantics.nodes.items[button_node].description);
+        try Built.dialog(&f, &window_open);
+        try f.end();
+        var traps: usize = 0;
+        for (f.input.?.next.items) |r| traps += @intFromBool(r.sense.trap);
+        try testing.expectEqual(@as(usize, @intFromBool(window_open)), traps); // the window's dialog's alone
+        for (f.list.commands.items) |c| if (c == .rect) try testing.expect(c.rect.bounds.w != 400);
+    }
+    try testing.expect(!window_open); // its Escape
+}
+
+test "#812 review: a page is drawn in the light theme (its high contrast in high contrast), with motion cut and no frames asked" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    for ([_]bool{ false, true }) |high| {
+        var f = try t.frame(300, 200, 1);
+        f.high_contrast = high;
+        f.reduced_motion = false;
+        f.popup_native = true;
+        const theme = f.theme;
+        var page = try f.beginPage(400, 300);
+        const want = if (high) Theme.light.highContrast() else Theme.light;
+        try testing.expectEqual(want.colors.text, f.theme.colors.text);
+        try testing.expectEqual(want.colors.background, f.theme.colors.background);
+        try testing.expect(f.reduceMotion());
+        f.redrawIn(10);
+        f.redraw = true;
+        // A popup on a page is on the page, not a surface of its own.
+        try testing.expect(!try f.pushPopup(.popup, .{ .key = 7, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 20, .height = 20 }));
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 1, .y = 2, .w = 3, .h = 4 }, .color = .hex(0x123456) } });
+        try f.popLayer();
+        try testing.expectEqual(0, f.popup_asks.items.len);
+        const got = try page.end();
+        try testing.expect(got.commands[got.commands.len - 1] == .rect);
+        try testing.expect(f.popup_native);
+        f.popup_native = false;
+        try testing.expectEqual(theme, f.theme);
+        try testing.expect(!f.reduceMotion());
+        try testing.expectEqual(null, f.redraw_in);
+        try testing.expect(!f.redraw);
+        // The window's own again: its focus moves.
+        const id = f.id(@src(), 0);
+        f.focus(id);
+        try testing.expectEqual(id, f.input.?.focused);
+        try f.end();
+    }
+}
+
+test "#812 review: a page given up (`cancel`, an errdefer) leaves the frame as it was: the window built after it as if it never was" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Page = struct {
+        fn draw(f: *Frame) !pdf_writer.Page {
+            var page = try f.beginPage(400, 300);
+            errdefer page.cancel();
+            try f.pushLayer(.modal);
+            try f.dialogs.append(f.arena, f);
+            try f.popups.append(f.arena, f);
+            try f.beginNode(.{ .role = .group, .label = "Half", .bounds = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+            try f.pushId(f.id(@src(), 1));
+            try f.pushTheme(Theme.dark);
+            try f.draw(.{ .push_clip = .{ .x = 0, .y = 0, .w = 10, .h = 10 } });
+            if (f.list.commands.items.len > 0) return error.OutOfMemory;
+            return page.end();
+        }
+    };
+    var f = try t.frame(300, 200, 2);
+    const theme = f.theme;
+    try testing.expectError(error.OutOfMemory, Page.draw(&f));
+    try testing.expectEqual(2, f.scale);
+    try testing.expectEqual(300, f.width);
+    try testing.expectEqual(theme, f.theme);
+    try testing.expectEqual(0, f.list.commands.items.len);
+    try testing.expectEqual(0, f.layers.items.len);
+    try testing.expectEqual(0, f.open_layers.items.len);
+    try testing.expectEqual(0, f.semantics.nodes.items.len);
+    try testing.expectEqual(0, f.semantics.open.items.len);
+    try testing.expectEqual(0, f.themes.items.len);
+    try testing.expectEqual(0, f.scopes.items.len);
+    try testing.expectEqual(0, f.dialogs.items.len);
+    try testing.expectEqual(0, f.popups.items.len);
+    try testing.expect(!f.inert);
+    try testing.expectEqual(null, f.clip());
+    _ = try widgets.button(&f, @src(), .{ .x = 0, .y = 0, .w = 100, .h = 30 }, "Window", .{});
+    try testing.expectEqual(0, f.semantics.nodes.items[0].depth);
+    try f.end(); // its asserts: nothing left open
+}
+
+test "review of #961: a page hears none of the window's events, has a dialog stack and focus group of its own; the window's untouched, cancelled too" {
+    const t_ui = @import("../widgets/test_ui.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const Page = struct {
+        fn draw(f: *Frame, toasts: *widgets.Toasts, cancel: bool) !void {
+            var page = try f.beginPage(400, 300);
+            errdefer page.cancel();
+            try testing.expectEqual(0, f.events.len); // the window's Escape isn't the page's
+            try testing.expectEqual(null, f.focus_group);
+            var open = true;
+            if (try widgets.beginDialog(f, @src(), &open, 120, 80, .{ .title = "Page" })) |d| {
+                _ = try widgets.button(f, @src(), d.rect, "OK", .{});
+                try d.end();
+            }
+            _ = try widgets.toasts(f, @src(), toasts);
+            try f.beginFocusGroup(f.id(@src(), 0), .{});
+            if (cancel) {
+                page.cancel();
+                return;
+            }
+            f.endFocusGroup();
+            _ = try page.end();
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        var toasts: widgets.Toasts = .{};
+        _ = toasts.show("Saved", .{});
+        t_ui.key(&t.ui, .escape);
+        var f = try t.frame(300, 200, 1);
+        const events = f.events;
+        try testing.expect(events.len > 0);
+        // A window dialog opening this frame, a page drawn inside it.
+        var open = true;
+        const d = (try widgets.beginDialog(&f, @src(), &open, 200, 150, .{ .title = "Window", .key = @intFromBool(cancel) })).?;
+        _ = try widgets.button(&f, @src(), d.rect, "Print", .{});
+        const group = f.id(@src(), 0);
+        try f.beginFocusGroup(group, .{});
+        try Page.draw(&f, &toasts, cancel);
+        try testing.expectEqual(1, toasts.len); // its toasts kept: no Escape heard
+        try testing.expectEqual(events.ptr, f.events.ptr);
+        try testing.expectEqual(group, f.focus_group.?.id);
+        f.endFocusGroup();
+        try testing.expectEqual(1, f.dialogs.items.len);
+        try d.end();
+        // The window dialog's first control focused as it opened.
+        const print = for (f.semantics.nodes.items) |n| {
+            if (std.mem.eql(u8, n.label, "Print")) break n.id;
+        } else return error.NoNode;
+        try testing.expectEqual(print, f.input.?.focused);
+        try f.end();
+    }
+}
+
+test "#812 review: no pages to print are refused before anything is written; a bus that can't pass files before the PDF is made" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |fds| {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var t: TestDesktop = try .initFds(&ui, fds);
+        defer t.bus.deinit();
+        var f = try ui.begin(8, 4, 1);
+        try testing.expectError(error.InvalidOptions, f.printPages(null, "x", &.{}));
+        var page = try f.beginPage(100, 100);
+        const pages = [_]pdf_writer.Page{try page.end()};
+        if (!fds) {
+            // Asked before the PDF is made: no memory spent on it.
+            var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+            ui.desktop.?.gpa = failing.allocator();
+            defer ui.desktop.?.gpa = testing.allocator;
+            try testing.expectError(error.NoPortal, f.printPages(null, "x", &pages));
+        }
+        try testing.expect(ui.desktop.?.canPrint() == fds);
+        try testing.expectEqual(0, ui.desktop.?.opens.items.len);
+        try f.end();
+    }
+}
+
+test "#812: printing end to end: the dialog's answer, a page drawn at its size, the PDF as an fd, how it went" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const wire = @import("../platform/dbus/wire.zig");
+    const Headless = @import("../platform/headless/Window.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const pdf = @import("../media/pdf/pdf.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .initFds(&ui, true);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        keep: *std.heap.ArenaAllocator,
+        frames: usize = 0,
+        dialog: u32 = 0,
+        job: u32 = 0,
+        setup: ?PrintSetup = null,
+        heard: ?Printed = null,
+        text: []u8 = &.{},
+        size: [2]f32 = .{ 0, 0 },
+
+        fn respond(app: *@This(), handle: []const u8, results: []const u8) !void {
+            try app.t.bus.signal(handle, "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = results });
+        }
+
+        fn answer(app: *@This(), call: wire.Message, handle: []const u8) !void {
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.objectPath(handle);
+            try app.t.bus.reply(call, .{ .signature = "o", .bytes = body.items });
+        }
+
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.print_setups) |p| if (p.id == app.dialog) {
+                app.setup = try p.dupe(app.keep.allocator()); // the frame's arena goes with it
+                const size = p.page_setup.pageSize();
+                app.size = .{ size.width, size.height };
+                var page = try f.beginPage(size.width, size.height);
+                const r = p.page_setup.printable();
+                try widgets.label(f, .{ .x = r.x, .y = r.y, .w = r.w, .h = 24 }, "Hello", .{});
+                const pages = [_]pdf_writer.Page{try page.end()};
+                app.job = try f.printPages(p.token, "Doc", &pages);
+                var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+                defer call.deinit(testing.allocator);
+                try testing.expectEqualStrings("Print", call.message.header.fields.member.?);
+                var r2 = call.message.reader();
+                _ = try r2.string();
+                try testing.expectEqualStrings("Doc", try r2.string());
+                const fd = call.takeFd(try r2.unixFd()) orelse return error.TestNoFd;
+                defer _ = std.os.linux.close(fd);
+                var bytes: std.ArrayList(u8) = .empty;
+                defer bytes.deinit(testing.allocator);
+                var buf: [4096]u8 = undefined;
+                while (true) {
+                    const n = std.os.linux.read(fd, &buf, buf.len);
+                    if (std.os.linux.errno(n) != .SUCCESS or n == 0) break;
+                    try bytes.appendSlice(testing.allocator, buf[0..n]);
+                }
+                var d = try pdf.Document.open(testing.allocator, bytes.items, .{});
+                defer d.deinit();
+                app.text = try d.textOf(testing.allocator, 0);
+                try app.answer(call.message, "/org/freedesktop/portal/desktop/request/1_1/b");
+                try app.respond("/org/freedesktop/portal/desktop/request/1_1/b", &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+            };
+            for (f.printed) |p| if (p.id == app.job) {
+                app.heard = p;
+            };
+            if (app.frames != 1) return;
+            app.dialog = try f.print(.{ .title = "Doc" });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("PreparePrint", call.message.header.fields.member.?);
+            try app.answer(call.message, "/org/freedesktop/portal/desktop/request/1_1/a");
+            var body: std.ArrayList(u8) = .empty;
+            defer body.deinit(testing.allocator);
+            var w: wire.Writer = .init(testing.allocator, &body);
+            try w.uint32(0);
+            const dict = try w.beginArray('{');
+            try w.structure();
+            try w.string("token");
+            try w.variant("u");
+            try w.uint32(3);
+            try w.endArray(dict);
+            try app.respond("/org/freedesktop/portal/desktop/request/1_1/a", body.items);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000); // time for both round trips
+    var keep: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer keep.deinit();
+    var app: App = .{ .t = &t, .keep = &keep };
+    defer testing.allocator.free(app.text);
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(3, app.setup.?.token);
+    try testing.expectApproxEqAbs(793.7, app.size[0], 0.05); // A4: none said
+    try testing.expect(std.mem.indexOf(u8, app.text, "Hello") != null);
+    try testing.expectEqual(app.job, app.heard.?.id);
+    try testing.expectEqual(.printed, app.heard.?.result);
+}
+
+test "#812: a print portal that never answers blocks nothing: the run ends, nothing heard" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .initFds(&ui, true);
+    defer t.bus.deinit();
+    const App = struct {
+        frames: usize = 0,
+        heard: usize = 0,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            app.heard += f.print_setups.len + f.printed.len;
+            if (app.frames == 1) {
+                _ = try f.print(.{});
+                var page = try f.beginPage(100, 100);
+                const pages = [_]pdf_writer.Page{try page.end()};
+                _ = try f.printPages(null, "x", &pages);
+            }
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    var app: App = .{};
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expectEqual(2, app.frames); // the first, then the close
+    try testing.expectEqual(0, app.heard);
+}
+
+/// The portal's side of a save dialog: `call` answered with its Request,
+/// then chose `uri`.
+fn answerSave(t: *TestDesktop, call: @import("../platform/dbus/wire.zig").Message, uri: []const u8) !void {
+    const wire = @import("../platform/dbus/wire.zig");
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    var w: wire.Writer = .init(testing.allocator, &body);
+    try w.objectPath("/org/freedesktop/portal/desktop/request/1_1/s");
+    try t.bus.reply(call, .{ .signature = "o", .bytes = body.items });
+    body.clearRetainingCapacity();
+    w = .init(testing.allocator, &body);
+    try w.uint32(0);
+    const dict = try w.beginArray('{');
+    try w.structure();
+    try w.string("uris");
+    try w.variant("as");
+    const uris = try w.beginArray('s');
+    try w.string(uri);
+    try w.endArray(uris);
+    try w.endArray(dict);
+    try t.bus.signal("/org/freedesktop/portal/desktop/request/1_1/s", "org.freedesktop.portal.Request", "Response", .{ .signature = "ua{sv}", .bytes = body.items });
+}
+
+test "#813: exported as a PDF: the save dialog filtered to PDFs, \"Untitled.pdf\" suggested, the page saved where chosen" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Headless = @import("../platform/headless/Window.zig");
+    const widgets = @import("../widgets/widgets.zig");
+    const pdf = @import("../media/pdf/pdf.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const uri = try std.fmt.allocPrint(testing.allocator, "file://{s}/my%20doc.pdf", .{dir});
+    defer testing.allocator.free(uri);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    const App = struct {
+        t: *TestDesktop,
+        uri: []const u8,
+        frames: usize = 0,
+        id: u32 = 0,
+        saved: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            app.frames += 1;
+            for (f.chosen) |c| if (c.id == app.id and c.result == .chosen) {
+                var page = try f.beginPage(400, 200);
+                try widgets.label(f, .{ .x = 20, .y = 20, .w = 300, .h = 24 }, "Saved", .{});
+                const pages = [_]pdf_writer.Page{try page.end()};
+                try f.savePdf(c.paths[0], &pages, .{});
+                app.saved = true;
+            };
+            if (app.frames != 1) return;
+            const text_filter = [_]file_chooser.Filter{.{ .name = "Text", .globs = &.{"*.txt"} }};
+            app.id = try f.exportPdf(.{ .title = "Export", .filters = &text_filter });
+            var add = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            add.deinit(testing.allocator);
+            var call = try TestDesktop.test_bus.waitMessage(&app.t.bus);
+            defer call.deinit(testing.allocator);
+            try testing.expectEqualStrings("SaveFile", call.message.header.fields.member.?);
+            const body = call.message.body;
+            try testing.expect(std.mem.indexOf(u8, body, "Untitled.pdf") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "application/pdf") != null);
+            try testing.expect(std.mem.indexOf(u8, body, "*.pdf").? < std.mem.indexOf(u8, body, "*.txt").?); // PDF first
+            try answerSave(app.t, call.message, app.uri);
+        }
+    };
+    var win: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer win.close();
+    win.advance(1000);
+    var app: App = .{ .t = &t, .uri = uri };
+    try ui.run(std.testing.io, &win, &app, App.build);
+    try testing.expect(app.saved);
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "my doc.pdf", testing.allocator, .limited(1 << 24));
+    defer testing.allocator.free(bytes);
+    var d = try pdf.Document.open(testing.allocator, bytes, .{});
+    defer d.deinit();
+    const text = try d.textOf(testing.allocator, 0);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings("Saved", text);
+}
+
+test "#813: an export keeps the app's suggested name; strings that aren't D-Bus strings refused; no saving outside run nor of no pages, nor exporting without a desktop" {
+    {
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        var f = try ui.begin(8, 4, 1);
+        try testing.expectError(error.NoPortal, f.exportPdf(.{}));
+        try testing.expectError(error.NoIo, f.savePdf("/nowhere/x.pdf", &.{.{ .commands = &.{}, .width = 10, .height = 10 }}, .{}));
+        try testing.expectError(error.InvalidOptions, f.savePdf("/nowhere/x.pdf", &.{}, .{})); // a PDF of no pages
+        try f.end();
+    }
+    if (builtin.os.tag != .linux) return;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var t: TestDesktop = try .init(&ui);
+    defer t.bus.deinit();
+    var f = try ui.begin(8, 4, 1);
+    try testing.expectError(error.InvalidOptions, f.exportPdf(.{ .title = "a\x00b" }));
+    _ = try f.exportPdf(.{ .current_name = "Report.pdf" });
+    var add = try TestDesktop.test_bus.waitMessage(&t.bus);
+    add.deinit(testing.allocator);
+    var call = try TestDesktop.test_bus.waitMessage(&t.bus);
+    defer call.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "Report.pdf") != null);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "Untitled") == null);
+    try testing.expect(std.mem.indexOf(u8, call.message.body, "*.pdf") != null);
+    try f.end();
 }
 
 /// What `Frame.dropMedia` and `pasteMedia` take, best first (#883): a
@@ -8622,11 +9853,16 @@ const TestDesktop = struct {
     bus: Connection,
 
     fn init(ui: *Ui) !TestDesktop {
+        return initFds(ui, false);
+    }
+
+    /// As `init`; `fds`: whether fds may be passed.
+    fn initFds(ui: *Ui, fds: bool) !TestDesktop {
         const linux = std.os.linux;
         var sp: [2]linux.fd_t = undefined;
         try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
-        ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
-        var t: TestDesktop = .{ .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = false, .guid = @splat('0') } };
+        ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = fds, .guid = @splat('0') });
+        var t: TestDesktop = .{ .bus = .{ .gpa = testing.allocator, .fd = sp[1], .unix_fds = fds, .guid = @splat('0') } };
         errdefer t.bus.deinit();
         for (0..2) |_| {
             var m = try test_bus.waitMessage(&t.bus);
@@ -9356,6 +10592,291 @@ test "#808: the compositor's locked coming in a turn of its own: the app's frame
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, LockApp.build);
     try testing.expectEqual(.locked, app.state);
+}
+
+/// An app of layer or lock surfaces alone (#925): what each window's
+/// frames heard, by its place among `ids`.
+const Surfaces = struct {
+    ids: [4]WindowId = undefined,
+    len: usize = 0,
+    main: u32 = 0,
+    frames: [4]u32 = @splat(0),
+    posts: [4]u32 = @splat(0),
+    keys: [4]u32 = @splat(0),
+    clicks: [4]u32 = @splat(0),
+    main_open: ?bool = null,
+    state: platform_frame.LockState = .none,
+    unlock: bool = false,
+    /// A Quit shared by every window: closes the main one.
+    quit: bool = false,
+
+    fn build(app: *Surfaces, f: *Frame) !void {
+        if (f.window_id == .main) {
+            app.main += 1;
+            return;
+        }
+        const k = for (app.ids[0..app.len], 0..) |x, i| {
+            if (x == f.window_id) break i;
+        } else blk: {
+            app.ids[app.len] = f.window_id;
+            app.len += 1;
+            break :blk app.len - 1;
+        };
+        app.frames[k] += 1;
+        app.posts[k] += @intCast(f.posts.len);
+        app.main_open = f.windowOpen(.main);
+        for (f.events) |e| if (e == .key) {
+            app.keys[k] += 1;
+        };
+        const i = try f.interact(f.id(@src(), 0), .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .click = true });
+        if (i.clicked) app.clicks[k] += 1;
+        if (f.isLockSurface()) {
+            app.state = f.lockState();
+            if (app.unlock) f.unlockSession();
+        }
+        if (app.quit) f.closeWindowOf(.main);
+    }
+
+    fn at(app: *const Surfaces, id: WindowId) usize {
+        for (app.ids[0..app.len], 0..) |x, i| if (x == id) return i;
+        unreachable;
+    }
+};
+
+test "#925: layer surfaces asked before run with no main window: the main one never built; they hear what's no window's; run returns as the last ends" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    const b = try ui.openWindow(.{ .layer = .{ .width = 4, .height = 4 } });
+    try ui.post(.{ .kind = 1, .value = 1 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, app.main);
+    try testing.expectEqual(0, w.presented);
+    try testing.expectEqual(false, app.main_open.?);
+    try testing.expect(app.frames[app.at(a)] > 0 and app.frames[app.at(b)] > 0);
+    try testing.expectEqual(1, app.posts[app.at(a)]); // the first open hears it
+    try testing.expectEqual(0, app.posts[app.at(b)]);
+    // A key and a click in one turn, on the first.
+    const pa = ui.platformWindow(Headless, a).?;
+    pa.inject(.{ .key = .{ .code = 30, .pressed = true } });
+    clickAt(pa, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.keys[app.at(a)]);
+    try testing.expectEqual(1, app.clicks[app.at(a)]);
+    try testing.expectEqual(0, app.main);
+    // The first ended: the second hears; then it ends, and run returns.
+    pa.endLayer();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!ui.windows.isOpen(a));
+    try ui.post(.{ .kind = 1, .value = 2 });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.posts[app.at(b)]);
+    ui.platformWindow(Headless, b).?.endLayer();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!ui.windows.isOpen(b));
+    try testing.expect(!w.ended); // returned for that, not the time
+    try testing.expectEqual(0, app.main);
+}
+
+test "#925: nothing asked before run with no main window: run returns after its first turn" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!w.ended);
+    try testing.expectEqual(0, app.main);
+    // A layer that can't be made: the same.
+    w.layer_shell = false;
+    _ = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(!w.ended);
+    try testing.expectEqual(0, app.main + app.len);
+}
+
+test "#925: Ui.lockSession before run with no main window: a lock surface an output; unlocked, run returns; refused, at once" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 2;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(2, app.len);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(0, app.main);
+    app.unlock = true;
+    clickAt(ui.platformWindow(Headless, app.ids[0]).?, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, ui.windows.open.items.len);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try testing.expect(!w.ended);
+
+    // Refused: nothing open, run returns at once.
+    var r: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer r.close();
+    r.lock_refuse = true;
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var app2: Surfaces = .{};
+    ui2.lockSession();
+    r.advance(1000);
+    try ui2.run(std.testing.io, &r, &app2, Surfaces.build);
+    try testing.expect(!r.ended);
+    try testing.expectEqual(0, app2.len + app2.main);
+}
+
+test "#925: closing the main window that isn't there, from a layer's or a lock surface's frame, ends nothing" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 1;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{ .quit = true };
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(w.ended); // ran its time out: the layer and the lock stay
+    try testing.expect(ui.windows.isOpen(a));
+    try testing.expectEqual(.locked, ui.windows.lock_state);
+    try testing.expectEqual(0, app.main);
+    // Unlocked and the layer ended: now run returns.
+    app.unlock = true;
+    ui.platformWindow(Headless, a).?.endLayer();
+    clickAt(ui.platformWindow(Headless, app.ids[1]).?, 1, 1);
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(0, ui.windows.open.items.len);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try testing.expect(!w.ended);
+}
+
+test "#925: a lock with no output yet keeps run going; locking, then an output: its surface built" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 0;
+    w.lock_later = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    ui.lockSession();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expect(w.ended); // waited the time out
+    try testing.expectEqual(.locking, ui.windows.lock_state);
+    w.lock_outputs = 1;
+    w.answerLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try testing.expectEqual(1, app.len);
+    try testing.expectEqual(.locked, app.state);
+    try testing.expectEqual(0, app.main);
+}
+
+/// The windows `accessibleViews` gives screen readers, by id, the main
+/// one where `main_at` puts it (0) or left out.
+fn expectAccessibleOrder(ui: *const Ui, want: []const WindowId) !void {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    var others: [Bridge.max_windows]Bridge.View = undefined;
+    const v = ui.accessibleViews(true, &others);
+    var got: [Bridge.max_windows + 1]WindowId = undefined;
+    var n: usize = 0;
+    for (v.others, 0..) |o, i| {
+        if (v.main_at == @as(u32, @intCast(i))) {
+            got[n] = .main;
+            n += 1;
+        }
+        got[n] = @fromBackingInt(o.window);
+        n += 1;
+    }
+    if (v.main_at) |m| if (m >= v.others.len) {
+        got[n] = .main;
+        n += 1;
+    };
+    try testing.expectEqualSlices(WindowId, want, got[0..n]);
+}
+
+test "#926: locking and locked, screen readers see the lock surfaces first, the focused one first of all; unlocked, the app's order" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    w.lock_outputs = 2;
+    w.lock_later = true;
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const settings = try ui.openWindow(.{ .title = "Settings", .width = 6, .height = 3 });
+    var app: LockApp = .{ .ask = true };
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locking, ui.windows.lock_state);
+    try testing.expectEqual(2, app.lock_len);
+    const a = app.lock_ids[0];
+    const b = app.lock_ids[1];
+    // Locking: the compositor may send the keyboard to them already.
+    try expectAccessibleOrder(&ui, &.{ a, b, .main, settings });
+    w.answerLock();
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.locked, ui.windows.lock_state);
+    try expectAccessibleOrder(&ui, &.{ a, b, .main, settings });
+    // The keyboard on the second: it first.
+    ui.platformWindow(Headless, b).?.activated = true;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try expectAccessibleOrder(&ui, &.{ b, a, .main, settings });
+    // Unlocked: the order is back.
+    app.ask = false;
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, LockApp.build);
+    try testing.expectEqual(.none, ui.windows.lock_state);
+    try expectAccessibleOrder(&ui, &.{ .main, settings });
+}
+
+test "#926: the main window gone, or never there (#925), isn't one screen readers see" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .connect(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var app: Surfaces = .{};
+    const a = try ui.openWindow(.{ .layer = .{ .width = 6, .height = 2 } });
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, Surfaces.build);
+    try expectAccessibleOrder(&ui, &.{a});
+    // The main window retired (#563): the same.
+    var m: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer m.close();
+    var ui2 = Ui.init(testing.allocator);
+    defer ui2.deinit();
+    var two: TwoWindows = .{};
+    const other = try ui2.openWindow(.{ .width = 6, .height = 3 });
+    m.advance(1000);
+    try ui2.run(std.testing.io, &m, &two, TwoWindows.build);
+    try expectAccessibleOrder(&ui2, &.{ .main, other });
+    m.inject(.close);
+    m.advance(1000);
+    try ui2.run(std.testing.io, &m, &two, TwoWindows.build);
+    try testing.expect(m.retired);
+    try expectAccessibleOrder(&ui2, &.{other});
 }
 
 test "#686: a window opened with a parent is its dialog, modal when asked" {
@@ -11257,4 +12778,155 @@ test "#920 review: an image under a modal's trap doesn't take the focus; one abo
     const nodes = f.semantics.nodes.items;
     try testing.expect(!nodes[nodes.len - 2].state.takes_focus);
     try testing.expect(nodes[nodes.len - 1].state.takes_focus);
+}
+
+/// Test-only (#943 review): a debug server with no socket, its notes kept
+/// in `buf`. Linux only (the server's sockets): skipped elsewhere.
+fn testDebugServer(buf: []u8) !DebugServer {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    return .{ .gpa = testing.allocator, .listener = -1, .path = try testing.allocator.dupeSentinel(u8, "", 0), .epoll = -1, .event_ring = .init(buf) };
+}
+
+/// Test-only: the texts of `s`'s notes of kind `scope`, in order, holding
+/// `has`, as one line each in `out`.
+fn testNotes(s: *DebugServer, scope: []const u8, has: []const u8, out: *std.ArrayList(u8)) !usize {
+    var buf: [16 << 10]u8 = undefined;
+    var rd = s.event_ring.read(.{}, &buf);
+    var n: usize = 0;
+    while (rd.record()) |r| if ((scope.len == 0 or std.mem.eql(u8, r.scope, scope)) and std.mem.indexOf(u8, r.text, has) != null) {
+        try out.appendSlice(testing.allocator, r.text);
+        try out.append(testing.allocator, '\n');
+        n += 1;
+    };
+    return n;
+}
+
+const LateNode = struct {
+    describe: bool = false,
+    fn build(app: *LateNode, f: *Frame) !void {
+        const id = f.id(@src(), 0);
+        const r: DrawList.Rect = .{ .x = 0, .y = 0, .w = 4, .h = 4 };
+        _ = try f.interact(id, r, .{ .focus = true });
+        if (f.input.?.focused != id) f.focus(id);
+        if (app.describe) try f.describe(.{ .id = id, .role = .button, .label = "Late", .bounds = r });
+    }
+};
+
+test "#943 review: a focus noted before its widget had a node is noted again once it has one" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = try testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: LateNode = .{};
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(1, try testNotes(&server, "focus", "\"role\":null", &out));
+    app.describe = true;
+    w.inject(.pointer_leave);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    try testing.expectEqual(1, try testNotes(&server, "focus", "\"label\":\"Late\"", &out));
+    // Told once: later frames add nothing.
+    w.inject(.pointer_leave);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, LateNode.build);
+    try testing.expectEqual(2, try testNotes(&server, "focus", "", &out));
+}
+
+test "#943 review: the keyboard moving between windows is noted: the one losing it first" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = try testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: TwoWindows = .{};
+    const other = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, TwoWindows.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(0, try testNotes(&server, "window", "\"active\"", &out));
+    w.activated = false;
+    ui.platformWindow(Headless, other).?.activated = true;
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, TwoWindows.build);
+    try testing.expectEqual(2, try testNotes(&server, "window", "\"active\"", &out));
+    const lost = std.mem.indexOf(u8, out.items, "\"window\":0,\"open\":true,\"active\":false") orelse return error.NoLeave;
+    const got = std.mem.indexOf(u8, out.items, "\"window\":1,\"open\":true,\"active\":true") orelse return error.NoEnter;
+    try testing.expect(lost < got);
+}
+
+const SecretField = struct {
+    text: std.ArrayList(u8) = .empty,
+    disabled: bool = false,
+    fn build(app: *SecretField, f: *Frame) !void {
+        const text_input = @import("../widgets/text_input.zig");
+        const r = try text_input.textInput(f, @src(), .{ .x = 0, .y = 0, .w = 60, .h = 20 }, testing.allocator, &app.text, .{ .password = true, .disabled = app.disabled });
+        if (!app.disabled and f.input.?.focused != r.id) f.focus(r.id);
+    }
+};
+
+test "#943 review: keys and presses to a password field are never noted, even the frame it is disabled" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = try testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 80, 30, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: SecretField = .{};
+    defer app.text.deinit(testing.allocator);
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, SecretField.build);
+    app.disabled = true;
+    w.inject(.{ .key = .{ .sym = .backspace, .code = 14, .pressed = true } });
+    w.inject(.{ .pointer_motion = .{ .x = 5, .y = 5 } });
+    w.inject(.{ .pointer_button = .{ .button = .left, .pressed = true, .x = 5, .y = 5 } });
+    w.advance(100);
+    try ui.run(testing.io, &w, &app, SecretField.build);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(0, try testNotes(&server, "key", "backspace", &out));
+    // A press on it neither (a motion goes to no widget: told).
+    try testing.expectEqual(0, try testNotes(&server, "pointer", "\"pressed\":true", &out));
+    try testing.expectEqual(1, try testNotes(&server, "pointer", "pointer_motion", &out));
+}
+
+const FailingBuild = struct {
+    fn build(_: *FailingBuild, f: *Frame) !void {
+        if (f.debug) |d| d.note(.{ .action = .{ .window = 0, .name = "boom" } });
+        return error.Boom;
+    }
+};
+
+test "#943 review: a frame whose build fails still lets go of the notes it held" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var buf: [16 << 10]u8 = undefined;
+    var server = try testDebugServer(&buf);
+    defer server.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.debug = &server;
+    var app: FailingBuild = .{};
+    w.advance(100);
+    try testing.expectError(error.Boom, ui.run(testing.io, &w, &app, FailingBuild.build));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectEqual(1, try testNotes(&server, "action", "boom", &out));
+    try testing.expect(!server.held);
 }

@@ -255,6 +255,9 @@ pub const headless = struct {
 /// The debug server: JSON-RPC over a Unix socket for tests and agents
 /// (set `Ui.debug`).
 pub const DebugServer = @import("debug/Server.zig");
+/// Debug tools (#942): the log ring debug clients read (`debug.logFn`
+/// for `std_options.logFn`, or `debug.record` from an app's own).
+pub const debug = @import("debug/debug.zig");
 
 /// The Wayland backend, for apps that connect themselves (a socket of
 /// their own, a test compositor); most use `Window`.
@@ -316,6 +319,9 @@ pub const portal = struct {
     /// portal can (`Frame.canPickColor`), what was picked (`Picked`,
     /// `Frame.picked_colors`).
     pub const screenshot = @import("platform/portal/screenshot.zig");
+    /// Printing (#812): the print dialog's answer (`Prepared`, its
+    /// `PageSetup`), what was printed (`Printed`); `Frame.print`.
+    pub const print = @import("platform/portal/print.zig");
     /// What an app holds off while it works (`Frame.keepAwake`).
     pub const inhibit = @import("platform/portal/inhibit.zig");
     /// Notifications outside the window (`Frame.notify`): what one
@@ -357,6 +363,9 @@ pub const WindowLimits = @import("platform/frame.zig").Limits;
 /// bars (`Frame.foreignWindows`).
 pub const ForeignWindow = @import("platform/frame.zig").ForeignWindow;
 
+/// One of the compositor's outputs (a monitor, `Frame.outputs`).
+pub const Output = @import("platform/frame.zig").Output;
+
 /// A layer surface's options (#807: a panel, dock or on-screen display;
 /// `WindowOptions.layer`), with its stack, keyboard and margins.
 pub const Layer = @import("platform/frame.zig").Layer;
@@ -385,6 +394,11 @@ const NoWindow = struct {
     pub fn openFromEnv(gpa: anytype, env: anytype, title: []const u8, diag: anytype) noreturn {
         _ = .{ gpa, env, title, diag };
         @compileError("zui has no window for this system yet: Linux (Wayland, X11) only until zui v1.0");
+    }
+    /// Never returns: as `openFromEnv` (#925).
+    pub fn connectFromEnv(gpa: anytype, env: anytype, diag: anytype) noreturn {
+        _ = .{ gpa, env, diag };
+        @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
     }
 };
 
@@ -506,14 +520,20 @@ test {
     _ = @import("platform/portal/application.zig");
     _ = @import("platform/portal/file_chooser.zig");
     _ = @import("platform/portal/screenshot.zig");
+    _ = @import("platform/portal/print.zig");
     _ = @import("platform/portal/tray.zig");
     _ = @import("platform/portal/secrets.zig");
     _ = @import("core/tray.zig");
+    _ = @import("debug/log.zig");
+    _ = @import("debug/events.zig");
+    _ = @import("debug/discover.zig");
+    _ = @import("debug/Values.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {
         _ = @import("debug/server_test.zig"); // Unix socket and epoll: Linux only
         _ = @import("debug/mcp_test.zig");
+        _ = @import("debug/cli_test.zig"); // #945
         _ = @import("debug/docs_mcp.zig");
         _ = @import("platform/wayland/Connection.zig");
         _ = @import("platform/wayland/foreign.zig");

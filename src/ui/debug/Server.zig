@@ -28,9 +28,57 @@
 //!   hits, and what the app adds under `app`.
 //! - `windows` → the app's open windows (#562): `[{id, title, width,
 //!   height, focused}]`, the main one's id 0.
+//! - `logs {level?, scopes?, last?, follow?}` → the app's log lines kept
+//!   (#942, `log.zig`'s ring): `[{seq, time, level, scope, text}]`, oldest
+//!   first, at `level` ("error", "warning", "info", "debug"; the least
+//!   kept, `debug` by default) or more severe, of `scopes` (at most 16
+//!   names; all when left out), the `last` (at most 10000) of them. With
+//!   `follow: true` later lines come as `log` notifications (`{"method":
+//!   "log", "params": {seq, time, level, scope, text}}`) until the
+//!   connection ends or another `logs` replaces it; lines the ring let go
+//!   before a slow client read them are a `dropped` notification
+//!   (`{stream: "logs", count}`). `time` is ms since 1970.
+//! - `events {kinds?, window?, last?, follow?}` → what the app heard and
+//!   did lately (#943, `events.zig`): `[{seq, time, kind, window, ...}]`,
+//!   oldest first, of `kinds` (pointer, scroll, key, text, touch, pen,
+//!   gesture, resize, close, drag, paste, frame, focus, window, action,
+//!   message, portal; all but `text` when left out) in `window` (all when
+//!   left out), the `last` of them; with `follow: true` later ones come as
+//!   `event` notifications, as `logs` streams lines (`dropped` with
+//!   `{stream: "events", count}`). Input as frames take it (an event's
+//!   `type` and fields: no clipboard or drop data, a drag its types),
+//!   frames shown (build, render and present ns, damage), focus moving
+//!   (role, label), windows opening and closing, actions fired, the
+//!   builder's messages (their tag), portal answers (what and outcome
+//!   only). Text typed, preedits and keys that type (no Ctrl, Alt or
+//!   Super held; a letter, digit, space, punctuation or a key with no
+//!   name: kind `text`; shortcuts and Enter, Tab, arrows... stay `key`)
+//!   are kept only while a client follows `text`, never in a reply's
+//!   backlog; nothing routed to a password
+//!   field is kept, its keys included.
 //!
-//! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`
-//! take `window`, an id `windows` gives: the main one, 0, when left out.
+//! - `about` → `{app_id, pid, version, title, windows}` (#944): which
+//!   app this is (its id, as its socket is named), zui's version, the
+//!   main window's title and how many windows are open.
+//! - The console (#946): `actions {window?}` → the app's actions as the
+//!   window's last frame dispatched them (`action.dispatchAt`): `[{name,
+//!   label, shortcut, enabled, checked}]`; `fire {name, window?}` runs
+//!   one in the window's next frame, as `Frame.fire` would (unknown or
+//!   disabled refused, at most `max_fired` waiting). It is checked
+//!   against the last frame's list: one disabled or gone by the frame
+//!   that runs it is answered true and not run (`action.dispatch`
+//!   leaves it out). Names past `max_action_name` bytes or not UTF-8
+//!   aren't listed. `values` → the
+//!   app's registered values (`Ui.values`, `Values.zig`): `[{name, kind,
+//!   value, writable}]`; `get {name}` one of them (text past
+//!   `Values.max_text` cut on a character, `cut: true`); `set {name,
+//!   value}` (a value of its kind, checked, then the app's setter, on the
+//!   frame thread before the next frame; its refusal's error name told).
+//!   Nothing else of the app is reachable.
+//!
+//! `screenshot`, `tree`, `click`, `type`, `key`, `scroll`, `audit`,
+//! `actions` and `fire` take `window`, an id `windows` gives: the main
+//! one, 0, when left out.
 //! One that isn't open is `invalid params`.
 //!
 //! Input goes into the window's event queue, as real input does: the app
@@ -49,20 +97,41 @@
 //! Replies are queued per client and written without blocking, the rest
 //! when the socket takes more (epoll `EPOLLOUT` wakes the loop): a client
 //! slow to read holds nothing up. One that leaves more than `max_queued`
-//! bytes unread is dropped.
+//! bytes unread is dropped. Log lines are streamed only while a client
+//! has less than `stream_window` unread (a soft bound: the last chunk
+//! sent may pass it by up to 16 KiB of lines, more as JSON escapes
+//! them): past it they wait in the ring, and those it lets go meanwhile
+//! are counted (`dropped`), the connection kept. Lines from other
+//! threads wake the loop through an eventfd in `epoll`, written only
+//! while a follower has room (one held at its window wakes it as it
+//! reads: EPOLLOUT).
+//!
+//! Found by tools (#944, `discover.zig`): `listenRuntime` listens at
+//! `$XDG_RUNTIME_DIR/zui/<app-id>-<pid>.sock`, as `Ui.run` does for
+//! `ZUI_DEBUG=1` (`wanted`, `Mode`) when the app started none.
 // ponytail: Linux only (Unix socket, epoll). Screenshots are stored
 // PNGs, base64: big for a big window (compress or scale them if that
 // shows).
 
 const Server = @This();
 const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
 const linux = std.os.linux;
+const discover = @import("discover.zig");
 const Event = @import("../platform/event.zig").Event;
 const keys = @import("../platform/key.zig");
 const Bitmap = @import("../render/Bitmap.zig");
 const png = @import("../render/png.zig");
 const semantics = @import("../core/semantics.zig");
 const audit = @import("../core/audit.zig");
+const Log = @import("log.zig");
+const Events = @import("events.zig");
+const Values = @import("Values.zig");
+const action = @import("../core/action.zig");
+
+/// What `note` takes (#943).
+pub const Note = Events.Note;
 
 const log = std.log.scoped(.core);
 
@@ -81,6 +150,39 @@ max_queued: usize = default_max_queued,
 /// The listener is out of epoll: no fds were left to accept with (it
 /// would wake the loop forever). Back in when a client goes.
 paused: bool = false,
+/// The log lines `logs` reads (#942): the process's unless a test sets
+/// its own before any client follows.
+log_ring: *Log.Ring = &Log.ring,
+/// An eventfd in `epoll` the ring writes when a line comes for a
+/// follower; -1 when none could be made (lines then wait for the loop).
+wake: linux.fd_t = -1,
+/// `wake` is the ring's (`Ring.attach`).
+attached: bool = false,
+/// The last turn's lines or events ran out of memory: not `pending`, so
+/// the loop doesn't spin on it; the next line or request tries again.
+log_failed: bool = false,
+/// What the app heard and did (#943, `note`): `listen` makes it; a test
+/// may set its own before any client follows.
+event_ring: Log.Ring = .{ .buf = &.{} },
+/// The buffer `listen` made for it (`deinit` frees it).
+event_buf: []u8 = &.{},
+/// Notes held while a frame is built (`hold`), and how many bytes.
+held: bool = false,
+staged: [8 << 10]u8 = undefined,
+staged_len: usize = 0,
+/// The app's id as `about` tells it (#944; `setAppId`), and its pid.
+app_id_buf: [discover.max_app_id]u8 = undefined,
+app_id_len: usize = 0,
+pid: i32 = 0,
+/// The app's values the console reads and sets (#946, `Ui.values`):
+/// `run` sets it before each poll.
+values: ?*Values = null,
+/// Each window's actions as its last frame dispatched them (#946).
+acts: [max_action_windows]?Acts = @splat(null),
+/// Actions a client fired, for each window's next frame (`takeFired`).
+fired: std.ArrayList(Fired) = .empty,
+/// An action name `seeActions` left out was logged.
+bad_name_logged: bool = false,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -90,6 +192,53 @@ pub const max_line = 64 << 10;
 pub const max_text = 4096;
 /// Most a client may send ahead of what has been handled.
 const max_buffered = 1 << 20;
+/// Log lines are streamed to a client only while it has less than this
+/// unread (soft: the chunk that passes it is sent whole).
+pub const stream_window = 64 << 10;
+/// Most scopes a `logs` filter names, and their longest name.
+pub const max_scopes = 16;
+/// Most lines a `logs` reply's `last` asks for.
+pub const max_last = 10_000;
+/// The events ring's size (#943): a few thousand events.
+pub const event_ring_bytes = 256 << 10;
+/// Most actions fired by clients waiting for their frames (#946).
+pub const max_fired = 16;
+/// Longest action name the console lists and fires: what a reply
+/// writes whole (`ActList`).
+pub const max_action_name = 1024;
+/// Most windows whose actions are kept.
+const max_action_windows = 32;
+
+/// An action as `actions` lists it, copied from the app's.
+const Act = struct {
+    name: []const u8,
+    label: []const u8,
+    shortcut: ?[]const u8,
+    enabled: bool,
+    checked: ?bool,
+};
+
+/// One window's actions, as its last frame dispatched them.
+const Acts = struct {
+    window: u32,
+    /// The frame (`Frame.serial`) that gave them.
+    serial: u64 = 0,
+    /// Of the lists that frame gave: an unchanged list isn't copied again.
+    hash: u64 = 0,
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Act) = .empty,
+    /// A new list is copied here, then swapped with `arena`: out of
+    /// memory keeps the last whole.
+    spare: std.heap.ArenaAllocator,
+
+    fn deinit(a: *Acts) void {
+        a.arena.deinit();
+        a.spare.deinit();
+    }
+};
+
+/// A fired action waiting for its window's frame.
+const Fired = struct { window: u32, name: []u8 };
 const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
 /// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
@@ -106,10 +255,70 @@ const Client = struct {
     /// Replies not yet written, from `sent` on.
     out: std.ArrayList(u8) = .empty,
     sent: usize = 0,
+    /// Its `logs` and `events` subscriptions, while it follows.
+    follows: [2]?Follow = .{ null, null },
 
     fn unsent(c: *const Client) usize {
         return c.out.items.len - c.sent;
     }
+};
+
+/// Which log lines a client wants (`logs`).
+pub const Filter = struct {
+    /// The least severe level wanted.
+    least: Log.Level = .debug,
+    scopes: [max_scopes][Log.max_scope]u8 = undefined,
+    lens: [max_scopes]u8 = @splat(0),
+    /// How many `scopes` name; 0 is every scope.
+    count: usize = 0,
+
+    fn matches(f: *const Filter, r: Log.Record) bool {
+        if (@backingInt(r.level) > @backingInt(f.least)) return false;
+        if (f.count == 0) return true;
+        for (0..f.count) |i| if (std.mem.eql(u8, f.scopes[i][0..f.lens[i]], r.scope)) return true;
+        return false;
+    }
+
+    fn line(_: *const Filter, r: Log.Record) LogLine {
+        return .{ .r = r };
+    }
+};
+
+/// Which events a client wants (`events`, #943).
+pub const EventFilter = struct {
+    kinds: std.EnumSet(Events.Kind) = default_kinds,
+    /// Only this window's; null: every window's.
+    window: ?u32 = null,
+
+    /// All but `text`: typed text only when asked.
+    pub const default_kinds = blk: {
+        var all: std.EnumSet(Events.Kind) = .full;
+        all.remove(.text);
+        break :blk all;
+    };
+
+    fn matches(f: *const EventFilter, r: Log.Record) bool {
+        const k = std.meta.stringToEnum(Events.Kind, r.scope) orelse return false;
+        if (!f.kinds.contains(k)) return false;
+        if (f.window) |w| if (Events.windowOfText(r.text) != w) return false;
+        return true;
+    }
+
+    fn line(_: *const EventFilter, r: Log.Record) EventLine {
+        return .{ .r = r };
+    }
+};
+
+/// The two streams a client follows.
+pub const Stream = enum { logs, events };
+
+/// What a follower of a stream wants.
+const Wants = union(Stream) { logs: Filter, events: EventFilter };
+
+const Follow = struct {
+    wants: Wants,
+    /// Where its next record is.
+    cursor: Log.Cursor,
 };
 
 const Waiting = struct {
@@ -164,7 +373,79 @@ pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
     const ep: linux.fd_t = @intCast(try check(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
     errdefer _ = linux.close(ep);
     try watch(ep, fd);
-    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep };
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    var wake: linux.fd_t = -1;
+    if (linux.errno(rc) == .SUCCESS) {
+        wake = @intCast(rc);
+        watch(ep, wake) catch {
+            _ = linux.close(wake);
+            wake = -1;
+        };
+    }
+    if (wake < 0) log.info("debug server: no eventfd; log lines from other threads wait for the loop", .{});
+    errdefer if (wake >= 0) {
+        _ = linux.close(wake);
+    };
+    const event_buf = try gpa.alloc(u8, event_ring_bytes);
+    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf, .pid = linux.getpid() };
+}
+
+/// When a debug server may start without the app asking (#944):
+/// `zui.Options.debug_server`.
+pub const Mode = enum {
+    /// In Debug builds when `ZUI_DEBUG` is set; never in release ones.
+    auto,
+    /// When `ZUI_DEBUG` is set, in any build: a release app that wants
+    /// to be debuggable says so.
+    allow,
+    /// Never: only a server the app starts itself.
+    never,
+};
+
+/// Whether `ZUI_DEBUG` in `env` starts a server: set, not empty and not
+/// "0", and `mode` lets it (`debug_build`: a Debug build).
+pub fn wanted(mode: Mode, debug_build: bool, env: *const std.process.Environ.Map) bool {
+    const v = env.get("ZUI_DEBUG") orelse return false;
+    if (v.len == 0 or std.mem.eql(u8, v, "0")) return false;
+    return switch (mode) {
+        .auto => debug_build,
+        .allow => true,
+        .never => false,
+    };
+}
+
+/// Listens where tools find it (#944): `$XDG_RUNTIME_DIR/zui/<app
+/// id>-<pid>.sock` (`discover.socketPath`; `app_id` through
+/// `discover.appIdOf`: empty, the program's name), the directory made
+/// 0700 or refused (`discover.ensureDir`: `AccessDenied`). No runtime
+/// directory: null, logged at info (never a socket in /tmp). Where it
+/// listens is logged at info.
+pub fn listenRuntime(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, app_id: []const u8) ListenError!?Server {
+    if (builtin.os.tag != .linux) return null;
+    const runtime = discover.runtimeDir(env) orelse {
+        log.info("debug server: no XDG_RUNTIME_DIR, so no socket", .{});
+        return null;
+    };
+    try discover.ensureDir(runtime);
+    var id_buf: [discover.max_app_id]u8 = undefined;
+    const id = discover.appIdOf(&id_buf, app_id);
+    var path_buf: [discover.max_path]u8 = undefined;
+    const path = try discover.socketPath(&path_buf, runtime, id, linux.getpid());
+    var s = try listen(gpa, path);
+    s.setAppId(id);
+    log.info("debug server at {s}", .{path});
+    return s;
+}
+
+/// The app id `about` tells (cut at `discover.max_app_id`).
+pub fn setAppId(s: *Server, id: []const u8) void {
+    s.app_id_len = @min(id.len, s.app_id_buf.len);
+    @memcpy(s.app_id_buf[0..s.app_id_len], id[0..s.app_id_len]);
+}
+
+/// The app id `about` tells.
+pub fn appId(s: *const Server) []const u8 {
+    return s.app_id_buf[0..s.app_id_len];
 }
 
 /// Removes the socket at `path` if no one listens on it.
@@ -190,6 +471,12 @@ pub fn deinit(s: *Server) void {
     for (&s.clients) |*c| if (c.*) |_| s.drop(c);
     for (s.waiting.items) |w| s.gpa.free(w.id);
     s.waiting.deinit(s.gpa);
+    for (&s.acts) |*slot| if (slot.*) |*a| a.deinit();
+    for (s.fired.items) |x| s.gpa.free(x.name);
+    s.fired.deinit(s.gpa);
+    if (s.attached) s.log_ring.detach(s.wake);
+    if (s.wake >= 0) _ = linux.close(s.wake);
+    s.gpa.free(s.event_buf);
     _ = linux.close(s.epoll);
     _ = linux.close(s.listener);
     _ = linux.unlink(s.path);
@@ -213,6 +500,17 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     s.accept();
+    // A closed window's actions, and those fired for it, go.
+    for (&s.acts) |*slot| if (slot.*) |*a| {
+        const open = for (targets) |t| {
+            if (t.id == a.window) break true;
+        } else false;
+        if (!open) {
+            s.dropFired(a.window);
+            a.deinit();
+            slot.* = null;
+        }
+    };
     // A screenshot or audit waiting on a window closed since: answered
     // with an error, so the client's later requests go on.
     var k: usize = 0;
@@ -261,10 +559,463 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
             s.drop(slot); // all answered
         }
     }
+    // Drained, and armed again only for a follower with room (after the
+    // flushes): one held at its window is woken by EPOLLOUT, not by
+    // each line. Lines from here on are streamed now or wake the loop.
+    if (s.wake >= 0) s.log_ring.heard(s.wake, s.followerHasRoom());
+    s.log_failed = false;
+    s.streamAll(.logs);
+    s.streamAll(.events);
     for (s.waiting.items) |w| if (w.what != .idle) {
         redraw = true;
     };
     return redraw;
+}
+
+/// The ring a stream reads.
+fn ringOf(s: *const Server, stream: Stream) *Log.Ring {
+    return switch (stream) {
+        .logs => s.log_ring,
+        .events => @constCast(&s.event_ring), // locked inside
+    };
+}
+
+/// Sends each follower of `stream` the records past its cursor that it
+/// wants, while it has less than `stream_window` unread.
+/// Out of memory, they stay in the ring for the next turn.
+fn streamAll(s: *Server, stream: Stream) void {
+    const ring = s.ringOf(stream);
+    if (ring.buf.len == 0) return;
+    var chunk: [16 << 10]u8 = undefined;
+    // Bounded: a thread logging fast, lines this client doesn't want, go
+    // on next turn (`pending`).
+    const most = ring.buf.len / chunk.len + 2;
+    for (&s.clients, 0..) |*slot, i| {
+        var turns: usize = 0;
+        while (slot.*) |*c| : (turns += 1) {
+            if (turns == most) break;
+            const f = if (c.follows[@backingInt(stream)]) |*f| f else break;
+            if (c.unsent() >= stream_window) break;
+            var rd = ring.read(f.cursor, &chunk);
+            if (rd.dropped == 0 and rd.bytes.len == 0) break;
+            const next = rd.next;
+            var out: std.Io.Writer.Allocating = .init(s.gpa);
+            defer out.deinit();
+            const written = switch (f.wants) {
+                inline else => |*filter| notifyLines(&out.writer, &rd, filter),
+            };
+            written catch {
+                s.log_failed = true;
+                break;
+            };
+            if (out.written().len > 0) s.send(i, out.written()) catch {
+                s.log_failed = true;
+                break;
+            };
+            // Sent (or the client dropped): the cursor moves on.
+            if (slot.*) |*sent| sent.follows[@backingInt(stream)].?.cursor = next;
+        }
+    }
+}
+
+/// `rd`'s records that `filter` wants as notifications (`log` or
+/// `event`), after a `dropped` one for those the ring let go.
+fn notifyLines(w: *std.Io.Writer, rd: *Log.Read, filter: anytype) error{WriteFailed}!void {
+    const is_events = @TypeOf(filter.*) == EventFilter;
+    const stream = if (is_events) "events" else "logs";
+    const method = if (is_events) "event" else "log";
+    if (rd.dropped > 0) try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"dropped\",\"params\":{{\"stream\":\"" ++ stream ++ "\",\"count\":{d}}}}}\n", .{rd.dropped});
+    while (rd.record()) |r| if (filter.matches(r)) {
+        try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":");
+        std.json.Stringify.value(filter.line(r), .{}, w) catch return error.WriteFailed;
+        try w.writeAll("}\n");
+    };
+}
+
+/// Whether a follower of the logs has room for more lines (the wake is
+/// theirs: events are noted on the frame thread).
+fn followerHasRoom(s: *const Server) bool {
+    for (s.clients) |slot| if (slot) |c| if (c.follows[@backingInt(Stream.logs)] != null and c.unsent() < stream_window) return true;
+    return false;
+}
+
+/// Whether a follower has records past its cursor and room for them.
+fn logsWaiting(s: *const Server) bool {
+    if (s.log_failed) return false;
+    var end: [2]?u64 = .{ null, null };
+    for (s.clients) |slot| if (slot) |c| for (c.follows, 0..) |follow, k| if (follow) |f| {
+        if (c.unsent() >= stream_window) continue;
+        if (end[k] == null) end[k] = s.ringOf(@fromBackingInt(@intCast(k))).end();
+        if (f.cursor.seq < end[k].?) return true;
+    };
+    return false;
+}
+
+/// Whether a client follows `text` events: only then are they kept.
+fn textWanted(s: *const Server) bool {
+    for (s.clients) |slot| if (slot) |c| if (c.follows[@backingInt(Stream.events)]) |f| if (f.wants.events.kinds.contains(.text)) return true;
+    return false;
+}
+
+/// Keeps what the app heard or did for `events` (#943): on the frame
+/// thread, nothing allocated, no I/O (streamed by the next `poll`).
+/// Text typed is kept only while a client follows `text`.
+/// While `hold` holds, notes wait in `staged` for `release`.
+pub fn note(s: *Server, n: Note) void {
+    if (s.event_ring.buf.len == 0) return;
+    const k = n.kind();
+    if (k == .text and !s.textWanted()) return;
+    var buf: [Log.max_text]u8 = undefined;
+    const t = Events.text(&buf, n);
+    if (s.held and s.staged_len + 3 + t.len <= s.staged.len) {
+        s.staged[s.staged_len] = @backingInt(k);
+        std.mem.writeInt(u16, s.staged[s.staged_len + 1 ..][0..2], @intCast(t.len), .little);
+        @memcpy(s.staged[s.staged_len + 3 ..][0..t.len], t);
+        s.staged_len += 3 + t.len;
+        return;
+    }
+    // ponytail: past `staged`, a note goes now, ahead of the input it
+    // follows; grow it if frames fire that many.
+    s.event_ring.push(.info, @tagName(k), t);
+}
+
+/// Holds the notes a frame's widgets make (actions, messages) until
+/// `release`, so they follow the frame's input (noted once the frame is
+/// built: its tree says what is a password field). One held before is
+/// let go first.
+pub fn hold(s: *Server) void {
+    s.release();
+    s.held = true;
+}
+
+/// Keeps the notes held, in order.
+pub fn release(s: *Server) void {
+    s.held = false;
+    var at: usize = 0;
+    while (at < s.staged_len) {
+        const k: Events.Kind = @fromBackingInt(@intCast(s.staged[at]));
+        const len = std.mem.readInt(u16, s.staged[at + 1 ..][0..2], .little);
+        s.event_ring.push(.info, @tagName(k), s.staged[at + 3 ..][0..len]);
+        at += 3 + len;
+    }
+    s.staged_len = 0;
+}
+
+/// Keeps `actions`, what window `window`'s frame `serial` dispatched
+/// (`action.dispatchAt`), for `actions` and `fire` (#946). Out of memory
+/// keeps the last list whole. A name past `max_action_name` or not
+/// UTF-8 is left out (logged once): a client couldn't name it back.
+pub fn seeActions(s: *Server, window: u32, serial: u64, actions: []const action.Action) void {
+    const acts = s.actsOf(window) orelse return;
+    const h = hashActions(actions);
+    // Another list the same frame dispatched: added to the first.
+    // ponytail: such a frame's lists are copied again every frame;
+    // hash each list apart if apps dispatch several.
+    const adding = acts.serial == serial;
+    acts.serial = serial;
+    if (!adding and h == acts.hash) return;
+    _ = acts.spare.reset(.retain_capacity);
+    var items: std.ArrayList(Act) = .empty;
+    const kept: []const Act = if (adding) acts.items.items else &.{};
+    s.copyActions(&items, acts.spare.allocator(), kept, actions) catch {
+        log.info("debug server: out of memory keeping the actions; fire waits for the next frame", .{});
+        acts.hash = 0; // copied again next frame
+        return;
+    };
+    std.mem.swap(std.heap.ArenaAllocator, &acts.arena, &acts.spare);
+    acts.items = items;
+    acts.hash = if (adding) std.hash.Wyhash.hash(acts.hash, std.mem.asBytes(&h)) else h;
+}
+
+/// The kept actions of `window`, made when it has none; null past
+/// `max_action_windows`.
+fn actsOf(s: *Server, window: u32) ?*Acts {
+    var free: ?*?Acts = null;
+    for (&s.acts) |*slot| {
+        if (slot.*) |*a| {
+            if (a.window == window) return a;
+        } else if (free == null) free = slot;
+    }
+    const slot = free orelse return null;
+    slot.* = .{ .window = window, .arena = .init(s.gpa), .spare = .init(s.gpa) };
+    return &slot.*.?;
+}
+
+/// The actions kept for `window`; none before its first frame.
+fn actsFor(s: *const Server, window: u32) []const Act {
+    for (&s.acts) |*slot| if (slot.*) |*a| if (a.window == window) return a.items.items;
+    return &.{};
+}
+
+fn hashActions(actions: []const action.Action) u64 {
+    var h: std.hash.Wyhash = .init(0);
+    for (actions) |a| {
+        // Each text after its length: no two lists hash the same input.
+        h.update(std.mem.asBytes(&a.name.len));
+        h.update(a.name);
+        h.update(std.mem.asBytes(&a.label.len));
+        h.update(a.label);
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        if (a.shortcut) |sc| sc.format(&w) catch {};
+        h.update(&.{@intFromBool(a.shortcut != null)});
+        h.update(std.mem.asBytes(&w.buffered().len));
+        h.update(w.buffered());
+        h.update(&.{ 1, @intFromBool(a.enabled), if (a.checked) |c| @as(u8, @intFromBool(c)) else 2 });
+    }
+    return h.final();
+}
+
+/// Copies `kept`, then `actions`, into `items` in `arena`: a later entry
+/// of a name replaces the earlier one in its place.
+fn copyActions(s: *Server, items: *std.ArrayList(Act), arena: std.mem.Allocator, kept: []const Act, actions: []const action.Action) error{OutOfMemory}!void {
+    for (kept) |k| try items.append(arena, .{
+        .name = try arena.dupe(u8, k.name),
+        .label = try arena.dupe(u8, k.label),
+        .shortcut = if (k.shortcut) |sc| try arena.dupe(u8, sc) else null,
+        .enabled = k.enabled,
+        .checked = k.checked,
+    });
+    for (actions) |a| {
+        if (a.name.len > max_action_name or !std.unicode.utf8ValidateSlice(a.name)) {
+            if (!s.bad_name_logged) log.info("debug server: an action named past {d} bytes or not UTF-8 is left out of the console", .{max_action_name});
+            s.bad_name_logged = true;
+            continue;
+        }
+        const x: Act = .{
+            .name = try arena.dupe(u8, a.name),
+            .label = try arena.dupe(u8, a.label),
+            .shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else null,
+            .enabled = a.enabled,
+            .checked = a.checked,
+        };
+        for (items.items) |*k| {
+            if (std.mem.eql(u8, k.name, a.name)) {
+                k.* = x;
+                break;
+            }
+        } else try items.append(arena, x);
+    }
+}
+
+/// The actions clients fired for window `window`, copied into `arena`
+/// for its frame's `Frame.fired` (`Ui.begin`); taken only when all are.
+pub fn takeFired(s: *Server, window: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (s.fired.items) |x| if (x.window == window) try out.append(arena, try arena.dupe(u8, x.name));
+    if (out.items.len > 0) s.dropFired(window);
+    return out;
+}
+
+/// Forgets the actions fired for `window`.
+fn dropFired(s: *Server, window: u32) void {
+    var k: usize = 0;
+    while (k < s.fired.items.len) {
+        if (s.fired.items[k].window != window) {
+            k += 1;
+            continue;
+        }
+        s.gpa.free(s.fired.items[k].name);
+        _ = s.fired.orderedRemove(k);
+    }
+}
+
+/// A log line as JSON.
+const LogLine = struct {
+    r: Log.Record,
+
+    pub fn jsonStringify(x: LogLine, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("seq");
+        try w.write(x.r.seq);
+        try w.objectField("time");
+        try w.write(x.r.time_ms);
+        try w.objectField("level");
+        try w.write(levelName(x.r.level));
+        try w.objectField("scope");
+        try w.write(x.r.scope);
+        try w.objectField("text");
+        try w.write(x.r.text);
+        try w.endObject();
+    }
+};
+
+fn levelName(l: Log.Level) []const u8 {
+    return switch (l) {
+        inline else => |t| comptime t.asText(),
+    };
+}
+
+/// An event as JSON: seq, time and kind, then its members.
+const EventLine = struct {
+    r: Log.Record,
+
+    pub fn jsonStringify(x: EventLine, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        // The record's text is the members `events.write` wrote.
+        try w.print("{{\"seq\":{d},\"time\":{d},\"kind\":\"{s}\",{s}}}", .{ x.r.seq, x.r.time_ms, x.r.scope, x.r.text });
+    }
+};
+
+/// The records kept that `filter` (a `*const Filter` or `EventFilter`)
+/// wants, the `last` of them, as JSON.
+fn Backlog(comptime F: type) type {
+    return struct {
+        bytes: []const u8,
+        filter: *const F,
+        skip: usize,
+
+        pub fn jsonStringify(x: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
+            try w.beginArray();
+            var rd: Log.Read = .{ .bytes = x.bytes, .dropped = 0, .next = .{} };
+            var skipped: usize = 0;
+            while (rd.record()) |r| if (x.filter.matches(r)) {
+                if (skipped < x.skip) {
+                    skipped += 1;
+                    continue;
+                }
+                try w.write(x.filter.line(r));
+            };
+            try w.endArray();
+        }
+    };
+}
+
+/// The records `ring` keeps that `filter` (a `*const Filter` or
+/// `*const EventFilter`) wants, the `last` of them, as a JSON array
+/// (`json`, the caller's), and the seq after them.
+pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: anytype, last: ?usize) error{OutOfMemory}!struct { json: []u8, next: Log.Cursor } {
+    const copy = try gpa.alloc(u8, ring.buf.len);
+    defer gpa.free(copy);
+    const rd = ring.read(.{}, copy);
+    var skip: usize = 0;
+    if (last) |n| {
+        var matched: usize = 0;
+        var walk = rd;
+        while (walk.record()) |r| {
+            if (filter.matches(r)) matched += 1;
+        }
+        skip = matched -| n;
+    }
+    const json = std.json.Stringify.valueAlloc(gpa, Backlog(@TypeOf(filter.*)){ .bytes = rd.bytes, .filter = filter, .skip = skip }, .{}) catch return error.OutOfMemory;
+    return .{ .json = json, .next = rd.next };
+}
+
+/// JSON text written as it is.
+const Raw = struct {
+    json: []const u8,
+
+    pub fn jsonStringify(x: Raw, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.print("{s}", .{x.json});
+    }
+};
+
+/// Reads a `logs` request's params into `f` and its `last` and
+/// `follow`; false when they aren't valid.
+fn logParams(params: ?std.json.ObjectMap, f: *Filter, last: *?usize, follows: *bool) bool {
+    const p = params orelse return true;
+    if (p.get("level")) |v| {
+        if (v != .string) return false;
+        f.least = inline for (comptime std.enums.values(Log.Level)) |l| {
+            if (std.mem.eql(u8, v.string, @tagName(l)) or std.mem.eql(u8, v.string, comptime l.asText())) break l;
+        } else return false;
+    }
+    if (p.get("scopes")) |v| {
+        if (v != .array or v.array.items.len > max_scopes) return false;
+        for (v.array.items) |item| {
+            if (item != .string or item.string.len == 0 or item.string.len > Log.max_scope) return false;
+            @memcpy(f.scopes[f.count][0..item.string.len], item.string);
+            f.lens[f.count] = @intCast(item.string.len);
+            f.count += 1;
+        }
+    }
+    if (p.get("last")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > max_last) return false;
+        last.* = @intCast(v.integer);
+    }
+    if (p.get("follow")) |v| {
+        if (v != .bool) return false;
+        follows.* = v.bool;
+    }
+    return true;
+}
+
+/// Answers `logs`: the lines kept, then (with `follow`) the client
+/// follows from there.
+fn logsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    var filter: Filter = .{};
+    var last: ?usize = null;
+    var follows = false;
+    if (!logParams(params, &filter, &last, &follows)) return s.invalid(client, id);
+    const lines = try backlog(s.gpa, s.log_ring, &filter, last);
+    defer s.gpa.free(lines.json);
+    try s.replyResult(client, id, Raw{ .json = lines.json });
+    s.setFollow(client, if (follows) .{ .wants = .{ .logs = filter }, .cursor = lines.next } else null, .logs);
+    if (follows and !s.attached and s.wake >= 0) {
+        s.log_ring.attach(s.wake);
+        s.attached = true;
+    }
+    return false;
+}
+
+/// A client's subscription to `stream` set (null: none), the ring's
+/// followers counted.
+fn setFollow(s: *Server, client: usize, follow: ?Follow, stream: Stream) void {
+    const c = if (s.clients[client]) |*c| c else return; // dropped replying
+    const slot = &c.follows[@backingInt(stream)];
+    const was = slot.* != null;
+    slot.* = follow;
+    if (follow != null and !was) s.ringOf(stream).follow(1) else if (follow == null and was) s.ringOf(stream).follow(-1);
+}
+
+/// Reads an `events` request's params (#943); false when they aren't
+/// valid.
+fn eventParams(params: ?std.json.ObjectMap, f: *EventFilter, last: *?usize, follows: *bool) bool {
+    const p = params orelse return true;
+    if (p.get("kinds")) |v| {
+        if (v != .array or v.array.items.len > 2 * std.enums.values(Events.Kind).len) return false;
+        f.kinds = .empty;
+        for (v.array.items) |item| {
+            if (item != .string) return false;
+            f.kinds.insert(std.meta.stringToEnum(Events.Kind, item.string) orelse return false);
+        }
+    }
+    if (p.get("window")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return false;
+        f.window = @intCast(v.integer);
+    }
+    if (p.get("last")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > max_last) return false;
+        last.* = @intCast(v.integer);
+    }
+    if (p.get("follow")) |v| {
+        if (v != .bool) return false;
+        follows.* = v.bool;
+    }
+    return true;
+}
+
+/// Answers `events` (#943): those kept (text never), then (with
+/// `follow`) the client follows from there.
+fn eventsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    var filter: EventFilter = .{};
+    var last: ?usize = null;
+    var follows = false;
+    if (!eventParams(params, &filter, &last, &follows)) return s.invalid(client, id);
+    // Text typed before the client asked isn't told: only what comes
+    // while it follows.
+    var past = filter;
+    past.kinds.remove(.text);
+    var cursor: Log.Cursor = .{};
+    if (s.event_ring.buf.len == 0) {
+        try s.replyResult(client, id, Raw{ .json = "[]" });
+    } else {
+        const kept = try backlog(s.gpa, &s.event_ring, &past, last);
+        defer s.gpa.free(kept.json);
+        try s.replyResult(client, id, Raw{ .json = kept.json });
+        cursor = kept.next;
+    }
+    s.setFollow(client, if (follows) .{ .wants = .{ .events = filter }, .cursor = cursor } else null, .events);
+    return false;
 }
 
 /// Whether requests can be handled without waiting for the socket:
@@ -284,7 +1035,7 @@ pub fn pendingWindows(s: *const Server, targets: anytype) bool {
         if (c.eof and c.unsent() == 0) return true;
         if (std.mem.indexOfScalar(u8, c.buf.items, '\n') != null and roomForAll(targets)) return true;
     };
-    return false;
+    return s.logsWaiting();
 }
 
 /// Whether requests wait for room in the queues: the app must take its
@@ -512,6 +1263,7 @@ fn drop(s: *Server, slot: *?Client) void {
     const c = &slot.*.?;
     _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null);
     _ = linux.close(c.fd);
+    for (c.follows, 0..) |f, k| if (f != null) s.ringOf(@fromBackingInt(@intCast(k))).follow(-1);
     c.buf.deinit(s.gpa);
     c.out.deinit(s.gpa);
     const index = (@intFromPtr(slot) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
@@ -568,6 +1320,28 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, Windows(@TypeOf(targets)){ .targets = targets });
         return false;
     }
+    if (std.mem.eql(u8, m, "about")) {
+        // The main window's title (id 0); closed (#563), none: empty.
+        var title: []const u8 = "";
+        for (targets) |t| {
+            if (t.id == 0) title = t.title;
+        }
+        try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "values")) {
+        try s.replyResult(client, id, ValueList{ .values = s.values });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "get")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        const e = s.findValue(name) orelse return s.fail(client, id, -32602, "unknown value");
+        try s.replyResult(client, id, ValueJson{ .e = e });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "set")) return s.setRequest(client, id, params);
+    if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
+    if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);
@@ -588,6 +1362,22 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.eql(u8, m, "tree")) {
         try s.replyResult(client, id, Tree{ .nodes = target.nodes });
         return false;
+    }
+    if (std.mem.eql(u8, m, "actions")) {
+        try s.replyResult(client, id, ActList{ .acts = s.actsFor(target.id) });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "fire")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        const a = for (s.actsFor(target.id)) |k| {
+            if (std.mem.eql(u8, k.name, name)) break k;
+        } else return s.fail(client, id, -32602, "unknown action");
+        if (!a.enabled) return s.fail(client, id, -32602, "action disabled");
+        if (s.fired.items.len >= max_fired) return s.fail(client, id, -32000, "too many fired");
+        try s.fired.ensureUnusedCapacity(s.gpa, 1);
+        s.fired.appendAssumeCapacity(.{ .window = target.id, .name = try s.gpa.dupe(u8, name) });
+        try s.replyResult(client, id, true);
+        return true;
     }
     if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "audit")) {
         const notified = id orelse return false; // nobody to answer
@@ -642,6 +1432,52 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     return true;
 }
 
+fn fail(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!bool {
+    try s.replyError(client, id, code, message);
+    return false;
+}
+
+fn findValue(s: *const Server, name: []const u8) ?*const Values.Entry {
+    return if (s.values) |v| v.find(name) else null;
+}
+
+/// `set {name, value}` (#946): the value checked against the kind, then
+/// the app's setter; true when it took it (a frame then).
+fn setRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const name = string(params, "name") orelse return s.invalid(client, id);
+    const raw = params.?.get("value") orelse return s.invalid(client, id);
+    const e = s.findValue(name) orelse return s.fail(client, id, -32602, "unknown value");
+    // In `Values.set`'s order: read-only before the kind.
+    if (!e.writable()) return s.fail(client, id, -32602, "read-only");
+    const wrong = "wrong type";
+    const x: Values.Value = switch (e.kind) {
+        .bool => if (raw == .bool) .{ .bool = raw.bool } else return s.fail(client, id, -32602, wrong),
+        .int => switch (raw) {
+            .integer => |n| .{ .int = n },
+            // Past i64 (std.json keeps it as text).
+            .number_string => return s.fail(client, id, -32602, "invalid value"),
+            else => return s.fail(client, id, -32602, wrong),
+        },
+        .float => switch (raw) {
+            .integer => |n| .{ .float = @floatFromInt(n) },
+            .float => |f| .{ .float = f },
+            .number_string => |t| .{ .float = std.fmt.parseFloat(f64, t) catch std.math.inf(f64) },
+            else => return s.fail(client, id, -32602, wrong),
+        },
+        .text => if (raw == .string) .{ .text = raw.string } else return s.fail(client, id, -32602, wrong),
+    };
+    s.values.?.set(name, x) catch |err| return switch (err) {
+        error.UnknownValue => s.fail(client, id, -32602, "unknown value"),
+        error.ReadOnly => s.fail(client, id, -32602, "read-only"),
+        error.WrongType => s.fail(client, id, -32602, wrong),
+        error.InvalidValue => s.fail(client, id, -32602, "invalid value"),
+        // The app's setter refused: its error's name, an identifier.
+        else => s.fail(client, id, -32000, @errorName(err)),
+    };
+    try s.replyResult(client, id, true);
+    return true;
+}
+
 fn invalid(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
     try s.replyError(client, id, -32602, "invalid params");
     return false;
@@ -666,6 +1502,88 @@ fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const v = (params orelse return null).get(name) orelse return null;
     return if (v == .string) v.string else null;
 }
+
+/// A value as `values` and `get` give it (#946): text cut at
+/// `Values.max_text` on a character (`cut`), bad bytes U+FFFD; a float
+/// not finite null.
+const ValueJson = struct {
+    e: *const Values.Entry,
+
+    pub fn jsonStringify(x: ValueJson, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("name");
+        try w.write(x.e.name());
+        try w.objectField("kind");
+        try w.write(@tagName(x.e.kind));
+        try w.objectField("value");
+        var buf: [Values.max_text + 4]u8 = undefined;
+        var cut = false;
+        switch (x.e.read()) {
+            .bool => |b| try w.write(b),
+            .int => |n| try w.write(n),
+            .float => |f| if (std.math.isFinite(f)) try w.write(f) else try w.write(null),
+            .text => |t| {
+                // A character can't pass the larger buffer's end unless the
+                // text is past `max_text`.
+                var clean = Log.sanitize(&buf, t);
+                cut = clean.len > Values.max_text;
+                if (cut) clean = Log.sanitize(buf[0..Values.max_text], t);
+                try w.write(clean);
+            },
+        }
+        try w.objectField("writable");
+        try w.write(x.e.writable());
+        if (cut) {
+            try w.objectField("cut");
+            try w.write(true);
+        }
+        try w.endObject();
+    }
+};
+
+const ValueList = struct {
+    values: ?*const Values,
+
+    pub fn jsonStringify(x: ValueList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        if (x.values) |v| for (v.entries.items) |*e| try w.write(ValueJson{ .e = e });
+        try w.endArray();
+    }
+};
+
+/// The actions as `actions` gives them (#946).
+const ActList = struct {
+    acts: []const Act,
+
+    pub fn jsonStringify(x: ActList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        var buf: [max_action_name]u8 = undefined;
+        try w.beginArray();
+        for (x.acts) |a| {
+            try w.beginObject();
+            try w.objectField("name");
+            try w.write(Log.sanitize(&buf, a.name));
+            try w.objectField("label");
+            try w.write(Log.sanitize(&buf, a.label));
+            try w.objectField("shortcut");
+            try w.write(a.shortcut);
+            try w.objectField("enabled");
+            try w.write(a.enabled);
+            try w.objectField("checked");
+            try w.write(a.checked);
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+};
+
+/// What `about` answers (#944).
+const About = struct {
+    app_id: []const u8,
+    pid: i32,
+    version: []const u8 = build_options.version,
+    title: []const u8,
+    windows: usize,
+};
 
 /// The open windows as JSON.
 fn Windows(comptime Targets: type) type {
@@ -812,4 +1730,10 @@ fn check(rc: usize) ListenError!usize {
         .NAMETOOLONG => error.NameTooLong,
         else => error.Unexpected,
     };
+}
+
+test "#946 review: the action hash tells a label from the shortcut after it" {
+    const joined = [_]action.Action{.{ .name = "save", .label = "SaveCtrl+S" }};
+    const apart = [_]action.Action{.{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) }};
+    try std.testing.expect(hashActions(&joined) != hashActions(&apart));
 }

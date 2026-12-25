@@ -31,6 +31,18 @@ pub fn build(b: *std.Build) void {
         });
         b.installArtifact(mcp);
 
+        // zui: the command line for running apps' debug servers (#945).
+        const zui_cli = b.addExecutable(.{
+            .name = "zui",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/ui/cli_main.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        b.installArtifact(zui_cli);
+        b.step("zui-cli", "Build zui, the command line for running apps' debug servers").dependOn(&b.addInstallArtifact(zui_cli, .{}).step);
+
         // zui-docs-mcp: the published docs as MCP tools, for AI tools
         // (stdio), with the examples' sources embedded.
         const embedded = b.addWriteFiles();

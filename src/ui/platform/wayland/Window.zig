@@ -380,6 +380,12 @@ foreign: Foreign = .{},
 /// (`watchForeign`): wlr's manager, else ext's list.
 foreign_manager: ?Global = null,
 foreign_list: ?Global = null,
+/// zxdg_output_manager_v1, kept unbound until a frame lists the outputs
+/// (`watchOutputs`, #924).
+// ponytail: these globals are copied once at open: a manager announced
+// later (a compositor restarting its xdg-output or window-list support)
+// is never used. Take them in the registry's late `global` when one does.
+xdg_output_global: ?Global = null,
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
@@ -426,10 +432,11 @@ cursor_sent: u32 = 0,
 /// its strings in `cursor_env_mem`, ours).
 cursor_env: xcursor.Env = .{},
 cursor_env_mem: []u8 = &.{},
-/// `TZ`, `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, `LC_ALL`, `LC_MESSAGES` and
-/// `LANG` as `openFromEnv` found them (copies, ours), for the local zone
-/// `Ui.run` reads and follows and the locale it reads (`zoneEnv`); null
-/// when opened by `open`.
+/// `TZ`, `TZDIR`, `DBUS_SYSTEM_BUS_ADDRESS`, `LC_ALL`, `LC_MESSAGES`,
+/// `LANG`, `ZUI_DEBUG` and `XDG_RUNTIME_DIR` as `openFromEnv` found them
+/// (copies, ours), for the local zone `Ui.run` reads and follows, the
+/// locale it reads and the debug server it starts (#944) (`zoneEnv`);
+/// null when opened by `open`.
 zone_env: ?std.process.Environ.Map = null,
 /// The cursor surface the theme's images go on, and the buffer on it.
 cursor_surface: u32 = 0,
@@ -462,7 +469,8 @@ orphaned: bool = false,
 /// The first window's own toplevel closed while others stay (`retire`).
 retired: bool = false,
 /// The compositor's outputs (outputs.zig), the first window's: bound
-/// once layer shell is offered.
+/// once layer shell or a session lock is offered, or a frame lists
+/// them (`watchOutputs`).
 outputs: Outputs = .{},
 /// zwlr_layer_shell_v1 (#807), the first window's, and its version.
 layer_shell: u32 = 0,
@@ -658,12 +666,17 @@ pub const Diagnostics = struct {
 ///   (`wl_compositor`, `wl_shm`, `xdg_wm_base`), named in
 ///   `diag.missing_global` and logged;
 /// - else as `open`.
-pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) (Error || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied })!Window {
+pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: []const u8, diag: ?*Diagnostics) EnvError!Window {
+    return fromEnv(gpa, env, title, diag);
+}
+
+/// `openFromEnv`, or with no `title` `connectFromEnv`.
+fn fromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, title: ?[]const u8, diag: ?*Diagnostics) EnvError!Window {
     var buf: [108]u8 = undefined;
     const display = env.get("WAYLAND_DISPLAY");
     const path = try Connection.socketPath(&buf, env.get("XDG_RUNTIME_DIR"), display);
     const conn = Connection.connect(path) catch |e| return if (e == error.ConnectionRefused and display == null) error.NoDisplay else e;
-    var w = try open(gpa, conn, title, diag);
+    var w = try openWith(gpa, conn, title, diag);
     errdefer w.close();
     try w.setCursorEnv(.{
         .theme = env.get("XCURSOR_THEME"),
@@ -674,14 +687,35 @@ pub fn openFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, 
         .xdg_data_dirs = env.get("XDG_DATA_DIRS"),
     });
     w.zone_env = .init(gpa);
-    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
+    for ([_][]const u8{ "TZ", "TZDIR", "DBUS_SYSTEM_BUS_ADDRESS", "LC_ALL", "LC_MESSAGES", "LANG", "ZUI_DEBUG", "XDG_RUNTIME_DIR" }) |k| if (env.get(k)) |v| try w.zone_env.?.put(k, v);
     return w;
+}
+
+/// What `openFromEnv` and `connectFromEnv` fail with.
+pub const EnvError = Error || error{ NoDisplay, NameTooLong, ConnectionRefused, AccessDenied };
+
+/// `openFromEnv` with no toplevel (#925): connected to the compositor
+/// the environment names as `connect` is, for an app of layer surfaces
+/// or a session lock alone. Fails as `openFromEnv`.
+pub fn connectFromEnv(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, diag: ?*Diagnostics) EnvError!Window {
+    return fromEnv(gpa, env, null, diag);
+}
+
+/// `open` with no toplevel, ever (#925): the connection, the globals
+/// and the seat, the first window retired from the start (`retired`:
+/// no surface of its own, nothing routed to it). Layer surfaces
+/// (`openLayer`) and lock surfaces (`lock`, `openLockSurface`) are made
+/// on it; `Ui.run` builds no main window for it. `xdg_wm_base` is
+/// still needed (`MissingGlobal`), as for popups.
+pub fn connect(gpa: std.mem.Allocator, conn: Connection, diag: ?*Diagnostics) Error!Window {
+    return openWith(gpa, conn, null, diag);
 }
 
 /// The environment the local zone is read from (`Ui.run`, when the app
 /// hasn't read it with `Ui.loadLocalZone`) and the system bus it is
 /// followed on: `openFromEnv`'s `TZ`, `TZDIR` and
-/// `DBUS_SYSTEM_BUS_ADDRESS`; null when opened by `open`.
+/// `DBUS_SYSTEM_BUS_ADDRESS`; also the locale's and the debug server's
+/// (#944: `ZUI_DEBUG`, `XDG_RUNTIME_DIR`); null when opened by `open`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return if (w.zone_env) |*m| m else null;
 }
@@ -704,6 +738,11 @@ pub fn takeWallTimer(self: *Window) wall_timer.Wake {
 /// `MissingGlobal` when the compositor lacks `wl_compositor`, `wl_shm`
 /// or `xdg_wm_base`, named in `diag.missing_global` if `diag` is given.
 pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?*Diagnostics) Error!Window {
+    return openWith(gpa, conn, title, diag);
+}
+
+/// `open`, or with no `title` `connect`.
+fn openWith(gpa: std.mem.Allocator, conn: Connection, title: ?[]const u8, diag: ?*Diagnostics) Error!Window {
     var w: Window = .{ .conn = conn, .registry = 0, .keys = .init(gpa), .clipboard = .init(gpa, .clipboard), .primary = .init(gpa, .primary) };
     errdefer w.link().close();
     errdefer w.keys.deinit();
@@ -782,12 +821,20 @@ pub fn open(gpa: std.mem.Allocator, conn: Connection, title: []const u8, diag: ?
     // Not bound until a frame asks: the list sends every window's title.
     w.foreign_manager = globals.foreign_manager;
     w.foreign_list = globals.foreign_list;
+    w.xdg_output_global = globals.xdg_output_manager;
 
     if (w.fractional_manager == 0 and w.compositor_bound < 6) {
         log.info("no fractional scale nor wl_compositor v6 (bound v{d}): drawing at scale 1", .{w.compositor_bound});
     }
 
-    try w.createToplevel(title, globals.decoration_manager);
+    const t = title orelse {
+        // No toplevel (#925): retired from the start; the decoration
+        // manager bound for toplevels `openWindow` makes later.
+        if (globals.decoration_manager) |g| w.decoration_manager = try w.bind(g, "zxdg_decoration_manager_v1", 1);
+        w.retired = true;
+        return w;
+    };
+    try w.createToplevel(t, globals.decoration_manager);
     while (!w.configured) try w.dispatchWith(&globals);
     return w;
 }
@@ -1521,7 +1568,8 @@ pub fn setTitle(w: *Window, title: []const u8) Error!void {
 /// (`Ui.singleInstance`). The compositor decides; without
 /// xdg-activation nothing is sent.
 pub fn activate(w: *Window, token: []const u8) Error!void {
-    if (w.activation == 0) return;
+    // No surface (retired, or `connect`'s, #925): none to name.
+    if (w.activation == 0 or w.surface == 0) return;
     try w.link().request(w.activation, op.activation_activate, .{ token, w.surface });
 }
 
@@ -1568,6 +1616,35 @@ pub fn foreignChanges(w: *const Window) u32 {
 pub fn activateForeign(w: *Window, id: ForeignWindow.Id) Error!bool {
     const first = w.root();
     return first.foreign.activate(w.link(), id, first.seat);
+}
+
+/// Whether the outputs can be listed (#924): wl_output is core, so always.
+pub fn canListOutputs(w: *const Window) bool {
+    _ = w;
+    return true;
+}
+
+/// Starts listing the outputs (#924, `Frame.outputs`): binds each, and
+/// xdg-output's manager where offered for their logical sizes; again,
+/// nothing. No roundtrip: they come as the compositor sends them
+/// (`outputChanges`).
+pub fn watchOutputs(w: *Window) Error!void {
+    const first = w.root();
+    if (first.outputs.watching) return;
+    const max = @import("outputs.zig").xdg_version;
+    const manager = if (first.xdg_output_global) |g| try first.bind(g, "zxdg_output_manager_v1", max) else 0;
+    const version = if (first.xdg_output_global) |g| @min(g.version, max) else 0;
+    try first.outputs.watch(first.link(), first.registry, manager, version);
+}
+
+/// The outputs listed (`watchOutputs`), in `arena`.
+pub fn outputList(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const WindowFrame.Output {
+    return w.root().outputs.list(arena);
+}
+
+/// Counts changes to the outputs: a frame shows each.
+pub fn outputChanges(w: *const Window) u32 {
+    return w.root().outputs.changes;
 }
 
 /// Asks the compositor to bring this window to the front (#564): a
@@ -2629,6 +2706,7 @@ const Globals = struct {
     wm_dialog: ?Global = null,
     foreign_list: ?Global = null,
     foreign_manager: ?Global = null,
+    xdg_output_manager: ?Global = null,
     layer_shell: ?Global = null,
     lock_manager: ?Global = null,
 };
@@ -2729,6 +2807,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
         if (std.mem.eql(u8, interface, "xdg_wm_dialog_v1")) globals.wm_dialog = g;
         if (std.mem.eql(u8, interface, "ext_foreign_toplevel_list_v1")) globals.foreign_list = g;
         if (std.mem.eql(u8, interface, "zwlr_foreign_toplevel_manager_v1")) globals.foreign_manager = g;
+        if (std.mem.eql(u8, interface, "zxdg_output_manager_v1")) globals.xdg_output_manager = g;
         if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) globals.layer_shell = g;
         if (std.mem.eql(u8, interface, "ext_session_lock_manager_v1")) globals.lock_manager = g;
         if (std.mem.eql(u8, interface, "wl_output")) try w.root().outputs.add(w.link(), w.registry, name, version);
@@ -2758,7 +2837,7 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
     } else if (try w.primary.handle(w.link(), obj, opcode, &r, &w.focusWindow().events, 1, now())) {
         // the primary selection's: handled
     } else if (try w.root().outputs.handle(obj, opcode, &r)) {
-        // an output's name (outputs.zig)
+        // an output's or its xdg_output's (outputs.zig)
     } else if (try w.root().foreign.handle(w.link(), w.keys.gpa, obj, opcode, &r)) {
         // a window listed, changed or gone (foreign.zig)
     } else if (try w.text_input.handle(w.link(), w.keys.gpa, obj, opcode, &r, &w.focusWindow().events)) {
@@ -3347,6 +3426,12 @@ const Fake = struct {
     /// The name the wl_output (global 2) is given; null sends none.
     output_name: ?[]const u8 = "DP-1",
     output_id: u32 = 0,
+    /// zxdg_output_manager_v1's version advertised (global 23); 0 none.
+    /// Its id, and each get_xdg_output's new id and output, in order.
+    xdg_output: u32 = 0,
+    xdg_output_manager_id: u32 = 0,
+    xdg_outputs: [32][2]u32 = undefined,
+    xdg_outputs_len: u32 = 0,
     foreign_list_id: u32 = 0,
     foreign_manager_id: u32 = 0,
     /// Advertise xdg_wm_dialog_v1.
@@ -3524,6 +3609,7 @@ const Fake = struct {
                 if (f.layer_shell != 0) try f.server.request(registry, 0, .{ @as(u32, 20), "zwlr_layer_shell_v1", f.layer_shell });
                 if (f.session_lock) try f.server.request(registry, 0, .{ @as(u32, 21), "ext_session_lock_manager_v1", @as(u32, 1) });
                 if (f.output2) try f.server.request(registry, 0, .{ @as(u32, 22), "wl_output", @as(u32, 4) });
+                if (f.xdg_output != 0) try f.server.request(registry, 0, .{ @as(u32, 23), "zxdg_output_manager_v1", f.xdg_output });
                 if (f.primary) try f.server.request(registry, 0, .{ @as(u32, 13), "zwp_primary_selection_device_manager_v1", 1 });
                 if (f.with_wm_base) try f.server.request(registry, 0, .{ @as(u32, 3), "xdg_wm_base", f.wm_base_version });
                 try f.server.request(registry, 0, .{ @as(u32, 4), "wl_shm", 2 });
@@ -3536,7 +3622,7 @@ const Fake = struct {
             } else if (obj == 2 and opcode == 0) { // registry.bind(name, interface, version, id)
                 const global = try r.uint();
                 const interface = (try r.string()).?;
-                _ = try r.uint();
+                const bound_version = try r.uint();
                 const id = try r.uint();
                 if (std.mem.eql(u8, interface, "wl_compositor")) f.compositor = id;
                 if (std.mem.eql(u8, interface, "xdg_wm_base")) f.wm_base = id;
@@ -3554,19 +3640,25 @@ const Fake = struct {
                 if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) f.tablet_manager = id;
                 if (std.mem.eql(u8, interface, "zwlr_layer_shell_v1")) f.layer_shell_id = id;
                 if (std.mem.eql(u8, interface, "ext_session_lock_manager_v1")) f.lock_manager_id = id;
+                if (std.mem.eql(u8, interface, "zxdg_output_manager_v1")) f.xdg_output_manager_id = id;
                 if (std.mem.eql(u8, interface, "wl_output") and global == 22) {
                     f.output2_id = id;
                     try f.server.request(id, 4, .{"HDMI-1"}); // name
                 } else if (std.mem.eql(u8, interface, "wl_output")) {
-                    f.output_id = id;
-                    if (f.output_name) |name_| try f.server.request(id, 4, .{name_}); // name
-                    try f.server.request(id, 2, .{}); // done
+                    // As its version has them: name from v4, done from v2.
+                    if (global == 2) f.output_id = id;
+                    if (f.output_name) |name_| if (bound_version >= 4) try f.server.request(id, 4, .{name_}); // name
+                    if (bound_version >= 2) try f.server.request(id, 2, .{}); // done
                 }
                 if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) f.primary_manager = id;
                 if (std.mem.eql(u8, interface, "wl_seat")) {
                     f.seat = id;
                     if (f.seat_caps != 0) try f.server.request(id, 0, .{f.seat_caps}); // capabilities
                 }
+            } else if (obj == f.xdg_output_manager_id and obj != 0 and opcode == 1) { // get_xdg_output(id, output)
+                const id = try r.uint();
+                f.xdg_outputs[f.xdg_outputs_len] = .{ id, try r.uint() };
+                f.xdg_outputs_len += 1;
             } else if (obj == f.tablet_manager and obj != 0 and opcode == 0) { // get_tablet_seat(id, seat)
                 @atomicStore(u32, &f.tablet_seat, try r.uint(), .release);
             } else if (obj == f.compositor and opcode == 0) { // create_surface
@@ -6971,6 +7063,292 @@ test "#807: outputs by name; one removed is released and no longer found; hostil
     f.join();
 }
 
+/// Test helper: the outputs listed now, in `arena`.
+fn outputsNow(w: *Window, arena: std.mem.Allocator) ![]const WindowFrame.Output {
+    try settle(w);
+    return w.outputList(arena);
+}
+
+test "#924: outputs not bound until listed, once; by their xdg logical size, each event held until done; one removed: its xdg_output destroyed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expect(w.canListOutputs());
+    try testing.expectEqual(0, (try outputsNow(&w, arena)).len);
+    try testing.expectEqual(0, f.output_id); // no layer shell: nothing bound yet
+    try testing.expectEqual(0, f.xdg_output_manager_id);
+    const before = w.outputChanges();
+    try w.watchOutputs();
+    try w.watchOutputs(); // again: nothing
+    var list = try outputsNow(&w, arena);
+    try testing.expect(f.output_id != 0 and f.xdg_output_manager_id != 0);
+    try testing.expectEqual(1, f.xdg_outputs_len);
+    const xdg = f.xdg_outputs[0][0];
+    try testing.expectEqual(f.output_id, f.xdg_outputs[0][1]);
+    try testing.expectEqual(1, list.len); // its first done: listed
+    try testing.expectEqualStrings("DP-1", list[0].name);
+    try testing.expect(w.outputChanges() != before);
+    const out = f.output_id;
+    try f.server.request(out, 0, .{ @as(i32, 0), @as(i32, 0), @as(i32, 600), @as(i32, 340), @as(i32, 0), "Dell", "U2720Q", @as(i32, 0) }); // geometry
+    try f.server.request(out, 1, .{ @as(u32, 3), @as(i32, 2560), @as(i32, 1440), @as(i32, 60000) }); // current, preferred
+    try f.server.request(out, 1, .{ @as(u32, 0), @as(i32, 1920), @as(i32, 1080), @as(i32, 60000) }); // another, not current
+    try f.server.request(out, 3, .{@as(i32, 2)}); // scale
+    try f.server.request(out, 5, .{"Dell Inc. U2720Q"}); // description
+    try f.server.request(xdg, 1, .{ @as(i32, 1707), @as(i32, 960) }); // logical_size
+    const held = w.outputChanges();
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(0, list[0].width); // not yet: no done
+    try testing.expectEqualStrings("", list[0].description);
+    try testing.expectEqual(held, w.outputChanges());
+    try f.server.request(out, 2, .{}); // done
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(1707, list[0].width);
+    try testing.expectEqual(960, list[0].height);
+    try testing.expectEqual(1.5, list[0].scale);
+    try testing.expectEqual(null, list[0].primary);
+    try testing.expectEqualStrings("Dell Inc. U2720Q", list[0].description);
+    try testing.expect(w.outputChanges() != held);
+    // Gone: its xdg_output destroyed before the release, unlisted, a change.
+    const removed = w.outputChanges();
+    try f.server.request(w.registry, 1, .{@as(u32, 2)}); // global_remove
+    try settle(&w);
+    try testing.expectEqual(0, (try outputsNow(&w, arena)).len);
+    const destroy = f.find(0, xdg, 0) orelse return error.TestExpectedDestroy;
+    try testing.expect(destroy < (f.find(0, out, 0) orelse return error.TestExpectedRelease));
+    try testing.expect(w.outputChanges() != removed);
+    w.close();
+    f.join();
+}
+
+test "#924: outputs bound for layer shell get their xdg_output once listed, not before" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4, .xdg_output = 2 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expect(f.output_id != 0);
+    try testing.expectEqual(0, f.xdg_outputs_len);
+    try testing.expectEqual(0, (try outputsNow(&w, arena_state.allocator())).len); // known, not yet listed
+    try w.watchOutputs();
+    try settle(&w);
+    try testing.expectEqual(1, f.xdg_outputs_len);
+    try testing.expectEqual(f.output_id, f.xdg_outputs[0][1]);
+    // Below v3 its own done takes its size.
+    try f.server.request(f.xdg_outputs[0][0], 1, .{ @as(i32, 1280), @as(i32, 720) });
+    try f.server.request(f.xdg_outputs[0][0], 2, .{});
+    try testing.expectEqual(1280, (try outputsNow(&w, arena_state.allocator()))[0].width);
+    w.close();
+    f.join();
+}
+
+test "#924: without xdg-output, the mode over the scale, turned; below v2 at once; hostile values; out of memory" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    try settle(&w);
+    const out = f.output_id;
+    try f.server.request(out, 0, .{ @as(i32, 0), @as(i32, 0), @as(i32, 0), @as(i32, 0), @as(i32, 0), "", "", @as(i32, 3) }); // 270°
+    try f.server.request(out, 1, .{ @as(u32, 1), @as(i32, 2560), @as(i32, 1440), @as(i32, 60000) });
+    try f.server.request(out, 3, .{@as(i32, 2)});
+    try f.server.request(out, 2, .{});
+    var list = try outputsNow(&w, arena);
+    try testing.expectEqual(720, list[0].width);
+    try testing.expectEqual(1280, list[0].height);
+    try testing.expectEqual(2, list[0].scale);
+    // Hostile: a transform past 7 none, sizes under 0, scale 0, a
+    // description past the cap cut on a character, one not UTF-8 none.
+    var long_buf: [401]u8 = @splat('a'); // "a" then "é"s: a cut lands inside one
+    for (0..200) |i| long_buf[1 + 2 * i ..][0..2].* = "\xc3\xa9".*;
+    try f.server.request(out, 0, .{ @as(i32, 0), @as(i32, 0), @as(i32, 0), @as(i32, 0), @as(i32, 0), "", "", @as(i32, 99) });
+    try f.server.request(out, 1, .{ @as(u32, 1), @as(i32, 800), @as(i32, 600), @as(i32, 0) });
+    try f.server.request(out, 3, .{@as(i32, 1)});
+    try f.server.request(out, 2, .{});
+    try testing.expectEqual(800, (try outputsNow(&w, arena))[0].width);
+    try f.server.request(out, 1, .{ @as(u32, 1), @as(i32, -5), @as(i32, -7), @as(i32, 0) });
+    try f.server.request(out, 3, .{@as(i32, 0)});
+    try f.server.request(out, 5, .{@as([]const u8, &long_buf)});
+    try f.server.request(out, 2, .{});
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(0, list[0].width);
+    try testing.expectEqual(0, list[0].height);
+    try testing.expectEqual(1, list[0].scale);
+    try testing.expectEqual(@import("outputs.zig").max_description - 1, list[0].description.len); // é not halved
+    try testing.expect(std.unicode.utf8ValidateSlice(list[0].description));
+    try f.server.request(out, 5, .{"\xff\xfe"});
+    try f.server.request(out, 2, .{});
+    try testing.expectEqualStrings("", (try outputsNow(&w, arena))[0].description);
+    // Version 1: no done, each event taken as it comes (and no name).
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 1) });
+    try settle(&w);
+    try testing.expectEqual(1, (try outputsNow(&w, arena)).len); // not before an event
+    const v1 = w.outputs.items[1].id;
+    try f.server.request(v1, 1, .{ @as(u32, 1), @as(i32, 800), @as(i32, 600), @as(i32, 0) });
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqual(800, list[1].width);
+    try testing.expectEqualStrings("", list[1].name);
+    // Out of memory: an error, nothing kept.
+    for (0..2) |i| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        try testing.expectError(error.OutOfMemory, w.outputList(failing.allocator()));
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    w.close();
+    f.join();
+}
+
+test "#924: below xdg-output v3 its done takes only its own state, wl_output's waits for wl_output.done" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 2 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    try testing.expectEqual(1, (try outputsNow(&w, arena)).len);
+    const out = f.output_id;
+    const xdg = f.xdg_outputs[0][0];
+    try f.server.request(out, 1, .{ @as(u32, 1), @as(i32, 2560), @as(i32, 1440), @as(i32, 60000) });
+    try f.server.request(out, 5, .{"Dell"});
+    try f.server.request(xdg, 1, .{ @as(i32, 1280), @as(i32, 720) });
+    try f.server.request(xdg, 2, .{}); // xdg_output.done: its size alone
+    var list = try outputsNow(&w, arena);
+    try testing.expectEqual(1280, list[0].width);
+    try testing.expectEqual(1, list[0].scale); // the mode not yet
+    try testing.expectEqualStrings("", list[0].description);
+    try f.server.request(xdg, 1, .{ @as(i32, 1707), @as(i32, 960) });
+    try f.server.request(out, 2, .{}); // wl_output.done: its state alone
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(1280, list[0].width);
+    try testing.expectEqual(2, list[0].scale);
+    try testing.expectEqualStrings("Dell", list[0].description);
+    try f.server.request(xdg, 2, .{});
+    list = try outputsNow(&w, arena);
+    try testing.expectEqual(1707, list[0].width);
+    try testing.expectEqual(1.5, list[0].scale);
+    w.close();
+    f.join();
+}
+
+test "#924: outputs bound for layer shell but not listed count no changes" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const before = w.outputChanges();
+    try f.server.request(f.output_id, 2, .{}); // done
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try settle(&w);
+    try settle(&w); // its done, sent as it was bound
+    try testing.expectEqual(2, w.outputs.len);
+    try f.server.request(w.registry, 1, .{@as(u32, 30)}); // global_remove
+    try settle(&w);
+    try testing.expectEqual(1, w.outputs.len);
+    try testing.expectEqual(before, w.outputChanges());
+    w.close();
+    f.join();
+}
+
+test "#924: xdg-output v2's name and description for a wl_output without them; wl_output's own kept" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 2 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    _ = try outputsNow(&w, arena);
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 3) }); // no name event
+    _ = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(2, f.xdg_outputs_len);
+    const xdg = f.xdg_outputs[1][0];
+    try f.server.request(xdg, 3, .{"eDP-1"}); // name
+    try f.server.request(xdg, 4, .{"Built-in display"}); // description
+    try f.server.request(xdg, 2, .{});
+    // DP-1 (v4) names itself: xdg's name and description don't replace its.
+    try f.server.request(f.output_id, 5, .{"Dell"});
+    try f.server.request(f.output_id, 2, .{});
+    try f.server.request(f.xdg_outputs[0][0], 3, .{"other"});
+    try f.server.request(f.xdg_outputs[0][0], 4, .{"another"});
+    try f.server.request(f.xdg_outputs[0][0], 2, .{});
+    const list = try outputsNow(&w, arena);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("DP-1", list[0].name);
+    try testing.expectEqualStrings("Dell", list[0].description);
+    try testing.expectEqualStrings("eDP-1", list[1].name);
+    try testing.expectEqualStrings("Built-in display", list[1].description);
+    try testing.expect(w.outputs.find("eDP-1") != null); // a layer surface's output by it
+    w.close();
+    f.join();
+}
+
+test "#924: an output gone before its events, one below v3 gone (destroyed, not released), past max_outputs while listed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .xdg_output = 3 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try w.watchOutputs();
+    _ = try outputsNow(&w, arena);
+    // Announced and gone before its xdg_output says anything: what comes
+    // after for either object is passed over.
+    try f.server.request(w.registry, 0, .{ @as(u32, 30), "wl_output", @as(u32, 4) });
+    try f.server.request(w.registry, 1, .{@as(u32, 30)});
+    _ = try outputsNow(&w, arena);
+    // The bind and get_xdg_output went out after that roundtrip's sync,
+    // answered before the compositor read them: one more, so it has.
+    try settle(&w);
+    try testing.expectEqual(2, f.xdg_outputs_len);
+    const gone_out = f.xdg_outputs[1][1];
+    const gone_xdg = f.xdg_outputs[1][0];
+    try f.server.request(gone_xdg, 1, .{ @as(i32, 640), @as(i32, 480) });
+    try f.server.request(gone_out, 2, .{});
+    var list = try outputsNow(&w, arena);
+    try testing.expectEqual(1, list.len);
+    try testing.expect(f.find(0, gone_xdg, 0) != null); // destroyed
+    try testing.expect(f.find(0, gone_out, 0) != null); // released (v4)
+    // Version 2: its xdg_output destroyed, the output not released (no
+    // release below v3).
+    try f.server.request(w.registry, 0, .{ @as(u32, 31), "wl_output", @as(u32, 2) });
+    _ = try outputsNow(&w, arena);
+    try settle(&w); // its get_xdg_output read (as above)
+    const v2_out = f.xdg_outputs[2][1];
+    const v2_xdg = f.xdg_outputs[2][0];
+    try testing.expectEqual(2, (try outputsNow(&w, arena)).len);
+    try f.server.request(w.registry, 1, .{@as(u32, 31)});
+    list = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(1, list.len);
+    try testing.expect(f.find(0, v2_xdg, 0) != null);
+    try testing.expectEqual(null, f.find(0, v2_out, 0));
+    // Past max_outputs while listed: the rest neither bound nor given an
+    // xdg_output.
+    const max = @import("outputs.zig").max_outputs;
+    for (0..max + 2) |i| try f.server.request(w.registry, 0, .{ @as(u32, @intCast(40 + i)), "wl_output", @as(u32, 4) });
+    list = try outputsNow(&w, arena);
+    try settle(&w);
+    try testing.expectEqual(max, w.outputs.len);
+    try testing.expectEqual(3 + max - 1, f.xdg_outputs_len);
+    try testing.expectEqual(max, (try outputsNow(&w, arena)).len);
+    w.close();
+    f.join();
+}
+
 test "#808: without a lock manager, no lock" {
     var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1 };
     defer f.closePool();
@@ -7164,6 +7542,153 @@ test "#808: withdrawn, then asked again before the answer: the lock is kept" {
     try testing.expectEqual(1, countLogged(&f, f.lock_manager_id, 1));
     w.close();
     f.join();
+}
+
+test "#925: connect: no toplevel, ever; a layer surface on the connection takes the keyboard and closes" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .layer_size = .{ 1280, 0 } };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try testing.expect(w.retired);
+    try testing.expectEqual(0, w.surface);
+    try testing.expectEqual(null, w.nextEvent());
+    try testing.expect(w.canLayer());
+    const o = try w.openLayer(.{ .anchor = .{ .top = true, .left = true, .right = true }, .height = 30, .keyboard = .exclusive });
+    try settle(&w);
+    try testing.expectEqual(1280, o.width);
+    try testing.expectEqual(30, o.height);
+    // One wl_surface, the layer's; no xdg_surface nor toplevel asked.
+    try testing.expectEqual(1, countLogged(&f, f.compositor, 0));
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2));
+    try testing.expectEqual(0, f.toplevel);
+    var tries: usize = 0;
+    while (w.keyboard == 0 and tries < 50) : (tries += 1) _ = try w.wait(20);
+    try sendKeymap(&f, w.keyboard, 1, test_keymap, test_keymap.len);
+    try sendKeyboardEnter(&f, w.keyboard, o.surface);
+    try settle(&w);
+    try testing.expect(o.activated);
+    try testing.expectEqual(null, w.nextEvent()); // nothing the first's
+    while (o.nextEvent()) |_| {}
+    try f.server.request(o.layer_surface, 1, .{}); // closed
+    try settle(&w);
+    try testing.expect(o.gone);
+    try testing.expect(o.nextEvent().? == .close);
+    o.close();
+    w.close();
+    f.join();
+}
+
+test "#925: connect: a lock and its surfaces with no toplevel; xdg_wm_base still needed" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .session_lock = true, .output2 = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try w.lock();
+    try settle(&w);
+    try testing.expectEqual(.locked, w.lockState());
+    const a = (try w.openLockSurface()).?;
+    const b = (try w.openLockSurface()).?;
+    try settle(&w);
+    try testing.expect(a.canDraw() and b.canDraw());
+    try testing.expectEqual(1920, a.width);
+    try testing.expectEqual(2, countLogged(&f, f.compositor, 0));
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2));
+    try w.unlock();
+    a.close();
+    b.close();
+    try settle(&w);
+    try testing.expect(f.find(0, f.lock_id, 2) != null); // unlocked
+    w.close();
+    f.join();
+
+    testing.log_level = .err; // its warning is expected
+    var g: Fake = .{ .server = undefined, .client = undefined, .with_wm_base = false };
+    try g.init();
+    var diag: Diagnostics = .{};
+    try testing.expectError(error.MissingGlobal, Window.connect(testing.allocator, g.client, &diag));
+    g.join();
+    try testing.expectEqualStrings("xdg_wm_base", diag.missing_global orelse return error.TestNoName);
+}
+
+test "#925: Ui.run on connect: no toplevel nor decoration asked; the layer drawn; the compositor closing it ends run" {
+    const Ui = @import("../../core/Ui.zig");
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 1, .layer_shell = 4, .decoration = true, .activation = true };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const App = struct {
+        fake: *Fake,
+        ui: *Ui,
+        main: u32 = 0,
+        layer: u32 = 0,
+        surface: u32 = 0,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            if (fr.window_id == .main) {
+                app.main += 1;
+                return;
+            }
+            try fr.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = fr.width, .h = fr.height }, .color = .hex(0x336699) } });
+            const o = app.ui.platformWindow(Window, fr.window_id).?;
+            if (app.layer == 0) try app.fake.server.request(o.layer_surface, 1, .{}); // closed
+            app.layer = o.layer_surface;
+            app.surface = o.surface;
+        }
+    };
+    var app: App = .{ .fake = &f, .ui = &ui };
+    _ = try ui.openWindow(.{ .layer = .{ .width = 200, .height = 30 } });
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expectEqual(0, app.main);
+    try testing.expect(app.layer != 0);
+    try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+    try testing.expectEqual(0, f.toplevel);
+    try testing.expectEqual(0, countLogged(&f, f.wm_base, 2)); // no xdg_surface
+    try testing.expectEqual(0, countLogged(&f, f.decoration_manager, op.decoration_manager_get_toplevel_decoration));
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_activate));
+    try testing.expect(f.find(0, app.surface, op.surface_attach) != null); // drawn
+    try testing.expect(f.find(0, app.layer, 7) != null); // destroyed
+}
+
+test "#925: connect: activate and raise send nothing, there is no surface to name" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    defer f.closePool();
+    try f.init();
+    var w = try Window.connect(testing.allocator, f.client, null);
+    try w.activate("launcher-token");
+    try w.raise();
+    try settle(&w);
+    w.close();
+    f.join();
+    try testing.expect(f.activation_id != 0);
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_activate));
+    try testing.expectEqual(0, countLogged(&f, f.activation_id, op.activation_get_token));
+}
+
+test "#925: connect and a layer on it out of memory: an error, nothing leaked" {
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3, .layer_shell = 4, .decoration = true, .activation = true };
+        defer f.closePool();
+        try f.init();
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        // connect itself allocates nothing: it can't fail for memory.
+        var w = try Window.connect(failing.allocator(), f.client, null);
+        const done = if (w.openLayer(.{ .width = 200, .height = 30 })) |o| blk: {
+            o.close();
+            break :blk true;
+        } else |err| blk: {
+            try testing.expectEqual(error.OutOfMemory, err);
+            break :blk false;
+        };
+        w.close();
+        f.join();
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (done) break;
+    }
+    try testing.expect(i > 0);
 }
 
 /// How many requests to (object, opcode) the fake has seen.
