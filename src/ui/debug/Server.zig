@@ -60,9 +60,21 @@
 //! - `about` → `{app_id, pid, version, title, windows}` (#944): which
 //!   app this is (its id, as its socket is named), zui's version, the
 //!   main window's title and how many windows are open.
+//! - The console (#946): `actions {window?}` → the app's actions as the
+//!   window's last frame dispatched them (`action.dispatchAt`): `[{name,
+//!   label, shortcut, enabled, checked}]`; `fire {name, window?}` runs
+//!   one in the window's next frame, as `Frame.fire` would (unknown or
+//!   disabled refused, at most `max_fired` waiting). `values` → the
+//!   app's registered values (`Ui.values`, `Values.zig`): `[{name, kind,
+//!   value, writable}]`; `get {name}` one of them (text past
+//!   `Values.max_text` cut on a character, `cut: true`); `set {name,
+//!   value}` (a value of its kind, checked, then the app's setter, on the
+//!   frame thread before the next frame; its refusal's error name told).
+//!   Nothing else of the app is reachable.
 //!
-//! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`
-//! take `window`, an id `windows` gives: the main one, 0, when left out.
+//! `screenshot`, `tree`, `click`, `type`, `key`, `scroll`, `audit`,
+//! `actions` and `fire` take `window`, an id `windows` gives: the main
+//! one, 0, when left out.
 //! One that isn't open is `invalid params`.
 //!
 //! Input goes into the window's event queue, as real input does: the app
@@ -111,6 +123,8 @@ const semantics = @import("../core/semantics.zig");
 const audit = @import("../core/audit.zig");
 const Log = @import("log.zig");
 const Events = @import("events.zig");
+const Values = @import("Values.zig");
+const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
 pub const Note = Events.Note;
@@ -156,6 +170,13 @@ staged_len: usize = 0,
 app_id_buf: [discover.max_app_id]u8 = undefined,
 app_id_len: usize = 0,
 pid: i32 = 0,
+/// The app's values the console reads and sets (#946, `Ui.values`):
+/// `run` sets it before each poll.
+values: ?*Values = null,
+/// Each window's actions as its last frame dispatched them (#946).
+acts: [max_action_windows]?Acts = @splat(null),
+/// Actions a client fired, for each window's next frame (`takeFired`).
+fired: std.ArrayList(Fired) = .empty,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -174,6 +195,33 @@ pub const max_scopes = 16;
 pub const max_last = 10_000;
 /// The events ring's size (#943): a few thousand events.
 pub const event_ring_bytes = 256 << 10;
+/// Most actions fired by clients waiting for their frames (#946).
+pub const max_fired = 16;
+/// Most windows whose actions are kept.
+const max_action_windows = 32;
+
+/// An action as `actions` lists it, copied from the app's.
+const Act = struct {
+    name: []const u8,
+    label: []const u8,
+    shortcut: ?[]const u8,
+    enabled: bool,
+    checked: ?bool,
+};
+
+/// One window's actions, as its last frame dispatched them.
+const Acts = struct {
+    window: u32,
+    /// The frame (`Frame.serial`) that gave them.
+    serial: u64 = 0,
+    /// Of the lists that frame gave: an unchanged list isn't copied again.
+    hash: u64 = 0,
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayList(Act) = .empty,
+};
+
+/// A fired action waiting for its window's frame.
+const Fired = struct { window: u32, name: []u8 };
 const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
 /// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
@@ -406,6 +454,9 @@ pub fn deinit(s: *Server) void {
     for (&s.clients) |*c| if (c.*) |_| s.drop(c);
     for (s.waiting.items) |w| s.gpa.free(w.id);
     s.waiting.deinit(s.gpa);
+    for (&s.acts) |*slot| if (slot.*) |*a| a.arena.deinit();
+    for (s.fired.items) |x| s.gpa.free(x.name);
+    s.fired.deinit(s.gpa);
     if (s.attached) s.log_ring.detach(s.wake);
     if (s.wake >= 0) _ = linux.close(s.wake);
     s.gpa.free(s.event_buf);
@@ -432,6 +483,17 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     s.accept();
+    // A closed window's actions, and those fired for it, go.
+    for (&s.acts) |*slot| if (slot.*) |*a| {
+        const open = for (targets) |t| {
+            if (t.id == a.window) break true;
+        } else false;
+        if (!open) {
+            s.dropFired(a.window);
+            a.arena.deinit();
+            slot.* = null;
+        }
+    };
     // A screenshot or audit waiting on a window closed since: answered
     // with an error, so the client's later requests go on.
     var k: usize = 0;
@@ -620,6 +682,102 @@ pub fn release(s: *Server) void {
         at += 3 + len;
     }
     s.staged_len = 0;
+}
+
+/// Keeps `actions`, what window `window`'s frame `serial` dispatched
+/// (`action.dispatchAt`), for `actions` and `fire` (#946). Out of memory
+/// keeps the last list.
+pub fn seeActions(s: *Server, window: u32, serial: u64, actions: []const action.Action) void {
+    const acts = s.actsOf(window) orelse return;
+    const h = hashActions(actions);
+    if (acts.serial == serial) {
+        // Another list the same frame dispatched: added to it.
+        // ponytail: such a frame's lists are copied again every frame;
+        // hash each list apart if apps dispatch several.
+        acts.hash = std.hash.Wyhash.hash(acts.hash, std.mem.asBytes(&h));
+    } else {
+        acts.serial = serial;
+        if (h == acts.hash) return;
+        acts.hash = h;
+        _ = acts.arena.reset(.retain_capacity);
+        acts.items = .empty;
+    }
+    copyActions(acts, actions) catch {
+        log.info("debug server: out of memory keeping the actions; fire waits for the next frame", .{});
+        acts.hash = 0; // copied again next frame
+    };
+}
+
+/// The kept actions of `window`, made when it has none; null past
+/// `max_action_windows`.
+fn actsOf(s: *Server, window: u32) ?*Acts {
+    var free: ?*?Acts = null;
+    for (&s.acts) |*slot| {
+        if (slot.*) |*a| {
+            if (a.window == window) return a;
+        } else if (free == null) free = slot;
+    }
+    const slot = free orelse return null;
+    slot.* = .{ .window = window, .arena = .init(s.gpa) };
+    return &slot.*.?;
+}
+
+/// The actions kept for `window`; none before its first frame.
+fn actsFor(s: *const Server, window: u32) []const Act {
+    for (&s.acts) |*slot| if (slot.*) |*a| if (a.window == window) return a.items.items;
+    return &.{};
+}
+
+fn hashActions(actions: []const action.Action) u64 {
+    var h: std.hash.Wyhash = .init(0);
+    for (actions) |a| {
+        h.update(a.name);
+        h.update(&.{0});
+        h.update(a.label);
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        if (a.shortcut) |sc| sc.format(&w) catch {};
+        h.update(w.buffered());
+        h.update(&.{ 1, @intFromBool(a.enabled), if (a.checked) |c| @as(u8, @intFromBool(c)) else 2 });
+    }
+    return h.final();
+}
+
+/// Copies `actions` not kept already (by name) into `acts`.
+fn copyActions(acts: *Acts, actions: []const action.Action) error{OutOfMemory}!void {
+    const arena = acts.arena.allocator();
+    outer: for (actions) |a| {
+        for (acts.items.items) |k| if (std.mem.eql(u8, k.name, a.name)) continue :outer;
+        try acts.items.append(arena, .{
+            .name = try arena.dupe(u8, a.name),
+            .label = try arena.dupe(u8, a.label),
+            .shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else null,
+            .enabled = a.enabled,
+            .checked = a.checked,
+        });
+    }
+}
+
+/// The actions clients fired for window `window`, copied into `arena`
+/// for its frame's `Frame.fired` (`Ui.begin`); taken only when all are.
+pub fn takeFired(s: *Server, window: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (s.fired.items) |x| if (x.window == window) try out.append(arena, try arena.dupe(u8, x.name));
+    if (out.items.len > 0) s.dropFired(window);
+    return out;
+}
+
+/// Forgets the actions fired for `window`.
+fn dropFired(s: *Server, window: u32) void {
+    var k: usize = 0;
+    while (k < s.fired.items.len) {
+        if (s.fired.items[k].window != window) {
+            k += 1;
+            continue;
+        }
+        s.gpa.free(s.fired.items[k].name);
+        _ = s.fired.orderedRemove(k);
+    }
 }
 
 /// A log line as JSON.
@@ -1131,6 +1289,17 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyResult(client, id, About{ .app_id = s.appId(), .pid = s.pid, .title = title, .windows = targets.len });
         return false;
     }
+    if (std.mem.eql(u8, m, "values")) {
+        try s.replyResult(client, id, ValueList{ .values = s.values });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "get")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        const e = s.findValue(name) orelse return s.fail(client, id, -32602, "unknown value");
+        try s.replyResult(client, id, ValueJson{ .e = e });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "set")) return s.setRequest(client, id, params);
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
@@ -1153,6 +1322,22 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     if (std.mem.eql(u8, m, "tree")) {
         try s.replyResult(client, id, Tree{ .nodes = target.nodes });
         return false;
+    }
+    if (std.mem.eql(u8, m, "actions")) {
+        try s.replyResult(client, id, ActList{ .acts = s.actsFor(target.id) });
+        return false;
+    }
+    if (std.mem.eql(u8, m, "fire")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        const a = for (s.actsFor(target.id)) |k| {
+            if (std.mem.eql(u8, k.name, name)) break k;
+        } else return s.fail(client, id, -32602, "unknown action");
+        if (!a.enabled) return s.fail(client, id, -32602, "action disabled");
+        if (s.fired.items.len >= max_fired) return s.fail(client, id, -32000, "too many fired");
+        try s.fired.ensureUnusedCapacity(s.gpa, 1);
+        s.fired.appendAssumeCapacity(.{ .window = target.id, .name = try s.gpa.dupe(u8, name) });
+        try s.replyResult(client, id, true);
+        return true;
     }
     if (std.mem.eql(u8, m, "screenshot") or std.mem.eql(u8, m, "audit")) {
         const notified = id orelse return false; // nobody to answer
@@ -1207,6 +1392,50 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     return true;
 }
 
+fn fail(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!bool {
+    try s.replyError(client, id, code, message);
+    return false;
+}
+
+fn findValue(s: *const Server, name: []const u8) ?*const Values.Entry {
+    return if (s.values) |v| v.find(name) else null;
+}
+
+/// `set {name, value}` (#946): the value checked against the kind, then
+/// the app's setter; true when it took it (a frame then).
+fn setRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    const name = string(params, "name") orelse return s.invalid(client, id);
+    const raw = params.?.get("value") orelse return s.invalid(client, id);
+    const e = s.findValue(name) orelse return s.fail(client, id, -32602, "unknown value");
+    const wrong = "wrong type";
+    const x: Values.Value = switch (e.kind) {
+        .bool => if (raw == .bool) .{ .bool = raw.bool } else return s.fail(client, id, -32602, wrong),
+        .int => switch (raw) {
+            .integer => |n| .{ .int = n },
+            // Past i64 (std.json keeps it as text).
+            .number_string => return s.fail(client, id, -32602, "invalid value"),
+            else => return s.fail(client, id, -32602, wrong),
+        },
+        .float => switch (raw) {
+            .integer => |n| .{ .float = @floatFromInt(n) },
+            .float => |f| .{ .float = f },
+            .number_string => |t| .{ .float = std.fmt.parseFloat(f64, t) catch std.math.inf(f64) },
+            else => return s.fail(client, id, -32602, wrong),
+        },
+        .text => if (raw == .string) .{ .text = raw.string } else return s.fail(client, id, -32602, wrong),
+    };
+    s.values.?.set(name, x) catch |err| return switch (err) {
+        error.UnknownValue => s.fail(client, id, -32602, "unknown value"),
+        error.ReadOnly => s.fail(client, id, -32602, "read-only"),
+        error.WrongType => s.fail(client, id, -32602, wrong),
+        error.InvalidValue => s.fail(client, id, -32602, "invalid value"),
+        // The app's setter refused: its error's name, an identifier.
+        else => s.fail(client, id, -32000, @errorName(err)),
+    };
+    try s.replyResult(client, id, true);
+    return true;
+}
+
 fn invalid(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
     try s.replyError(client, id, -32602, "invalid params");
     return false;
@@ -1231,6 +1460,79 @@ fn string(params: ?std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const v = (params orelse return null).get(name) orelse return null;
     return if (v == .string) v.string else null;
 }
+
+/// A value as `values` and `get` give it (#946): text cut at
+/// `Values.max_text` on a character (`cut`), bad bytes U+FFFD; a float
+/// not finite null.
+const ValueJson = struct {
+    e: *const Values.Entry,
+
+    pub fn jsonStringify(x: ValueJson, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginObject();
+        try w.objectField("name");
+        try w.write(x.e.name());
+        try w.objectField("kind");
+        try w.write(@tagName(x.e.kind));
+        try w.objectField("value");
+        var buf: [Values.max_text + 4]u8 = undefined;
+        var cut = false;
+        switch (x.e.read()) {
+            .bool => |b| try w.write(b),
+            .int => |n| try w.write(n),
+            .float => |f| if (std.math.isFinite(f)) try w.write(f) else try w.write(null),
+            .text => |t| {
+                // A character can't pass the larger buffer's end unless the
+                // text is past `max_text`.
+                var clean = Log.sanitize(&buf, t);
+                cut = clean.len > Values.max_text;
+                if (cut) clean = Log.sanitize(buf[0..Values.max_text], t);
+                try w.write(clean);
+            },
+        }
+        try w.objectField("writable");
+        try w.write(x.e.writable());
+        if (cut) {
+            try w.objectField("cut");
+            try w.write(true);
+        }
+        try w.endObject();
+    }
+};
+
+const ValueList = struct {
+    values: ?*const Values,
+
+    pub fn jsonStringify(x: ValueList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        if (x.values) |v| for (v.entries.items) |*e| try w.write(ValueJson{ .e = e });
+        try w.endArray();
+    }
+};
+
+/// The actions as `actions` gives them (#946).
+const ActList = struct {
+    acts: []const Act,
+
+    pub fn jsonStringify(x: ActList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        var buf: [1024]u8 = undefined;
+        try w.beginArray();
+        for (x.acts) |a| {
+            try w.beginObject();
+            try w.objectField("name");
+            try w.write(Log.sanitize(&buf, a.name));
+            try w.objectField("label");
+            try w.write(Log.sanitize(&buf, a.label));
+            try w.objectField("shortcut");
+            try w.write(a.shortcut);
+            try w.objectField("enabled");
+            try w.write(a.enabled);
+            try w.objectField("checked");
+            try w.write(a.checked);
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+};
 
 /// What `about` answers (#944).
 const About = struct {

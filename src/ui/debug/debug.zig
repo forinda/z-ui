@@ -2,8 +2,9 @@
 
 //! `zui.debug`: tools for looking into a running app (the debug tools
 //! epic, #942): the debug server (`Server`, also `zui.DebugServer`), the
-//! log ring it streams (`log`), the events it streams (`events`, #943)
-//! and the running apps' sockets (`discover`, #944).
+//! log ring it streams (`log`), the events it streams (`events`, #943),
+//! the running apps' sockets (`discover`, #944) and the values its
+//! console reads and sets (`Values`, #946: `Ui.values`).
 //!
 //! An app's log lines reach debug clients through zui's log function:
 //!
@@ -20,6 +21,8 @@ pub const events = @import("events.zig");
 pub const Server = @import("Server.zig");
 /// Running apps found by their debug sockets (#944): `list`.
 pub const discover = @import("discover.zig");
+/// Values an app shows the debug console by name (#946): `Ui.values`.
+pub const Values = @import("Values.zig");
 /// A `std.Options.logFn`: each line kept for debug clients, then
 /// written as std's default does.
 pub const logFn = log.logFn;

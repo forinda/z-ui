@@ -1635,3 +1635,268 @@ test "#944: singleInstance keeps a copy of the app id when none was set" {
     _ = try ui.singleInstance(&env, "org.example.Two", &.{});
     try testing.expectEqualStrings("org.example.One", ui.app_id); // set: kept
 }
+
+/// An app with a console (#946): values, and actions it dispatches.
+const ConsoleApp = struct {
+    zoom: i64 = 1,
+    /// `zoom` as the last frame saw it.
+    seen: i64 = 0,
+    ratio: f64 = 0.5,
+    title: []const u8 = "Untitled",
+    on: bool = false,
+    frames: i64 = 0,
+    /// The actions heard, in order, by first letter.
+    heard: [32]u8 = undefined,
+    heard_len: usize = 0,
+    export_on: bool = false,
+
+    fn getZoom(a: *ConsoleApp) i64 {
+        return a.zoom;
+    }
+    fn setZoom(a: *ConsoleApp, x: i64) error{TooBig}!void {
+        if (x > 8) return error.TooBig;
+        a.zoom = x;
+    }
+    fn getRatio(a: *ConsoleApp) f64 {
+        return a.ratio;
+    }
+    fn setRatio(a: *ConsoleApp, x: f64) !void {
+        a.ratio = x;
+    }
+    fn getTitle(a: *ConsoleApp) []const u8 {
+        return a.title;
+    }
+    fn setTitle(a: *ConsoleApp, x: []const u8) !void {
+        a.title = if (std.mem.eql(u8, x, "Notes")) "Notes" else "Other";
+    }
+    fn getOn(a: *ConsoleApp) bool {
+        return a.on;
+    }
+    fn setOn(a: *ConsoleApp, x: bool) !void {
+        a.on = x;
+    }
+    fn getFrames(a: *ConsoleApp) i64 {
+        return a.frames;
+    }
+
+    fn register(a: *ConsoleApp, ui: *Ui) !void {
+        try ui.values.add("zoom", a, getZoom, setZoom);
+        try ui.values.add("ratio", a, getRatio, setRatio);
+        try ui.values.add("title", a, getTitle, setTitle);
+        try ui.values.add("on", a, getOn, setOn);
+        try ui.values.add("frames", a, getFrames, null);
+    }
+
+    fn build(app: *ConsoleApp, f: *Ui.Frame) !void {
+        app.seen = app.zoom;
+        app.frames += 1;
+        const acts = [_]action.Action{
+            .{ .name = "save", .label = "Save", .shortcut = .{ .key = .s, .mods = .{ .ctrl = true, .shift = true } } },
+            .{ .name = "open", .label = "Open…" },
+            .{ .name = "export", .label = "Export", .enabled = app.export_on },
+            .{ .name = "grid", .label = "Grid", .checked = true },
+        };
+        for (try action.dispatch(f, &acts)) |k| {
+            app.heard[app.heard_len] = acts[k].name[0];
+            app.heard_len += 1;
+        }
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x101010 | @as(u24, @intCast(app.zoom & 0xf))) } });
+    }
+
+    fn heardText(app: *const ConsoleApp) []const u8 {
+        return app.heard[0..app.heard_len];
+    }
+};
+
+fn runConsole(s: *Setup, app: *ConsoleApp) !void {
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, app, ConsoleApp.build);
+}
+
+fn errorOf(r: std.json.Value) []const u8 {
+    return r.object.get("error").?.object.get("message").?.string;
+}
+
+test "#946: values lists the app's values; get reads one, set is seen by the next frame" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"values\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"get\",\"params\":{\"name\":\"title\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":4}}");
+    try runConsole(&s, &app);
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(5, list.len);
+    try testing.expectEqualStrings("zoom", list[0].object.get("name").?.string);
+    try testing.expectEqualStrings("int", list[0].object.get("kind").?.string);
+    try testing.expectEqual(1, list[0].object.get("value").?.integer);
+    try testing.expect(list[0].object.get("writable").?.bool);
+    try testing.expectEqualStrings("float", list[1].object.get("kind").?.string);
+    try testing.expectEqualStrings("text", list[2].object.get("kind").?.string);
+    try testing.expectEqualStrings("bool", list[3].object.get("kind").?.string);
+    try testing.expect(!list[4].object.get("writable").?.bool);
+    const got = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqualStrings("Untitled", got.get("value").?.string);
+    try testing.expect(got.get("cut") == null);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqual(4, app.seen); // the frame after the set saw it
+}
+
+test "#946: set checks the kind and the value; the setter decides; unknown and read-only refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app);
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"set\",\"params\":{\"name\":\"title\",\"value\":\"");
+    try long.appendNTimes(arena, 'x', 4097);
+    try long.appendSlice(arena, "\"}}");
+    const lines = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":\"4\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":1.5}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":99999999999999999999}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"set\",\"params\":{\"name\":\"ratio\",\"value\":1e400}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"set\",\"params\":{\"name\":\"frames\",\"value\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"set\",\"params\":{\"name\":\"nope\",\"value\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":9}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"get\",\"params\":{\"name\":\"nope\"}}",
+        long.items,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"set\",\"params\":{\"name\":\"zoom\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"set\",\"params\":{\"name\":\"on\",\"value\":1}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"set\",\"params\":{\"name\":\"ratio\",\"value\":2}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"set\",\"params\":{\"name\":\"title\",\"value\":\"Notes\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"set\",\"params\":{\"name\":\"on\",\"value\":true}}",
+    };
+    for (lines) |l| s.send(l);
+    try runConsole(&s, &app);
+    const want = [_][]const u8{ "wrong type", "wrong type", "invalid value", "invalid value", "read-only", "unknown value", "TooBig", "unknown value", "invalid value", "invalid params", "wrong type" };
+    for (want) |w| try testing.expectEqualStrings(w, errorOf(try s.reply(arena)));
+    for (0..3) |_| try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqual(1, app.zoom);
+    try testing.expectEqual(2, app.ratio); // an integer is a float's value
+    try testing.expectEqualStrings("Notes", app.title);
+    try testing.expect(app.on);
+}
+
+test "#946: a getter's text past max_text is cut on a character and said so; bad bytes U+FFFD" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    var long: [5000]u8 = @splat('a');
+    @memcpy(long[4094..][0..3], "\u{20ac}"); // across the cut
+    long[10] = 0xff;
+    app.title = &long;
+    try app.register(&s.ui);
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"get\",\"params\":{\"name\":\"title\"}}");
+    try runConsole(&s, &app);
+    const got = (try s.reply(arena)).object.get("result").?.object;
+    const v = got.get("value").?.string;
+    try testing.expect(got.get("cut").?.bool);
+    try testing.expect(v.len <= 4096);
+    try testing.expect(std.unicode.utf8ValidateSlice(v));
+    try testing.expectEqualStrings("\u{fffd}", v[10..13]);
+}
+
+test "#946: actions lists the last frame's; fire runs one the next frame, disabled and unknown refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"actions\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"fire\",\"params\":{\"name\":\"export\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"fire\",\"params\":{\"name\":\"rm\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fire\",\"params\":{\"name\":\"open\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fire\",\"params\":{\"name\":\"grid\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"fire\",\"params\":{\"name\":\"open\",\"window\":3}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"fire\"}");
+    try runConsole(&s, &app);
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(4, list.len);
+    const save = list[0].object;
+    try testing.expectEqualStrings("save", save.get("name").?.string);
+    try testing.expectEqualStrings("Save", save.get("label").?.string);
+    try testing.expectEqualStrings("Ctrl+Shift+S", save.get("shortcut").?.string);
+    try testing.expect(save.get("enabled").?.bool);
+    try testing.expect(save.get("checked").? == .null);
+    try testing.expect(list[1].object.get("shortcut").? == .null);
+    try testing.expectEqualStrings("Open…", list[1].object.get("label").?.string);
+    try testing.expect(!list[2].object.get("enabled").?.bool);
+    try testing.expect(list[3].object.get("checked").?.bool);
+    try testing.expectEqualStrings("action disabled", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("unknown action", errorOf(try s.reply(arena)));
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena))); // no window 3
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("og", app.heardText()); // once each, in order
+    try runConsole(&s, &app);
+    try testing.expectEqualStrings("og", app.heardText());
+    // Enabled now: the list follows the frames.
+    app.export_on = true;
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"fire\",\"params\":{\"name\":\"export\"}}");
+    try runConsole(&s, &app);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqualStrings("oge", app.heardText());
+}
+
+test "#946: a shortcut pressed and an action fired in one frame: the key's first; fires past max_fired refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"open\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"key\",\"params\":{\"key\":\"s\",\"mods\":[\"ctrl\",\"shift\"]}}");
+    try runConsole(&s, &app);
+    try testing.expectEqualStrings("so", app.heardText());
+    _ = try s.reply(arena);
+    _ = try s.reply(arena);
+    // Many at once: the first max_fired wait, the rest are refused.
+    for (0..Server.max_fired + 1) |_| s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"fire\",\"params\":{\"name\":\"grid\"}}");
+    try runConsole(&s, &app);
+    for (0..Server.max_fired) |_| try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    try testing.expectEqualStrings("too many fired", errorOf(try s.reply(arena)));
+    try testing.expectEqual(2 + Server.max_fired, app.heard_len);
+}
+
+test "#946: the console reaches nothing else: unknown methods stay unknown" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"peek\",\"params\":{\"address\":0}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eval\",\"params\":{\"code\":\"1\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"values\"}");
+    try runConsole(&s, &app);
+    try testing.expectEqual(-32601, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(-32601, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(0, (try s.reply(arena)).object.get("result").?.array.items.len); // none registered
+}

@@ -44,6 +44,7 @@ const time = @import("../time/time.zig");
 const locales = @import("locale.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
+const Values = @import("../debug/Values.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
@@ -298,6 +299,9 @@ debug: ?*DebugServer = null,
 debug_owned: ?*DebugServer = null,
 /// `run` looked at `ZUI_DEBUG` already: once a `Ui`.
 debug_tried: bool = false,
+/// The app's values a debug client reads and sets (#946,
+/// `zui.debug.Values`): `run` hands them to the debug server.
+values: Values,
 /// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
 /// what the debug socket is named by (#944; empty, the program's name).
 /// `singleInstance` sets it to a copy of its own when empty.
@@ -2942,7 +2946,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa } };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -3624,6 +3628,7 @@ pub fn deinit(ui: *Ui) void {
         ui.gpa.destroy(s);
     }
     ui.gpa.free(ui.app_id_copy);
+    ui.values.deinit();
     if (ui.default_sans) |s| ui.gpa.destroy(s);
     if (ui.local_zone) |*l| l.deinit(ui.gpa);
     if (ui.timedate) |*t| t.deinit();
@@ -3870,6 +3875,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         // need the others.
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
+            d.values = &ui.values;
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);
@@ -5068,6 +5074,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     const signing_in = try ui.sign_in.pending(arena);
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
+    // Actions a debug client fired for this window (#946), before the frame's own.
+    const debug_fired: std.ArrayList([]const u8) = if (ui.hold_events) .empty else if (ui.debug) |d| try d.takeFired(@backingInt(ui.building), arena) else .empty;
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
     if (ui.scale == 0) ui.scale = scale; // no resize has said it yet
@@ -5150,6 +5158,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
         .debug = if (ui.hold_events) null else ui.debug,
+        .fired = debug_fired,
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,

@@ -51,12 +51,13 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(13, tools.len);
+    try testing.expectEqual(18, tools.len);
     try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
     try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
     try testing.expectEqualStrings("logs", tools[10].object.get("name").?.string);
     try testing.expectEqualStrings("events", tools[11].object.get("name").?.string);
     try testing.expectEqualStrings("about", tools[12].object.get("name").?.string);
+    for ([_][]const u8{ "actions", "fire", "values", "get", "set" }, 13..) |name, k| try testing.expectEqualStrings(name, tools[k].object.get("name").?.string);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
@@ -96,6 +97,24 @@ test "#943: events is forwarded with its kinds, window and last; its schema offe
     try testing.expect(!out.object.get("result").?.object.get("isError").?.bool);
 }
 
+test "#946: the console's tools: set's value of any kind and fire's name are forwarded as given" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    const set = r.object.get("result").?.object.get("tools").?.array.items[17].object;
+    const schema = set.get("inputSchema").?.object;
+    try testing.expectEqual(2, schema.get("required").?.array.items.len);
+    try testing.expect(schema.get("properties").?.object.get("value") != null);
+    _ = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"set\",\"arguments\":{\"name\":\"zoom\",\"value\":2.5}}}")).?;
+    try testing.expectEqualStrings("set", fake.method);
+    try testing.expectEqualStrings("{\"name\":\"zoom\",\"value\":2.5}", fake.params);
+    _ = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fire\",\"arguments\":{\"name\":\"file.save\"}}}")).?;
+    try testing.expectEqualStrings("fire", fake.method);
+    try testing.expectEqualStrings("{\"name\":\"file.save\"}", fake.params);
+}
+
 test "#562: every tool but windows and stats takes a window; it is forwarded as given" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -105,7 +124,7 @@ test "#562: every tool but windows and stats takes a window; it is forwarded as 
     for (r.object.get("result").?.object.get("tools").?.array.items) |t| {
         const name = t.object.get("name").?.string;
         const props = t.object.get("inputSchema").?.object.get("properties").?.object;
-        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle") and !std.mem.eql(u8, name, "logs") and !std.mem.eql(u8, name, "about");
+        const takes = !std.mem.eql(u8, name, "windows") and !std.mem.eql(u8, name, "stats") and !std.mem.eql(u8, name, "wait_idle") and !std.mem.eql(u8, name, "logs") and !std.mem.eql(u8, name, "about") and !std.mem.eql(u8, name, "values") and !std.mem.eql(u8, name, "get") and !std.mem.eql(u8, name, "set");
         try testing.expectEqual(takes, props.get("window") != null);
         if (takes) try testing.expectEqualStrings("integer", props.get("window").?.object.get("type").?.string);
     }
