@@ -205,7 +205,9 @@ pub fn update(s: *Session, f: *Ui.Frame) !void {
             .store => if (s.token != null) s.store(f) else {
                 s.owed = .none;
             },
-            .delete => s.forget(f),
+            // Signed in again meanwhile: storing that token replaces the
+            // stale copy.
+            .delete => if (s.token != null) s.store(f) else s.forget(f),
             .none => {},
         }
     }
@@ -356,9 +358,16 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
         }
         return;
     };
-    // Only the op owed, done, settles it: a store answering never
-    // settles a delete still owed.
-    if ((a.op == .store and s.owed == .store) or (a.op == .delete and s.owed == .delete)) {
+    // Only the op owed, done, settles it; a store settles a delete too
+    // only with a token in hand: the latest op (answers of ops it replaced
+    // are dropped by `secret_id`), so the keyring holds that token, not a
+    // stale one.
+    const settles = switch (a.op) {
+        .store => s.owed == .store or (s.owed == .delete and s.token != null),
+        .delete => s.owed == .delete,
+        .look_up => false,
+    };
+    if (settles) {
         s.owed = .none;
         s.owed_tries = 0;
     }
@@ -416,7 +425,10 @@ fn owe(s: *Session, f: *Ui.Frame, what: @TypeOf(s.owed), e: anyerror) void {
 /// again (`owe`).
 fn forget(s: *Session, f: *Ui.Frame) void {
     s.secret_id = null;
-    s.owed = .none;
+    // Owed until its own answer says it's done: a store taking its place
+    // (`secret_id`) or a keyring that never answers leaves it owed.
+    s.owed = .delete;
+    s.owed_at_s = f.now().epochSeconds();
     s.secret_id = f.deleteSecret(s.opts.key) catch |e| {
         log.info("session: the keyring's copy can't be deleted now ({t})", .{e});
         s.keyring_failed = true;
@@ -906,4 +918,23 @@ test "#836 review: a new identity drops a refresh still on its way" {
     g.fetched = &.{.{ .id = old, .result = error.Network }};
     try s.update(&g);
     try testing.expectEqualStrings("other", s.accessToken().?);
+}
+
+test "#836 review: a sign-out's delete stays owed until its own answer; a store of a new sign-in's token settles it" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    var f = t.frame();
+    try s.adopt(&f, "{\"access_token\":\"a\"}");
+    s.signOut(&f);
+    try testing.expect(s.signOutIncomplete());
+    // A new sign-in's token stored over the stale copy: settled.
+    try s.adopt(&f, "{\"access_token\":\"b\"}");
+    s.secret_id = 11;
+    var g = t.frame();
+    g.secrets = &.{.{ .id = 11, .op = .store, .result = null }};
+    try s.update(&g);
+    try testing.expect(!s.signOutIncomplete());
 }
