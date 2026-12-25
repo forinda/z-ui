@@ -4287,7 +4287,9 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     // What it held awake goes with it.
     ui.keep_awake = .{};
     ui.syncAwake() catch {};
-    // Screen readers no longer see it (`accessibleViews`, #926).
+    // Screen readers no longer see it (`accessibleViews`, #926): told
+    // this turn, as it draws no more frames.
+    ui.a11y_others = true;
     return true;
 }
 
@@ -4803,18 +4805,18 @@ fn accessibleView(ui: *const Ui, focused: bool) Bridge.View {
 fn accessibleViews(ui: *const Ui, focused: bool, others: *[Bridge.max_windows]Bridge.View) Bridge.View {
     var v = accessibleView(ui, focused);
     const open = ui.windows.open.items;
-    // Locked (#926), the lock surfaces first, the one with the keyboard
-    // first of all: what the user sees; the app's windows after them.
-    const locked = ui.windows.lock_state == .locked;
-    const lead: ?usize = if (locked) for (open, 0..) |x, i| {
+    // Lock surfaces open (#926: locking, locked, or not yet closed after
+    // an unlock), they come first, the one with the keyboard first of
+    // all: what the user sees; the app's windows after them.
+    const lead: ?usize = for (open, 0..) |x, i| {
         if (x.lock and x.loop.focused) break i;
-    } else null else null;
+    } else null;
     var n: usize = 0;
     for (0..3) |pass| for (open, 0..) |x, i| {
         const take = switch (pass) {
             0 => i == lead,
-            1 => locked and x.lock and i != lead,
-            else => !(locked and x.lock),
+            1 => x.lock and i != lead,
+            else => !x.lock,
         };
         if (!take or n == others.len) continue;
         others[n] = viewOf(x.state.semantics, x.state.semantics_size, x.state.title.items, x.loop.focused);
@@ -10607,7 +10609,7 @@ fn expectAccessibleOrder(ui: *const Ui, want: []const WindowId) !void {
     try testing.expectEqualSlices(WindowId, want, got[0..n]);
 }
 
-test "#926: locked, screen readers see the lock surfaces first, the focused one first of all; locking and unlocked, the app's order" {
+test "#926: locking and locked, screen readers see the lock surfaces first, the focused one first of all; unlocked, the app's order" {
     const Headless = @import("../platform/headless/Window.zig");
     var w: Headless = try .open(testing.allocator, 8, 4, 1);
     defer w.close();
@@ -10623,8 +10625,8 @@ test "#926: locked, screen readers see the lock surfaces first, the focused one 
     try testing.expectEqual(2, app.lock_len);
     const a = app.lock_ids[0];
     const b = app.lock_ids[1];
-    // Locking: nothing hidden yet, the app's windows first.
-    try expectAccessibleOrder(&ui, &.{ .main, settings, a, b });
+    // Locking: the compositor may send the keyboard to them already.
+    try expectAccessibleOrder(&ui, &.{ a, b, .main, settings });
     w.answerLock();
     w.advance(1000);
     try ui.run(std.testing.io, &w, &app, LockApp.build);
@@ -10664,7 +10666,10 @@ test "#926: the main window gone, or never there (#925), isn't one screen reader
     m.advance(1000);
     try ui2.run(std.testing.io, &m, &two, TwoWindows.build);
     try expectAccessibleOrder(&ui2, &.{ .main, other });
-    ui2.windows.main_gone = true;
+    m.inject(.close);
+    m.advance(1000);
+    try ui2.run(std.testing.io, &m, &two, TwoWindows.build);
+    try testing.expect(m.retired);
     try expectAccessibleOrder(&ui2, &.{other});
 }
 

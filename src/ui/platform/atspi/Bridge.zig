@@ -138,6 +138,9 @@ others_len: u8 = 0,
 /// their order (`View.main_at`): what `ChildrenChanged` indexes count.
 order: [max_windows + 1]u32 = undefined,
 order_len: u8 = 0,
+/// An add or remove of `order` was dropped (the bus not reading): the
+/// next frame has clients read the application's children again.
+order_stale: bool = false,
 /// The first frame was sent: its windows were there from the start.
 started: bool = false,
 /// A frame's events, reused.
@@ -515,6 +518,15 @@ fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
     // The first frame's windows are there from the start, as its tree.
     const first = !b.started;
     b.started = true;
+    // Windows losing the keyboard, staying or going, deactivated before
+    // anything else: the old one's Deactivate before the new one's
+    // Activate, as GTK sends them.
+    for (b.order[0..b.order_len]) |win| {
+        const now = if (win == 0) view.main_at != null and view.active else for (shown) |v| {
+            if (v.window == win) break v.active;
+        } else false;
+        if (!now and !try b.deactivate(win, &buf)) return false;
+    }
     // Windows gone: removed from the application, at their index.
     var k: usize = 0;
     while (k < b.order_len) {
@@ -523,7 +535,7 @@ fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
             k += 1;
             continue;
         }
-        if (!try b.sendRoot("remove", k, pathIn(win, .window, &.{}, &buf).?)) return false;
+        if (!try b.sendRoot("remove", @intCast(k), pathIn(win, .window, &.{}, &buf).?)) return false;
         b.forget(win);
         std.mem.copyForwards(u32, b.order[k .. b.order_len - 1], b.order[k + 1 .. b.order_len]);
         b.order_len -= 1;
@@ -533,7 +545,7 @@ fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
     for (want[0..n], 0..) |win, i| {
         if (i < b.order_len and b.order[i] == win) continue;
         if (std.mem.findScalar(u32, b.order[0..b.order_len], win)) |j| {
-            if (!try b.sendRoot("remove", j, pathIn(win, .window, &.{}, &buf).?)) return false;
+            if (!try b.sendRoot("remove", @intCast(j), pathIn(win, .window, &.{}, &buf).?)) return false;
             std.mem.copyForwards(u32, b.order[j .. b.order_len - 1], b.order[j + 1 .. b.order_len]);
             b.order_len -= 1;
         } else if (win != 0) {
@@ -543,7 +555,13 @@ fn sendChanges(b: *Bridge, view: View) error{OutOfMemory}!bool {
         std.mem.copyBackwards(u32, b.order[i + 1 .. b.order_len + 1], b.order[i..b.order_len]);
         b.order[i] = win;
         b.order_len += 1;
-        if (!first and !try b.sendRoot("add", i, pathIn(win, .window, &.{}, &buf).?)) return false;
+        if (!first and !try b.sendRoot("add", @intCast(i), pathIn(win, .window, &.{}, &buf).?)) return false;
+    }
+    // One dropped: an add at -1 has libatspi drop the application's
+    // children from its cache, so they're read again.
+    if (b.order_stale and n > 0) {
+        b.order_stale = false;
+        if (!try b.sendRoot("add", -1, pathIn(want[0], .window, &.{}, &buf).?)) return false;
     }
     if (view.main_at != null and !try b.sendTree(&b.tracker, view)) return false;
     for (shown) |v| if (!try b.sendTree(b.trackerOf(v.window).?, v)) return false;
@@ -572,11 +590,36 @@ fn forget(b: *Bridge, win: u32) void {
 
 /// The application's child `path` added or removed at `index`; false
 /// once the bus is gone.
-fn sendRoot(b: *Bridge, detail: []const u8, index: usize, path: []const u8) error{OutOfMemory}!bool {
+fn sendRoot(b: *Bridge, detail: []const u8, index: i32, path: []const u8) error{OutOfMemory}!bool {
     if (!b.listening()) return true;
-    b.emit(.{ .kind = .children, .path = root_path, .detail = detail, .detail1 = @intCast(index), .data = .{ .child = path } }) catch |err| switch (err) {
+    b.emit(.{ .kind = .children, .path = root_path, .detail = detail, .detail1 = index, .data = .{ .child = path } }) catch |err| switch (err) {
         error.OutOfMemory, error.Disconnected => return b.lose(err),
-        else => log.debug("an event dropped: {t}", .{err}),
+        else => {
+            log.debug("an event dropped: {t}", .{err});
+            b.order_stale = true;
+        },
+    };
+    return true;
+}
+
+/// Window `win`'s deactivation, if it was sent active: `active` 0 and
+/// `Window:Deactivate`, and its tree as sent no longer active, so its
+/// diff doesn't send them again. False once the bus is gone.
+fn deactivate(b: *Bridge, win: u32, buf: *[max_path]u8) error{OutOfMemory}!bool {
+    const t = b.trackerOf(win) orelse return true;
+    if (!t.prev.active) return true;
+    t.prev.active = false;
+    if (!b.listening()) return true;
+    const path = pathIn(win, .window, &.{}, buf).?;
+    for ([_]events.Event{
+        .{ .kind = .state, .path = path, .detail = "active", .detail1 = 0 },
+        .{ .kind = .deactivate, .path = path },
+    }) |e| b.emit(e) catch |err| switch (err) {
+        error.OutOfMemory, error.Disconnected => return b.lose(err),
+        else => {
+            log.debug("an event dropped: {t}", .{err});
+            break;
+        },
     };
     return true;
 }
@@ -4619,8 +4662,10 @@ test "#561 events: each window's from its own paths, Activate following the focu
         \\3/window Window.Activate  0 "0"
         \\
     );
-    // It closes, another opens.
+    // It closes, deactivated first; another opens.
     try h.expectFrame(.{ .nodes = &main },
+        \\3/window Object.StateChanged active 0 "0"
+        \\3/window Window.Deactivate  0 "0"
         \\root Object.ChildrenChanged remove 1 @3/window
         \\
     );
@@ -4704,13 +4749,172 @@ test "#926 events: locked, the lock surfaces come first, the focused one first o
         \\
     );
     try expectChildrenIn(&h, .{ .nodes = &main, .others = &locked, .main_at = 2 }, root_path, &.{ w7, w6, window_path, w3 });
-    // Unlocked: the lock surfaces go, the main window first again.
+    // Unlocked: the lock surfaces go (the one with the keyboard
+    // deactivated first), the main window first again.
     try h.expectFrame(.{ .nodes = &main, .others = &.{.{ .nodes = &settings, .window = 3 }} },
+        \\7/window Object.StateChanged active 0 "0"
+        \\7/window Window.Deactivate  0 "0"
         \\root Object.ChildrenChanged remove 0 @7/window
         \\root Object.ChildrenChanged remove 0 @6/window
         \\
     );
     try expectChildrenIn(&h, .{ .nodes = &main, .others = &.{.{ .nodes = &settings, .window = 3 }} }, root_path, &.{ window_path, w3 });
+}
+
+test "review of #926 events: the keyboard moving between windows: the one losing it deactivated before the other activated" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const main = toolbar(0, "");
+    const settings = toolbar(0, "");
+    var others = [_]View{.{ .nodes = &settings, .window = 3, .active = true }};
+    try h.expectFrame(.{ .nodes = &main, .others = &others },
+        \\3/window Object.StateChanged active 1 "0"
+        \\3/window Window.Activate  0 "0"
+        \\
+    );
+    // To the main window, whose tree goes first.
+    others[0].active = false;
+    try h.expectFrame(.{ .nodes = &main, .others = &others, .active = true },
+        \\3/window Object.StateChanged active 0 "0"
+        \\3/window Window.Deactivate  0 "0"
+        \\window Object.StateChanged active 1 "0"
+        \\window Window.Activate  0 "0"
+        \\
+    );
+    // Locked: the keyboard on a lock surface, then on the other, which
+    // moves to the front after the first is deactivated.
+    var locked = [_]View{ .{ .nodes = &settings, .window = 6, .active = true }, .{ .nodes = &settings, .window = 7 }, others[0] };
+    try h.expectFrame(.{ .nodes = &main, .others = &locked, .main_at = 2 },
+        \\window Object.StateChanged active 0 "0"
+        \\window Window.Deactivate  0 "0"
+        \\root Object.ChildrenChanged add 0 @6/window
+        \\root Object.ChildrenChanged add 1 @7/window
+        \\6/window Object.StateChanged active 1 "0"
+        \\6/window Window.Activate  0 "0"
+        \\
+    );
+    std.mem.swap(View, &locked[0], &locked[1]);
+    locked[0].active = true;
+    locked[1].active = false;
+    try h.expectFrame(.{ .nodes = &main, .others = &locked, .main_at = 2 },
+        \\6/window Object.StateChanged active 0 "0"
+        \\6/window Window.Deactivate  0 "0"
+        \\root Object.ChildrenChanged remove 1 @7/window
+        \\root Object.ChildrenChanged add 0 @7/window
+        \\7/window Object.StateChanged active 1 "0"
+        \\7/window Window.Activate  0 "0"
+        \\
+    );
+}
+
+test "review of #926 events: a window taken away with the keyboard is deactivated first: a lock surface, the main window" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const main = toolbar(0, "");
+    const settings = toolbar(0, "");
+    const others = [_]View{.{ .nodes = &settings, .window = 3 }};
+    try h.expectFrame(.{ .nodes = &main, .others = &others }, "");
+    const locked = [_]View{ .{ .nodes = &settings, .window = 7, .active = true }, others[0] };
+    try h.expectFrame(.{ .nodes = &main, .others = &locked, .main_at = 1 },
+        \\root Object.ChildrenChanged add 0 @7/window
+        \\7/window Object.StateChanged active 1 "0"
+        \\7/window Window.Activate  0 "0"
+        \\
+    );
+    // Unlocked, the keyboard nowhere yet.
+    try h.expectFrame(.{ .nodes = &main, .others = &others },
+        \\7/window Object.StateChanged active 0 "0"
+        \\7/window Window.Deactivate  0 "0"
+        \\root Object.ChildrenChanged remove 0 @7/window
+        \\
+    );
+    try h.expectFrame(.{ .nodes = &main, .others = &others, .active = true },
+        \\window Object.StateChanged active 1 "0"
+        \\window Window.Activate  0 "0"
+        \\
+    );
+    // The main window closed (#563) with the keyboard: its view's
+    // `active` no longer counts.
+    try h.expectFrame(.{ .nodes = &main, .others = &others, .main_at = null, .active = true },
+        \\window Object.StateChanged active 0 "0"
+        \\window Window.Deactivate  0 "0"
+        \\root Object.ChildrenChanged remove 0 @window
+        \\
+    );
+}
+
+test "review of #926 events: a window's removal dropped (the bus not reading) has the application's children read again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const main = toolbar(0, "");
+    const settings = toolbar(0, "");
+    const two = [_]View{ .{ .nodes = &settings, .window = 3 }, .{ .nodes = &settings, .window = 5 } };
+    try h.expectFrame(.{ .nodes = &main, .others = &two }, "");
+    // Signals the bus hasn't read: the socket full, then the connection's
+    // queue within a removal of its limit.
+    const big = try testing.allocator.alloc(u8, 32 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 'a');
+    const out = &h.bridge.conn.out;
+    while (out.items.len == 0) try h.bridge.emit(.{ .kind = .property, .path = window_path, .detail = "accessible-name", .data = .{ .text = big[0 .. 64 << 10] } });
+    const before = out.items.len;
+    try h.bridge.emit(.{ .kind = .property, .path = window_path, .detail = "accessible-name", .data = .{ .text = big[0..100] } });
+    const overhead = out.items.len - before - 100;
+    out.shrinkRetainingCapacity(before);
+    const limit = wire.default_max_message_len;
+    try h.bridge.emit(.{ .kind = .property, .path = window_path, .detail = "accessible-name", .data = .{ .text = big[0 .. limit - 60 - before - overhead] } });
+    try testing.expect(out.items.len <= limit and out.items.len > limit - 80);
+    // Window 3 closes: its removal can't be queued.
+    const one = [_]View{two[1]};
+    const view: View = .{ .nodes = &main, .others = &one };
+    _ = try h.bridge.frame(view);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const deadline = nowMs() + 10_000;
+    while (h.bridge.conn.wantsWrite() and nowMs() < deadline) {
+        try h.bridge.conn.flush();
+        const s = try h.signals();
+        defer testing.allocator.free(s);
+        try got.appendSlice(testing.allocator, s);
+    }
+    try testing.expect(!h.bridge.conn.wantsWrite());
+    try testing.expect(std.mem.find(u8, got.items, "remove") == null);
+    // The next turn: the application's children are read again (libatspi
+    // drops them at an add at -1), not left one too many.
+    try h.expectFrame(view,
+        \\root Object.ChildrenChanged add -1 @window
+        \\
+    );
+    try h.expectFrame(view, "");
+}
+
+test "review of #926: the main window closed while another stays (#563): screen readers hear it go at once" {
+    const Ui = @import("../../core/Ui.zig");
+    var h = try Harness.init();
+    defer h.deinit();
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.accessibility = &h.bridge;
+    const App = struct {
+        fn build(_: *@This(), f: *Ui.Frame) !void {
+            try f.describe(.{ .id = f.id(@src(), 0), .role = .button, .label = "OK", .bounds = .{ .x = 0, .y = 0, .w = 2, .h = 2 } });
+        }
+    };
+    var app: App = .{};
+    _ = try ui.openWindow(.{ .width = 4, .height = 4 });
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, App.build);
+    const before = try h.signals();
+    testing.allocator.free(before);
+    w.inject(.close);
+    w.advance(1000);
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(w.retired);
+    const got = try h.signals();
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.find(u8, got, "root Object.ChildrenChanged remove 0 @window\n") != null);
 }
 
 test "#926 events: the main window taken away (main_at null) and back; nothing from its tree meanwhile" {
