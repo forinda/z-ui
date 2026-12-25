@@ -351,9 +351,13 @@ pub const Encoder = struct {
     /// §8.2.1), the caller's to see to.
     pub fn encode(gpa: std.mem.Allocator, out: *std.ArrayList(u8), headers: []const Header) error{OutOfMemory}!void {
         for (headers) |h| {
-            if (exact(h.name, h.value)) |i| {
-                try writeInt(gpa, out, 7, 0x80, i);
-                continue;
+            // A sensitive header is never indexed, even when the static
+            // table has it whole (§7.1.3).
+            if (!h.sensitive) {
+                if (exact(h.name, h.value)) |i| {
+                    try writeInt(gpa, out, 7, 0x80, i);
+                    continue;
+                }
             }
             const sensitive = h.sensitive or std.mem.eql(u8, h.name, "authorization") or std.mem.eql(u8, h.name, "cookie") or std.mem.eql(u8, h.name, "proxy-authorization");
             const flags: u8 = if (sensitive) 0x10 else 0x00;
@@ -547,6 +551,7 @@ test "#806: the encoder's blocks decode back; credentials never indexed; out of 
         .{ .name = ":authority", .value = "example.com" },
         .{ .name = "authorization", .value = "Bearer abc" },
         .{ .name = "x-custom", .value = "\x00\xff" },
+        .{ .name = ":path", .value = "/", .sensitive = true }, // in the static table whole
     };
     var out: std.ArrayList(u8) = .empty;
     try Encoder.encode(a, &out, &hs);
@@ -559,7 +564,7 @@ test "#806: the encoder's blocks decode back; credentials never indexed; out of 
         try testing.expectEqualStrings(w.name, g.name);
         try testing.expectEqualStrings(w.value, g.value);
     }
-    try testing.expect(back[3].sensitive and !back[1].sensitive);
+    try testing.expect(back[3].sensitive and !back[1].sensitive and back[5].sensitive);
     try testing.expectEqual(0, d.table.size);
     const Run = struct {
         fn run(gpa: std.mem.Allocator) !void {

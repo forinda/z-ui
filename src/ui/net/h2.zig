@@ -160,6 +160,8 @@ block_bytes: std.ArrayList(u8) = .empty,
 /// Our SETTINGS not yet acknowledged, and answers we owe.
 settings_unacked: u32 = 1,
 pending_acks: u32 = 0,
+/// Where each answer still unwritten ends in `out`, oldest first.
+ack_ends: [max_pending_acks]usize = undefined,
 /// Header bytes the current `feed` decoded.
 decoded: usize = 0,
 /// Set by a connection error or the server's GOAWAY.
@@ -211,7 +213,13 @@ pub fn output(c: *const Conn) []const u8 {
 /// `n` bytes of `output` were written.
 pub fn sent(c: *Conn, n: usize) void {
     c.out.replaceRangeAssumeCapacity(0, n, &.{});
-    if (c.out.items.len == 0) c.pending_acks = 0;
+    // Answers wholly written are done; the rest move up.
+    var k: u32 = 0;
+    for (c.ack_ends[0..c.pending_acks]) |end| if (end > n) {
+        c.ack_ends[k] = end - n;
+        k += 1;
+    };
+    c.pending_acks = k;
 }
 
 /// Opens a stream with request `headers` (pseudo-headers first,
@@ -260,7 +268,9 @@ pub fn send(c: *Conn, stream: u31, bytes: []const u8, end_stream: bool) Error!us
         const n = @min(bytes.len - done, room, c.peer_frame_size);
         const last = done + n == bytes.len;
         if (n == 0 and !(last and end_stream)) break;
-        try c.frame(.data, if (last and end_stream) flag_end_stream else 0, stream, bytes[done..][0..n]);
+        // Out of memory with part of the body queued: the connection's
+        // end (the caller can't know how much went).
+        c.frame(.data, if (last and end_stream) flag_end_stream else 0, stream, bytes[done..][0..n]) catch |e| return c.failWith(e);
         c.send_window -= @intCast(n);
         s.send_window -= @intCast(n);
         done += n;
@@ -285,14 +295,14 @@ pub fn cancel(c: *Conn, stream: u31) error{OutOfMemory}!void {
 /// (WINDOW_UPDATE once half of a window is consumed).
 pub fn consume(c: *Conn, stream: u31, n: usize) error{OutOfMemory}!void {
     c.recv_unconsumed += n;
-    if (c.recv_unconsumed >= @max(65535, c.opts.window) / 2) {
+    if (c.recv_unconsumed > 0 and c.recv_unconsumed >= @max(65535, c.opts.window) / 2) {
         try c.windowUpdate(0, @intCast(c.recv_unconsumed));
         c.recv_window += @intCast(c.recv_unconsumed);
         c.recv_unconsumed = 0;
     }
     const s = c.streams.getPtr(stream) orelse return;
     s.unconsumed += n;
-    if (!s.remote_closed and s.unconsumed >= c.opts.window / 2) {
+    if (!s.remote_closed and s.unconsumed > 0 and s.unconsumed >= c.opts.window / 2) {
         try c.windowUpdate(stream, @intCast(s.unconsumed));
         s.recv_window += @intCast(s.unconsumed);
         s.unconsumed = 0;
@@ -374,6 +384,7 @@ fn onFrame(c: *Conn, kind: FrameType, flags: u8, id: u31, payload: []const u8) E
             }
             try c.ack();
             try c.frame(.settings, flag_ack, 0, &.{});
+            c.acked();
         },
         .ping => {
             if (id != 0) return c.fail(.protocol_error);
@@ -381,6 +392,7 @@ fn onFrame(c: *Conn, kind: FrameType, flags: u8, id: u31, payload: []const u8) E
             if (flags & flag_ack != 0) return;
             try c.ack();
             try c.frame(.ping, flag_ack, 0, payload);
+            c.acked();
         },
         .goaway => {
             if (id != 0) return c.fail(.protocol_error);
@@ -447,9 +459,16 @@ fn onFrame(c: *Conn, kind: FrameType, flags: u8, id: u31, payload: []const u8) E
                 try c.consume(0, payload.len);
                 return c.resetStream(id, .stream_closed);
             };
-            if (s.remote_closed or !s.got_headers) return c.resetStream(id, .protocol_error);
+            // Discarded by a stream error: its connection credit given back.
+            if (s.remote_closed or !s.got_headers) {
+                try c.consume(0, payload.len);
+                return c.resetStream(id, .protocol_error);
+            }
             s.recv_window -= @intCast(payload.len);
-            if (s.recv_window < 0) return c.resetStream(id, .flow_control_error);
+            if (s.recv_window < 0) {
+                try c.consume(0, payload.len);
+                return c.resetStream(id, .flow_control_error);
+            }
             // Padding is consumed at once; the body when the app says.
             if (payload.len > body.len) try c.consume(id, payload.len - body.len);
             const end = flags & flag_end_stream != 0;
@@ -484,6 +503,8 @@ fn blockEnd(c: *Conn) Error!void {
     // block after it is trailers, which end the stream (§8.1).
     const informational = s.got_headers == false and headers.len > 0 and std.mem.eql(u8, headers[0].name, ":status") and headers[0].value.len == 3 and headers[0].value[0] == '1';
     if (informational) {
+        // A 1xx is never the last word (§8.1).
+        if (b.end_stream) return c.resetStream(b.stream, .protocol_error);
         s.informational += 1;
         if (s.informational > max_informational) return c.resetStream(b.stream, .protocol_error);
     } else if (s.got_headers and !b.end_stream) return c.resetStream(b.stream, .protocol_error);
@@ -517,12 +538,18 @@ fn openStreams(c: *const Conn) u32 {
     return n;
 }
 
-/// A control frame we answer: past `max_pending_acks` unsent, a flood.
+/// Before a frame we answer with: past `max_pending_acks` answers not yet
+/// written, a flood. `acked` after it's queued.
 fn ack(c: *Conn) Error!void {
     if (c.out.items.len > max_output) return c.fail(.enhance_your_calm);
     // Answers pile up only while the output isn't written (`sent`).
+    if (c.pending_acks >= max_pending_acks) return c.fail(.enhance_your_calm);
+}
+
+/// The answer just queued: it ends where the output does.
+fn acked(c: *Conn) void {
+    c.ack_ends[c.pending_acks] = c.out.items.len;
     c.pending_acks += 1;
-    if (c.pending_acks > max_pending_acks) return c.fail(.enhance_your_calm);
 }
 
 /// A stream error: RST_STREAM sent, the stream gone, an event for the app.
@@ -532,6 +559,7 @@ fn resetStream(c: *Conn, id: u31, code: Code) Error!void {
     var p: [4]u8 = undefined;
     std.mem.writeInt(u32, &p, @backingInt(code), .big);
     try c.frame(.rst_stream, 0, id, &p);
+    c.acked();
     if (c.streams.fetchSwapRemove(id) != null)
         try c.events.append(c.gpa, .{ .reset = .{ .stream = id, .code = code } });
 }
@@ -896,4 +924,56 @@ test "#806: every prefix and byte flip of a server's bytes never panics; out of 
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, Run.run, .{bytes});
+}
+
+test "#806 review: answers written retire even with other output queued; a 1xx can't end a stream; discarded DATA gives its credit back" {
+    var c: Conn = try .init(testing.allocator, .{ .window = 65535 });
+    defer c.deinit();
+    c.sent(c.output().len);
+    var s: Server = .{};
+    defer s.deinit();
+    // Many pings, each answer written while a big request body stays
+    // queued behind it: never a flood.
+    const id = try c.request(&get, false);
+    for (0..max_pending_acks * 3) |_| {
+        try s.frame(.ping, 0, 0, "12345678");
+        try c.feed(s.take());
+        // All but the last 9 bytes (a ping's answer is 17) written.
+        c.sent(c.output().len - 1);
+    }
+    try testing.expect(c.failed == null);
+    c.sent(c.output().len);
+    // A 103 ending the stream: reset, not taken as the response.
+    try s.headers(id, &.{.{ .name = ":status", .value = "103" }}, flag_end_stream);
+    try c.feed(s.take());
+    try testing.expectEqual(Code.protocol_error, c.next().?.reset.code);
+    c.sent(c.output().len);
+    // DATA on a stream that has no headers yet: reset, its credit back.
+    const b = try c.request(&get, true);
+    c.sent(c.output().len);
+    var chunk: [16000]u8 = @splat('d');
+    for (0..3) |_| try s.frame(.data, 0, b, &chunk);
+    try c.feed(s.take());
+    try testing.expect(c.recv_window + @as(i64, @intCast(c.recv_unconsumed)) == 65535);
+}
+
+test "#806 review: consuming nothing sends no WINDOW_UPDATE, even with a window of one byte" {
+    var c: Conn = try .init(testing.allocator, .{ .window = 1 });
+    defer c.deinit();
+    const id = try c.request(&get, true);
+    c.sent(c.output().len);
+    try c.consume(id, 0);
+    try testing.expectEqual(0, c.output().len);
+}
+
+test "#806 review: out of memory sending DATA ends the connection" {
+    var c: Conn = try .init(testing.allocator, .{});
+    defer c.deinit();
+    const id = try c.request(&get, false);
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    c.gpa = failing.allocator();
+    defer c.gpa = testing.allocator;
+    var big: [70000]u8 = @splat('b');
+    try testing.expectError(error.OutOfMemory, c.send(id, &big, true));
+    try testing.expect(c.failed != null);
 }

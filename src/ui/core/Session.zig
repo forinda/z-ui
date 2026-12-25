@@ -183,6 +183,8 @@ pub fn signOutIncomplete(s: *const Session) bool {
 /// A token request on its way is nobody's now (a new identity coming).
 fn dropFetch(s: *Session, f: *Ui.Frame) void {
     if (s.fetch_id) |id| f.cancel(id);
+    // A refresh let go: the token as it was (`update` sees its expiry).
+    if (s.status == .refreshing) s.status = .signed_in;
     s.fetch_id = null;
     s.retry_at_s = null;
 }
@@ -215,7 +217,7 @@ pub fn update(s: *Session, f: *Ui.Frame) !void {
     }
     for (f.secrets) |a| if (s.secret_id != null and a.id == s.secret_id.?) {
         s.secret_id = null;
-        s.secretAnswer(f, a);
+        try s.secretAnswer(f, a);
     };
     for (f.signed_in) |a| if (s.sign_in_id != null and a.id == s.sign_in_id.?) {
         s.sign_in_id = null;
@@ -226,17 +228,31 @@ pub fn update(s: *Session, f: *Ui.Frame) !void {
         try s.answered(f, a.result);
     };
     const now = f.now().epochSeconds();
+    // A frame at the next thing due: a keyring op owed, the refresh, its
+    // retry, the expiry, whichever comes first.
+    var due: ?i64 = if (s.owed != .none and s.secret_id == null) s.owed_at_s else null;
+    defer if (due) |d| if (time.Instant.fromEpochSeconds(d)) |at| f.redrawAt(at) else |_| {};
     const t = s.token orelse return;
     const exp = t.expires_s orelse return;
+    // Expired is expired, a refresh on its way or not.
+    if (now >= exp and (s.status == .signed_in or s.status == .refreshing)) s.status = .expired;
     if (s.fetch_id == null and (s.status == .signed_in or s.status == .expired)) {
-        if (now >= exp) s.status = .expired;
         if (t.refresh != null and now >= exp - s.opts.refresh_margin_s) {
             if (s.retry_at_s == null or now >= s.retry_at_s.?) try s.refresh(f);
         }
     }
-    // A frame at the next thing due: the refresh, else the expiry.
-    const due = if (s.fetch_id != null) null else if (t.refresh != null and now < exp - s.opts.refresh_margin_s) exp - s.opts.refresh_margin_s else if (s.retry_at_s) |r| r else if (now < exp) exp else null;
-    if (due) |d| if (time.Instant.fromEpochSeconds(d)) |at| f.redrawAt(at) else |_| {};
+    const soonest = struct {
+        fn of(a: ?i64, b: i64) ?i64 {
+            return if (a) |x| @min(x, b) else b;
+        }
+    }.of;
+    if (s.fetch_id == null) {
+        if (t.refresh != null and now < exp - s.opts.refresh_margin_s) due = soonest(due, exp - s.opts.refresh_margin_s);
+        if (s.retry_at_s) |at| if (at > now) {
+            due = soonest(due, at);
+        };
+    }
+    if (now < exp) due = soonest(due, exp);
 }
 
 fn refresh(s: *Session, f: *Ui.Frame) !void {
@@ -258,6 +274,10 @@ fn refresh(s: *Session, f: *Ui.Frame) !void {
 }
 
 fn granted(s: *Session, f: *Ui.Frame, result: anyerror!@import("../net/SignIn.zig").Grant) !void {
+    // Out of memory midway: signed out, never left signing in.
+    errdefer if (s.status == .signing_in) {
+        s.status = .signed_out;
+    };
     const grant = result catch |e| {
         log.info("session: sign-in failed ({t})", .{e});
         s.status = .signed_out;
@@ -282,22 +302,37 @@ fn granted(s: *Session, f: *Ui.Frame, result: anyerror!@import("../net/SignIn.zi
 
 fn answered(s: *Session, f: *Ui.Frame, result: anyerror!@import("../net/Net.zig").Response) !void {
     const was_refresh = s.fetch_kind == .refresh;
+    // Out of memory taking the answer: the session where it can go on
+    // from (a refresh tried again), never stuck waiting for an answer
+    // already taken.
+    errdefer if (was_refresh) s.unreached(f) else {
+        s.status = .signed_out;
+    };
     const r = result catch |e| {
         log.info("session: the token endpoint can't be reached ({t})", .{e});
         s.failure = .unreachable_server;
         if (was_refresh) s.unreached(f) else s.status = .signed_out;
         return;
     };
+    // A server down for now (408, 429, 5xx) isn't a refusal: tried again.
+    const transient = r.status == 408 or r.status == 429 or r.status >= 500;
     const verdict = oauth.parseToken(f.arena, r.body) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadResponse => {
-            s.failure = if (r.ok()) .unreachable_server else .refused;
-            if (was_refresh and r.ok()) s.unreached(f) else s.refused(f, was_refresh);
+            if (r.ok() or transient) {
+                s.failure = .unreachable_server;
+                if (was_refresh) s.unreached(f) else s.status = .signed_out;
+            } else s.refused(f, was_refresh);
             return;
         },
     };
     switch (verdict) {
-        .@"error" => s.refused(f, was_refresh),
+        // RFC 6749 §5.2 and its registry: these two are the server's
+        // trouble, not the grant's.
+        .@"error" => |code| if (transient or std.mem.eql(u8, code, "temporarily_unavailable") or std.mem.eql(u8, code, "server_error")) {
+            s.failure = .unreachable_server;
+            if (was_refresh) s.unreached(f) else s.status = .signed_out;
+        } else s.refused(f, was_refresh),
         .token => if (!r.ok()) s.refused(f, was_refresh) else s.take(f, r.body, was_refresh) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadResponse => {
@@ -348,7 +383,7 @@ fn take(s: *Session, f: *Ui.Frame, body: []const u8, refreshed: bool) error{ Out
     s.store(f);
 }
 
-fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
+fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) error{OutOfMemory}!void {
     const bytes = a.result catch |e| {
         log.info("session: the keyring couldn't answer ({t})", .{e});
         s.keyring_failed = true;
@@ -372,14 +407,26 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
     if (settles) {
         s.owed = .none;
         s.owed_tries = 0;
+        // A delete done with a token in hand: that token still to keep.
+        if (a.op == .delete and s.token != null) {
+            s.owed = .store;
+            s.owed_at_s = f.now().epochSeconds();
+        }
     }
+    // The keyring works again.
+    if (s.owed == .none) s.keyring_failed = false;
     if (a.op != .look_up or s.status != .restoring) return;
     const stored = bytes orelse {
         s.drop();
         s.status = .signed_out;
         return;
     };
-    const t = restoreFrom(s.gpa, stored) catch {
+    const t = restoreFrom(s.gpa, stored) catch |e| {
+        // Out of memory says nothing of the copy: kept, restore asked again.
+        if (e == error.OutOfMemory) {
+            s.status = .signed_out;
+            return error.OutOfMemory;
+        }
         log.info("session: the keyring's token doesn't read; signed out", .{});
         s.drop();
         s.status = .signed_out;
@@ -501,6 +548,7 @@ fn parse(gpa: std.mem.Allocator, body: []const u8, now_s: i64) error{ OutOfMemor
         else => return error.BadResponse,
     };
     defer std.crypto.secureZero(u8, @constCast(raw.access_token));
+    defer if (raw.refresh_token) |x| std.crypto.secureZero(u8, @constCast(x));
     if (raw.access_token.len == 0) return error.BadResponse;
     const ten_years = 10 * 365 * 24 * 3600;
     const expires: ?i64 = if (raw.expires_in) |e| (if (e < 1 or e > ten_years) return error.BadResponse else now_s + e) else null;
@@ -518,6 +566,7 @@ fn restoreFrom(gpa: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, Ba
         else => return error.BadResponse,
     };
     defer std.crypto.secureZero(u8, @constCast(raw.access_token));
+    defer if (raw.refresh_token) |x| std.crypto.secureZero(u8, @constCast(x));
     if (raw.access_token.len == 0) return error.BadResponse;
     return build(gpa, raw.access_token, raw.refresh_token, raw.expires_at, raw.account);
 }
@@ -654,7 +703,8 @@ test "#836: refreshed before expiry, the frame asked at that time; the old refre
     try s.update(&g);
     try testing.expectEqual(Status.refreshing, s.status);
     try testing.expectEqualStrings("tok1", s.accessToken().?); // still usable
-    try testing.expect(g.redraw_at == null); // the answer brings the next frame
+    // While it's on its way, a frame at the expiry all the same.
+    try testing.expectEqual(@as(i96, t.now_s + 59) * std.time.ns_per_s, g.redraw_at.?.ns);
     const req = try t.serve(ok("{\"access_token\":\"tok2\",\"expires_in\":600}"));
     try testing.expect(std.mem.indexOf(u8, req, "grant_type=refresh_token") != null);
     try testing.expect(std.mem.indexOf(u8, req, "refresh_token=ref1") != null);
@@ -709,7 +759,9 @@ test "#836: a refresh that can't reach the server: the token while it lasts, the
     _ = try t.serve("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
     var k = try t.answered();
     try s.update(&k);
-    try testing.expectEqual(Status.signed_out, s.status); // a non-2xx: refused
+    // A 503 is the server down for now: tried again, not signed out.
+    try testing.expectEqual(Status.expired, s.status);
+    try testing.expect(s.token != null and s.retry_at_s != null);
 }
 
 test "#836: restored from the keyring: signed in, expired, or signed out when it doesn't read; no keyring signed out" {
@@ -964,4 +1016,54 @@ test "#836 review: a store failing while a delete is owed moves the backoff on a
     var h = t.frame();
     try s.update(&h); // the delete asked (NoKeyring here: owed again, later)
     try testing.expect(!s.delete_next and s.signOutIncomplete());
+}
+
+test "#836 review: a token expiring while its refresh is on its way is expired; frames asked for an owed keyring op" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    try signedIn(&t, &s, "{\"access_token\":\"tok1\",\"refresh_token\":\"ref1\",\"expires_in\":100}");
+    t.now_s += 50;
+    var f = t.frame();
+    try s.update(&f);
+    try testing.expectEqual(Status.refreshing, s.status);
+    t.now_s += 60; // past the expiry, no answer yet
+    var g = t.frame();
+    try s.update(&g);
+    try testing.expectEqual(Status.expired, s.status);
+    try testing.expect(s.accessToken() == null);
+    _ = try t.serve(ok("{\"error\":\"temporarily_unavailable\"}"));
+    var h = try t.answered();
+    try s.update(&h);
+    try testing.expect(s.token != null); // kept for another try
+    // Signed out with the delete owed: a frame asked at its time.
+    s.signOut(&h);
+    var k = t.frame();
+    try s.update(&k);
+    try testing.expectEqual(@as(i96, s.owed_at_s) * std.time.ns_per_s, k.redraw_at.?.ns);
+}
+
+test "#836 review: a delete done with a token in hand owes its store; a keyring op that works clears keyring_failed" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    var f = t.frame();
+    try s.adopt(&f, "{\"access_token\":\"a\"}");
+    try testing.expect(s.keyring_failed);
+    s.owed = .delete;
+    s.secret_id = 4;
+    var g = t.frame();
+    g.secrets = &.{.{ .id = 4, .op = .delete, .result = null }};
+    try s.update(&g);
+    try testing.expect(s.owed == .store);
+    s.secret_id = 5;
+    var h = t.frame();
+    h.secrets = &.{.{ .id = 5, .op = .store, .result = null }};
+    try s.update(&h);
+    try testing.expect(s.owed == .none and !s.keyring_failed);
 }

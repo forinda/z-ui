@@ -166,7 +166,10 @@ fn fieldKeeps(f: *const Ui.Frame, n: usize, e: Event.Key) bool {
     const m = e.mods;
     if (m.alt or m.super) return false;
     if (m.ctrl) return switch (e.sym) {
-        .a, .c, .x, .v, .z, .y, .left, .right, .up, .down, .home, .end, .backspace, .delete, .enter => true,
+        .a, .c, .x, .v, .left, .right, .up, .down, .home, .end, .backspace, .delete, .enter => true,
+        // Undo and redo only where it can edit: a read-only text leaves
+        // them to the app's own history.
+        .z, .y => !node.state.read_only,
         // A text area moves by pages with Ctrl held too; one-line fields leave them.
         .page_up, .page_down => node.state.multiline,
         else => false,
@@ -330,12 +333,13 @@ const TextApp = struct {
     acts: []const Action,
     password: bool = false,
     area: bool = false,
+    read_only: bool = false,
 
     fn frame(a: *TextApp) !void {
         var f = try a.t.frame(300, 100, 1);
         const r: @import("../render/DrawList.zig").Rect = .{ .x = 0, .y = 0, .w = 300, .h = 30 };
         if (a.area)
-            _ = try widgets.textArea(&f, @src(), r, testing.allocator, &a.text, .{})
+            _ = try widgets.textArea(&f, @src(), r, testing.allocator, &a.text, .{ .read_only = a.read_only })
         else
             _ = try widgets.textInput(&f, @src(), r, testing.allocator, &a.text, .{ .password = a.password });
         a.got.clearRetainingCapacity();
@@ -403,6 +407,29 @@ test "a password field keeps the keys a text field keeps" {
     try a.frame();
     try testing.expectEqualStrings("s", a.text.items);
     try testing.expectEqual(0, a.got.items.len);
+}
+
+test "#837 review: Ctrl+Z and Ctrl+Shift+Z on a read-only text area reach the app's actions" {
+    const acts = [_]Action{
+        .{ .name = "undo", .label = "Undo", .shortcut = .ctrl(.z) },
+        .{ .name = "redo", .label = "Redo", .shortcut = .{ .key = .z, .mods = .{ .ctrl = true, .shift = true } } },
+    };
+    for ([_]bool{ true, false }) |read_only| {
+        var a: TextApp = .{ .acts = &acts, .area = true, .read_only = read_only };
+        try a.t.init();
+        defer a.deinit();
+        try a.text.appendSlice(testing.allocator, "text");
+        try a.frame();
+        t_ui.click(&a.t.ui, 10, 10);
+        try a.frame();
+        t_ui.keyWith(&a.t.ui, .z, .{ .ctrl = true });
+        t_ui.keyWith(&a.t.ui, .z, .{ .ctrl = true, .shift = true });
+        try a.frame();
+        if (read_only)
+            try testing.expectEqualSlices(usize, &.{ 0, 1 }, a.got.items)
+        else
+            try testing.expectEqual(0, a.got.items.len);
+    }
 }
 
 test "Ctrl+Page Up and Down stay in a text area, which moves by them, and not in a one-line field" {

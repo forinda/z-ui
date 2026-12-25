@@ -383,6 +383,9 @@ pub const Persisted = @import("core/Persisted.zig").Persisted;
 /// steps; the Edit menu and Ctrl+Z go to a focused text widget first
 /// (#837, `History.do`, `undo`, `redo`, `actions`, `edit`).
 pub const History = @import("core/History.zig").History;
+/// `History`'s helpers: `opOf` (the edit op of an action `History.actions`
+/// gave), `Options`.
+pub const history = @import("core/History.zig");
 /// A sign-in's life for screens to read: signed out, signing in,
 /// signed in, refreshing before expiry, expired; kept in the keyring
 /// (#836, `Session.restore`, `signIn`, `update`, `accessToken`).

@@ -14,7 +14,12 @@
 //!   `pub fn apply(c: *const Change, ctx: Ctx) !void` (do, and redo) and
 //!   `pub fn revert(c: *const Change, ctx: Ctx) !void` (undo),
 //! and, when it owns memory, `pub fn deinit(c: *Change, gpa) void`,
-//! called when the history lets it go.
+//! called when the history lets it go. `apply` and `revert` must be all
+//! or nothing: one that fails leaves `ctx` as it found it (allocate
+//! first, then change), since the history can't know what it touched.
+//!
+//! When putting back a failed step fails too, the state no longer matches
+//! any place in the history: it's cleared (`error.Inconsistent`).
 //!
 //! Spec: https://en.wikipedia.org/wiki/Command_pattern
 
@@ -114,7 +119,8 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
         /// Reverts the last step done, its changes last first; false with
         /// none. A `revert` failing puts back the changes of that step it
         /// had reverted (applied again, first first) and returns its error:
-        /// the step stays done.
+        /// the step stays done. One of those failing too clears the history
+        /// and returns `error.Inconsistent`.
         pub fn undo(h: *Self, ctx: Ctx) !bool {
             h.open = null;
             if (!h.canUndo()) return false;
@@ -123,7 +129,10 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
             var i = to;
             while (i > from) : (i -= 1) {
                 h.changes.items[i - 1].revert(ctx) catch |e| {
-                    for (h.changes.items[i..to]) |*c| c.apply(ctx) catch {};
+                    for (h.changes.items[i..to]) |*c| c.apply(ctx) catch {
+                        h.clear();
+                        return error.Inconsistent;
+                    };
                     return e;
                 };
             }
@@ -133,7 +142,8 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
 
         /// Applies again the step last undone, first first; false with
         /// none. A failing `apply` reverts what it had applied and returns
-        /// its error: the step stays undone.
+        /// its error: the step stays undone (`error.Inconsistent` as
+        /// `undo`'s when that fails too).
         pub fn redo(h: *Self, ctx: Ctx) !bool {
             h.open = null;
             if (!h.canRedo()) return false;
@@ -142,7 +152,10 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
             for (h.changes.items[from..to], from..) |*c, i| {
                 c.apply(ctx) catch |e| {
                     var j = i;
-                    while (j > from) : (j -= 1) h.changes.items[j - 1].revert(ctx) catch {};
+                    while (j > from) : (j -= 1) h.changes.items[j - 1].revert(ctx) catch {
+                        h.clear();
+                        return error.Inconsistent;
+                    };
                     return e;
                 };
             }
@@ -186,6 +199,15 @@ pub fn History(comptime Ctx: type, comptime Change: type) type {
                 .redo => h.canRedo(),
                 else => false,
             };
+        }
+
+        /// Forgets every step, done or undone (the state stays as it is).
+        pub fn clear(h: *Self) void {
+            for (h.changes.items) |*c| free(h.gpa, c);
+            h.changes.clearRetainingCapacity();
+            h.ends.clearRetainingCapacity();
+            h.done = 0;
+            h.open = null;
         }
 
         fn dropRedo(h: *Self) void {
@@ -233,6 +255,8 @@ const Doc = struct {
     gpa: std.mem.Allocator,
     /// `revert` fails on this value, for the rollback tests.
     poison: ?i32 = null,
+    /// `apply` fails on this value.
+    poison_apply: ?i32 = null,
 };
 
 const Edit = union(enum) {
@@ -240,6 +264,7 @@ const Edit = union(enum) {
     remove: struct { at: usize, value: i32 },
 
     pub fn apply(e: *const Edit, d: *Doc) !void {
+        if (d.poison_apply) |p| if (e.* == .insert and e.insert.value == p) return error.Poisoned;
         switch (e.*) {
             .insert => |i| try d.items.insert(d.gpa, i.at, i.value),
             .remove => |r| _ = d.items.orderedRemove(r.at),
@@ -361,6 +386,37 @@ test "#837: a revert failing mid-step puts back what it reverted; the step stays
     d.poison = null;
     try testing.expect(try h.undo(&d));
     try expectItems(&d, &.{});
+}
+
+test "#837 review: putting back a failed step that fails too clears the history" {
+    var d: Doc = .{ .gpa = testing.allocator };
+    defer d.items.deinit(testing.allocator);
+    var h: H = .init(testing.allocator, .{});
+    defer h.deinit();
+    h.begin();
+    try h.do(&d, .{ .insert = .{ .at = 0, .value = 1 } });
+    try h.do(&d, .{ .insert = .{ .at = 1, .value = 2 } });
+    h.end();
+    // Undo reverts 2, then fails on 1; applying 2 again fails too.
+    d.poison = 1;
+    d.poison_apply = 2;
+    try testing.expectError(error.Inconsistent, h.undo(&d));
+    try testing.expect(!h.canUndo() and !h.canRedo());
+    // Redo the same way: its revert of what it applied failing.
+    d.poison = 1;
+    d.poison_apply = 2;
+    d.items.clearRetainingCapacity();
+    h.begin();
+    d.poison_apply = null;
+    try h.do(&d, .{ .insert = .{ .at = 0, .value = 1 } });
+    try h.do(&d, .{ .insert = .{ .at = 1, .value = 2 } });
+    h.end();
+    d.poison = null;
+    _ = try h.undo(&d);
+    d.poison_apply = 2;
+    d.poison = 1;
+    try testing.expectError(error.Inconsistent, h.redo(&d));
+    try testing.expect(!h.canUndo() and !h.canRedo());
 }
 
 test "#837: a change's deinit is called when the history lets it go" {
