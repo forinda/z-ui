@@ -657,7 +657,7 @@ test "Resource #835: a mutation answered 2xx fetches the key again; a fetch land
     const b = try h.server.accept();
     defer TestServer.done(b);
     const get_conn, const post_conn = if (std.mem.startsWith(u8, try a.readRequest(), "GET")) .{ a, b } else .{ b, a };
-    _ = try (if (get_conn == a) b else a).readRequest();
+    _ = try b.readRequest(); // a's was read just above, whichever it is
     try get_conn.send("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold");
     const e = r.entries.get(key).?;
     for (0..5000) |_| {

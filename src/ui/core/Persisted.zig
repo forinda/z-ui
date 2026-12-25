@@ -369,7 +369,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             try writeBytes(p.io, p.dir, p.name, p.upgraded_from, bytes, &p.old, p.gpa);
         }
 
-        /// The file's bytes (owned), within `Options.max_bytes`.
+        /// The file's bytes (owned), within `Options.max_bytes`, `max_depth` and `max_values`.
         fn serialize(p: *const Self) SaveError![]u8 {
             var out: std.Io.Writer.Allocating = .init(p.gpa);
             defer out.deinit();
@@ -380,6 +380,8 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             };
             out.writer.writeByte('\n') catch return error.OutOfMemory;
             if (out.written().len > p.opts.max_bytes) return error.TooLarge;
+            // What its own load would refuse is never written over a good file.
+            if (!bounded(out.written())) return error.TooLarge;
             return out.toOwnedSlice() catch error.OutOfMemory;
         }
 
@@ -791,6 +793,18 @@ test "#838 Persisted: a save past max_bytes fails and leaves the file" {
     var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .max_bytes = 64 });
     defer p.deinit();
     try p.value.title.appendNTimes(testing.allocator, 'a', 100);
+    try testing.expectError(error.TooLarge, p.save());
+    try testing.expectEqual(error.TooLarge, p.save_error.?);
+    try t.expectFile("state.json", "{\"version\":1,\"value\":{}}");
+}
+
+test "#835 review: a save its own load would refuse (past max_values) fails and leaves the file" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    try t.put("state.json", "{\"version\":1,\"value\":{}}");
+    var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .max_bytes = 16 << 20 });
+    defer p.deinit();
+    try p.value.items.appendNTimes(testing.allocator, .{}, max_values / 2);
     try testing.expectError(error.TooLarge, p.save());
     try testing.expectEqual(error.TooLarge, p.save_error.?);
     try t.expectFile("state.json", "{\"version\":1,\"value\":{}}");
