@@ -50,8 +50,11 @@
 //!   frames shown (build, render and present ns, damage), focus moving
 //!   (role, label), windows opening and closing, actions fired, the
 //!   builder's messages (their tag), portal answers (what and outcome
-//!   only). Text typed and preedits are kept only while a client follows
-//!   `text`, never in a reply's backlog; nothing routed to a password
+//!   only). Text typed, preedits and keys that type (no Ctrl, Alt or
+//!   Super held; a letter, digit, space, punctuation or a key with no
+//!   name: kind `text`; shortcuts and Enter, Tab, arrows... stay `key`)
+//!   are kept only while a client follows `text`, never in a reply's
+//!   backlog; nothing routed to a password
 //!   field is kept, its keys included.
 //!
 //! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`

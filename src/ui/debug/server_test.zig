@@ -1155,6 +1155,75 @@ test "#943: text typed only for a client asking for it, never in a backlog; noth
     try testing.expectEqual(0, r.object.get("result").?.array.items.len);
 }
 
+test "#943: keys that type are text: kept only for a client asking for text, never in a backlog nor to a password field" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    // Every kind but text (the default), the field focused.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true}}");
+    app.focus = 0;
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"key\",\"params\":{\"key\":\"q\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"key\",\"params\":{\"key\":\"w\",\"mods\":[\"shift\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"key\",\"params\":{\"key\":\"7\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"key\",\"params\":{\"key\":\"space\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"key\",\"params\":{\"key\":\"s\",\"mods\":[\"ctrl\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"key\",\"params\":{\"key\":\"enter\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"key\",\"params\":{\"key\":\"left\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    var h = try Heard.of(&s, arena);
+    for ([_][]const u8{ "q", "w", "7", "space" }) |typed| {
+        try testing.expect(h.find("key", "key", typed) == null);
+        try testing.expect(h.find("text", "key", typed) == null);
+        try testing.expect(!inRing(&s, try std.fmt.allocPrint(arena, "\"key\":\"{s}\"", .{typed})));
+    }
+    for ([_][]const u8{ "s", "enter", "left" }) |kept| try testing.expect(h.find("key", "key", kept) != null);
+    try testing.expectEqual(1, app.saved);
+    // A follower of text: the letter streamed as text, as it comes.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"text\",\"key\",\"focus\"]}}");
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"key\",\"params\":{\"key\":\"j\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expect(h.find("text", "key", "j") != null);
+    try testing.expect(h.find("key", "key", "j") == null);
+    // A letter key to the password field, text followed: never kept.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"key\",\"params\":{\"key\":\"tab\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expect(h.find("focus", "label", "Password") != null);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"key\",\"params\":{\"key\":\"x\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expect(h.find("text", "key", "x") == null);
+    try testing.expect(h.find("key", "key", "x") == null);
+    try testing.expect(!inRing(&s, "\"key\":\"x\""));
+    // Never in a later backlog, asked for or not.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"events\",\"params\":{\"kinds\":[\"text\",\"key\"]}}");
+    try runFields(&s, &app);
+    var r = try s.reply(arena);
+    while (r.object.get("id") == null) r = try s.reply(arena);
+    var keys_kept: usize = 0;
+    for (r.object.get("result").?.array.items) |e| {
+        try testing.expect(!std.mem.eql(u8, e.object.get("kind").?.string, "text"));
+        if (e.object.get("key")) |k| {
+            try testing.expect(!std.mem.eql(u8, k.string, "j"));
+            keys_kept += 1;
+        }
+    }
+    try testing.expect(keys_kept > 0); // Ctrl+S, Enter, Left
+}
+
 test "#943: windows opening and closing are told; a window filter keeps to one" {
     var s: Setup = .{};
     try s.init();

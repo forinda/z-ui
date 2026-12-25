@@ -10,8 +10,10 @@
 //!
 //! Privacy: nothing here carries clipboard or drop data (a paste or a
 //! drop is its kind alone, a drag its types), a portal answer its kind
-//! and outcome only. Typed text and preedits are written, but the server
-//! keeps them only while a client asked for `text`, and `Ui` notes
+//! and outcome only. Typed text and preedits are written, and so are keys
+//! that type (no Ctrl, Alt or Super held; a letter, digit, space,
+//! punctuation or a key with no name: `kindOf`), as kind `text`: the
+//! server keeps them only while a client asked for `text`, and `Ui` notes
 //! nothing routed to a password field. Strings are cut at `max_string`
 //! bytes on a character and made valid UTF-8, so a note always fits a
 //! ring record (`log.max_text`) as valid JSON.
@@ -30,12 +32,14 @@ pub const Kind = enum { pointer, scroll, key, text, touch, pen, gesture, resize,
 /// escaped six bytes a byte at worst, a note stays within a record.
 pub const max_string = 120;
 
-/// The kind an input event is.
+/// The kind an input event is. A key that types (no Ctrl, Alt or Super
+/// held, a key `types`) is `text`: its name says what was typed.
 pub fn kindOf(e: Event) Kind {
     return switch (e) {
         .pointer_enter, .pointer_leave, .pointer_motion, .pointer_button => .pointer,
         .scroll => .scroll,
-        .keyboard_enter, .keyboard_leave, .key => .key,
+        .keyboard_enter, .keyboard_leave => .key,
+        .key => |k| if (!k.mods.ctrl and !k.mods.alt and !k.mods.super and types(k.sym)) .text else .key,
         .text, .preedit => .text,
         .touch => .touch,
         .pen => .pen,
@@ -44,6 +48,21 @@ pub fn kindOf(e: Event) Kind {
         .close => .close,
         .paste => .paste,
         .drag_enter, .drag_motion, .drag_leave, .drop, .drag_end => .drag,
+    };
+}
+
+/// Whether `sym` types something: letters, digits, space, punctuation,
+/// the keypad's, and a key with no name here (`unknown`: a dead key, a
+/// letter of another script). Enter, Tab, Escape, editing and moving
+/// keys, F-keys and modifiers type nothing.
+fn types(sym: keys.Key) bool {
+    return switch (sym) {
+        .unknown, .space, .minus, .equal, .bracket_left, .bracket_right, .backslash, .semicolon, .apostrophe, .grave, .comma, .period, .slash => true,
+        .kp_add, .kp_subtract, .kp_multiply, .kp_divide, .kp_decimal, .kp_equal => true,
+        else => {
+            const t = @tagName(sym);
+            return t.len == 1 or (t.len == 4 and std.mem.startsWith(u8, t, "kp_"));
+        },
     };
 }
 
@@ -292,6 +311,31 @@ test "#943: every event tag has a kind and writes valid JSON, data left out" {
     try testing.expectEqual(.text, kindOf(all[12]));
     try testing.expectEqual(.key, kindOf(.keyboard_enter));
     try testing.expectEqual(.drag, kindOf(.{ .drag_end = .copy }));
+}
+
+test "#943: a key that types is text, a shortcut or a key that types nothing a key" {
+    const k = struct {
+        fn of(sym: keys.Key, m: keys.Mods) Kind {
+            return kindOf(.{ .key = .{ .sym = sym, .code = 30, .mods = m, .pressed = true } });
+        }
+    };
+    // What types: letters plain or shifted, digits, space, punctuation,
+    // the keypad's, a key with no name here (a dead key, a letter of
+    // another script); Caps Lock and Num Lock change nothing.
+    for ([_]keys.Key{ .a, .z, .@"0", .@"9", .space, .minus, .slash, .grave, .kp_5, .kp_decimal, .kp_add, .unknown }) |sym| {
+        try testing.expectEqual(.text, k.of(sym, .{}));
+        try testing.expectEqual(.text, k.of(sym, .{ .shift = true, .caps_lock = true, .num_lock = true }));
+    }
+    // A shortcut, whatever its key.
+    for ([_]keys.Mods{ .{ .ctrl = true }, .{ .alt = true }, .{ .super = true }, .{ .ctrl = true, .shift = true } }) |m| {
+        try testing.expectEqual(.key, k.of(.s, m));
+        try testing.expectEqual(.key, k.of(.unknown, m));
+    }
+    // Keys that type nothing.
+    for ([_]keys.Key{ .enter, .kp_enter, .escape, .tab, .backspace, .delete, .insert, .left, .up, .home, .end, .page_up, .page_down, .f1, .f24, .shift_left, .control_right, .alt_left, .super_left, .caps_lock, .num_lock, .menu, .print, .pause, .scroll_lock }) |sym| {
+        try testing.expectEqual(.key, k.of(sym, .{}));
+        try testing.expectEqual(.key, k.of(sym, .{ .shift = true }));
+    }
 }
 
 test "#943: the other notes write their members; long and broken strings are cut, still JSON" {
