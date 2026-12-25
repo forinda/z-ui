@@ -101,8 +101,12 @@ sign_in_id: ?u32 = null,
 fetch_id: ?u32 = null,
 fetch_kind: enum { exchange, refresh } = .exchange,
 secret_id: ?u32 = null,
-/// A delete of the keyring's copy to ask again (the keyring was busy).
-delete_owed: bool = false,
+/// A keyring op that didn't go through, asked again at `owed_at_s`
+/// (doubling from `retry_s` to an hour): the keyring holds the token in
+/// hand, or nothing after a sign-out, never a stale one.
+owed: enum { none, store, delete } = .none,
+owed_at_s: i64 = 0,
+owed_tries: u5 = 0,
 /// A refresh's earliest next try after one that couldn't reach the
 /// server, seconds since 1970.
 retry_at_s: ?i64 = null,
@@ -141,7 +145,7 @@ pub fn accessToken(s: *const Session) ?[]const u8 {
 pub fn restore(s: *Session, f: *Ui.Frame) void {
     // Not while a sign-out's delete is still owed: it would bring the
     // token back.
-    if (s.status != .signed_out or s.delete_owed) return;
+    if (s.status != .signed_out or s.owed != .none) return;
     s.secret_id = f.lookUpSecret(s.opts.key) catch {
         s.keyring_failed = true;
         return;
@@ -151,6 +155,8 @@ pub fn restore(s: *Session, f: *Ui.Frame) void {
 
 /// Starts a sign-in (`Frame.signIn`); the token comes from its grant.
 pub fn signIn(s: *Session, f: *Ui.Frame, opts: Ui.SignInOptions) !void {
+    s.dropFetch(f);
+    if (s.sign_in_id) |id| f.cancelSignIn(id);
     s.sign_in_id = try f.signIn(opts);
     s.status = .signing_in;
     s.failure = null;
@@ -159,17 +165,29 @@ pub fn signIn(s: *Session, f: *Ui.Frame, opts: Ui.SignInOptions) !void {
 /// Takes a token the app got its own way (its own exchange): signed in,
 /// kept in the keyring. `body` is a token response (RFC 6749 §5.1).
 pub fn adopt(s: *Session, f: *Ui.Frame, body: []const u8) !void {
+    s.dropFetch(f);
     try s.take(f, body, false);
+}
+
+/// Whether a sign-out's delete of the keyring's copy hasn't gone through
+/// yet (asked again meanwhile): tell the user the token may still be kept.
+pub fn signOutIncomplete(s: *const Session) bool {
+    return s.owed == .delete;
+}
+
+/// A token request on its way is nobody's now (a new identity coming).
+fn dropFetch(s: *Session, f: *Ui.Frame) void {
+    if (s.fetch_id) |id| f.cancel(id);
+    s.fetch_id = null;
+    s.retry_at_s = null;
 }
 
 /// Signs out: the token let go, the keyring's copy deleted.
 pub fn signOut(s: *Session, f: *Ui.Frame) void {
     if (s.sign_in_id) |id| f.cancelSignIn(id);
-    if (s.fetch_id) |id| f.cancel(id);
     // Answers still on their way are nobody's now.
     s.sign_in_id = null;
-    s.fetch_id = null;
-    s.retry_at_s = null;
+    s.dropFetch(f);
     s.drop();
     s.status = .signed_out;
     s.forget(f);
@@ -179,7 +197,9 @@ pub fn signOut(s: *Session, f: *Ui.Frame) void {
 /// refreshes a token near its expiry. Every frame of the window that
 /// hears answers.
 pub fn update(s: *Session, f: *Ui.Frame) !void {
-    if (s.delete_owed and s.secret_id == null) s.forget(f);
+    if (s.owed != .none and s.secret_id == null and f.now().epochSeconds() >= s.owed_at_s) {
+        if (s.owed == .store and s.token != null) s.store(f) else s.forget(f);
+    }
     for (f.secrets) |a| if (s.secret_id != null and a.id == s.secret_id.?) {
         s.secret_id = null;
         s.secretAnswer(f, a);
@@ -231,6 +251,7 @@ fn granted(s: *Session, f: *Ui.Frame, result: anyerror!@import("../net/SignIn.zi
         s.failure = .sign_in;
         return;
     };
+    s.dropFetch(f);
     switch (grant) {
         .token => |body| try s.take(f, body, false),
         .code => |c| {
@@ -319,8 +340,17 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
         log.info("session: the keyring couldn't answer ({t})", .{e});
         s.keyring_failed = true;
         if (s.status == .restoring) s.status = .signed_out;
+        switch (a.op) {
+            .store => s.owe(f, .store, e),
+            .delete => s.owe(f, .delete, e),
+            .look_up => {},
+        }
         return;
     };
+    if (a.op != .look_up) {
+        s.owed = .none;
+        s.owed_tries = 0;
+    }
     if (a.op != .look_up or s.status != .restoring) return;
     const stored = bytes orelse {
         s.drop();
@@ -342,23 +372,38 @@ fn secretAnswer(s: *Session, f: *Ui.Frame, a: secrets.Answer) void {
 
 fn store(s: *Session, f: *Ui.Frame) void {
     const t = s.token orelse return;
-    const blob = toJson(f.arena, t) catch return;
+    s.owed = .none;
+    const blob = toJson(f.arena, t) catch |e| return s.owe(f, .store, e);
     defer std.crypto.secureZero(u8, blob);
     s.secret_id = f.storeSecret(s.opts.key, blob, "Sign-in") catch |e| {
         log.info("session: no keyring to keep the token in ({t})", .{e});
         s.keyring_failed = true;
+        s.owe(f, .store, e);
         return;
     };
 }
 
-/// Deletes the keyring's copy; one the keyring couldn't take now
-/// (`Busy`) is asked again by the next `update`.
+/// A keyring op to ask again after a backoff; none when there is no
+/// keyring (nothing could be kept there either).
+fn owe(s: *Session, f: *Ui.Frame, what: @TypeOf(s.owed), e: anyerror) void {
+    if (e == error.NoKeyring) {
+        s.owed = .none;
+        return;
+    }
+    s.owed = what;
+    const wait = @min(s.opts.retry_s << @min(s.owed_tries, 7), 3600);
+    s.owed_at_s = f.now().epochSeconds() + wait;
+    s.owed_tries +|= 1;
+}
+
+/// Deletes the keyring's copy; one that doesn't go through is asked
+/// again (`owe`).
 fn forget(s: *Session, f: *Ui.Frame) void {
-    s.delete_owed = false;
+    s.owed = .none;
     s.secret_id = f.deleteSecret(s.opts.key) catch |e| {
         log.info("session: the keyring's copy can't be deleted now ({t})", .{e});
         s.keyring_failed = true;
-        s.delete_owed = e == error.Busy;
+        s.owe(f, .delete, e);
         return;
     };
 }
@@ -775,4 +820,66 @@ test "#836 review: signing out drops answers still on their way; a new sign-in n
     try s.adopt(&g, "{\"access_token\":\"a1\",\"refresh_token\":\"r1\"}");
     try s.adopt(&g, "{\"access_token\":\"b1\"}");
     try testing.expect(s.token.?.refresh == null);
+}
+
+test "#836 review: a keyring store or delete that fails is asked again after a backoff; restore waits for it" {
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    var f = t.frame();
+    try s.adopt(&f, "{\"access_token\":\"tok\"}");
+    // The keyring said no to the store: owed, after retry_s, doubling.
+    s.secret_id = 5;
+    var g = t.frame();
+    g.secrets = &.{.{ .id = 5, .op = .store, .result = error.Locked }};
+    try s.update(&g);
+    try testing.expect(s.owed == .store and s.owed_at_s == t.now_s + 30);
+    // A sign-out's delete refused: the copy may stay, so it's owed, and
+    // restore won't bring it back meanwhile.
+    s.signOut(&g);
+    s.secret_id = 6;
+    var h = t.frame();
+    h.secrets = &.{.{ .id = 6, .op = .delete, .result = error.Dismissed }};
+    try s.update(&h);
+    try testing.expect(s.signOutIncomplete());
+    try testing.expectEqual(t.now_s + 60, s.owed_at_s); // the second try waits longer
+    var k = t.frame();
+    s.restore(&k);
+    try testing.expectEqual(Status.signed_out, s.status);
+    try testing.expect(s.secret_id == null);
+    // Its time come, asked again (here no keyring is there: nothing owed).
+    t.now_s += 60;
+    var m = t.frame();
+    try s.update(&m);
+    try testing.expect(s.owed == .none and !s.signOutIncomplete());
+    // A store that worked clears what was owed.
+    s.owed = .delete;
+    s.secret_id = 9;
+    var n = t.frame();
+    n.secrets = &.{.{ .id = 9, .op = .store, .result = null }};
+    try s.update(&n);
+    try testing.expect(s.owed == .none);
+}
+
+test "#836 review: a new identity drops a refresh still on its way" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var t: T = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = t.session();
+    defer s.deinit();
+    try signedIn(&t, &s, "{\"access_token\":\"tok1\",\"refresh_token\":\"ref1\",\"expires_in\":600}");
+    t.now_s += 560;
+    var f = t.frame();
+    try s.update(&f);
+    const old = s.fetch_id.?;
+    try s.adopt(&f, "{\"access_token\":\"other\"}");
+    try testing.expect(s.fetch_id == null);
+    // The old refresh's answer, had it come, is nobody's.
+    var g = t.frame();
+    g.fetched = &.{.{ .id = old, .result = error.Network }};
+    try s.update(&g);
+    try testing.expectEqualStrings("other", s.accessToken().?);
 }
