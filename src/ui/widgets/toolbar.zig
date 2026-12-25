@@ -21,6 +21,9 @@
 //! horizontal): Left and Right move focus without running anything,
 //! Home and End to the ends.
 //!
+//! A `style` (#952) gives it a box behind its buttons, a glass one with
+//! a `backdrop` (#956); in high contrast that box is the surface.
+//!
 //! What fits: items are laid out in order, each a button as wide as its
 //! label, a separator a line, a spacer nothing (it takes what is left
 //! over, pushing what follows right). Once the next item and the "more"
@@ -64,12 +67,30 @@ pub const Options = struct {
     key: u64 = 0,
     /// What it is for ("Formatting"), for the semantic tree.
     label: []const u8 = "",
+    /// Overrides for the theme's tokens, for it and its buttons; its
+    /// look (#952) a box behind the row: `background`, `border`,
+    /// `shadows`, and `backdrop` (#956: what's beneath frosted through
+    /// a translucent `background`; without one, the surface). None by
+    /// default: the row alone.
+    style: Ui.Style = .{},
 };
 
 /// A toolbar of `items` across `rect` (pixels), each as high as `rect`.
 /// What runs is fired into the frame: hear it from `action.dispatch`.
 pub fn toolbar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, items: []const Item, opts: Options) !void {
     const gid = f.id(src, opts.key);
+    // Its style: its tokens for its buttons, its look a box behind them.
+    const sty = try common.beginStyled(f, gid, rect, opts.style, .{}, .{});
+    defer sty.end();
+    if (!opts.style.isEmpty()) {
+        var box = sty.look;
+        box.backdrop = common.backdropOf(f, opts.style);
+        // In high contrast its paint is dropped: the surface, opaque; so
+        // too a backdrop with no paint to read text on (it shows through
+        // a translucent `background` only, as a panel's).
+        const boxed = opts.style.background != null or opts.style.backdrop != null;
+        try common.paintBox(f, rect, .all(f.theme.radii.md * f.scale), box, if (boxed) f.theme.colors.surface else null);
+    }
     const s = f.scale;
     const pad = @round(f.theme.spacing.md * s);
     const gap = @round(f.theme.spacing.xs * s);

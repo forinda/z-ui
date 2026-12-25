@@ -380,7 +380,9 @@ pub const PanelOptions = struct {
     /// Overrides for the theme's tokens: colors, radius, padding,
     /// text size (`Ui.Style`, laid over the theme by `Frame.pushStyle`),
     /// for it and what it holds; its look (#952) its own box's alone:
-    /// `background`, `border`, `shadows` (a card).
+    /// `background`, `border`, `shadows` (a card); `backdrop` (#956)
+    /// what's beneath frosted under a translucent `background` in place
+    /// of the surface (a glass panel).
     style: Ui.Style = .{},
     /// Shown at the top; empty for none. Its name in the semantic tree.
     title: []const u8 = "",
@@ -440,6 +442,7 @@ pub fn beginPanel(f: *Ui.Frame, rect: Rect, opts: PanelOptions) error{OutOfMemor
     // popup's (what `Theme.auditStyle` reads it over).
     var box = st.look;
     box.under = c.surface;
+    box.backdrop = common.backdropOf(f, opts.style);
     try common.paintBox(f, rect, .all(radius), box, c.surface);
     if (st.look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = c.border, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
     const pad = @round(f.theme.spacing.md * f.scale);

@@ -19,6 +19,14 @@
 // highlights menu items at once). Fading draws the popup through an
 // offscreen group for those 200 ms. Add fade-outs with a "closing" state
 // kept by the popup when one is asked for.
+// ponytail: a style's transition (#955) is one curve for every property
+// (CSS's per-property durations and delays left out); paints of other
+// kinds or stop counts, a border or a background coming or going, and
+// an outline switch at once. Add per-property curves when a style asks.
+// ponytail: a backdrop (#956) inside a group of its own (a popup fading
+// in, a box at an opacity under 1) frosts that group's empty layer, so
+// for those 200 ms what's beneath shows through unblurred. Frost the
+// group's backdrop instead once the renderer reads through layers.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
@@ -36,6 +44,7 @@ const Color = @import("../render/color.zig").Color;
 const builtin = @import("builtin");
 const path = @import("../render/path.zig");
 const Radii = @import("../render/DrawList.zig").Radii;
+const DrawList = @import("../render/DrawList.zig");
 const Style = @import("../core/theme.zig").Style;
 const Theme = @import("../core/theme.zig").Theme;
 const transform = @import("../render/transform.zig");
@@ -175,6 +184,10 @@ pub const Look = struct {
     /// A state's variant gave `background` (`Style.Resolved`): it
     /// shows where the widget would fill the box its own way.
     by_state: bool = false,
+    /// What's beneath frosted through the box (#956), under its paint
+    /// in place of `under`: set by the widgets that draw it (panels,
+    /// popups in the window, dialogs, toolbars; `backdropOf`).
+    backdrop: ?Style.Backdrop = null,
 
     /// `s`'s look in `f`: its paints in normal contrast; in high
     /// contrast only its outline's width and offset.
@@ -243,6 +256,14 @@ pub fn stateOf(f: *const Ui.Frame, i: Interaction, disabled: bool, checked: bool
 /// `id`. A widget's region registered before (its `interact`) isn't
 /// moved by the transform: the pointer finds it where it's laid out,
 /// so a state that only moves it never changes what it takes.
+///
+/// With `Style.transition` (#955) the look eases from the one drawn as
+/// it last changed (a state, or the style itself) to this one, per `id`:
+/// colors in linear light, gradients stop by stop, shadows by index,
+/// transforms by their parts, opacity, the radius; drawn only, never
+/// input. A new look mid-way starts from the one drawn now; reduced
+/// motion and the first build show it at once; settled, no frame is
+/// asked.
 pub fn beginStyled(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State, use: Theme.StyleUse) error{OutOfMemory}!Styled {
     if (builtin.mode == .debug and !f.high_contrast and !style.isEmpty()) if (f.contrast_warned) |w| {
         _ = w.checkStyle(f.theme, style, use);
@@ -261,7 +282,10 @@ pub fn beginPart(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State
 }
 
 fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{OutOfMemory}!Styled {
-    const r = style.resolve(st);
+    var r = style.resolve(st);
+    if (style.transition) |tr| if (id != .none) {
+        r = try ease(f, id, r, tr);
+    };
     try f.pushStyle(r.style);
     var out: Styled = .{ .f = f, .look = .of(f, r.style) };
     errdefer out.end();
@@ -291,6 +315,240 @@ fn begin(f: *Ui.Frame, id: Id, rect: Rect, style: Style, st: Style.State) error{
 /// overlays).
 pub const overlay_alpha = 0.16;
 
+/// A transition's longest duration (#955), in ms: longer ones are cut
+/// to it, a spring slower than it sped up to it.
+pub const max_transition_ms = 10_000;
+
+// #955: a style's look in numbers, what a transition eases between: fixed
+// arrays, so it's kept in the widget store (no allocation), every float
+// finite (so two of them compare equal when they draw the same).
+const Snap = struct {
+    colors: [color_names.len]?Color = @splat(null),
+    radius: f32 = 0,
+    background: PaintSnap = .{},
+    border: bool = false,
+    border_w: [4]f32 = @splat(0),
+    border_paint: PaintSnap = .{},
+    shadows: [Style.max_shadows]Style.Shadow = @splat(.{ .color = .hexa(0) }),
+    shadow_len: u8 = 0,
+    moved: bool = false,
+    transform: Style.Transform = .{},
+    opacity: f32 = 1,
+};
+
+const color_names = @typeInfo(@import("../core/theme.zig").ColorOverrides).@"struct".field_names;
+
+const PaintSnap = struct {
+    kind: enum { none, solid, linear, radial } = .none,
+    color: Color = .hexa(0),
+    /// A linear one's angle, a radial one's radius.
+    size: f32 = 0,
+    center: Style.Point = .{ .x = 0.5, .y = 0.5 },
+    stops: [Style.max_stops]path.Stop = @splat(.{ .offset = 0, .color = .hexa(0) }),
+    len: u8 = 0,
+};
+
+/// A transition's moves (#955), kept per widget: from what was drawn
+/// as its look last changed to the look it's going to.
+const Moving = struct { started: bool = false, from: Snap = .{}, to: Snap = .{} };
+
+/// `v` when finite, else `d`.
+fn fin(v: f32, d: f32) f32 {
+    return if (std.math.isFinite(v)) v else d;
+}
+
+fn lerp(a: f32, b: f32, t: f32) f32 {
+    return a + (b - a) * t;
+}
+
+fn paintSnap(p: ?Style.Paint) PaintSnap {
+    var out: PaintSnap = .{};
+    const given = p orelse return out;
+    const stops = switch (given) {
+        .solid => |c| {
+            out.kind = .solid;
+            out.color = c;
+            return out;
+        },
+        .linear => |g| blk: {
+            out.kind = .linear;
+            out.size = fin(g.angle, 180);
+            break :blk g.stops;
+        },
+        .radial => |g| blk: {
+            out.kind = .radial;
+            out.size = fin(g.radius, 1);
+            out.center = .{ .x = fin(g.center.x, 0.5), .y = fin(g.center.y, 0.5) };
+            break :blk g.stops;
+        },
+    };
+    out.len = @intCast(@min(stops.len, Style.max_stops));
+    for (stops[0..out.len], out.stops[0..out.len]) |st, *o| o.* = .{ .offset = fin(st.offset, 0), .color = st.color };
+    return out;
+}
+
+fn snapOf(f: *const Ui.Frame, r: Style.Resolved) Snap {
+    const s = r.style;
+    var out: Snap = .{ .opacity = fin(r.opacity, 1), .radius = fin(s.radius orelse f.theme.radii.md, 0) };
+    inline for (color_names, 0..) |name, k| out.colors[k] = @field(s.colors, name) orelse @field(f.theme.colors, name);
+    out.background = paintSnap(s.background);
+    if (s.border) |b| {
+        out.border = true;
+        out.border_w = if (b.sides) |sd| sd else @splat(b.width);
+        for (&out.border_w) |*w| w.* = fin(w.*, 0);
+        out.border_paint = paintSnap(b.paint);
+    }
+    out.shadow_len = @intCast(@min(s.shadows.len, Style.max_shadows));
+    for (s.shadows[0..out.shadow_len], out.shadows[0..out.shadow_len]) |sh, *o| o.* = .{ .x = fin(sh.x, 0), .y = fin(sh.y, 0), .blur = fin(sh.blur, 0), .spread = fin(sh.spread, 0), .color = sh.color, .inset = sh.inset };
+    if (s.transform) |t| {
+        out.moved = true;
+        out.transform = .{
+            .scale = .{ fin(t.scale[0], 1), fin(t.scale[1], 1) },
+            .rotate = fin(t.rotate, 0),
+            .skew = .{ fin(t.skew[0], 0), fin(t.skew[1], 0) },
+            .translate = .{ fin(t.translate[0], 0), fin(t.translate[1], 0) },
+            .origin = .{ fin(t.origin[0], 0.5), fin(t.origin[1], 0.5) },
+        };
+    }
+    return out;
+}
+
+/// `a` toward `b` by `t` (colors in linear light by `t` held to 0..1);
+/// paints of other kinds or stop counts, a border coming or going, cut
+/// to `b`.
+fn lerpPaint(a: PaintSnap, b: PaintSnap, t: f32) PaintSnap {
+    if (a.kind != b.kind or a.len != b.len) return b;
+    var out = b;
+    out.color = a.color.mix(b.color, t);
+    out.size = lerp(a.size, b.size, t);
+    out.center = .{ .x = lerp(a.center.x, b.center.x, t), .y = lerp(a.center.y, b.center.y, t) };
+    for (out.stops[0..out.len], a.stops[0..out.len], b.stops[0..out.len]) |*o, x, y| o.* = .{ .offset = lerp(x.offset, y.offset, t), .color = x.color.mix(y.color, t) };
+    return out;
+}
+
+/// `a` toward `b` at `t` (a curve's value: past 1 an overshoot), the
+/// properties `tr` leaves out `b`'s. Colors, paints, the radius and the
+/// opacity at `t` held to 0..1; transforms and shadows' geometry at `t`.
+fn lerpSnap(a: Snap, b: Snap, raw: f32, tr: Style.Transition) Snap {
+    const t = std.math.clamp(raw, 0, 1);
+    var out = b;
+    if (tr.colors) for (&out.colors, a.colors, b.colors) |*o, x, y| {
+        if (x != null and y != null) o.* = x.?.mix(y.?, t);
+    };
+    if (tr.radius) out.radius = @max(0, lerp(a.radius, b.radius, t));
+    if (tr.opacity) out.opacity = std.math.clamp(lerp(a.opacity, b.opacity, t), 0, 1);
+    if (tr.paints) {
+        out.background = lerpPaint(a.background, b.background, t);
+        if (a.border and b.border) {
+            for (&out.border_w, a.border_w, b.border_w) |*o, x, y| o.* = lerp(x, y, raw);
+            out.border_paint = lerpPaint(a.border_paint, b.border_paint, t);
+        }
+    }
+    if (tr.shadows) {
+        // By index; one missing the other's geometry, transparent.
+        out.shadow_len = @max(a.shadow_len, b.shadow_len);
+        for (0..out.shadow_len) |k| {
+            var x = a.shadows[k];
+            var y = b.shadows[k];
+            if (k >= a.shadow_len) x = .{ .x = y.x, .y = y.y, .blur = y.blur, .spread = y.spread, .color = y.color.fade(0), .inset = y.inset };
+            if (k >= b.shadow_len) y = .{ .x = x.x, .y = x.y, .blur = x.blur, .spread = x.spread, .color = x.color.fade(0), .inset = x.inset };
+            out.shadows[k] = if (x.inset != y.inset) y else .{ .x = lerp(x.x, y.x, raw), .y = lerp(x.y, y.y, raw), .blur = lerp(x.blur, y.blur, raw), .spread = lerp(x.spread, y.spread, raw), .color = x.color.mix(y.color, t), .inset = y.inset };
+        }
+    }
+    if (tr.transform and (a.moved or b.moved)) {
+        const x = a.transform;
+        const y = b.transform;
+        out.moved = true;
+        out.transform = .{
+            .scale = .{ lerp(x.scale[0], y.scale[0], raw), lerp(x.scale[1], y.scale[1], raw) },
+            .rotate = lerp(x.rotate, y.rotate, raw),
+            .skew = .{ lerp(x.skew[0], y.skew[0], raw), lerp(x.skew[1], y.skew[1], raw) },
+            .translate = .{ lerp(x.translate[0], y.translate[0], raw), lerp(x.translate[1], y.translate[1], raw) },
+            .origin = .{ lerp(x.origin[0], y.origin[0], raw), lerp(x.origin[1], y.origin[1], raw) },
+        };
+    }
+    return out;
+}
+
+/// A paint from its numbers, its stops in the frame's arena.
+fn paintOf(f: *Ui.Frame, p: PaintSnap) error{OutOfMemory}!?Style.Paint {
+    return switch (p.kind) {
+        .none => null,
+        .solid => .{ .solid = p.color },
+        .linear => .{ .linear = .{ .angle = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
+        .radial => .{ .radial = .{ .center = p.center, .radius = p.size, .stops = try f.arena.dupe(path.Stop, p.stops[0..p.len]) } },
+    };
+}
+
+/// `r` with what `now` draws where it differs from `to` (`r`'s own).
+fn applySnap(f: *Ui.Frame, r: Style.Resolved, now: Snap, to: Snap) error{OutOfMemory}!Style.Resolved {
+    var out = r;
+    const s = &out.style;
+    inline for (color_names, 0..) |name, k| if (!std.meta.eql(now.colors[k], to.colors[k])) {
+        @field(s.colors, name) = now.colors[k];
+    };
+    if (now.radius != to.radius) s.radius = now.radius;
+    if (!std.meta.eql(now.background, to.background)) s.background = try paintOf(f, now.background);
+    if (!std.meta.eql(now.border_w, to.border_w) or !std.meta.eql(now.border_paint, to.border_paint)) if (s.border) |*b| {
+        b.sides = now.border_w;
+        if (try paintOf(f, now.border_paint)) |p| b.paint = p;
+    };
+    if (now.shadow_len != to.shadow_len or !std.meta.eql(now.shadows, to.shadows))
+        s.shadows = try f.arena.dupe(Style.Shadow, now.shadows[0..now.shadow_len]);
+    if (now.moved != to.moved or !std.meta.eql(now.transform, to.transform)) s.transform = now.transform;
+    out.opacity = now.opacity;
+    return out;
+}
+
+/// `c` within bounds: a tween at most `max_transition_ms` along a curve
+/// of finite controls (else linear), its y held to -2..3; a spring that
+/// settles within it.
+fn curveOf(c: animate.Curve) animate.Curve {
+    switch (c) {
+        .tween => |tw| {
+            const e = tw.ease;
+            const ok = std.math.isFinite(e.x1) and std.math.isFinite(e.y1) and std.math.isFinite(e.x2) and std.math.isFinite(e.y2);
+            const ease_by: animate.Bezier = if (ok) .{ .x1 = e.x1, .y1 = std.math.clamp(e.y1, -2, 3), .x2 = e.x2, .y2 = std.math.clamp(e.y2, -2, 3) } else .linear;
+            return .eased(@min(tw.ms, max_transition_ms), ease_by);
+        },
+        .damped => |d| {
+            const slowest = animate.Curve.spring(max_transition_ms).damped.omega;
+            return .{ .damped = .{ .omega = if (d.omega > 0 and std.math.isFinite(d.omega)) @max(d.omega, slowest) else 0 } };
+        },
+    }
+}
+
+/// `r` eased by `tr` from what `id` drew as its look last changed
+/// (#955): one move (`Frame.animate` from 0 to 1 along `tr.curve`) for
+/// every property; a new look mid-way starts from the one drawn now.
+/// The first build, reduced motion and a settled move give `r`.
+fn ease(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition) error{OutOfMemory}!Style.Resolved {
+    return easeIn(f, id, r, tr) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StateTypeMismatch => unreachable, // keys of its own
+    };
+}
+
+fn easeIn(f: *Ui.Frame, id: Id, r: Style.Resolved, tr: Style.Transition) @import("../core/store.zig").Store.Error!Style.Resolved {
+    const to = snapOf(f, r);
+    const m = try f.state(Moving, .of(id, @src(), 0));
+    const key: Id = .of(id, @src(), 1);
+    const curve = curveOf(tr.curve);
+    if (!m.started) {
+        m.* = .{ .started = true, .from = to, .to = to };
+        return r;
+    }
+    var t = try f.animate(key, 1, curve);
+    if (!std.meta.eql(m.to, to)) {
+        m.from = lerpSnap(m.from, m.to, t, tr);
+        m.to = to;
+        (try f.state(animate.State, key)).* = .{ .started = true };
+        t = try f.animate(key, 1, curve);
+    }
+    if (!(try f.state(animate.State, key)).moving) return r;
+    return applySnap(f, r, lerpSnap(m.from, to, t, tr), to);
+}
+
 /// `style` less what moves or fades its box (its transforms and
 /// opacities): for what is drawn on a surface of its own or a layer
 /// whose style ends elsewhere (popups, dialogs).
@@ -302,6 +560,35 @@ pub fn still(style: Style) Style {
         v.opacity = null;
     };
     return s;
+}
+
+/// `s`'s backdrop (#956) for a box drawn in `f`: none in high contrast,
+/// where the theme's opaque fills are drawn.
+pub fn backdropOf(f: *const Ui.Frame, s: Style) ?Style.Backdrop {
+    return if (f.high_contrast) null else s.backdrop;
+}
+
+/// The steps a backdrop draws (#956), in the frame's arena: its blur
+/// (logical px, at most `styles.max_backdrop_blur`; NaN none) times the
+/// scale, its saturation and brightness when finite and not 1. None:
+/// nothing to frost.
+fn frostSteps(f: *Ui.Frame, b: Style.Backdrop) error{OutOfMemory}![]const DrawList.FilterStep {
+    var buf: [3]DrawList.FilterStep = undefined;
+    var n: usize = 0;
+    const blur = @min(length(b.blur), @import("../core/styles.zig").max_backdrop_blur) * f.scale;
+    if (blur > 0) {
+        buf[n] = .{ .op = .{ .blur = .{ .x = blur, .y = blur } } };
+        n += 1;
+    }
+    if (std.math.isFinite(b.saturate) and b.saturate != 1) {
+        buf[n] = .{ .op = .{ .saturate = b.saturate } };
+        n += 1;
+    }
+    if (std.math.isFinite(b.brightness) and b.brightness != 1) {
+        buf[n] = .{ .op = .{ .brightness = b.brightness } };
+        n += 1;
+    }
+    return f.arena.dupe(DrawList.FilterStep, buf[0..n]);
 }
 
 /// Lengths a style gives are cut to this many logical px.
@@ -338,7 +625,13 @@ pub fn paintBox(f: *Ui.Frame, rect: Rect, radii: Radii, look: Look, fill: ?Color
         .solid => p,
         inline else => |g| if (g.stops.len > 0) p else null,
     } else null;
-    if (background != null) if (look.under) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
+    // A backdrop: the box a group over what's beneath, frosted, its
+    // paint over that in place of `under`.
+    const frost = if (look.backdrop) |b| try frostSteps(f, b) else &.{};
+    if (frost.len > 0) {
+        const buf = try f.arena.create([18]path.Segment);
+        try f.draw(.{ .push_group = .{ .bounds = rect, .clip = .{ .segments = path.roundedRect(buf, rect, radii), .paint = .{ .solid = .hex(0xffffff) } }, .backdrop = frost } });
+    } else if (background != null) if (look.under) |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } });
     if (background) |p| switch (p) {
         .solid => |c| try f.draw(.{ .rect = .{ .bounds = rect, .color = c, .radius = radii } }),
         else => {
@@ -355,6 +648,7 @@ pub fn paintBox(f: *Ui.Frame, rect: Rect, radii: Radii, look: Look, fill: ?Color
         try f.draw(.{ .shadow = .{ .bounds = rect, .color = sh.color, .blur = length(sh.blur) * s, .spread = length(sh.spread) * s, .radius = radii, .inset = .{ .x = @round(offsetOf(sh.x) * s), .y = @round(offsetOf(sh.y) * s) } } });
     }
     if (look.border) |b| try paintBorder(f, rect, radii, b);
+    if (frost.len > 0) try f.draw(.pop_group);
 }
 
 /// How far past its box `shadows` reach, in pixels (their offset,
@@ -2095,4 +2389,424 @@ test "#953: out of memory anywhere in frames of states, transforms and a card co
             }
         }
     }.run, .{});
+}
+
+const t955 = struct {
+    const T = t953;
+    const a: Color = .hex(0x000000);
+    const b: Color = .hex(0x1e1e2e);
+    const c: Color = .hex(0x400010);
+    const lin: Style.Transition = .{ .curve = .linear(200) };
+
+    fn solid(col: Color) Style {
+        return .{ .background = .{ .solid = col }, .transition = lin };
+    }
+
+    /// A frame at `ms` with the button styled `s`; what fills it.
+    const Drawn = struct { fill: ?Color, redraw: bool };
+    fn at(t: *T.t_ui.TestUi, ms: i64, s: Style) !Drawn {
+        t.ui.clock_ms = ms;
+        var f = try t.frame(200, 100, 1);
+        _ = try T.ok(&f, s);
+        const out: Drawn = .{ .fill = T.fillOf(&f, T.at), .redraw = f.redraw };
+        try f.end();
+        return out;
+    }
+
+    /// The first group with a backdrop in `f`.
+    fn frosted(f: *const Ui.Frame) ?DrawGroup {
+        for (f.list.commands.items) |cmd| if (cmd == .push_group and cmd.push_group.backdrop.len > 0) return cmd.push_group;
+        for (f.layers.items) |l| for (l.list.commands.items) |cmd| if (cmd == .push_group and cmd.push_group.backdrop.len > 0) return cmd.push_group;
+        return null;
+    }
+};
+
+test "#955: a hover eases by the style's transition: half way at 100 ms of linear(200), there at 200, then no frame asked" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .background = .{ .solid = T.a }, .states = .{ .hover = .{ .background = .{ .solid = T.b } } }, .transition = T.lin };
+    try tst.expectEqual(T.a, (try T.at(&t, 0, s)).fill.?);
+    T.T.move(&t.ui, 30, 30);
+    const start = try T.at(&t, 1000, s);
+    try tst.expectEqual(T.a, start.fill.?);
+    try tst.expect(start.redraw);
+    try tst.expectEqual(T.a.mix(T.b, 0.5), (try T.at(&t, 1100, s)).fill.?);
+    const end = try T.at(&t, 1200, s);
+    try tst.expectEqual(T.b, end.fill.?);
+    try tst.expect(!end.redraw);
+    try tst.expect(!(try T.at(&t, 1300, s)).redraw);
+}
+
+test "#955: under reduced motion the look is there at once and no frame is asked" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    _ = try T.at(&t, 0, T.solid(T.a));
+    const now = try T.at(&t, 0, T.solid(T.b));
+    try tst.expectEqual(T.b, now.fill.?);
+    try tst.expect(!now.redraw);
+}
+
+test "#955: a new target mid-way starts from the value drawn now" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try T.at(&t, 0, T.solid(T.a));
+    try tst.expectEqual(T.a, (try T.at(&t, 0, T.solid(T.b))).fill.?);
+    const half = T.a.mix(T.b, 0.5);
+    try tst.expectEqual(half, (try T.at(&t, 100, T.solid(T.b))).fill.?);
+    // Turned toward c at 100: from half, not from a or b.
+    try tst.expectEqual(half, (try T.at(&t, 100, T.solid(T.c))).fill.?);
+    try tst.expectEqual(half.mix(T.c, 0.5), (try T.at(&t, 200, T.solid(T.c))).fill.?);
+    try tst.expectEqual(T.c, (try T.at(&t, 300, T.solid(T.c))).fill.?);
+}
+
+test "#955: without a transition the look switches at once; a widget not built forgets, its next build snaps" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try T.at(&t, 0, .{ .background = .{ .solid = T.a } });
+    try tst.expectEqual(T.b, (try T.at(&t, 0, .{ .background = .{ .solid = T.b } })).fill.?);
+    _ = try T.at(&t, 0, T.solid(T.a));
+    // A frame without it: its state goes.
+    var f = try t.frame(200, 100, 1);
+    try f.end();
+    try tst.expectEqual(T.b, (try T.at(&t, 0, T.solid(T.b))).fill.?);
+}
+
+test "#955: a card's lift eases its transform and its shadow together; nothing turned changes what it takes" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const low = [_]Style.Shadow{.{ .y = 2, .blur = 4, .color = .hexa(0x00000040) }};
+    // A second shadow the rest lacks: it fades in where it will be.
+    const high = [_]Style.Shadow{ .{ .y = 8, .blur = 16, .color = .hexa(0x00000080) }, .{ .x = 3, .y = 30, .color = .hexa(0x10203080) } };
+    const rest: Style = .{ .background = .{ .solid = T.a }, .shadows = &low, .transition = T.lin };
+    var lifted = rest;
+    lifted.shadows = &high;
+    lifted.transform = .{ .translate = .{ 0, -4 } };
+    for ([_]struct { i64, Style }{ .{ 0, rest }, .{ 0, lifted }, .{ 100, lifted } }, 0..) |step, k| {
+        t.ui.clock_ms = step[0];
+        var f = try t.frame(200, 100, 1);
+        const clicked = try T.T.ok(&f, step[1]);
+        _ = clicked;
+        if (k == 2) {
+            var shadow: ?@FieldType(@import("../render/DrawList.zig").Command, "shadow") = null;
+            var extra: ?@FieldType(@import("../render/DrawList.zig").Command, "shadow") = null;
+            var moved: ?path.Transform = null;
+            for (f.list.commands.items) |cmd| {
+                if (cmd == .shadow) {
+                    if (extra == null) extra = cmd.shadow else shadow = cmd.shadow;
+                }
+                if (cmd == .push_group) if (cmd.push_group.transform) |m| {
+                    moved = m;
+                };
+            }
+            try tst.expectEqual(T.T.at.y + 5, shadow.?.bounds.y);
+            try tst.expectApproxEqAbs(10, shadow.?.blur, 1e-4);
+            try tst.expectApproxEqAbs(-2, moved.?.f, 1e-4);
+            try tst.expectEqual(T.T.at.y + 30, extra.?.bounds.y);
+            try tst.expectEqual(Color.hexa(0x10203040), extra.?.color);
+        }
+        try f.end();
+    }
+    // Mid-way a click still lands where the button is laid out.
+    T.T.press(&t.ui, 30, 22, true);
+    T.T.press(&t.ui, 30, 22, false);
+    t.ui.clock_ms = 150;
+    var f = try t.frame(200, 100, 1);
+    try tst.expect(try T.T.ok(&f, lifted));
+    try f.end();
+}
+
+test "#955: gradients ease stop by stop; a different count cuts" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const two_a = [_]path.Stop{ .{ .offset = 0, .color = T.a }, .{ .offset = 1, .color = T.a } };
+    const two_b = [_]path.Stop{ .{ .offset = 0, .color = T.b }, .{ .offset = 1, .color = T.c } };
+    const three = [_]path.Stop{ .{ .offset = 0, .color = T.c }, .{ .offset = 0.5, .color = T.c }, .{ .offset = 1, .color = T.c } };
+    const grad = struct {
+        fn of(stops: []const path.Stop) Style {
+            return .{ .background = .{ .linear = .{ .stops = stops } }, .transition = t955.lin };
+        }
+        fn stopsAt(tu: *t953.t_ui.TestUi, ms: i64, s: Style, out: []path.Stop) !usize {
+            tu.ui.clock_ms = ms;
+            var f = try tu.frame(200, 100, 1);
+            _ = try t953.ok(&f, s);
+            var n: usize = 0;
+            for (f.list.commands.items) |cmd| if (cmd == .path and cmd.path.paint == .linear) {
+                const g = cmd.path.paint.linear.gradient.stops;
+                @memcpy(out[0..g.len], g);
+                n = g.len;
+            };
+            try f.end();
+            return n;
+        }
+    };
+    var got: [8]path.Stop = undefined;
+    _ = try grad.stopsAt(&t, 0, grad.of(&two_a), &got);
+    _ = try grad.stopsAt(&t, 0, grad.of(&two_b), &got);
+    try tst.expectEqual(2, try grad.stopsAt(&t, 100, grad.of(&two_b), &got));
+    try tst.expectEqual(T.a.mix(T.b, 0.5), got[0].color);
+    try tst.expectEqual(T.a.mix(T.c, 0.5), got[1].color);
+    try tst.expectEqual(3, try grad.stopsAt(&t, 150, grad.of(&three), &got));
+    try tst.expectEqual(T.c, got[0].color);
+}
+
+test "#955: transitions are bounded: a duration past 10 s is 10 s, a curve of NaNs linear" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const long: Style.Transition = .{ .curve = .linear(std.math.maxInt(u32)) };
+    _ = try T.at(&t, 0, .{ .background = .{ .solid = T.a }, .transition = long });
+    _ = try T.at(&t, 0, .{ .background = .{ .solid = T.b }, .transition = long });
+    try tst.expectEqual(T.b, (try T.at(&t, max_transition_ms, .{ .background = .{ .solid = T.b }, .transition = long })).fill.?);
+    // A curve of NaNs is linear.
+    const nan = std.math.nan(f32);
+    const odd: Style.Transition = .{ .curve = .eased(200, .{ .x1 = nan, .y1 = nan, .x2 = nan, .y2 = nan }) };
+    const s0: Style = .{ .background = .{ .solid = T.a }, .transition = odd };
+    var s1 = s0;
+    s1.background = .{ .solid = T.b };
+    _ = try T.at(&t, 20_000, s0);
+    _ = try T.at(&t, 21_000, s0);
+    _ = try T.at(&t, 21_000, s1);
+    try tst.expectEqual(T.a.mix(T.b, 0.5), (try T.at(&t, 21_100, s1)).fill.?);
+}
+
+test "#955: each window eases its own: the same widget in another window snaps on its first build and leaves the first's move alone" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const other: Ui.WindowId = @fromBackingInt(@intCast(1));
+    _ = try T.at(&t, 0, T.solid(T.a));
+    _ = try T.at(&t, 0, T.solid(T.b));
+    // The other window's own store in place, as `run` swaps it in.
+    var store: @import("../core/store.zig").Store = .init(tst.allocator);
+    defer store.deinit();
+    std.mem.swap(@TypeOf(store), &t.ui.store, &store);
+    t.ui.building = other;
+    const drawn = T.at(&t, 50, T.solid(T.c));
+    t.ui.building = .main;
+    std.mem.swap(@TypeOf(store), &t.ui.store, &store);
+    try tst.expectEqual(T.c, (try drawn).fill.?);
+    try tst.expectEqual(T.a.mix(T.b, 0.5), (try T.at(&t, 100, T.solid(T.b))).fill.?);
+}
+
+test "#955: out of memory in frames easing a look comes back as an error, leaking nothing" {
+    try std.testing.checkAllAllocationFailures(t953.t_ui.no_growth, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var ui = Ui.init(gpa);
+            defer ui.deinit();
+            const two = [_]path.Stop{ .{ .offset = 0, .color = t955.a }, .{ .offset = 1, .color = t955.b } };
+            const sh = [_]Style.Shadow{.{ .y = 4, .blur = 8, .color = t955.a }};
+            const from: Style = .{ .background = .{ .linear = .{ .stops = &two } }, .transition = t955.lin };
+            const to: Style = .{ .background = .{ .linear = .{ .angle = 90, .stops = &two } }, .shadows = &sh, .transform = .{ .scale = .{ 1.1, 1.1 } }, .border = .{ .width = 3, .paint = .{ .solid = .hex(0xffffff) } }, .transition = t955.lin };
+            for ([_]Style{ from, to, to }, 0..) |s, k| {
+                ui.clock_ms = @intCast(k * 50);
+                var f = try ui.begin(200, 100, 1);
+                _ = try t953.ok(&f, s);
+                try f.end();
+            }
+        }
+    }.run, .{});
+}
+
+test "#955: a panel's, a toolbar's and a dialog's backdrop is a group beneath their paint; high contrast and a popup on a surface of its own drop it" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const pane = @import("pane.zig");
+    const glass: Style = .{ .background = .{ .solid = .hexa(0x1e1e2ecc) }, .backdrop = .{ .blur = 8, .saturate = 1.5 } };
+    var f = try t.frame(200, 100, 2);
+    const p = try pane.beginPanel(&f, .{ .x = 0, .y = 0, .w = 100, .h = 80 }, .{ .style = glass });
+    p.end();
+    const g = T.frosted(&f).?;
+    try tst.expect(g.clip != null);
+    try tst.expectEqual(2, g.backdrop.len);
+    try tst.expectEqual(16, g.backdrop[0].op.blur.x); // logical px times the scale
+    try tst.expectEqual(1.5, g.backdrop[1].op.saturate);
+    // The surface isn't drawn under its paint: the frost shows through.
+    try tst.expectEqual(null, for (f.list.commands.items) |cmd| {
+        if (cmd == .rect and std.meta.eql(cmd.rect.color, f.theme.colors.surface)) break cmd;
+    } else null);
+    try f.end();
+    // A blur past the cap is the cap; NaN none.
+    f = try t.frame(200, 100, 1);
+    var huge = glass;
+    huge.backdrop = .{ .blur = 1e9, .saturate = std.math.nan(f32) };
+    const p2 = try pane.beginPanel(&f, .{ .x = 0, .y = 0, .w = 100, .h = 80 }, .{ .style = huge });
+    p2.end();
+    try tst.expectEqual(1, T.frosted(&f).?.backdrop.len);
+    try tst.expectEqual(32, T.frosted(&f).?.backdrop[0].op.blur.x);
+    try f.end();
+    // A toolbar, a dialog.
+    f = try t.frame(300, 200, 1);
+    try @import("toolbar.zig").toolbar(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, &.{}, .{ .style = glass });
+    try tst.expect(T.frosted(&f) != null);
+    try f.end();
+    // A backdrop with no paint to read text on: the surface over it.
+    f = try t.frame(300, 200, 1);
+    try @import("toolbar.zig").toolbar(&f, @src(), .{ .x = 0, .y = 0, .w = 200, .h = 30 }, &.{}, .{ .style = .{ .backdrop = .{ .blur = 4 } } });
+    try tst.expectEqual(f.theme.colors.surface, T.T.fillOf(&f, .{ .x = 0, .y = 0, .w = 200, .h = 30 }).?);
+    try f.end();
+    var open = true;
+    f = try t.frame(300, 200, 1);
+    if (try @import("dialog.zig").beginDialog(&f, @src(), &open, 200, 100, .{ .style = glass })) |d| try d.end();
+    try tst.expect(T.frosted(&f) != null);
+    try f.end();
+    // A popup in the window frosts; on a surface of its own (nothing
+    // beneath) its paint goes over the surface instead.
+    const popup = @import("popup.zig");
+    for ([_]bool{ false, true }) |native| {
+        t.ui.reduced_motion = true;
+        f = try t.frame(300, 200, 1);
+        f.popup_native = native;
+        var shown = true;
+        if (try popup.beginPopup(&f, @src(), &shown, .{ .x = 10, .y = 10, .w = 40, .h = 20 }, 100, 60, .{ .style = glass })) |v| try v.end();
+        try tst.expectEqual(!native, T.frosted(&f) != null);
+        try f.end();
+    }
+    t.ui.high_contrast = true;
+    f = try t.frame(200, 100, 1);
+    const p3 = try pane.beginPanel(&f, .{ .x = 0, .y = 0, .w = 100, .h = 80 }, .{ .style = glass });
+    p3.end();
+    try tst.expectEqual(null, T.frosted(&f));
+    try f.end();
+}
+
+/// The backdrop's scene (#956 in widgets): stripes, a glass panel with
+/// a button, a glass toolbar, a glass popup in the window.
+fn glassScene(f: *Ui.Frame, open: *bool) !void {
+    const dark = f.theme.scheme == .dark;
+    const stripes = [_]u24{ 0xe64553, 0xfe640b, 0xdf8e1d, 0x40a02b, 0x179299, 0x1e66f5, 0x8839ef, 0xea76cb };
+    for (stripes, 0..) |c, k| try f.draw(.{ .rect = .{ .bounds = .{ .x = @as(f32, @floatFromInt(k)) * 40, .y = 0, .w = 40, .h = 200 }, .color = .hex(c) } });
+    const tint: Color = if (dark) .hexa(0x1e1e2ed8) else .hexa(0xffffffe0);
+    const glass: Style = .{ .background = .{ .solid = tint }, .backdrop = .{ .blur = 6, .saturate = 1.4 } };
+    const p = try @import("pane.zig").beginPanel(f, .{ .x = 16, .y = 16, .w = 140, .h = 100 }, .{ .title = "Glass", .style = glass });
+    _ = try t953.button_mod.button(f, @src(), .{ .x = p.rect.x, .y = p.rect.y, .w = 80, .h = 30 }, "Go", .{});
+    p.end();
+    const acts = [_]@import("../core/action.zig").Action{ .{ .name = "cut", .label = "Cut" }, .{ .name = "copy", .label = "Copy" } };
+    try @import("toolbar.zig").toolbar(f, @src(), .{ .x = 170, .y = 16, .w = 134, .h = 32 }, &.{ .{ .action = &acts[0] }, .{ .action = &acts[1] } }, .{ .label = "Edit", .style = glass });
+    if (try @import("popup.zig").beginPopup(f, @src(), open, .{ .x = 170, .y = 60, .w = 134, .h = 4 }, 134, 60, .{ .style = glass, .label = "Note", .role = .dialog })) |v| {
+        try @import("label.zig").label(f, v.rect, "Frosted", .{});
+        try v.end();
+    }
+}
+
+test "golden: #955 #956 glass: a panel, a toolbar and a popup frosting what's beneath, dark, light and high contrast (opaque); audited" {
+    var t: t953.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    const names = .{ "backdrop_widgets_dark", "backdrop_widgets_light", "backdrop_widgets_high_contrast_dark", "backdrop_widgets_high_contrast_light" };
+    inline for (names, 0..) |name, k| {
+        t.ui.theme = if (k % 2 == 0) Theme.dark else Theme.light;
+        t.ui.high_contrast = k >= 2;
+        var open = true;
+        var f = try t.frame(320, 200, 1);
+        try glassScene(&f, &open);
+        const b = try t.render(&f);
+        defer tst.allocator.free(b.pixels);
+        try @import("../render/golden.zig").expectMatches(b, name);
+        const audit = @import("../core/audit.zig");
+        var found = try audit.audit(tst.allocator, audit.Input.fromFrame(&f, b));
+        defer found.deinit();
+        try found.expectAccessible(.{});
+    }
+}
+
+test "#955: a disabled look eases its opacity; Space on one button and a click on an easing one in one frame both land" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const s: Style = .{ .background = .{ .solid = T.a }, .states = .{ .disabled = .{ .opacity = 0.5 } }, .transition = T.lin };
+    const two = struct {
+        fn build(f: *Ui.Frame, st: Style, off: bool) ![2]bool {
+            return .{
+                try t953.button_mod.button(f, @src(), t953.at, "One", .{ .style = st, .disabled = off }),
+                try t953.button_mod.button(f, @src(), .{ .x = 120, .y = 20, .w = 60, .h = 30 }, "Two", .{ .style = st }),
+            };
+        }
+    };
+    var f = try t.frame(200, 100, 1);
+    _ = try two.build(&f, s, false);
+    try f.end();
+    f = try t.frame(200, 100, 1);
+    _ = try two.build(&f, s, true);
+    try f.end();
+    t.ui.clock_ms = 100;
+    f = try t.frame(200, 100, 1);
+    _ = try two.build(&f, s, true);
+    var opacity: ?u8 = null;
+    for (f.list.commands.items) |cmd| if (cmd == .push_group) {
+        opacity = cmd.push_group.opacity;
+    };
+    try tst.expectEqual(191, opacity.?);
+    try f.end();
+    // Enabled again, easing back, Two focused by Tab: Space on it, then
+    // a click on One, in one frame.
+    t953.t_ui.key(&t.ui, .tab);
+    f = try t.frame(200, 100, 1);
+    _ = try two.build(&f, s, false);
+    try f.end();
+    t953.t_ui.key(&t.ui, .space);
+    t953.t_ui.click(&t.ui, 30, 30);
+    t.ui.clock_ms = 150;
+    f = try t.frame(200, 100, 1);
+    const got = try two.build(&f, s, false);
+    try f.end();
+    try tst.expect(got[0] and got[1]);
+}
+
+test "#955: a style's token colors and radius ease too; each property left out of the transition switches at once" {
+    const T = t955;
+    var t: T.T.t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const ink_a: Color = .hex(0xc0c0c0);
+    const ink_b: Color = .hex(0xffffff);
+    const s0: Style = .{ .background = .{ .solid = T.a }, .colors = .{ .text = ink_a }, .radius = 0, .transition = T.lin };
+    var s1 = s0;
+    s1.colors.text = ink_b;
+    s1.radius = 8;
+    var no_radius = s1;
+    no_radius.transition = .{ .curve = .linear(200), .radius = false };
+    for ([_]struct { Style, Style, f32 }{ .{ s0, s1, 4 }, .{ s0, no_radius, 8 } }, 0..) |run, k| {
+        // At rest at the first look, then the second.
+        var f: Ui.Frame = undefined;
+        for (0..2) |n| {
+            t.ui.clock_ms = @intCast(k * 1000 + n * 500);
+            f = try t.frame(200, 100, 1);
+            _ = try T.T.ok(&f, run[0]);
+            try f.end();
+        }
+        f = try t.frame(200, 100, 1);
+        _ = try T.T.ok(&f, run[1]);
+        try f.end();
+        t.ui.clock_ms += 100;
+        f = try t.frame(200, 100, 1);
+        _ = try T.T.ok(&f, run[1]);
+        var ink: ?Color = null;
+        var radius: ?f32 = null;
+        for (f.list.commands.items) |cmd| {
+            if (cmd == .glyph) ink = cmd.glyph.color;
+            if (cmd == .rect and std.meta.eql(cmd.rect.bounds, T.T.at)) radius = cmd.rect.radius.top_left;
+        }
+        try tst.expectEqual(ink_a.mix(ink_b, 0.5), ink.?);
+        try tst.expectEqual(run[2], radius.?);
+        try f.end();
+    }
 }

@@ -18,8 +18,9 @@ const label = @import("label.zig");
 pub const Options = struct {
     /// Overrides for the theme's tokens, for it and what it holds; its
     /// look (#952) its panel's: `background` (over the surface: it stays
-    /// opaque), `border`, `shadows` in place of its own. The backdrop
-    /// stays.
+    /// opaque), `border`, `shadows` in place of its own; `backdrop`
+    /// (#956) the window frosted under a translucent `background` in
+    /// place of the surface. The dimmed window around it stays.
     style: Ui.Style = .{},
     /// Tells apart dialogs built by the same call (in a loop).
     key: u64 = 0,
@@ -81,6 +82,7 @@ pub fn beginDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open:
     const radius = f.theme.radii.lg * s;
     var box = sty.look;
     box.under = f.theme.colors.surface;
+    box.backdrop = common.backdropOf(f, opts.style);
     if (box.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = .{ .x = panel.x, .y = panel.y + 4 * s, .w = panel.w, .h = panel.h }, .color = .hexa(0x00000080), .blur = 24 * s, .radius = .all(radius) } });
     try common.paintBox(f, panel, .all(radius), box, f.theme.colors.surface);
     if (box.border == null) try f.draw(.{ .border = .{ .bounds = panel, .color = f.theme.colors.border, .width = @max(1, @round(s)), .radius = .all(radius) } });

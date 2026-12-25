@@ -52,7 +52,10 @@ pub const placeAligned = platform_frame.placeAligned;
 pub const Options = struct {
     /// Overrides for the theme's tokens, for it and what it holds; its
     /// look (#952) its box's: `background` (over the surface: a popup
-    /// stays opaque), `border`, `shadows` in place of its own.
+    /// stays opaque), `border`, `shadows` in place of its own;
+    /// `backdrop` (#956) what's beneath frosted under a translucent
+    /// `background` in place of the surface, in the window only (on a
+    /// surface of its own, the surface).
     style: Ui.Style = .{},
     /// Tells apart popups built by the same call (in a loop).
     key: u64 = 0,
@@ -152,7 +155,7 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     const reach = if (look.shadows.len == 0) 1.5 * blur else common.shadowReach(f, look.shadows);
     // A menu takes the pointer and keys while open (a grab); its shadow
     // is drawn on its surface around it.
-    _ = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(reach + 1) });
+    const native = try f.pushPopup(.popup, .{ .key = key, .anchor = anchor, .width = w, .height = h, .side = side, .gap = gap, .end = end, .grab = true, .kind = opts.kind, .margin = @ceil(reach + 1) });
     // Its style, until `end` (the layer's: popped before it).
     const sty = try common.beginStyled(f, id, rect, common.still(opts.style), .{}, .{ .beneath = .surface });
     errdefer sty.end();
@@ -166,6 +169,9 @@ pub fn beginPopup(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: 
     if (look.shadows.len == 0) try f.draw(.{ .shadow = .{ .bounds = rect, .color = .hexa(0x00000040), .blur = blur, .radius = .all(radius) } });
     var box = look;
     box.under = c.surface;
+    // On a surface of its own nothing is beneath to frost: its paint
+    // over the surface, opaque.
+    if (!native) box.backdrop = common.backdropOf(f, opts.style);
     try common.paintBox(f, rect, .all(radius), box, c.surface);
     const edge = if (f.theme.level == .aaa) c.border else c.control_hover;
     if (look.border == null) try f.draw(.{ .border = .{ .bounds = rect, .color = edge, .width = @max(1, @round(f.scale)), .radius = .all(radius) } });
