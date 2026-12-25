@@ -51,10 +51,11 @@ test "tools/list describes every debug method with an input schema" {
     var fake: Fake = .{};
     const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
     const tools = r.object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqual(11, tools.len);
+    try testing.expectEqual(12, tools.len);
     try testing.expectEqualStrings("audit", tools[8].object.get("name").?.string);
     try testing.expectEqualStrings("windows", tools[9].object.get("name").?.string);
     try testing.expectEqualStrings("logs", tools[10].object.get("name").?.string);
+    try testing.expectEqualStrings("events", tools[11].object.get("name").?.string);
     for (tools) |t| {
         try testing.expect(t.object.get("description").?.string.len > 0);
         try testing.expectEqualStrings("object", t.object.get("inputSchema").?.object.get("type").?.string);
@@ -74,6 +75,23 @@ test "#942: logs is forwarded with its filters; its schema offers no follow" {
     const out = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"logs\",\"arguments\":{\"level\":\"warning\",\"scopes\":[\"x11\"],\"last\":5}}}")).?;
     try testing.expectEqualStrings("logs", fake.method);
     try testing.expectEqualStrings("{\"level\":\"warning\",\"scopes\":[\"x11\"],\"last\":5}", fake.params);
+    try testing.expect(!out.object.get("result").?.object.get("isError").?.bool);
+}
+
+test "#943: events is forwarded with its kinds, window and last; its schema offers no follow, nor text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{};
+    const r = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")).?;
+    const events = r.object.get("result").?.object.get("tools").?.array.items[11].object;
+    const props = events.get("inputSchema").?.object.get("properties").?.object;
+    try testing.expect(props.get("kinds") != null and props.get("window") != null and props.get("last") != null);
+    try testing.expect(props.get("follow") == null);
+    for (props.get("kinds").?.object.get("items").?.object.get("enum").?.array.items) |k| try testing.expect(!std.mem.eql(u8, k.string, "text"));
+    const out = (try handle(arena, &fake, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"events\",\"arguments\":{\"kinds\":[\"key\"],\"window\":1,\"last\":5}}}")).?;
+    try testing.expectEqualStrings("events", fake.method);
+    try testing.expectEqualStrings("{\"kinds\":[\"key\"],\"window\":1,\"last\":5}", fake.params);
     try testing.expect(!out.object.get("result").?.object.get("isError").?.bool);
 }
 

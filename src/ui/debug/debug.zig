@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 //! `zui.debug`: tools for looking into a running app (the debug tools
-//! epic, #942): the debug server (`Server`, also `zui.DebugServer`) and
-//! the log ring it streams (`log`).
+//! epic, #942): the debug server (`Server`, also `zui.DebugServer`), the
+//! log ring it streams (`log`) and the events it streams (`events`, #943).
 //!
 //! An app's log lines reach debug clients through zui's log function:
 //!
@@ -12,6 +12,9 @@
 
 /// The log ring (`log.ring`), its limits and records.
 pub const log = @import("log.zig");
+/// What the app hears and does, as the debug server's `events` streams
+/// it (#943): kinds and notes.
+pub const events = @import("events.zig");
 /// The debug server: JSON-RPC over a Unix socket (`Ui.debug`).
 pub const Server = @import("Server.zig");
 /// A `std.Options.logFn`: each line kept for debug clients, then

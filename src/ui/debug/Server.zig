@@ -38,6 +38,21 @@
 //!   connection ends or another `logs` replaces it; lines the ring let go
 //!   before a slow client read them are a `dropped` notification
 //!   (`{stream: "logs", count}`). `time` is ms since 1970.
+//! - `events {kinds?, window?, last?, follow?}` → what the app heard and
+//!   did lately (#943, `events.zig`): `[{seq, time, kind, window, ...}]`,
+//!   oldest first, of `kinds` (pointer, scroll, key, text, touch, pen,
+//!   gesture, resize, close, drag, paste, frame, focus, window, action,
+//!   message, portal; all but `text` when left out) in `window` (all when
+//!   left out), the `last` of them; with `follow: true` later ones come as
+//!   `event` notifications, as `logs` streams lines (`dropped` with
+//!   `{stream: "events", count}`). Input as frames take it (an event's
+//!   `type` and fields: no clipboard or drop data, a drag its types),
+//!   frames shown (build, render and present ns, damage), focus moving
+//!   (role, label), windows opening and closing, actions fired, the
+//!   builder's messages (their tag), portal answers (what and outcome
+//!   only). Text typed and preedits are kept only while a client follows
+//!   `text`, never in a reply's backlog; nothing routed to a password
+//!   field is kept, its keys included.
 //!
 //! `screenshot`, `tree`, `click`, `type`, `key`, `scroll` and `audit`
 //! take `window`, an id `windows` gives: the main one, 0, when left out.
@@ -81,6 +96,10 @@ const png = @import("../render/png.zig");
 const semantics = @import("../core/semantics.zig");
 const audit = @import("../core/audit.zig");
 const Log = @import("log.zig");
+const Events = @import("events.zig");
+
+/// What `note` takes (#943).
+pub const Note = Events.Note;
 
 const log = std.log.scoped(.core);
 
@@ -107,9 +126,18 @@ log_ring: *Log.Ring = &Log.ring,
 wake: linux.fd_t = -1,
 /// `wake` is the ring's (`Ring.attach`).
 attached: bool = false,
-/// The last turn's lines ran out of memory: not `pending`, so the loop
-/// doesn't spin on it; the next line or request tries again.
+/// The last turn's lines or events ran out of memory: not `pending`, so
+/// the loop doesn't spin on it; the next line or request tries again.
 log_failed: bool = false,
+/// What the app heard and did (#943, `note`): `listen` makes it; a test
+/// may set its own before any client follows.
+event_ring: Log.Ring = .{ .buf = &.{} },
+/// The buffer `listen` made for it (`deinit` frees it).
+event_buf: []u8 = &.{},
+/// Notes held while a frame is built (`hold`), and how many bytes.
+held: bool = false,
+staged: [8 << 10]u8 = undefined,
+staged_len: usize = 0,
 
 /// `max_queued` unless changed: a few screenshots of a big window.
 pub const default_max_queued = 256 << 20;
@@ -126,6 +154,8 @@ pub const stream_window = 64 << 10;
 pub const max_scopes = 16;
 /// Most lines a `logs` reply's `last` asks for.
 pub const max_last = 10_000;
+/// The events ring's size (#943): a few thousand events.
+pub const event_ring_bytes = 256 << 10;
 const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
 /// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
@@ -142,8 +172,8 @@ const Client = struct {
     /// Replies not yet written, from `sent` on.
     out: std.ArrayList(u8) = .empty,
     sent: usize = 0,
-    /// Its `logs` subscription, while it follows.
-    logs: ?Follow = null,
+    /// Its `logs` and `events` subscriptions, while it follows.
+    follows: [2]?Follow = .{ null, null },
 
     fn unsent(c: *const Client) usize {
         return c.out.items.len - c.sent;
@@ -165,11 +195,46 @@ pub const Filter = struct {
         for (0..f.count) |i| if (std.mem.eql(u8, f.scopes[i][0..f.lens[i]], r.scope)) return true;
         return false;
     }
+
+    fn line(_: *const Filter, r: Log.Record) LogLine {
+        return .{ .r = r };
+    }
 };
 
+/// Which events a client wants (`events`, #943).
+pub const EventFilter = struct {
+    kinds: std.EnumSet(Events.Kind) = default_kinds,
+    /// Only this window's; null: every window's.
+    window: ?u32 = null,
+
+    /// All but `text`: typed text only when asked.
+    pub const default_kinds = blk: {
+        var all: std.EnumSet(Events.Kind) = .full;
+        all.remove(.text);
+        break :blk all;
+    };
+
+    fn matches(f: *const EventFilter, r: Log.Record) bool {
+        const k = std.meta.stringToEnum(Events.Kind, r.scope) orelse return false;
+        if (!f.kinds.contains(k)) return false;
+        if (f.window) |w| if (Events.windowOfText(r.text) != w) return false;
+        return true;
+    }
+
+    fn line(_: *const EventFilter, r: Log.Record) EventLine {
+        return .{ .r = r };
+    }
+};
+
+/// The two streams a client follows.
+pub const Stream = enum { logs, events };
+
+/// What a follower of a stream wants.
+const Wants = union(Stream) { logs: Filter, events: EventFilter };
+
 const Follow = struct {
-    filter: Filter,
-    /// Where its next line is.
+    wants: Wants,
+    /// Where its next record is.
     cursor: Log.Cursor,
 };
 
@@ -235,7 +300,11 @@ pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
         };
     }
     if (wake < 0) log.info("debug server: no eventfd; log lines from other threads wait for the loop", .{});
-    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake };
+    errdefer if (wake >= 0) {
+        _ = linux.close(wake);
+    };
+    const event_buf = try gpa.alloc(u8, event_ring_bytes);
+    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf };
 }
 
 /// Removes the socket at `path` if no one listens on it.
@@ -263,6 +332,7 @@ pub fn deinit(s: *Server) void {
     s.waiting.deinit(s.gpa);
     if (s.attached) s.log_ring.detach(s.wake);
     if (s.wake >= 0) _ = linux.close(s.wake);
+    s.gpa.free(s.event_buf);
     _ = linux.close(s.epoll);
     _ = linux.close(s.listener);
     _ = linux.unlink(s.path);
@@ -338,34 +408,48 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
     // flushes): one held at its window is woken by EPOLLOUT, not by
     // each line. Lines from here on are streamed now or wake the loop.
     if (s.wake >= 0) s.log_ring.heard(s.wake, s.followerHasRoom());
-    s.streamLogs();
+    s.log_failed = false;
+    s.streamAll(.logs);
+    s.streamAll(.events);
     for (s.waiting.items) |w| if (w.what != .idle) {
         redraw = true;
     };
     return redraw;
 }
 
-/// Sends each follower the lines past its cursor that it wants, while it
-/// has less than `stream_window` unread.
-/// Out of memory, the lines stay in the ring for the next turn.
-fn streamLogs(s: *Server) void {
+/// The ring a stream reads.
+fn ringOf(s: *const Server, stream: Stream) *Log.Ring {
+    return switch (stream) {
+        .logs => s.log_ring,
+        .events => @constCast(&s.event_ring), // locked inside
+    };
+}
+
+/// Sends each follower of `stream` the records past its cursor that it
+/// wants, while it has less than `stream_window` unread.
+/// Out of memory, they stay in the ring for the next turn.
+fn streamAll(s: *Server, stream: Stream) void {
+    const ring = s.ringOf(stream);
+    if (ring.buf.len == 0) return;
     var chunk: [16 << 10]u8 = undefined;
-    s.log_failed = false;
     // Bounded: a thread logging fast, lines this client doesn't want, go
     // on next turn (`pending`).
-    const most = s.log_ring.buf.len / chunk.len + 2;
+    const most = ring.buf.len / chunk.len + 2;
     for (&s.clients, 0..) |*slot, i| {
         var turns: usize = 0;
         while (slot.*) |*c| : (turns += 1) {
             if (turns == most) break;
-            if (c.logs == null or c.unsent() >= stream_window) break;
-            const f = &c.logs.?;
-            var rd = s.log_ring.read(f.cursor, &chunk);
+            const f = if (c.follows[@backingInt(stream)]) |*f| f else break;
+            if (c.unsent() >= stream_window) break;
+            var rd = ring.read(f.cursor, &chunk);
             if (rd.dropped == 0 and rd.bytes.len == 0) break;
             const next = rd.next;
             var out: std.Io.Writer.Allocating = .init(s.gpa);
             defer out.deinit();
-            notifyLines(&out.writer, &rd, &f.filter) catch {
+            const written = switch (f.wants) {
+                inline else => |*filter| notifyLines(&out.writer, &rd, filter),
+            };
+            written catch {
                 s.log_failed = true;
                 break;
             };
@@ -374,38 +458,92 @@ fn streamLogs(s: *Server) void {
                 break;
             };
             // Sent (or the client dropped): the cursor moves on.
-            if (slot.*) |*sent| sent.logs.?.cursor = next;
+            if (slot.*) |*sent| sent.follows[@backingInt(stream)].?.cursor = next;
         }
     }
 }
 
-/// `rd`'s lines that `filter` wants as `log` notifications, after a
-/// `dropped` one for those the ring let go.
-fn notifyLines(w: *std.Io.Writer, rd: *Log.Read, filter: *const Filter) error{WriteFailed}!void {
-    if (rd.dropped > 0) try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"dropped\",\"params\":{{\"stream\":\"logs\",\"count\":{d}}}}}\n", .{rd.dropped});
+/// `rd`'s records that `filter` wants as notifications (`log` or
+/// `event`), after a `dropped` one for those the ring let go.
+fn notifyLines(w: *std.Io.Writer, rd: *Log.Read, filter: anytype) error{WriteFailed}!void {
+    const is_events = @TypeOf(filter.*) == EventFilter;
+    const stream = if (is_events) "events" else "logs";
+    const method = if (is_events) "event" else "log";
+    if (rd.dropped > 0) try w.print("{{\"jsonrpc\":\"2.0\",\"method\":\"dropped\",\"params\":{{\"stream\":\"" ++ stream ++ "\",\"count\":{d}}}}}\n", .{rd.dropped});
     while (rd.record()) |r| if (filter.matches(r)) {
-        try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":");
-        std.json.Stringify.value(LogLine{ .r = r }, .{}, w) catch return error.WriteFailed;
+        try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":");
+        std.json.Stringify.value(filter.line(r), .{}, w) catch return error.WriteFailed;
         try w.writeAll("}\n");
     };
 }
 
-/// Whether a follower has room for more lines.
+/// Whether a follower of the logs has room for more lines (the wake is
+/// theirs: events are noted on the frame thread).
 fn followerHasRoom(s: *const Server) bool {
-    for (s.clients) |slot| if (slot) |c| if (c.logs != null and c.unsent() < stream_window) return true;
+    for (s.clients) |slot| if (slot) |c| if (c.follows[@backingInt(Stream.logs)] != null and c.unsent() < stream_window) return true;
     return false;
 }
 
-/// Whether a follower has lines past its cursor and room for them.
+/// Whether a follower has records past its cursor and room for them.
 fn logsWaiting(s: *const Server) bool {
     if (s.log_failed) return false;
-    var end: ?u64 = null;
-    for (s.clients) |slot| if (slot) |c| if (c.logs) |f| {
+    var end: [2]?u64 = .{ null, null };
+    for (s.clients) |slot| if (slot) |c| for (c.follows, 0..) |follow, k| if (follow) |f| {
         if (c.unsent() >= stream_window) continue;
-        if (end == null) end = s.log_ring.end();
-        if (f.cursor.seq < end.?) return true;
+        if (end[k] == null) end[k] = s.ringOf(@fromBackingInt(@intCast(k))).end();
+        if (f.cursor.seq < end[k].?) return true;
     };
     return false;
+}
+
+/// Whether a client follows `text` events: only then are they kept.
+fn textWanted(s: *const Server) bool {
+    for (s.clients) |slot| if (slot) |c| if (c.follows[@backingInt(Stream.events)]) |f| if (f.wants.events.kinds.contains(.text)) return true;
+    return false;
+}
+
+/// Keeps what the app heard or did for `events` (#943): on the frame
+/// thread, nothing allocated, no I/O (streamed by the next `poll`).
+/// Text typed is kept only while a client follows `text`.
+/// While `hold` holds, notes wait in `staged` for `release`.
+pub fn note(s: *Server, n: Note) void {
+    if (s.event_ring.buf.len == 0) return;
+    const k = n.kind();
+    if (k == .text and !s.textWanted()) return;
+    var buf: [Log.max_text]u8 = undefined;
+    const t = Events.text(&buf, n);
+    if (s.held and s.staged_len + 3 + t.len <= s.staged.len) {
+        s.staged[s.staged_len] = @backingInt(k);
+        std.mem.writeInt(u16, s.staged[s.staged_len + 1 ..][0..2], @intCast(t.len), .little);
+        @memcpy(s.staged[s.staged_len + 3 ..][0..t.len], t);
+        s.staged_len += 3 + t.len;
+        return;
+    }
+    // ponytail: past `staged`, a note goes now, ahead of the input it
+    // follows; grow it if frames fire that many.
+    s.event_ring.push(.info, @tagName(k), t);
+}
+
+/// Holds the notes a frame's widgets make (actions, messages) until
+/// `release`, so they follow the frame's input (noted once the frame is
+/// built: its tree says what is a password field). One held before is
+/// let go first.
+pub fn hold(s: *Server) void {
+    s.release();
+    s.held = true;
+}
+
+/// Keeps the notes held, in order.
+pub fn release(s: *Server) void {
+    s.held = false;
+    var at: usize = 0;
+    while (at < s.staged_len) {
+        const k: Events.Kind = @fromBackingInt(@intCast(s.staged[at]));
+        const len = std.mem.readInt(u16, s.staged[at + 1 ..][0..2], .little);
+        s.event_ring.push(.info, @tagName(k), s.staged[at + 3 ..][0..len]);
+        at += 3 + len;
+    }
+    s.staged_len = 0;
 }
 
 /// A log line as JSON.
@@ -434,30 +572,44 @@ fn levelName(l: Log.Level) []const u8 {
     };
 }
 
-/// The lines kept that `filter` wants, the `last` of them, as JSON.
-const Backlog = struct {
-    bytes: []const u8,
-    filter: *const Filter,
-    skip: usize,
+/// An event as JSON: seq, time and kind, then its members.
+const EventLine = struct {
+    r: Log.Record,
 
-    pub fn jsonStringify(x: Backlog, w: *std.json.Stringify) std.json.Stringify.Error!void {
-        try w.beginArray();
-        var rd: Log.Read = .{ .bytes = x.bytes, .dropped = 0, .next = .{} };
-        var skipped: usize = 0;
-        while (rd.record()) |r| if (x.filter.matches(r)) {
-            if (skipped < x.skip) {
-                skipped += 1;
-                continue;
-            }
-            try w.write(LogLine{ .r = r });
-        };
-        try w.endArray();
+    pub fn jsonStringify(x: EventLine, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        // The record's text is the members `events.write` wrote.
+        try w.print("{{\"seq\":{d},\"time\":{d},\"kind\":\"{s}\",{s}}}", .{ x.r.seq, x.r.time_ms, x.r.scope, x.r.text });
     }
 };
 
-/// The lines `ring` keeps that `filter` wants, the `last` of them, as a
-/// JSON array (`json`, the caller's), and the seq after them.
-pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: *const Filter, last: ?usize) error{OutOfMemory}!struct { json: []u8, next: Log.Cursor } {
+/// The records kept that `filter` (a `*const Filter` or `EventFilter`)
+/// wants, the `last` of them, as JSON.
+fn Backlog(comptime F: type) type {
+    return struct {
+        bytes: []const u8,
+        filter: *const F,
+        skip: usize,
+
+        pub fn jsonStringify(x: @This(), w: *std.json.Stringify) std.json.Stringify.Error!void {
+            try w.beginArray();
+            var rd: Log.Read = .{ .bytes = x.bytes, .dropped = 0, .next = .{} };
+            var skipped: usize = 0;
+            while (rd.record()) |r| if (x.filter.matches(r)) {
+                if (skipped < x.skip) {
+                    skipped += 1;
+                    continue;
+                }
+                try w.write(x.filter.line(r));
+            };
+            try w.endArray();
+        }
+    };
+}
+
+/// The records `ring` keeps that `filter` (a `*const Filter` or
+/// `*const EventFilter`) wants, the `last` of them, as a JSON array
+/// (`json`, the caller's), and the seq after them.
+pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: anytype, last: ?usize) error{OutOfMemory}!struct { json: []u8, next: Log.Cursor } {
     const copy = try gpa.alloc(u8, ring.buf.len);
     defer gpa.free(copy);
     const rd = ring.read(.{}, copy);
@@ -470,7 +622,7 @@ pub fn backlog(gpa: std.mem.Allocator, ring: *Log.Ring, filter: *const Filter, l
         }
         skip = matched -| n;
     }
-    const json = std.json.Stringify.valueAlloc(gpa, Backlog{ .bytes = rd.bytes, .filter = filter, .skip = skip }, .{}) catch return error.OutOfMemory;
+    const json = std.json.Stringify.valueAlloc(gpa, Backlog(@TypeOf(filter.*)){ .bytes = rd.bytes, .filter = filter, .skip = skip }, .{}) catch return error.OutOfMemory;
     return .{ .json = json, .next = rd.next };
 }
 
@@ -523,16 +675,72 @@ fn logsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.Obj
     const lines = try backlog(s.gpa, s.log_ring, &filter, last);
     defer s.gpa.free(lines.json);
     try s.replyResult(client, id, Raw{ .json = lines.json });
-    const c = if (s.clients[client]) |*c| c else return false; // dropped replying
-    const was = c.logs != null;
-    c.logs = if (follows) .{ .filter = filter, .cursor = lines.next } else null;
-    if (follows and !was) {
-        s.log_ring.follow(1);
-        if (!s.attached and s.wake >= 0) {
-            s.log_ring.attach(s.wake);
-            s.attached = true;
+    s.setFollow(client, if (follows) .{ .wants = .{ .logs = filter }, .cursor = lines.next } else null, .logs);
+    if (follows and !s.attached and s.wake >= 0) {
+        s.log_ring.attach(s.wake);
+        s.attached = true;
+    }
+    return false;
+}
+
+/// A client's subscription to `stream` set (null: none), the ring's
+/// followers counted.
+fn setFollow(s: *Server, client: usize, follow: ?Follow, stream: Stream) void {
+    const c = if (s.clients[client]) |*c| c else return; // dropped replying
+    const slot = &c.follows[@backingInt(stream)];
+    const was = slot.* != null;
+    slot.* = follow;
+    if (follow != null and !was) s.ringOf(stream).follow(1) else if (follow == null and was) s.ringOf(stream).follow(-1);
+}
+
+/// Reads an `events` request's params (#943); false when they aren't
+/// valid.
+fn eventParams(params: ?std.json.ObjectMap, f: *EventFilter, last: *?usize, follows: *bool) bool {
+    const p = params orelse return true;
+    if (p.get("kinds")) |v| {
+        if (v != .array or v.array.items.len > 2 * std.enums.values(Events.Kind).len) return false;
+        f.kinds = .empty;
+        for (v.array.items) |item| {
+            if (item != .string) return false;
+            f.kinds.insert(std.meta.stringToEnum(Events.Kind, item.string) orelse return false);
         }
-    } else if (!follows and was) s.log_ring.follow(-1);
+    }
+    if (p.get("window")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > std.math.maxInt(u32)) return false;
+        f.window = @intCast(v.integer);
+    }
+    if (p.get("last")) |v| {
+        if (v != .integer or v.integer < 0 or v.integer > max_last) return false;
+        last.* = @intCast(v.integer);
+    }
+    if (p.get("follow")) |v| {
+        if (v != .bool) return false;
+        follows.* = v.bool;
+    }
+    return true;
+}
+
+/// Answers `events` (#943): those kept (text never), then (with
+/// `follow`) the client follows from there.
+fn eventsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.ObjectMap) error{OutOfMemory}!bool {
+    var filter: EventFilter = .{};
+    var last: ?usize = null;
+    var follows = false;
+    if (!eventParams(params, &filter, &last, &follows)) return s.invalid(client, id);
+    // Text typed before the client asked isn't told: only what comes
+    // while it follows.
+    var past = filter;
+    past.kinds.remove(.text);
+    var cursor: Log.Cursor = .{};
+    if (s.event_ring.buf.len == 0) {
+        try s.replyResult(client, id, Raw{ .json = "[]" });
+    } else {
+        const kept = try backlog(s.gpa, &s.event_ring, &past, last);
+        defer s.gpa.free(kept.json);
+        try s.replyResult(client, id, Raw{ .json = kept.json });
+        cursor = kept.next;
+    }
+    s.setFollow(client, if (follows) .{ .wants = .{ .events = filter }, .cursor = cursor } else null, .events);
     return false;
 }
 
@@ -781,7 +989,7 @@ fn drop(s: *Server, slot: *?Client) void {
     const c = &slot.*.?;
     _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null);
     _ = linux.close(c.fd);
-    if (c.logs != null) s.log_ring.follow(-1);
+    for (c.follows, 0..) |f, k| if (f != null) s.ringOf(@fromBackingInt(@intCast(k))).follow(-1);
     c.buf.deinit(s.gpa);
     c.out.deinit(s.gpa);
     const index = (@intFromPtr(slot) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
@@ -839,6 +1047,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         return false;
     }
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
+    if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
         const notified = id orelse return false; // nobody to answer
         const owned = try s.gpa.dupe(u8, notified);

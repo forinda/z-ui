@@ -2700,6 +2700,11 @@ pub fn renderFrom(f: *Frame, app: anytype, ctx: anytype, comptime screen: fn (@T
         const U = @typeInfo(@TypeOf(App.update)).@"fn";
         const R = U.return_type.?;
         for (ui.sent.items) |m| {
+            // The debug server hears its tag (#943), never its payload.
+            if (f.debug) |d| d.note(.{ .message = .{ .window = @backingInt(f.window_id), .tag = switch (@typeInfo(App.Msg)) {
+                .@"union", .@"enum" => @tagName(m.msg),
+                else => @typeName(App.Msg),
+            } } });
             // `update(app, f, msg)`: the frame too, for what acts on it
             // (a form's `next` and `submit`, focus, the clipboard).
             const r = if (comptime U.param_types.len == 3) App.update(app, f, m.msg) else App.update(app, m.msg);
@@ -2949,6 +2954,32 @@ test "builder: a label over a button in a padded column, each its content's size
     f = try t.frame(400, 200, 1);
     try render(&f, &app, Counter.screen);
     _ = nodeOf(&f, .label, "Clicked 1 times.") orelse return error.NoLabel;
+}
+
+test "#943: the debug server hears each message's tag" {
+    const Server = @import("../debug/Server.zig");
+    var buf: [8 << 10]u8 = undefined;
+    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = undefined, .epoll = -1, .event_ring = .init(&buf) };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.debug = &server;
+    var app: Counter = .{};
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, Counter.screen);
+    const c = center((nodeOf(&f, .button, "Click me") orelse return error.NoButton).bounds);
+    t_ui.click(&t.ui, c[0], c[1]);
+    f = try t.frame(400, 200, 1);
+    try render(&f, &app, Counter.screen);
+    try testing.expectEqual(1, app.clicks);
+    var out: [8 << 10]u8 = undefined;
+    var rd = server.event_ring.read(.{}, &out);
+    var heard: usize = 0;
+    while (rd.record()) |r| if (std.mem.eql(u8, r.scope, "message")) {
+        try testing.expect(std.mem.indexOf(u8, r.text, "\"tag\":\"clicked\"") != null);
+        heard += 1;
+    };
+    try testing.expectEqual(1, heard);
 }
 
 const Props_ = struct {

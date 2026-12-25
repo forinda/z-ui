@@ -969,3 +969,373 @@ test "#942: a server going leaves another's wake attached to the ring" {
     r.push(.info, "core", "for b");
     try testing.expect(readable(b.server.epoll));
 }
+
+const action = @import("../core/action.zig");
+const Desktop = @import("../platform/portal/Desktop.zig");
+
+/// The `event` notifications waiting, their params, and the `dropped`
+/// events counted.
+const Heard = struct {
+    events: std.ArrayList(std.json.ObjectMap) = .empty,
+    dropped: u64 = 0,
+
+    fn of(s: *Setup, arena: std.mem.Allocator) !Heard {
+        var h: Heard = .{};
+        while (try lineWithin(s, arena, 100)) |v| {
+            const method = v.object.get("method") orelse continue; // a reply
+            const p = v.object.get("params").?.object;
+            if (std.mem.eql(u8, method.string, "dropped")) {
+                try testing.expectEqualStrings("events", p.get("stream").?.string);
+                h.dropped += @intCast(p.get("count").?.integer);
+            } else if (std.mem.eql(u8, method.string, "event")) try h.events.append(arena, p);
+        }
+        return h;
+    }
+
+    fn count(h: *const Heard, kind: []const u8) usize {
+        var n: usize = 0;
+        for (h.events.items) |e| n += @intFromBool(std.mem.eql(u8, e.get("kind").?.string, kind));
+        return n;
+    }
+
+    /// The first event of `kind` whose field `name` is `value`.
+    fn find(h: *const Heard, kind: []const u8, name: []const u8, value: []const u8) ?usize {
+        for (h.events.items, 0..) |e, i| if (std.mem.eql(u8, e.get("kind").?.string, kind)) if (e.get(name)) |v| if (v == .string and std.mem.eql(u8, v.string, value)) return i;
+        return null;
+    }
+};
+
+/// Whether `needle` is anywhere in the server's events ring.
+fn inRing(s: *Setup, needle: []const u8) bool {
+    return std.mem.indexOf(u8, s.server.event_ring.buf, needle) != null;
+}
+
+fn rect(x: f32, y: f32) @import("../render/DrawList.zig").Rect {
+    return .{ .x = x, .y = y, .w = 2, .h = 2 };
+}
+
+/// A button, a text field and a password field, each focusable; Ctrl+S
+/// fires "save".
+const FieldsApp = struct {
+    /// Focuses the field (0) or the password (1) in the next frame.
+    focus: ?u8 = null,
+    saved: u32 = 0,
+    clicks: u8 = 0,
+
+    const actions = [_]action.Action{.{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) }};
+
+    fn build(app: *FieldsApp, f: *Ui.Frame) !void {
+        const ok = f.id(@src(), 0);
+        try f.describe(.{ .id = ok, .role = .button, .label = "OK", .bounds = rect(0, 0) });
+        if ((try f.interact(ok, rect(0, 0), .{ .click = true, .focus = true })).clicked) app.clicks +%= 1;
+        const field = f.id(@src(), 0);
+        try f.describe(.{ .id = field, .role = .text_input, .label = "Name", .bounds = rect(2, 0) });
+        _ = try f.interact(field, rect(2, 0), .{ .focus = true });
+        const pass = f.id(@src(), 0);
+        try f.describe(.{ .id = pass, .role = .password_input, .label = "Password", .bounds = rect(0, 2) });
+        _ = try f.interact(pass, rect(0, 2), .{ .focus = true });
+        if (app.focus) |k| {
+            f.focus(if (k == 0) field else pass);
+            app.focus = null;
+        }
+        app.saved += @intCast((try action.dispatch(f, &actions)).len);
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x223300 | @as(u24, app.clicks)) } });
+    }
+};
+
+fn runFields(s: *Setup, app: *FieldsApp) !void {
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, app, FieldsApp.build);
+}
+
+test "#943: events streams input as the frame takes it, then the frame shown; once each" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true}}");
+    try runFields(&s, &app);
+    const kept = (try s.reply(arena)).object.get("result").?.array.items;
+    // The first frames shown are kept: at least one.
+    var frames: usize = 0;
+    for (kept) |e| frames += @intFromBool(std.mem.eql(u8, e.object.get("kind").?.string, "frame"));
+    try testing.expect(frames > 0);
+    _ = try Heard.of(&s, arena);
+    // Two events in one frame (a click: motion, press, release), the
+    // frame built again without them: each told once, before its frame.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"scroll\",\"params\":{\"x\":1,\"y\":1,\"dy\":10}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app); // what the last turn noted
+    const h = try Heard.of(&s, arena);
+    try testing.expectEqual(1, app.clicks);
+    const press = h.find("pointer", "type", "pointer_button").?;
+    try testing.expect(h.events.items[press].get("pressed").?.bool);
+    try testing.expectEqual(1, h.events.items[press].get("x").?.integer);
+    var buttons: usize = 0;
+    for (h.events.items) |e| if (e.get("type")) |t| {
+        buttons += @intFromBool(std.mem.eql(u8, t.string, "pointer_button"));
+    };
+    try testing.expectEqual(2, buttons);
+    try testing.expectEqual(1, h.count("scroll"));
+    // The frame that showed the click, after it.
+    const frame = for (h.events.items, 0..) |e, i| {
+        if (i > press and std.mem.eql(u8, e.get("kind").?.string, "frame")) break i;
+    } else return error.NoFrame;
+    const fr = h.events.items[frame];
+    try testing.expectEqual(0, fr.get("window").?.integer);
+    try testing.expect(fr.get("build_ns").?.integer >= 0 and fr.get("damage_px").?.integer > 0);
+    // Seqs go up, times are ms since 1970.
+    var last: i64 = -1;
+    for (h.events.items) |e| {
+        try testing.expect(e.get("seq").?.integer > last);
+        last = e.get("seq").?.integer;
+        try testing.expect(e.get("time").?.integer > 1_600_000_000_000);
+    }
+}
+
+test "#943: text typed only for a client asking for it, never in a backlog; nothing routed to a password field" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{};
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true}}");
+    app.focus = 0;
+    try runFields(&s, &app);
+    _ = try s.reply(arena);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"type\",\"params\":{\"text\":\"abc\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    var h = try Heard.of(&s, arena);
+    // Focus came to the field; what was typed there isn't told.
+    const focus = h.events.items[h.find("focus", "label", "Name").?];
+    try testing.expectEqualStrings("text_input", focus.get("role").?.string);
+    try testing.expectEqual(0, h.count("text"));
+    try testing.expect(!inRing(&s, "abc"));
+    // Asked for: told as it comes, not before.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"text\",\"key\",\"focus\",\"action\"]}}");
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"type\",\"params\":{\"text\":\"xyz\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expectEqualStrings("xyz", h.events.items[h.find("text", "type", "text").?].get("text").?.string);
+    // Tab to the password field: the focus told, then nothing typed
+    // there, nor its keys (Ctrl+S's action still is: no secret).
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"key\",\"params\":{\"key\":\"tab\"}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expectEqualStrings("password_input", h.events.items[h.find("focus", "label", "Password").?].get("role").?.string);
+    const keys_before = h.count("key");
+    try testing.expect(keys_before > 0); // the Tab, to the field
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"type\",\"params\":{\"text\":\"hunter2\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"key\",\"params\":{\"key\":\"s\",\"mods\":[\"ctrl\"]}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    h = try Heard.of(&s, arena);
+    try testing.expectEqual(0, h.count("text"));
+    try testing.expectEqual(0, h.count("key"));
+    try testing.expect(h.find("action", "name", "save") != null);
+    try testing.expectEqual(1, app.saved);
+    try testing.expect(!inRing(&s, "hunter2"));
+    // A backlog never holds text, even asked for.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"events\",\"params\":{\"kinds\":[\"text\"]}}");
+    try runFields(&s, &app);
+    var r = try s.reply(arena);
+    while (r.object.get("id") == null) r = try s.reply(arena);
+    try testing.expectEqual(0, r.object.get("result").?.array.items.len);
+}
+
+test "#943: windows opening and closing are told; a window filter keeps to one" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: TwoApp = .{};
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"window\",\"frame\"]}}");
+    const other = try s.ui.openWindow(.{ .title = "Second", .width = 6, .height = 5 });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    // Opened before the request was read: in its backlog.
+    const kept = (try s.reply(arena)).object.get("result").?.array.items;
+    const opened = for (kept) |e| {
+        if (std.mem.eql(u8, e.object.get("kind").?.string, "window")) break e.object;
+    } else return error.NoOpen;
+    try testing.expectEqual(1, opened.get("window").?.integer);
+    try testing.expectEqualStrings("Second", opened.get("title").?.string);
+    try testing.expect(opened.get("open").?.bool);
+    var h = try Heard.of(&s, arena);
+    try testing.expect(h.count("frame") >= 2); // both windows'
+    var windows: [2]bool = .{ false, false };
+    for (h.events.items) |e| windows[@intCast(e.get("window").?.integer)] = true;
+    try testing.expect(windows[0] and windows[1]);
+    // Window 1 only.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"events\",\"params\":{\"follow\":true,\"window\":1}}");
+    s.ui.windows.close(other);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, TwoApp.build);
+    h = try Heard.of(&s, arena); // the backlog reply passed over
+    var closes: usize = 0;
+    for (h.events.items) |e| {
+        try testing.expectEqual(1, e.get("window").?.integer);
+        if (std.mem.eql(u8, e.get("kind").?.string, "window")) {
+            try testing.expect(!e.get("open").?.bool);
+            closes += 1;
+        }
+    }
+    try testing.expectEqual(1, closes);
+}
+
+test "#943: portal answers are told by what and outcome, never what came with them" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sp: [2]linux.fd_t = undefined;
+    try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &sp));
+    defer _ = linux.close(sp[1]);
+    s.ui.desktop = try Desktop.start(testing.allocator, .{ .gpa = testing.allocator, .fd = sp[0], .unix_fds = false, .guid = @splat('0') });
+    const d = &s.ui.desktop.?;
+    try d.opened.append(testing.allocator, .{ .id = 1, .result = .cancelled });
+    try d.keyring.answers.append(testing.allocator, .{ .id = 2, .op = .look_up, .result = try testing.allocator.dupe(u8, "hunter2") });
+    try d.keyring.answers.append(testing.allocator, .{ .id = 3, .op = .store, .result = error.Locked });
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"portal\"]}}");
+    try s.run();
+    try s.run();
+    _ = try s.reply(arena);
+    const h = try Heard.of(&s, arena);
+    try testing.expectEqualStrings("cancelled", h.events.items[h.find("portal", "what", "open").?].get("outcome").?.string);
+    try testing.expectEqualStrings("ok", h.events.items[h.find("portal", "what", "secret_look_up").?].get("outcome").?.string);
+    try testing.expectEqualStrings("Locked", h.events.items[h.find("portal", "what", "secret_store").?].get("outcome").?.string);
+    try testing.expect(!inRing(&s, "hunter2"));
+}
+
+test "#943: a ring too small for a slow client: those it missed counted, the newest kept" {
+    var buf: [4 << 10]u8 = undefined;
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    s.server.event_ring = .init(&buf);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"action\"]}}");
+    try s.run();
+    _ = try s.reply(arena);
+    for (0..1000) |i| {
+        var name: [16]u8 = undefined;
+        s.server.note(.{ .action = .{ .window = 0, .name = std.fmt.bufPrint(&name, "a{d}", .{i}) catch unreachable } });
+    }
+    try s.run();
+    const h = try Heard.of(&s, arena);
+    try testing.expect(h.dropped > 0);
+    try testing.expectEqualStrings("a999", h.events.items[h.events.items.len - 1].get("name").?.string);
+    // Every record the ring let go counts, the other kinds' too.
+    try testing.expect(h.dropped + h.events.items.len >= 1000);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"events\",\"params\":{\"kinds\":[\"action\"],\"last\":5}}");
+    try s.run();
+    var r = try s.reply(arena);
+    while (r.object.get("id") == null) r = try s.reply(arena);
+    const last = r.object.get("result").?.array.items;
+    try testing.expectEqual(5, last.len);
+    try testing.expectEqualStrings("a995", last[0].object.get("name").?.string);
+}
+
+test "#943: events params are checked" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad = [_][]const u8{
+        "{\"kinds\":\"key\"}",
+        "{\"kinds\":[\"keys\"]}",
+        "{\"kinds\":[1]}",
+        "{\"window\":-1}",
+        "{\"window\":\"one\"}",
+        "{\"window\":4294967296}",
+        "{\"last\":-1}",
+        "{\"last\":10001}",
+        "{\"follow\":\"yes\"}",
+    };
+    for (bad, 0..) |p, i| {
+        var line: [256]u8 = undefined;
+        s.send(try std.fmt.bufPrint(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"events\",\"params\":{s}}}", .{ i, p }));
+    }
+    try s.run();
+    for (bad) |_| try testing.expectEqual(-32602, (try s.reply(arena)).object.get("error").?.object.get("code").?.integer);
+    try testing.expectEqual(0, s.server.event_ring.followers);
+    // Every kind there is, text too, is taken.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"events\",\"params\":{\"kinds\":[\"pointer\",\"scroll\",\"key\",\"text\",\"touch\",\"pen\",\"gesture\",\"resize\",\"close\",\"drag\",\"paste\",\"frame\",\"focus\",\"window\",\"action\",\"message\",\"portal\"]}}");
+    try s.run();
+    try testing.expect((try s.reply(arena)).object.get("result").? == .array);
+}
+
+test "#943: a follower's events out of memory stay for the next turn" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"action\"]}}");
+    try s.run();
+    _ = try s.reply(arena);
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        s.server.note(.{ .action = .{ .window = 0, .name = "kept" } });
+        const c = &s.server.clients[0].?;
+        c.out.clearAndFree(testing.allocator);
+        c.sent = 0;
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail });
+        s.server.gpa = failing.allocator();
+        try s.run();
+        s.server.gpa = testing.allocator;
+        if (failing.has_induced_failure) try s.run();
+        const h = try Heard.of(&s, arena);
+        try testing.expectEqual(1, h.events.items.len);
+        _ = arena_state.reset(.retain_capacity);
+        if (!failing.has_induced_failure) break;
+    }
+}
+
+test "#943: a frame's actions follow its input; events waiting for a follower keep the loop awake" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: FieldsApp = .{ .focus = 0 };
+    try runFields(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"key\",\"action\"]}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"key\",\"params\":{\"key\":\"s\",\"mods\":[\"ctrl\"]}}");
+    try runFields(&s, &app);
+    try runFields(&s, &app);
+    const h = try Heard.of(&s, arena);
+    const press = for (h.events.items, 0..) |e, i| {
+        if (std.mem.eql(u8, e.get("kind").?.string, "key") and e.get("pressed").?.bool) break i;
+    } else return error.NoKey;
+    try testing.expect(h.find("action", "name", "save").? > press);
+    // Noted after the last poll: the loop polls again before it sleeps.
+    _ = try s.server.poll(&s.w, &.{}, true, 0); // what the run's end noted
+    try testing.expect(!s.server.pending(&s.w, 0));
+    s.server.note(.{ .action = .{ .window = 0, .name = "late" } });
+    try testing.expect(s.server.pending(&s.w, 0));
+}

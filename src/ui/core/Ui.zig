@@ -293,6 +293,9 @@ title: std.ArrayList(u8) = .empty,
 /// The debug server, when the app started one: `run` handles its
 /// requests (see `debug/Server.zig`).
 debug: ?*DebugServer = null,
+/// The widget focused when the debug server was last told (#943), so a
+/// change is noted once; each window's own.
+debug_focus: Id = .none,
 /// The AT-SPI bridge, when the app opened one (`zui.atspi.Bridge.open`):
 /// `run` answers screen readers from the last frame's tree, sends them
 /// what each frame shown changed (`Bridge.frame`) and does what they ask
@@ -827,6 +830,7 @@ const PerWindow = struct {
     awake_reason: []const u8 = "",
     window_zoom: ?f32 = null,
     edit_caps: EditCaps = .empty,
+    debug_focus: Id = .none,
 
     fn init(gpa: std.mem.Allocator) PerWindow {
         return .{ .arena = .init(gpa), .store = .init(gpa), .input = .init(gpa), .drags = .init(gpa) };
@@ -1273,6 +1277,10 @@ pub const Frame = struct {
     /// Which of the app's windows this frame is for: `.main`, or one
     /// `openWindow` opened. `run` calls the app's `build` for each.
     window_id: WindowId = .main,
+    /// The debug server told what the frame does (#943: actions fired,
+    /// the builder's messages); null without one, and in a frame built
+    /// again without its events (it heard nothing).
+    debug: ?*DebugServer = null,
     /// Which of the app's windows has the keyboard focus; null for none.
     focused_window: ?WindowId = .main,
     /// Large texts' edits from frames built and not shown (`Ui.edit_carry`).
@@ -3039,6 +3047,8 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     };
     f.value_request = if (ui.hold_events) null else ui.value_request;
     f.close_requested = ui.close_asked and !ui.hold_events;
+    // Its actions and messages follow its input (`noteFrame`).
+    if (ui.debug) |d| d.hold();
     try build(ctx, &f);
     if (f.zoom_to) |z| {
         if (ui.building == .main) ui.zoom = z else ui.window_zoom = z;
@@ -3074,7 +3084,53 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
     ui.drawn_popups = f.native_layers.items;
     ui.edit_caps = editCaps(ui.semantics, f.input.?.focused, ui.edit_caps);
     ui.semantics_size = .{ .width = @intFromFloat(width), .height = @intFromFloat(height), .scale = scale };
+    if (ui.debug) |d| ui.noteFrame(d, &f);
     return f;
+}
+
+/// Tells the debug server (#943) the input frame `f` took and where the
+/// focus went: nothing routed to a password field (its keys too), nor
+/// keys or text to a widget the tree doesn't show.
+fn noteFrame(ui: *Ui, d: *DebugServer, f: *const Frame) void {
+    const window = @backingInt(ui.building);
+    d.held = false; // the input first, then what its widgets did
+    if (!ui.hold_events) for (f.events, 0..) |e, n| {
+        const to = if (f.targets.len == f.events.len) f.targets[n] else Id.none;
+        if (to != .none) {
+            const node = nodeOf(ui.semantics, to);
+            if (node) |x| if (x.role == .password_input) continue;
+            if (node == null and (e == .key or e == .text or e == .preedit)) continue;
+        }
+        d.note(.{ .input = .{ .window = window, .event = e } });
+    };
+    d.release();
+    const focused = ui.input.focused;
+    if (focused == ui.debug_focus) return;
+    ui.debug_focus = focused;
+    const node = if (focused == .none) null else nodeOf(ui.semantics, focused);
+    d.note(.{ .focus = .{ .window = window, .role = if (node) |x| x.role else null, .label = if (node) |x| x.label else "" } });
+}
+
+fn nodeOf(nodes: []const Semantics.Node, id: Id) ?*const Semantics.Node {
+    for (nodes) |*x| if (x.id == id) return x;
+    return null;
+}
+
+/// The portals' answers a frame hears, as the debug server is told them
+/// (#943): what was asked and how it went, never what came with it.
+fn notePortals(d: *DebugServer, window: u32, opened: []const Opened, chosen: []const Chosen, picked: []const PickedColor, setups: []const PrintSetup, printed: []const Printed, actions: []const NotificationAction, answers: []const secrets.Answer) void {
+    for (opened) |o| d.note(.{ .portal = .{ .window = window, .what = "open", .outcome = @tagName(o.result) } });
+    for (chosen) |c| d.note(.{ .portal = .{ .window = window, .what = "file_chooser", .outcome = @tagName(c.result) } });
+    for (picked) |p| d.note(.{ .portal = .{ .window = window, .what = "pick_color", .outcome = @tagName(p.result) } });
+    for (setups) |p| d.note(.{ .portal = .{ .window = window, .what = "print_setup", .outcome = @tagName(p.result) } });
+    for (printed) |p| d.note(.{ .portal = .{ .window = window, .what = "print", .outcome = @tagName(p.result) } });
+    for (actions) |_| d.note(.{ .portal = .{ .window = window, .what = "notification", .outcome = "action" } });
+    for (answers) |a| {
+        const outcome = if (a.result) |_| "ok" else |err| @errorName(err);
+        d.note(.{ .portal = .{ .window = window, .what = switch (a.op) {
+            inline else => |op| "secret_" ++ @tagName(op),
+        }, .outcome = outcome } });
+    }
 }
 
 /// Holds off what any window's last frame asked (`Frame.keepAwake`):
@@ -3771,6 +3827,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             const x = ui.windows.open.items[i];
             if (x.close_now) {
                 ui.ranks.dropWindow(@backingInt(x.id));
+                if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(x.id), .open = false } });
                 ui.windows.closeAt(i);
                 ui.a11y_others = true;
                 try ui.syncAwake(); // what it asked goes with it
@@ -3783,6 +3840,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             ui.building = .main;
             if (try closed) {
                 ui.ranks.dropWindow(@backingInt(x.id));
+                if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(x.id), .open = false } });
                 ui.windows.closeAt(i);
                 ui.a11y_others = true;
                 try ui.syncAwake();
@@ -3971,6 +4029,7 @@ fn openQueued(ui: *Ui, window: anytype) error{OutOfMemory}!void {
             }
         };
         ws.open.appendAssumeCapacity(x);
+        if (ui.debug) |d| d.note(.{ .window = .{ .window = @backingInt(q.id), .open = true, .title = o.title } });
     }
 }
 
@@ -4180,6 +4239,7 @@ fn retireMain(ui: *Ui, window: anytype) bool {
     if (!open) return false;
     window.retire();
     ui.windows.main_gone = true;
+    if (ui.debug) |d| d.note(.{ .window = .{ .window = 0, .open = false } });
     ui.ranks.dropWindow(@backingInt(WindowId.main));
     // What it held awake goes with it.
     ui.keep_awake = .{};
@@ -4424,6 +4484,14 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
             ui.frames_shown += 1;
             ui.last_frame = .{ .build_ns = ns(t0, t1), .render_ns = ns(t1, t2), .present_ns = ns(t2, t3) };
             ui.frame_times.add(ui.last_frame);
+            if (ui.debug) |d| d.note(.{ .frame = .{
+                .window = @backingInt(ui.building),
+                .build_ns = ui.last_frame.build_ns,
+                .render_ns = ui.last_frame.render_ns,
+                .present_ns = ui.last_frame.present_ns,
+                .damage_px = area.?.pixels(),
+                .areas = @intCast(area.?.len),
+            } });
         }
         log.debug("frame {d}x{d} at {d:.2}x: build {d:.2} ms, render {d:.2} ms ({d} px damaged in {d} areas), present {d:.2} ms; {d} commands; glyphs {d} hit, {d} missed", .{
             px.width,                   px.height,                 px.scale,
@@ -4835,6 +4903,8 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // And by a held rebuild of the frame that heard them, which hears
     // nothing: they live one frame, not until the next input.
     if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
+    // The debug server hears that the portals answered, never with what.
+    if (ui.debug) |dbg| if (!ui.hold_events) notePortals(dbg, @backingInt(ui.building), opened, chosen, picked_colors, print_setups, printed, actions, secret_answers);
     // Requests answered too.
     // Chunks first: a stream's answer waits for its last one.
     const chunks: []const Chunk = if (ui.hold_events or !is_main) &.{} else try ui.net.takeChunks(arena);
@@ -4928,6 +4998,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .edit_caps = ui.edit_caps,
         .local_zone = if (ui.local_zone) |*l| &l.zone else &time.Zone.utc,
         .events = events,
+        .debug = if (ui.hold_events) null else ui.debug,
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,

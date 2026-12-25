@@ -134,6 +134,8 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     for (activations) |a| if (a.kind == .action) if (named(actions, a.action)) |k| try out.append(f.arena, .{ .action = k, .event = null });
     f.fired.clearRetainingCapacity();
     f.dispatched = true;
+    // The debug server hears each (#943).
+    if (f.debug) |d| for (out.items) |h| d.note(.{ .action = .{ .window = @backingInt(f.window_id), .name = actions[h.action].name } });
     return out.items;
 }
 
