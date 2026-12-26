@@ -202,6 +202,7 @@ const Image_ = struct {
     counts: ?Entry,
     subsampling: [2]u32,
     t4: u32,
+    max_pixels: u64,
 };
 
 fn get(f: File, e: Entries, t: Tag, default: ?u64) Error!u64 {
@@ -254,7 +255,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     const compression = try get(f, e, .compression, 1);
     const planar = try get(f, e, .planar, 1) == 2 and spp > 1;
     const predictor = try get(f, e, .predictor, 1);
-    if (predictor == 3) return error.Unsupported;
+    // 3 is floating point's (ponytail); others nothing writes.
+    if (predictor != 1 and predictor != 2) return error.Unsupported;
     if (predictor == 2 and bps < 8) return error.Unsupported;
     var sub: [2]u32 = .{ 1, 1 };
     if (model == .ycbcr and compression != 7) {
@@ -263,7 +265,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
             sub = .{ @intCast(@min(try s.get(f, 0), 255)), @intCast(@min(try s.get(f, 1), 255)) };
         } else sub = .{ 2, 2 };
         for (sub) |v| if (v != 1 and v != 2 and v != 4) return error.Malformed;
-        if ((sub[0] != 1 or sub[1] != 1) and (planar or bps != 8 or predictor != 1)) return error.Unsupported;
+        // Data units hold Y, Cb and Cr only: no extra samples.
+        if ((sub[0] != 1 or sub[1] != 1) and (planar or bps != 8 or predictor != 1 or spp != 3)) return error.Unsupported;
     }
     switch (compression) {
         1, 2, 3, 4, 5, 7, 8, 32946, 32773 => {},
@@ -292,8 +295,11 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         .counts = if (tiled) e.get(.tile_counts) else e.get(.strip_counts),
         .subsampling = sub,
         .t4 = @intCast(try get(f, e, .t4_options, 0) & 0xffff_ffff),
+        .max_pixels = opts.max_pixels,
     };
     if (im.chunk_w == 0 or im.chunk_h == 0) return error.Malformed;
+    // A tile's buffer is its whole area: held to the image budget too.
+    if (@as(u64, im.chunk_w) * im.chunk_h > opts.max_pixels) return error.TooLarge;
     // A tile's left edge must start on a byte of samples.
     if (tiled and (@as(u64, im.chunk_w) * (if (planar) 1 else spp) * bps) % 8 != 0) return error.Unsupported;
 
@@ -318,6 +324,11 @@ fn chunkCounts(im: Image_) [3]u64 {
     const down: u64 = (@as(u64, im.height) + im.chunk_h - 1) / im.chunk_h;
     const planes: u64 = if (im.planar) im.spp else 1;
     return .{ across, down, across * down * planes };
+}
+
+/// How many bytes the chunks may read in all: twice the file's.
+fn chunkBudget(f: File) u64 {
+    return 2 * @as(u64, f.bytes.len) + 4096;
 }
 
 /// Chunk `k`'s bytes, or null when it's missing or past the file.
@@ -363,8 +374,13 @@ fn sampleChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels:
     const buf = try gpa.alloc(u8, @intCast(expect));
     defer gpa.free(buf);
 
+    var budget = chunkBudget(f);
     for (0..@intCast(counts[2])) |k| {
         const data = chunkBytes(f, im, k) orelse continue;
+        // Chunks may share bytes: what they read in all is held to
+        // twice the file's, the rest left transparent.
+        if (data.len > budget) break;
+        budget -= data.len;
         const plane = k / (counts[0] * counts[1]);
         const local = k % (counts[0] * counts[1]);
         const x0: u64 = (local % counts[0]) * cw;
@@ -393,7 +409,7 @@ fn sampleChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels:
     for (0..im.height) |y| for (0..im.width) |x| {
         const chunk = (y / ch) * counts[0] + (if (im.tiled) x / cw else 0);
         if (!covered[chunk]) continue;
-        var s: [max_samples]u32 = undefined;
+        var s: [max_samples]u32 = @splat(0);
         for (0..@intCast(if (subsampled) 3 else im.spp)) |c| s[c] = sampleAt(raw, im, plane_row, plane_len, stored_spp, x, y, c, f.endian);
         pixels[y * im.width + x] = colour.pixel(&s, im);
     };
@@ -754,15 +770,20 @@ fn jpegChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels: [
     if (counts[2] > max_chunks) return error.Unsupported;
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(gpa);
+    var budget = chunkBudget(f);
     for (0..@intCast(counts[2])) |k| {
         const data = chunkBytes(f, im, k) orelse continue;
+        // Chunks may share bytes: what they read in all is held to
+        // twice the file's, the rest left transparent.
+        if (data.len > budget) break;
+        budget -= data.len;
         joined.clearRetainingCapacity();
         // The tables' SOI and markers, then the chunk past its SOI.
         if (tables.len >= 4 and std.mem.startsWith(u8, tables, jpeg.signature) and std.mem.endsWith(u8, tables, "\xff\xd9") and std.mem.startsWith(u8, data, jpeg.signature)) {
             try joined.appendSlice(gpa, tables[0 .. tables.len - 2]);
             try joined.appendSlice(gpa, data[2..]);
         } else try joined.appendSlice(gpa, data);
-        const img = jpeg.decode(gpa, joined.items, .{ .orient = false, .profile = false, .max_pixels = @as(u64, im.chunk_w) * im.chunk_h }) catch |err| switch (err) {
+        const img = jpeg.decode(gpa, joined.items, .{ .orient = false, .profile = false, .max_pixels = @min(@as(u64, im.chunk_w) * im.chunk_h, im.max_pixels) }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue,
         };
@@ -1029,4 +1050,51 @@ test "#963: every prefix and byte flips of the fixtures never crash; out of memo
             img.deinit(gpa);
         }
     }.run, .{});
+}
+
+test "#963: a tile bigger than the image budget, subsampled YCbCr with more than three samples, an unknown predictor refused" {
+    var buf: [512]u8 = undefined;
+    // 1 × 1 image in one 65536 × 65536 tile: refused before allocating.
+    try testing.expectError(error.TooLarge, decode(testing.failing_allocator, testTiff(&buf, &.{
+        .{ .tag = 256, .values = &.{1} },               .{ .tag = 257, .values = &.{1} },
+        .{ .tag = 258, .values = &.{8} },               .{ .tag = 262, .values = &.{1} },
+        .{ .tag = 322, .typ = 4, .values = &.{65536} }, .{ .tag = 323, .typ = 4, .values = &.{65536} },
+        .{ .tag = 324, .typ = 4, .values = &.{8} },
+    }, "x"), .{}));
+    // Subsampled YCbCr of four samples (an alpha the data units don't hold).
+    try testing.expectError(error.Unsupported, decode(testing.allocator, gray2(&buf, &.{
+        .{ .tag = 262, .values = &.{6} }, .{ .tag = 277, .values = &.{4} },      .{ .tag = 258, .values = &.{ 8, 8, 8, 8 } },
+        .{ .tag = 338, .values = &.{2} }, .{ .tag = 530, .values = &.{ 2, 2 } },
+    }, "\x10\x20\x30\x40\x50\x60"), .{}));
+    // A predictor past 32 bits, and one that isn't 1 or 2.
+    try testing.expectError(error.Unsupported, decode(testing.allocator, gray2(&buf, &.{.{ .tag = 317, .typ = 4, .values = &.{0xffff_ffff} }}, "\x10\x20"), .{}));
+    try testing.expectError(error.Unsupported, decode(testing.allocator, gray2(&buf, &.{.{ .tag = 317, .values = &.{7} }}, "\x10\x20"), .{}));
+}
+
+test "#963: chunks sharing their bytes read no more than twice the file's" {
+    var offsets: [1024]u32 = undefined;
+    var counts: [1024]u32 = undefined;
+    var data: [4000]u8 = undefined;
+    @memset(&data, 0x55);
+    @memset(&counts, data.len);
+    // 1024 strips of a row each, all of them the same 4000 bytes: read
+    // each time, 4 MB of work from a 12 KB file.
+    const entries = [_]TestEntry{
+        .{ .tag = 256, .values = &.{4000} },          .{ .tag = 257, .values = &.{1024} },
+        .{ .tag = 258, .values = &.{8} },             .{ .tag = 262, .values = &.{1} },
+        .{ .tag = 278, .values = &.{1} },             .{ .tag = 273, .typ = 4, .values = &offsets },
+        .{ .tag = 279, .typ = 4, .values = &counts },
+    };
+    var buf: [16384 + 4000]u8 = undefined;
+    // Where the encoder puts the data: after the arrays.
+    @memset(&offsets, 0);
+    const end: u32 = @intCast(testTiff(&buf, &entries, "").len);
+    @memset(&offsets, end);
+    const file = testTiff(&buf, &entries, &data);
+    const img = try decode(testing.allocator, file, .{});
+    defer img.deinit(testing.allocator);
+    const rows_read = chunkBudget(.{ .bytes = file, .endian = .little, .big = false }) / data.len;
+    try testing.expect(rows_read < 10);
+    try testing.expectEqual(pix(0x55, 0x55, 0x55, 255), img.pixels[0]);
+    try testing.expectEqual(@as(u32, 0), img.pixels[@intCast(rows_read * 4000)]);
 }
