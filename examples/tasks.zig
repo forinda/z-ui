@@ -380,12 +380,24 @@ pub const App = struct {
 
     /// Two issues of one number can't be told apart: the later ones take
     /// new numbers.
+    /// The first number from `from` no issue has, past the last wrapping
+    /// to 1 (a file's numbers may reach it).
+    /// ponytail: a scan per number tried, quadratic in repeats; only a
+    /// file edited by hand has them.
+    fn unusedNumber(issues: []const Issue, from: u32) u32 {
+        var n = from;
+        while (for (issues) |it| {
+            if (it.number == n) break true;
+        } else false) n = if (n == std.math.maxInt(u32)) 1 else n + 1;
+        return n;
+    }
+
     fn renumberRepeats(file: *IssuesFile) void {
         const v = &file.value;
         for (v.issues.items) |it| v.next_number = @max(v.next_number, it.number +| 1);
         for (v.issues.items, 0..) |*it, k| for (v.issues.items[0..k]) |earlier| if (earlier.number == it.number) {
-            it.number = v.next_number;
-            v.next_number +|= 1;
+            it.number = unusedNumber(v.issues.items, v.next_number);
+            v.next_number = @max(v.next_number, it.number +| 1);
             file.changed(0);
             break;
         };
@@ -480,21 +492,38 @@ pub const App = struct {
     fn record(app: *App, change: Change) !void {
         app.toasts.dismiss(app.undo_toast);
         try app.history.do(app, change);
+        // What was to try again is gone with the redo branch.
+        app.undo_failed = false;
     }
 
     /// Undo or redo from anywhere: the toast, the shortcuts. One that
     /// couldn't (no memory) says so and offers Undo again.
     fn edit(app: *App, f: *zui.Ui.Frame, op: zui.Ui.EditOp) !void {
         app.toasts.dismiss(app.undo_toast);
-        if (app.history.edit(f, app, op)) |_| {
+        try app.edited(f, op, app.history.edit(f, app, op));
+    }
+
+    /// The toast's Undo: the issues' history's, whatever field had the
+    /// keys last frame.
+    fn undoFromToast(app: *App, f: *zui.Ui.Frame) !void {
+        app.toasts.dismiss(app.undo_toast);
+        try app.edited(f, .undo, app.history.undo(app));
+    }
+
+    /// After an undo or redo: true when the issues' history did it.
+    fn edited(app: *App, f: *zui.Ui.Frame, op: zui.Ui.EditOp, result: anyerror!bool) !void {
+        if (result) |here| {
             app.undo_failed = false;
-            // The issue in the drawer undone away: nothing left to edit.
-            switch (app.editing) {
+            if (here) switch (app.editing) {
+                // The issue in the drawer undone away: nothing left to edit.
                 .issue => |n| if (app.find(n) == null) {
                     app.editing = .none;
+                } else if (!app.draft.changed()) {
+                    // Its form as the issue now is, unless it holds edits.
+                    try app.openIssue(f, n);
                 },
                 else => {},
-            }
+            };
         } else |_| {
             app.undo_failed = true;
             app.failed_op = op;
@@ -595,7 +624,7 @@ pub const App = struct {
         // Clear of an open drawer, its buttons with it.
         var area = f.client;
         if (app.drawer_at) |d| area.w = @max(0, d.x - area.x);
-        if (app.hasProfile()) if (try zui.widgets.toastsIn(f, @src(), &app.toasts, area)) |id| if (id == app.undo_toast) try app.edit(f, .undo);
+        if (app.hasProfile()) if (try zui.widgets.toastsIn(f, @src(), &app.toasts, area)) |id| if (id == app.undo_toast) try app.undoFromToast(f);
         if (app.look) |l| try l.show(f);
     }
 
@@ -1914,4 +1943,60 @@ test "tasks: a Redo that fails says to try Redo again, not Undo" {
     try testing.expect(h.app.undo_failed);
     var buf: [256]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, h.app.problemText(&buf).?, "Try Redo again") != null);
+}
+
+test "tasks: a save after a failed Redo takes its warning away" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.press(.z, .{ .ctrl = true });
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    h.app.issues.gpa = failing.allocator();
+    try h.press(.z, .{ .ctrl = true, .shift = true });
+    h.app.issues.gpa = testing.allocator;
+    try testing.expect(h.app.undo_failed);
+    try h.press(.n, .{ .ctrl = true });
+    try h.fill(.{ .role = .text_input, .label = "Title" }, "Another");
+    try h.press(.s, .{ .ctrl = true });
+    try testing.expect(!h.app.undo_failed);
+}
+
+test "tasks: repeated numbers get unused ones, even beside the largest" {
+    const big = std.math.maxInt(u32);
+    const h = try Harness.createWith(null, std.fmt.comptimePrint(
+        "{{\"version\":1,\"value\":{{\"next_number\":1,\"issues\":[{{\"number\":1,\"title\":\"a\"}},{{\"number\":1,\"title\":\"b\"}},{{\"number\":{d},\"title\":\"c\"}}]}}}}",
+        .{big},
+    ));
+    defer h.destroy();
+    const list = h.app.list();
+    try testing.expectEqual(3, list.len);
+    for (list, 0..) |a, i| for (list[0..i]) |b| try testing.expect(a.number != b.number);
+}
+
+test "tasks: the delete toast's Undo brings the issue back whatever field had the keys" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.click(.{ .role = .label, .label = "ZUI-1" });
+    try h.click(.{ .role = .button, .label = "Delete" });
+    // The search field focused, with typing it could undo.
+    try h.fill(.{ .role = .search_input, .label = "Search issues" }, "Write");
+    try h.click(.{ .role = .button, .label = "Undo" });
+    try testing.expect(issue(h, 1) != null);
+}
+
+test "tasks: an undo of the open issue's saved change puts its form back as the issue is" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.click(.{ .role = .label, .label = "ZUI-1" });
+    try h.fill(.{ .role = .text_input, .label = "Title" }, "Renamed");
+    try h.press(.s, .{ .ctrl = true });
+    try h.click(.{ .role = .label, .label = "ZUI-1" });
+    zui.testing.focus(&h.ui, try h.one(.{ .role = .combobox, .label = "Status" }));
+    _ = try h.window();
+    try h.run();
+    try h.press(.z, .{ .ctrl = true });
+    try testing.expectEqualStrings("Write the tutorial", issue(h, 1).?.title.items);
+    try testing.expectEqualStrings("Write the tutorial", h.app.draft.values.title.items);
 }
