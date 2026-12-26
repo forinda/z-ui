@@ -2198,6 +2198,7 @@ test "xps (#979 review 5): matrices, colours, points and boxes past their length
     @memcpy(long[0..11], "1,0,0,1,0,0");
     try testing.expect(matrix(long[0..11]) != null);
     try testing.expect(matrix(&long) == null);
+    @memset(&long, ' ');
     @memcpy(long[0..9], "#FF000000");
     try testing.expect(parseColor(long[0..9]) != null);
     try testing.expect(parseColor(&long) == null);
