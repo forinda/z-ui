@@ -22,6 +22,7 @@ const gif = @import("gif.zig");
 const webp = @import("webp.zig");
 const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
+const icns = @import("icns.zig");
 const qoi = @import("qoi.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -67,6 +68,8 @@ pub const Kind = enum {
     psd,
     /// #971: OpenEXR.
     exr,
+    /// #969: Apple icon images.
+    icns,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -90,6 +93,7 @@ pub const Kind = enum {
             .dds => "DDS",
             .psd => "PSD",
             .exr => "OpenEXR",
+            .icns => "ICNS",
         };
     }
 };
@@ -104,18 +108,19 @@ pub const mimes = [_][]const u8{
     "image/x-targa",           "image/tga",                "image/x-xpixmap",           "image/x-xpm",                   "image/x-xbitmap",
     "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",            "image/x-hdr",
     "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",             "image/x-exr",
+    "image/icns",              "image/x-icns",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png", "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
-    "*.PNG", "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
-    "*.jp2", "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
-    "*.qoi", "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
-    "*.PNM", "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
-    "*.tif", "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic", "*.HDR", "*.PIC", "*.dds",  "*.DDS",
-    "*.psd", "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",
+    "*.png", "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico",  "*.cur",  "*.svg",  "*.pdf",
+    "*.PNG", "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO",  "*.CUR",  "*.SVG",  "*.PDF",
+    "*.jp2", "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K",  "*.J2C",  "*.JPX",  "*.JPF",
+    "*.qoi", "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam",  "*.PBM",  "*.PGM",  "*.PPM",
+    "*.PNM", "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM",  "*.XBM",  "*.apng", "*.APNG",
+    "*.tif", "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic", "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
+    "*.psd", "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR", "*.icns", "*.ICNS",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -233,6 +238,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (dds.isDds(bytes)) return .dds;
     if (psd.isPsd(bytes)) return .psd;
     if (exr.isExr(bytes)) return .exr;
+    if (icns.isIcns(bytes)) return .icns;
     if (pnm.sniff(bytes)) return .pnm;
     if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
     if (xpm.isXpm(bytes)) return .xpm;
@@ -325,6 +331,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
             inline else => |x| x,
         } },
         .exr => .{ .image = try exr.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .icns => .{ .image = try icns.decode(gpa, bytes, .{ .size = opts.icon_size, .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -386,6 +393,7 @@ const fixtures = struct {
     const dds_file = @embedFile("testdata/dds/bc7odd.dds");
     const psd_file = @embedFile("testdata/psd/rgba.psd");
     const exr_file = @embedFile("testdata/exr/piz_smooth_half.exr");
+    const icns_file = @embedFile("testdata/icns/png.icns");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -446,6 +454,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.dds, sniff(fixtures.dds_file).?);
     try testing.expectEqual(Kind.psd, sniff(fixtures.psd_file).?);
     try testing.expectEqual(Kind.exr, sniff(fixtures.exr_file).?);
+    try testing.expectEqual(Kind.icns, sniff(fixtures.icns_file).?);
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/psd/no_composite.psd"), .{}));
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
@@ -477,6 +486,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.dds_file, Kind.dds },
         .{ fixtures.psd_file, Kind.psd },
         .{ fixtures.exr_file, Kind.exr },
+        .{ fixtures.icns_file, Kind.icns },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -496,6 +506,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .dds => try dds.decode(gpa, c[0], .{}),
             .psd => try psd.decode(gpa, c[0], .{}),
             .exr => try exr.decode(gpa, c[0], .{}),
+            .icns => try icns.decode(gpa, c[0], .{ .size = (Options{}).icon_size }),
             else => unreachable,
         };
         defer want.deinit(gpa);

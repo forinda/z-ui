@@ -275,6 +275,7 @@ pub const media = struct {
     pub const tiff = @import("media/tiff.zig");
     /// ICO and CUR files: the image nearest a size decoded.
     pub const ico = @import("media/ico.zig");
+    pub const icns = @import("media/icns.zig");
     /// WebP files, lossy and lossless, still or animated.
     pub const webp = @import("media/webp.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -549,6 +550,7 @@ test {
     _ = @import("media/xpm.zig");
     _ = @import("media/tiff.zig");
     _ = @import("media/ico.zig");
+    _ = @import("media/icns.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");
