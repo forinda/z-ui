@@ -82,17 +82,17 @@ pub const mimes = [_][]const u8{
     "image/jp2",               "image/jpx",                "image/j2k",               "image/qoi",                     "image/x-portable-anymap",
     "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap", "image/x-portable-arbitrarymap", "image/x-tga",
     "image/x-targa",           "image/tga",                "image/x-xpixmap",         "image/x-xpm",                   "image/x-xbitmap",
-    "image/x-xbm",
+    "image/x-xbm",             "image/apng",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg", "*.pdf",
-    "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG", "*.PDF",
-    "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF",
-    "*.qoi", "*.QOI", "*.pbm",  "*.pgm", "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM", "*.PPM",
-    "*.PNM", "*.PAM", "*.tga",  "*.TGA", "*.xpm",  "*.xbm", "*.XPM", "*.XBM",
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
+    "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
+    "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
+    "*.qoi", "*.QOI", "*.pbm",  "*.pgm", "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
+    "*.PNM", "*.PAM", "*.tga",  "*.TGA", "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -264,7 +264,8 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
     if (bytes.len > opts.max_bytes) return error.TooLarge;
     const total = opts.max_pixels *| 2;
     const value: Media.Value = switch (kind) {
-        .png => .{ .image = try png.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        // #964: an APNG an animation, any other PNG its image.
+        .png => stillOrAnimated(gpa, try png.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
         .jpeg => .{ .image = try jpeg.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .bmp => .{ .image = try bmp.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         // ponytail: a cursor's hotspot isn't kept; `ico.decode` has it.
@@ -334,6 +335,7 @@ const fixtures = struct {
     const tga_old = @embedFile("testdata/tga/old24.tga");
     const xpm_file = @embedFile("testdata/xpm/hex2.xpm");
     const xbm_file = @embedFile("testdata/xpm/x10.xbm");
+    const apng_file = @embedFile("testdata/apng/dispose.png");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -422,11 +424,15 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         defer want.deinit(gpa);
         try expectSamePixels(want.image, m.value.image);
     }
-    inline for (.{ .{ fixtures.gif_file, Kind.gif }, .{ fixtures.webp_anim, Kind.webp } }) |c| {
+    inline for (.{ .{ fixtures.gif_file, Kind.gif }, .{ fixtures.webp_anim, Kind.webp }, .{ fixtures.apng_file, Kind.png } }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
         try testing.expectEqual(c[1], m.kind);
-        const want = if (c[1] == .gif) try gif.decode(gpa, c[0], .{}) else try webp.decodeAnimation(gpa, c[0], .{});
+        const want = switch (c[1]) {
+            .gif => try gif.decode(gpa, c[0], .{}),
+            .png => try png.decodeAnimation(gpa, c[0], .{}),
+            else => try webp.decodeAnimation(gpa, c[0], .{}),
+        };
         defer want.deinit(gpa);
         const got = m.value.animation;
         try testing.expect(want.frames.len > 1);
