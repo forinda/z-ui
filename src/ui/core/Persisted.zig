@@ -59,6 +59,9 @@ pub const Options = struct {
     max_bytes: usize = 1 << 20,
     /// How long after the first change a save comes.
     save_delay_ms: u32 = 1000,
+    /// A file's most values (`max_values` by default): an app keeping
+    /// a large `max_bytes` raises it with it.
+    max_values: usize = max_values,
 };
 
 /// A file's deepest nesting of objects and arrays, and its most values
@@ -204,7 +207,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             };
             var keep = false;
             defer if (!keep) gpa.free(bytes);
-            switch (try read(gpa, bytes, opts.max_bytes)) {
+            switch (try read(gpa, bytes, opts.max_bytes, opts.max_values)) {
                 .ok => |r| {
                     value_mod.freeValue(gpa, T, &p.value);
                     p.value = r.value;
@@ -381,7 +384,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             try writeBytes(p.io, p.dir, p.name, p.upgraded_from, bytes, &p.old, p.gpa);
         }
 
-        /// The file's bytes (owned), within `Options.max_bytes`, `max_depth` and `max_values`.
+        /// The file's bytes (owned), within `Options.max_bytes`, `max_depth` and `Options.max_values`.
         fn serialize(p: *const Self) SaveError![]u8 {
             var out: std.Io.Writer.Allocating = .init(p.gpa);
             defer out.deinit();
@@ -393,7 +396,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             out.writer.writeByte('\n') catch return error.OutOfMemory;
             if (out.written().len > p.opts.max_bytes) return error.TooLarge;
             // What its own load would refuse is never written over a good file.
-            if (!bounded(out.written())) return error.TooLarge;
+            if (!bounded(out.written(), p.opts.max_values)) return error.TooLarge;
             return out.toOwnedSlice() catch error.OutOfMemory;
         }
 
@@ -414,9 +417,9 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         };
 
         /// `bytes` read (untrusted): its version's shape upgraded to `T`.
-        fn read(gpa: std.mem.Allocator, bytes: []const u8, max: usize) error{OutOfMemory}!Read {
+        fn read(gpa: std.mem.Allocator, bytes: []const u8, max: usize, values: usize) error{OutOfMemory}!Read {
             if (bytes.len > max) return .broken;
-            if (!bounded(bytes)) return .broken;
+            if (!bounded(bytes, values)) return .broken;
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             // Duplicate keys are an error (std.json's default).
@@ -500,10 +503,10 @@ fn writeBytes(io: std.Io, dir: []const u8, name: []const u8, from: ?u32, bytes: 
     syncDir(io, d);
 }
 
-/// Whether `bytes` (untrusted) stay within `max_depth` and `max_values`:
+/// Whether `bytes` (untrusted) stay within `max_depth` and `limit` values:
 /// a scan with no tree, so a file of brackets costs a bit a level. JSON
 /// that doesn't scan is false too.
-fn bounded(bytes: []const u8) bool {
+fn bounded(bytes: []const u8, limit: usize) bool {
     // The scanner's stack (a bit a level) in a buffer of its own: past
     // it is past `max_depth` anyway, and nothing here can run out.
     var stack: [256]u8 = undefined; // a first growth is 65 bytes: 520 levels
@@ -519,7 +522,7 @@ fn bounded(bytes: []const u8) bool {
             else => continue, // ends and pieces of one value
         }
         values += 1;
-        if (values > max_values) return false;
+        if (values > limit) return false;
     }
 }
 
@@ -846,6 +849,29 @@ test "#835 review: a save its own load would refuse (past max_values) fails and 
     try t.expectFile("state.json", "{\"version\":1,\"value\":{}}");
 }
 
+test "#1005 review: Options.max_values raises the values a file may hold, and a save keeps to it" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+    try bytes.appendSlice(testing.allocator, "{\"version\":1,\"value\":{\"items\":[");
+    for (0..max_values / 2) |i| try bytes.appendSlice(testing.allocator, if (i == 0) "{}" else ",{}");
+    try bytes.appendSlice(testing.allocator, "]}}");
+    try t.put("state.json", bytes.items);
+    const opts: Options = .{ .max_bytes = 16 << 20, .max_values = 1 << 20 };
+    {
+        var p = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", opts);
+        defer p.deinit();
+        try testing.expectEqual(null, p.problem);
+        try testing.expectEqual(max_values / 2, p.value.items.items.len);
+        try p.save();
+    }
+    // The default still refuses it, as saved (five values an item).
+    var q = try Plain.load(testing.allocator, testing.io, t.path(), "state.json", .{ .max_bytes = 16 << 20 });
+    defer q.deinit();
+    try testing.expect(q.problem != null);
+}
+
 test "#838 Persisted: a version 1 file is upgraded to 2, its bytes kept as .v1 by the first save" {
     var t: Tmp = .init();
     defer t.deinit();
@@ -1031,7 +1057,7 @@ test "#838 Persisted: every prefix and byte flip of a file reads without a panic
 }
 
 fn readAndFree(comptime P: type, bytes: []const u8) !usize {
-    switch (try P.read(testing.allocator, bytes, 1 << 20)) {
+    switch (try P.read(testing.allocator, bytes, 1 << 20, max_values)) {
         .ok => |r| {
             var v = r.value;
             value_mod.freeValue(testing.allocator, @TypeOf(v), &v);
