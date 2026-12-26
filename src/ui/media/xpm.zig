@@ -231,7 +231,9 @@ fn colorLine(rest: []const u8) ?u32 {
     var end: usize = 0;
     while (true) {
         const tok = it.next();
-        const at_key = if (tok) |t| isKey(t) else true;
+        // A key's name is a value while the key before still has none:
+        // `s c c red` names the symbol "c".
+        const at_key = if (tok) |t| isKey(t) and (current == null or end > start) else true;
         if (at_key) {
             if (current) |k| if (k < keys.len) {
                 if (end <= start) return null; // a key with no value
@@ -281,12 +283,12 @@ fn colorOf(text: []const u8) ?u32 {
     return Bitmap.pack(.{ .r = 0, .g = 0, .b = 0, .a = 255 }) | named(text);
 }
 
-/// A colour name's RGB (spaces and case aside): X11's where it differs
+/// A colour name's RGB (spaces, tabs and case aside): X11's where it differs
 /// from CSS, its gray levels, CSS's; unknown ones black.
 fn named(text: []const u8) u24 {
     var buf: [48]u8 = undefined;
     var n: usize = 0;
-    for (text) |c| if (c != ' ') {
+    for (text) |c| if (c != ' ' and c != '\t') {
         if (n == buf.len) return 0;
         buf[n] = std.ascii.toLower(c);
         n += 1;
@@ -383,6 +385,18 @@ test "#973: XPM keys: c preferred in any order, g, mono, names with spaces, #rgb
         pix(119, 136, 153, 255), pix(135, 206, 250, 255), pix(127, 127, 127, 255),
         pix(255, 255, 255, 255), pix(240, 240, 240, 255), pix(255, 0, 0, 255),
     }, img.pixels);
+}
+
+test "#973: XPM keys taken as values while the key before has none; tabs inside a colour's name" {
+    // `s c`: the symbolic name is "c"; then `c red`.
+    try testing.expectEqual(colorLine("c red"), colorLine("s c c red"));
+    try testing.expectEqual(colorLine("c red"), colorLine("s s c red"));
+    try testing.expect(colorLine("c red").? != Bitmap.pack(.{ .r = 0, .g = 0, .b = 0, .a = 255 }));
+    // A key with no value still refused.
+    try testing.expectEqual(@as(?u32, null), colorLine("s sym c"));
+    // light<TAB>slate gray, as lightslategray.
+    try testing.expectEqual(colorLine("c lightslategray"), colorLine("c light\tslate gray"));
+    try testing.expect(colorLine("c lightslategray").? != Bitmap.pack(.{ .r = 0, .g = 0, .b = 0, .a = 255 }));
 }
 
 test "#973: XPM: None transparent, comments anywhere, a file cut short keeps its rows" {

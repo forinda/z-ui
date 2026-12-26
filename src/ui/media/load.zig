@@ -213,13 +213,14 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (tiff.isTiff(bytes)) return .tiff;
     if (pnm.sniff(bytes)) return .pnm;
     if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
-    if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
     if (xpm.isXpm(bytes)) return .xpm;
     if (xpm.isXbm(bytes)) return .xbm;
     if (starts(u8, bytes, jpeg2000.jp2_signature) or starts(u8, bytes, jpeg2000.codestream_signature)) return .jpeg2000;
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
     if (svgRoot(bytes)) return .svg;
+    // By name only after every signature: a TGA's header is loose.
+    if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
     // Last: the loosest match (readers allow junk before the header).
     if (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) return .pdf;
     return null;
@@ -349,6 +350,14 @@ const fixtures = struct {
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\"/></svg>";
 };
+
+test "#966: a name ending in .tga never outranks a signature: a cursor whose header also reads as a TGA's" {
+    // A CUR (reserved 0, type 2, one image) whose entry's hotspot and
+    // size read as a 1 × 1, 24-bit true colour TGA header.
+    const cur = [_]u8{ 0, 0, 2, 0, 1, 0, 2, 2, 0, 0, 0, 0, 1, 0, 0x01, 0x00, 0x18, 0x00, 22, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect(tga.headerOk(&cur));
+    try std.testing.expectEqual(Kind.ico, sniffNamed(&cur, "x.tga").?);
+}
 
 test "#966: a TGA without its footer only by its name, never by its content alone" {
     try testing.expectEqual(@as(?Kind, null), sniff(fixtures.tga_old));

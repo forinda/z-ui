@@ -62,18 +62,22 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
 
     var seen: [64]Px = @splat(.{ .r = 0, .g = 0, .b = 0, .a = 0 });
     var px: Px = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    // The end marker isn't chunks: a stream that ends early never reads
+    // its bytes as ops.
+    const end_marker = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 1 };
+    const data = if (bytes.len >= 14 + end_marker.len and std.mem.endsWith(u8, bytes, &end_marker)) bytes[0 .. bytes.len - end_marker.len] else bytes;
     var at: usize = 14;
     var i: usize = 0;
     while (i < pixels.len) {
-        const op = byte(bytes, at) orelse break;
+        const op = byte(data, at) orelse break;
         var run: usize = 1;
         if (op == 0xfe) { // RGB
-            const c = bytes[at + 1 ..];
+            const c = data[at + 1 ..];
             if (c.len < 3) break;
             px = .{ .r = c[0], .g = c[1], .b = c[2], .a = px.a };
             at += 4;
         } else if (op == 0xff) { // RGBA
-            const c = bytes[at + 1 ..];
+            const c = data[at + 1 ..];
             if (c.len < 4) break;
             px = .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] };
             at += 5;
@@ -89,7 +93,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
                 at += 1;
             },
             2 => { // LUMA: green's change biased by 32, the others' from it by 8
-                const next = byte(bytes, at + 1) orelse break;
+                const next = byte(data, at + 1) orelse break;
                 const dg = (op & 63) -% 32;
                 px.r +%= dg -% 8 +% (next >> 4);
                 px.g +%= dg;
@@ -192,6 +196,16 @@ test "#965: a stream cut short keeps what it gave, the rest transparent; a run p
     const whole = try decode(testing.allocator, f, .{});
     defer whole.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, &.{ pix(9, 9, 9, 255), pix(9, 9, 9, 255), pix(9, 9, 9, 255), pix(9, 9, 9, 255) }, whole.pixels);
+}
+
+test "#965: a stream that ends early keeps its end marker out of the pixels" {
+    // 2 × 1, one RGB pixel (25, 0, 0) in index slot 0, then the marker:
+    // its zero bytes are no INDEX ops, the second pixel stays empty.
+    var buf: [64]u8 = undefined;
+    const f = file(&buf, 2, 1, 3, 0, &.{ 0xfe, 25, 0, 0 });
+    const img = try decode(testing.allocator, f, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ pix(25, 0, 0, 255), 0 }, img.pixels);
 }
 
 test "#965: headers refused: the signature, channels, colorspace, a size of 0, one past max_pixels before allocating" {

@@ -144,7 +144,12 @@ fn header(r: *Reader, magic: u8) Error!Header {
     const bits = magic == '1' or magic == '4';
     const maxval: u32 = if (bits) 1 else try r.field(65535);
     if (width == 0 or height == 0 or maxval == 0) return error.Malformed;
-    // One white space character ends the header (plain rasters skip on).
+    // A comment may come first (Netpbm: before the white space that
+    // delimits the raster), then one white space character ends the
+    // header (plain rasters skip on).
+    if (r.at < r.bytes.len and r.bytes[r.at] == '#') {
+        while (r.at < r.bytes.len and r.bytes[r.at] != '\n' and r.bytes[r.at] != '\r') r.at += 1;
+    }
     if (r.at < r.bytes.len and !isSpace(r.bytes[r.at])) return error.Malformed;
     const layout: Layout = if (magic == '3' or magic == '6') .rgb else .gray;
     return .{ .width = width, .height = height, .maxval = maxval, .layout = layout, .raster = @min(r.at + 1, r.bytes.len) };
@@ -374,6 +379,17 @@ test "#967: hostile headers: huge numbers, maxval 0 or past 65535, a size past m
     try testing.expect(!sniff("P7 "));
     try testing.expect(!sniff("P6x"));
     try testing.expect(sniff("P6#c\n"));
+}
+
+test "#967: a comment right after the last header number, before the raster's one white space character" {
+    const gpa = testing.allocator;
+    const img = try decode(gpa, "P5 1 1 255#comment\n\x7f", .{});
+    defer img.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0xff7f7f7f), img.pixels[0]);
+    // The delimiter is one character: a space after it is a sample.
+    const sp = try decode(gpa, "P5 1 1 255#c\n ", .{});
+    defer sp.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0xff202020), sp.pixels[0]);
 }
 
 test "#967: samples past maxval Malformed, plain and binary; a raster cut short keeps its rows, the rest transparent" {

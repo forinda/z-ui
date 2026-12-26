@@ -135,19 +135,22 @@ fn parse(bytes: []const u8) Error!Header {
 /// What the alpha bits are: the extension area's attributes type when
 /// there is one, else the descriptor's attribute bits.
 fn alphaOf(bytes: []const u8, h: Header) Alpha {
-    if (hasFooter(bytes)) {
-        const ext = std.mem.readInt(u32, bytes[bytes.len - footer_len ..][0..4], .little);
-        if (ext >= h.data_at and ext <= bytes.len - footer_len and bytes.len - footer_len - ext >= extension_len and
-            std.mem.readInt(u16, bytes[ext..][0..2], .little) == extension_len)
-        {
-            return switch (bytes[ext + 494]) {
-                3 => .straight,
-                4 => .premultiplied,
-                else => .none,
-            };
-        }
-    }
+    if (extensionAt(bytes, h)) |ext| return switch (bytes[ext + 494]) {
+        3 => .straight,
+        4 => .premultiplied,
+        else => .none,
+    };
     return if (h.alpha_bits > 0) .straight else .none;
+}
+
+/// Where the footer's extension area is, when it names one that fits
+/// between the pixels' start and the footer and says its own length.
+fn extensionAt(bytes: []const u8, h: Header) ?usize {
+    if (!hasFooter(bytes)) return null;
+    const ext = std.mem.readInt(u32, bytes[bytes.len - footer_len ..][0..4], .little);
+    if (ext >= h.data_at and ext <= bytes.len - footer_len and bytes.len - footer_len - ext >= extension_len and
+        std.mem.readInt(u16, bytes[ext..][0..2], .little) == extension_len) return ext;
+    return null;
 }
 
 /// A colour of `bits` bits from `raw`, gray or not, as a pixel.
@@ -209,8 +212,10 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     @memset(pixels, 0);
     const size = bytesOf(h.depth);
     var data = bytes[h.data_at..];
-    // A footer's bytes aren't pixels.
-    if (hasFooter(bytes)) data = data[0..data.len -| footer_len];
+    // An extension area's and a footer's bytes aren't pixels.
+    if (extensionAt(bytes, h)) |ext| {
+        data = bytes[h.data_at..ext];
+    } else if (hasFooter(bytes)) data = data[0..data.len -| footer_len];
     var at: usize = 0;
     var i: usize = 0;
     while (i < pixels.len) {
@@ -350,6 +355,15 @@ test "#966: a footer's bytes are never pixels: a file cut short with its footer 
     const img = try decode(testing.allocator, f, .{});
     defer img.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, &.{ pix(3, 2, 1, 255), 0, 0, 0 }, img.pixels);
+}
+
+test "#966: an extension area's bytes are never pixels either: a file cut short with its extension and footer kept" {
+    var buf: [600]u8 = undefined;
+    const f = withExtension(&buf, .{ 1, 2, 3, 255 }, 8, 0);
+    f[12] = 2; // two pixels wide: the second's bytes are cut off
+    const img = try decode(testing.allocator, f, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), img.pixels[1]);
 }
 
 test "#966: run-length: runs across a row's end, a run past the last pixel stops there, a cut-short file keeps what came" {

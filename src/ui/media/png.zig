@@ -338,10 +338,13 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     var p = try parse(gpa, bytes, .{ .max_pixels = opts.max_pixels });
     defer p.deinit(gpa);
     const h = p.header;
-    const area = @as(usize, h.width) * h.height;
+    // Checked: the caps may allow sizes memory can't count.
+    const area = std.math.mul(usize, h.width, h.height) catch return error.TooLarge;
     var col: Colour = undefined;
     col.init(&p);
     const anim = p.animation orelse {
+        // A still image's one frame counts against all of it too.
+        if (area > opts.max_total_pixels) return error.TooLarge;
         const frames = try gpa.alloc(Frame, 1);
         errdefer gpa.free(frames);
         frames[0] = .{ .pixels = try pixelsOf(gpa, &p, &col, h.width, h.height, p.idat.items), .delay_ms = 0 };
@@ -349,7 +352,8 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     };
     // Every frame a canvas, and the canvas and what one disposal puts
     // back; a frame at least `min_frame_cost`, so tiny ones count too.
-    if ((@as(u64, p.frames.items.len) + 2) * @max(area, min_frame_cost) > opts.max_total_pixels) return error.TooLarge;
+    const cost = std.math.mul(u64, @as(u64, p.frames.items.len) + 2, @max(area, min_frame_cost)) catch return error.TooLarge;
+    if (cost > opts.max_total_pixels) return error.TooLarge;
     const canvas = try gpa.alloc(u32, area);
     defer gpa.free(canvas);
     @memset(canvas, 0);
@@ -363,22 +367,26 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     for (p.frames.items, 0..) |f, k| {
         const c = f.control;
         const stream = if (k == 0 and p.default_is_frame) p.idat.items else f.stream.items;
-        const pix = try pixelsOf(gpa, &p, &col, c.width, c.height, stream);
-        defer gpa.free(pix);
         // A first frame's "previous" is the empty canvas (APNG §4.2):
         // putting it back clears.
         const dispose = c.dispose;
-        if (dispose == 2) for (0..c.height) |y| {
-            const at = (c.y + y) * h.width + c.x;
-            @memcpy(saved[at..][0..c.width], canvas[at..][0..c.width]);
-        };
-        for (0..c.height) |y| {
-            const row = canvas[(c.y + y) * h.width + c.x ..][0..c.width];
-            const src = pix[y * c.width ..][0..c.width];
-            if (c.blend == 0) {
-                @memcpy(row, src);
-            } else for (row, src) |*d, s| {
-                d.* = over(s, d.*);
+        {
+            // The frame's own pixels freed before the canvas is copied:
+            // the budget counts the canvas, what's saved and the frames.
+            const pix = try pixelsOf(gpa, &p, &col, c.width, c.height, stream);
+            defer gpa.free(pix);
+            if (dispose == 2) for (0..c.height) |y| {
+                const at = (c.y + y) * h.width + c.x;
+                @memcpy(saved[at..][0..c.width], canvas[at..][0..c.width]);
+            };
+            for (0..c.height) |y| {
+                const row = canvas[(c.y + y) * h.width + c.x ..][0..c.width];
+                const src = pix[y * c.width ..][0..c.width];
+                if (c.blend == 0) {
+                    @memcpy(row, src);
+                } else for (row, src) |*d, s| {
+                    d.* = over(s, d.*);
+                }
             }
         }
         out.appendAssumeCapacity(.{ .pixels = try gpa.dupe(u32, canvas), .delay_ms = c.delay_ms });
@@ -1377,6 +1385,76 @@ test "#964: APNG rules: acTL after IDAT a still image, fcTL without acTL ignored
         try testing.expectEqual(30, a.frames[0].delay_ms);
     }
 }
+
+test "#964: budgets: a still PNG counted against max_total_pixels; areas and costs past 64 bits refused; a frame's pixels freed before the canvas is copied" {
+    // A plain 2 × 2: four pixels, within four, past three.
+    const still = try apng(2, 2, &.{.{ .idat = .{ .w = 2, .h = 2, .rgba = .{ 1, 2, 3, 255 } } }});
+    defer testing.allocator.free(still);
+    const a = try decodeAnimation(testing.allocator, still, .{ .max_pixels = 4, .max_total_pixels = 4 });
+    a.deinit(testing.allocator);
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, still, .{ .max_pixels = 4, .max_total_pixels = 3 }));
+    // 2^31 - 1 a side, three frames, no caps: the cost overflows u64.
+    const big = 2147483647;
+    const huge = try apng(big, big, &.{
+        .{ .actl = .{ 3, 0 } },
+        .{ .fctl = .{ .seq = 0, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .idat = .{ .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+        .{ .fctl = .{ .seq = 1, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .fdat = .{ .seq = 2, .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+        .{ .fctl = .{ .seq = 3, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .fdat = .{ .seq = 4, .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+    });
+    defer testing.allocator.free(huge);
+    const max = std.math.maxInt(u64);
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, huge, .{ .max_pixels = max, .max_total_pixels = max }));
+    // One 64 × 64 frame: at most three canvases' worth alive at once
+    // (canvas, saved, the frame given back), as its budget counts.
+    const one = try apng(64, 64, &.{
+        .{ .actl = .{ 1, 0 } },
+        .{ .fctl = .{ .seq = 0, .w = 64, .h = 64, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .idat = .{ .w = 64, .h = 64, .rgba = .{ 9, 9, 9, 255 } } },
+    });
+    defer testing.allocator.free(one);
+    var w: Watch = .{ .child = testing.allocator, .size = 64 * 64 * 4 };
+    const b = try decodeAnimation(w.allocator(), one, .{ .max_total_pixels = 3 * 4096 });
+    b.deinit(w.allocator());
+    try testing.expect(w.peak <= 3);
+}
+
+/// Test helper: an allocator counting how many blocks of `size` bytes are
+/// alive at once (`peak`).
+const Watch = struct {
+    child: std.mem.Allocator,
+    size: usize,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(w: *Watch) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        const p = w.child.rawAlloc(len, a, ra) orelse return null;
+        if (len == w.size) {
+            w.live += 1;
+            w.peak = @max(w.peak, w.live);
+        }
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        if (m.len == w.size) w.live -= 1;
+        w.child.rawFree(m, a, ra);
+    }
+};
 
 test "#964: every prefix and byte flips of an APNG never crash; out of memory cleanly" {
     const seed = @embedFile("testdata/apng/dispose.png");
