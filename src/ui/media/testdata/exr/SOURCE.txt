@@ -1,0 +1,18 @@
+Two sources, both decoded by ffmpeg 7 into the references (<name>.f32: planar 32-bit floats,
+G, B, R and A, or Y for zip_y):
+  ffmpeg -i <name>.exr -f rawvideo -pix_fmt gbrapf32le <name>.f32   (gbrpf32le without A)
+
+- make_fixtures.py (python3 -I make_fixtures.py in this folder): an OpenEXR encoder of its
+  own, its PIZ wavelet and Huffman coder as OpenEXR's ImfWav.cpp and ImfHuf.cpp write them
+  and PXR24 as ImfPxr24Compressor.cpp: scanline and tiled files, RLE, ZIPS, ZIP, PIZ, PXR24,
+  half, float and mixed channels, a data window inside its display window. The noisy
+  23 x 37 PIZ files (piz_half, piz_float, tiled_piz) store some chunks raw (PIZ came out
+  larger); the piz_smooth_* and piz_tiled_smooth files compress every chunk. mixed is
+  checked against the others (ffmpeg doesn't read mixed depths).
+- ff_<compression>_<half|float>.exr: written by ffmpeg's own encoder from a lavfi gradient:
+  ffmpeg -f lavfi -i "gradients=s=29x19:c0=0x204080:c1=0xffe0a0:seed=3,format=gbrapf32le,
+    geq=r='r(X,Y)*3':g='g(X,Y)':b='b(X,Y)*0.5':a='alpha(X,Y)'" -frames:v 1 -c:v exr
+    -compression <none|rle|zip1|zip16> -format <half|float> ff_<...>.exr
+
+ffmpeg reads floats exactly; halves through a 16-bit path held to 0..1, so those are compared
+within 1e-3 of that. None of it is a creative work; all is free to use.

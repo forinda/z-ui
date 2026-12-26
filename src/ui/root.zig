@@ -255,6 +255,16 @@ pub const media = struct {
     pub const bmp = @import("media/bmp.zig");
     /// #965: QOI images.
     pub const qoi = @import("media/qoi.zig");
+    /// #972: Radiance HDR images, tone-mapped (or as linear light).
+    pub const hdr = @import("media/hdr.zig");
+    /// #970: DDS textures, their top mip.
+    pub const dds = @import("media/dds.zig");
+    /// #968: PSD and PSB images, their merged image.
+    pub const psd = @import("media/psd.zig");
+    /// #971: OpenEXR images, tone-mapped (or as linear light).
+    pub const exr = @import("media/exr.zig");
+    /// #972: the tone curve HDR decoders share.
+    pub const tonemap = @import("media/tonemap.zig");
     /// #967: Netpbm images.
     pub const pnm = @import("media/pnm.zig");
     /// #966: TGA images.
@@ -529,6 +539,11 @@ test {
     _ = @import("media/icc.zig");
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
+    _ = @import("media/hdr.zig");
+    _ = @import("media/dds.zig");
+    _ = @import("media/psd.zig");
+    _ = @import("media/exr.zig");
+    _ = @import("media/tonemap.zig");
     _ = @import("media/pnm.zig");
     _ = @import("media/tga.zig");
     _ = @import("media/xpm.zig");
