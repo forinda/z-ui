@@ -22,6 +22,9 @@ const gif = @import("gif.zig");
 const webp = @import("webp.zig");
 const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
+const icns = @import("icns.zig");
+const heif = @import("heif.zig");
+const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -67,6 +70,12 @@ pub const Kind = enum {
     psd,
     /// #971: OpenEXR.
     exr,
+    /// #969: Apple icon images.
+    icns,
+    /// #975: HEIF images (JPEG coded; AVIF and HEIC sniffed, not read yet).
+    heif,
+    /// #979: XPS and OpenXPS documents, paged as a PDF's (`document`).
+    xps,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -90,6 +99,9 @@ pub const Kind = enum {
             .dds => "DDS",
             .psd => "PSD",
             .exr => "OpenEXR",
+            .icns => "ICNS",
+            .heif => "HEIF",
+            .xps => "XPS",
         };
     }
 };
@@ -97,25 +109,27 @@ pub const Kind = enum {
 /// The MIME types of what `load` reads (#883: a file dialog's filter,
 /// what a drop or paste is taken as), the common names of each.
 pub const mimes = [_][]const u8{
-    "image/png",               "image/jpeg",               "image/gif",                 "image/webp",                    "image/bmp",
-    "image/x-bmp",             "image/vnd.microsoft.icon", "image/x-icon",              "image/svg+xml",                 "application/pdf",
-    "image/jp2",               "image/jpx",                "image/j2k",                 "image/qoi",                     "image/x-portable-anymap",
-    "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap",   "image/x-portable-arbitrarymap", "image/x-tga",
-    "image/x-targa",           "image/tga",                "image/x-xpixmap",           "image/x-xpm",                   "image/x-xbitmap",
-    "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",            "image/x-hdr",
-    "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",             "image/x-exr",
+    "image/png",               "image/jpeg",               "image/gif",                 "image/webp",                     "image/bmp",
+    "image/x-bmp",             "image/vnd.microsoft.icon", "image/x-icon",              "image/svg+xml",                  "application/pdf",
+    "image/jp2",               "image/jpx",                "image/j2k",                 "image/qoi",                      "image/x-portable-anymap",
+    "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap",   "image/x-portable-arbitrarymap",  "image/x-tga",
+    "image/x-targa",           "image/tga",                "image/x-xpixmap",           "image/x-xpm",                    "image/x-xbitmap",
+    "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",             "image/x-hdr",
+    "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",              "image/x-exr",
+    "image/icns",              "image/x-icns",             "image/heif",                "application/vnd.ms-xpsdocument", "application/oxps",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png", "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
-    "*.PNG", "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
-    "*.jp2", "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
-    "*.qoi", "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
-    "*.PNM", "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
-    "*.tif", "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic", "*.HDR", "*.PIC", "*.dds",  "*.DDS",
-    "*.psd", "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",
+    "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp",  "*.ico",  "*.cur",  "*.svg",  "*.pdf",
+    "*.PNG",  "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP",  "*.ICO",  "*.CUR",  "*.SVG",  "*.PDF",
+    "*.jp2",  "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2",  "*.J2K",  "*.J2C",  "*.JPX",  "*.JPF",
+    "*.qoi",  "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm",  "*.pam",  "*.PBM",  "*.PGM",  "*.PPM",
+    "*.PNM",  "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm",  "*.XPM",  "*.XBM",  "*.apng", "*.APNG",
+    "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic",  "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
+    "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",  "*.icns", "*.ICNS", "*.heif", "*.hif",
+    "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -152,8 +166,9 @@ pub const Options = struct {
     max_kept: u64 = 256 << 20,
     /// An ICO or CUR's entry nearest this size (pixels); 0: the largest.
     icon_size: u32 = 0,
-    /// A PDF keeps the caller's bytes, which must then outlive the
-    /// `Media`; off, it keeps a copy of its own.
+    /// A document (PDF or XPS, #979: its pages are read from them as
+    /// they're shown) keeps the caller's bytes, which must then outlive
+    /// the `Media`; off, it keeps a copy of its own.
     borrow: bool = false,
     /// The file's name or path, a hint (#966): a TGA without its footer
     /// has no signature and is read only when this ends in `.tga`.
@@ -180,7 +195,7 @@ pub const Media = struct {
         animation: Animation,
         /// Vector paths, sharp at any size (SVG).
         vector: svg.Document,
-        /// Pages (PDF), its bytes kept as `Options.borrow` says.
+        /// Pages (PDF, XPS), its bytes kept as `Options.borrow` says.
         document: pdf.Document,
     };
 
@@ -233,6 +248,9 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (dds.isDds(bytes)) return .dds;
     if (psd.isPsd(bytes)) return .psd;
     if (exr.isExr(bytes)) return .exr;
+    if (icns.isIcns(bytes)) return .icns;
+    if (heif.isHeif(bytes)) return .heif;
+    if (xps.isXps(bytes)) return .xps;
     if (pnm.sniff(bytes)) return .pnm;
     if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
     if (xpm.isXpm(bytes)) return .xpm;
@@ -287,7 +305,7 @@ fn svgRoot(bytes: []const u8) bool {
 }
 
 /// Decodes `bytes` as the format `sniff` says. Nothing is borrowed after
-/// it returns, but a PDF's bytes with `Options.borrow`.
+/// it returns, but a document's (PDF or XPS) bytes with `Options.borrow`.
 pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Media {
     const kind = sniffNamed(bytes, opts.name) orelse return error.Unsupported;
     if (bytes.len > opts.max_bytes) return error.TooLarge;
@@ -310,6 +328,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .webp => stillOrAnimated(gpa, try webp.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
+        .xps => .{ .document = try openXps(gpa, bytes, opts) },
         .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
         .qoi => .{ .image = try qoi.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .pnm => .{ .image = try pnm.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
@@ -325,6 +344,9 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
             inline else => |x| x,
         } },
         .exr => .{ .image = try exr.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .icns => .{ .image = try icns.decode(gpa, bytes, .{ .size = opts.icon_size, .max_pixels = opts.max_pixels }) },
+        // ponytail: AV1 and HEVC items Unsupported until their codecs.
+        .heif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -361,6 +383,30 @@ fn openPdf(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.D
     return doc;
 }
 
+fn openXps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
+    const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+    errdefer if (!opts.borrow) gpa.free(kept);
+    var doc = pdf.Document.openXps(gpa, kept, .{}) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.TooLarge,
+        error.Unsupported => error.Unsupported,
+        else => error.Malformed,
+    };
+    if (!opts.borrow) doc.owned = kept;
+    return doc;
+}
+
+test "load (#979): an XPS package a document, its pages a PDF's; a plain ZIP not one" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/xps/oxps.oxps");
+    try testing.expectEqual(Kind.xps, sniff(file).?);
+    try testing.expect(sniff(@embedFile("testdata/zip/plain.zip")) == null);
+    var m = try load(gpa, file, .{});
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), m.value.document.pageCount());
+    try testing.expectError(error.Malformed, load(gpa, @embedFile("testdata/xps/cycle.xps"), .{}));
+}
+
 const testing = std.testing;
 
 const fixtures = struct {
@@ -386,6 +432,8 @@ const fixtures = struct {
     const dds_file = @embedFile("testdata/dds/bc7odd.dds");
     const psd_file = @embedFile("testdata/psd/rgba.psd");
     const exr_file = @embedFile("testdata/exr/piz_smooth_half.exr");
+    const icns_file = @embedFile("testdata/icns/png.icns");
+    const heif_file = @embedFile("testdata/heif/grid.heif");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -446,6 +494,10 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.dds, sniff(fixtures.dds_file).?);
     try testing.expectEqual(Kind.psd, sniff(fixtures.psd_file).?);
     try testing.expectEqual(Kind.exr, sniff(fixtures.exr_file).?);
+    try testing.expectEqual(Kind.icns, sniff(fixtures.icns_file).?);
+    try testing.expectEqual(Kind.heif, sniff(fixtures.heif_file).?);
+    try testing.expectEqual(Kind.heif, sniff(@embedFile("testdata/heif/av1.heif")).?);
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/heif/av1.heif"), .{}));
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/psd/no_composite.psd"), .{}));
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
@@ -477,6 +529,8 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.dds_file, Kind.dds },
         .{ fixtures.psd_file, Kind.psd },
         .{ fixtures.exr_file, Kind.exr },
+        .{ fixtures.icns_file, Kind.icns },
+        .{ fixtures.heif_file, Kind.heif },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -496,6 +550,8 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .dds => try dds.decode(gpa, c[0], .{}),
             .psd => try psd.decode(gpa, c[0], .{}),
             .exr => try exr.decode(gpa, c[0], .{}),
+            .icns => try icns.decode(gpa, c[0], .{ .size = (Options{}).icon_size }),
+            .heif => try heif.decode(gpa, c[0], .{}),
             else => unreachable,
         };
         defer want.deinit(gpa);

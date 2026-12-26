@@ -1,0 +1,6 @@
+Made by make_fixtures.py (python3 -I make_fixtures.py in this folder): plain.zip (stored, deflated
+and empty entries, an archive comment) and pieces.zip (an OPC part interleaved as [0].piece,
+[1].piece, [2].last.piece) by Python 3's zipfile; zip64.zip written by hand by the script (zipfile
+writes ZIP64's end records only past 65,535 entries or 4 GiB): a ZIP64 extra field, end record and
+locator, a classic end record of 0xffff/0xffffffff fields; Python's zipfile reads it back. text.txt
+is every entry's text. All free to use.

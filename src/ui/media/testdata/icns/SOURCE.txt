@@ -1,0 +1,10 @@
+Made by make_fixtures.py (python3 -I make_fixtures.py in this folder) with Pillow 12.1.1:
+- png.icns: icp4 (16), ic11 (16 at twice the scale), icp6 (64), ic07 (128) PNG entries written
+  by Pillow's PNG encoder, with a TOC and an icnV entry to pass over.
+- jp2.icns: an icp6 (64) JPEG 2000 entry written by Pillow's lossless JPEG 2000 encoder.
+- rle.icns: is32/s8mk, il32/l8mk, ih32/h8mk (stored raw), it32/t8mk, coded by the script.
+The icons are written by the script (Pillow's own writer makes PNG entries only, every size).
+Each <name>-<side>[x<scale>].rgba is Pillow's decode of that entry as straight RGBA, rows top
+first; the script checks they're the pictures it wrote. Pillow doesn't read ic04/ic05 ARGB
+entries, so the tests build those by hand. The pictures (bands, a gradient and noise) aren't
+creative works; all are free to use.

@@ -1,0 +1,17 @@
+Made by make_fixtures.py (python3 -I make_fixtures.py in this folder) with Pillow 12.1.1, a HEIF
+writer of its own (ISO/IEC 23008-12 and 14496-12 boxes) putting JPEG items (Annex H) in files:
+- jpeg: one item. large: the same in two extents, iloc version 2, a 64-bit mdat size. tail: an
+  mdat of size 0 (to the file's end).
+- grid: a 2 x 2 grid of 32 x 16 tiles, output 60 x 30, its data in idat.
+- alpha: an alpha auxiliary image (auxl, auxC). prem: the same, premultiplied (prem).
+- turned: clap, irot (a quarter anticlockwise), imir 0 (top to bottom), in that order.
+- av1: an AV1 item (av1C), parsed, not decoded.
+- Hostile: refs (65,025 tiles naming one 4 KiB item), cycle (a grid whose tile is itself), huge (3 x 3 tiles of 8192 x 8192 over the cap),
+  mixed (tiles of two sizes), alpha_size (an alpha of another size), colr (a colr 'prof' whose
+  bytes aren't a profile).
+Each <name>.rgba is the primary image as Pillow decodes the JPEGs and the script places, turns,
+mirrors and crops them, straight RGBA (prem.rgba premultiplied), rows top first. Checked by hand
+against ffmpeg 8.0.1's HEIF reader (its tile grids, clap, irot and imir): within 3 a channel, the
+JPEG decoders' rounding; imir 0 flips top to bottom, as ffmpeg and libheif read it. ffmpeg doesn't
+read items of several extents (large), so that one's reference is Pillow's alone. No libheif or
+MP4Box here. The pictures (gradients) aren't creative works; all are free to use.

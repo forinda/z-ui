@@ -168,6 +168,7 @@ pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;
 pub const TextAreaFoldToggle = text_area_mod.FoldToggle;
+pub const TextAreaAtomic = text_area_mod.Atomic;
 /// Most carets a text area holds.
 pub const text_area_max_carets = text_area_mod.max_carets;
 pub const VisibleLine = text_area_mod.VisibleLine;
@@ -954,4 +955,10 @@ test "#432 golden: tabs scrolled to the chosen one, a closable tab hovered (#735
         f = try t.frame(400, 200, 1);
         try Scene.build(&f);
     }
+}
+
+test "#1001: a text area's atomic ranges are named, as its other options' types" {
+    const atomic: []const TextAreaAtomic = &.{.{ .start = 0, .end = 1 }};
+    const opts: TextAreaOptions = .{ .atomic = atomic };
+    try @import("std").testing.expectEqual(@as(usize, 1), opts.atomic.len);
 }

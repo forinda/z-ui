@@ -292,6 +292,16 @@ fn byteAdvances(arena: std.mem.Allocator, r: *const text_run.Run) error{OutOfMem
     return p;
 }
 
+/// `text` in the frame's faces, shaped as one line in direction `dir`
+/// and, wider than `width`, cut with an ellipsis to fit it (#1001: a
+/// text area's placeholder).
+pub fn ellipsized(f: *Ui.Frame, text: []const u8, size: f32, width: f32, dir: bidi.Direction) error{OutOfMemory}!*const text_run.Run {
+    const sh: Shaping = .{ .faces = f.faces, .bold = false, .metrics = f.faces };
+    const r = try sh.run(f, text, size, dir);
+    if (r.width <= width) return r;
+    return truncated(f, sh, r, text, size, width, dir);
+}
+
 /// `text` (shaped as `r`) cut at a grapheme boundary so that it and an
 /// ellipsis fit in `width`, shaped in direction `dir`. At least the
 /// ellipsis. The cut is measured from `r`, then checked once shaped:

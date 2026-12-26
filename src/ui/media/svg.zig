@@ -2164,16 +2164,16 @@ fn rotationDeg(deg: f32) Transform {
 
 /// Path data (`d`) into `b`. A mistake ends the path there, keeping
 /// what came before (SVG's error handling).
-/// Path data into `b`; past `limit` segments (checked per command, so
-/// before an outline is built whole), `TooLarge`.
-fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
+/// Path data into `b`, which never holds more than `limit` segments: a
+/// command that could pass it (an arc counts as four) is `TooLarge`
+/// before it's added, so a normal return is within it.
+pub fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
     var sc: Scan = .{ .s = d };
     var cmd: u8 = 0;
     // The last curve's control point, for S and T.
     var last: enum { other, cubic, quad } = .other;
     var ctrl: Point = .{ .x = 0, .y = 0 };
     while (!sc.done()) {
-        if (b.segments.items.len > limit) return error.TooLarge;
         const c = sc.s[sc.i];
         if (std.ascii.isAlphabetic(c)) {
             if (std.mem.indexOfScalar(u8, "MmLlHhVvCcSsQqTtAaZz", c) == null) return;
@@ -2191,6 +2191,8 @@ fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
             }
         };
         var kind: @TypeOf(last) = .other;
+        const need: usize = if (std.ascii.toUpper(cmd) == 'A') 4 else 1;
+        if (b.segments.items.len + need > limit) return error.TooLarge;
         switch (std.ascii.toUpper(cmd)) {
             'M' => {
                 try b.moveTo(P.at(&sc, rel, cur) orelse return);
@@ -2376,6 +2378,14 @@ test "path data: every command, relative and absolute, implicit repeats, packed 
     try testing.expectEqual(2, b.segments.items.len);
     b.segments.clearRetainingCapacity();
     try pathData(&b, "L1 1", std.math.maxInt(usize)); // must start with M
+    // A normal return is within the limit: two segments don't fit one.
+    var lim: path.Builder = .init(testing.allocator);
+    defer lim.deinit();
+    try testing.expectError(error.TooLarge, pathData(&lim, "M0,0 L1,1", 1));
+    try testing.expect(lim.segments.items.len <= 1);
+    lim.segments.clearRetainingCapacity();
+    try pathData(&lim, "M0,0 L1,1", 2);
+    try testing.expectEqual(@as(usize, 2), lim.segments.items.len);
     try testing.expectEqual(0, b.segments.items.len);
 }
 
