@@ -1521,11 +1521,13 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
         w.monitor_outputs_next[w.monitors_next_len] = randr.crtcOutput(b) orelse 0;
         w.monitor_name_lens_next[w.monitors_next_len] = 0;
         w.monitors_next_len += 1;
-        if (randr.crtcOutput(b)) |out| if (w.rr.sizeOf(randr.crtcMode(b) orelse 0)) |px| {
+        // Its output asked for its name whether or not its mode's size is
+        // known (none known: no scale from it).
+        if (randr.crtcOutput(b)) |out| {
             w.rr_output = out;
-            w.rr_mode_px = px;
+            w.rr_mode_px = w.rr.sizeOf(randr.crtcMode(b) orelse 0) orelse .{ 0, 0 };
             return w.ask(.output);
-        };
+        }
     };
     return w.nextCrtc();
 }
@@ -1537,7 +1539,7 @@ fn takeOutput(w: *Window, bytes: ?[]const u8) Error!void {
     const i = w.monitors_next_len - 1;
     // #958: its name, cut at a character, none when not UTF-8.
     if (bytes) |b| w.monitor_name_lens_next[i] = @intCast(keepText(&w.monitor_names_next[i], randr.outputName(b)));
-    const mm = if (bytes) |b| randr.outputMm(b) else null;
+    const mm = if (bytes) |b| if (w.rr_mode_px[0] == 0) null else randr.outputMm(b) else null;
     if (mm) |size| if (randr.monitorScale(w.rr_mode_px, size)) |s120| {
         w.monitor_scales_next[i] = s120;
     } else if (!w.mm_logged) {
@@ -13665,6 +13667,21 @@ test "#958: RandR's monitors listed: names, logical sizes at each one's scale, t
     try testing.expectEqualStrings("HDMI-A-1", list[1].name);
     try testing.expectEqual([3]f32{ 1920, 1080, 2 }, [3]f32{ @floatFromInt(list[1].width), @floatFromInt(list[1].height), list[1].scale });
     try testing.expectEqual(@as(?bool, true), list[1].primary);
+}
+
+test "#958: a CRTC whose mode the resources don't list still has its output's name, at scale 1" {
+    var o = named_monitors;
+    o.crtc_modes = &.{ 0x50, 0x99 }; // 0x99: no such mode listed
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    try w.watchOutputs();
+    const list = try listedOutputs(&w);
+    defer freeOutputs(list);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("HDMI-A-1", list[1].name);
+    try testing.expectEqual(@as(f32, 1), list[1].scale);
 }
 
 test "#958: a monitor unplugged and the primary moved are changes after RandR's notify; a notify changing nothing isn't" {
