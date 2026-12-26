@@ -1,0 +1,10 @@
+XPM and XBM fixtures for src/ui/media/xpm.zig's tests (#973), made by
+make_fixtures.py: hex2.xpm (two characters a pixel, one a space, hex
+colours) with hex2.png, Pillow 12.1.1's decode of it; keys.xpm (every
+key, names with spaces, #rgb and 16-bit channels), checked against
+/usr/share/X11/rgb.txt by hand (Pillow reads only `c` keys in hex);
+pillow.xbm, written by Pillow, whose set bits are its white (X11 draws
+set bits in the foreground, black, as the tests expect); x10.xbm, X10's
+16-bit words, by hand.
+
+    python3 -I make_fixtures.py

@@ -1,0 +1,5 @@
+#define im_width 10
+#define im_height 3
+static char im_bits[] = {
+0xfe,0x03,0xef,0x03,0xff,0x01
+};

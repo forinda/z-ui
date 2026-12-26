@@ -1,0 +1,14 @@
+/* XPM */
+static char * hex2_xpm[] = {
+/* width height ncolors cpp x_hot y_hot */
+"9 5 5 2 4 2",
+"..	c #000000",
+"#a	c #FF0000",
+"Zz	c #00ff7f",
+"  	c #123456",
+"+-	c #ffffff",
+"..#aZz  +-..#aZz  ",
+"#aZz  +-..#aZz  +-",
+"Zz  +-..#aZz  +-..",
+"  +-..#aZz  +-..#a",
+"+-..#aZz  +-..#aZz"};

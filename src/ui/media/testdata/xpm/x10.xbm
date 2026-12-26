@@ -1,0 +1,8 @@
+/* X10 */
+#define x10_width 18
+#define x10_height 2
+#define x10_x_hot 1
+#define x10_y_hot 0
+static short x10_bits[] = {
+   0x0001, 0x0002,
+   0x8003, 0x0001};
