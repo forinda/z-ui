@@ -57,12 +57,16 @@ pub const Day = struct {
     astronomical_dusk: Event,
 
     /// Seconds from sunrise to sunset: 0 in polar night, a day's in
-    /// midnight sun.
+    /// midnight sun. A sunrise with no sunset after it (the sun up from
+    /// then on) counts to twelve hours after noon, a sunset with none
+    /// before it from twelve hours before.
     pub fn daylightSeconds(d: Day) i64 {
-        if (d.sunrise == .always_above) return std.time.s_per_day;
-        if (d.sunrise == .always_below) return 0;
-        if (d.sunrise != .at or d.sunset != .at) return 0;
-        return @intCast(@divFloor(d.sunset.at.ns - d.sunrise.at.ns, std.time.ns_per_s));
+        if (d.sunrise == .always_below or d.sunset == .always_below) return 0;
+        if (d.sunrise != .at and d.sunset != .at) return std.time.s_per_day;
+        const half: i96 = 12 * std.time.ns_per_hour;
+        const from = if (d.sunrise == .at) d.sunrise.at.ns else d.noon.ns - half;
+        const to = if (d.sunset == .at) d.sunset.at.ns else d.noon.ns + half;
+        return @intCast(@divFloor(@max(to - from, 0), std.time.ns_per_s));
     }
 };
 
@@ -85,12 +89,24 @@ pub fn day(date: PlainDate, latitude: f64, longitude: f64, place_zone: *const Zo
     else |_|
         @as(i128, d.epochDays()) * std.time.ns_per_day + 12 * std.time.ns_per_hour;
     // The UTC day whose solar noon (about 720 − 4 × longitude minutes)
-    // is nearest it.
+    // is nearest it: that guess and the days either side, each noon
+    // corrected by the equation of time, the nearest taken.
     const approx_min = @as(f64, @floatFromInt(@divFloor(wall_noon, std.time.ns_per_min)));
-    const day_n = @round((approx_min - 720 + 4 * longitude) / 1440);
-    const jd0 = day_n + unix_jd; // 0h UT of that day
-    var p: Place = .{ .lat = latitude, .lon = longitude, .jd0 = jd0, .day_ns = day_n * ns_per_day_f };
-    const noon_min = p.noon();
+    const guess = @round((approx_min - 720 + 4 * longitude) / 1440);
+    const wall_f: f64 = @floatFromInt(wall_noon);
+    var p: Place = undefined;
+    var noon_min: f64 = 0;
+    var best = std.math.inf(f64);
+    for ([_]f64{ guess - 1, guess, guess + 1 }) |day_n| {
+        var c: Place = .{ .lat = latitude, .lon = longitude, .jd0 = day_n + unix_jd, .day_ns = day_n * ns_per_day_f };
+        const m = c.noon();
+        const off = @abs(c.day_ns + m * std.time.ns_per_min - wall_f);
+        if (off < best) {
+            best = off;
+            p = c;
+            noon_min = m;
+        }
+    }
     return .{
         .noon = p.instant(noon_min),
         .sunrise = p.event(sunrise_altitude, true, noon_min),
@@ -125,14 +141,26 @@ const Place = struct {
 
     /// When the sun crosses `altitude` rising (or setting), in minutes
     /// after the day's 0h UT, from noon out, worked again at that time.
+    /// Above the altitude at noon's declination, the sun may still dip
+    /// under it by the midnight on the event's side (the declination
+    /// moves through the day): looked at there before saying it never
+    /// crosses.
     fn event(p: *Place, altitude: f64, rising: bool, noon_min: f64) Event {
         var t = noon_min;
-        for (0..3) |_| {
+        var at_midnight = false;
+        var i: usize = 0;
+        while (i < 3) {
             const s = solar(p.jd0 + t / 1440);
             const lat = rad(p.lat);
             const c = (@sin(rad(altitude)) - @sin(lat) * @sin(s.decl)) / (@cos(lat) * @cos(s.decl));
             if (!(c <= 1)) return .always_below; // NaN too: at a pole
-            if (c < -1) return .always_above;
+            if (c < -1) {
+                if (at_midnight) return .always_above;
+                at_midnight = true;
+                t = if (rising) noon_min - 720 else noon_min + 720;
+                continue;
+            }
+            i += 1;
             const ha = deg(std.math.acos(c));
             const transit = 720 - 4 * p.lon - s.eq_time;
             t = if (rising) transit - 4 * ha else transit + 4 * ha;
@@ -271,4 +299,67 @@ test "#1005: sunrise, sunset, noon and twilights within a minute of timeanddate.
     }
     const london = try day(.{ .year = 2026, .month = 6, .day = 21 }, 51.508, -0.126, &Zone.fixed(3600));
     try testing.expectApproxEqAbs(@as(f64, 16 * 3600 + 38 * 60 + 22), @as(f64, @floatFromInt(london.daylightSeconds())), 60);
+}
+
+/// The sun's altitude, degrees, at `lat`, `lon` at instant `i` (NOAA's
+/// hour angle from true solar time).
+fn altitudeAt(lat: f64, lon: f64, i: Instant) f64 {
+    const ns: f64 = @floatFromInt(i.ns);
+    const jd = ns / ns_per_day_f + unix_jd;
+    const s = solar(jd);
+    const ut_min = @mod(ns / std.time.ns_per_min, 1440);
+    const ha = rad(@mod(ut_min + s.eq_time + 4 * lon, 1440) / 4 - 180);
+    return deg(std.math.asin(@sin(rad(lat)) * @sin(s.decl) + @cos(rad(lat)) * @cos(s.decl) * @cos(ha)));
+}
+
+test "#1005 review: the solar day is the one whose corrected noon is nearest the wall clock's" {
+    const utc = Zone.utc;
+    const date: PlainDate = .{ .year = 2026, .month = 11, .day = 3 };
+    const d = try day(date, 0, 178, &utc);
+    const wall = try utc.instantOf(.{ .date = date, .time = .{ .hour = 12 } }, .compatible);
+    try testing.expect(@abs(d.noon.ns - wall.ns) <= 12 * std.time.ns_per_hour);
+}
+
+test "#1005 review: a short night beside midnight sun keeps its sunrise and sunset" {
+    // Tromsø, UTC+2: the 17th's sun sets at 00:29 on the 18th and the
+    // 18th's rises at 00:51; the 18th's then never sets, nor the next.
+    const z = Zone.fixed(2 * 3600);
+    const lat = 69.649;
+    const lon = 18.955;
+    const d17 = try day(.{ .year = 2026, .month = 5, .day = 17 }, lat, lon, &z);
+    try testing.expect(d17.sunset == .at);
+    try testing.expectApproxEqAbs(sunrise_altitude, altitudeAt(lat, lon, d17.sunset.at), 0.05);
+    const date: PlainDate = .{ .year = 2026, .month = 5, .day = 18 };
+    const d = try day(date, lat, lon, &z);
+    try testing.expect(d.sunrise == .at);
+    try testing.expectEqual(Event.always_above, d.sunset);
+    try testing.expectApproxEqAbs(sunrise_altitude, altitudeAt(lat, lon, d.sunrise.at), 0.05);
+    try expectAt(d.sunrise, &z, date, 0, 51);
+    // From the sunrise to noon's twelve hours after.
+    const daylight = d.daylightSeconds();
+    try testing.expect(daylight > 22 * 3600 and daylight < std.time.s_per_day);
+    const later = try day(.{ .year = 2026, .month = 5, .day = 22 }, 69.649, 18.955, &z);
+    try testing.expectEqual(Event.always_above, later.sunrise);
+}
+
+test "#1005 review: the day before the guess when its noon is nearer" {
+    // 178° W in February: the equation of time puts the guessed day's
+    // noon past midnight, the day before's just after the date begins.
+    const utc = Zone.utc;
+    const date: PlainDate = .{ .year = 2026, .month = 2, .day = 11 };
+    const d = try day(date, 0, -178, &utc);
+    const wall = try utc.instantOf(.{ .date = date, .time = .{ .hour = 12 } }, .compatible);
+    try testing.expect(@abs(d.noon.ns - wall.ns) <= 12 * std.time.ns_per_hour);
+}
+
+test "#1005 review: the midnight sun's first sunset, after midnight, with no sunrise before it" {
+    // Tromsø, 25 July 2026, UTC+2: the sun sets for the first time since
+    // May, in the small hours of the 26th.
+    const z = Zone.fixed(2 * 3600);
+    const d = try day(.{ .year = 2026, .month = 7, .day = 25 }, 69.649, 18.955, &z);
+    try testing.expectEqual(Event.always_above, d.sunrise);
+    try testing.expect(d.sunset == .at);
+    try testing.expectApproxEqAbs(sunrise_altitude, altitudeAt(69.649, 18.955, d.sunset.at), 0.05);
+    const daylight = d.daylightSeconds();
+    try testing.expect(daylight > 22 * 3600 and daylight < std.time.s_per_day);
 }
