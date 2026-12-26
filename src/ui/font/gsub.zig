@@ -82,7 +82,30 @@ pub const Item = struct {
     /// Engine's reordering reads.
     use: use_shaper.Category = .o,
     flags: Flags = .{},
+    /// Ligature properties, HarfBuzz's lig_props: a ligature's id (the
+    /// top three bits) and, on the ligature, a flag (`lig_base`) and its
+    /// component count; on a mark inside or after it (or a multiple
+    /// substitution's glyph), which component it goes with (from 1). What
+    /// GPOS's mark-to-ligature and mark-to-mark read (`ligId`, `ligComp`).
+    lig: u8 = 0,
 };
+
+const lig_base: u8 = 0x10;
+
+/// `it`'s ligature id: the ligature it is or belongs to, 0 for none.
+pub fn ligId(it: Item) u3 {
+    return @intCast(it.lig >> 5);
+}
+
+/// The component of its ligature `it` goes with (from 1); 0 for a
+/// ligature itself or a glyph in none.
+pub fn ligComp(it: Item) u4 {
+    return if (it.lig & lig_base != 0) 0 else @truncate(it.lig);
+}
+
+fn setLigMark(it: *Item, id: u3, comp: usize) void {
+    it.lig = @as(u8, id) << 5 | @as(u4, @truncate(comp));
+}
 
 /// What substitution did to a glyph, and whether its character is a
 /// letter, mark or format character (the Indic shaper's word test).
@@ -230,6 +253,7 @@ fn applyWork(gpa: std.mem.Allocator, f: *const Font, items: *std.ArrayList(Item)
         .items = items,
         .max_len = @max(64, items.items.len * 8),
         .budget = budget,
+        .next_lig = ligSeed(items.items),
     };
     var start: usize = 0;
     for (stages[0..@min(stages.len, max_stages)], ends[0..@min(stages.len, max_stages)]) |stage, end| {
@@ -299,6 +323,14 @@ pub fn wouldApply(gpa: std.mem.Allocator, f: *const Font, script: []const [4]u8,
         if (c.budget == 0) return false;
     }
     return false;
+}
+
+/// The ligature id after the highest in `items`, so a stage's new
+/// ligatures don't take one in use.
+fn ligSeed(items: []const Item) u3 {
+    var top: u3 = 0;
+    for (items) |it| top = @max(top, ligId(it));
+    return if (top == 7) 1 else top + 1;
 }
 
 /// Puts `items[start..end]` in one cluster, the least of theirs, and
@@ -409,6 +441,23 @@ const Ctx = struct {
     zero_context: bool = true,
     /// Glyphs marked `gone` and not yet taken out.
     dead: usize = 0,
+    /// The ligature id the next ligature takes (1 to 7, wrapping), past
+    /// those in the buffer (HarfBuzz's allocate_lig_id).
+    next_lig: u3 = 1,
+
+    /// A new ligature id.
+    fn newLigId(c: *Ctx) u3 {
+        const id = c.next_lig;
+        c.next_lig = if (id == 7) 1 else id + 1;
+        return id;
+    }
+
+    /// How many components `it` stands for: a ligature's count when GDEF
+    /// calls it a ligature, else 1 (HarfBuzz's get_lig_num_comps).
+    fn numComps(c: *const Ctx, it: Item) usize {
+        if (c.gdef.class(it.glyph) == 2 and it.lig & lig_base != 0) return it.lig & 0xf;
+        return 1;
+    }
 
     /// Takes `n` units of work; false when there is no more.
     pub fn spend(c: *Ctx, n: u64) bool {
@@ -564,11 +613,16 @@ const Ctx = struct {
         copy.flags.substituted = true;
         copy.flags.multiplied = n > 1;
         copy.flags.part = false;
+        // Each glyph its component number, unless it belongs to a
+        // ligature already (HarfBuzz's Sequence::apply).
+        const numbered = n > 1 and ligId(copy) == 0;
+        if (numbered) setLigMark(&copy, 0, 0);
         c.glyphs()[i] = copy;
         c.glyphs()[i].glyph = be(u16, seq, 2).?;
         copy.flags.part = true;
         for (1..n) |j| {
             copy.glyph = be(u16, seq, 2 + 2 * j).?;
+            if (numbered) setLigMark(&copy, 0, j);
             try c.items.insert(c.gpa, i + j, copy);
         }
         return i + n;
@@ -607,6 +661,7 @@ const Ctx = struct {
                 }
             }
             if (!ok) continue;
+            if (!c.probe) c.ligProps(at[0..parts]);
             // One cluster from the first component to the last, and
             // any glyphs beside them in one of its clusters, as HarfBuzz
             // merges a ligature's.
@@ -623,6 +678,47 @@ const Ctx = struct {
             return i + 1;
         }
         return null;
+    }
+
+    /// The ligature properties of a ligature of the glyphs at `at` and of
+    /// the glyphs between them and the marks after it, as HarfBuzz's
+    /// ligate_input sets them: a base and marks ligated stay a base, marks
+    /// alone a mark; else a ligature with a new id, each glyph skipped
+    /// between components numbered by the component before it, marks
+    /// after it of the last component's ligature renumbered.
+    fn ligProps(c: *Ctx, at: []const usize) void {
+        const items = c.glyphs();
+        var is_base = c.gdef.class(items[at[0]].glyph) == 1;
+        var is_mark = c.gdef.class(items[at[0]].glyph) == 3;
+        var total: usize = 0;
+        for (at, 0..) |k, p| {
+            total += c.numComps(items[k]);
+            if (p > 0 and c.gdef.class(items[k].glyph) != 3) {
+                is_base = false;
+                is_mark = false;
+            }
+        }
+        const is_ligature = !is_base and !is_mark;
+        const id: u3 = if (is_ligature) c.newLigId() else 0;
+        var last_id = ligId(items[at[0]]);
+        var last_num = c.numComps(items[at[0]]);
+        var so_far = last_num;
+        for (at[1..], 1..) |k, p| {
+            if (is_ligature) for (items[at[p - 1] + 1 .. k]) |*it| {
+                if (it.flags.gone) continue;
+                const this: usize = if (ligComp(it.*) == 0) last_num else ligComp(it.*);
+                setLigMark(it, id, so_far - last_num + @min(this, last_num));
+            };
+            last_id = ligId(items[k]);
+            last_num = c.numComps(items[k]);
+            so_far += last_num;
+        }
+        if (is_ligature) items[at[0]].lig = @as(u8, id) << 5 | lig_base | @as(u4, @truncate(total));
+        if (!is_mark and last_id != 0) for (items[at[at.len - 1] + 1 ..]) |*it| {
+            if (it.flags.gone) continue;
+            if (ligId(it.*) != last_id or ligComp(it.*) == 0) break;
+            setLigMark(it, id, so_far - last_num + @min(ligComp(it.*), last_num));
+        };
     }
 
     /// Reverse chaining single substitution (type 8, format 1): one glyph
@@ -1063,6 +1159,91 @@ test "lookup flags skip marks (GDEF class 3) between ligature components" {
         .{ .kind = 4, .subtables = &.{lig} }, // no flag: the mark blocks it
     }), try gdefTable(gpa, &.{.{ 40, 40, 3 }}));
     try testing.expectEqualSlices(u16, &.{ 5, 40, 6 }, try run(gpa, &g, &.{ 5, 40, 6 }, .{}, null));
+}
+
+test "#823: ligature properties: a ligature's id and count; marks skipped inside numbered by component; a base and marks stay a base; a multiple substitution's glyphs numbered" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const lig = try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 51, .components = &.{ 6, 8 } }}});
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .flag = 0x8, .subtables = &.{lig} }, // ignore marks
+    }), try gdefTable(gpa, &.{ .{ 40, 41, 3 }, .{ 51, 51, 2 } }));
+    // 5 mark 6 mark 8 mark: the first mark component 1, the second 2,
+    // the one after 3 (the last), as HarfBuzz numbers them.
+    var items: std.ArrayList(Item) = .empty;
+    for ([_]u16{ 5, 40, 6, 41, 8, 40 }, 0..) |g, i| try items.append(gpa, .{ .glyph = g, .byte = @intCast(i) });
+    try apply(gpa, &f, &items, .{});
+    try testing.expectEqual(4, items.items.len);
+    const id = ligId(items.items[0]);
+    try testing.expect(id != 0);
+    try testing.expectEqual(@as(u4, 0), ligComp(items.items[0]));
+    try testing.expectEqual(@as(u8, 3), items.items[0].lig & 0xf);
+    for (items.items[1..3], [_]u4{ 1, 2 }) |it, comp| {
+        try testing.expectEqual(id, ligId(it));
+        try testing.expectEqual(comp, ligComp(it));
+    }
+    // The mark after it wasn't ligated around: no id, no component.
+    try testing.expectEqual(@as(u8, 0), items.items[3].lig);
+    // A ligature whose last component is a ligature: the marks after it
+    // that went with that one renumbered past the first component.
+    const again = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{ 0, 1 } }}, &.{
+        .{ .kind = 4, .flag = 0x8, .subtables = &.{lig} },
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{9}, &.{&.{.{ .glyph = 60, .components = &.{51} }}})} },
+    }), try gdefTable(gpa, &.{ .{ 40, 41, 3 }, .{ 51, 51, 2 } }));
+    var four: std.ArrayList(Item) = .empty;
+    for ([_]u16{ 9, 5, 40, 6, 41, 8 }, 0..) |gl, i| try four.append(gpa, .{ .glyph = gl, .byte = @intCast(i) });
+    try apply(gpa, &again, &four, .{});
+    try testing.expectEqualSlices(u16, &.{ 60, 40, 41 }, &.{ four.items[0].glyph, four.items[1].glyph, four.items[2].glyph });
+    const outer = ligId(four.items[0]);
+    try testing.expect(outer != 0);
+    try testing.expectEqual(@as(u8, 4), four.items[0].lig & 0xf); // 1 + 3 components
+    for (four.items[1..], [_]u4{ 2, 3 }) |it, comp| {
+        try testing.expectEqual(outer, ligId(it));
+        try testing.expectEqual(comp, ligComp(it));
+    }
+    // A base ligated with marks only stays a base: no id.
+    const g = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{0} }}, &.{
+        .{ .kind = 4, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 51, .components = &.{40} }}})} },
+    }), try gdefTable(gpa, &.{ .{ 5, 5, 1 }, .{ 40, 41, 3 } }));
+    var two: std.ArrayList(Item) = .empty;
+    for ([_]u16{ 5, 40 }, 0..) |gl, i| try two.append(gpa, .{ .glyph = gl, .byte = @intCast(i) });
+    try apply(gpa, &g, &two, .{});
+    try testing.expectEqual(@as(u3, 0), ligId(two.items[0]));
+    // A multiple substitution numbers its glyphs 0, 1, 2.
+    const m = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "ccmp", .lookups = &.{0} }}, &.{
+        .{ .kind = 2, .subtables = &.{try multiple(gpa, &.{5}, &.{&.{ 7, 8, 9 }})} },
+    }), null);
+    var three: std.ArrayList(Item) = .empty;
+    try three.append(gpa, .{ .glyph = 5, .byte = 0 });
+    try apply(gpa, &m, &three, .{});
+    for (three.items, [_]u4{ 0, 1, 2 }) |it, comp| {
+        try testing.expectEqual(@as(u3, 0), ligId(it));
+        try testing.expectEqual(comp, ligComp(it));
+    }
+}
+
+test "#823: a mark of a ligature ligated again keeps its component; a stage's ligature ids start past those in the buffer" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try fontWith(gpa, try gsubTable(gpa, "DFLT", &.{.{ .tag = "liga", .lookups = &.{ 0, 1 } }}, &.{
+        .{ .kind = 4, .flag = 0x8, .subtables = &.{try ligature(gpa, &.{5}, &.{&.{.{ .glyph = 51, .components = &.{6} }}})} },
+        .{ .kind = 4, .flag = 0x8, .subtables = &.{try ligature(gpa, &.{51}, &.{&.{.{ .glyph = 60, .components = &.{8} }}})} },
+    }), try gdefTable(gpa, &.{ .{ 40, 41, 3 }, .{ 51, 51, 2 } }));
+    // 5 6 mark 8: the mark after 51 (its second component) is inside 60
+    // between 51 and 8: still 51's second, so 60's second too; the old
+    // count (2) would make it so whatever it was.
+    var items: std.ArrayList(Item) = .empty;
+    for ([_]u16{ 5, 40, 6, 8 }, 0..) |g, i| try items.append(gpa, .{ .glyph = g, .byte = @intCast(i) });
+    try apply(gpa, &f, &items, .{});
+    try testing.expectEqualSlices(u16, &.{ 60, 40 }, &.{ items.items[0].glyph, items.items[1].glyph });
+    try testing.expectEqual(@as(u4, 1), ligComp(items.items[1]));
+    try testing.expectEqual(ligId(items.items[0]), ligId(items.items[1]));
+    // A buffer holding id 1 starts at 2; one holding 7 wraps to 1.
+    try testing.expectEqual(@as(u3, 2), ligSeed(&.{.{ .glyph = 1, .byte = 0, .lig = 1 << 5 | 0x12 }}));
+    try testing.expectEqual(@as(u3, 1), ligSeed(&.{.{ .glyph = 1, .byte = 0, .lig = 7 << 5 | 1 }}));
+    try testing.expectEqual(@as(u3, 1), ligSeed(&.{}));
 }
 
 test "a mark filtering set: marks outside it are skipped, marks in it are not" {

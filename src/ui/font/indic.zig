@@ -43,8 +43,8 @@
 // no old-spec font checks it (test/indic's are all `dev2`...); a mark
 // after a joiner can attach or substitute differently from HarfBuzz
 // (random strings: 1 in 2,000). The Universal Shaping Engine's scripts
-// (Sinhala, Tibetan...) are font/use.zig's; Khmer and Myanmar go
-// through gsub.apply unshaped.
+// (Sinhala, Tibetan...) are font/use.zig's; Khmer's and Myanmar's,
+// font/khmer.zig's and font/myanmar.zig's.
 
 const std = @import("std");
 const Font = @import("Font.zig");
@@ -76,6 +76,24 @@ pub const Category = enum(u8) {
     symbol,
     cs,
     sm_pst,
+    // Khmer's and Myanmar's (#823, #824): vowel signs by their place,
+    // Khmer's register shifters and sign groups, Myanmar's asat,
+    // medials, pwo tones, variation selectors.
+    v_abv,
+    v_blw,
+    v_pre,
+    v_pst,
+    robatic,
+    xgroup,
+    ygroup,
+    asat,
+    mh,
+    ml,
+    mr,
+    mw,
+    my,
+    pt,
+    vs,
 };
 
 /// Where a character goes in its syllable, left to right (HarfBuzz's

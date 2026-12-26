@@ -672,6 +672,10 @@ test {
     _ = @import("font/indic.zig");
     _ = @import("text/use.zig");
     _ = @import("font/use.zig");
+    _ = @import("text/khmer.zig");
+    _ = @import("font/khmer.zig");
+    _ = @import("text/myanmar.zig");
+    _ = @import("font/myanmar.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

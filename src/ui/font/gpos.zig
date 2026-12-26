@@ -19,7 +19,8 @@
 //!    raised or lowered to meet it;
 //! 4. mark-to-base: a mark's anchor put on its base's anchor for the
 //!    mark's class; the base is the glyph before the marks;
-//! 5. mark-to-ligature: the same on a ligature (on its last component);
+//! 5. mark-to-ligature: the same on a ligature (on the component the
+//!    mark went with, else its last);
 //! 6. mark-to-mark: a mark on the mark before it;
 //! 7, 8. contexts and chained contexts, matched as GSUB's are
 //!    (otl.context), applying other lookups inside the match;
@@ -50,9 +51,7 @@
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/gpos,
 //! .../chapter2 (lookup flags, contexts), .../gdef
-// ponytail: a mark on a ligature goes on its last component (no record
-// of which component each mark followed: GSUB would have to keep it,
-// as HarfBuzz's lig_id/lig_comp do); device tables and variation deltas
+// ponytail: device tables and variation deltas
 // are not applied; y advances (vertical text) are read and dropped; a
 // glyph attached twice by cursive lookups takes the second join without
 // HarfBuzz's re-rooting of its old chain; fonts without GDEF classes
@@ -64,7 +63,8 @@ const std = @import("std");
 const Font = @import("Font.zig");
 const otl = @import("otl.zig");
 const kern = @import("kern.zig");
-const Item = @import("gsub.zig").Item;
+const gsub = @import("gsub.zig");
+const Item = gsub.Item;
 const sub = otl.sub;
 const be = otl.be;
 
@@ -483,7 +483,9 @@ const Ctx = struct {
         return c.attachMark(i, j, mark.at, to);
     }
 
-    /// Mark-to-ligature: on the ligature's last component.
+    /// Mark-to-ligature: on the component the mark goes with when it was
+    /// ligated around (`gsub.ligComp`, its ligature's id the ligature's),
+    /// else the last (HarfBuzz's MarkLigPos).
     fn markToLigature(c: *Ctx, st: []const u8, i: usize) ?usize {
         if (be(u16, st, 0) != 1) return null;
         const mark = c.markRecord(st, i) orelse return null;
@@ -494,7 +496,10 @@ const Ctx = struct {
         const attach = sub(ligs, 0, be(u16, ligs, 2 + 2 * @as(usize, lig)) orelse return null) orelse return null;
         const components = be(u16, attach, 0) orelse return null;
         if (components == 0) return null;
-        const to = rowAnchor(attach, components - 1, mark.classes, mark.class) orelse return null;
+        const id = gsub.ligId(c.items[j]);
+        const comp = gsub.ligComp(c.items[i]);
+        const index = if (id != 0 and id == gsub.ligId(c.items[i]) and comp > 0) @min(components, comp) - 1 else components - 1;
+        const to = rowAnchor(attach, index, mark.classes, mark.class) orelse return null;
         return c.attachMark(i, j, mark.at, to);
     }
 
@@ -507,6 +512,14 @@ const Ctx = struct {
         const j = c.prev(.{ .flag = props.flag & ~@as(u16, 0xe), .set = props.set }, i) orelse return null;
         for (j + 1..i) |k| if (c.stops(k)) return null;
         if (!c.gdef.isMark(c.items[j].glyph)) return null;
+        // The two marks of one base, or of one ligature's component; or
+        // one of them a ligature of marks (HarfBuzz's MarkMarkPos).
+        const id1 = gsub.ligId(c.items[i]);
+        const id2 = gsub.ligId(c.items[j]);
+        const comp1 = gsub.ligComp(c.items[i]);
+        const comp2 = gsub.ligComp(c.items[j]);
+        const same = if (id1 == id2) id1 == 0 or comp1 == comp2 else (id1 > 0 and comp1 == 0) or (id2 > 0 and comp2 == 0);
+        if (!same) return null;
         const mark2 = otl.coverageIndex(sub(st, 0, be(u16, st, 4) orelse return null) orelse return null, c.items[j].glyph) orelse return null;
         const marks2 = sub(st, 0, be(u16, st, 10) orelse return null) orelse return null;
         const to = rowAnchor(marks2, mark2, mark.classes, mark.class) orelse return null;
@@ -997,6 +1010,40 @@ test "mark-to-ligature: on the ligature's last component" {
     const f = try markFont(gpa, 0, 0, try gdef(gpa));
     // Ligature 2 then 5 (class 0): component 1's anchor (800, 710).
     try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 100, 210 } }, try positions(gpa, &f, &.{ 2, 5 }, .{}));
+}
+
+test "#823: mark-to-ligature: a mark ligated around goes on its component (lig id and comp); mark-to-mark only within one component" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const f = try markFont(gpa, 0, 0, try gdef(gpa));
+    const lig = (3 << 5) | 0x10 | 2; // ligature id 3, two components
+    var items = [_]Item{ .{ .glyph = 2, .byte = 0, .lig = lig }, .{ .glyph = 5, .byte = 1, .lig = (3 << 5) | 1 } };
+    var out: [2]Position = undefined;
+    // Its component 1: (100, 700), the mark drawn from its pen after
+    // the ligature's 600: x -600, y 200.
+    apply(&f, &items, &out, .{});
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, -600, 200 } }, &out);
+    // Another ligature's id: the last component.
+    items[1].lig = (4 << 5) | 1;
+    apply(&f, &items, &out, .{});
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 100, 210 } }, &out);
+    // A component past the count: the last.
+    items[1].lig = (3 << 5) | 9;
+    apply(&f, &items, &out, .{});
+    try expectPlaced(&.{ .{ 600, 0, 0 }, .{ 0, 100, 210 } }, &out);
+    // mkmk: 7 on 5, both of ligature 3: on the same component only.
+    var three = [_]Item{ .{ .glyph = 1, .byte = 0 }, .{ .glyph = 5, .byte = 1, .lig = (3 << 5) | 1 }, .{ .glyph = 7, .byte = 2, .lig = (3 << 5) | 2 } };
+    var out3: [3]Position = undefined;
+    apply(&f, &three, &out3, .{});
+    try testing.expectEqual(@as(i32, 0), out3[2].x_offset + out3[2].y_offset); // not attached
+    three[2].lig = (3 << 5) | 1;
+    apply(&f, &three, &out3, .{});
+    try testing.expect(out3[2].y_offset != 0); // attached
+    // A ligature of marks (an id, no component) takes any.
+    three[2].lig = (5 << 5) | 0x10 | 2;
+    apply(&f, &three, &out3, .{});
+    try testing.expect(out3[2].y_offset != 0);
 }
 
 test "cursive attachment, left to right: the pen meets the exit, the next glyph meets it" {

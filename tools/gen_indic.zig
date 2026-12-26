@@ -4,7 +4,8 @@
 //! Database's IndicSyllabicCategory.txt and IndicPositionalCategory.txt:
 //! each code point of the Indic shaper's blocks (Devanagari to Malayalam,
 //! Vedic Extensions, Devanagari Extended and Extended-A, joiners,
-//! U+00A0, U+25CC) with its shaping category and position, derived as
+//! U+00A0, U+25CC; Khmer's and Myanmar's for their shapers, #823, #824)
+//! with its shaping category and position, derived as
 //! HarfBuzz's gen-indic-table.py derives them (its category and position
 //! maps, its overrides, matras' positions per script).
 //!
@@ -18,8 +19,8 @@ const std = @import("std");
 
 const Block = struct { lo: u21, hi: u21, name: []const u8 };
 
-/// The blocks HarfBuzz's Indic table covers, less Myanmar and Khmer
-/// (shapers of their own).
+/// The blocks HarfBuzz's Indic table covers; Myanmar's and Khmer's for
+/// their shapers (#823, #824).
 const blocks = [_]Block{
     .{ .lo = 0x0000, .hi = 0x007F, .name = "Basic Latin" },
     .{ .lo = 0x0080, .hi = 0x00FF, .name = "Latin-1 Supplement" },
@@ -32,10 +33,15 @@ const blocks = [_]Block{
     .{ .lo = 0x0C00, .hi = 0x0C7F, .name = "Telugu" },
     .{ .lo = 0x0C80, .hi = 0x0CFF, .name = "Kannada" },
     .{ .lo = 0x0D00, .hi = 0x0D7F, .name = "Malayalam" },
+    .{ .lo = 0x1000, .hi = 0x109F, .name = "Myanmar" },
+    .{ .lo = 0x1780, .hi = 0x17FF, .name = "Khmer" },
     .{ .lo = 0x1CD0, .hi = 0x1CFF, .name = "Vedic Extensions" },
     .{ .lo = 0x2000, .hi = 0x206F, .name = "General Punctuation" },
     .{ .lo = 0x2070, .hi = 0x209F, .name = "Superscripts and Subscripts" },
     .{ .lo = 0xA8E0, .hi = 0xA8FF, .name = "Devanagari Extended" },
+    .{ .lo = 0xA9E0, .hi = 0xA9FF, .name = "Myanmar Extended-B" },
+    .{ .lo = 0xAA60, .hi = 0xAA7F, .name = "Myanmar Extended-A" },
+    .{ .lo = 0x116D0, .hi = 0x116FF, .name = "Myanmar Extended-C" },
     .{ .lo = 0x11B00, .hi = 0x11B5F, .name = "Devanagari Extended-A" },
 };
 
@@ -98,7 +104,41 @@ const category_overrides = [_]struct { u21, []const u8 }{
     .{ 0x1CEF, "symbol" },      .{ 0x1CF0, "symbol" },        .{ 0x1CF1, "symbol" },      .{ 0x0A51, "m" },
     .{ 0x0AFB, "n" },           .{ 0x0B55, "n" },             .{ 0x09FC, "placeholder" }, .{ 0x0C80, "placeholder" },
     .{ 0x0D04, "placeholder" }, .{ 0x25CC, "dotted_circle" },
+    // Variation selectors: in Myanmar's grammar, not of its block.
+    .{ 0xFE00, "vs" },          .{ 0xFE01, "vs" },
+    .{ 0xFE02, "vs" },          .{ 0xFE03, "vs" },            .{ 0xFE04, "vs" },          .{ 0xFE05, "vs" },
+    .{ 0xFE06, "vs" },          .{ 0xFE07, "vs" },            .{ 0xFE08, "vs" },          .{ 0xFE09, "vs" },
+    .{ 0xFE0A, "vs" },          .{ 0xFE0B, "vs" },            .{ 0xFE0C, "vs" },          .{ 0xFE0D, "vs" },
+    .{ 0xFE0E, "vs" },          .{ 0xFE0F, "vs" },
+    // Khmer.
+               .{ 0x179A, "ra" },          .{ 0x17CC, "robatic" },
+    .{ 0x17C9, "robatic" },     .{ 0x17CA, "robatic" },       .{ 0x17C6, "xgroup" },      .{ 0x17CB, "xgroup" },
+    .{ 0x17CD, "xgroup" },      .{ 0x17CE, "xgroup" },        .{ 0x17CF, "xgroup" },      .{ 0x17D0, "xgroup" },
+    .{ 0x17D1, "xgroup" },      .{ 0x17C7, "ygroup" },        .{ 0x17C8, "ygroup" },      .{ 0x17DD, "ygroup" },
+    .{ 0x17D3, "ygroup" },      .{ 0x17D9, "placeholder" },
+    // Myanmar.
+      .{ 0x104E, "c" },           .{ 0x1004, "ra" },
+    .{ 0x101B, "ra" },          .{ 0x105A, "ra" },            .{ 0x1032, "a" },           .{ 0x1036, "a" },
+    .{ 0x103A, "asat" },        .{ 0x103E, "mh" },            .{ 0x1060, "ml" },          .{ 0x103C, "mr" },
+    .{ 0x103D, "mw" },          .{ 0x1082, "mw" },            .{ 0x103B, "my" },          .{ 0x105E, "my" },
+    .{ 0x105F, "my" },          .{ 0x1063, "pt" },            .{ 0x1064, "pt" },          .{ 0x1069, "pt" },
+    .{ 0x106A, "pt" },          .{ 0x106B, "pt" },            .{ 0x106C, "pt" },          .{ 0x106D, "pt" },
+    .{ 0xAA7B, "pt" },          .{ 0x1038, "sm" },            .{ 0x1087, "sm" },          .{ 0x1088, "sm" },
+    .{ 0x1089, "sm" },          .{ 0x108A, "sm" },            .{ 0x108B, "sm" },          .{ 0x108C, "sm" },
+    .{ 0x108D, "sm" },          .{ 0x108F, "sm" },            .{ 0x109A, "sm" },          .{ 0x109B, "sm" },
+    .{ 0x109C, "sm" },          .{ 0x104A, "placeholder" },
 };
+
+/// Khmer's and Myanmar's vowel signs: a category by their place
+/// (gen-indic-table.py's position_to_category).
+fn vowelByPosition(pos: []const u8) []const u8 {
+    const eq = std.mem.eql;
+    if (eq(u8, pos, "pre_c")) return "v_pre";
+    if (eq(u8, pos, "above_c")) return "v_abv";
+    if (eq(u8, pos, "below_c")) return "v_blw";
+    if (eq(u8, pos, "post_c")) return "v_pst";
+    std.debug.panic("a vowel sign at {s}", .{pos});
+}
 
 const position_overrides = [_]struct { u21, []const u8 }{ .{ 0x0A51, "below_c" }, .{ 0x0B01, "before_sub" } };
 
@@ -198,7 +238,10 @@ pub fn main(init: std.process.Init) !void {
         if (isOneOf(v.cat, &.{ "c", "cs", "ra", "cm", "v", "placeholder", "dotted_circle" })) {
             v.pos = "base_c";
         } else if (isOneOf(v.cat, &.{ "m", "mpst" })) {
-            v.pos = matraPosition(e.key_ptr.*, v.pos, blockOf(e.key_ptr.*) orelse "");
+            const block = blockOf(e.key_ptr.*) orelse "";
+            if (std.mem.startsWith(u8, block, "Khmer") or std.mem.startsWith(u8, block, "Myanmar")) {
+                v.cat = vowelByPosition(v.pos);
+            } else v.pos = matraPosition(e.key_ptr.*, v.pos, block);
         } else if (isOneOf(v.cat, &.{ "sm", "sm_pst", "vd", "a", "symbol" })) v.pos = "smvd";
     }
     for (position_overrides) |o| (table.getPtr(o[0]) orelse continue).pos = o[1];

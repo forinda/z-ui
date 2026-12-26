@@ -16,9 +16,8 @@
 //! HarfBuzz's hb-ot-shaper-use.cc.
 // ponytail: the USE scripts that join (Mongolian, N'Ko, Adlam...) keep
 // their joining forms (text/joining.zig) and the default shaper, not
-// USE with HarfBuzz's Arabic plan; Khmer (#823) and Myanmar (#824) have
-// shapers of their own in HarfBuzz, not written here: both shaped as
-// the default.
+// USE with HarfBuzz's Arabic plan. Khmer and Myanmar have shapers of
+// their own (font/khmer.zig, font/myanmar.zig).
 
 const std = @import("std");
 const Font = @import("Font.zig");

@@ -71,6 +71,10 @@ const indic = @import("indic.zig");
 const indic_shaper = @import("../font/indic.zig");
 const use = @import("use.zig");
 const use_shaper = @import("../font/use.zig");
+const khmer = @import("khmer.zig");
+const khmer_shaper = @import("../font/khmer.zig");
+const myanmar = @import("myanmar.zig");
+const myanmar_shaper = @import("../font/myanmar.zig");
 const category = @import("category.zig");
 const grapheme = @import("grapheme.zig");
 const orientation = @import("orientation.zig");
@@ -386,7 +390,18 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         // script tag `dev3`...), as HarfBuzz routes them.
         const use_run = if (indic.configOf(script_run.script) != null) use_shaper.newIndic(f.font, tags) else use.shapes(script_run.script) and use_shaper.takes(f.font, tags);
         const indic_run = !use_run and indic.configOf(script_run.script) != null;
-        if (use_run) {
+        // Khmer: a shaper of its own, whatever the font (#823).
+        const khmer_run = script_run.script == .khmr;
+        // Myanmar: its own shaper unless the font was made for `mymr`,
+        // `DFLT` or `latn` (#824).
+        const myanmar_run = script_run.script == .mymr and myanmar_shaper.takes(f.font, tags);
+        if (khmer_run) {
+            try syllabicItems(gpa, f.font, text, &stretch, khmer);
+            try khmer_shaper.shape(gpa, f.font, &stretch, tags, f.ligatures);
+        } else if (myanmar_run) {
+            try syllabicItems(gpa, f.font, text, &stretch, myanmar);
+            try myanmar_shaper.shape(gpa, f.font, &stretch, tags, f.ligatures);
+        } else if (use_run) {
             try useItems(gpa, f.font, text, &stretch);
             try use_shaper.shape(gpa, f.font, &stretch, tags, f.ligatures);
         } else if (indic_run) {
@@ -400,7 +415,10 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         }
         if (hides) for (stretch.items) |*it| {
             const cp = utf8.decode(text[it.origin..]).cp;
-            it.flags.ignorable = it.cat != .dotted_circle and ignorable(cp);
+            // A substituted glyph isn't hidden (HarfBuzz's
+            // _hb_glyph_info_is_default_ignorable): a font's own glyph
+            // for a joiner it ligated or replaced.
+            it.flags.ignorable = it.cat != .dotted_circle and ignorable(cp) and !it.flags.substituted;
             it.flags.zwj = it.flags.ignorable and cp == 0x200D;
         };
         // GPOS over the lead and the stretch; the lead's own positions
@@ -409,7 +427,7 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
         if (skip > 0) try lead.appendSlice(gpa, stretch.items);
         const positioned = if (skip > 0) lead.items else stretch.items;
         try places.resize(gpa, positioned.len);
-        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1, .zero_marks = !indic_run, .kern = indic_run or use_run });
+        gpos.apply(f.font, positioned, places.items, .{ .script = tags, .rtl = level & 1 == 1, .zero_marks = !indic_run and !khmer_run, .kern = indic_run or use_run or khmer_run or myanmar_run });
         if (style_break) {
             const tail = positioned[positioned.len - @min(positioned.len, max_lead) ..];
             if (skip > 0) {
@@ -675,6 +693,107 @@ fn indicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items
         const syl = indic.syllableAt(cats.items, at);
         for (items.items[at..syl.end]) |*it| it.syllable = serial << 3 | @backingInt(syl.kind);
         serial = if (serial == 8191) 1 else serial + 1;
+        at = syl.end;
+    }
+}
+
+/// Whether `cp` is a mark (Mn, Mc, Me).
+fn isMarkCp(cp: u21) bool {
+    return switch (category.of(cp)) {
+        .mn, .mc, .me => true,
+        else => false,
+    };
+}
+
+/// A Khmer or Myanmar stretch made ready for its shaper (`S`:
+/// text/khmer.zig or text/myanmar.zig), as HarfBuzz prepares it: marks
+/// (and ZWJ) in the cluster before them, letters split where `S.split`
+/// says and the font has both parts, each run of marks in canonical
+/// order, and, where `S.composes` and the text holds a mark, a letter
+/// and its mark composed back where the font has the whole (`S.compose`);
+/// then each glyph's category and syllable.
+fn syllabicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, items: *std.ArrayList(gsub.Item), comptime S: type) error{OutOfMemory}!void {
+    var out: std.ArrayList(gsub.Item) = .empty;
+    errdefer out.deinit(gpa);
+    var cps: std.ArrayList(u21) = .empty;
+    defer cps.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, items.items.len);
+    try cps.ensureTotalCapacity(gpa, items.items.len);
+    // HarfBuzz composes only text holding a mark after its first
+    // character (its all_simple: the scan for marks starts one in).
+    const composing = S.composes and for (items.items) |it| {
+        if (it.origin > 0 and isMarkCp(utf8.decode(text[it.origin..]).cp)) break true;
+    } else false;
+    for (items.items) |it| {
+        var next = it;
+        const cp = utf8.decode(text[it.origin..]).cp;
+        if (out.items.len > 0 and (cp == 0x200D or isMarkCp(cp))) next.byte = out.items[out.items.len - 1].byte;
+        if (S.split(cp)) |parts| if (!(composing and font.glyphIndex(cp) != 0) and font.glyphIndex(parts[0]) != 0 and font.glyphIndex(parts[1]) != 0) {
+            for (parts) |part| {
+                var p = next;
+                p.glyph = font.glyphIndex(part);
+                try out.append(gpa, p);
+                try cps.append(gpa, part);
+            }
+            continue;
+        };
+        try out.append(gpa, next);
+        try cps.append(gpa, cp);
+    }
+    items.deinit(gpa);
+    items.* = out;
+    out = .empty;
+    // Canonical order: each run of marks with a class sorted by it,
+    // stably; a run longer than 32 left as it is, as HarfBuzz leaves one.
+    var i: usize = 0;
+    while (i < items.items.len) {
+        if (S.combiningClass(cps.items[i]) == 0) {
+            i += 1;
+            continue;
+        }
+        var end = i;
+        while (end < items.items.len and S.combiningClass(cps.items[end]) != 0) end += 1;
+        if (end - i <= 32) for (i + 1..end) |a| {
+            var k = a;
+            const ccc = S.combiningClass(cps.items[k]);
+            while (k > i and S.combiningClass(cps.items[k - 1]) > ccc) : (k -= 1) {
+                std.mem.swap(gsub.Item, &items.items[k], &items.items[k - 1]);
+                std.mem.swap(u21, &cps.items[k], &cps.items[k - 1]);
+            }
+        };
+        i = end;
+    }
+    // Composed back: a letter and the mark right after it, where the
+    // font has the whole (HarfBuzz's recompose round).
+    if (composing) {
+        var w: usize = 0;
+        for (items.items, cps.items, 0..) |it, cp, r| {
+            if (w > 0 and r > 0) if (S.compose(cps.items[w - 1], cp)) |whole| if (font.glyphIndex(whole) != 0) {
+                items.items[w - 1].glyph = font.glyphIndex(whole);
+                cps.items[w - 1] = whole;
+                continue;
+            };
+            items.items[w] = it;
+            cps.items[w] = cp;
+            w += 1;
+        }
+        items.shrinkRetainingCapacity(w);
+        cps.shrinkRetainingCapacity(w);
+    }
+    var cats: std.ArrayList(indic.Category) = .empty;
+    defer cats.deinit(gpa);
+    try cats.resize(gpa, items.items.len);
+    for (items.items, cps.items, cats.items) |*it, cp, *c| {
+        it.cat, it.pos = indic.propsOf(cp);
+        it.mask = 0;
+        c.* = it.cat;
+    }
+    var at: usize = 0;
+    var serial: u16 = 1;
+    while (at < cats.items.len) {
+        const syl = S.syllableAt(cats.items, at);
+        for (items.items[at..syl.end]) |*it| it.syllable = serial << 4 | @backingInt(syl.kind);
+        serial = if (serial == 4095) 1 else serial + 1;
         at = syl.end;
     }
 }
@@ -2033,6 +2152,88 @@ fn arabicFont(gpa: std.mem.Allocator) !Font {
     var f = try test_otl.fontWith(gpa, .{ .gsub = gsub_table });
     f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x41, 1 }, .{ 0x42, 2 }, .{ 0x43, 3 }, .{ 0x627, 2 }, .{ 0x628, 1 }, .{ 0x644, 3 }, .{ 0x64E, 4 }, .{ 0x200C, 5 }, .{ 0x200D, 6 } }) };
     return f;
+}
+
+test "#823: Khmer: marks keep their advance (no zeroing); a two-part vowel stays whole without both parts in the font" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // ក (1) and ិ (2), a mark by GDEF; ើ (3), with no U+17C1 in the font.
+    var f = try @import("../font/test_otl.zig").fontWith(gpa, .{ .gdef = try @import("../font/test_otl.zig").gdefTable(gpa, &.{.{ 2, 2, 3 }}) });
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1780, 1 }, .{ 0x17B7, 2 }, .{ 0x17BE, 3 } }) };
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const a = try shape(gpa, &faces, "\u{1780}\u{17B7}", 1000, null);
+    try testing.expectEqual(@as(usize, 2), a.glyphs.len);
+    try testing.expect(a.glyphs[1].advance > 0);
+    const b = try shape(gpa, &faces, "\u{1780}\u{17BE}", 1000, null);
+    try testing.expectEqual(@as(usize, 2), b.glyphs.len);
+    try testing.expectEqual(@as(u16, 3), b.glyphs[1].glyph);
+}
+
+test "#824: Myanmar: U+1026 split or composed as HarfBuzz normalizes it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var all = try @import("../font/test_otl.zig").fontWith(gpa, .{});
+    all.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1025, 1 }, .{ 0x1026, 3 }, .{ 0x102E, 2 }, .{ 0x1036, 4 } }) };
+    var parts = try @import("../font/test_otl.zig").fontWith(gpa, .{});
+    parts.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1025, 1 }, .{ 0x102E, 2 } }) };
+    var whole = try @import("../font/test_otl.zig").fontWith(gpa, .{});
+    whole.cmap = .{ .format12 = try cmap12(gpa, &.{.{ 0x1026, 3 }}) };
+    // As HarfBuzz: text with no mark isn't composed, so ဦ splits where
+    // the font has the parts; with a mark, ဥ + ီ composes where it has
+    // the whole.
+    for ([_]struct { *const Font, []const u8, []const u16 }{
+        .{ &all, "\u{1026}", &.{ 1, 2 } },
+        .{ &all, "\u{1025}\u{102E}", &.{3} },
+        .{ &all, "\u{1026}\u{1036}", &.{ 3, 4 } },
+        // A mark first isn't counted (HarfBuzz's scan starts one in).
+        .{ &all, "\u{1036}\u{1026}", &.{ 4, 1, 2 } },
+        .{ &parts, "\u{1025}\u{102E}", &.{ 1, 2 } },
+        .{ &whole, "\u{1026}", &.{3} },
+    }) |c| {
+        const faces = [_]Face{.{ .font = c[0], .id = 0 }};
+        const r = try shape(gpa, &faces, c[1], 1000, null);
+        try testing.expectEqual(c[2].len, r.glyphs.len);
+        for (c[2], r.glyphs) |g, got| try testing.expectEqual(g, got.glyph);
+    }
+}
+
+/// Test helper: the test font with က 1, ာ 2 and U+25CC 5 and a GSUB
+/// for `script_tag` whose one feature `tag` adds `delta` to glyph `from`.
+fn myanmarFont(gpa: std.mem.Allocator, script_tag: *const [4]u8, tag: *const [4]u8, from: u16, delta: u16) !Font {
+    const test_otl = @import("../font/test_otl.zig");
+    var t = test_otl.bytes(gpa);
+    try t.u16s(&.{ 1, 6, delta });
+    try t.buf.appendSlice(gpa, try test_otl.coverage(gpa, &.{from}));
+    const table = try test_otl.layoutTable(gpa, script_tag, &.{.{ .tag = tag, .lookups = &.{0} }}, &.{.{ .kind = 1, .subtables = &.{t.buf.items} }});
+    var f = try test_otl.fontWith(gpa, .{ .gsub = table });
+    f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ 0x1000, 1 }, .{ 0x102C, 2 }, .{ 0x25CC, 5 } }) };
+    return f;
+}
+
+test "#824: Myanmar: rphf, pref, pstf and psts apply in a mym2 font; a mymr font gets the default shaper; ccmp runs before dotted circles" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    for ([_]struct { *const [4]u8, *const [4]u8, u16 }{
+        .{ "mym2", "rphf", 11 }, .{ "mym2", "pref", 11 }, .{ "mym2", "pstf", 11 }, .{ "mym2", "psts", 11 },
+        // An old-spec font: rphf isn't the default shaper's.
+        .{ "mymr", "rphf", 1 },
+    }) |c| {
+        const f = try myanmarFont(gpa, c[0], c[1], 1, 10);
+        const faces = [_]Face{.{ .font = &f, .id = 0 }};
+        const r = try shape(gpa, &faces, "\u{1000}", 1000, null);
+        try testing.expectEqual(@as(usize, 1), r.glyphs.len);
+        try testing.expectEqual(c[2], r.glyphs[0].glyph);
+    }
+    // ာ alone: a broken cluster. ccmp (5 to 6) ran before its dotted
+    // circle came, so the circle stays 5.
+    const f = try myanmarFont(gpa, "mym2", "ccmp", 5, 1);
+    const faces = [_]Face{.{ .font = &f, .id = 0 }};
+    const r = try shape(gpa, &faces, "\u{102C}", 1000, null);
+    try testing.expectEqual(@as(usize, 2), r.glyphs.len);
+    try testing.expectEqual(@as(u16, 5), r.glyphs[0].glyph);
 }
 
 test "Arabic: each letter takes its joining form, found in logical order" {

@@ -110,6 +110,8 @@ pub fn build(b: *std.Build) void {
         // run time (kept out of zui's package): a change runs it again.
         for (indic_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/indic/{s}", .{name})));
         for (use_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/use/{s}", .{name})));
+        for (khmer_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/khmer/{s}", .{name})));
+        for (myanmar_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/myanmar/{s}", .{name})));
         for (vertical_test_files) |name| run_tests.addFileInput(b.path(b.fmt("test/vertical/{s}", .{name})));
         // Goldens (images and semantic trees) read at run time: a change
         // to one, or one added or removed, runs the tests again.
@@ -556,5 +558,11 @@ const use_test_files = [_][]const u8{
     "NotoSansKhojki-Regular.ttf",      "NotoSansModi-Regular.ttf",      "NotoSansTakri-Regular.ttf",   "NotoSansLimbu-Regular.ttf",
     "NotoSansMeeteiMayek-Regular.ttf", "NotoSansTaiViet-Regular.ttf",   "NotoSansTaiLe-Regular.ttf",   "NotoSansSaurashtra-Regular.ttf",
 };
+
+/// test/khmer's files `text/khmer.zig`'s test reads (#823).
+const khmer_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansKhmer-Regular.ttf" };
+
+/// test/myanmar's files `text/myanmar.zig`'s tests read (#824).
+const myanmar_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansMyanmar-Regular.ttf" };
 
 const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase" };
