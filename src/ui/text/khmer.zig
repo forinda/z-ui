@@ -20,6 +20,7 @@ const Category = indic.Category;
 const Matcher = indic.Matcher;
 const Ends = indic.Ends;
 
+/// A syllable's kind (font/khmer.zig's): consonant, broken, non-Khmer.
 pub const Kind = shaper.Kind;
 
 /// One syllable: where it ends and what it is.

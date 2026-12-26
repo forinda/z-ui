@@ -271,8 +271,15 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
     if (bytes.len > opts.max_bytes) return error.TooLarge;
     const total = opts.max_pixels *| 2;
     const value: Media.Value = switch (kind) {
-        // #964: an APNG an animation, any other PNG its image.
-        .png => stillOrAnimated(gpa, try png.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
+        // #964: an APNG an animation, any other PNG its image; one whose
+        // animation doesn't fit the budget or doesn't read, its default
+        // image, as before animations were read.
+        .png => if (png.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })) |a|
+            stillOrAnimated(gpa, a)
+        else |err| switch (err) {
+            error.TooLarge, error.Malformed => .{ .image = try png.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+            else => return err,
+        },
         .jpeg => .{ .image = try jpeg.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .bmp => .{ .image = try bmp.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         // ponytail: a cursor's hotspot isn't kept; `ico.decode` has it.
@@ -350,6 +357,17 @@ const fixtures = struct {
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\"/></svg>";
 };
+
+test "#964: an APNG whose animation doesn't fit, or doesn't read, loads as its default image" {
+    const apng_file = @embedFile("testdata/apng/dispose.png");
+    const still = try png.decode(std.testing.allocator, apng_file, .{});
+    defer still.deinit(std.testing.allocator);
+    // A canvas's worth of pixels: the frames don't fit twice it.
+    var m = try load(std.testing.allocator, apng_file, .{ .max_pixels = @as(u64, still.width) * still.height });
+    defer m.deinit(std.testing.allocator);
+    try std.testing.expect(m.value == .image);
+    try std.testing.expectEqualSlices(u32, still.pixels, m.value.image.pixels);
+}
 
 test "#966: a name ending in .tga never outranks a signature: a cursor whose header also reads as a TGA's" {
     // A CUR (reserved 0, type 2, one image) whose entry's hotspot and

@@ -171,7 +171,9 @@ const Parsed = struct {
 };
 
 /// Reads every chunk, checking each, up to IEND.
-fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Parsed {
+/// `animated` off: APNG's chunks passed over unread, so a broken
+/// animation never stands in the default image's way.
+fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, animated: bool) Error!Parsed {
     if (bytes.len < signature.len or !std.mem.eql(u8, bytes[0..signature.len], signature)) return error.Malformed;
     var p: Parsed = .{ .header = undefined };
     var have_header = false;
@@ -248,6 +250,8 @@ fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Parsed 
             // that doesn't read is ignored (gAMA and sRGB then apply).
             if (!iccp_seen) p.profile = try iccProfile(gpa, data);
             iccp_seen = true;
+        } else if (!animated and (is(kind, "acTL") or is(kind, "fcTL") or is(kind, "fdAT"))) {
+            // A still decode: the animation isn't read.
         } else if (is(kind, "acTL")) {
             if (actl_seen) return error.Malformed;
             actl_seen = true;
@@ -313,7 +317,7 @@ fn delayOf(num: u16, den: u16) u32 {
 /// Decodes a PNG file: its default image (an APNG's too). The caller
 /// frees the result with `Image.deinit`.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
-    var p = try parse(gpa, bytes, opts);
+    var p = try parse(gpa, bytes, opts, false);
     defer p.deinit(gpa);
     const h = p.header;
     var col: Colour = undefined;
@@ -335,7 +339,7 @@ pub const AnimationOptions = struct {
 /// back), the default image left out when it isn't a frame. A PNG
 /// that isn't animated gives its image as the one frame.
 pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: AnimationOptions) Error!Animation {
-    var p = try parse(gpa, bytes, .{ .max_pixels = opts.max_pixels });
+    var p = try parse(gpa, bytes, .{ .max_pixels = opts.max_pixels }, true);
     defer p.deinit(gpa);
     const h = p.header;
     // Checked: the caps may allow sizes memory can't count.
@@ -1455,6 +1459,22 @@ const Watch = struct {
         w.child.rawFree(m, a, ra);
     }
 };
+
+test "#964: a still decode never reads the animation: a broken one leaves the default image" {
+    // acTL then a frame control out of sequence: the animation fails,
+    // the default image is there.
+    const f = try apng(2, 2, &.{
+        .{ .actl = .{ 1, 0 } },
+        .{ .fctl = .{ .seq = 5, .w = 2, .h = 2 } },
+        .{ .idat = .{ .w = 2, .h = 2, .rgba = .{ 1, 2, 3, 255 } } },
+    });
+    defer testing.allocator.free(f);
+    try testing.expectError(error.Malformed, decodeAnimation(testing.allocator, f, .{}));
+    const img = try decode(testing.allocator, f, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), img.width);
+    try testing.expect(img.pixels[0] != 0);
+}
 
 test "#964: every prefix and byte flips of an APNG never crash; out of memory cleanly" {
     const seed = @embedFile("testdata/apng/dispose.png");

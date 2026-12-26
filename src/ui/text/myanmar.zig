@@ -19,6 +19,8 @@ const Category = indic.Category;
 const Matcher = indic.Matcher;
 const Ends = indic.Ends;
 
+/// A syllable's kind (font/myanmar.zig's): consonant, broken,
+/// non-Myanmar.
 pub const Kind = shaper.Kind;
 
 /// One syllable: where it ends and what it is.
