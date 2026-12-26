@@ -10,7 +10,7 @@
 //!     _ = try zui.widgets.preview(f, @src(), rect, f.asset("open-file"), &pv, .{ .label = "report.pdf" });
 //!
 //! One Tab stop. Its node says what's shown ("Image, 1920 × 1080",
-//! "PDF, 12 pages"). An asset reloaded in place (the file changed on
+//! "PDF, 12 pages", "XPS, 3 pages"). An asset reloaded in place (the file changed on
 //! disk) shows its new contents. An image or SVG of the same size keeps
 //! its zoom and place; a PDF keeps its zoom.
 //!
@@ -116,7 +116,7 @@ fn shown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, m: 
         const first = f.semantics.nodes.items.len;
         _ = try pdf_view.pdfView(f, src, rect, &p.pdf.?, .{ .label = opts.label, .key = key });
         const pages = doc.pageCount();
-        try say(f, first, try std.fmt.allocPrint(f.arena, "PDF, {d} page{s}", .{ pages, if (pages == 1) "" else "s" }));
+        try say(f, first, try std.fmt.allocPrint(f.arena, "{s}, {d} page{s}", .{ m.kind.name(), pages, if (pages == 1) "" else "s" }));
         return .{ .shown = .document };
     }
     // An image's view starts fitted when the size changes (its state is
@@ -336,6 +336,17 @@ test "golden: a preview of a file it can't read, dark, light and high contrast; 
         defer found.deinit();
         try found.expectAccessible(.{});
     }
+}
+
+test "#979: an XPS document in a PDF view, named as what it is" {
+    var m = try loaded(@embedFile("../media/testdata/xps/oxps.oxps"));
+    defer m.deinit(testing.allocator);
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame(.{ .ready = &m }, .{ .label = "report.oxps" });
+    try testing.expectEqual(.document, s.last.shown);
+    try testing.expectEqualStrings("XPS, 3 pages", s.node("report.oxps").?.description);
 }
 
 test "#884: a PDF in a PDF view, the page count said" {

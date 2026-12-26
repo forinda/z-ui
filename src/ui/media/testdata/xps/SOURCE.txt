@@ -1,0 +1,9 @@
+Made by make_fixtures.py (python3 -I make_fixtures.py in this folder), an XPS writer of its own
+on Python 3's zipfile, with a TrueType font it writes (H a box, i two boxes, 1000 units an em),
+also kept obfuscated as an .odttf (ECMA-388 § 9.1.7.3), and a PNG Pillow writes:
+shapes.xps (fills, a stroke, a translucent canvas moved, a clip, a resource's brush, a linear
+gradient over PathGeometry), text.xps (Glyphs from the plain and the obfuscated font, Indices
+advances), image.xps (an ImageBrush through its viewbox into its viewport), oxps.oxps (OpenXPS,
+two documents, three pages), cycle.xps (a sequence naming itself). No XPS renderer was at hand
+(GhostXPS, libgxps); the tests check pixels the software renderer draws at points worked out by
+hand from the markup. All free to use.

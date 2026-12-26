@@ -555,6 +555,7 @@ test {
     _ = @import("media/icns.zig");
     _ = @import("media/heif.zig");
     _ = @import("media/zip.zig");
+    _ = @import("media/xps/xps.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");

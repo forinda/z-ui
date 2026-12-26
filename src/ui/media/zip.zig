@@ -236,6 +236,37 @@ pub const Archive = struct {
     }
 };
 
+/// Whether an entry's name in `bytes`' central directory satisfies `pred`:
+/// a sniff, nothing allocated, at most `Options.max_entries` names read.
+pub fn hasName(bytes: []const u8, comptime pred: fn ([]const u8) bool) bool {
+    const end = endRecord(bytes) orelse return false;
+    var count: u64 = le(u16, bytes, end + 10);
+    var dir_size: u64 = le(u32, bytes, end + 12);
+    var dir_at: u64 = le(u32, bytes, end + 16);
+    if (count == 0xffff or dir_size == 0xffffffff or dir_at == 0xffffffff) {
+        if (end < 20 or le(u32, bytes, end - 20) != 0x07064b50) return false;
+        const at = le(u64, bytes, end - 12);
+        if (at > end - 20 or end - 20 - at < 56 or le(u32, bytes, @intCast(at)) != 0x06064b50) return false;
+        const z: usize = @intCast(at);
+        count = le(u64, bytes, z + 32);
+        dir_size = le(u64, bytes, z + 40);
+        dir_at = le(u64, bytes, z + 48);
+    }
+    if (dir_at > bytes.len or dir_size > bytes.len - dir_at) return false;
+    const dir = bytes[@intCast(dir_at)..@intCast(dir_at + dir_size)];
+    var at: usize = 0;
+    var n: u64 = 0;
+    while (n < @min(count, (Options{}).max_entries)) : (n += 1) {
+        if (dir.len - at < 46 or le(u32, dir, at) != 0x02014b50) return false;
+        const name_len = le(u16, dir, at + 28);
+        const skip = @as(usize, name_len) + le(u16, dir, at + 30) + le(u16, dir, at + 32);
+        if (skip > dir.len - at - 46) return false;
+        if (pred(dir[at + 46 ..][0..name_len])) return true;
+        at += 46 + skip;
+    }
+    return false;
+}
+
 /// A little-endian field of `b` at `at`; 0 past its end (callers check
 /// lengths first where it matters).
 fn le(comptime T: type, b: []const u8, at: usize) T {
@@ -566,4 +597,24 @@ test "zip (#979 review): a piece's size past what an integer holds refused, not 
     var d = try Archive.open(gpa, dup, .{});
     defer d.deinit(gpa);
     try testing.expect(d.find("Same0") == &d.entries[0] and d.find("same1") == &d.entries[1]);
+}
+
+test "zip (#979): hasName reads the directory's names without allocating" {
+    const has = struct {
+        fn deflated(name: []const u8) bool {
+            return std.mem.eql(u8, name, "dir/deflated.txt");
+        }
+        fn none(name: []const u8) bool {
+            return std.mem.eql(u8, name, "missing");
+        }
+        fn big(name: []const u8) bool {
+            return std.mem.eql(u8, name, "big.txt");
+        }
+    };
+    const file = @embedFile("testdata/zip/plain.zip");
+    try testing.expect(hasName(file, has.deflated));
+    try testing.expect(!hasName(file, has.none));
+    try testing.expect(hasName(@embedFile("testdata/zip/zip64.zip"), has.big));
+    for (0..file.len) |n| _ = hasName(file[0..n], has.deflated);
+    try testing.expect(!hasName("PK\x03\x04", has.deflated));
 }

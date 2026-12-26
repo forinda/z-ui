@@ -2166,7 +2166,7 @@ fn rotationDeg(deg: f32) Transform {
 /// what came before (SVG's error handling).
 /// Path data into `b`; past `limit` segments (checked per command, so
 /// before an outline is built whole), `TooLarge`.
-fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
+pub fn pathData(b: *path.Builder, d: []const u8, limit: usize) Error!void {
     var sc: Scan = .{ .s = d };
     var cmd: u8 = 0;
     // The last curve's control point, for S and T.

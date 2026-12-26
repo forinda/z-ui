@@ -24,6 +24,7 @@ const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
 const icns = @import("icns.zig");
 const heif = @import("heif.zig");
+const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -73,6 +74,8 @@ pub const Kind = enum {
     icns,
     /// #975: HEIF images (JPEG coded; AVIF and HEIC sniffed, not read yet).
     heif,
+    /// #979: XPS and OpenXPS documents, paged as a PDF's (`document`).
+    xps,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -98,6 +101,7 @@ pub const Kind = enum {
             .exr => "OpenEXR",
             .icns => "ICNS",
             .heif => "HEIF",
+            .xps => "XPS",
         };
     }
 };
@@ -105,27 +109,27 @@ pub const Kind = enum {
 /// The MIME types of what `load` reads (#883: a file dialog's filter,
 /// what a drop or paste is taken as), the common names of each.
 pub const mimes = [_][]const u8{
-    "image/png",               "image/jpeg",               "image/gif",                 "image/webp",                    "image/bmp",
-    "image/x-bmp",             "image/vnd.microsoft.icon", "image/x-icon",              "image/svg+xml",                 "application/pdf",
-    "image/jp2",               "image/jpx",                "image/j2k",                 "image/qoi",                     "image/x-portable-anymap",
-    "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap",   "image/x-portable-arbitrarymap", "image/x-tga",
-    "image/x-targa",           "image/tga",                "image/x-xpixmap",           "image/x-xpm",                   "image/x-xbitmap",
-    "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",            "image/x-hdr",
-    "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",             "image/x-exr",
-    "image/icns",              "image/x-icns",             "image/heif",
+    "image/png",               "image/jpeg",               "image/gif",                 "image/webp",                     "image/bmp",
+    "image/x-bmp",             "image/vnd.microsoft.icon", "image/x-icon",              "image/svg+xml",                  "application/pdf",
+    "image/jp2",               "image/jpx",                "image/j2k",                 "image/qoi",                      "image/x-portable-anymap",
+    "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap",   "image/x-portable-arbitrarymap",  "image/x-tga",
+    "image/x-targa",           "image/tga",                "image/x-xpixmap",           "image/x-xpm",                    "image/x-xbitmap",
+    "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",             "image/x-hdr",
+    "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",              "image/x-exr",
+    "image/icns",              "image/x-icns",             "image/heif",                "application/vnd.ms-xpsdocument", "application/oxps",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico",  "*.cur",  "*.svg",  "*.pdf",
-    "*.PNG",  "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO",  "*.CUR",  "*.SVG",  "*.PDF",
-    "*.jp2",  "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K",  "*.J2C",  "*.JPX",  "*.JPF",
-    "*.qoi",  "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam",  "*.PBM",  "*.PGM",  "*.PPM",
-    "*.PNM",  "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM",  "*.XBM",  "*.apng", "*.APNG",
-    "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic", "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
-    "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR", "*.icns", "*.ICNS", "*.heif", "*.hif",
-    "*.HEIF", "*.HIF",
+    "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp",  "*.ico",  "*.cur",  "*.svg",  "*.pdf",
+    "*.PNG",  "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP",  "*.ICO",  "*.CUR",  "*.SVG",  "*.PDF",
+    "*.jp2",  "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2",  "*.J2K",  "*.J2C",  "*.JPX",  "*.JPF",
+    "*.qoi",  "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm",  "*.pam",  "*.PBM",  "*.PGM",  "*.PPM",
+    "*.PNM",  "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm",  "*.XPM",  "*.XBM",  "*.apng", "*.APNG",
+    "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic",  "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
+    "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",  "*.icns", "*.ICNS", "*.heif", "*.hif",
+    "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -245,6 +249,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (exr.isExr(bytes)) return .exr;
     if (icns.isIcns(bytes)) return .icns;
     if (heif.isHeif(bytes)) return .heif;
+    if (xps.isXps(bytes)) return .xps;
     if (pnm.sniff(bytes)) return .pnm;
     if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
     if (xpm.isXpm(bytes)) return .xpm;
@@ -322,6 +327,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .webp => stillOrAnimated(gpa, try webp.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })),
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
+        .xps => .{ .document = try openXps(gpa, bytes, opts) },
         .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
         .qoi => .{ .image = try qoi.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .pnm => .{ .image = try pnm.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
@@ -374,6 +380,30 @@ fn openPdf(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.D
     };
     if (!opts.borrow) doc.owned = kept;
     return doc;
+}
+
+fn openXps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!pdf.Document {
+    const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
+    errdefer if (!opts.borrow) gpa.free(kept);
+    var doc = pdf.Document.openXps(gpa, kept, .{}) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.TooLarge,
+        error.Unsupported => error.Unsupported,
+        else => error.Malformed,
+    };
+    if (!opts.borrow) doc.owned = kept;
+    return doc;
+}
+
+test "load (#979): an XPS package a document, its pages a PDF's; a plain ZIP not one" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/xps/oxps.oxps");
+    try testing.expectEqual(Kind.xps, sniff(file).?);
+    try testing.expect(sniff(@embedFile("testdata/zip/plain.zip")) == null);
+    var m = try load(gpa, file, .{});
+    defer m.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), m.value.document.pageCount());
+    try testing.expectError(error.Malformed, load(gpa, @embedFile("testdata/xps/cycle.xps"), .{}));
 }
 
 const testing = std.testing;

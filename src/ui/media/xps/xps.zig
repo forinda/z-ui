@@ -1,0 +1,1402 @@
+// SPDX-License-Identifier: MIT
+
+//! XPS and OpenXPS documents (#979): the XML Paper Specification's fixed
+//! pages, read into what the PDF reader's pages hold (`content.Item`s and
+//! `Span`s), so `media.pdf.Document`, `pdfView` and `preview` page
+//! through them as they do a PDF's.
+//!
+//! Spec: ECMA-388 OpenXPS (and Microsoft's XPS 1.0, its namespace):
+//! § 8 the package (OPC: `_rels/.rels`'s fixed representation, the
+//! FixedDocumentSequence, its FixedDocuments, their PageContents), § 10
+//! FixedPage markup (Canvas, Path, Glyphs; geometry and its abbreviated
+//! syntax, § 11.2.3), § 13 brushes (solid, linear and radial gradients,
+//! ImageBrush), § 14 resources, § 9.1.7.3 obfuscated fonts.
+//!
+//! `Package.open` reads the ZIP (`media.zip`), the root relationships, the
+//! sequence and its documents' page lists (each part's root what it must
+//! be, else `Malformed`; at most `Options.max_pages`). `Package.page`
+//! parses a page (`media.xml`, its elements and depth bounded) and walks
+//! it: Canvas (RenderTransform, Clip, Opacity, its resources) as groups,
+//! Path (Data or PathGeometry: figures, polylines, Béziers, arcs; fill
+//! rules) filled and stroked (thickness, joins, caps, dashes, miter),
+//! Glyphs through `font/` (embedded TrueType and OpenType, an `.odttf`'s
+//! first 32 bytes XORed with the GUID in its name; UnicodeString and
+//! Indices: glyph indices, advances and offsets in hundredths of an em;
+//! right to left by BidiLevel; italic and bold simulations), brushes
+//! (`#AARRGGBB`, `sc#`, `{StaticResource}` up the scopes), ImageBrush
+//! (PNG, JPEG, TIFF through their decoders; Viewbox to Viewport, its
+//! Transform) clipped by its path, opacity masks' alpha as group masks.
+//! Page space is the PDF reader's: points (an XPS unit is 1/96 inch, a
+//! point 1/72), y up.
+//!
+//! Untrusted input: parts read within `Options.max_part`, a page's
+//! decoded fonts and images within `limits.max_decoded`, items, spans,
+//! text, segments and nested groups within `limits` (the renderer's
+//! bounds); what's past a bound is left out, never a panic.
+// ponytail: VisualBrush, tiled ImageBrushes (drawn once), digital
+// signatures, ContextColor (drawn black), JPEG XR images (left out),
+// remote resource dictionaries (left out), IsSideways glyphs (upright),
+// images taken at 96 dpi, mc:AlternateContent (left out).
+
+const std = @import("std");
+const zip = @import("../zip.zig");
+const xml = @import("../xml.zig");
+const svg = @import("../svg.zig");
+const png = @import("../png.zig");
+const jpeg = @import("../jpeg.zig");
+const tiff = @import("../tiff.zig");
+const content = @import("../pdf/content.zig");
+const path = @import("../../render/path.zig");
+const color = @import("../../render/color.zig");
+const DrawList = @import("../../render/DrawList.zig");
+const Font = @import("../../font/Font.zig");
+
+const Color = color.Color;
+const Point = path.Point;
+const Transform = path.Transform;
+const Allocator = std.mem.Allocator;
+
+pub const Error = error{
+    /// Not an XPS package, or a broken one.
+    Malformed,
+    /// What this reader doesn't: an encrypted part, a compression.
+    Unsupported,
+    /// Past a bound of `Options`.
+    TooLarge,
+} || Allocator.Error;
+
+pub const Options = struct {
+    /// The most pages all documents have together.
+    max_pages: usize = 1 << 16,
+    /// The most bytes a part (a page, a font, an image) may be.
+    max_part: u64 = 64 << 20,
+    /// The most pixels an image may have.
+    max_pixels: u64 = 1 << 26,
+    limits: content.Limits = .{},
+};
+
+/// The fixed representation's relationship types (XPS 1.0, OpenXPS).
+const fixed_types = [_][]const u8{
+    "http://schemas.microsoft.com/xps/2005/06/fixedrepresentation",
+    "http://schemas.openxps.org/oxps/v1.0/fixedrepresentation",
+};
+
+/// Whether `bytes` are a ZIP holding a fixed page or sequence, by the
+/// names XPS writers give them (no allocation: the sniff).
+pub fn isXps(bytes: []const u8) bool {
+    return zip.hasName(bytes, isXpsName);
+}
+
+fn isXpsName(name: []const u8) bool {
+    for ([_][]const u8{ ".fpage", ".fdseq", ".fdoc" }) |ext| if (std.ascii.endsWithIgnoreCase(name, ext)) return true;
+    return std.ascii.findIgnoreCase(name, ".fpage/[") != null;
+}
+
+/// A page as its document lists it.
+pub const PageRef = struct {
+    /// Its part's name, absolute.
+    part: []const u8,
+    /// Its size in XPS units (1/96 inch).
+    width: f32,
+    height: f32,
+};
+
+/// What a page draws and the text it shows, in page space.
+pub const Content = struct {
+    items: []const content.Item,
+    spans: []const content.Span,
+};
+
+pub const Package = struct {
+    gpa: Allocator,
+    archive: zip.Archive,
+    /// Names and sizes, kept until `deinit`.
+    arena: std.heap.ArenaAllocator,
+    pages: []const PageRef,
+    opts: Options,
+
+    /// Reads the package's page list; `bytes` are borrowed.
+    pub fn open(gpa: Allocator, bytes: []const u8, opts: Options) Error!Package {
+        var p: Package = .{ .gpa = gpa, .archive = try zip.Archive.open(gpa, bytes, .{}), .arena = .init(gpa), .pages = &.{}, .opts = opts };
+        errdefer p.deinit();
+        p.pages = try p.readPages();
+        return p;
+    }
+
+    pub fn deinit(p: *Package) void {
+        p.arena.deinit();
+        p.archive.deinit(p.gpa);
+    }
+
+    pub fn pageCount(p: *const Package) usize {
+        return p.pages.len;
+    }
+
+    /// Page `i`'s size in points.
+    pub fn pageSize(p: *const Package, i: usize) [2]f32 {
+        return .{ p.pages[i].width * unit, p.pages[i].height * unit };
+    }
+
+    /// A part's bytes, allocated with `gpa`; null when there's none.
+    fn part(p: *const Package, gpa: Allocator, name: []const u8) Error!?[]u8 {
+        return p.archive.part(gpa, name, p.opts.max_part);
+    }
+
+    /// A part parsed as XML whose root is `root`; null when it's missing.
+    fn xmlPart(p: *const Package, name: []const u8, comptime root: []const u8, limits: xml.Options) Error!?Parsed {
+        const data = try p.part(p.gpa, name) orelse return null;
+        errdefer p.gpa.free(data);
+        var doc = xml.parse(p.gpa, data, limits) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            else => error.Malformed,
+        };
+        errdefer doc.deinit();
+        if (doc.nodes.len == 0 or !std.mem.eql(u8, local(doc.nodes[0].name), root)) return error.Malformed;
+        return .{ .data = data, .doc = doc };
+    }
+
+    fn readPages(p: *Package) Error![]const PageRef {
+        const a = p.arena.allocator();
+        // The root relationships: the fixed representation's target.
+        var rels = try p.xmlPart("/_rels/.rels", "Relationships", .{}) orelse return error.Malformed;
+        defer rels.deinit(p.gpa);
+        var seq_name: ?[]const u8 = null;
+        for (rels.doc.nodes) |n| {
+            if (!std.mem.eql(u8, local(n.name), "Relationship")) continue;
+            const t = n.attr("Type") orelse continue;
+            for (fixed_types) |ft| if (std.mem.eql(u8, t, ft)) {
+                seq_name = try resolve(a, "/", n.attr("Target") orelse continue);
+            };
+            if (seq_name != null) break;
+        }
+        var seq = try p.xmlPart(seq_name orelse return error.Malformed, "FixedDocumentSequence", .{}) orelse return error.Malformed;
+        defer seq.deinit(p.gpa);
+        var pages: std.ArrayList(PageRef) = .empty;
+        for (seq.doc.nodes) |d| {
+            if (!std.mem.eql(u8, local(d.name), "DocumentReference")) continue;
+            const doc_name = try resolve(a, dirOf(seq_name.?), d.attr("Source") orelse continue);
+            // A reference to anything but a FixedDocument (the sequence
+            // itself, a page) is `Malformed`: nothing loops.
+            var fd = try p.xmlPart(doc_name, "FixedDocument", .{}) orelse return error.Malformed;
+            defer fd.deinit(p.gpa);
+            for (fd.doc.nodes) |pc| {
+                if (!std.mem.eql(u8, local(pc.name), "PageContent")) continue;
+                if (pages.items.len == p.opts.max_pages) return error.TooLarge;
+                const name = try resolve(a, dirOf(doc_name), pc.attr("Source") orelse continue);
+                var ref: PageRef = .{ .part = name, .width = number(pc.attr("Width")) orelse 0, .height = number(pc.attr("Height")) orelse 0 };
+                // ponytail: a PageContent without its size has its page
+                // read for it at open.
+                if (!(ref.width > 0 and ref.height > 0)) {
+                    var pg = try p.xmlPart(name, "FixedPage", .{}) orelse return error.Malformed;
+                    defer pg.deinit(p.gpa);
+                    ref.width = number(pg.doc.nodes[0].attr("Width")) orelse 0;
+                    ref.height = number(pg.doc.nodes[0].attr("Height")) orelse 0;
+                }
+                if (!(ref.width > 0 and ref.height > 0 and ref.width < 1e6 and ref.height < 1e6)) return error.Malformed;
+                try pages.append(a, ref);
+            }
+        }
+        return pages.items;
+    }
+
+    /// Page `i` (below `pageCount`): its items and spans in `a` (an arena
+    /// the caller frees); with `text_only` its spans alone.
+    pub fn page(p: *const Package, a: Allocator, i: usize, text_only: bool) Error!Content {
+        const ref = p.pages[i];
+        var pg = try p.xmlPart(ref.part, "FixedPage", .{ .max_elements = 1 << 18, .max_depth = 64 }) orelse return error.Malformed;
+        defer pg.deinit(p.gpa);
+        var w: Walker = .{
+            .a = a,
+            .pkg = p,
+            .doc = &pg.doc,
+            .dir = dirOf(ref.part),
+            .text_only = text_only,
+            .limits = p.opts.limits,
+            .page_box = .{ .x = 0, .y = 0, .w = ref.width * unit, .h = ref.height * unit },
+            // XPS units, y down, into points, y up.
+            .root = .{ .a = unit, .d = -unit, .f = ref.height * unit },
+        };
+        defer w.deinitCaches();
+        try w.element(0, .identity, 0);
+        return .{ .items = w.items.items, .spans = w.spans.items };
+    }
+};
+
+/// The most stops a gradient keeps.
+const max_stops = 64;
+
+/// Points an XPS unit.
+const unit: f32 = 72.0 / 96.0;
+
+const Parsed = struct {
+    data: []u8,
+    doc: xml.Document,
+
+    fn deinit(x: *Parsed, gpa: Allocator) void {
+        x.doc.deinit();
+        gpa.free(x.data);
+    }
+};
+
+/// An element's name without its namespace prefix.
+fn local(name: []const u8) []const u8 {
+    const i = std.mem.lastIndexOfScalar(u8, name, ':') orelse return name;
+    return name[i + 1 ..];
+}
+
+/// The folder of a part's name, with its `/`.
+fn dirOf(name: []const u8) []const u8 {
+    const i = std.mem.lastIndexOfScalar(u8, name, '/') orelse return "/";
+    return name[0 .. i + 1];
+}
+
+/// `target` (absolute, or relative to `dir`) as an absolute part name: a
+/// fragment or query dropped, `.` and `..` segments resolved (never above
+/// the root).
+fn resolve(a: Allocator, dir: []const u8, target: []const u8) Error![]const u8 {
+    const cut = std.mem.indexOfAny(u8, target, "#?") orelse target.len;
+    const t = target[0..cut];
+    if (t.len == 0) return error.Malformed;
+    const joined = if (t[0] == '/') t else try std.mem.concat(a, u8, &.{ dir, t });
+    var parts: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeScalar(u8, joined, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            _ = parts.pop();
+            continue;
+        }
+        try parts.append(a, seg);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (parts.items) |seg| {
+        try out.append(a, '/');
+        try out.appendSlice(a, seg);
+    }
+    return out.items;
+}
+
+/// A finite number, or null.
+fn number(s: ?[]const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, s orelse return null, " \t\r\n")) catch return null;
+    return if (std.math.isFinite(v)) v else null;
+}
+
+/// Numbers separated by commas and white space.
+const Numbers = struct {
+    s: []const u8,
+    i: usize = 0,
+
+    fn next(n: *Numbers) ?f32 {
+        while (n.i < n.s.len and (std.ascii.isWhitespace(n.s[n.i]) or n.s[n.i] == ',')) n.i += 1;
+        const start = n.i;
+        while (n.i < n.s.len and !(std.ascii.isWhitespace(n.s[n.i]) or n.s[n.i] == ',')) n.i += 1;
+        if (start == n.i) return null;
+        return number(n.s[start..n.i]);
+    }
+};
+
+/// The next `out.len` numbers into `out`; false when they run out first.
+fn pointsInto(n: *Numbers, out: []f32) bool {
+    for (out) |*v| v.* = n.next() orelse return false;
+    return true;
+}
+
+/// "m11,m12,m21,m22,dx,dy": x' = m11·x + m21·y + dx, y' = m12·x + m22·y + dy.
+fn matrix(s: []const u8) ?Transform {
+    var n: Numbers = .{ .s = s };
+    var v: [6]f32 = undefined;
+    for (&v) |*x| x.* = n.next() orelse return null;
+    return .{ .a = v[0], .b = v[1], .c = v[2], .d = v[3], .e = v[4], .f = v[5] };
+}
+
+/// `#AARRGGBB`, `#RRGGBB`, `sc#A,R,G,B` or `sc#R,G,B` (scRGB: linear);
+/// null for what isn't one.
+fn parseColor(s: []const u8) ?Color {
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (std.mem.startsWith(u8, t, "sc#")) {
+        var n: Numbers = .{ .s = t[3..] };
+        var v: [4]f32 = undefined;
+        var k: usize = 0;
+        while (n.next()) |x| : (k += 1) {
+            if (k == 4) return null;
+            v[k] = x;
+        }
+        if (k < 3) return null;
+        const al: f32 = if (k == 4) v[0] else 1;
+        const rgb = if (k == 4) v[1..4] else v[0..3];
+        var out: [3]u8 = undefined;
+        for (rgb, &out) |c, *o| {
+            const l = std.math.clamp(c, 0, 1);
+            const e = if (l <= 0.0031308) 12.92 * l else 1.055 * std.math.pow(f32, l, 1.0 / 2.4) - 0.055;
+            o.* = @intFromFloat(@round(std.math.clamp(e, 0, 1) * 255));
+        }
+        return .{ .r = out[0], .g = out[1], .b = out[2], .a = @intFromFloat(@round(std.math.clamp(al, 0, 1) * 255)) };
+    }
+    if (std.mem.startsWith(u8, t, "ContextColor")) return .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    if (t.len < 1 or t[0] != '#') return null;
+    const v = std.fmt.parseInt(u32, t[1..], 16) catch return null;
+    return switch (t.len) {
+        9 => .{ .a = @truncate(v >> 24), .r = @truncate(v >> 16), .g = @truncate(v >> 8), .b = @truncate(v) },
+        7 => .{ .a = 255, .r = @truncate(v >> 16), .g = @truncate(v >> 8), .b = @truncate(v) },
+        else => null,
+    };
+}
+
+/// A brush, resolved: a paint, or an image's.
+const Brush = union(enum) {
+    paint: path.Paint,
+    image: struct { img: *const Img, transform: Transform, opacity: f32 },
+};
+
+const Img = struct { width: u32, height: u32, pixels: []const u32 };
+
+const LoadedFont = struct { font: Font, data: []u8 };
+
+const Walker = struct {
+    a: Allocator,
+    pkg: *const Package,
+    doc: *const xml.Document,
+    dir: []const u8,
+    text_only: bool,
+    limits: content.Limits,
+    page_box: content.Box,
+    root: Transform,
+    items: std.ArrayList(content.Item) = .empty,
+    spans: std.ArrayList(content.Span) = .empty,
+    /// Groups and clips open now.
+    groups: usize = 0,
+    text_bytes: usize = 0,
+    /// Bytes of fonts and pixels decoded for the page.
+    decoded: u64 = 0,
+    fonts: std.StringHashMapUnmanaged(?LoadedFont) = .empty,
+    images: std.StringHashMapUnmanaged(?Img) = .empty,
+    /// The resource dictionaries in scope, innermost last: each the node
+    /// holding its resources.
+    scopes: std.ArrayList(u32) = .empty,
+
+    fn deinitCaches(w: *Walker) void {
+        // Fonts and images live in the page's arena with what draws them.
+        w.fonts.deinit(w.a);
+        w.images.deinit(w.a);
+    }
+
+    fn node(w: *const Walker, i: u32) *const xml.Node {
+        return &w.doc.nodes[i];
+    }
+
+    /// The child of `n` named `name` (a property element, `Path.Fill`).
+    fn child(w: *const Walker, n: u32, name: []const u8) ?u32 {
+        for (w.node(n).kids) |k| if (std.mem.eql(u8, local(w.node(k).name), name)) return k;
+        return null;
+    }
+
+    /// The first child of property element `n`'s own (a brush, a geometry).
+    fn first(w: *const Walker, n: u32) ?u32 {
+        const kids = w.node(n).kids;
+        return if (kids.len == 0) null else kids[0];
+    }
+
+    /// `{StaticResource key}`'s node, found in the scopes innermost first.
+    fn resource(w: *const Walker, ref: []const u8) ?u32 {
+        const t = std.mem.trim(u8, ref, " ");
+        if (!std.mem.startsWith(u8, t, "{StaticResource ") or !std.mem.endsWith(u8, t, "}")) return null;
+        const key = std.mem.trim(u8, t["{StaticResource ".len .. t.len - 1], " ");
+        var s = w.scopes.items.len;
+        while (s > 0) {
+            s -= 1;
+            for (w.node(w.scopes.items[s]).kids) |dict| {
+                if (!std.mem.eql(u8, local(w.node(dict).name), "ResourceDictionary")) continue;
+                for (w.node(dict).kids) |r| {
+                    const k = w.node(r).attr("x:Key") orelse w.node(r).attr("Key") orelse continue;
+                    if (std.mem.eql(u8, k, key)) return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    fn add(w: *Walker, it: content.Item) Error!void {
+        if (w.items.items.len >= w.limits.max_items) return;
+        try w.items.append(w.a, it);
+    }
+
+    /// An element and what's inside it, under transform `t` (its parent's
+    /// space into XPS page space).
+    fn element(w: *Walker, i: u32, t: Transform, depth: usize) Error!void {
+        const n = w.node(i);
+        const name = local(n.name);
+        if (std.mem.eql(u8, name, "FixedPage")) {
+            const scoped = w.child(i, "FixedPage.Resources");
+            if (scoped) |r| try w.scopes.append(w.a, r);
+            defer if (scoped != null) {
+                _ = w.scopes.pop();
+            };
+            for (n.kids) |k| try w.element(k, t, depth + 1);
+        } else if (std.mem.eql(u8, name, "Canvas")) {
+            const m = (try w.renderTransform(i, "Canvas.RenderTransform")).then(t);
+            const scoped = w.child(i, "Canvas.Resources");
+            if (scoped) |r| try w.scopes.append(w.a, r);
+            defer if (scoped != null) {
+                _ = w.scopes.pop();
+            };
+            const opened = try w.openGroup(i, "Canvas", m, w.page_box);
+            if (opened == .refused) return;
+            defer w.closeGroup(opened) catch {};
+            for (n.kids) |k| try w.element(k, m, depth + 1);
+        } else if (std.mem.eql(u8, name, "Path")) {
+            try w.pathElement(i, t);
+        } else if (std.mem.eql(u8, name, "Glyphs")) {
+            try w.glyphs(i, t);
+        }
+        // Property elements (`Path.Fill`) are their owner's; others
+        // (VisualBrush's visuals, mc:AlternateContent) are left out.
+    }
+
+    /// An element's RenderTransform: its attribute, or its property
+    /// element's MatrixTransform; times nothing when it has neither.
+    fn renderTransform(w: *const Walker, i: u32, comptime prop: []const u8) Error!Transform {
+        if (w.node(i).attr("RenderTransform")) |s| return matrix(s) orelse (if (w.resource(s)) |r| matrixNode(w.node(r)) else null) orelse .identity;
+        if (w.child(i, prop)) |p| if (w.first(p)) |m| return matrixNode(w.node(m)) orelse .identity;
+        return .identity;
+    }
+
+    fn matrixNode(n: *const xml.Node) ?Transform {
+        if (!std.mem.eql(u8, local(n.name), "MatrixTransform")) return null;
+        return matrix(n.attr("Matrix") orelse return null);
+    }
+
+    const Opened = enum { none, group, refused };
+
+    /// A group for an element's Clip, Opacity and OpacityMask, when it
+    /// has any, within `box` (page space); `refused` past the renderer's
+    /// nesting (what's inside left out).
+    fn openGroup(w: *Walker, i: u32, comptime owner: []const u8, t: Transform, box: content.Box) Error!Opened {
+        const n = w.node(i);
+        const opacity = std.math.clamp(number(n.attr("Opacity")) orelse 1, 0, 1);
+        var clip_geo: ?Geometry = null;
+        if (n.attr("Clip")) |s| clip_geo = try w.geometryFrom(s) else if (w.child(i, owner ++ ".Clip")) |c| if (w.first(c)) |g| {
+            clip_geo = try w.geometryNode(g);
+        };
+        const mask_brush: ?u32 = if (w.child(i, owner ++ ".OpacityMask")) |m| w.first(m) else null;
+        if (opacity >= 1 and clip_geo == null and mask_brush == null) return .none;
+        if (w.text_only) return .none;
+        if (w.groups >= w.limits.max_groups) return .refused;
+        w.groups += 1;
+        const clip: ?path.Path = if (clip_geo) |g| .{ .segments = g.segments, .paint = .{ .solid = .{ .r = 0, .g = 0, .b = 0, .a = 255 } }, .rule = g.rule, .transform = t.then(w.root) } else null;
+        try w.add(.{ .group = .{ .box = box, .clip = clip, .opacity = @intFromFloat(@round(opacity * 255)), .mask = if (mask_brush != null) .alpha else .none } });
+        if (mask_brush) |b| {
+            // The mask: the brush over the page box, its alpha the group's.
+            const brush = try w.brushNode(b, t);
+            const page_rect = try rectSegments(w.a, 0, 0, w.page_box.w / unit, w.page_box.h / unit);
+            try w.fill(.{ .segments = page_rect, .rule = .non_zero }, brush, t);
+            try w.add(.end_mask);
+        }
+        return .group;
+    }
+
+    fn closeGroup(w: *Walker, o: Opened) Error!void {
+        if (o != .group) return;
+        w.groups -= 1;
+        try w.add(.end_group);
+    }
+
+    const Geometry = struct { segments: []const path.Segment, rule: path.FillRule };
+
+    /// Abbreviated geometry (`F1 M 0,0 L ...`; F0, even-odd, by default),
+    /// or `{StaticResource}` naming a PathGeometry.
+    fn geometryFrom(w: *Walker, s: []const u8) Error!?Geometry {
+        if (w.resource(s)) |r| return try w.geometryNode(r);
+        var t = std.mem.trim(u8, s, " \t\r\n");
+        var rule: path.FillRule = .even_odd;
+        if (t.len >= 2 and t[0] == 'F' and (t[1] == '0' or t[1] == '1')) {
+            rule = if (t[1] == '1') .non_zero else .even_odd;
+            t = t[2..];
+        }
+        var b: path.Builder = .init(w.a);
+        svg.pathData(&b, t, w.limits.max_segments) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        return .{ .segments = b.segments.items, .rule = rule };
+    }
+
+    /// A PathGeometry element: its Figures (abbreviated), or PathFigures
+    /// with their segments; its Transform applied to the points.
+    fn geometryNode(w: *Walker, g: u32) Error!?Geometry {
+        const n = w.node(g);
+        if (!std.mem.eql(u8, local(n.name), "PathGeometry")) return null;
+        const rule: path.FillRule = if (std.mem.eql(u8, n.attr("FillRule") orelse "EvenOdd", "NonZero")) .non_zero else .even_odd;
+        const tr: Transform = matrix(n.attr("Transform") orelse "") orelse .identity;
+        var b: path.Builder = .init(w.a);
+        if (n.attr("Figures")) |f| {
+            const got = try w.geometryFrom(f) orelse return null;
+            try b.segments.appendSlice(w.a, got.segments);
+        }
+        for (n.kids) |fig| {
+            if (!std.mem.eql(u8, local(w.node(fig).name), "PathFigure")) continue;
+            const fnode = w.node(fig);
+            var sp: Numbers = .{ .s = fnode.attr("StartPoint") orelse continue };
+            try b.moveTo(.{ .x = sp.next() orelse continue, .y = sp.next() orelse continue });
+            for (fnode.kids) |seg| {
+                if (b.segments.items.len > w.limits.max_segments) return error.TooLarge;
+                const sn = w.node(seg);
+                const kind = local(sn.name);
+                var pts: Numbers = .{ .s = sn.attr("Points") orelse sn.attr("Point") orelse "" };
+                if (std.mem.eql(u8, kind, "PolyLineSegment")) {
+                    while (pts.next()) |x| try b.lineTo(.{ .x = x, .y = pts.next() orelse break });
+                } else if (std.mem.eql(u8, kind, "PolyBezierSegment")) {
+                    var p: [6]f32 = undefined;
+                    while (pointsInto(&pts, &p)) try b.cubicTo(.{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] }, .{ .x = p[4], .y = p[5] });
+                } else if (std.mem.eql(u8, kind, "PolyQuadraticBezierSegment")) {
+                    var p: [4]f32 = undefined;
+                    while (pointsInto(&pts, &p)) try b.quadTo(.{ .x = p[0], .y = p[1] }, .{ .x = p[2], .y = p[3] });
+                } else if (std.mem.eql(u8, kind, "ArcSegment")) {
+                    var size: Numbers = .{ .s = sn.attr("Size") orelse continue };
+                    const rx = size.next() orelse continue;
+                    const ry = size.next() orelse continue;
+                    const to: Point = .{ .x = pts.next() orelse continue, .y = pts.next() orelse continue };
+                    try b.arcTo(rx, ry, number(sn.attr("RotationAngle")) orelse 0, std.mem.eql(u8, sn.attr("IsLargeArc") orelse "false", "true"), std.mem.eql(u8, sn.attr("SweepDirection") orelse "Counterclockwise", "Clockwise"), to);
+                }
+            }
+            if (std.mem.eql(u8, fnode.attr("IsClosed") orelse "false", "true")) try b.close();
+        }
+        if (!std.meta.eql(tr, Transform.identity)) for (b.segments.items) |*s| switch (s.*) {
+            .move => |*p| p.* = tr.apply(p.*),
+            .line => |*p| p.* = tr.apply(p.*),
+            .quad => |*q| {
+                q.c = tr.apply(q.c);
+                q.to = tr.apply(q.to);
+            },
+            .cubic => |*c| {
+                c.c1 = tr.apply(c.c1);
+                c.c2 = tr.apply(c.c2);
+                c.to = tr.apply(c.to);
+            },
+            .close => {},
+        };
+        return .{ .segments = b.segments.items, .rule = rule };
+    }
+
+    /// A brush attribute (a colour or `{StaticResource}`) or property
+    /// element's brush; null for none.
+    fn brushOf(w: *Walker, i: u32, comptime attr: []const u8, comptime prop: []const u8, t: Transform) Error!?Brush {
+        if (w.node(i).attr(attr)) |s| {
+            if (parseColor(s)) |c| return .{ .paint = .{ .solid = c } };
+            if (w.resource(s)) |r| return try w.brushNode(r, t);
+            return null;
+        }
+        if (w.child(i, prop)) |p| if (w.first(p)) |b| return try w.brushNode(b, t);
+        return null;
+    }
+
+    /// A brush element, in the space of an element drawn through `t`.
+    fn brushNode(w: *Walker, b: u32, t: Transform) Error!?Brush {
+        _ = t;
+        const n = w.node(b);
+        const kind = local(n.name);
+        const opacity = std.math.clamp(number(n.attr("Opacity")) orelse 1, 0, 1);
+        const bt = matrix(n.attr("Transform") orelse "") orelse (if (w.child(b, std.mem.concat(w.a, u8, &.{ kind, ".Transform" }) catch return error.OutOfMemory)) |p| (if (w.first(p)) |m| matrixNode(w.node(m)) else null) else null) orelse Transform.identity;
+        if (std.mem.eql(u8, kind, "SolidColorBrush")) {
+            var c = parseColor(n.attr("Color") orelse return null) orelse return null;
+            c.a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * opacity));
+            return .{ .paint = .{ .solid = c } };
+        }
+        if (std.mem.eql(u8, kind, "LinearGradientBrush") or std.mem.eql(u8, kind, "RadialGradientBrush")) {
+            const list = try w.stops(b, kind, opacity) orelse return null;
+            const spread: path.Spread = blk: {
+                const s = n.attr("SpreadMethod") orelse "Pad";
+                break :blk if (std.mem.eql(u8, s, "Reflect")) .reflect else if (std.mem.eql(u8, s, "Repeat")) .repeat else .pad;
+            };
+            if (kind[0] == 'L') {
+                var sp: Numbers = .{ .s = n.attr("StartPoint") orelse return null };
+                var ep: Numbers = .{ .s = n.attr("EndPoint") orelse return null };
+                const from: Point = .{ .x = sp.next() orelse return null, .y = sp.next() orelse return null };
+                const to: Point = .{ .x = ep.next() orelse return null, .y = ep.next() orelse return null };
+                return .{ .paint = .{ .linear = .{ .from = from, .to = to, .gradient = .{ .stops = list, .spread = spread, .transform = bt } } } };
+            }
+            var cp: Numbers = .{ .s = n.attr("Center") orelse return null };
+            const center: Point = .{ .x = cp.next() orelse return null, .y = cp.next() orelse return null };
+            var op: Numbers = .{ .s = n.attr("GradientOrigin") orelse n.attr("Center").? };
+            const origin: Point = .{ .x = op.next() orelse center.x, .y = op.next() orelse center.y };
+            const rx = number(n.attr("RadiusX")) orelse return null;
+            const ry = number(n.attr("RadiusY")) orelse return null;
+            if (!(rx > 0 and ry > 0)) return null;
+            // An ellipse: a circle of rx squashed about the centre.
+            const squash: Transform = .{ .d = ry / rx, .f = center.y - center.y * ry / rx };
+            return .{ .paint = .{ .radial = .{ .center = center, .radius = rx, .focus = origin, .gradient = .{ .stops = list, .spread = spread, .transform = squash.then(bt) } } } };
+        }
+        if (std.mem.eql(u8, kind, "ImageBrush")) {
+            const img = try w.image(n.attr("ImageSource") orelse return null) orelse return null;
+            var vb: Numbers = .{ .s = n.attr("Viewbox") orelse return null };
+            var vp: Numbers = .{ .s = n.attr("Viewport") orelse return null };
+            var box: [4]f32 = undefined;
+            var port: [4]f32 = undefined;
+            for (&box) |*v| v.* = vb.next() orelse return null;
+            for (&port) |*v| v.* = vp.next() orelse return null;
+            if (!(box[2] > 0 and box[3] > 0 and port[2] > 0 and port[3] > 0)) return null;
+            // The image's pixels (96 dpi) through the viewbox into the
+            // viewport: the unit square (row 0 at v = 1) to brush space.
+            const sx = port[2] / box[2];
+            const sy = port[3] / box[3];
+            const iw: f32 = @floatFromInt(img.width);
+            const ih: f32 = @floatFromInt(img.height);
+            const unit_sq: Transform = .{ .a = iw * sx, .d = -ih * sy, .e = port[0] - box[0] * sx, .f = port[1] - box[1] * sy + ih * sy };
+            return .{ .image = .{ .img = img, .transform = unit_sq.then(bt), .opacity = opacity } };
+        }
+        // ponytail: VisualBrush.
+        return null;
+    }
+
+    fn stops(w: *Walker, b: u32, kind: []const u8, opacity: f32) Error!?[]const path.Stop {
+        const prop = try std.mem.concat(w.a, u8, &.{ kind, ".GradientStops" });
+        const holder = w.child(b, prop) orelse return null;
+        var list: std.ArrayList(path.Stop) = .empty;
+        for (w.node(holder).kids) |s| {
+            const sn = w.node(s);
+            if (!std.mem.eql(u8, local(sn.name), "GradientStop")) continue;
+            var c = parseColor(sn.attr("Color") orelse continue) orelse continue;
+            c.a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * opacity));
+            try list.append(w.a, .{ .offset = std.math.clamp(number(sn.attr("Offset")) orelse 0, 0, 1), .color = c });
+            if (list.items.len == max_stops) break;
+        }
+        if (list.items.len == 0) return null;
+        std.sort.insertion(path.Stop, list.items, {}, struct {
+            fn lt(_: void, x: path.Stop, y: path.Stop) bool {
+                return x.offset < y.offset;
+            }
+        }.lt);
+        return list.items;
+    }
+
+    /// An image part, decoded once a page (PNG, JPEG, TIFF); null when it
+    /// can't be (JPEG XR, broken, over the budget).
+    fn image(w: *Walker, src: []const u8) Error!?*const Img {
+        if (w.text_only) return null;
+        const name = try resolve(w.a, w.dir, src);
+        const gop = try w.images.getOrPut(w.a, name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = null;
+            const data = try w.pkg.part(w.pkg.gpa, name) orelse return null;
+            defer w.pkg.gpa.free(data);
+            // Held to what the page's budget has left before decoding.
+            const opts = @min(w.pkg.opts.max_pixels, (w.limits.max_decoded -| w.decoded) / 4);
+            const img: ?png.Image = blk: {
+                if (std.mem.startsWith(u8, data, "\x89PNG")) break :blk png.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                if (std.mem.startsWith(u8, data, "\xff\xd8")) break :blk jpeg.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                if (tiff.isTiff(data)) break :blk tiff.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                break :blk null;
+            };
+            if (img) |m| {
+                const cost = @as(u64, m.width) * m.height * 4;
+                if (cost <= w.limits.max_decoded -| w.decoded) {
+                    w.decoded += cost;
+                    gop.value_ptr.* = .{ .width = m.width, .height = m.height, .pixels = m.pixels };
+                }
+            }
+        }
+        return if (gop.value_ptr.*) |*m| m else null;
+    }
+
+    /// Fills `geo` (in an element's space, drawn through `t`) with `brush`.
+    fn fill(w: *Walker, geo: Geometry, brush: ?Brush, t: Transform) Error!void {
+        const b = brush orelse return;
+        const to_page = t.then(w.root);
+        switch (b) {
+            .paint => |p| try w.add(.{ .shape = .{ .segments = geo.segments, .paint = p, .rule = geo.rule, .transform = to_page } }),
+            .image => |im| {
+                if (w.groups >= w.limits.max_groups) return;
+                w.groups += 1;
+                defer w.groups -= 1;
+                const clip: path.Path = .{ .segments = geo.segments, .paint = .{ .solid = .{ .r = 0, .g = 0, .b = 0, .a = 255 } }, .rule = geo.rule, .transform = to_page };
+                try w.add(.{ .group = .{ .box = boundsOf(geo.segments, to_page, w.page_box), .clip = clip, .opacity = @intFromFloat(@round(im.opacity * 255)) } });
+                try w.add(.{ .image = .{ .transform = im.transform.then(to_page), .width = im.img.width, .height = im.img.height, .pixels = im.img.pixels } });
+                try w.add(.end_group);
+            },
+        }
+    }
+
+    fn pathElement(w: *Walker, i: u32, parent: Transform) Error!void {
+        if (w.text_only) return;
+        const n = w.node(i);
+        const t = (try w.renderTransform(i, "Path.RenderTransform")).then(parent);
+        const geo = (if (n.attr("Data")) |d| try w.geometryFrom(d) else if (w.child(i, "Path.Data")) |p| (if (w.first(p)) |g| try w.geometryNode(g) else null) else null) orelse return;
+        if (geo.segments.len == 0) return;
+        const opened = try w.openGroup(i, "Path", t, boundsOf(geo.segments, t.then(w.root), w.page_box));
+        if (opened == .refused) return;
+        defer w.closeGroup(opened) catch {};
+        try w.fill(geo, try w.brushOf(i, "Fill", "Path.Fill", t), t);
+        const stroke = try w.brushOf(i, "Stroke", "Path.Stroke", t) orelse return;
+        if (stroke != .paint) return; // ponytail: image strokes
+        const width = number(n.attr("StrokeThickness")) orelse 1;
+        if (!(width > 0)) return;
+        var dashes: []const f32 = &.{};
+        if (n.attr("StrokeDashArray")) |s| {
+            var list: std.ArrayList(f32) = .empty;
+            var nums: Numbers = .{ .s = s };
+            while (nums.next()) |v| {
+                if (!(v >= 0) or list.items.len == 64) break;
+                try list.append(w.a, v * width);
+            }
+            dashes = list.items;
+        }
+        const cap: path.Cap = blk: {
+            const c = n.attr("StrokeStartLineCap") orelse "Flat";
+            break :blk if (std.mem.eql(u8, c, "Round") or std.mem.eql(u8, c, "Triangle")) .round else if (std.mem.eql(u8, c, "Square")) .square else .butt;
+        };
+        const join: path.Join = blk: {
+            const j = n.attr("StrokeLineJoin") orelse "Miter";
+            break :blk if (std.mem.eql(u8, j, "Round")) .round else if (std.mem.eql(u8, j, "Bevel")) .bevel else .miter;
+        };
+        try w.add(.{ .shape = .{ .segments = geo.segments, .paint = stroke.paint, .stroke = .{
+            .width = width,
+            .join = join,
+            .cap = cap,
+            .miter_limit = std.math.clamp(number(n.attr("StrokeMiterLimit")) orelse 10, 1, 1000),
+            .dashes = dashes,
+            .dash_offset = (number(n.attr("StrokeDashOffset")) orelse 0) * width,
+        }, .transform = t.then(w.root) } });
+    }
+
+    /// The font `uri` names (`#n` a collection's face), once a page;
+    /// null when it can't be read.
+    fn fontOf(w: *Walker, uri: []const u8) Error!?*const Font {
+        const name = try resolve(w.a, w.dir, uri);
+        const gop = try w.fonts.getOrPut(w.a, name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = null;
+            // Read only within what the page's budget has left.
+            const data = w.pkg.archive.part(w.a, name, @min(w.pkg.opts.max_part, w.limits.max_decoded -| w.decoded)) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            } orelse return null;
+            w.decoded += data.len;
+            if (std.ascii.endsWithIgnoreCase(name, ".odttf")) deobfuscate(data, name) orelse return null;
+            const face: u32 = if (std.mem.indexOfScalar(u8, uri, '#')) |h| std.fmt.parseInt(u32, uri[h + 1 ..], 10) catch 0 else 0;
+            const font = Font.parseFace(data, face) catch return null;
+            gop.value_ptr.* = .{ .font = font, .data = data };
+        }
+        return if (gop.value_ptr.*) |*f| &f.font else null;
+    }
+
+    fn glyphs(w: *Walker, i: u32, parent: Transform) Error!void {
+        const n = w.node(i);
+        const t = (try w.renderTransform(i, "Glyphs.RenderTransform")).then(parent);
+        const font = try w.fontOf(n.attr("FontUri") orelse return) orelse return;
+        const em = number(n.attr("FontRenderingEmSize")) orelse return;
+        if (!(em > 0 and em < 1e5)) return;
+        const ox = number(n.attr("OriginX")) orelse return;
+        const oy = number(n.attr("OriginY")) orelse return;
+        var text = n.attr("UnicodeString") orelse "";
+        if (std.mem.startsWith(u8, text, "{}")) text = text[2..];
+        const rtl = (std.fmt.parseInt(u8, n.attr("BidiLevel") orelse "0", 10) catch 0) % 2 == 1;
+        const sim = n.attr("StyleSimulations") orelse "None";
+        const italic = std.mem.indexOf(u8, sim, "Italic") != null;
+        const bold = std.mem.indexOf(u8, sim, "Bold") != null;
+        const upm: f32 = @floatFromInt(@max(1, font.units_per_em));
+        const scale = em / upm;
+        var b: path.Builder = .init(w.a);
+        // Each character's start along the baseline, and the end.
+        var carets: std.ArrayList(f32) = .empty;
+        var x: f32 = 0;
+        var it = Mapping.init(text, n.attr("Indices") orelse "");
+        while (it.next()) |g| {
+            if (b.segments.items.len > w.limits.max_segments) break;
+            const glyph: u16 = g.index orelse font.glyphIndex(g.cp orelse break);
+            const adv = if (g.advance) |a| a * em / 100 else @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale;
+            for (0..g.chars) |_| try carets.append(w.a, x);
+            const gx = (if (rtl) x - adv else x) + (g.u orelse 0) * em / 100;
+            const gy = -(g.v orelse 0) * em / 100;
+            if (!w.text_only) {
+                // Font units (y up) into the element's space at the origin.
+                var sink: Sink = .{ .b = &b, .t = .{ .a = scale, .c = if (italic) scale * 0.364 else 0, .d = -scale, .e = ox + gx, .f = oy + gy } };
+                font.outline(w.a, glyph, &sink) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+            }
+            x = if (rtl) x - adv else x + adv;
+        }
+        const fill_brush = try w.brushOf(i, "Fill", "Glyphs.Fill", t);
+        if (!w.text_only and b.segments.items.len > 0) {
+            const opened = try w.openGroup(i, "Glyphs", t, boundsOf(b.segments.items, t.then(w.root), w.page_box));
+            if (opened != .refused) {
+                defer w.closeGroup(opened) catch {};
+                const geo: Geometry = .{ .segments = b.segments.items, .rule = .non_zero };
+                try w.fill(geo, fill_brush, t);
+                // Bold made up: the outline stroked too, an em/24 across.
+                if (bold) if (fill_brush) |fb| if (fb == .paint) try w.add(.{ .shape = .{ .segments = geo.segments, .paint = fb.paint, .stroke = .{ .width = em / 24, .join = .round }, .transform = t.then(w.root) } });
+            }
+        }
+        try w.span(text, carets.items, x, ox, oy, em, t);
+    }
+
+    /// The text a Glyphs element shows, as the PDF reader keeps it: its
+    /// baseline in page space, each byte's caret.
+    fn span(w: *Walker, text: []const u8, chars: []const f32, end: f32, ox: f32, oy: f32, em: f32, t: Transform) Error!void {
+        if (text.len == 0 or w.spans.items.len >= w.limits.max_spans) return;
+        if (text.len > w.limits.max_text -| w.text_bytes) return;
+        w.text_bytes += text.len;
+        const m = t.then(w.root);
+        const o = m.apply(.{ .x = ox, .y = oy });
+        const along = m.apply(.{ .x = ox + 1, .y = oy });
+        const dx = along.x - o.x;
+        const dy = along.y - o.y;
+        const len = @sqrt(dx * dx + dy * dy);
+        if (!(len > 0) or !std.math.isFinite(len)) return;
+        // Bytes take their character's caret; past the characters mapped,
+        // the end.
+        const carets = try w.a.alloc(f32, text.len + 1);
+        const ends = try w.a.alloc(f32, text.len);
+        var k: usize = 0;
+        var view = std.unicode.Utf8View.initUnchecked(text);
+        var cps = view.iterator();
+        var pos: usize = 0;
+        while (cps.nextCodepointSlice()) |cs| : (k += 1) {
+            const start = if (k < chars.len) chars[k] else end;
+            const next = if (k + 1 < chars.len) chars[k + 1] else end;
+            for (0..cs.len) |j| {
+                carets[pos + j] = start * len;
+                ends[pos + j] = next * len;
+            }
+            pos += cs.len;
+        }
+        carets[text.len] = end * len;
+        const up = m.apply(.{ .x = ox, .y = oy - 1 });
+        const ux = up.x - o.x;
+        const uy = up.y - o.y;
+        const ul = @sqrt(ux * ux + uy * uy);
+        try w.spans.append(w.a, .{
+            .text = try w.a.dupe(u8, text),
+            .x = o.x,
+            .y = o.y,
+            .size = em * len,
+            .width = @abs(end) * len,
+            .carets = carets,
+            .ends = ends,
+            .dir = .{ .x = dx / len, .y = dy / len },
+            .up = if (ul > 0) .{ .x = ux / ul, .y = uy / ul } else .{ .x = 0, .y = 1 },
+        });
+    }
+};
+
+/// A font outline's segments, each point through `t`, into a builder.
+const Sink = struct {
+    b: *path.Builder,
+    t: Transform,
+    pub fn moveTo(s: *Sink, p: Font.Point) void {
+        s.b.moveTo(s.t.apply(.{ .x = p.x, .y = p.y })) catch {};
+    }
+    pub fn lineTo(s: *Sink, p: Font.Point) void {
+        s.b.lineTo(s.t.apply(.{ .x = p.x, .y = p.y })) catch {};
+    }
+    pub fn quadTo(s: *Sink, c: Font.Point, p: Font.Point) void {
+        s.b.quadTo(s.t.apply(.{ .x = c.x, .y = c.y }), s.t.apply(.{ .x = p.x, .y = p.y })) catch {};
+    }
+    pub fn close(s: *Sink) void {
+        s.b.close() catch {};
+    }
+};
+
+/// Glyphs' UnicodeString and Indices taken together (§ 12.1.3): each
+/// glyph its index, advance and offsets where given, and the characters
+/// its cluster holds.
+const Mapping = struct {
+    text: std.unicode.Utf8Iterator,
+    indices: std.mem.SplitIterator(u8, .scalar),
+    more: bool,
+    /// Glyphs left in the current cluster after this one.
+    cluster_glyphs: usize = 0,
+
+    const Glyph = struct { cp: ?u21, index: ?u16, advance: ?f32, u: ?f32, v: ?f32, chars: usize };
+
+    fn init(text: []const u8, indices: []const u8) Mapping {
+        const valid = std.unicode.utf8ValidateSlice(text);
+        return .{
+            .text = (std.unicode.Utf8View.initUnchecked(if (valid) text else "")).iterator(),
+            .indices = std.mem.splitScalar(u8, indices, ';'),
+            .more = indices.len > 0,
+        };
+    }
+
+    fn next(m: *Mapping) ?Glyph {
+        const entry: ?[]const u8 = if (m.more) m.indices.next() else null;
+        var g: Glyph = .{ .cp = null, .index = null, .advance = null, .u = null, .v = null, .chars = 1 };
+        var e = entry orelse "";
+        if (std.mem.startsWith(u8, e, "(")) {
+            // (chars:glyphs)
+            const close = std.mem.indexOfScalar(u8, e, ')') orelse return null;
+            var f = std.mem.splitScalar(u8, e[1..close], ':');
+            g.chars = std.fmt.parseInt(usize, f.next() orelse "1", 10) catch 1;
+            m.cluster_glyphs = (std.fmt.parseInt(usize, f.next() orelse "1", 10) catch 1) -| 1;
+            g.chars = @min(g.chars, 64);
+            e = e[close + 1 ..];
+        } else if (m.cluster_glyphs > 0) {
+            m.cluster_glyphs -= 1;
+            g.chars = 0;
+        }
+        var fields = std.mem.splitScalar(u8, e, ',');
+        const idx = std.mem.trim(u8, fields.next() orelse "", " ");
+        if (idx.len > 0) g.index = std.fmt.parseInt(u16, idx, 10) catch null;
+        g.advance = number(fields.next());
+        g.u = number(fields.next());
+        g.v = number(fields.next());
+        if (g.chars > 0) {
+            g.cp = m.text.nextCodepoint();
+            for (1..g.chars) |_| _ = m.text.nextCodepoint();
+        }
+        if (g.cp == null and g.index == null) return null;
+        if (g.cp == null) g.chars = 0;
+        return g;
+    }
+};
+
+/// An `.odttf`'s first 32 bytes XORed with the GUID its name holds (the
+/// 32 hex digits of its last segment, read as GUID bytes from the last):
+/// § 9.1.7.3. Null when the name holds no GUID.
+fn deobfuscate(data: []u8, name: []const u8) ?void {
+    const base = name[(std.mem.lastIndexOfScalar(u8, name, '/') orelse 0)..];
+    var hex: [32]u8 = undefined;
+    var k: usize = 0;
+    for (base) |c| {
+        if (c == '.') break;
+        if (std.ascii.isHex(c)) {
+            if (k == 32) return null;
+            hex[k] = c;
+            k += 1;
+        }
+    }
+    if (k != 32 or data.len < 32) return null;
+    var key: [16]u8 = undefined;
+    for (0..16) |j| key[15 - j] = std.fmt.parseInt(u8, hex[2 * j ..][0..2], 16) catch return null;
+    for (data[0..32], 0..) |*b, j| b.* ^= key[j % 16];
+}
+
+/// A rectangle's outline.
+fn rectSegments(a: Allocator, x: f32, y: f32, w: f32, h: f32) Error![]const path.Segment {
+    const s = try a.alloc(path.Segment, 5);
+    s[0] = .{ .move = .{ .x = x, .y = y } };
+    s[1] = .{ .line = .{ .x = x + w, .y = y } };
+    s[2] = .{ .line = .{ .x = x + w, .y = y + h } };
+    s[3] = .{ .line = .{ .x = x, .y = y + h } };
+    s[4] = .close;
+    return s;
+}
+
+/// The box holding `segments` through `t` (control points too), within
+/// the page.
+fn boundsOf(segments: []const path.Segment, t: Transform, page: content.Box) content.Box {
+    var x0: f32 = std.math.inf(f32);
+    var y0: f32 = std.math.inf(f32);
+    var x1: f32 = -std.math.inf(f32);
+    var y1: f32 = -std.math.inf(f32);
+    const grow = struct {
+        fn by(p: Point, b: *[4]f32) void {
+            if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y)) return;
+            b[0] = @min(b[0], p.x);
+            b[1] = @min(b[1], p.y);
+            b[2] = @max(b[2], p.x);
+            b[3] = @max(b[3], p.y);
+        }
+    }.by;
+    var b = [4]f32{ x0, y0, x1, y1 };
+    for (segments) |s| switch (s) {
+        .move, .line => |p| grow(t.apply(p), &b),
+        .quad => |q| {
+            grow(t.apply(q.c), &b);
+            grow(t.apply(q.to), &b);
+        },
+        .cubic => |c| {
+            grow(t.apply(c.c1), &b);
+            grow(t.apply(c.c2), &b);
+            grow(t.apply(c.to), &b);
+        },
+        .close => {},
+    };
+    x0 = @max(b[0], page.x);
+    y0 = @max(b[1], page.y);
+    x1 = @min(b[2], page.x + page.w);
+    y1 = @min(b[3], page.y + page.h);
+    if (!(x1 > x0 and y1 > y0)) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+const testing = std.testing;
+const pdf = @import("../pdf/pdf.zig");
+const software = @import("../../render/software.zig");
+const Bitmap = @import("../../render/Bitmap.zig");
+const Rasterizer = @import("../../render/Rasterizer.zig");
+const GlyphCache = @import("../../font/GlyphCache.zig");
+
+/// Page `i` of `file` drawn at a pixel an XPS unit (`w` × `h`), its pixels
+/// (0xAARRGGBB, opaque on white paper).
+fn rendered(file: []const u8, i: usize, w: u32, h: u32) ![]u32 {
+    const gpa = testing.allocator;
+    var d = try pdf.Document.openXps(gpa, file, .{});
+    defer d.deinit();
+    var p = try d.page(gpa, i);
+    defer p.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    try p.draw(.{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h) }, Sink2{ .list = &list });
+    const px = try gpa.alloc(u32, w * h);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = @intCast(w), .height = @intCast(h), .stride = w };
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 16);
+    defer cache.deinit();
+    try software.render(gpa, list.commands.items, &b, &r, &cache);
+    return px;
+}
+
+const Sink2 = struct {
+    list: *DrawList,
+    pub fn draw(s: Sink2, c: DrawList.Command) !void {
+        try s.list.add(testing.allocator, c);
+    }
+};
+
+/// The channels of `px` at (`x`, `y`) of a `w`-wide picture: r, g, b.
+fn at(px: []const u32, w: u32, x: u32, y: u32) [3]u8 {
+    const v = px[y * w + x];
+    return .{ @truncate(v >> 16), @truncate(v >> 8), @truncate(v) };
+}
+
+fn near(got: [3]u8, want: [3]u8, tol: u8) !void {
+    for (got, want) |g, wv| if (@max(g, wv) - @min(g, wv) > tol) {
+        std.debug.print("got {any}, want {any}\n", .{ got, want });
+        return error.TestUnexpectedResult;
+    };
+}
+
+test "xps (#979): shapes: fills, a stroke, a translucent canvas moved, a clip, a resource's brush, a linear gradient over PathGeometry" {
+    const gpa = testing.allocator;
+    const file = @embedFile("../testdata/xps/shapes.xps");
+    var d = try pdf.Document.openXps(gpa, file, .{});
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 1), d.pageCount());
+    try testing.expectEqual(pdf.Size{ .w = 150, .h = 75 }, d.pageSize(0));
+    const px = try rendered(file, 0, 200, 100);
+    defer gpa.free(px);
+    try near(at(px, 200, 35, 25), .{ 255, 0, 0 }, 0);
+    try near(at(px, 200, 50, 60), .{ 0, 0, 255 }, 0);
+    try near(at(px, 200, 5, 5), .{ 255, 255, 255 }, 0);
+    // Green at half over white, blended in linear light.
+    const g = at(px, 200, 120, 25);
+    try testing.expect(g[1] == 255 and g[0] > 150 and g[0] < 200 and g[0] == g[2]);
+    try near(at(px, 200, 160, 25), .{ 0, 0, 0 }, 0);
+    try near(at(px, 200, 185, 25), .{ 255, 255, 255 }, 0); // clipped away
+    try near(at(px, 200, 20, 80), .{ 0, 128, 128 }, 0);
+    // The gradient: black at its start, white at its end, grey between.
+    try testing.expect(at(px, 200, 101, 70)[0] < 16);
+    try testing.expect(at(px, 200, 178, 70)[0] > 240);
+    const mid = at(px, 200, 140, 70)[0];
+    try testing.expect(mid > 60 and mid < 200);
+}
+
+test "xps (#979): text: an embedded font plain and obfuscated, advances from the font and Indices, the text kept" {
+    const gpa = testing.allocator;
+    const file = @embedFile("../testdata/xps/text.xps");
+    const px = try rendered(file, 0, 200, 100);
+    defer gpa.free(px);
+    // "H" at 20 em from (10, 30): its box 11..21 across, 16..30 down.
+    try near(at(px, 200, 16, 23), .{ 0, 0, 0 }, 0);
+    try near(at(px, 200, 8, 23), .{ 255, 255, 255 }, 0);
+    // "i" after it: 12 on, its stem 24..26.
+    try near(at(px, 200, 25, 25), .{ 0, 0, 0 }, 0);
+    try near(at(px, 200, 23, 25), .{ 255, 255, 255 }, 32);
+    // The obfuscated font at 40: "i" 14..18 across, 60..80 down; "H"
+    // after the i's 300 units (12), its box 24..44.
+    try near(at(px, 200, 16, 70), .{ 0, 0, 255 }, 0);
+    try near(at(px, 200, 30, 65), .{ 0, 0, 255 }, 0);
+    var d = try pdf.Document.openXps(gpa, file, .{});
+    defer d.deinit();
+    const text = try d.textOf(gpa, 0);
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "HiH") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "iH") != null);
+}
+
+test "xps (#979): an ImageBrush's PNG through its viewbox into its viewport, clipped by its path" {
+    const gpa = testing.allocator;
+    const px = try rendered(@embedFile("../testdata/xps/image.xps"), 0, 120, 80);
+    defer gpa.free(px);
+    try near(at(px, 120, 30, 40), .{ 255, 0, 0 }, 8);
+    try near(at(px, 120, 90, 40), .{ 0, 0, 255 }, 8);
+    try near(at(px, 120, 10, 10), .{ 255, 255, 255 }, 0);
+    try near(at(px, 120, 110, 70), .{ 255, 255, 255 }, 0);
+}
+
+test "xps (#979): OpenXPS, two documents, three pages in order; a sequence naming itself refused" {
+    const gpa = testing.allocator;
+    const file = @embedFile("../testdata/xps/oxps.oxps");
+    var d = try pdf.Document.openXps(gpa, file, .{});
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 3), d.pageCount());
+    for ([_][3]u8{ .{ 255, 0, 0 }, .{ 0, 255, 0 }, .{ 0, 0, 255 } }, 0..) |c, i| {
+        const px = try rendered(file, i, 50, 50);
+        defer gpa.free(px);
+        try near(at(px, 50, 25, 25), c, 0);
+    }
+    try testing.expectError(error.Malformed, pdf.Document.openXps(gpa, @embedFile("../testdata/xps/cycle.xps"), .{}));
+    try testing.expect(isXps(file) and !isXps(@embedFile("../testdata/zip/plain.zip")));
+}
+
+/// Opens `file` and reads every page and its text: what a viewer does.
+fn readAll(gpa: Allocator, file: []const u8) !void {
+    var d = try pdf.Document.openXps(gpa, file, .{});
+    defer d.deinit();
+    for (0..d.pageCount()) |i| {
+        var p = try d.page(gpa, i);
+        defer p.deinit();
+        var list: DrawList = .{};
+        defer list.deinit(gpa);
+        try p.draw(.{ .x = 0, .y = 0, .w = 64, .h = 64 }, CountSink{});
+        const t = try d.textOf(gpa, i);
+        gpa.free(t);
+    }
+}
+
+const CountSink = struct {
+    pub fn draw(_: CountSink, _: DrawList.Command) !void {}
+};
+
+test "xps (#979): every prefix, byte flips and out of memory: an error or pages, never a panic or a leak" {
+    const gpa = testing.allocator;
+    const files = [_][]const u8{
+        @embedFile("../testdata/xps/shapes.xps"),
+        @embedFile("../testdata/xps/text.xps"),
+        @embedFile("../testdata/xps/image.xps"),
+        @embedFile("../testdata/xps/oxps.oxps"),
+    };
+    for (files) |file| {
+        var n: usize = 0;
+        while (n < file.len) : (n += 7) readAll(gpa, file[0..n]) catch {};
+        const copy = try gpa.dupe(u8, file);
+        defer gpa.free(copy);
+        var rng: std.Random.DefaultPrng = .init(979);
+        for (0..400) |_| {
+            const at_byte = rng.random().uintLessThan(usize, copy.len);
+            const old = copy[at_byte];
+            copy[at_byte] ^= @as(u8, 1) << rng.random().int(u3);
+            readAll(gpa, copy) catch {};
+            copy[at_byte] = old;
+        }
+        var no_resize: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+        try testing.checkAllAllocationFailures(no_resize.allocator(), struct {
+            fn run(a: Allocator, f: []const u8) !void {
+                readAll(a, f) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {},
+                };
+            }
+        }.run, .{file});
+    }
+}
+
+test "xps (#979): part names resolved, colours, matrices, glyph indices, a GUID's key" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("/Documents/1/Pages/1.fpage", try resolve(a, "/Documents/1/", "Pages/1.fpage"));
+    try testing.expectEqualStrings("/r/x.png", try resolve(a, "/Documents/1/Pages/", "../../../../r/./x.png#frag"));
+    try testing.expectError(error.Malformed, resolve(a, "/", "#only"));
+    try testing.expectEqual(Color{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 0x80 }, parseColor("#80112233").?);
+    try testing.expectEqual(Color{ .r = 0x11, .g = 0x22, .b = 0x33, .a = 255 }, parseColor(" #112233 ").?);
+    try testing.expectEqual(Color{ .r = 255, .g = 188, .b = 0, .a = 128 }, parseColor("sc#0.5,1,0.5,0").?);
+    try testing.expectEqual(Color{ .r = 0, .g = 0, .b = 255, .a = 255 }, parseColor("sc#0,0,1").?);
+    try testing.expect(parseColor("#12345") == null and parseColor("sc#1") == null and parseColor("red") == null);
+    try testing.expectEqual(Transform{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6 }, matrix("1,2 3, 4,5,6").?);
+    try testing.expect(matrix("1,2,3") == null and matrix("1,2,3,4,5,nan") == null);
+    var m = Mapping.init("abc", "(2:1)7,50;;9,,1,2");
+    const g0 = m.next().?;
+    try testing.expect(g0.chars == 2 and g0.index.? == 7 and g0.advance.? == 50 and g0.cp.? == 'a');
+    const g1 = m.next().?;
+    try testing.expect(g1.chars == 1 and g1.index == null and g1.cp.? == 'c');
+    const g2 = m.next().?;
+    try testing.expect(g2.chars == 0 and g2.index.? == 9 and g2.u.? == 1 and g2.v.? == 2);
+    try testing.expect(m.next() == null);
+    var data: [40]u8 = @splat(0);
+    deobfuscate(&data, "/Resources/0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0.odttf").?;
+    try testing.expectEqual(@as(u8, 0xf0), data[0]);
+    try testing.expectEqual(@as(u8, 0x0b), data[15]);
+    try testing.expectEqual(@as(u8, 0xf0), data[16]);
+    try testing.expectEqual(@as(u8, 0), data[32]);
+    try testing.expect(deobfuscate(&data, "/font.odttf") == null);
+}
+
+/// An XPS package of one page, `page` the FixedPage's insides (200 × 100),
+/// with text.xps' plain font at /f.ttf: stored entries.
+fn testPackage(gpa: Allocator, page: []const u8) ![]u8 {
+    return testPackageWith(gpa, page, "");
+}
+
+/// `testPackage` with `extra` at /x.png too.
+fn testPackageWith(gpa: Allocator, page: []const u8, extra: []const u8) ![]u8 {
+    var fixture = try zip.Archive.open(gpa, @embedFile("../testdata/xps/text.xps"), .{});
+    defer fixture.deinit(gpa);
+    const font = (try fixture.part(gpa, "/Resources/Fonts/font.ttf", 1 << 20)).?;
+    defer gpa.free(font);
+    const page_xml = try std.mem.concat(gpa, u8, &.{ "<FixedPage xmlns=\"" ++ "http://schemas.microsoft.com/xps/2005/06" ++ "\" Width=\"200\" Height=\"100\">", page, "</FixedPage>" });
+    defer gpa.free(page_xml);
+    const parts = [_][2][]const u8{
+        .{ "_rels/.rels", "<Relationships><Relationship Type=\"" ++ fixed_types[0] ++ "\" Target=\"/s.fdseq\"/></Relationships>" },
+        .{ "s.fdseq", "<FixedDocumentSequence><DocumentReference Source=\"d.fdoc\"/></FixedDocumentSequence>" },
+        .{ "d.fdoc", "<FixedDocument><PageContent Source=\"p.fpage\"/></FixedDocument>" },
+        .{ "p.fpage", page_xml },
+        .{ "f.ttf", font },
+        .{ "x.png", extra },
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var dir: std.ArrayList(u8) = .empty;
+    defer dir.deinit(gpa);
+    for (parts) |p| {
+        const crc = std.hash.Crc32.hash(p[1]);
+        var h: [46]u8 = @splat(0);
+        std.mem.writeInt(u32, h[0..4], 0x02014b50, .little);
+        std.mem.writeInt(u16, h[6..8], 20, .little);
+        std.mem.writeInt(u32, h[16..20], crc, .little);
+        std.mem.writeInt(u32, h[20..24], @intCast(p[1].len), .little);
+        std.mem.writeInt(u32, h[24..28], @intCast(p[1].len), .little);
+        std.mem.writeInt(u16, h[28..30], @intCast(p[0].len), .little);
+        std.mem.writeInt(u32, h[42..46], @intCast(out.items.len), .little);
+        try dir.appendSlice(gpa, &h);
+        try dir.appendSlice(gpa, p[0]);
+        var l: [30]u8 = @splat(0);
+        std.mem.writeInt(u32, l[0..4], 0x04034b50, .little);
+        std.mem.writeInt(u16, l[4..6], 20, .little);
+        @memcpy(l[14..26], h[16..28]);
+        std.mem.writeInt(u16, l[26..28], @intCast(p[0].len), .little);
+        try out.appendSlice(gpa, &l);
+        try out.appendSlice(gpa, p[0]);
+        try out.appendSlice(gpa, p[1]);
+    }
+    var e: [22]u8 = @splat(0);
+    std.mem.writeInt(u32, e[0..4], 0x06054b50, .little);
+    std.mem.writeInt(u16, e[8..10], parts.len, .little);
+    std.mem.writeInt(u16, e[10..12], parts.len, .little);
+    std.mem.writeInt(u32, e[12..16], @intCast(dir.items.len), .little);
+    std.mem.writeInt(u32, e[16..20], @intCast(out.items.len), .little);
+    try out.appendSlice(gpa, dir.items);
+    try out.appendSlice(gpa, &e);
+    return out.toOwnedSlice(gpa);
+}
+
+/// `page` drawn at a pixel a unit.
+fn renderedPage(page: []const u8) ![]u32 {
+    const file = try testPackage(testing.allocator, page);
+    defer testing.allocator.free(file);
+    return rendered(file, 0, 200, 100);
+}
+
+test "xps (#979): fill rules: abbreviated syntax even-odd unless F1, PathGeometry's FillRule" {
+    const gpa = testing.allocator;
+    const rings = "M10,10 L40,10 L40,40 L10,40 Z M20,20 L30,20 L30,30 L20,30 Z";
+    const px = try renderedPage("<Path Fill=\"#FF000000\" Data=\"" ++ rings ++ "\"/>" ++
+        "<Path Fill=\"#FF000000\" RenderTransform=\"1,0,0,1,50,0\" Data=\"F1 " ++ rings ++ "\"/>" ++
+        "<Path Fill=\"#FF000000\" RenderTransform=\"1,0,0,1,100,0\"><Path.Data><PathGeometry FillRule=\"NonZero\" Figures=\"" ++ rings ++ "\"/></Path.Data></Path>" ++
+        "<Path Fill=\"#FF000000\" RenderTransform=\"1,0,0,1,150,0\"><Path.Data><PathGeometry Figures=\"F1 " ++ rings ++ "\"/></Path.Data></Path>");
+    defer gpa.free(px);
+    for ([_]u32{ 25, 75, 125, 175 }, [_]u8{ 255, 0, 0, 255 }) |x, want| {
+        try near(at(px, 200, x, 25), .{ want, want, want }, 0);
+        try near(at(px, 200, x - 12, 15), .{ 0, 0, 0 }, 0);
+    }
+}
+
+test "xps (#979): Indices advances, a cluster of two glyphs for one character, bold simulated, the text cap" {
+    const gpa = testing.allocator;
+    {
+        // The first H advanced 2 em (40) rather than the font's.
+        const px = try renderedPage("<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"10\" OriginY=\"30\" UnicodeString=\"HH\" Indices=\",200\" Fill=\"#FF000000\"/>");
+        defer gpa.free(px);
+        try near(at(px, 200, 55, 23), .{ 0, 0, 0 }, 0);
+        try near(at(px, 200, 27, 23), .{ 255, 255, 255 }, 0);
+    }
+    {
+        // Bold made up: H's right edge (36.4 at 48 em) widened a pixel.
+        const page = "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"48\" OriginX=\"10\" OriginY=\"80\" UnicodeString=\"H\" Fill=\"#FF000000\"";
+        const plain = try renderedPage(page ++ "/>");
+        defer gpa.free(plain);
+        const bold = try renderedPage(page ++ " StyleSimulations=\"BoldSimulation\"/>");
+        defer gpa.free(bold);
+        try testing.expect(at(plain, 200, 36, 60)[0] > 100);
+        try testing.expect(at(bold, 200, 36, 60)[0] < 40);
+    }
+    // H's character two glyphs (H and i), the second H after both.
+    const file = try testPackage(gpa, "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"10\" OriginY=\"30\" UnicodeString=\"HH\" Indices=\"(1:2)1;2;1\" Fill=\"#FF000000\"/>");
+    defer gpa.free(file);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    {
+        var p = try Package.open(gpa, file, .{});
+        defer p.deinit();
+        const c = try p.page(arena.allocator(), 0, true);
+        try testing.expectEqual(@as(usize, 1), c.spans.len);
+        const carets = c.spans[0].carets;
+        try testing.expect(carets[1] > carets[2] - carets[1]);
+        try testing.expectEqual(@as(usize, 0), c.items.len);
+    }
+    {
+        var p = try Package.open(gpa, file, .{ .limits = .{ .max_text = 1 } });
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), (try p.page(arena.allocator(), 0, true)).spans.len);
+    }
+}
+
+test "xps (#979): a clip and a translucent canvas, a resource found by its key among others" {
+    const gpa = testing.allocator;
+    const px = try renderedPage(
+        \\<FixedPage.Resources><ResourceDictionary><SolidColorBrush x:Key="a" Color="#FF00FF00"/><SolidColorBrush x:Key="b" Color="#FF0000FF"/></ResourceDictionary></FixedPage.Resources>
+        \\<Canvas Clip="M0,0 L50,0 L50,100 L0,100 Z"><Path Fill="#FFFF0000" Data="M0,0 L100,0 L100,50 L0,50 Z"/></Canvas>
+        \\<Canvas Opacity="0"><Path Fill="#FF000000" Data="M100,0 L200,0 L200,50 L100,50 Z"/></Canvas>
+        \\<Path Fill="{StaticResource b}" Data="M0,60 L50,60 L50,100 L0,100 Z"/>
+    );
+    defer gpa.free(px);
+    try near(at(px, 200, 25, 25), .{ 255, 0, 0 }, 0);
+    try near(at(px, 200, 75, 25), .{ 255, 255, 255 }, 0);
+    try near(at(px, 200, 150, 25), .{ 255, 255, 255 }, 0);
+    try near(at(px, 200, 25, 80), .{ 0, 0, 255 }, 0);
+}
+
+test "xps (#979): italic simulated leans right: H's top 30 units up moved 0.364 × 30 on" {
+    const gpa = testing.allocator;
+    const page = "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"48\" OriginX=\"10\" OriginY=\"80\" UnicodeString=\"H\" Fill=\"#FF000000\"";
+    const plain = try renderedPage(page ++ "/>");
+    defer gpa.free(plain);
+    const italic = try renderedPage(page ++ " StyleSimulations=\"ItalicSimulation\"/>");
+    defer gpa.free(italic);
+    try near(at(plain, 200, 13, 50), .{ 0, 0, 0 }, 0);
+    try near(at(plain, 200, 40, 50), .{ 255, 255, 255 }, 0);
+    try near(at(italic, 200, 13, 50), .{ 255, 255, 255 }, 0);
+    try near(at(italic, 200, 40, 50), .{ 0, 0, 0 }, 0);
+}
+
+test "xps (#979): an odd BidiLevel lays glyphs out leftwards from the origin" {
+    const gpa = testing.allocator;
+    const px = try renderedPage("<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"100\" OriginY=\"30\" BidiLevel=\"1\" UnicodeString=\"HH\" Fill=\"#FF000000\"/>");
+    defer gpa.free(px);
+    try near(at(px, 200, 95, 23), .{ 0, 0, 0 }, 0);
+    try near(at(px, 200, 105, 23), .{ 255, 255, 255 }, 0);
+}
+
+test "xps (#979): what's past the page's budget never decoded first: an image refused at its header" {
+    const gpa = testing.allocator;
+    const side = 512;
+    const pixels = try gpa.alloc(u32, side * side);
+    defer gpa.free(pixels);
+    @memset(pixels, 0xffff0000);
+    const png_file = try @import("../../render/png.zig").encode(gpa, .{ .pixels = pixels, .width = side, .height = side, .stride = side });
+    defer gpa.free(png_file);
+    const file = try testPackageWith(gpa,
+        \\<Path Data="M0,0 L100,0 L100,100 L0,100 Z"><Path.Fill><ImageBrush ImageSource="/x.png" Viewbox="0,0,512,512" Viewport="0,0,100,100" ViewboxUnits="Absolute" ViewportUnits="Absolute"/></Path.Fill></Path>
+    , png_file);
+    defer gpa.free(file);
+    var counting: @import("../../core/stats.zig").Counting = .{ .child = gpa };
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_decoded = 4096 } });
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    for (c.items) |it| try testing.expect(it != .image);
+    try testing.expect(counting.peak < 256 << 10);
+}

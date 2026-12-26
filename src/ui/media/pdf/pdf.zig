@@ -33,6 +33,7 @@ const test_pdf = @import("test_pdf.zig");
 const testing = std.testing;
 
 const Transform = path.Transform;
+const xps = @import("../xps/xps.zig");
 
 /// Why a document or page couldn't be read.
 pub const Error = File.Error || error{NoSuchPage};
@@ -103,6 +104,9 @@ pub const Document = struct {
     owned: ?[]const u8 = null,
     /// Readers on other threads (`spawn`): its lock and their group.
     sync: *Sync,
+    /// #979: an XPS package's pages in place of a PDF's (`openXps`):
+    /// `file`, `cache` and `pages` then unused.
+    xps: ?*xps.Package = null,
 
     /// The document's caches (fonts, forms, images) are shared by every
     /// page read: once a task reads it, reads take this lock in turn.
@@ -142,11 +146,30 @@ pub const Document = struct {
         return .{ .gpa = gpa, .arena = arena, .file = file, .cache = cache, .pages = try file.pages(), .opts = opts, .sync = sync };
     }
 
+    /// #979: opens the XPS or OpenXPS package in `bytes` (borrowed, as
+    /// `open`'s): its pages are paged through as a PDF's.
+    pub fn openXps(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Document {
+        const arena = try gpa.create(std.heap.ArenaAllocator);
+        arena.* = .init(gpa);
+        errdefer {
+            arena.deinit();
+            gpa.destroy(arena);
+        }
+        const a = arena.allocator();
+        const pkg = try a.create(xps.Package);
+        pkg.* = try xps.Package.open(gpa, bytes, .{ .limits = opts.limits });
+        errdefer pkg.deinit();
+        const sync = try a.create(Sync);
+        sync.* = .{};
+        return .{ .gpa = gpa, .arena = arena, .file = undefined, .cache = undefined, .pages = &.{}, .opts = opts, .sync = sync, .xps = pkg };
+    }
+
     /// Frees the document (and the pages' fonts, which it keeps).
     /// Waits for its tasks first (`spawn`).
     pub fn deinit(d: *Document) void {
         d.sync.stop.store(true, .release);
         if (d.sync.io) |io| d.sync.group.await(io) catch {};
+        if (d.xps) |p| p.deinit();
         if (d.owned) |b| d.gpa.free(b);
         d.arena.deinit();
         d.gpa.destroy(d.arena);
@@ -170,19 +193,29 @@ pub const Document = struct {
 
     /// How many pages it has.
     pub fn pageCount(d: *const Document) usize {
+        if (d.xps) |p| return p.pageCount();
         return d.pages.len;
+    }
+
+    /// Page `i`'s box as shown.
+    fn shownAt(d: *const Document, i: usize) Shown {
+        if (d.xps) |p| {
+            const sz = p.pageSize(i);
+            return .{ .box = .{ 0, 0, sz[0], sz[1] }, .rotate = 0 };
+        }
+        return shownOf(d.pages[i]);
     }
 
     /// Page `i` (below `pageCount`)'s size as shown: its crop box,
     /// turned by its Rotate.
     pub fn pageSize(d: *const Document, i: usize) Size {
-        return shownOf(d.pages[i]).size();
+        return d.shownAt(i).size();
     }
 
     /// Page `i` (below `pageCount`)'s space into `rect` (pixels, y down):
     /// the page scaled to fit, centered.
     pub fn transformFor(d: *const Document, i: usize, rect: DrawList.Rect) Transform {
-        return shownOf(d.pages[i]).transformFor(rect);
+        return d.shownAt(i).transformFor(rect);
     }
 
     /// How a page is run (`pageWith`).
@@ -207,9 +240,17 @@ pub const Document = struct {
 
     /// `page`, run as `how` says.
     pub fn pageWith(d: *Document, gpa: std.mem.Allocator, i: usize, how: PageOptions) Error!Page {
-        if (i >= d.pages.len) return error.NoSuchPage;
+        if (i >= d.pageCount()) return error.NoSuchPage;
         if (d.sync.io) |io| d.sync.mutex.lockUncancelable(io);
         defer if (d.sync.io) |io| d.sync.mutex.unlock(io);
+        if (d.xps) |pkg| {
+            var p: Page = .{ .arena = .init(gpa), .shown = d.shownAt(i) };
+            errdefer p.arena.deinit();
+            const got = try pkg.page(p.arena.allocator(), i, how.text_only);
+            p.items = got.items;
+            p.spans = got.spans;
+            return p;
+        }
         const pg = d.pages[i];
         var p: Page = .{ .arena = .init(gpa), .shown = shownOf(pg) };
         errdefer p.arena.deinit();
