@@ -10,6 +10,48 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
+### Added
+
+- **tools:** docs-shots draws every example's picture and the Tasks tutorial's, each driven to its state ([#1007](https://github.com/forinda/z-ui/pull/1007))
+- **examples:** Tasks on Persisted, History, State and styles from a file; Persisted reads an app's own version 1 file ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **time:** zones by name, the zone list with places, sunrise and sunset ([#1005](https://github.com/forinda/z-ui/pull/1005))
+- **media:** OpenEXR images: scanline and tiled, RLE, ZIP, PIZ, PXR24, tone-mapped ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** PSD and PSB images, their merged composite ([#968](https://github.com/forinda/z-ui/pull/968))
+- **media:** DDS textures: uncompressed, BC1 to BC7, BC6H tone-mapped ([#970](https://github.com/forinda/z-ui/pull/970))
+- **media:** Radiance HDR images, tone-mapped by a shared filmic curve ([#972](https://github.com/forinda/z-ui/pull/972))
+- **text:** Khmer and Myanmar shapers (#823, #824)
+- **x11:** Frame.outputs() from RandR: names, logical sizes, scales, the primary ([#958](https://github.com/forinda/z-ui/pull/958))
+- **media:** TIFF images ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** animated PNG (APNG) as an animation ([#964](https://github.com/forinda/z-ui/pull/964))
+- **media:** XPM and XBM images ([#973](https://github.com/forinda/z-ui/pull/973))
+- **media:** TGA images; media.sniffNamed and Options.name for formats known by name ([#966](https://github.com/forinda/z-ui/pull/966))
+- **media:** Netpbm images: PBM, PGM, PPM and PAM ([#967](https://github.com/forinda/z-ui/pull/967))
+- **media:** QOI images ([#965](https://github.com/forinda/z-ui/pull/965))
+
+### Fixed
+
+- **examples:** Tasks' warning after a failed Redo says to try Redo; a newer file's warning says it wasn't loaded ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **time:** the solar day by its corrected noon; a sunrise or sunset found by the midnight beside it before calling the day polar ([#1005](https://github.com/forinda/z-ui/pull/1005))
+- **examples:** Tasks reads its old issue files whole; an undo taking away the drawer's issue closes it; Ctrl+Z behind Preferences leaves the issues alone ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **core:** Persisted's most values an option, so a large file still reads; Tasks raises it with its 16 MiB ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **media:** PSD finds 16 and 32 bits' transparency in its Lr16/Lr32 block; a cut PackBits table decodes no rows ([#968](https://github.com/forinda/z-ui/pull/968))
+- **media:** Radiance HDR divides by its exposure in f64, so a tiny one doesn't overflow ([#972](https://github.com/forinda/z-ui/pull/972))
+- **media:** OpenEXR divides colour by alpha as stored, past one too ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** DDS keeps a DX10 file's premultiplied alpha mode, stored colours held to their alpha ([#970](https://github.com/forinda/z-ui/pull/970))
+- **media:** OpenEXR windows checked within u32 and saturated; a chunk's pixels capped at 256 MiB, RLE's expansion at 64 to 1 ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** an XPM symbolic name with no value refused; QOI's end marker taken over chunks that look like it (#965, #973)
+- **media:** a still PNG decode never reads the animation; an APNG past the budget or broken loads as its default image (#964); docs on the shapers' matcher (#823, #824)
+- **x11:** a CRTC's output named even when its mode's size isn't listed ([#958](https://github.com/forinda/z-ui/pull/958))
+- **media:** TIFF's ICC profile on JPEG chunks, a JPEG held to its tile, planar regions drawn only with every plane ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** APNG budgets checked and counted for still images, PNM comments before the raster, QOI and TGA trailers kept out of pixels, XPM keys as values, a CUR before a .tga name (#964, #965, #966, #967, #973)
+- **text:** Khmer and Myanmar kerned by GPOS alone; a Myanmar stretch composes by its own marks (#823, #824)
+- **text:** ligature renumbering charged to GSUB's work budget, Myanmar's reorder held to a window (#823, #824)
+- **media:** TIFF chunks' padded area held to four times the image's, JPEG tables charged per chunk ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** TIFF tiles held to the image budget, chunks' reads to twice the file, only predictors 1 and 2 ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** APNG colour state made once a file, each frame charged at least 4096 pixels ([#964](https://github.com/forinda/z-ui/pull/964))
+
 ## [0.15.0] - 2026-12-25
 
 ### Added
@@ -693,7 +735,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/forinda/z-ui/releases/tag/v0.16.0
 [0.15.0]: https://github.com/forinda/z-ui/releases/tag/v0.15.0
 [0.14.0]: https://github.com/forinda/z-ui/releases/tag/v0.14.0
 [0.13.0]: https://github.com/forinda/z-ui/releases/tag/v0.13.0
