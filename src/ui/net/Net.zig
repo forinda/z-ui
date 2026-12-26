@@ -215,7 +215,8 @@ pub const Request = struct {
     /// system connected it to, before a byte of the request goes: a name
     /// that answers otherwise the second time (DNS rebinding) gains
     /// nothing. For an app fetching URLs from untrusted input. `Net`
-    /// uses no proxy, so the address is always the server's.
+    /// uses no proxy, so the address is always the server's. On Windows,
+    /// for now, every such request is refused.
     // ponytail: a rebound name is refused once connected, so over https
     // its server still saw the TLS ClientHello (no request, header or
     // credential); a connect of our own to the address looked up if
@@ -2074,6 +2075,10 @@ fn public6(b: [16]u8) bool {
 /// checked again once made (`peerOf`): a name may answer otherwise the
 /// second time (DNS rebinding).
 fn vetHost(net: *Net, uri: std.Uri) Error!void {
+    // ponytail: std has no getpeername on Windows, so a rebound name
+    // couldn't be caught there: refused, fail closed; Winsock's own call
+    // when zui runs there (#70).
+    if (@import("builtin").os.tag == .windows) return error.RefusedAddress;
     const io = net.io.?;
     const HostName = std.Io.net.HostName;
     var buf: [HostName.max_len]u8 = undefined;
@@ -2187,9 +2192,6 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         errdefer if (req.connection) |c| {
             c.closing = true;
         };
-        // ponytail: std has no getpeername on Windows: there the host's
-        // lookup alone is checked (`vetHost`), a rebound name not caught;
-        // Winsock's own call when zui runs there (#70).
         if (job.public_only and @import("builtin").os.tag != .windows) {
             const peer = peerOf(req.connection.?) orelse return error.RefusedAddress;
             if (!net.allowed(peer)) return error.RefusedAddress;
