@@ -277,6 +277,7 @@ pub const media = struct {
     pub const ico = @import("media/ico.zig");
     pub const icns = @import("media/icns.zig");
     pub const heif = @import("media/heif.zig");
+    pub const zip = @import("media/zip.zig");
     /// WebP files, lossy and lossless, still or animated.
     pub const webp = @import("media/webp.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -553,6 +554,7 @@ test {
     _ = @import("media/ico.zig");
     _ = @import("media/icns.zig");
     _ = @import("media/heif.zig");
+    _ = @import("media/zip.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");
