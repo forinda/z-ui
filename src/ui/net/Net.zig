@@ -207,17 +207,19 @@ pub const Request = struct {
     stream: ?Stream = null,
     /// Try again after a failure that may pass (`Retry`); null: once.
     retry: ?Retry = null,
-    /// Refuse to talk to anything but the internet at large (#1015):
-    /// each hop's connection, redirects too, is checked once made, by
-    /// the address the system connected it to (`isPublic`), before a
-    /// byte of the request goes: loopback, private, link-local and the
-    /// like end it `RefusedAddress`. Checking the connection, not the
-    /// name, leaves DNS rebinding nothing to change. For an app fetching
-    /// URLs from untrusted input. `Net` uses no proxy, so the address is
-    /// always the server's.
-    // ponytail: refused after connecting, so over https a refused server
-    // still saw the TLS ClientHello (no request, header or credential);
-    // a connect of our own to a checked address if that matters.
+    /// Refuse to talk to anything but the internet at large (#1015),
+    /// `isPublic`: each hop's host, redirects too, is looked up and
+    /// refused before connecting when any address it gives isn't
+    /// (loopback, private, link-local and the like: `RefusedAddress`),
+    /// and its connection checked again once made, by the address the
+    /// system connected it to, before a byte of the request goes: a name
+    /// that answers otherwise the second time (DNS rebinding) gains
+    /// nothing. For an app fetching URLs from untrusted input. `Net`
+    /// uses no proxy, so the address is always the server's.
+    // ponytail: a rebound name is refused once connected, so over https
+    // its server still saw the TLS ClientHello (no request, header or
+    // credential); a connect of our own to the address looked up if
+    // that matters.
     public_only: bool = false,
 };
 
@@ -2022,10 +2024,14 @@ fn headerValue(head: http.Client.Response.Head, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Whether `a` is an address on the internet at large (#1015): not
-/// loopback, unspecified, private, link-local, shared (CGNAT),
-/// multicast, broadcast or reserved, nor an IPv6 form that carries one
-/// of those (IPv4-mapped, IPv4-compatible, NAT64's 64:ff9b::/96).
+/// Whether `a` is an address on the internet at large (#1015), by
+/// IANA's special-purpose registries: IPv4 but loopback, unspecified,
+/// private, link-local, shared (CGNAT), the IETF's and documentation
+/// blocks, benchmarking, 6to4 relays, multicast, reserved and broadcast;
+/// IPv6 only global unicast (2000::/3) but Teredo and the IETF's block
+/// (2001::/23) and documentation (2001:db8::/32, 3fff::/20), and forms
+/// carrying an IPv4 address (mapped, compatible, NAT64's 64:ff9b::/96,
+/// 6to4's 2002::/16) by that address.
 pub fn isPublic(a: std.Io.net.IpAddress) bool {
     return switch (a) {
         .ip4 => |v| public4(v.bytes),
@@ -2041,6 +2047,11 @@ fn public4(b: [4]u8) bool {
         (b[0] == 169 and b[1] == 254) or
         (b[0] == 172 and b[1] & 0xf0 == 16) or // 172.16/12
         (b[0] == 192 and b[1] == 168) or
+        (b[0] == 192 and b[1] == 0 and (b[2] == 0 or b[2] == 2)) or // IETF, documentation
+        (b[0] == 192 and b[1] == 88 and b[2] == 99) or // 6to4 relays
+        (b[0] == 198 and b[1] & 0xfe == 18) or // benchmarking 198.18/15
+        (b[0] == 198 and b[1] == 51 and b[2] == 100) or
+        (b[0] == 203 and b[1] == 0 and b[2] == 113) or
         b[0] >= 224); // multicast 224/4, reserved 240/4, broadcast
 }
 
@@ -2050,9 +2061,43 @@ fn public6(b: [16]u8) bool {
     // among them), and NAT64's well-known prefix: the IPv4 address decides.
     if (zero10 and ((b[10] == 0xff and b[11] == 0xff) or (b[10] == 0 and b[11] == 0))) return public4(b[12..16].*);
     if (std.mem.eql(u8, b[0..12], &.{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 })) return public4(b[12..16].*);
-    return !(b[0] & 0xfe == 0xfc or // unique local fc00::/7
-        (b[0] == 0xfe and b[1] & 0xc0 == 0x80) or // link-local fe80::/10
-        b[0] == 0xff); // multicast
+    if (b[0] & 0xe0 != 0x20) return false; // global unicast 2000::/3 only
+    if (b[0] == 0x20 and b[1] == 0x02) return public4(b[2..6].*); // 6to4
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] < 2) return false; // 2001::/23, Teredo in it
+    if (b[0] == 0x20 and b[1] == 0x01 and b[2] == 0x0d and b[3] == 0xb8) return false;
+    return !(b[0] == 0x3f and b[1] == 0xff and b[2] & 0xf0 == 0); // 3fff::/20
+}
+
+/// Refuses `uri`'s host (`Request.public_only`) when it is, or a lookup
+/// of it gives, an address `net.allowed` refuses: before connecting, so
+/// such a server never hears from us. The connection's own address is
+/// checked again once made (`peerOf`): a name may answer otherwise the
+/// second time (DNS rebinding).
+fn vetHost(net: *Net, uri: std.Uri) Error!void {
+    const io = net.io.?;
+    const HostName = std.Io.net.HostName;
+    var buf: [HostName.max_len]u8 = undefined;
+    const host = HostName.fromUri(uri, &buf) catch return error.BadResponse;
+    const port = uri.port orelse @as(u16, if (isHttps(uri)) 443 else 80);
+    // lookup never blocks on a queue of 16 or more.
+    var results: [32]HostName.LookupResult = undefined;
+    var queue: Io.Queue(HostName.LookupResult) = .init(&results);
+    host.lookup(io, &queue, .{ .port = port }) catch |err| switch (err) {
+        error.Canceled => return error.Cancelled,
+        else => return error.Network,
+    };
+    var any = false;
+    while (queue.getOne(io)) |found| switch (found) {
+        .address => |a| {
+            if (!net.allowed(a)) return error.RefusedAddress;
+            any = true;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Canceled => return error.Cancelled,
+        error.Closed => {},
+    }
+    if (!any) return error.Network;
 }
 
 /// The address `conn`'s socket is connected to, as the system says;
@@ -2119,6 +2164,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         // at once would each read them and swap them in under the
         // other's handshake (std's Client frees the old set): the first
         // goes alone.
+        if (job.public_only) try vetHost(net, uri);
         const lone = isHttps(uri) and !caLoaded(client, net.io.?);
         if (lone) net.ca_mutex.lock(net.io.?) catch return error.Network;
         var req = client.request(method, uri, .{
@@ -3253,11 +3299,14 @@ test "a redirect is followed, and one to another origin drops credentials" {
 
 test "#1015: public addresses: loopback, private, link-local, CGNAT, unspecified, multicast and their mapped forms are not" {
     const no = [_][]const u8{
-        "127.0.0.1",   "127.255.0.9",     "10.1.2.3",        "172.16.0.1",       "172.31.255.255",
-        "192.168.1.1", "169.254.169.254", "100.64.0.1",      "100.127.255.255",  "0.0.0.0",
-        "224.0.0.1",   "255.255.255.255", "::1",             "::",               "fc00::1",
-        "fdff::1",     "fe80::1",         "ff02::1",         "::ffff:127.0.0.1", "::ffff:10.0.0.1",
-        "::7f00:1",    "64:ff9b::a00:1",  "64:ff9b::7f00:1",
+        "127.0.0.1",      "127.255.0.9",     "10.1.2.3",           "172.16.0.1",       "172.31.255.255",
+        "192.168.1.1",    "169.254.169.254", "100.64.0.1",         "100.127.255.255",  "0.0.0.0",
+        "224.0.0.1",      "255.255.255.255", "::1",                "::",               "fc00::1",
+        "fdff::1",        "fe80::1",         "ff02::1",            "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+        "::7f00:1",       "64:ff9b::a00:1",  "64:ff9b::7f00:1",    "192.0.0.8",        "192.0.2.1",
+        "198.18.0.1",     "198.19.255.255",  "198.51.100.1",       "203.0.113.9",      "192.88.99.1",
+        "2002:7f00:1::1", "2001::1",         "2001:1ff::1",        "2001:db8::1",      "3fff::1",
+        "100::1",         "4000::1",         "::ffff:192.168.0.1",
     };
     for (no) |text| {
         const a = try std.Io.net.IpAddress.parse(text, 80);
@@ -3266,7 +3315,7 @@ test "#1015: public addresses: loopback, private, link-local, CGNAT, unspecified
             return error.TestUnexpectedResult;
         }
     }
-    const yes = [_][]const u8{ "8.8.8.8", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "1.1.1.1", "2001:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808" };
+    const yes = [_][]const u8{ "8.8.8.8", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "1.1.1.1", "2001:4860::8888", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1", "2001:200::1", "2a00:1450::1", "198.17.255.255", "198.20.0.1", "192.0.1.1" };
     for (yes) |text| {
         const a = try std.Io.net.IpAddress.parse(text, 443);
         if (!isPublic(a)) {
@@ -3276,20 +3325,44 @@ test "#1015: public addresses: loopback, private, link-local, CGNAT, unspecified
     }
 }
 
-test "#1015: public_only refuses a loopback literal and a name that resolves to loopback, before any request bytes; off, they go" {
+test "#1015: public_only refuses a loopback literal and a name that resolves to loopback, before connecting; off, they go" {
     var t: TestCase = try .init();
     defer t.deinit();
     var buf: [64]u8 = undefined;
-    // The default: as before (first: the refused connections below wait
-    // in the listener's queue, never accepted).
-    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
-    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-    try testing.expectEqualStrings("ok", (try (try t.one()).result).body);
     _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .public_only = true }, 0);
     try testing.expectError(error.RefusedAddress, (try t.one()).result);
     const named = try std.fmt.bufPrint(&buf, "http://localhost:{d}/", .{t.server.port()});
     _ = try t.net.fetch(.{ .url = named, .public_only = true }, 0);
     try testing.expectError(error.RefusedAddress, (try t.one()).result);
+    // Neither connected: the next connection the server takes is this
+    // one, with its request.
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/") }, 0);
+    _ = try t.answer("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    try testing.expectEqualStrings("ok", (try (try t.one()).result).body);
+}
+
+var test_rebind_calls: usize = 0;
+
+/// A name that looks public when looked up, then connects to loopback.
+fn testRebound(a: std.Io.net.IpAddress) bool {
+    _ = a;
+    test_rebind_calls += 1;
+    return test_rebind_calls == 1;
+}
+
+test "#1015: a name that looked public and connected elsewhere (rebinding) is refused once connected, before a byte of the request" {
+    var t: TestCase = try .init();
+    defer t.deinit();
+    test_rebind_calls = 0;
+    t.net.allowed = testRebound;
+    var buf: [64]u8 = undefined;
+    _ = try t.net.fetch(.{ .url = t.url(&buf, "/"), .public_only = true }, 0);
+    try testing.expectError(error.RefusedAddress, (try t.one()).result);
+    try testing.expectEqual(2, test_rebind_calls);
+    // It connected, sent nothing and closed.
+    const c = try t.server.accept();
+    defer TestServer.done(c);
+    try testing.expectError(error.EndOfStream, c.readRequest());
 }
 
 var test_public_port: u16 = 0;
