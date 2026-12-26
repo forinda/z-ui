@@ -302,6 +302,8 @@ pub const App = struct {
     problem_shown: bool = true,
     problem_seen: u64 = 0,
     undo_failed: bool = false,
+    /// Which of the two failed: the warning says to try it again.
+    failed_op: zui.Ui.EditOp = .undo,
 
     profile: P,
     draft: D,
@@ -495,6 +497,7 @@ pub const App = struct {
             }
         } else |_| {
             app.undo_failed = true;
+            app.failed_op = op;
             if (op == .undo) app.undo_toast = app.toasts.show("Couldn't put it back", .{ .action = "Undo" });
         }
     }
@@ -502,7 +505,10 @@ pub const App = struct {
     /// The bar's warning: a file's that didn't read, a save that failed,
     /// an undo that couldn't; null for none.
     pub fn problemText(app: *const App, buf: []u8) ?[]const u8 {
-        if (app.undo_failed) return "The issue couldn't be put back. Try Undo again.";
+        if (app.undo_failed) return if (app.failed_op == .redo)
+            "The change couldn't be made again. Try Redo again."
+        else
+            "The issue couldn't be put back. Try Undo again.";
         if (app.issues.save_error != null) return "The issues couldn't be saved. They're kept, and saved again at the next change.";
         if (app.prefs_file.save_error != null) return "The preferences couldn't be saved. Check the disk; they're saved again at the next change.";
         if (fileProblem(buf, "issues file", issues_name, app.issues.problem)) |t| return t;
@@ -513,7 +519,7 @@ pub const App = struct {
         return switch (problem orelse return null) {
             .kept_aside => |*a| std.fmt.bufPrint(buf, "The {s} couldn't be read. It was kept as {s}; starting afresh.", .{ what, a.name() }) catch "A file couldn't be read.",
             .unreadable => std.fmt.bufPrint(buf, "The {s} couldn't be read, nor kept aside: nothing will be saved over it. Move {s} away and start again.", .{ what, name }) catch "A file couldn't be read.",
-            .too_new => std.fmt.bufPrint(buf, "The {s} is from a newer Tasks: it's read, never saved over.", .{what}) catch "A file is from a newer Tasks.",
+            .too_new => std.fmt.bufPrint(buf, "The {s} is from a newer Tasks: it couldn't be loaded, and it won't be saved over.", .{what}) catch "A file is from a newer Tasks.",
         };
     }
 
@@ -1892,4 +1898,20 @@ test "tasks: its styles file loads, every style it names in it, nothing under it
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try testing.expectEqual(0, try s.audit(&w));
+}
+
+test "tasks: a Redo that fails says to try Redo again, not Undo" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.press(.z, .{ .ctrl = true }); // ZUI-2's creation undone
+    try testing.expect(issue(h, 2) == null);
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    h.app.issues.gpa = failing.allocator();
+    try h.press(.z, .{ .ctrl = true, .shift = true });
+    h.app.issues.gpa = testing.allocator;
+    try testing.expect(issue(h, 2) == null);
+    try testing.expect(h.app.undo_failed);
+    var buf: [256]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, h.app.problemText(&buf).?, "Try Redo again") != null);
 }
