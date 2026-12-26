@@ -17,7 +17,8 @@
 //! never past the caller's limit, its CRC-32 compared; a size more than
 //! Deflate's 1032:1 could make from the bytes there refused before any is
 //! inflated. `part` reads an OPC part: the entry of that name (case
-//! aside, a leading `/` dropped, through an index made by `open`), else
+//! aside, a leading `/` dropped, by a binary search of the names `open`
+//! sorted), else
 //! its pieces `[0].piece` to `[n].last.piece` joined, their compressed
 //! bytes together no more than the file.
 // ponytail: encrypted entries, methods other than 0 and 8, archives over
@@ -60,10 +61,13 @@ pub const Entry = struct {
 pub const Archive = struct {
     bytes: []const u8,
     entries: []Entry,
-    /// Entries by name, lowercased, a leading `/` dropped (the first of
-    /// a name kept): one lookup, however many entries.
-    index: std.StringHashMapUnmanaged(u32) = .empty,
-    /// The lowercased names the index keys borrow.
+    /// Entry indexes sorted by name, lowercased, a leading `/` dropped
+    /// (ties in the directory's order): a binary search a lookup, however
+    /// many entries and whatever their names.
+    sorted: []u32 = &.{},
+    /// Each entry's name, lowercased, a leading `/` dropped.
+    keys: [][]const u8 = &.{},
+    /// The lowercased names `keys` borrow.
     lowered: []u8 = &.{},
 
     /// Reads the central directory of `bytes` (borrowed, as the entries'
@@ -119,21 +123,31 @@ pub const Archive = struct {
         for (entries) |e| total += e.name.len;
         const lowered = try gpa.alloc(u8, total);
         errdefer gpa.free(lowered);
-        var index: std.StringHashMapUnmanaged(u32) = .empty;
-        errdefer index.deinit(gpa);
-        try index.ensureTotalCapacity(gpa, @intCast(entries.len));
+        const keys = try gpa.alloc([]const u8, entries.len);
+        errdefer gpa.free(keys);
+        const sorted = try gpa.alloc(u32, entries.len);
+        errdefer gpa.free(sorted);
         var k: usize = 0;
-        for (entries, 0..) |e, i| {
-            const low = std.ascii.lowerString(lowered[k..][0..e.name.len], e.name);
+        for (entries, keys, sorted, 0..) |e, *key, *si, i| {
+            key.* = std.mem.trimStart(u8, std.ascii.lowerString(lowered[k..][0..e.name.len], e.name), "/");
             k += e.name.len;
-            const gop = index.getOrPutAssumeCapacity(std.mem.trimStart(u8, low, "/"));
-            if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            si.* = @intCast(i);
         }
-        return .{ .bytes = bytes, .entries = entries, .index = index, .lowered = lowered };
+        std.sort.pdq(u32, sorted, keys, struct {
+            fn lt(ks: [][]const u8, x: u32, y: u32) bool {
+                return switch (std.mem.order(u8, ks[x], ks[y])) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => x < y,
+                };
+            }
+        }.lt);
+        return .{ .bytes = bytes, .entries = entries, .sorted = sorted, .keys = keys, .lowered = lowered };
     }
 
     pub fn deinit(a: *Archive, gpa: std.mem.Allocator) void {
-        a.index.deinit(gpa);
+        gpa.free(a.sorted);
+        gpa.free(a.keys);
         gpa.free(a.lowered);
         gpa.free(a.entries);
     }
@@ -143,8 +157,16 @@ pub const Archive = struct {
         const want = std.mem.trimStart(u8, name, "/");
         var buf: [1024]u8 = undefined;
         if (want.len > buf.len) return null;
-        const i = a.index.get(std.ascii.lowerString(buf[0..want.len], want)) orelse return null;
-        return &a.entries[i];
+        const key = std.ascii.lowerString(buf[0..want.len], want);
+        // The first of the sorted entries not before the key.
+        var lo: usize = 0;
+        var hi: usize = a.sorted.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (std.mem.order(u8, a.keys[a.sorted[mid]], key) == .lt) lo = mid + 1 else hi = mid;
+        }
+        if (lo == a.sorted.len or !std.mem.eql(u8, a.keys[a.sorted[lo]], key)) return null;
+        return &a.entries[a.sorted[lo]];
     }
 
     /// The entry's data, at most `limit` bytes (`TooLarge` past it).
@@ -201,8 +223,8 @@ pub const Archive = struct {
             const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return error.Malformed;
             const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return error.Malformed;
             const e = a.find(piece) orelse a.find(last) orelse break;
+            if (e.compressed > a.bytes.len - read_from) return error.Malformed;
             read_from += e.compressed;
-            if (read_from > a.bytes.len) return error.Malformed;
             const data = try a.read(gpa, e, limit - out.items.len);
             defer gpa.free(data);
             try out.appendSlice(gpa, data);
@@ -526,4 +548,22 @@ test "zip (#979 review): names found by an index, case aside; pieces sharing one
     var b = try Archive.open(gpa, pieces, .{});
     defer b.deinit(gpa);
     try testing.expectError(error.Malformed, b.part(gpa, "p", 1 << 30));
+}
+
+test "zip (#979 review): a piece's size past what an integer holds refused, not overflowed; names found by the sorted index" {
+    const gpa = testing.allocator;
+    const payload: [16]u8 = @splat('q');
+    const pieces = try manyEntries(gpa, 3, "p/[{d}].piece", "p/[{d}].last.piece", &payload);
+    defer gpa.free(pieces);
+    var b = try Archive.open(gpa, pieces, .{});
+    defer b.deinit(gpa);
+    // As a ZIP64 field could say it.
+    b.entries[1].compressed = std.math.maxInt(u64);
+    try testing.expectError(error.Malformed, b.part(gpa, "p", 1 << 30));
+    // The same name twice: the first entry's.
+    const dup = try manyEntries(gpa, 2, "same{d:0}", "SAME{d:0}", &payload);
+    defer gpa.free(dup);
+    var d = try Archive.open(gpa, dup, .{});
+    defer d.deinit(gpa);
+    try testing.expect(d.find("Same0") == &d.entries[0] and d.find("same1") == &d.entries[1]);
 }
