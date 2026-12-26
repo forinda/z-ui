@@ -5,7 +5,9 @@
 //! enlarged past its pixels); the wheel zooms about the pointer, a drag
 //! pans, and the keys do both: + and - zoom, 0 fits, 1 is 100 % (an
 //! image pixel a screen pixel), the arrows pan. Past `grid_from` the
-//! pixels are drawn as squares with a grid between them.
+//! pixels are drawn as squares with a grid between them. An app's own
+//! keys and menus zoom it through `Options.request`; `Result.bounds` says
+//! where the image was drawn, for a checkerboard under it (#1013).
 //!
 //!     _ = try zui.widgets.imageView(f, @src(), rect, .{ .still = px }, .{ .label = "photo.png" });
 //!
@@ -48,7 +50,13 @@ pub const Options = struct {
     grid_from: f32 = 8,
     /// The most it zooms in.
     max_zoom: f32 = 32,
+    /// A zoom the app asks for (its own keys, menus, commands), done in
+    /// the frame it's given as the matching key would (#1013).
+    request: ?Request = null,
 };
+
+/// What an app can ask of an image view: +, -, 0 and 1's.
+pub const Request = enum { zoom_in, zoom_out, fit, actual_size };
 
 /// What an image view did this frame.
 pub const Result = struct {
@@ -56,6 +64,10 @@ pub const Result = struct {
     zoom: f32 = 1,
     /// Fitted to its rect (it follows the rect as it resizes).
     fitted: bool = true,
+    /// Where the image was drawn this frame, cut to the view (#1013: for
+    /// a checkerboard under its transparency, a selection over it); empty
+    /// with nothing to show.
+    bounds: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 };
 
 const State = struct {
@@ -139,18 +151,29 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
         st.cy = st.grab[3] - (p.y - st.grab[1]) / z;
     };
     const pan = 48 * f.scale;
+    // A zoom about the view's centre, by a key or the app's request.
+    const zoom = struct {
+        fn by(s: *State, zz: *f32, req: Request, fit_: f32, most_: f32, w: f32, h: f32) void {
+            switch (req) {
+                .zoom_in => zz.* = std.math.clamp(zz.* * step, fit_, most_),
+                .zoom_out => zz.* = std.math.clamp(zz.* / step, fit_, most_),
+                .fit => {
+                    zz.* = fit_;
+                    s.cx = w / 2;
+                    s.cy = h / 2;
+                },
+                .actual_size => zz.* = std.math.clamp(1, fit_, most_),
+            }
+        }
+    }.by;
     for (f.events, 0..) |e, n| if (e == .key and e.key.pressed and common.sentTo(f, n, id, i)) {
         const m = e.key.mods;
         if (m.ctrl or m.alt or m.super) continue;
         switch (e.key.sym) {
-            .equal, .kp_add => z = std.math.clamp(z * step, fit, most),
-            .minus, .kp_subtract => z = std.math.clamp(z / step, fit, most),
-            .@"0" => {
-                z = fit;
-                st.cx = iw / 2;
-                st.cy = ih / 2;
-            },
-            .@"1" => z = std.math.clamp(1, fit, most),
+            .equal, .kp_add => zoom(st, &z, .zoom_in, fit, most, iw, ih),
+            .minus, .kp_subtract => zoom(st, &z, .zoom_out, fit, most, iw, ih),
+            .@"0" => zoom(st, &z, .fit, fit, most, iw, ih),
+            .@"1" => zoom(st, &z, .actual_size, fit, most, iw, ih),
             .left => st.cx -= pan / z,
             .right => st.cx += pan / z,
             .up => st.cy -= pan / z,
@@ -158,6 +181,7 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
             else => {},
         }
     };
+    if (opts.request) |req| zoom(st, &z, req, fit, most, iw, ih);
     st.zoom = if (z <= fit) 0 else z;
     if (st.zoom == 0) {
         z = fit;
@@ -191,7 +215,10 @@ pub fn imageView(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
     if (i.focused) try common.focusRing(f, rect, 0);
     const percent: u32 = @intFromFloat(@min(1e6, @round(z * 100)));
     try f.describe(.{ .id = id, .role = .image, .label = opts.label, .value = try std.fmt.allocPrint(f.arena, "{d}%", .{percent}), .bounds = rect });
-    return .{ .zoom = z, .fitted = st.zoom == 0 };
+    const x0 = @max(rect.x, to.x);
+    const y0 = @max(rect.y, to.y);
+    const bounds: Rect = .{ .x = x0, .y = y0, .w = @max(0, @min(rect.x + rect.w, to.x + to.w) - x0), .h = @max(0, @min(rect.y + rect.h, to.y + to.h) - y0) };
+    return .{ .zoom = z, .fitted = st.zoom == 0, .bounds = bounds };
 }
 
 /// The grid lines in view along an axis, `[from, to)`: between pixels `k - 1` and `k`
@@ -367,6 +394,59 @@ test "#240: a drag pans a zoomed image, kept from leaving the view; keys zoom, f
     try f.end();
     try testing.expect(r.fitted);
     try testing.expectEqual(0.5, r.zoom);
+}
+
+fn requested(t: *t_ui.TestUi, req: ?Request) !struct { r: Result, img: Rect } {
+    var f = try t.frame(300, 200, 1);
+    const r = try imageView(&f, @src(), view, .{ .still = photo }, .{ .label = "Photo", .request = req });
+    const img = imageRect(&f).bounds;
+    try f.end();
+    return .{ .r = r, .img = img };
+}
+
+test "#1013: an app's request zooms in and out, fits and shows 100 % as the keys do, about the view's centre, once" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    _ = try requested(&t, null);
+    var s = try requested(&t, .zoom_in);
+    try testing.expectEqual(0.5 * step, s.r.zoom);
+    try testing.expect(!s.r.fitted);
+    try testing.expectApproxEqAbs(100, s.img.x + s.img.w / 2, 0.01);
+    try testing.expectApproxEqAbs(50, s.img.y + s.img.h / 2, 0.01);
+    // Given once: the next frame keeps it.
+    s = try requested(&t, null);
+    try testing.expectEqual(0.5 * step, s.r.zoom);
+    s = try requested(&t, .actual_size);
+    try testing.expectEqual(1, s.r.zoom);
+    s = try requested(&t, .zoom_out);
+    try testing.expectEqual(1 / step, s.r.zoom);
+    s = try requested(&t, .fit);
+    try testing.expectEqual(0.5, s.r.zoom);
+    try testing.expect(s.r.fitted);
+    // Out past the fit: fitted.
+    s = try requested(&t, .zoom_out);
+    try testing.expect(s.r.fitted);
+}
+
+test "#1013: Result.bounds is where the image was drawn, cut to the view: fitted, zoomed past it, a small one" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var s = try requested(&t, null);
+    try testing.expectEqual(s.img, s.r.bounds);
+    try testing.expectEqual(Rect{ .x = 0, .y = 0, .w = 200, .h = 100 }, s.r.bounds);
+    s = try requested(&t, .actual_size);
+    try testing.expect(s.img.w > view.w);
+    try testing.expectEqual(view, s.r.bounds);
+    var f = try t.frame(300, 200, 1);
+    const r = try shown(&f, tiny);
+    try f.end();
+    try testing.expectEqual(Rect{ .x = 98, .y = 49, .w = 4, .h = 2 }, r.bounds);
+    f = try t.frame(300, 200, 1);
+    const none = try shown(&f, .{ .pixels = &.{}, .width = 0, .height = 0 });
+    try f.end();
+    try testing.expectEqual(@as(f32, 0), none.bounds.w);
 }
 
 test "review of #997: a press that can't be mapped (a singular transform) starts no drag: held after, the image stays" {
