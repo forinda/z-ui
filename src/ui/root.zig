@@ -560,6 +560,7 @@ test {
     _ = @import("media/heif.zig");
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
+    _ = @import("media/av1/av1.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");

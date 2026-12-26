@@ -37,7 +37,7 @@ done
 zig build
 # zui's notices (the named path "licenses"), installed as the guide says.
 # Each as far as the commit has it: an older one is checked as it was.
-for f in unicode.txt x11-keysyms.txt lucide.txt Inter-OFL.txt JetBrainsMono-OFL.txt; do
+for f in unicode.txt x11-keysyms.txt aom.txt lucide.txt Inter-OFL.txt JetBrainsMono-OFL.txt; do
     git -C "$root" ls-tree -r --name-only "$rev" licenses src/ui/font/bundled | grep -q "/$f\$" || continue
     test -s "zig-out/share/licenses/hello/$f" || { echo "missing: share/licenses/hello/$f" >&2; exit 1; }
 done
