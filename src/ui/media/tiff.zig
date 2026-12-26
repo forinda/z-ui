@@ -364,9 +364,12 @@ fn sampleChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels:
     @memset(raw, 0);
     const counts = chunkCounts(im);
     if (counts[2] > max_chunks) return error.Unsupported;
-    const covered = try gpa.alloc(bool, @intCast(counts[0] * counts[1]));
+    // Each region's planes that came (a bit a plane): drawn only with
+    // all of them, the rest transparent.
+    const covered = try gpa.alloc(u8, @intCast(counts[0] * counts[1]));
     defer gpa.free(covered);
-    @memset(covered, false);
+    @memset(covered, 0);
+    const all_planes: u8 = if (im.planar) @intCast((@as(u16, 1) << @intCast(im.spp)) - 1) else 1;
 
     const cw = im.chunk_w;
     const ch = im.chunk_h;
@@ -407,13 +410,13 @@ fn sampleChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels:
             const at = plane * plane_len + (y0 + r) * plane_row + rowBytes(x0, per_chunk, im.bps);
             @memcpy(raw[@intCast(at)..][0..src.len], src);
         }
-        if (plane == 0) covered[local] = true;
+        covered[local] |= @as(u8, 1) << @intCast(plane);
     }
 
     const colour: Colour = try .init(f, e, im);
     for (0..im.height) |y| for (0..im.width) |x| {
         const chunk = (y / ch) * counts[0] + (if (im.tiled) x / cw else 0);
-        if (!covered[chunk]) continue;
+        if (covered[chunk] != all_planes) continue;
         var s: [max_samples]u32 = @splat(0);
         for (0..@intCast(if (subsampled) 3 else im.spp)) |c| s[c] = sampleAt(raw, im, plane_row, plane_len, stored_spp, x, y, c, f.endian);
         pixels[y * im.width + x] = colour.pixel(&s, im);
@@ -776,6 +779,9 @@ fn jpegChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels: [
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(gpa);
     var budget = chunkBudget(f);
+    // The TIFF's ICC profile, as the other compressions get it (the
+    // JPEG's own is never read: one profile).
+    const colour: Colour = try .init(f, e, im);
     for (0..@intCast(counts[2])) |k| {
         const data = chunkBytes(f, im, k) orelse continue;
         // Chunks may share bytes: what they read in all is held to
@@ -798,10 +804,17 @@ fn jpegChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels: [
         defer img.deinit(gpa);
         const x0: u64 = (k % counts[0]) * im.chunk_w;
         const y0: u64 = (k / counts[0]) * im.chunk_h;
-        const rows = @min(img.height, im.height - y0);
-        const cols = @min(img.width, im.width - x0);
+        // Within its chunk: a JPEG bigger than its tile paints no other.
+        const rows = @min(img.height, im.chunk_h, im.height - y0);
+        const cols = @min(img.width, im.chunk_w, im.width - x0);
         for (0..rows) |r| for (0..cols) |c| {
-            pixels[@intCast((y0 + r) * im.width + x0 + c)] = img.pixels[r * img.width + c];
+            var v = img.pixels[r * img.width + c];
+            // Opaque: its channels are straight.
+            if (colour.xf) |*t| {
+                const o = t.map8(.{ @truncate(v >> 16), @truncate(v >> 8), @truncate(v) });
+                v = v & 0xff000000 | @as(u32, o[0]) << 16 | @as(u32, o[1]) << 8 | o[2];
+            }
+            pixels[@intCast((y0 + r) * im.width + x0 + c)] = v;
         };
     }
 }
@@ -841,7 +854,8 @@ test "#963: TIFFs written by Pillow (libtiff), ffmpeg and by hand, as libtiff de
 }
 
 /// An IFD entry for `testTiff`: short values unless `typ` says.
-const TestEntry = struct { tag: u16, typ: u16 = 3, values: []const u32 };
+/// A test IFD entry: numbers, or `raw` bytes (type UNDEFINED).
+const TestEntry = struct { tag: u16, typ: u16 = 3, values: []const u32 = &.{}, raw: []const u8 = "" };
 
 /// A little-endian classic TIFF of `entries` and one chunk `data`,
 /// StripOffsets and StripByteCounts added for it unless `entries` has
@@ -862,6 +876,7 @@ fn testTiff(buf: []u8, entries: []const TestEntry, data: []const u8) []u8 {
     for (all[0..n]) |en| {
         const sz: usize = if (en.typ == 3) 2 else 4;
         if (en.values.len * sz > 4) extra_len += en.values.len * sz;
+        if (en.raw.len > 4) extra_len += en.raw.len;
     }
     const data_at: u32 = @intCast(extra_at + extra_len);
     var offs: [1]u32 = .{data_at};
@@ -882,6 +897,17 @@ fn testTiff(buf: []u8, entries: []const TestEntry, data: []const u8) []u8 {
     for (all[0..n], 0..) |en, k| {
         const at = 10 + 12 * k;
         std.mem.writeInt(u16, buf[at..][0..2], en.tag, .little);
+        if (en.raw.len > 0) {
+            std.mem.writeInt(u16, buf[at + 2 ..][0..2], 7, .little);
+            std.mem.writeInt(u32, buf[at + 4 ..][0..4], @intCast(en.raw.len), .little);
+            @memset(buf[at + 8 ..][0..4], 0);
+            if (en.raw.len > 4) {
+                std.mem.writeInt(u32, buf[at + 8 ..][0..4], @intCast(extra_at), .little);
+                @memcpy(buf[extra_at..][0..en.raw.len], en.raw);
+                extra_at += en.raw.len;
+            } else @memcpy(buf[at + 8 ..][0..en.raw.len], en.raw);
+            continue;
+        }
         std.mem.writeInt(u16, buf[at + 2 ..][0..2], en.typ, .little);
         std.mem.writeInt(u32, buf[at + 4 ..][0..4], @intCast(en.values.len), .little);
         const sz: usize = if (en.typ == 3) 2 else 4;
@@ -1105,6 +1131,82 @@ test "#963: chunks sharing their bytes read no more than twice the file's" {
     try testing.expect(rows_read < 10);
     try testing.expectEqual(pix(0x55, 0x55, 0x55, 255), img.pixels[0]);
     try testing.expectEqual(@as(u32, 0), img.pixels[@intCast(rows_read * 4000)]);
+}
+
+/// A `w` × `h` gray JPEG of one level (DC `dc`), for TIFF's JPEG chunks.
+fn grayJpeg(gpa: std.mem.Allocator, w: u16, h: u16, dc: i16) ![]u8 {
+    const tj = @import("test_jpeg.zig");
+    const o0: tj.Options = .{ .width = w, .height = h, .comps = &.{.{ .id = 1 }}, .qt = &.{@splat(1)}, .coefs = &.{} };
+    const g = tj.grid(o0, 0);
+    const coefs = try gpa.alloc(i16, g.w * g.h * 64);
+    defer gpa.free(coefs);
+    @memset(coefs, 0);
+    for (0..g.w * g.h) |b| coefs[b * 64] = dc;
+    var o = o0;
+    o.coefs = &.{coefs};
+    return tj.encode(gpa, o);
+}
+
+test "#963: JPEG chunks: a JPEG wider than its tile paints only its tile; the TIFF's ICC profile applied" {
+    const gpa = testing.allocator;
+    const jpg = try grayJpeg(gpa, 32, 8, 50);
+    defer gpa.free(jpg);
+    var big: [4096]u8 = undefined;
+    var offs: [2]u32 = .{ 0, 0 };
+    var lens: [2]u32 = .{ @intCast(jpg.len), 0 };
+    const entries = [_]TestEntry{
+        .{ .tag = 256, .values = &.{32} },          .{ .tag = 257, .values = &.{16} },
+        .{ .tag = 258, .values = &.{8} },           .{ .tag = 259, .values = &.{7} },
+        .{ .tag = 262, .values = &.{1} },           .{ .tag = 322, .values = &.{16} },
+        .{ .tag = 323, .values = &.{16} },          .{ .tag = 324, .typ = 4, .values = &offs },
+        .{ .tag = 325, .typ = 4, .values = &lens },
+    };
+    offs[0] = @intCast(testTiff(&big, &entries, "").len);
+    const img = try decode(gpa, testTiff(&big, &entries, jpg), .{});
+    defer img.deinit(gpa);
+    try testing.expect(img.pixels[0] != 0);
+    // The second tile is missing: transparent, whatever the first's
+    // JPEG held past its own 16 columns.
+    try testing.expectEqual(@as(u32, 0), img.pixels[20]);
+
+    // A gray profile (gamma 1.0) on a one-strip gray JPEG: its pixels
+    // through it, as the same strip uncompressed would be.
+    const one = try grayJpeg(gpa, 8, 8, 50);
+    defer gpa.free(one);
+    var pbuf: [1024]u8 = undefined;
+    const prof = @import("test_icc.zig").gray(&pbuf, 1.0);
+    const base = [_]TestEntry{
+        .{ .tag = 256, .values = &.{8} }, .{ .tag = 257, .values = &.{8} },
+        .{ .tag = 258, .values = &.{8} }, .{ .tag = 259, .values = &.{7} },
+        .{ .tag = 262, .values = &.{1} },
+    };
+    var with: [6]TestEntry = undefined;
+    @memcpy(with[0..5], &base);
+    with[5] = .{ .tag = 34675, .raw = prof };
+    const plain = try decode(gpa, testTiff(&big, &base, one), .{});
+    defer plain.deinit(gpa);
+    var big2: [4096]u8 = undefined;
+    const profiled = try decode(gpa, testTiff(&big2, &with, one), .{});
+    defer profiled.deinit(gpa);
+    try testing.expect(plain.pixels[0] != profiled.pixels[0]);
+}
+
+test "#963: a planar image's region drawn only when every plane it needs came" {
+    // 1 × 1 RGB, planar: red and blue strips, the green one empty.
+    var buf: [512]u8 = undefined;
+    var offs: [3]u32 = .{ 0, 0, 0 };
+    const lens = [_]u32{ 1, 0, 1 };
+    const entries = [_]TestEntry{
+        .{ .tag = 256, .values = &.{1} },           .{ .tag = 257, .values = &.{1} },
+        .{ .tag = 258, .values = &.{ 8, 8, 8 } },   .{ .tag = 262, .values = &.{2} },
+        .{ .tag = 273, .typ = 4, .values = &offs }, .{ .tag = 277, .values = &.{3} },
+        .{ .tag = 279, .typ = 4, .values = &lens }, .{ .tag = 284, .values = &.{2} },
+    };
+    const at: u32 = @intCast(testTiff(&buf, &entries, "").len);
+    offs = .{ at, at + 1, at + 1 };
+    const img = try decode(testing.allocator, testTiff(&buf, &entries, "\xc0\x40"), .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), img.pixels[0]);
 }
 
 test "#963: chunks padded far past the image refused; JPEG tables charged with every chunk" {
