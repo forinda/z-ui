@@ -316,7 +316,9 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     var p = try parse(gpa, bytes, opts);
     defer p.deinit(gpa);
     const h = p.header;
-    return .{ .width = h.width, .height = h.height, .pixels = try pixelsOf(gpa, &p, h.width, h.height, p.idat.items) };
+    var col: Colour = undefined;
+    col.init(&p);
+    return .{ .width = h.width, .height = h.height, .pixels = try pixelsOf(gpa, &p, &col, h.width, h.height, p.idat.items) };
 }
 
 /// How much `decodeAnimation` takes on.
@@ -337,14 +339,17 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     defer p.deinit(gpa);
     const h = p.header;
     const area = @as(usize, h.width) * h.height;
+    var col: Colour = undefined;
+    col.init(&p);
     const anim = p.animation orelse {
         const frames = try gpa.alloc(Frame, 1);
         errdefer gpa.free(frames);
-        frames[0] = .{ .pixels = try pixelsOf(gpa, &p, h.width, h.height, p.idat.items), .delay_ms = 0 };
+        frames[0] = .{ .pixels = try pixelsOf(gpa, &p, &col, h.width, h.height, p.idat.items), .delay_ms = 0 };
         return .{ .width = h.width, .height = h.height, .frames = frames };
     };
-    // Every frame a canvas, and the canvas and what one disposal puts back.
-    if ((@as(u64, p.frames.items.len) + 2) * area > opts.max_total_pixels) return error.TooLarge;
+    // Every frame a canvas, and the canvas and what one disposal puts
+    // back; a frame at least `min_frame_cost`, so tiny ones count too.
+    if ((@as(u64, p.frames.items.len) + 2) * @max(area, min_frame_cost) > opts.max_total_pixels) return error.TooLarge;
     const canvas = try gpa.alloc(u32, area);
     defer gpa.free(canvas);
     @memset(canvas, 0);
@@ -358,7 +363,7 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     for (p.frames.items, 0..) |f, k| {
         const c = f.control;
         const stream = if (k == 0 and p.default_is_frame) p.idat.items else f.stream.items;
-        const pix = try pixelsOf(gpa, &p, c.width, c.height, stream);
+        const pix = try pixelsOf(gpa, &p, &col, c.width, c.height, stream);
         defer gpa.free(pix);
         // A first frame's "previous" is the empty canvas (APNG §4.2):
         // putting it back clears.
@@ -389,6 +394,10 @@ pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: Animatio
     return .{ .width = h.width, .height = h.height, .frames = try out.toOwnedSlice(gpa), .plays = if (anim.plays == 0) null else anim.plays };
 }
 
+/// What a frame costs at least against `max_total_pixels`: its work
+/// (an inflate, a copy) beside its pixels.
+const min_frame_cost = 4096;
+
 /// Premultiplied `s` over `d`.
 fn over(s: u32, d: u32) u32 {
     const ia: u32 = 255 - (s >> 24);
@@ -400,9 +409,42 @@ fn over(s: u32, d: u32) u32 {
     return o;
 }
 
+/// What the colour chunks make of samples: worked out once a file, its
+/// frames sharing it.
+const Colour = struct {
+    xf: ?icc.Transform,
+    profiled: bool,
+    palette: [256][4]u8,
+    levels: [256]u8,
+    levels16: ?[4096]u8,
+
+    fn init(c: *Colour, p: *const Parsed) void {
+        const h = p.header;
+        // A profile for the image's color space wins over sRGB and gAMA
+        // (PNG §4.3's order: cICP, iCCP, sRGB, gAMA).
+        c.xf = xf: {
+            const pr = icc.parse(p.profile orelse break :xf null) catch break :xf null;
+            const gray = h.kind == .gray or h.kind == .gray_alpha;
+            if (pr.gray != gray) break :xf null;
+            break :xf icc.Transform.init(pr);
+        };
+        c.profiled = if (c.xf) |*t| !t.identity else false;
+        c.palette = p.palette;
+        if (c.profiled) for (c.palette[0..p.palette_len]) |*e| {
+            const o = c.xf.?.map8(e[0..3].*);
+            e.* = .{ o[0], o[1], o[2], e[3] };
+        };
+        const gamma_used = if (p.is_srgb or c.xf != null) null else p.gamma;
+        c.levels = gammaTable(gamma_used);
+        // 16-bit samples get their gamma before they're cut to 8 bits
+        // (dark linear ones would all be 0).
+        c.levels16 = if (h.depth == 16) gammaTable16(gamma_used) else null;
+    }
+};
+
 /// The pixels of a `w` × `h` image in zlib stream `stream`, as the
 /// header, palette and colour chunks say.
-fn pixelsOf(gpa: std.mem.Allocator, p: *Parsed, width: u32, height: u32, stream: []const u8) Error![]u32 {
+fn pixelsOf(gpa: std.mem.Allocator, p: *const Parsed, col: *const Colour, width: u32, height: u32, stream: []const u8) Error![]u32 {
     const h = p.header;
     // The rows, filter bytes and all: exactly this long.
     const w: usize = width;
@@ -432,26 +474,14 @@ fn pixelsOf(gpa: std.mem.Allocator, p: *Parsed, width: u32, height: u32, stream:
 
     const pixels = try gpa.alloc(u32, std.math.mul(usize, w, ht) catch return error.TooLarge);
     errdefer gpa.free(pixels);
-    // A profile for the image's color space wins over sRGB and gAMA
-    // (PNG §4.3's order: cICP, iCCP, sRGB, gAMA).
-    const xf: ?icc.Transform = xf: {
-        const pr = icc.parse(p.profile orelse break :xf null) catch break :xf null;
-        const gray = h.kind == .gray or h.kind == .gray_alpha;
-        if (pr.gray != gray) break :xf null;
-        break :xf icc.Transform.init(pr);
+    const ctx: Convert = .{
+        .h = h,
+        .palette = col.palette[0..p.palette_len],
+        .key = p.key,
+        .levels = &col.levels,
+        .levels16 = if (col.levels16) |*t| t else null,
+        .icc = if (col.profiled) &col.xf.? else null,
     };
-    const profiled = if (xf) |*t| !t.identity else false;
-    var palette = p.palette;
-    if (profiled) for (palette[0..p.palette_len]) |*c| {
-        const o = xf.?.map8(c[0..3].*);
-        c.* = .{ o[0], o[1], o[2], c[3] };
-    };
-    const gamma_used = if (p.is_srgb or xf != null) null else p.gamma;
-    const levels = gammaTable(gamma_used);
-    // 16-bit samples get their gamma before they're cut to 8 bits (dark
-    // linear ones would all be 0).
-    const wide = if (h.depth == 16) gammaTable16(gamma_used) else null;
-    const ctx: Convert = .{ .h = h, .palette = palette[0..p.palette_len], .key = p.key, .levels = &levels, .levels16 = if (wide) |*t| t else null, .icc = if (profiled) &xf.? else null };
     var at: usize = 0;
     if (h.interlaced) {
         for (passes) |ps| {
@@ -1295,8 +1325,10 @@ test "#964: hostile APNGs: sequence numbers out of order or repeated, frames out
     const f = try apng(4, 4, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 4, .h = 4 } }, .{ .idat = .{ .w = 4, .h = 4, .rgba = red } } });
     defer testing.allocator.free(f);
     try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * 16 - 1 }));
-    const ok = try decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * 16 });
+    const ok = try decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * min_frame_cost });
     ok.deinit(testing.allocator);
+    // Tiny frames count as `min_frame_cost` each.
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * min_frame_cost - 1 }));
 }
 
 test "#964: APNG rules: acTL after IDAT a still image, fcTL without acTL ignored, a first frame's dispose previous clears, a denominator of 0 is 100" {
