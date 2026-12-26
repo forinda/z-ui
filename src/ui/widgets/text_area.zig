@@ -1889,9 +1889,10 @@ fn draw(f: *Ui.Frame, id: Id, rect: Rect, inner: Rect, i: Interaction, ed: *Edit
     }
     if (shown.len == 0 and ed.opts.placeholder.len > 0) {
         // On the first line's baseline, where typed text sits, at any
-        // line height (#959); past the area the clip cuts it.
+        // line height (#959); too wide, cut with an ellipsis inside the
+        // padding (#1001).
         const dir = bidi.paragraphDirection(ed.opts.placeholder);
-        const r = try f.textRun(f.faces, ed.opts.placeholder, f.theme.text_sizes.body * f.scale, dir);
+        const r = try label.ellipsized(f, ed.opts.placeholder, f.theme.text_sizes.body * f.scale, inner.w, dir);
         const x = if (dir == .rtl or f.direction == .rtl) ox + inner.w - r.width else ox;
         try text_run.draw(&f.list, f.arena, r, x, oy + l.baseline, c.text_muted);
     }
@@ -2344,6 +2345,34 @@ test "#959 review: a placeholder sits on the first line's baseline at line heigh
         };
         try testing.expectEqual("Message".len, glyphs);
         try testing.expect(clipped);
+    }
+}
+
+test "#1001: a placeholder too wide ends in an ellipsis inside the padding, on the baseline, either direction" {
+    for ([_][]const u8{ "Message Fake (Enter to send, Shift+Enter for a new line)", "\u{5d4}\u{5d5}\u{5d3}\u{5e2}\u{5d4} \u{5d0}\u{5e8}\u{5d5}\u{5db}\u{5d4} \u{5de}\u{5d0}\u{5d5}\u{5d3} \u{5de}\u{5d0}\u{5d5}\u{5d3} \u{5de}\u{5d0}\u{5d5}\u{5d3} \u{5de}\u{5d0}\u{5d5}\u{5d3}" }) |text| {
+        var a: Area = undefined;
+        try a.init("");
+        defer a.deinit();
+        a.opts.placeholder = text;
+        try a.frame();
+        const inner = innerOf(&a.f, box);
+        const l = try a.lines();
+        var glyphs: usize = 0;
+        var right: f32 = -std.math.inf(f32);
+        var left: f32 = std.math.inf(f32);
+        for (a.f.list.commands.items) |c| if (c == .glyph) {
+            const g = c.glyph;
+            try testing.expectEqual(inner.y + l.baseline, g.y);
+            // The ink's right edge as damage counts it (a pixel around); the
+            // pen's place on the left.
+            const gb = @import("../render/damage.zig").bounds(c, a.t.ui.glyphs.fonts.items) orelse continue;
+            right = @max(right, @as(f32, @floatFromInt(gb.x1)));
+            left = @min(left, g.x);
+            glyphs += 1;
+        };
+        try testing.expect(glyphs > 0 and glyphs < std.unicode.utf8CountCodepoints(text) catch unreachable);
+        try testing.expect(left >= inner.x - 2);
+        try testing.expect(right <= inner.x + inner.w + 2);
     }
 }
 
