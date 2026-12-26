@@ -6903,6 +6903,17 @@ fn watchedForeign(w: *Window, id: *const u32) !u32 {
     return id.*;
 }
 
+/// Test helper: where the fake logged a request to (object, opcode), after as
+/// many roundtrips as it takes (at most 50).
+fn loggedSoon(w: *Window, f: *Fake, object: u32, opcode: u16) !usize {
+    var tries: usize = 0;
+    while (tries < 50) : (tries += 1) {
+        if (f.find(0, object, opcode)) |i| return i;
+        try settle(w);
+    }
+    return error.TestExpectedRequest;
+}
+
 /// Test helper: the windows listed now, in `arena`.
 fn listed(w: *Window, arena: std.mem.Allocator) ![]const ForeignWindow {
     try settle(w);
@@ -7769,12 +7780,12 @@ test "#810: ext's list: a window listed at its done, changed at the next, gone a
     try testing.expect(!try w.activateForeign(got[0].id)); // ext: no activation
     try f.server.request(h, 0, .{}); // closed
     try testing.expectEqual(0, (try listed(&w, arena.allocator())).len);
-    try testing.expect(f.find(0, h, 0) != null); // destroy
+    // Each destroy is sent while its event is handled, after the sync: it may
+    // land after any number of roundtrips.
+    _ = try loggedSoon(&w, &f, h, 0);
     // finished: the list destroyed, a second watch binds nothing.
     try f.server.request(list, 1, .{});
-    try settle(&w);
-    try settle(&w); // the destroy, sent while handling, may land after the first sync
-    const destroyed = f.find(0, list, 1) orelse return error.TestExpectedDestroy;
+    const destroyed = try loggedSoon(&w, &f, list, 1);
     try f.server.request(list, 1, .{}); // again: nothing more sent
     try settle(&w);
     try testing.expectEqual(null, f.find(destroyed + 1, list, 1));
