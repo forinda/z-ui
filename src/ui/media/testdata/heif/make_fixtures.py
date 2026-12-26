@@ -158,3 +158,10 @@ small = io.BytesIO(); mask.resize((12, 8)).save(small, "JPEG", quality=95)
 items = [Item(1, b"jpeg", c, [(1, False)]), Item(2, b"jpeg", small.getvalue(), [(3, False), (2, True)], hidden=True)]
 open("alpha_size.heif", "wb").write(heif(items, 1, [ispe(24, 16), auxc(), ispe(12, 8)], refs=[(b"auxl", 2, [1])]))
 open("colr.heif", "wb").write(heif([Item(1, b"jpeg", a, [(1, False), (2, False)])], 1, [ispe(40, 24), box(b"colr", b"prof" + b"not an ICC profile")]))
+
+# Hostile: a 255 x 255 grid of 1 x 1 tiles, every one the same 1 x 1 JPEG padded
+# to 4 KiB: few pixels, but the tiles' bytes 65,025 times the item's.
+one = io.BytesIO(); Image.new("RGB", (1, 1), (9, 9, 9)).save(one, "JPEG"); one = one.getvalue() + b"\0" * (4096 - len(one.getvalue()))
+many = bytes([0, 0, 254, 254]) + struct.pack(">HH", 255, 255)
+open("refs.heif", "wb").write(heif([Item(1, b"grid", many, [(1, False)], in_idat=True), Item(2, b"jpeg", one, [(2, False)], hidden=True)], 1,
+    [ispe(255, 255), ispe(1, 1)], refs=[(b"dimg", 1, [2] * 65025)]))

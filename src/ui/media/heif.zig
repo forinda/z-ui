@@ -458,6 +458,9 @@ const Parser = struct {
         const ref = p.refFrom(item.id, "dimg") orelse return error.Malformed;
         if (ref.to.len != rows * columns) return error.Malformed;
         const tiles = try p.a.alloc(Coded, ref.to.len);
+        // The bytes the tiles give the codec, together: a tile named many
+        // times is decoded as many times.
+        var coded_bytes: u64 = 0;
         for (tiles, ref.to, 0..) |*t, id, i| {
             // A tile that's a grid (the grid itself, one naming it) is
             // refused by `coded`: references can't loop.
@@ -468,15 +471,23 @@ const Parser = struct {
                 if (@as(u64, columns) * t.width < w or @as(u64, rows) * t.height < h) return error.Malformed;
                 if (@as(u64, rows * columns) * t.width * t.height > p.opts.max_pixels *| 4) return error.TooLarge;
             } else if (t.width != tiles[0].width or t.height != tiles[0].height) return error.Malformed;
+            coded_bytes += t.config.len + t.data.len;
+            if (coded_bytes > p.bytes.len *| 4 +| (1 << 20)) return error.TooLarge;
         }
         return .{ .tiles = tiles, .columns = columns, .rows = rows, .width = w, .height = h };
     }
 
+    /// The item's clap, irot and imir in the order associated, each at
+    /// most once (MIAF; each copies the picture).
     fn transforms(p: *Parser, item: *const Item) Error![]const Transform {
         var list: std.ArrayList(Transform) = .empty;
+        var seen: [3]bool = @splat(false);
         for (item.props orelse &.{}) |s| {
             if (s.index == 0) continue;
             const b = p.props.items[s.index - 1];
+            const which: usize = if (is(b.kind, "clap")) 0 else if (is(b.kind, "irot")) 1 else if (is(b.kind, "imir")) 2 else continue;
+            if (seen[which]) return error.Malformed;
+            seen[which] = true;
             if (is(b.kind, "irot")) {
                 if (b.body.len < 1) return error.Malformed;
                 try list.append(p.a, .{ .rotate = @truncate(b.body[0]) });
@@ -840,6 +851,15 @@ test "heif (#975): what's missing or unknown: no pitm, no ispe, another handler,
         try testing.expect(cropRect(clap, 40, 19) == null);
         try testing.expectEqual([4]u32{ 3, 3, 32, 22 }, cropRect(clap, 40, 24).?);
     }
+}
+
+test "heif (#975 review): a transform repeated refused; tiles naming one item many times held to the file's bytes" {
+    const gpa = testing.allocator;
+    var buf: [8192]u8 = undefined;
+    const turned = @embedFile("testdata/heif/turned.heif");
+    try testing.expectError(error.Malformed, parse(gpa, retagged(&buf, turned, "imir", "irot"), .{}));
+    try testing.expectError(error.Malformed, parse(gpa, retagged(&buf, turned, "irot", "clap"), .{}));
+    try testing.expectError(error.TooLarge, parse(gpa, @embedFile("testdata/heif/refs.heif"), .{}));
 }
 
 test "heif (#975): rotations and mirrors move each pixel where libheif does" {
