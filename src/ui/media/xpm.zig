@@ -235,10 +235,10 @@ fn colorLine(rest: []const u8) ?u32 {
         // `s c c red` names the symbol "c".
         const at_key = if (tok) |t| isKey(t) and (current == null or end > start) else true;
         if (at_key) {
-            if (current) |k| if (k < keys.len) {
-                if (end <= start) return null; // a key with no value
-                values[k] = rest[start..end];
-            };
+            if (current) |k| {
+                if (end <= start) return null; // a key with no value, `s` too
+                if (k < keys.len) values[k] = rest[start..end];
+            }
             const t = tok orelse break;
             current = for (keys, 0..) |key, i| {
                 if (std.mem.eql(u8, t, key)) break i;
@@ -394,6 +394,7 @@ test "#973: XPM keys taken as values while the key before has none; tabs inside 
     try testing.expect(colorLine("c red").? != Bitmap.pack(.{ .r = 0, .g = 0, .b = 0, .a = 255 }));
     // A key with no value still refused.
     try testing.expectEqual(@as(?u32, null), colorLine("s sym c"));
+    try testing.expectEqual(@as(?u32, null), colorLine("c red s"));
     // light<TAB>slate gray, as lightslategray.
     try testing.expectEqual(colorLine("c lightslategray"), colorLine("c light\tslate gray"));
     try testing.expect(colorLine("c lightslategray").? != Bitmap.pack(.{ .r = 0, .g = 0, .b = 0, .a = 255 }));

@@ -206,6 +206,15 @@ test "#965: a stream that ends early keeps its end marker out of the pixels" {
     const img = try decode(testing.allocator, f, .{});
     defer img.deinit(testing.allocator);
     try testing.expectEqualSlices(u32, &.{ pix(25, 0, 0, 255), 0 }, img.pixels);
+    // A file without its marker whose last chunks look like one: taken
+    // as the marker (the spec ends every stream with it; the reference
+    // decoder never reads its last 8 bytes as chunks).
+    var buf2: [64]u8 = undefined;
+    const g = file(&buf2, 9, 1, 3, 0, &.{ 0xfe, 25, 0, 0 });
+    const cut = try decode(testing.allocator, g, .{});
+    defer cut.deinit(testing.allocator);
+    try testing.expectEqual(pix(25, 0, 0, 255), cut.pixels[0]);
+    for (cut.pixels[1..]) |p| try testing.expectEqual(@as(u32, 0), p);
 }
 
 test "#965: headers refused: the signature, channels, colorspace, a size of 0, one past max_pixels before allocating" {
