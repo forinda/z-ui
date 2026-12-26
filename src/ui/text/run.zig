@@ -437,9 +437,10 @@ pub fn shapeStyled(gpa: std.mem.Allocator, faces: []const Face, all: []const u8,
             lead_font = f.font;
             lead_level = level;
         } else lead.clearRetainingCapacity();
-        // Indic text is kerned by GPOS with the rest (pairs across marks
-        // as each lookup's flags say), not pair by pair here.
-        const kerning: ?kern.Kerning = if (f.font.fixed_pitch or indic_run or use_run) null else .init(f.font, tags);
+        // Indic, USE, Khmer and Myanmar text is kerned by GPOS with the
+        // rest (pairs across marks as each lookup's flags say), not pair
+        // by pair here.
+        const kerning: ?kern.Kerning = if (f.font.fixed_pitch or indic_run or use_run or khmer_run or myanmar_run) null else .init(f.font, tags);
         const units = size / @as(f32, @floatFromInt(f.font.units_per_em));
         const space = if (hides) f.font.glyphIndex(' ') else 0;
         for (stretch.items, places.items[skip..]) |item, place_in| {
@@ -720,9 +721,10 @@ fn syllabicItems(gpa: std.mem.Allocator, font: *const Font, text: []const u8, it
     try out.ensureTotalCapacity(gpa, items.items.len);
     try cps.ensureTotalCapacity(gpa, items.items.len);
     // HarfBuzz composes only text holding a mark after its first
-    // character (its all_simple: the scan for marks starts one in).
-    const composing = S.composes and for (items.items) |it| {
-        if (it.origin > 0 and isMarkCp(utf8.decode(text[it.origin..]).cp)) break true;
+    // character (its all_simple: the scan for marks starts one in); the
+    // stretch is the buffer an app would give it, one script's.
+    const composing = S.composes and for (items.items[@min(1, items.items.len)..]) |it| {
+        if (isMarkCp(utf8.decode(text[it.origin..]).cp)) break true;
     } else false;
     for (items.items) |it| {
         var next = it;
@@ -2189,6 +2191,8 @@ test "#824: Myanmar: U+1026 split or composed as HarfBuzz normalizes it" {
         .{ &all, "\u{1026}\u{1036}", &.{ 3, 4 } },
         // A mark first isn't counted (HarfBuzz's scan starts one in).
         .{ &all, "\u{1036}\u{1026}", &.{ 4, 1, 2 } },
+        // The same after Latin: the Myanmar stretch is its own buffer.
+        .{ &all, "A\u{1036}\u{1026}", &.{ 0, 4, 1, 2 } },
         .{ &parts, "\u{1025}\u{102E}", &.{ 1, 2 } },
         .{ &whole, "\u{1026}", &.{3} },
     }) |c| {
@@ -2234,6 +2238,29 @@ test "#824: Myanmar: rphf, pref, pstf and psts apply in a mym2 font; a mymr font
     const r = try shape(gpa, &faces, "\u{102C}", 1000, null);
     try testing.expectEqual(@as(usize, 2), r.glyphs.len);
     try testing.expectEqual(@as(u16, 5), r.glyphs[0].glyph);
+}
+
+test "#823, #824: Khmer and Myanmar kern once, through GPOS, not again pair by pair" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    const test_otl = @import("../font/test_otl.zig");
+    for ([_]struct { *const [4]u8, [2]u21 }{ .{ "khmr", .{ 0x1780, 0x1781 } }, .{ "mym2", .{ 0x1000, 0x1001 } } }) |c| {
+        // PairPos format 1: glyph 1 then 2, the first's advance -100.
+        var t = test_otl.bytes(gpa);
+        try t.u16s(&.{ 1, 12, 4, 0, 1, 18, 1, 1, 1, 1, 2 });
+        try t.u16s(&.{@bitCast(@as(i16, -100))});
+        const table = try test_otl.layoutTable(gpa, c[0], &.{.{ .tag = "kern", .lookups = &.{0} }}, &.{.{ .kind = 2, .subtables = &.{t.buf.items} }});
+        var f = try test_otl.fontWith(gpa, .{ .gpos = table });
+        f.cmap = .{ .format12 = try cmap12(gpa, &.{ .{ c[1][0], 1 }, .{ c[1][1], 2 } }) };
+        const faces = [_]Face{.{ .font = &f, .id = 0 }};
+        var buf: [8]u8 = undefined;
+        const n1 = try std.unicode.utf8Encode(c[1][0], &buf);
+        const n2 = try std.unicode.utf8Encode(c[1][1], buf[n1..]);
+        const alone = try shape(gpa, &faces, buf[0..n1], 1000, null);
+        const pair = try shape(gpa, &faces, buf[0 .. n1 + n2], 1000, null);
+        try testing.expectEqual(alone.glyphs[0].advance - 100, pair.glyphs[0].advance);
+    }
 }
 
 test "Arabic: each letter takes its joining form, found in logical order" {
