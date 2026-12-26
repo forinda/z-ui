@@ -259,6 +259,8 @@ pub const media = struct {
     pub const hdr = @import("media/hdr.zig");
     /// #970: DDS textures, their top mip.
     pub const dds = @import("media/dds.zig");
+    /// #968: PSD and PSB images, their merged image.
+    pub const psd = @import("media/psd.zig");
     /// #972: the tone curve HDR decoders share.
     pub const tonemap = @import("media/tonemap.zig");
     /// #967: Netpbm images.
@@ -537,6 +539,7 @@ test {
     _ = @import("media/qoi.zig");
     _ = @import("media/hdr.zig");
     _ = @import("media/dds.zig");
+    _ = @import("media/psd.zig");
     _ = @import("media/tonemap.zig");
     _ = @import("media/pnm.zig");
     _ = @import("media/tga.zig");

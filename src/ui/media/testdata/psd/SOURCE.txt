@@ -1,0 +1,10 @@
+Written by make_fixtures.py (python3 -I make_fixtures.py in this folder), a PSD encoder of its
+own: 13 x 7 gradients as RGB (raw and PackBits), grayscale, indexed, bitmap, CMYK, RGB with a
+transparency channel (matted against white, a negative layer count, one 1 x 1 layer), 16-bit
+grayscale and RGB, a PSB with a layer, and one whose version info says it has no composite.
+References, straight RGBA rows top first (<name>.rgba):
+- Pillow 12.1.1 for rgb_raw, rgb_rle, gray, indexed, cmyk and rgba (the script);
+- ffmpeg 7 for bitmap, gray16 and rgb16:
+    ffmpeg -i <name>.psd -f rawvideo -pix_fmt rgba <name>.rgba
+  (Pillow reads a bitmap's 1 as white; Adobe's spec, GIMP and ffmpeg as black.)
+None of it is a creative work; all is free to use.
