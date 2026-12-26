@@ -464,6 +464,8 @@ const Walker = struct {
     decoded: u64 = 0,
     fonts: std.StringHashMapUnmanaged(?LoadedFont) = .empty,
     images: std.StringHashMapUnmanaged(?Img) = .empty,
+    /// Brushes by node, resolved once a page.
+    brushes: std.AutoHashMapUnmanaged(u32, ?Brush) = .empty,
     /// The resource dictionaries in scope, innermost last: each the node
     /// holding its resources.
     scopes: std.ArrayList(u32) = .empty,
@@ -472,6 +474,7 @@ const Walker = struct {
         // Fonts and images live in the page's arena with what draws them.
         w.fonts.deinit(w.a);
         w.images.deinit(w.a);
+        w.brushes.deinit(w.a);
     }
 
     fn node(w: *const Walker, i: u32) *const xml.Node {
@@ -783,9 +786,23 @@ const Walker = struct {
         return null;
     }
 
-    /// A brush element, in the space of an element drawn through `t`.
+    /// A brush element, in the space of an element drawn through `t`;
+    /// resolved once a page (it doesn't depend on `t`), so a brush named
+    /// many times reads its stops and attributes once.
     fn brushNode(w: *Walker, b: u32, t: Transform) Error!?Brush {
         _ = t;
+        const gop = try w.brushes.getOrPut(w.a, b);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = null;
+            const got = try w.resolveBrush(b);
+            // The map may have grown meanwhile (an opacity mask's image).
+            w.brushes.getPtr(b).?.* = got;
+            return got;
+        }
+        return gop.value_ptr.*;
+    }
+
+    fn resolveBrush(w: *Walker, b: u32) Error!?Brush {
         const n = w.node(b);
         const kind = local(n.name);
         const opacity = std.math.clamp(number(n.attr("Opacity")) orelse 1, 0, 1);
@@ -849,7 +866,7 @@ const Walker = struct {
             const sn = w.node(s);
             // Every child charged, a stop taken or not: a gradient named
             // many times scans its list each time.
-            if (!w.scanned(sn.attr("Color") orelse "")) break;
+            if (!w.scanned(sn.name) or !w.scanned(sn.attr("Color") orelse "")) break;
             if (!std.mem.eql(u8, local(sn.name), "GradientStop")) continue;
             var c = parseColor(sn.attr("Color") orelse continue) orelse continue;
             c.a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * opacity));
@@ -2213,7 +2230,7 @@ test "xps (#979 review 5): matrices, colours, points and boxes past their length
     try testing.expect(a.partCost("/Documents/1/Pages/1.fpage", std.math.maxInt(u64)).? >= 2 * zip.piece_cost);
 }
 
-test "xps (#979 review 6): a gradient's stops charged to the page's scan, taken or not" {
+test "xps (#979 review 6): a gradient's stops charged to the page's scan, taken or not, and read once a page however often named" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -2230,5 +2247,7 @@ test "xps (#979 review 6): a gradient's stops charged to the page's scan, taken 
     const c = try p.page(arena.allocator(), 0, false);
     var shapes: usize = 0;
     for (c.items) |it| shapes += @intFromBool(it == .shape);
-    try testing.expect(shapes >= 1 and shapes < 20);
+    // Read once a page: the budget holds one read of the list, and every
+    // path named the brush.
+    try testing.expectEqual(@as(usize, 20), shapes);
 }
