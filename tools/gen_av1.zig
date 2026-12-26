@@ -40,6 +40,11 @@ pub fn main(init: std.process.Init) !void {
 
     var consts: std.ArrayList(Constant) = .empty;
     defer consts.deinit(gpa);
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |o| gpa.free(o);
+        owned.deinit(gpa);
+    }
     for (texts) |text| {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
@@ -50,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
             if (!isConstName(name)) continue;
             const bar = std.mem.indexOfScalarPos(u8, line, end, '|') orelse continue;
             const bar2 = std.mem.indexOfScalarPos(u8, line, bar + 1, '|') orelse line.len;
-            const expr = std.mem.trim(u8, line[bar + 1 .. bar2], " \t`");
+            const expr = try unescape(gpa, &owned, std.mem.trim(u8, line[bar + 1 .. bar2], " \t`"));
             if (find(consts.items, name) != null) continue;
             try consts.append(gpa, .{ .name = name, .expr = expr });
         }
@@ -61,6 +66,16 @@ pub fn main(init: std.process.Init) !void {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, "|")) continue;
+            // A row naming two constants (cfl_alpha_signs' table: signU's
+            // and signV's names) says what a value means, not their values.
+            var names: usize = 0;
+            var scan = std.mem.splitScalar(u8, line[1..], '|');
+            while (scan.next()) |raw| {
+                const cell = std.mem.trimEnd(u8, std.mem.trim(u8, raw, " \t`"), ".");
+                // ("N", "Y": a yes or no column, not a name.)
+                if (isConstName(cell) and std.mem.indexOfScalar(u8, cell, '_') != null) names += 1;
+            }
+            if (names > 1) continue;
             var cells = std.mem.splitScalar(u8, line[1..], '|');
             var before: []const u8 = "";
             while (cells.next()) |raw| {
@@ -71,6 +86,20 @@ pub fn main(init: std.process.Init) !void {
                     try consts.append(gpa, .{ .name = cell, .expr = before });
                 before = cell;
             }
+        }
+    }
+
+    // Plain symbol tables (`| SINPI_1_9 | 1321 |`): a name, then a number.
+    for (texts) |text| {
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "| ")) continue;
+            var cells = std.mem.splitScalar(u8, line[1..], '|');
+            const name = std.mem.trim(u8, cells.next() orelse continue, " \t");
+            const value = std.mem.trim(u8, cells.next() orelse continue, " \t");
+            if (!isConstName(name) or find(consts.items, name) != null) continue;
+            _ = std.fmt.parseInt(i64, value, 10) catch continue;
+            try consts.append(gpa, .{ .name = name, .expr = value });
         }
     }
 
@@ -133,6 +162,19 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try w.flush();
+}
+
+/// Markdown's escapes (`1 \\<\\< BITS`) taken out of an expression.
+fn unescape(gpa: std.mem.Allocator, owned: *std.ArrayList([]u8), text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+    const out = try gpa.alloc(u8, text.len);
+    var n: usize = 0;
+    for (text) |c| if (c != '\\') {
+        out[n] = c;
+        n += 1;
+    };
+    try owned.append(gpa, out);
+    return out[0..n];
 }
 
 fn isConstName(name: []const u8) bool {

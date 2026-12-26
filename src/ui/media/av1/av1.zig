@@ -8,12 +8,18 @@
 pub const bits = @import("bits.zig");
 pub const obu = @import("obu.zig");
 pub const symbol = @import("symbol.zig");
+pub const decode = @import("decode.zig");
+pub const predict = @import("predict.zig");
+pub const transform = @import("transform.zig");
 pub const tables = @import("tables.zig");
 
 test {
     _ = bits;
     _ = obu;
     _ = symbol;
+    _ = decode;
+    _ = predict;
+    _ = transform;
 }
 
 test "the generated tables hold the specification's values" {
