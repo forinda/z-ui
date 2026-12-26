@@ -547,7 +547,7 @@ pub const Ctx = struct {
     /// A folder for an app's files, made by the drive.
     files: []const u8,
     shot: *const AppShot,
-    /// Where `done` writes; null: it audits (the tests).
+    /// Where `done` writes; null: it audits and checks the PNG (the tests).
     out: ?std.Io.Dir = null,
     ui: zui.Ui = undefined,
     sans: zui.fonts.Sans = undefined,
@@ -557,7 +557,10 @@ pub const Ctx = struct {
     const noon: i96 = (@as(i96, 20796) * std.time.s_per_day + 12 * std.time.s_per_hour) * std.time.ns_per_s;
 
     fn window(c: *Ctx) !*zui.headless.Window {
-        if (c.win) |*x| x.close();
+        if (c.win) |*x| {
+            x.close();
+            c.win = null; // an open that fails leaves nothing to close twice
+        }
         c.win = try .open(c.gpa, c.shot.width, c.shot.height, 1);
         c.win.?.wall_ns = noon;
         return &c.win.?;
@@ -600,10 +603,12 @@ pub const Ctx = struct {
     fn done(c: *Ctx) !void {
         const b = c.win.?.bitmap();
         const dir = c.out orelse {
-            if (!c.shot.audit) return;
-            var findings = try zui.testing.audit(c.gpa, .fromUi(&c.ui, b));
-            defer findings.deinit();
-            return findings.expectAccessible(.{});
+            if (c.shot.audit) {
+                var findings = try zui.testing.audit(c.gpa, .fromUi(&c.ui, b));
+                defer findings.deinit();
+                try findings.expectAccessible(.{});
+            }
+            return expectRoundTrip(c.gpa, b);
         };
         const png = try encode(c.gpa, b);
         defer c.gpa.free(png);
@@ -884,11 +889,17 @@ test "docs-shots: every shot draws, passes the accessibility audit, and its PNG 
             std.debug.print("in {s}\n", .{shot.name});
             return err;
         };
-        const png = try encode(gpa, b);
-        defer gpa.free(png);
-        var img = try zui.media.png.decode(gpa, png, .{});
-        defer img.deinit(gpa);
-        try testing.expectEqual(@as(usize, @intCast(b.width)), img.width);
-        for (0..img.height) |y| try testing.expectEqualSlices(u32, b.pixels[y * b.stride ..][0..img.width], img.pixels[y * img.width ..][0..img.width]);
+        try expectRoundTrip(gpa, b);
     }
+}
+
+/// `b` encoded as the PNGs are decodes to what was drawn (test-only).
+fn expectRoundTrip(gpa: std.mem.Allocator, b: zui.Bitmap) !void {
+    const png = try encode(gpa, b);
+    defer gpa.free(png);
+    var img = try zui.media.png.decode(gpa, png, .{});
+    defer img.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, @intCast(b.width)), img.width);
+    try std.testing.expectEqual(@as(usize, @intCast(b.height)), img.height);
+    for (0..img.height) |y| try std.testing.expectEqualSlices(u32, b.pixels[y * b.stride ..][0..img.width], img.pixels[y * img.width ..][0..img.width]);
 }
