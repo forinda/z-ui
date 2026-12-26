@@ -124,7 +124,6 @@ pub fn decodeLinear(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Er
     @memset(rgb, 0);
     const line = try gpa.alloc([4]u8, minor.n);
     defer gpa.free(line);
-    const inv: f32 = @floatCast(1 / exposure);
     for (0..major.n) |i| {
         at = (try scanline(bytes, at, line)) orelse break; // cut short: the rest black
         for (line, 0..) |px, j| {
@@ -137,9 +136,8 @@ pub fn decodeLinear(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Er
             var c = rgbe(px);
             if (xyz) c = xyzToSrgb(c);
             const o = (@as(usize, y) * width + x) * 3;
-            rgb[o] = c[0] * inv;
-            rgb[o + 1] = c[1] * inv;
-            rgb[o + 2] = c[2] * inv;
+            // Divided in f64: an exposure's reciprocal may be past an f32's.
+            for (0..3) |k| rgb[o + k] = @floatCast(@as(f64, c[k]) / exposure);
         }
     }
     return .{ .width = width, .height = height, .rgb = rgb };
@@ -392,4 +390,12 @@ test "hdr (#972): every prefix and byte flips decode or fail, never panic; out o
             img.deinit(a);
         }
     }.f, .{});
+}
+
+test "hdr (#972 review): an exposure whose reciprocal an f32 can't hold still divides out" {
+    const gpa = testing.allocator;
+    const l = try decodeLinear(gpa, file("EXPOSURE=1e-39", "-Y 1 +X 1", "\x08\x08\x08\x01"), .{});
+    defer l.deinit(gpa);
+    // (8.5)·2^(1−136) / 1e-39 ≈ 0.195.
+    for (l.rgb) |v| try testing.expectApproxEqAbs(@as(f32, 0.1954), v, 1e-3);
 }
