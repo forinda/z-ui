@@ -7,11 +7,13 @@
 
 pub const bits = @import("bits.zig");
 pub const obu = @import("obu.zig");
+pub const symbol = @import("symbol.zig");
 pub const tables = @import("tables.zig");
 
 test {
     _ = bits;
     _ = obu;
+    _ = symbol;
 }
 
 test "the generated tables hold the specification's values" {
