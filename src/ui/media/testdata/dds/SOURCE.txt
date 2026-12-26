@@ -1,0 +1,9 @@
+Made by make_fixtures.py (python3 -I make_fixtures.py in this folder) with Pillow 12.1.1:
+- dxt1, dxt3, dxt5, bc5, rgba, rgb, l, la: a 13 x 7 gradient written by Pillow's DDS writer.
+- bc4, bc5s, bc6h, bc6hs, bc7, bc7odd, cube: random blocks in a header written by the script
+  (BC7: every partition of modes 0, 1, 2, 3 and 7, then modes 4, 5, 6; BC6H: the first 32
+  blocks each two-region partition; cube: six DXT1 faces, the first read).
+Each <name>.rgba is Pillow's decode of <name>.dds as straight RGBA, rows top first.
+Pillow's BC6H is 8-bit (clamped to 0..1); for signed BC6H it leaves transformed endpoints
+unextended, unlike D3D and DirectXTex, so the tests compare its other modes only.
+Neither the gradient nor the random blocks are creative works; all are free to use.
