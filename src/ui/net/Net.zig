@@ -2187,7 +2187,10 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         errdefer if (req.connection) |c| {
             c.closing = true;
         };
-        if (job.public_only) {
+        // ponytail: std has no getpeername on Windows: there the host's
+        // lookup alone is checked (`vetHost`), a rebound name not caught;
+        // Winsock's own call when zui runs there (#70).
+        if (job.public_only and @import("builtin").os.tag != .windows) {
             const peer = peerOf(req.connection.?) orelse return error.RefusedAddress;
             if (!net.allowed(peer)) return error.RefusedAddress;
         }
