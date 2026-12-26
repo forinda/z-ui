@@ -166,8 +166,9 @@ pub const Options = struct {
     max_kept: u64 = 256 << 20,
     /// An ICO or CUR's entry nearest this size (pixels); 0: the largest.
     icon_size: u32 = 0,
-    /// A PDF keeps the caller's bytes, which must then outlive the
-    /// `Media`; off, it keeps a copy of its own.
+    /// A document (PDF or XPS, #979: its pages are read from them as
+    /// they're shown) keeps the caller's bytes, which must then outlive
+    /// the `Media`; off, it keeps a copy of its own.
     borrow: bool = false,
     /// The file's name or path, a hint (#966): a TGA without its footer
     /// has no signature and is read only when this ends in `.tga`.
@@ -194,7 +195,7 @@ pub const Media = struct {
         animation: Animation,
         /// Vector paths, sharp at any size (SVG).
         vector: svg.Document,
-        /// Pages (PDF), its bytes kept as `Options.borrow` says.
+        /// Pages (PDF, XPS), its bytes kept as `Options.borrow` says.
         document: pdf.Document,
     };
 
@@ -304,7 +305,7 @@ fn svgRoot(bytes: []const u8) bool {
 }
 
 /// Decodes `bytes` as the format `sniff` says. Nothing is borrowed after
-/// it returns, but a PDF's bytes with `Options.borrow`.
+/// it returns, but a document's (PDF or XPS) bytes with `Options.borrow`.
 pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Media {
     const kind = sniffNamed(bytes, opts.name) orelse return error.Unsupported;
     if (bytes.len > opts.max_bytes) return error.TooLarge;

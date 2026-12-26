@@ -32,12 +32,15 @@
 // ponytail: derived images other than grids (iden, iovl), image
 // sequences (tracks), protected items, external data references and
 // construction method 2 are `Unsupported`; nclx colour is left to the
-// codec (sRGB assumed for JPEG).
+// codec (sRGB assumed for JPEG); a premultiplied image's JPEG items'
+// own ICC profile isn't applied (only colr's is, once the alpha is
+// known: the JPEG decoder would map premultiplied colour).
 
 const std = @import("std");
 const png = @import("png.zig");
 const jpeg = @import("jpeg.zig");
 const icc = @import("icc.zig");
+const test_icc = @import("test_icc.zig");
 
 /// Why a file couldn't be read.
 pub const Error = error{
@@ -130,11 +133,18 @@ const brands = [_]*const [4]u8{ "mif1", "mif2", "msf1", "heic", "heix", "heim", 
 /// Whether `bytes` start with an `ftyp` box naming a HEIF brand.
 pub fn isHeif(bytes: []const u8) bool {
     if (bytes.len < 16 or !std.mem.eql(u8, bytes[4..8], "ftyp")) return false;
-    const size = std.mem.readInt(u32, bytes[0..4], .big);
-    if (size < 16 or size > bytes.len) return false;
+    // A size of 1: the 64-bit size follows the type, the brands after it.
+    var size: u64 = std.mem.readInt(u32, bytes[0..4], .big);
+    var head: usize = 8;
+    if (size == 1) {
+        if (bytes.len < 24) return false;
+        size = std.mem.readInt(u64, bytes[8..16], .big);
+        head = 16;
+    }
+    if (size < head + 8 or size > bytes.len) return false;
     // The major brand, the minor version, then the compatible brands.
-    var at: usize = 8;
-    while (at + 4 <= size) : (at += if (at == 8) 8 else 4) {
+    var at: usize = head;
+    while (at + 4 <= size) : (at += if (at == head) 8 else 4) {
         for (brands) |b| if (std.mem.eql(u8, bytes[at..][0..4], b)) return true;
     }
     return false;
@@ -587,12 +597,16 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Con
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
     var c = try parse(gpa, bytes, opts);
     defer c.deinit();
-    var img = try render(gpa, c.color, opts, c.profile == null);
+    // A premultiplied colour is mapped through its profile only once the
+    // alpha is known (straight, then premultiplied again), after it.
+    const prem = c.alpha != null and c.premultiplied;
+    var img = try render(gpa, c.color, opts, c.profile == null and !prem);
     errdefer img.deinit(gpa);
-    if (c.profile) |bytes_| if (icc.parse(bytes_)) |prof| {
+    const profile: ?icc.Transform = if (c.profile) |bytes_| if (icc.parse(bytes_)) |prof| blk: {
         const t: icc.Transform = .init(prof);
-        if (!t.identity) t.mapPixels(img.pixels);
-    } else |_| {};
+        break :blk if (t.identity) null else t;
+    } else |_| null else null;
+    if (!prem) if (profile) |t| t.mapPixels(img.pixels);
     if (c.alpha) |pic| {
         const alpha = try render(gpa, pic, opts, false);
         defer alpha.deinit(gpa);
@@ -608,12 +622,28 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
             px.* = out;
         }
     }
+    if (prem) if (profile) |t| mapPremultiplied(&t, img.pixels);
     for (c.transforms) |t| {
         const next = try apply(gpa, img, t);
         img.deinit(gpa);
         img = next;
     }
     return img;
+}
+
+/// Premultiplied pixels through `t`: each made straight, mapped, then
+/// premultiplied again (a profile's curves bend straight colour).
+fn mapPremultiplied(t: *const icc.Transform, pixels: []u32) void {
+    for (pixels) |*p| {
+        const a = p.* >> 24;
+        if (a == 0) continue;
+        var ch: [3]u8 = undefined;
+        for (&ch, 0..) |*c, i| c.* = @intCast(@min(255, (((p.* >> @intCast(16 - 8 * i)) & 0xff) * 255 + a / 2) / a));
+        const o = t.map8(ch);
+        var out: u32 = a << 24;
+        for (o, 0..) |v, i| out |= ((@as(u32, v) * a + 127) / 255) << @intCast(16 - 8 * i);
+        p.* = out;
+    }
 }
 
 /// A picture's tiles decoded and put together.
@@ -1032,6 +1062,31 @@ test "heif (#975): sizes checked before decoding: ispe against the cap and the J
     // A clean aperture a pixel wider than the picture: half a pixel out.
     const wide: Clap = .{ .width = .{ .n = 41, .d = 1 }, .height = .{ .n = 24, .d = 1 }, .x = .{ .n = 0, .d = 1 }, .y = .{ .n = 0, .d = 1 } };
     try testing.expect(cropRect(wide, 40, 24) == null);
+}
+
+test "heif (#975 review): ftyp with a 64-bit size; a premultiplied colour mapped through its profile straight" {
+    var ext: [32]u8 = undefined;
+    @memcpy(ext[0..8], "\x00\x00\x00\x01ftyp");
+    std.mem.writeInt(u64, ext[8..16], 32, .big);
+    @memcpy(ext[16..32], "mif1\x00\x00\x00\x00heicjpeg");
+    try testing.expect(isHeif(&ext));
+    std.mem.writeInt(u64, ext[8..16], 33, .big);
+    try testing.expect(!isHeif(&ext));
+    var buf: [4096]u8 = undefined;
+    const t: icc.Transform = .init(try icc.parse(test_icc.adobeRgb(&buf)));
+    try testing.expect(!t.identity);
+    // Straight (200, 100, 50) at half opacity, premultiplied.
+    const straight = [3]u8{ 200, 100, 50 };
+    const a: u32 = 128;
+    var px = [1]u32{a << 24};
+    for (straight, 0..) |v, i| px[0] |= ((@as(u32, v) * a + 127) / 255) << @intCast(16 - 8 * i);
+    mapPremultiplied(&t, &px);
+    const o = t.map8(straight);
+    for (o, 0..) |v, i| {
+        const want = (@as(u32, v) * a + 127) / 255;
+        const got = (px[0] >> @intCast(16 - 8 * i)) & 0xff;
+        try testing.expect(@max(want, got) - @min(want, got) <= 2);
+    }
 }
 
 test "heif (#975): a premultiplied alpha (prem) held to it; colr's ICC profile given, one that doesn't read left alone" {

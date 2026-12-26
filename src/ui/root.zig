@@ -277,7 +277,11 @@ pub const media = struct {
     pub const ico = @import("media/ico.zig");
     pub const icns = @import("media/icns.zig");
     pub const heif = @import("media/heif.zig");
+    /// ZIP archives: stored and Deflate entries, ZIP64, OPC pieces.
     pub const zip = @import("media/zip.zig");
+    /// XPS and OpenXPS documents (`xps.Package.open`); `pdf.Document.openXps`
+    /// pages through them as a PDF's.
+    pub const xps = @import("media/xps/xps.zig");
     /// WebP files, lossy and lossless, still or animated.
     pub const webp = @import("media/webp.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,

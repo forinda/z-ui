@@ -157,7 +157,7 @@ pub const Document = struct {
         }
         const a = arena.allocator();
         const pkg = try a.create(xps.Package);
-        pkg.* = try xps.Package.open(gpa, bytes, .{ .limits = opts.limits });
+        pkg.* = try xps.Package.open(gpa, bytes, .{ .limits = opts.limits, .max_pixels = opts.limits.image.max_pixels });
         errdefer pkg.deinit();
         const sync = try a.create(Sync);
         sync.* = .{};
@@ -232,6 +232,16 @@ pub const Document = struct {
         return p.text(gpa);
     }
 
+    fn orientAll(a: std.mem.Allocator, items: []content.Item, screen: anytype) Error!void {
+        for (items) |*it| if (it.* == .image) {
+            const img = &it.image;
+            const o = try orient(a, img.pixels, img.width, img.height, img.transform.then(screen));
+            img.pixels = o.pixels;
+            img.width = o.w;
+            img.height = o.h;
+        };
+    }
+
     /// Runs page `i`: what it draws and the text it shows, allocated with
     /// `gpa` (freed by `Page.deinit`).
     pub fn page(d: *Document, gpa: std.mem.Allocator, i: usize) Error!Page {
@@ -246,8 +256,13 @@ pub const Document = struct {
         if (d.xps) |pkg| {
             var p: Page = .{ .arena = .init(gpa), .shown = d.shownAt(i) };
             errdefer p.arena.deinit();
-            const got = try pkg.page(p.arena.allocator(), i, how.text_only);
-            p.items = got.items;
+            const a = p.arena.allocator();
+            const got = try pkg.page(a, i, how.text_only);
+            // Images turned to how they're shown, as a PDF page's are: a
+            // copy of the items, in the page's arena, holding them.
+            const items = try a.dupe(content.Item, got.items);
+            try orientAll(a, items, p.shown.screen());
+            p.items = items;
             p.spans = got.spans;
             return p;
         }
@@ -297,14 +312,7 @@ pub const Document = struct {
         limits.text_only = how.text_only;
         try content.runWith(d.file, d.cache, a, pg.resources, single orelse data.items, forms, .identity, &out, limits);
         // Images turned to how they're shown, so drawing needn't.
-        const screen = p.shown.screen();
-        for (out.items.items) |*it| if (it.* == .image) {
-            const img = &it.image;
-            const o = try orient(a, img.pixels, img.width, img.height, img.transform.then(screen));
-            img.pixels = o.pixels;
-            img.width = o.w;
-            img.height = o.h;
-        };
+        try orientAll(a, out.items.items, p.shown.screen());
         p.items = out.items.items;
         p.spans = out.spans.items;
         return p;
