@@ -251,6 +251,8 @@ pub const media = struct {
     pub const gif = @import("media/gif.zig");
     /// BMP files (and the bitmaps in ICO and CUR) decoded to pixels.
     pub const bmp = @import("media/bmp.zig");
+    /// #965: QOI images.
+    pub const qoi = @import("media/qoi.zig");
     /// ICO and CUR files: the image nearest a size decoded.
     pub const ico = @import("media/ico.zig");
     /// WebP files, lossy and lossless, still or animated.
@@ -516,6 +518,7 @@ test {
     _ = @import("media/gif.zig");
     _ = @import("media/icc.zig");
     _ = @import("media/bmp.zig");
+    _ = @import("media/qoi.zig");
     _ = @import("media/ico.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");

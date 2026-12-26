@@ -22,6 +22,7 @@ const gif = @import("gif.zig");
 const webp = @import("webp.zig");
 const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
+const qoi = @import("qoi.zig");
 const svg = @import("svg.zig");
 const pdf = @import("pdf/pdf.zig");
 const jpeg2000 = @import("jpeg2000/jpeg2000.zig");
@@ -38,6 +39,8 @@ pub const Kind = enum {
     svg,
     pdf,
     jpeg2000,
+    /// #965: the Quite OK Image format.
+    qoi,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -51,6 +54,7 @@ pub const Kind = enum {
             .svg => "SVG",
             .pdf => "PDF",
             .jpeg2000 => "JPEG 2000",
+            .qoi => "QOI",
         };
     }
 };
@@ -60,7 +64,7 @@ pub const Kind = enum {
 pub const mimes = [_][]const u8{
     "image/png",   "image/jpeg",               "image/gif",    "image/webp",    "image/bmp",
     "image/x-bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/svg+xml", "application/pdf",
-    "image/jp2",   "image/jpx",                "image/j2k",
+    "image/jp2",   "image/jpx",                "image/j2k",    "image/qoi",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
@@ -69,6 +73,7 @@ pub const globs = [_][]const u8{
     "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg", "*.pdf",
     "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG", "*.PDF",
     "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF",
+    "*.qoi", "*.QOI",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -170,6 +175,7 @@ pub fn sniff(bytes: []const u8) ?Kind {
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (starts(u8, bytes, "BM")) return .bmp;
+    if (starts(u8, bytes, qoi.signature)) return .qoi;
     if (starts(u8, bytes, jpeg2000.jp2_signature) or starts(u8, bytes, jpeg2000.codestream_signature)) return .jpeg2000;
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
@@ -234,6 +240,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
         .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
+        .qoi => .{ .image = try qoi.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -283,6 +290,7 @@ const fixtures = struct {
     const pdf_file = @embedFile("testdata/pdf/aes128.pdf");
     const jp2_file = @embedFile("testdata/jpeg2000/rgb_lossy.jp2");
     const j2k_file = @embedFile("testdata/jpeg2000/gray_r1.j2k");
+    const qoi_file = @embedFile("testdata/qoi/rgba.qoi");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -301,6 +309,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.svg, sniff("<svg/>").?);
     try testing.expectEqual(Kind.pdf, sniff("junk\n%PDF-1.4\n").?);
     try testing.expectEqual(Kind.ico, sniff(&.{ 0, 0, 2, 0, 1, 0 }).?); // a CUR
+    try testing.expectEqual(Kind.qoi, sniff(fixtures.qoi_file).?);
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
     for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00WAVE", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
@@ -321,6 +330,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.jpeg_file, Kind.jpeg },
         .{ fixtures.bmp_file, Kind.bmp },
         .{ fixtures.webp_still, Kind.webp },
+        .{ fixtures.qoi_file, Kind.qoi },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -330,6 +340,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .jpeg => try jpeg.decode(gpa, c[0], .{}),
             .bmp => try bmp.decode(gpa, c[0], .{}),
             .webp => try webp.decode(gpa, c[0], .{}),
+            .qoi => try qoi.decode(gpa, c[0], .{}),
             else => unreachable,
         };
         defer want.deinit(gpa);
