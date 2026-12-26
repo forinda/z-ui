@@ -298,8 +298,12 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         .max_pixels = opts.max_pixels,
     };
     if (im.chunk_w == 0 or im.chunk_h == 0) return error.Malformed;
-    // A tile's buffer is its whole area: held to the image budget too.
+    // A tile's buffer is its whole area: held to the image budget too;
+    // and all the chunks' area, padding and all, to four times the
+    // image's (a 256 × 256 tile on a small image still read).
     if (@as(u64, im.chunk_w) * im.chunk_h > opts.max_pixels) return error.TooLarge;
+    const counts = chunkCounts(im);
+    if (counts[0] * counts[1] * im.chunk_w * im.chunk_h > 4 * width * height + (1 << 16)) return error.TooLarge;
     // A tile's left edge must start on a byte of samples.
     if (tiled and (@as(u64, im.chunk_w) * (if (planar) 1 else spp) * bps) % 8 != 0) return error.Unsupported;
 
@@ -379,6 +383,7 @@ fn sampleChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels:
         const data = chunkBytes(f, im, k) orelse continue;
         // Chunks may share bytes: what they read in all is held to
         // twice the file's, the rest left transparent.
+        if (data.len == 0) continue;
         if (data.len > budget) break;
         budget -= data.len;
         const plane = k / (counts[0] * counts[1]);
@@ -775,8 +780,11 @@ fn jpegChunks(gpa: std.mem.Allocator, f: File, e: Entries, im: Image_, pixels: [
         const data = chunkBytes(f, im, k) orelse continue;
         // Chunks may share bytes: what they read in all is held to
         // twice the file's, the rest left transparent.
-        if (data.len > budget) break;
-        budget -= data.len;
+        // The tables are fed again with each chunk: charged each time.
+        const cost = data.len + tables.len;
+        if (data.len == 0) continue;
+        if (cost > budget) break;
+        budget -= cost;
         joined.clearRetainingCapacity();
         // The tables' SOI and markers, then the chunk past its SOI.
         if (tables.len >= 4 and std.mem.startsWith(u8, tables, jpeg.signature) and std.mem.endsWith(u8, tables, "\xff\xd9") and std.mem.startsWith(u8, data, jpeg.signature)) {
@@ -1097,4 +1105,32 @@ test "#963: chunks sharing their bytes read no more than twice the file's" {
     try testing.expect(rows_read < 10);
     try testing.expectEqual(pix(0x55, 0x55, 0x55, 255), img.pixels[0]);
     try testing.expectEqual(@as(u32, 0), img.pixels[@intCast(rows_read * 4000)]);
+}
+
+test "#963: chunks padded far past the image refused; JPEG tables charged with every chunk" {
+    var buf: [512]u8 = undefined;
+    // A 1 × 1 image in a 4096 × 4096 tile: within the pixel budget, but
+    // 16 Mi pixels decoded for one.
+    try testing.expectError(error.TooLarge, decode(testing.failing_allocator, testTiff(&buf, &.{
+        .{ .tag = 256, .values = &.{1} },              .{ .tag = 257, .values = &.{1} },
+        .{ .tag = 258, .values = &.{8} },              .{ .tag = 262, .values = &.{1} },
+        .{ .tag = 322, .typ = 4, .values = &.{4096} }, .{ .tag = 323, .typ = 4, .values = &.{4096} },
+        .{ .tag = 324, .typ = 4, .values = &.{8} },
+    }, "x"), .{}));
+    // A 256 × 256 tile on a 13 × 9 image: read.
+    var tile: [256 * 256]u8 = @splat(0x40);
+    tile[0] = 0x10;
+    var big: [256 * 256 + 512]u8 = undefined;
+    var at: [1]u32 = .{0};
+    const entries = [_]TestEntry{
+        .{ .tag = 256, .values = &.{13} },        .{ .tag = 257, .values = &.{9} },
+        .{ .tag = 258, .values = &.{8} },         .{ .tag = 262, .values = &.{1} },
+        .{ .tag = 322, .values = &.{256} },       .{ .tag = 323, .values = &.{256} },
+        .{ .tag = 324, .typ = 4, .values = &at },
+    };
+    at[0] = @intCast(testTiff(&big, &entries, "").len); // where the tile goes
+    const img = try decode(testing.allocator, testTiff(&big, &entries, &tile), .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(pix(0x10, 0x10, 0x10, 255), img.pixels[0]);
+    try testing.expectEqual(pix(0x40, 0x40, 0x40, 255), img.pixels[13 * 9 - 1]);
 }
