@@ -235,8 +235,8 @@ pub const Document = struct {
     /// Each image turned as it's shown. One image drawn many times the
     /// same way shares one copy (by its pixels and the turn `orient`
     /// makes, `orientOp`); copies together within `budget` bytes, past it
-    /// the image left out (drawing takes a quarter turn's pixels as laid
-    /// out already: unturned ones would show wrong).
+    /// the image kept as stored and marked not `oriented`: drawn through
+    /// its transform instead.
     fn orientAll(a: std.mem.Allocator, items: []content.Item, screen: anytype, budget: usize) Error!void {
         const Key = struct { ptr: usize, w: u32, h: u32, op: u8 };
         var seen: std.AutoHashMapUnmanaged(Key, Oriented) = .empty;
@@ -250,9 +250,7 @@ pub const Document = struct {
             const o = seen.get(key) orelse blk: {
                 const cost = img.pixels.len * 4;
                 if (cost > budget -| spent) {
-                    img.pixels = &.{};
-                    img.width = 0;
-                    img.height = 0;
+                    img.oriented = false;
                     continue;
                 }
                 const got = try orient(a, img.pixels, img.width, img.height, m);
@@ -505,8 +503,7 @@ pub const Page = struct {
             },
             .end_mask => try sink.draw(.end_mask),
             .end_group => try sink.draw(.pop_group),
-            // An image left out (`orientAll`'s budget) draws nothing.
-            .image => |img| if (img.pixels.len > 0) {
+            .image => |img| {
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
                 var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };
@@ -521,9 +518,10 @@ pub const Page = struct {
                 r.w = x1 - r.x;
                 r.h = y1 - r.y;
                 // Turned a quarter or mirrored, `orient` laid its pixels
-                // as shown: into its bounds. Else through its transform,
-                // row 0 (the image's top) at v = 1.
-                const through: ?Transform = if (quarter(t)) null else (Transform{ .d = -1, .f = 1 }).then(t);
+                // as shown: into its bounds. Else (or when its copy didn't
+                // fit the budget) through its transform, row 0 (the
+                // image's top) at v = 1.
+                const through: ?Transform = if (quarter(t) and img.oriented) null else (Transform{ .d = -1, .f = 1 }).then(t);
                 try sink.draw(.{ .image = .{ .bounds = r, .pixel_width = img.width, .pixel_height = img.height, .pixels = img.pixels, .transform = through } });
             },
         };

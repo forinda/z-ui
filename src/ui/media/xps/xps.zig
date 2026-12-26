@@ -2314,15 +2314,34 @@ test "xps (#979 review 7): through pdf.Document: two mirrors of one image kept a
     }
     {
         // A budget the decode fits and no copy does: the mirrored
-        // images left out, the sheared one (no copy) drawn.
+        // images kept as stored, drawn through their transforms.
         var d = try pdf.Document.openXps(gpa, file, .{ .limits = .{ .max_decoded = 4 * 4 } });
         defer d.deinit();
         var pg = try d.page(gpa, 0);
         defer pg.deinit();
-        var drawn: usize = 0;
-        for (pg.items) |it| if (it == .image and it.image.pixels.len > 0) {
-            drawn += 1;
+        var unturned: usize = 0;
+        for (pg.items) |it| if (it == .image) {
+            try testing.expectEqual(@as(u32, 0xffff0000), it.image.pixels[0]);
+            unturned += @intFromBool(!it.image.oriented);
         };
-        try testing.expectEqual(@as(usize, 1), drawn);
+        try testing.expectEqual(@as(usize, 2), unturned);
     }
+    // Drawn so, the left-to-right mirror still shows blue at the left.
+    var d = try pdf.Document.openXps(gpa, file, .{ .limits = .{ .max_decoded = 4 * 4 } });
+    defer d.deinit();
+    var pg = try d.page(gpa, 0);
+    defer pg.deinit();
+    var list: DrawList = .{};
+    defer list.deinit(gpa);
+    try pg.draw(.{ .x = 0, .y = 0, .w = 200, .h = 100 }, Sink2{ .list = &list });
+    const px = try gpa.alloc(u32, 200 * 100);
+    defer gpa.free(px);
+    @memset(px, 0xff000000);
+    var b: Bitmap = .{ .pixels = px, .width = 200, .height = 100, .stride = 200 };
+    var r = try Rasterizer.init(gpa, 1, 1);
+    defer r.deinit(gpa);
+    var cache = GlyphCache.init(gpa, 1 << 16);
+    defer cache.deinit();
+    try software.render(gpa, list.commands.items, &b, &r, &cache);
+    try near(at(px, 200, 10, 10), .{ 0, 0, 255 }, 24);
 }

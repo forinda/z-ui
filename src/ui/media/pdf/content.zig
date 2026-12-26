@@ -63,7 +63,9 @@ pub const Item = union(enum) {
     end_group,
     /// An image: `transform` maps the unit square to page space, the
     /// image's first row along y = 1.
-    image: struct { transform: Transform, width: u32, height: u32, pixels: []const u32 },
+    /// `oriented`: its pixels laid out as shown when it's turned a quarter
+    /// or mirrored (`Document.page`); false, drawn through its transform.
+    image: struct { transform: Transform, width: u32, height: u32, pixels: []const u32, oriented: bool = true },
 };
 
 /// A string of text shown on the page: where it starts (its baseline, in
