@@ -89,6 +89,28 @@ const Reader = struct {
     }
 };
 
+/// The layer count of 16 and 32 bits' layer info, kept in a tagged block
+/// (`Lr16`, `Lr32`, or `Layr`) after the empty layer info and the global
+/// layer mask; null when there's none or it doesn't read.
+fn taggedLayerCount(lm: *Reader, info: usize, psb: bool) ?i16 {
+    _ = lm.take(info) catch return null;
+    _ = lm.take(lm.len(false) catch return null) catch return null; // the global layer mask
+    while (lm.b.len - lm.at >= 12) {
+        const sig = lm.take(4) catch return null;
+        if (!std.mem.eql(u8, sig, "8BIM") and !std.mem.eql(u8, sig, "8B64")) return null;
+        const key = lm.take(4) catch return null;
+        const layers = std.mem.eql(u8, key, "Lr16") or std.mem.eql(u8, key, "Lr32") or std.mem.eql(u8, key, "Layr");
+        // PSB's keys with 8-byte lengths (Adobe's file formats spec).
+        var wide = false;
+        if (psb) for ([_]*const [4]u8{ "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph", "FMsk", "lnk2", "FEid", "FXid", "PxSD" }) |k| {
+            if (std.mem.eql(u8, key, k)) wide = true;
+        };
+        const data = lm.take(lm.len(wide) catch return null) catch return null;
+        if (layers) return if (data.len >= 2) std.mem.readInt(i16, data[0..2], .big) else null;
+    }
+    return null;
+}
+
 /// Decodes a PSD's merged image.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
     if (!isPsd(bytes) or bytes.len < 26) return error.Malformed;
@@ -144,7 +166,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
         var lm: Reader = .{ .b = try r.take(try r.len(psb)) };
         if (lm.b.len >= @as(usize, if (psb) 10 else 6)) {
             const info = try lm.len(psb);
-            if (info >= 2) alpha = (try lm.int(i16)) < 0 and channels > colours and depth >= 8;
+            const n: ?i16 = if (info >= 2) try lm.int(i16) else taggedLayerCount(&lm, info, psb);
+            if (n) |c| alpha = c < 0 and channels > colours and depth >= 8;
         }
     }
     // The image data.
@@ -162,7 +185,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
             const entry: usize = if (psb) 4 else 2;
             // Every channel's lengths (extra channels' too) come first.
             const table_len = std.math.mul(usize, @as(usize, channels) * height, entry) catch return error.Malformed;
-            const table = r.take(table_len) catch bytes[r.at..];
+            // A table cut short finds no row: nothing decoded, all transparent.
+            const table = r.take(table_len) catch "";
             lengths = table;
             var at = r.at;
             for (0..planes) |c| for (0..height) |y| {
@@ -556,4 +580,46 @@ test "psd (#968): an extra channel is transparency only with a negative layer co
     const res = "8BIM\x03\xe8\x00\x00\x00\x00\x00\x03abc\x00" ++
         "8BIM\x04\x21\x00\x00\x00\x00\x00\x05\x00\x00\x00\x01\x00\x00";
     try testing.expectError(error.NoComposite, decode(gpa, build(&buf, .gray, 8, 1, 1, res, null, "\x10"), .{}));
+}
+
+test "psd (#968 review): 16 and 32 bits' layer info in its Lr16 or Lr32 block says the merged image has transparency" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "Lr16", "Lr32", "Layr" }) |key| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("8BPS\x00\x01\x00\x00\x00\x00\x00\x00");
+        try w.writeInt(u16, 2, .big); // gray and one more
+        try w.writeInt(u32, 1, .big);
+        try w.writeInt(u32, 1, .big);
+        try w.writeInt(u16, 16, .big);
+        try w.writeInt(u16, @backingInt(Mode.gray), .big);
+        try w.writeInt(u32, 0, .big); // colour mode data
+        try w.writeInt(u32, 0, .big); // resources
+        try w.writeInt(u32, 22, .big); // layer and mask information
+        try w.writeInt(u32, 0, .big); // its layer info: empty
+        try w.writeInt(u32, 0, .big); // the global layer mask
+        try w.writeAll("8BIM");
+        try w.writeAll(key);
+        try w.writeInt(u32, 2, .big);
+        try w.writeInt(i16, -1, .big);
+        try w.writeInt(u16, 0, .big); // raw
+        try w.writeAll("\x80\x00\x00\x00"); // gray, then alpha 0
+        const img = try decode(gpa, w.buffered(), .{});
+        defer img.deinit(gpa);
+        try testing.expectEqual(@as(u32, 0), img.pixels[0]);
+    }
+}
+
+test "psd (#968 review): a PackBits count table cut short decodes no rows" {
+    const gpa = testing.allocator;
+    var buf: [256]u8 = undefined;
+    // One gray pixel and a spot channel: four bytes of table, two there.
+    var b = build(&buf, .gray, 8, 2, 1, "", null, "");
+    b[b.len - 1] = 1; // PackBits
+    var more: [256]u8 = undefined;
+    @memcpy(more[0..b.len], b);
+    @memcpy(more[b.len..][0..2], "\x00\x02");
+    const img = try decode(gpa, more[0 .. b.len + 2], .{});
+    defer img.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), img.pixels[0]);
 }
