@@ -479,7 +479,7 @@ const Parser = struct {
                 // Covering the output, and the tiles together within the
                 // cap, before any is read further or decoded.
                 if (@as(u64, columns) * t.width < w or @as(u64, rows) * t.height < h) return error.Malformed;
-                if (@as(u64, rows * columns) * t.width * t.height > p.opts.max_pixels *| 4) return error.TooLarge;
+                if (@as(u128, rows * columns) * t.width * t.height > @as(u128, p.opts.max_pixels) * 4) return error.TooLarge;
             } else if (t.width != tiles[0].width or t.height != tiles[0].height) return error.Malformed;
             coded_bytes += t.config.len + t.data.len;
             if (coded_bytes > p.bytes.len *| 4 +| (1 << 20)) return error.TooLarge;
@@ -1110,4 +1110,21 @@ test "heif (#975): a premultiplied alpha (prem) held to it; colr's ICC profile g
     const shown = try decode(gpa, @embedFile("testdata/heif/colr.heif"), .{});
     defer shown.deinit(gpa);
     try testing.expectEqual(@as(u32, 40), shown.width);
+}
+
+test "heif (#975 review): a grid's pixels worked out past u64: tiles of 2^32 − 1 a side under a cap of maxInt refused, not overflowed" {
+    const gpa = testing.allocator;
+    var buf: [8192]u8 = undefined;
+    const src = @embedFile("testdata/heif/huge.heif");
+    const f = buf[0..src.len];
+    @memcpy(f, src);
+    const side = "\x00\x00\x20\x00\x00\x00\x20\x00";
+    var at: usize = 0;
+    var n: usize = 0;
+    while (std.mem.indexOfPos(u8, f, at, side)) |i| : (at = i + side.len) {
+        @memcpy(f[i..][0..8], "\xff\xff\xff\xff\xff\xff\xff\xff");
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectError(error.TooLarge, decode(gpa, f, .{ .max_pixels = std.math.maxInt(u64) }));
 }

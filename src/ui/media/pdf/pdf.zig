@@ -233,22 +233,28 @@ pub const Document = struct {
     }
 
     /// Each image turned as it's shown. One image drawn many times the
-    /// same way shares one copy (by its pixels and the transform's signs:
-    /// its orientation); copies together within `budget` bytes, past it
-    /// left as stored.
+    /// same way shares one copy (by its pixels and the turn `orient`
+    /// makes, `orientOp`); copies together within `budget` bytes, past it
+    /// the image left out (drawing takes a quarter turn's pixels as laid
+    /// out already: unturned ones would show wrong).
     fn orientAll(a: std.mem.Allocator, items: []content.Item, screen: anytype, budget: usize) Error!void {
-        const Key = struct { ptr: usize, w: u32, h: u32, signs: u8 };
+        const Key = struct { ptr: usize, w: u32, h: u32, op: u8 };
         var seen: std.AutoHashMapUnmanaged(Key, Oriented) = .empty;
         var spent: usize = 0;
         for (items) |*it| if (it.* == .image) {
             const img = &it.image;
             const m = img.transform.then(screen);
-            var signs: u8 = 0;
-            for ([_]f32{ m.a, m.b, m.c, m.d }) |v| signs = signs * 3 + @as(u8, if (v > 0) 1 else if (v < 0) 2 else 0);
-            const key: Key = .{ .ptr = @intFromPtr(img.pixels.ptr), .w = img.width, .h = img.height, .signs = signs };
+            const op = orientOp(m);
+            if (op == 0) continue;
+            const key: Key = .{ .ptr = @intFromPtr(img.pixels.ptr), .w = img.width, .h = img.height, .op = op };
             const o = seen.get(key) orelse blk: {
                 const cost = img.pixels.len * 4;
-                if (cost > budget -| spent) continue;
+                if (cost > budget -| spent) {
+                    img.pixels = &.{};
+                    img.width = 0;
+                    img.height = 0;
+                    continue;
+                }
                 const got = try orient(a, img.pixels, img.width, img.height, m);
                 if (got.pixels.ptr != img.pixels.ptr) spent += cost;
                 try seen.put(a, key, got);
@@ -279,7 +285,7 @@ pub const Document = struct {
             // Images turned to how they're shown, as a PDF page's are: a
             // copy of the items, in the page's arena, holding them.
             const items = try a.dupe(content.Item, got.items);
-            try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded);
+            try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded -| got.decoded);
             p.items = items;
             p.spans = got.spans;
             return p;
@@ -400,6 +406,14 @@ fn isTurned(m: Transform) bool {
     return @abs(m.a) <= 1e-6 * @abs(m.b) and @abs(m.d) <= 1e-6 * @abs(m.c);
 }
 
+/// The copy `orient` makes of an image under `m`: 0 none (as stored, or a
+/// turn it draws through), 1-3 a mirror (x, y, both), 4-7 a quarter turn.
+fn orientOp(m: Transform) u8 {
+    if (isStraight(m)) return @as(u8, @intFromBool(m.a < 0)) | @as(u8, @intFromBool(m.d > 0)) << 1;
+    if (isTurned(m)) return 4 | @as(u8, @intFromBool(m.b > 0)) | @as(u8, @intFromBool(m.c > 0)) << 1;
+    return 0;
+}
+
 /// Whether `orient` lays out an image under `m` as shown.
 fn quarter(m: Transform) bool {
     return isStraight(m) or isTurned(m);
@@ -491,7 +505,8 @@ pub const Page = struct {
             },
             .end_mask => try sink.draw(.end_mask),
             .end_group => try sink.draw(.pop_group),
-            .image => |img| {
+            // An image left out (`orientAll`'s budget) draws nothing.
+            .image => |img| if (img.pixels.len > 0) {
                 const t = img.transform.then(v);
                 const corners = [4]path.Point{ t.apply(.{ .x = 0, .y = 0 }), t.apply(.{ .x = 1, .y = 0 }), t.apply(.{ .x = 1, .y = 1 }), t.apply(.{ .x = 0, .y = 1 }) };
                 var r: DrawList.Rect = .{ .x = corners[0].x, .y = corners[0].y, .w = 0, .h = 0 };

@@ -108,6 +108,8 @@ pub const PageRef = struct {
 pub const Content = struct {
     items: []const content.Item,
     spans: []const content.Span,
+    /// Bytes of fonts and pixels the page decoded, of `limits.max_decoded`.
+    decoded: u64 = 0,
 };
 
 pub const Package = struct {
@@ -244,7 +246,7 @@ pub const Package = struct {
         };
         defer w.deinitCaches();
         try w.element(0, .identity, 0);
-        return .{ .items = w.items.items, .spans = w.spans.items };
+        return .{ .items = w.items.items, .spans = w.spans.items, .decoded = w.decoded };
     }
 };
 
@@ -285,6 +287,8 @@ fn toUtf8(gpa: Allocator, raw: []u8, max: u64) Error![]u8 {
     const le = raw[0] == 0xff and raw[1] == 0xfe;
     const be = raw[0] == 0xfe and raw[1] == 0xff;
     if (!le and !be) return raw;
+    // Code units are two bytes: one left over is no text.
+    if (raw.len % 2 != 0) return error.Malformed;
     const units = (raw.len - 2) / 2;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -1054,12 +1058,17 @@ const Walker = struct {
         var carets: std.ArrayList(f32) = .empty;
         var x: f32 = 0;
         var it = Mapping.init(text, n.attr("Indices") orelse "");
-        // Nothing left: no outline made at all.
+        // Nothing left: no outline made at all. Carets only for text the
+        // page will keep (`span`'s limits), so text past them costs none.
         var cut = w.segments_left == 0;
+        const keep_text = text.len > 0 and text.len <= w.limits.max_text -| w.text_bytes and w.spans.items.len < w.limits.max_spans;
         while (it.next()) |g| {
             const glyph: u16 = g.index orelse font.glyphIndex(g.cp orelse break);
             const adv = if (g.advance) |a| a * em / 100 else @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale;
-            for (0..g.cps) |_| try carets.append(w.a, x);
+            // Neither outline nor text to keep: the rest of the run is
+            // nothing the page holds.
+            if ((cut or w.text_only) and !keep_text) break;
+            if (keep_text) for (0..g.cps) |_| try carets.append(w.a, x);
             const gx = (if (rtl) x - adv else x) + (g.u orelse 0) * em / 100;
             const gy = -(g.v orelse 0) * em / 100;
             if (!w.text_only and !cut) {
@@ -2250,4 +2259,70 @@ test "xps (#979 review 6): a gradient's stops charged to the page's scan, taken 
     // Read once a page: the budget holds one read of the list, and every
     // path named the brush.
     try testing.expectEqual(@as(usize, 20), shapes);
+}
+
+test "xps (#979 review 7): a UTF-16 part of an odd length refused; carets only for text the page keeps" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.Malformed, toUtf8(gpa, @constCast("\xff\xfea\x00b"), 1 << 20));
+    // Text past the page's text limit, outlines out: no carets made.
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    try markup.appendSlice(gpa, "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"10\" OriginY=\"30\" Fill=\"#FF000000\" UnicodeString=\"");
+    try markup.appendNTimes(gpa, 'H', 200_000);
+    try markup.appendSlice(gpa, "\"/>");
+    const file = try testPackage(gpa, markup.items);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_segments = 100, .max_text = 1000 } });
+    defer p.deinit();
+    var counting: @import("../../core/stats.zig").Counting = .{ .child = gpa };
+    var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    try testing.expectEqual(@as(usize, 0), c.spans.len);
+    try testing.expect(counting.peak < 256 << 10);
+}
+
+test "xps (#979 review 7): through pdf.Document: two mirrors of one image kept apart; an image that can't be turned in budget left out" {
+    const gpa = testing.allocator;
+    // Red, blue over green, white.
+    const pixels = [_]u32{ 0xffff0000, 0xff0000ff, 0xff00ff00, 0xffffffff };
+    const png_file = try @import("../../render/png.zig").encode(gpa, .{ .pixels = @constCast(&pixels), .width = 2, .height = 2, .stride = 2 });
+    defer gpa.free(png_file);
+    // Mirrored left to right, then top to bottom, through the same
+    // pixels: each its own copy; then sheared, drawn as stored.
+    const file = try testPackageWith(gpa,
+        \\<Path Data="M0,0 L100,0 L100,100 L0,100 Z"><Path.Fill><ImageBrush ImageSource="/x.png" Viewbox="0,0,2,2" Viewport="0,0,100,100" ViewboxUnits="Absolute" ViewportUnits="Absolute" Transform="-1,0,0,1,100,0"/></Path.Fill></Path>
+        \\<Path Data="M100,0 L200,0 L200,100 L100,100 Z"><Path.Fill><ImageBrush ImageSource="/x.png" Viewbox="0,0,2,2" Viewport="0,0,100,100" ViewboxUnits="Absolute" ViewportUnits="Absolute" Transform="1,0,0,-1,0,100"/></Path.Fill></Path>
+        \\<Path Data="M0,0 L100,0 L100,100 L0,100 Z"><Path.Fill><ImageBrush ImageSource="/x.png" Viewbox="0,0,2,2" Viewport="0,0,100,100" ViewboxUnits="Absolute" ViewportUnits="Absolute" Transform="-1,0.2,0,1,100,0"/></Path.Fill></Path>
+    , png_file);
+    defer gpa.free(file);
+    {
+        var d = try pdf.Document.openXps(gpa, file, .{});
+        defer d.deinit();
+        var pg = try d.page(gpa, 0);
+        defer pg.deinit();
+        var got: [3][]const u32 = undefined;
+        var k: usize = 0;
+        for (pg.items) |it| if (it == .image) {
+            got[k] = it.image.pixels;
+            k += 1;
+        };
+        try testing.expectEqual(@as(usize, 3), k);
+        try testing.expectEqual(@as(u32, 0xff0000ff), got[0][0]);
+        try testing.expectEqual(@as(u32, 0xff00ff00), got[1][0]);
+        try testing.expectEqual(@as(u32, 0xffff0000), got[2][0]);
+    }
+    {
+        // A budget the decode fits and no copy does: the mirrored
+        // images left out, the sheared one (no copy) drawn.
+        var d = try pdf.Document.openXps(gpa, file, .{ .limits = .{ .max_decoded = 4 * 4 } });
+        defer d.deinit();
+        var pg = try d.page(gpa, 0);
+        defer pg.deinit();
+        var drawn: usize = 0;
+        for (pg.items) |it| if (it == .image and it.image.pixels.len > 0) {
+            drawn += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), drawn);
+    }
 }
