@@ -205,14 +205,19 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .imports = &.{.{ .name = "zui", .module = zuiModule(b, b.graph.host, .ReleaseSafe) }},
     }) }));
+    withExamples(b, shots_run.producer.?.root_module, b.graph.host, .ReleaseSafe);
     shots_run.addPassthruArgs();
     b.step("docs-shots", "Draw the website's reference screenshots into the directory given after --").dependOn(&shots_run.step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+    const shots_mod = b.createModule(.{
         .root_source_file = b.path("tools/docs_shots.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zui", .module = zui }},
-    }), .filters = test_filters })).step);
+    });
+    withExamples(b, shots_mod, target, optimize);
+    const shots_tests = b.addRunArtifact(b.addTest(.{ .root_module = shots_mod, .filters = test_filters }));
+    shots_tests.setCwd(b.path("."));
+    test_step.dependOn(&shots_tests.step);
     // Icons: `zig build icons` regenerates the bundled Lucide set from
     // the vendored Iconify JSON; the size check builds an app naming one
     // icon of the whole set, one of a set of only that icon, and two.
@@ -352,13 +357,19 @@ fn benchModule(b: *std.Build, zui: *std.Build.Module, target: std.Build.Resolved
         .optimize = optimize,
         .imports = &.{.{ .name = "zui", .module = zui }},
     });
+    withExamples(b, m, target, optimize);
+    return m;
+}
+
+/// Each example `@import`able by its name from `m`, on `m`'s `zui`.
+fn withExamples(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const zui = m.import_table.get("zui").?;
     for (example_names) |name| m.addImport(name, b.createModule(.{
         .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zui", .module = zui }},
     }));
-    return m;
 }
 
 /// The third-party notices zui compiles in (licenses/README.md), each

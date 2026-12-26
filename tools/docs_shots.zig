@@ -4,8 +4,11 @@
 //! headless window (`zui.headless.Window`) with zui's bundled sans, in
 //! the dark theme at 1x, and written as a PNG compressed with std's
 //! zlib (https://www.w3.org/TR/png-3/: one IDAT, filter Sub on every
-//! row). `zig build docs-shots -- <dir>` writes them all; the website
-//! keeps them in `public/reference/`, named as its pages use them.
+//! row). `zig build docs-shots -- <dir>` writes them all, as the
+//! website's `public/` folder keeps them: `reference/` (#859), the
+//! examples' (`examples/`, #1007: each example's window driven to the
+//! state its page shows, through its accessibility tree) and the Tasks
+//! tutorial's (`tutorials/tasks/`).
 
 const std = @import("std");
 const zui = @import("zui");
@@ -34,8 +37,18 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.Usage; // docs-shots <dir>
-    var dir = try std.Io.Dir.cwd().createDirPathOpen(init.io, args[1], .{});
+    var top = try std.Io.Dir.cwd().createDirPathOpen(init.io, args[1], .{});
+    defer top.close(init.io);
+    var dir = try top.createDirPathOpen(init.io, "reference", .{});
     defer dir.close(init.io);
+    // The apps' files (Tasks') in a folder of their own, gone after.
+    const scratch = try std.fmt.allocPrint(init.arena.allocator(), "{s}/.docs-shots", .{args[1]});
+    defer std.Io.Dir.cwd().deleteTree(init.io, scratch) catch {};
+    for (app_shots, 0..) |shot, k| {
+        const files = try std.fmt.allocPrint(init.arena.allocator(), "{s}/{d}", .{ scratch, k });
+        var ctx: Ctx = .{ .gpa = gpa, .io = init.io, .files = files, .shot = &shot, .out = top };
+        try take(&ctx);
+    }
     for (shots) |shot| {
         var ui = zui.Ui.init(gpa);
         defer ui.deinit();
@@ -501,7 +514,363 @@ pub const widget_shots = [_]Shot{
     }.d },
 };
 
+// The examples and the Tasks tutorial (#1007): each app's window
+// driven to what its page shows.
+
+const hello = @import("hello");
+const todo = @import("todo");
+const form = @import("form");
+const signup = @import("signup");
+const tasks = @import("tasks");
+const showcase = @import("showcase");
+const widgets = @import("widgets");
+
+/// An app's picture: its path under the folder given (without `.png`),
+/// the window's size, and how it gets there (`Ctx.done` when it has).
+pub const AppShot = struct {
+    path: []const u8,
+    width: i32,
+    height: i32,
+    high_contrast: bool = false,
+    /// Off for a modal dialog's picture: its scrim dims what's beneath
+    /// on purpose.
+    audit: bool = true,
+    drive: *const fn (*Ctx) anyerror!void,
+};
+
+/// What a drive works with: the Ui, the window it draws in (a new one
+/// each step: a headless window's run ends once nothing is due), and
+/// what to do with the picture.
+pub const Ctx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    /// A folder for an app's files, made by the drive.
+    files: []const u8,
+    shot: *const AppShot,
+    /// Where `done` writes; null: it audits and checks the PNG (the tests).
+    out: ?std.Io.Dir = null,
+    ui: zui.Ui = undefined,
+    sans: zui.fonts.Sans = undefined,
+    win: ?zui.headless.Window = null,
+
+    /// 9 December 2026 at noon, UTC: the wall clock every app sees.
+    const noon: i96 = (@as(i96, 20796) * std.time.s_per_day + 12 * std.time.s_per_hour) * std.time.ns_per_s;
+
+    fn window(c: *Ctx) !*zui.headless.Window {
+        if (c.win) |*x| {
+            x.close();
+            c.win = null; // an open that fails leaves nothing to close twice
+        }
+        c.win = try .open(c.gpa, c.shot.width, c.shot.height, 1);
+        c.win.?.wall_ns = noon;
+        return &c.win.?;
+    }
+
+    /// Builds `app`'s frames until they settle.
+    fn run(c: *Ctx, app: anytype) !void {
+        if (c.win == null) _ = try c.window();
+        const App = @TypeOf(app.*);
+        try c.ui.run(c.io, &c.win.?, app, App.build);
+        c.win.?.advance(400);
+        try c.ui.run(c.io, &c.win.?, app, App.build);
+    }
+
+    fn node(c: *Ctx, q: zui.testing.Query) !zui.semantics.Node {
+        return zui.testing.Finder.of(&c.ui).one(q);
+    }
+
+    fn click(c: *Ctx, app: anytype, q: zui.testing.Query) !void {
+        const n = try c.node(q);
+        zui.testing.click(try c.window(), n);
+        try c.run(app);
+    }
+
+    fn fill(c: *Ctx, app: anytype, q: zui.testing.Query, words: []const u8) !void {
+        const n = try c.node(q);
+        const w_ = try c.window();
+        zui.testing.click(w_, n);
+        zui.testing.press(w_, .a, .{ .ctrl = true });
+        zui.testing.typeText(w_, words);
+        try c.run(app);
+    }
+
+    fn press(c: *Ctx, app: anytype, k: zui.Key, mods: zui.Mods) !void {
+        zui.testing.press(try c.window(), k, mods);
+        try c.run(app);
+    }
+
+    /// The picture is taken: written, or audited.
+    fn done(c: *Ctx) !void {
+        const b = c.win.?.bitmap();
+        const dir = c.out orelse {
+            if (c.shot.audit) {
+                var findings = try zui.testing.audit(c.gpa, .fromUi(&c.ui, b));
+                defer findings.deinit();
+                try findings.expectAccessible(.{});
+            }
+            return expectRoundTrip(c.gpa, b);
+        };
+        const png = try encode(c.gpa, b);
+        defer c.gpa.free(png);
+        var name: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&name, "{s}.png", .{c.shot.path});
+        try dir.createDirPath(c.io, std.fs.path.dirname(path).?);
+        try dir.writeFile(c.io, .{ .sub_path = path, .data = png });
+        std.debug.print("{s} {d} bytes\n", .{ path, png.len });
+    }
+};
+
+/// Runs `ctx.shot`'s drive on a Ui of its own.
+pub fn take(ctx: *Ctx) !void {
+    ctx.ui = zui.Ui.init(ctx.gpa);
+    defer ctx.ui.deinit();
+    defer if (ctx.win) |*x| x.close();
+    try ctx.sans.init(&ctx.ui);
+    ctx.ui.theme = .dark;
+    ctx.ui.high_contrast = ctx.shot.high_contrast;
+    ctx.ui.reduced_motion = true;
+    try ctx.shot.drive(ctx);
+}
+
+/// An example's first frame.
+fn first(comptime App: type) *const fn (*Ctx) anyerror!void {
+    return struct {
+        fn d(c: *Ctx) !void {
+            var app: App = if (@hasDecl(App, "init")) try App.init(c.gpa) else if (@hasField(App, "gpa")) .{ .gpa = c.gpa } else .{};
+            defer if (@hasDecl(App, "deinit")) app.deinit();
+            try c.run(&app);
+            try c.done();
+        }
+    }.d;
+}
+
+/// The showcase's first frame, its styles from its file.
+fn showcaseFirst(c: *Ctx) !void {
+    var styles = try zui.Styles.load(c.gpa, showcase.styles_file, null);
+    defer styles.deinit();
+    c.ui.styles = &styles;
+    defer c.ui.styles = null;
+    var app: showcase.App = .{};
+    try c.run(&app);
+    try c.done();
+}
+
+/// Todo with two items, one checked.
+fn todoTwo(c: *Ctx) !void {
+    var app: todo.App = .{ .gpa = c.gpa };
+    defer app.deinit();
+    try c.run(&app);
+    for ([_][]const u8{ "Buy milk", "Write the docs" }) |item| {
+        try c.fill(&app, .{ .role = .text_input, .label = "What needs doing?" }, item);
+        try c.press(&app, .enter, .{});
+    }
+    try c.click(&app, .{ .role = .checkbox, .label = "Buy milk" });
+    try c.done();
+}
+
+/// The form after Send with nothing typed: the summary and each field's
+/// error.
+fn formSent(c: *Ctx) !void {
+    var app = try form.App.init(c.gpa);
+    defer app.deinit();
+    try c.run(&app);
+    try c.click(&app, .{ .role = .button, .label = "Send" });
+    try c.done();
+}
+
+/// Signup on its Billing step after Create account, the card missing.
+fn signupBilling(c: *Ctx) !void {
+    var app = try signup.App.init(c.gpa);
+    defer app.deinit();
+    try c.run(&app);
+    try c.fill(&app, .{ .role = .text_input, .label = "Email" }, "ada@example.org");
+    try c.fill(&app, .{ .role = .password_input, .label = "Password" }, "correct horse");
+    try c.click(&app, .{ .role = .button, .label = "Next" });
+    try c.click(&app, .{ .role = .radio, .label = "Paid" });
+    try c.click(&app, .{ .role = .button, .label = "Next" });
+    try c.click(&app, .{ .role = .button, .label = "Create account" });
+    try c.done();
+}
+
+/// Tasks on files of its own: Ada's profile unless `splash`, and
+/// `issues` (null: none).
+const TasksRun = struct {
+    app: tasks.App,
+    styles: zui.Styles,
+
+    fn init(t: *TasksRun, c: *Ctx, splash: bool, issues: ?[]const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        var b1: [512]u8 = undefined;
+        var b2: [512]u8 = undefined;
+        const config = try std.fmt.bufPrint(&b1, "{s}/config", .{c.files});
+        const data = try std.fmt.bufPrint(&b2, "{s}/data", .{c.files});
+        try cwd.createDirPath(c.io, config);
+        try cwd.createDirPath(c.io, data);
+        if (!splash) {
+            var d = try cwd.openDir(c.io, config, .{});
+            defer d.close(c.io);
+            try d.writeFile(c.io, .{ .sub_path = "preferences.json", .data = "{\"version\":1,\"value\":{\"name\":\"Ada Lovelace\",\"email\":\"ada@example.org\",\"key\":\"ZUI\"}}" });
+        }
+        if (issues) |bytes| {
+            var d = try cwd.openDir(c.io, data, .{});
+            defer d.close(c.io);
+            try d.writeFile(c.io, .{ .sub_path = "issues.json", .data = bytes });
+        }
+        t.styles = try zui.Styles.load(c.gpa, tasks.styles_file, null);
+        errdefer t.styles.deinit();
+        c.ui.styles = &t.styles;
+        t.app = try .init(c.gpa, c.io, config, data);
+        try t.app.attach(&c.ui);
+    }
+
+    fn deinit(t: *TasksRun, c: *Ctx) void {
+        t.app.deinit();
+        c.ui.styles = null;
+        t.styles.deinit();
+        std.Io.Dir.cwd().deleteTree(c.io, c.files) catch {};
+    }
+};
+
+/// Three issues, made in the days before 9 December 2026.
+const three_issues =
+    \\{"version":2,"value":{"next_number":4,"issues":[
+    \\{"number":1,"title":"Write the tutorial","description":"Each step a page, with its picture.","priority":"high","due":"2026-12-12","created":1796400000,"updated":1796500000},
+    \\{"number":2,"title":"Fix the build","status":"done","priority":"low","created":1796410000,"updated":1796700000},
+    \\{"number":3,"title":"Polish the issue cards","description":"Pills, priorities and due dates.","status":"in_progress","priority":"high","due":"2026-12-18","created":1796600000,"updated":1796800000}]}}
+;
+
+/// Tasks' list with ZUI-3 open in the drawer.
+fn tasksList(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, three_issues);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.click(&t.app, .{ .role = .label, .label = "ZUI-3" });
+    try c.done();
+}
+
+/// The tutorial's steps, each a state of the finished app.
+fn tutorialEmpty(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, null);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.done();
+}
+
+fn tutorialIssues(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, null);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.press(&t.app, .n, .{ .ctrl = true });
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Title" }, "Write the tutorial");
+    try c.press(&t.app, .s, .{ .ctrl = true });
+    try c.press(&t.app, .n, .{ .ctrl = true });
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Title" }, "Fix the build");
+    try c.click(&t.app, .{ .role = .combobox, .label = "Status" });
+    try c.click(&t.app, .{ .role = .menuitem, .label = "Done" });
+    try c.press(&t.app, .s, .{ .ctrl = true });
+    try c.click(&t.app, .{ .role = .label, .label = "ZUI-1" });
+    try c.done();
+}
+
+fn tutorialValidation(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, null);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.press(&t.app, .n, .{ .ctrl = true });
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Title" }, "ab");
+    try c.press(&t.app, .s, .{ .ctrl = true });
+    try c.done();
+}
+
+fn tutorialDates(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, null);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.press(&t.app, .n, .{ .ctrl = true });
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Title" }, "Write the tutorial");
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Due" }, "yesterday");
+    try c.press(&t.app, .enter, .{});
+    try c.press(&t.app, .s, .{ .ctrl = true });
+    try c.done();
+}
+
+fn tutorialSaving(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, "{ not json");
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.done();
+}
+
+fn tutorialProfile(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, true, null);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Name" }, "Ada Lovelace");
+    try c.fill(&t.app, .{ .role = .text_input, .label = "Key" }, "zui");
+    try c.click(&t.app, .{ .role = .button, .label = "Get Started" });
+    try c.done();
+}
+
+fn tutorialFinding(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, three_issues);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.click(&t.app, .{ .role = .tab, .label = "Open" });
+    try c.done();
+}
+
+fn tutorialPreferences(c: *Ctx) !void {
+    var t: TasksRun = undefined;
+    try t.init(c, false, three_issues);
+    defer t.deinit(c);
+    try c.run(&t.app);
+    try c.press(&t.app, .comma, .{ .ctrl = true });
+    try c.click(&t.app, .{ .role = .combobox, .label = "Style" });
+    try c.click(&t.app, .{ .role = .menuitem, .label = "Light" });
+    try c.done();
+}
+
+pub const app_shots = [_]AppShot{
+    .{ .path = "examples/hello", .width = 320, .height = 200, .drive = first(hello.App) },
+    .{ .path = "examples/todo", .width = 480, .height = 320, .drive = todoTwo },
+    .{ .path = "examples/form", .width = 560, .height = 550, .drive = formSent },
+    .{ .path = "examples/signup", .width = 560, .height = 420, .drive = signupBilling },
+    .{ .path = "examples/tasks", .width = 1280, .height = 800, .drive = tasksList },
+    .{ .path = "examples/showcase", .width = 640, .height = 480, .drive = showcaseFirst },
+    .{ .path = "examples/showcase_hc", .width = 640, .height = 480, .high_contrast = true, .drive = showcaseFirst },
+    .{ .path = "examples/widgets", .width = 720, .height = 480, .drive = first(widgets.App) },
+    .{ .path = "tutorials/tasks/01-window", .width = 1280, .height = 800, .drive = tutorialEmpty },
+    .{ .path = "tutorials/tasks/02-issues", .width = 1280, .height = 800, .drive = tutorialIssues },
+    .{ .path = "tutorials/tasks/03-validation", .width = 1280, .height = 800, .drive = tutorialValidation },
+    .{ .path = "tutorials/tasks/04-dates", .width = 1280, .height = 800, .drive = tutorialDates },
+    .{ .path = "tutorials/tasks/05-saving", .width = 1280, .height = 800, .drive = tutorialSaving },
+    .{ .path = "tutorials/tasks/06-profile", .width = 1280, .height = 800, .drive = tutorialProfile },
+    .{ .path = "tutorials/tasks/07-finding", .width = 1280, .height = 800, .drive = tutorialFinding },
+    .{ .path = "tutorials/tasks/08-preferences", .width = 1280, .height = 800, .audit = false, .drive = tutorialPreferences },
+};
+
 const testing = std.testing;
+
+test "docs-shots (#1007): every app's picture is driven to its state and passes the accessibility audit (a dialog's aside)" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (&app_shots, 0..) |*shot, k| {
+        var buf: [256]u8 = undefined;
+        var ctx: Ctx = .{ .gpa = testing.allocator, .io = testing.io, .files = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/{d}", .{ tmp.sub_path, k }), .shot = shot };
+        take(&ctx) catch |err| {
+            std.debug.print("in {s}\n", .{shot.path});
+            return err;
+        };
+    }
+}
 
 test "docs-shots: every shot draws, passes the accessibility audit, and its PNG decodes to what was drawn" {
     const gpa = testing.allocator;
@@ -520,11 +889,17 @@ test "docs-shots: every shot draws, passes the accessibility audit, and its PNG 
             std.debug.print("in {s}\n", .{shot.name});
             return err;
         };
-        const png = try encode(gpa, b);
-        defer gpa.free(png);
-        var img = try zui.media.png.decode(gpa, png, .{});
-        defer img.deinit(gpa);
-        try testing.expectEqual(@as(usize, @intCast(b.width)), img.width);
-        for (0..img.height) |y| try testing.expectEqualSlices(u32, b.pixels[y * b.stride ..][0..img.width], img.pixels[y * img.width ..][0..img.width]);
+        try expectRoundTrip(gpa, b);
     }
+}
+
+/// `b` encoded as the PNGs are decodes to what was drawn (test-only).
+fn expectRoundTrip(gpa: std.mem.Allocator, b: zui.Bitmap) !void {
+    const png = try encode(gpa, b);
+    defer gpa.free(png);
+    var img = try zui.media.png.decode(gpa, png, .{});
+    defer img.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, @intCast(b.width)), img.width);
+    try std.testing.expectEqual(@as(usize, @intCast(b.height)), img.height);
+    for (0..img.height) |y| try std.testing.expectEqualSlices(u32, b.pixels[y * b.stride ..][0..img.width], img.pixels[y * img.width ..][0..img.width]);
 }

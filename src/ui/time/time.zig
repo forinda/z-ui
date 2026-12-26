@@ -100,6 +100,10 @@ pub const local = @import("local.zig");
 /// The system's time zone, found from `TZ` and `TZDIR`; UTC when it
 /// can't be read. Caller frees with `Local.deinit`.
 pub const loadLocal = local.loadLocal;
+/// #1005: the tz database's zones with their places (`zone1970.tab`).
+pub const zones = @import("zones.zig");
+/// #1005: sunrise, sunset, solar noon and twilights at a place.
+pub const sun = @import("sun.zig");
 
 const fmt = @import("format.zig");
 /// A value as people read it ("9 Dec 2026"), by a style or a set of
@@ -156,6 +160,8 @@ test {
     _ = tzif;
     _ = posix_tz;
     _ = local;
+    _ = zones;
+    _ = sun;
     _ = fmt;
     _ = relative;
     _ = range;
