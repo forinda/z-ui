@@ -206,6 +206,7 @@ const InputMethod = @import("../dbus/InputMethod.zig");
 const xdnd = @import("xdnd.zig");
 const Bitmap = @import("../../render/Bitmap.zig");
 const Mods = @import("../key.zig").Mods;
+const keepText = @import("../wayland/foreign.zig").keep;
 const log = std.log.scoped(.x11);
 
 const Window = @This();
@@ -446,6 +447,23 @@ monitor_scales_next: [randr.max_crtcs]u32 = undefined,
 rr_output: u32 = 0,
 rr_mode_px: [2]u32 = .{ 0, 0 },
 mm_logged: bool = false,
+/// #958: each monitor's output (0: none known) and its name, beside
+/// `monitors` (those of the sweep under way: `_next`); the primary
+/// output (GetOutputPrimary, 0 none; null not known: refused or not
+/// answered yet).
+monitor_outputs: [randr.max_crtcs]u32 = undefined,
+monitor_outputs_next: [randr.max_crtcs]u32 = undefined,
+monitor_names: [randr.max_crtcs][WindowFrame.Output.max_name]u8 = undefined,
+monitor_names_next: [randr.max_crtcs][WindowFrame.Output.max_name]u8 = undefined,
+monitor_name_lens: [randr.max_crtcs]u8 = undefined,
+monitor_name_lens_next: [randr.max_crtcs]u8 = undefined,
+rr_primary: ?u32 = null,
+/// #958: whether a frame listed the outputs (`watchOutputs`); their
+/// changes (`outputChanges`) counted from then on, against a hash of
+/// what was last listed.
+outputs_watching: bool = false,
+output_changes: u32 = 0,
+outputs_seen: u64 = 0,
 /// #939: the window's place on the root as last asked (TranslateCoordinates
 /// on each ConfigureNotify once the server mapped it, never waited for):
 /// which monitor's scale it takes.
@@ -625,7 +643,7 @@ pub const max_states = 64;
 /// #939: each lit CRTC's output's size after it (`output`); the window's
 /// place for its scale (`place`), and before it maps where the pointer
 /// is (`pointer`).
-const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, output, origin, grab_pointer, grab_keyboard, place, pointer };
+const Ask = enum { flags, controls, map, devices, formats, resources, net_state, allowed, screen, crtc, output, primary, origin, grab_pointer, grab_keyboard, place, pointer };
 /// A button press held (pixels in the window and on the root).
 const Press = struct { x: f32, y: f32, root_x: f32, root_y: f32, button: u32, time: u32, device: ?u16 };
 /// #930: the most fingers followed at once (more are dropped, as
@@ -1254,6 +1272,7 @@ fn ask(w: *Window, a: Ask) Error!void {
         .screen => randr.getScreenResourcesCurrent(buf[0..8], w.randr_ext.?.major, w.root),
         .crtc => randr.getCrtcInfo(buf[0..12], w.randr_ext.?.major, w.rr.crtcs[w.rr_at], w.rr.config_timestamp),
         .output => randr.getOutputInfo(buf[0..12], w.randr_ext.?.major, w.rr_output, w.rr.config_timestamp),
+        .primary => randr.getOutputPrimary(buf[0..8], w.randr_ext.?.major, w.root),
         .origin, .place => translateOrigin(buf[0..16], w.window, w.root),
         .pointer => queryPointer(buf[0..8], w.root),
         .grab_pointer => if (w.grab_device) |dev| xinput.grabDevice(buf[0..28], w.xi.?.major, w.window, w.firstWindow().input_time, dev) else grabPointer(buf[0..24], w.window, w.firstWindow().input_time),
@@ -1385,6 +1404,7 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
                 }
             }
             if (w.retired) w.scale120 = s120;
+            w.noteOutputs(); // #958: their logical sizes at the new scale
         },
         .net_state => {
             const st = ewmh.stateOf(atomsIn(b), w.atoms);
@@ -1412,6 +1432,8 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             w.capabilities = ewmh.capabilitiesOf(w.wm, w.supported[0..w.supported_len], if (w.allowed_len) |n| w.allowed[0..n] else null, w.atoms);
         },
         .screen => if (randr.parseResources(b)) |r| {
+            // #958: which is primary, beside the sweep.
+            try w.ask(.primary);
             w.rr = r;
             w.rr_at = 0;
             w.rr_best = 0;
@@ -1419,6 +1441,7 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
             if (r.crtcs_len == 0) {
                 w.monitors_len = 0;
                 w.pace();
+                w.noteOutputs();
             } else try w.ask(.crtc);
         } else |_| {
             log.info("the X server's RandR resources didn't read", .{});
@@ -1461,9 +1484,20 @@ fn take(w: *Window, a: Ask, bytes: ?[]const u8) Error!void {
                 break;
             }
         },
+        .primary => {
+            const v = randr.primaryOf(b) orelse 0;
+            if (w.rr_primary != v) {
+                w.rr_primary = v;
+                w.noteOutputs();
+            }
+        },
         .crtc, .output, .origin, .grab_pointer, .grab_keyboard => unreachable,
     } else {
         log.info("the X server refused zui's question {t} (error {d})", .{ a, w.conn.last_error });
+        if (a == .primary and w.rr_primary != null) {
+            w.rr_primary = null;
+            w.noteOutputs();
+        }
         if (a == .screen) {
             w.rr_best = 0;
             w.pace();
@@ -1484,6 +1518,8 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
     if (bytes) |b| if (randr.crtcRect(b)) |r| if (w.monitors_next_len < w.monitors_next.len) {
         w.monitors_next[w.monitors_next_len] = r;
         w.monitor_scales_next[w.monitors_next_len] = 120;
+        w.monitor_outputs_next[w.monitors_next_len] = randr.crtcOutput(b) orelse 0;
+        w.monitor_name_lens_next[w.monitors_next_len] = 0;
         w.monitors_next_len += 1;
         if (randr.crtcOutput(b)) |out| if (w.rr.sizeOf(randr.crtcMode(b) orelse 0)) |px| {
             w.rr_output = out;
@@ -1499,6 +1535,8 @@ fn takeCrtc(w: *Window, bytes: ?[]const u8) Error!void {
 fn takeOutput(w: *Window, bytes: ?[]const u8) Error!void {
     if (w.monitors_next_len == 0) return w.nextCrtc();
     const i = w.monitors_next_len - 1;
+    // #958: its name, cut at a character, none when not UTF-8.
+    if (bytes) |b| w.monitor_name_lens_next[i] = @intCast(keepText(&w.monitor_names_next[i], randr.outputName(b)));
     const mm = if (bytes) |b| randr.outputMm(b) else null;
     if (mm) |size| if (randr.monitorScale(w.rr_mode_px, size)) |s120| {
         w.monitor_scales_next[i] = s120;
@@ -1518,14 +1556,95 @@ fn nextCrtc(w: *Window) Error!void {
     if (w.rr_at < w.rr.crtcs_len) return w.ask(.crtc);
     w.monitors = w.monitors_next;
     w.monitor_scales = w.monitor_scales_next;
+    w.monitor_outputs = w.monitor_outputs_next;
+    w.monitor_names = w.monitor_names_next;
+    w.monitor_name_lens = w.monitor_name_lens_next;
     w.monitors_len = w.monitors_next_len;
     w.pace();
+    w.noteOutputs();
     var it = w.each();
     while (it.next()) |x| {
         if (x.place != null) try x.pickScale() else try x.askPlace();
         if (x.pointerMatters()) try x.ask(.pointer);
     }
     try w.askAgain(.screen);
+}
+
+/// #958: monitor `i`'s scale: `Xft.dpi`'s when set, else its own.
+fn outputScale(w: *const Window, i: usize) u32 {
+    return if (w.res.dpi != null) resources.scaleOf(w.res.dpi) else w.monitor_scales[i];
+}
+
+/// #958: what `outputList` lists, hashed.
+fn outputsHash(w: *const Window) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.asBytes(&w.rr_primary));
+    for (0..w.monitors_len) |i| {
+        h.update(std.mem.asBytes(&w.monitors[i]));
+        h.update(std.mem.asBytes(&w.outputScale(i)));
+        h.update(std.mem.asBytes(&w.monitor_outputs[i]));
+        h.update(w.monitor_names[i][0..w.monitor_name_lens[i]]);
+    }
+    h.update(std.mem.asBytes(&w.monitors_len));
+    return h.final();
+}
+
+/// #958: a change counted (`outputChanges`) when what's listed changed,
+/// once a frame listed them.
+fn noteOutputs(w: *Window) void {
+    if (!w.outputs_watching) return;
+    const h = w.outputsHash();
+    if (h == w.outputs_seen) return;
+    w.outputs_seen = h;
+    w.output_changes +%= 1;
+}
+
+/// #958: whether the monitors can be listed (`outputList`): RandR 1.3
+/// there.
+pub fn canListOutputs(w: *const Window) bool {
+    return w.firstWindow().randr_ext != null;
+}
+
+/// #958: the monitors' changes counted from now (`outputChanges`): they
+/// are swept anyway, for frame pacing and scales (#791, #939).
+pub fn watchOutputs(w: *Window) Error!void {
+    const top = w.firstWindow();
+    if (top.outputs_watching) return;
+    top.outputs_watching = true;
+    top.outputs_seen = top.outputsHash();
+    top.output_changes +%= 1;
+}
+
+/// #958: RandR's lit CRTCs as outputs, in `arena`: each its first
+/// output's name, its size in logical pixels at its scale (`Xft.dpi`'s
+/// when set, else the monitor's), and whether it's the primary (null
+/// when GetOutputPrimary didn't say); no description.
+pub fn outputList(w: *const Window, arena: std.mem.Allocator) error{OutOfMemory}![]const WindowFrame.Output {
+    const top = w.firstWindow();
+    const out = try arena.alloc(WindowFrame.Output, top.monitors_len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |o| arena.free(o.name);
+        arena.free(out);
+    }
+    for (out, 0..) |*o, i| {
+        const s120: i64 = top.outputScale(i);
+        const m = top.monitors[i];
+        o.* = .{
+            .name = try arena.dupe(u8, top.monitor_names[i][0..top.monitor_name_lens[i]]),
+            .width = @intCast(@divFloor(@as(i64, m[2]) * 120 + @divFloor(s120, 2), s120)),
+            .height = @intCast(@divFloor(@as(i64, m[3]) * 120 + @divFloor(s120, 2), s120)),
+            .scale = @as(f32, @floatFromInt(s120)) / 120,
+            .primary = if (top.rr_primary) |pr| pr != 0 and top.monitor_outputs[i] == pr else null,
+        };
+        made += 1;
+    }
+    return out;
+}
+
+/// #958: changes to `outputList` once watched.
+pub fn outputChanges(w: *const Window) u32 {
+    return w.firstWindow().output_changes;
 }
 
 /// #939: the scale of the monitor holding more than half of the window
@@ -13504,4 +13623,210 @@ test "x11: #949 review: a menu's pointer grab held only once asked again: the fi
         cancelled = true;
     };
     try testing.expect(cancelled);
+}
+
+/// #958: `w`'s outputs as listed now.
+fn listedOutputs(w: *const Window) ![]const WindowFrame.Output {
+    return w.outputList(testing.allocator);
+}
+
+fn freeOutputs(list: []const WindowFrame.Output) void {
+    for (list) |o| testing.allocator.free(o.name);
+    testing.allocator.free(list);
+}
+
+const named_monitors: test_server.Options = blk: {
+    var o = two_monitors;
+    o.output_names = &.{ "DP-1", "HDMI-A-1" };
+    o.primary_output = 0x142;
+    break :blk o;
+};
+
+test "#958: RandR's monitors listed: names, logical sizes at each one's scale, the primary; changes counted only once watched" {
+    const f = try Fake.start(named_monitors);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    try testing.expect(w.canListOutputs());
+    try testing.expectEqual(0, w.outputChanges());
+    try w.watchOutputs();
+    const watched = w.outputChanges();
+    try testing.expect(watched != 0);
+    try w.watchOutputs(); // again: nothing
+    try testing.expectEqual(watched, w.outputChanges());
+    const list = try listedOutputs(&w);
+    defer freeOutputs(list);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("DP-1", list[0].name);
+    try testing.expectEqualStrings("", list[0].description);
+    try testing.expectEqual([3]f32{ 1920, 1080, 1 }, [3]f32{ @floatFromInt(list[0].width), @floatFromInt(list[0].height), list[0].scale });
+    try testing.expectEqual(@as(?bool, false), list[0].primary);
+    // The 4K one at 2x: 1920 × 1080 logical, and primary.
+    try testing.expectEqualStrings("HDMI-A-1", list[1].name);
+    try testing.expectEqual([3]f32{ 1920, 1080, 2 }, [3]f32{ @floatFromInt(list[1].width), @floatFromInt(list[1].height), list[1].scale });
+    try testing.expectEqual(@as(?bool, true), list[1].primary);
+}
+
+test "#958: a monitor unplugged and the primary moved are changes after RandR's notify; a notify changing nothing isn't" {
+    const f = try Fake.start(named_monitors);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    try w.watchOutputs();
+    const watched = w.outputChanges();
+    // Nothing changed: no change counted.
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expectEqual(watched, w.outputChanges());
+    // The primary moved to DP-1.
+    f.acquire();
+    f.opts.primary_output = 0x141;
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    const moved = w.outputChanges();
+    try testing.expect(moved != watched);
+    {
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqual(@as(?bool, true), list[0].primary);
+        try testing.expectEqual(@as(?bool, false), list[1].primary);
+    }
+    // DP-1 renamed (another connector at that CRTC): a change.
+    f.acquire();
+    f.opts.output_names = &.{ "DP-2", "HDMI-A-1" };
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(w.outputChanges() != moved);
+    // GetOutputPrimary refused now: not known, a change.
+    const renamed = w.outputChanges();
+    f.acquire();
+    f.opts.primary_fails = true;
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(w.outputChanges() != renamed);
+    {
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqualStrings("DP-2", list[0].name);
+        try testing.expectEqual(@as(?bool, null), list[0].primary);
+    }
+    // HDMI-A-1 unplugged.
+    f.acquire();
+    f.opts.crtcs = &.{0x41};
+    f.opts.crtc_modes = &.{0x50};
+    f.opts.crtc_rects = &.{.{ 0, 0, 1920, 1080 }};
+    f.opts.output_mm = &.{.{ 508, 286 }};
+    f.opts.output_names = &.{"DP-1"};
+    f.release();
+    try sendWait(f, &w, &rrNotify());
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(w.outputChanges() != moved);
+    const list = try listedOutputs(&w);
+    defer freeOutputs(list);
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqualStrings("DP-1", list[0].name);
+}
+
+test "#958: Xft.dpi's scale on every monitor; its going a change" {
+    var o = named_monitors;
+    o.resources = "Xft.dpi: 144\n";
+    const f = try Fake.start(o);
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    try w.watchOutputs();
+    const watched = w.outputChanges();
+    {
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqual([2]f32{ 1.5, 1.5 }, [2]f32{ list[0].scale, list[1].scale });
+        try testing.expectEqual([2]i32{ 1280, 720 }, [2]i32{ list[0].width, list[0].height });
+        try testing.expectEqual([2]i32{ 2560, 1440 }, [2]i32{ list[1].width, list[1].height });
+    }
+    f.setProperty(w.root, p.resource_manager, 0, 0, "", false);
+    try sendWait(f, &w, &test_server.propertyNotify(w.root, p.resource_manager, true));
+    try settle(&w);
+    try f.waitSeq(w.conn.sent);
+    try settle(&w);
+    try testing.expect(w.outputChanges() != watched);
+    const list = try listedOutputs(&w);
+    defer freeOutputs(list);
+    try testing.expectEqual([2]f32{ 1, 2 }, [2]f32{ list[0].scale, list[1].scale });
+}
+
+test "#958: hostile and missing answers: GetOutputPrimary refused, primary unknown; GetOutputInfo refused, no names; a name not UTF-8 or too long; no RandR, none listed" {
+    {
+        var o = named_monitors;
+        o.primary_fails = true;
+        o.output_fails = true;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqual(2, list.len);
+        try testing.expectEqual(@as(?bool, null), list[0].primary);
+        try testing.expectEqualStrings("", list[1].name);
+        try testing.expectEqual(@as(f32, 1), list[1].scale); // no size known: 1x
+    }
+    {
+        var o = named_monitors;
+        // 80 bytes of Ä: cut at a character, 64 bytes.
+        const long = comptime blk: {
+            var b: [80]u8 = undefined;
+            for (0..40) |i| b[2 * i ..][0..2].* = "\xc3\x84".*;
+            break :blk b;
+        };
+        o.output_names = &.{ "bad\xff", &long };
+        o.primary_output = 0; // none made primary
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqualStrings("", list[0].name);
+        try testing.expectEqualStrings(long[0..64], list[1].name);
+        try testing.expectEqual(@as(?bool, false), list[0].primary);
+        try testing.expectEqual(@as(?bool, false), list[1].primary);
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1 });
+        try testing.expectError(error.OutOfMemory, w.outputList(failing.allocator()));
+    }
+    {
+        // None made primary, a CRTC whose output isn't known (0): not it.
+        var o = named_monitors;
+        o.primary_output = 0;
+        o.output_mm = &.{.{ 508, 286 }};
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        const list = try listedOutputs(&w);
+        defer freeOutputs(list);
+        try testing.expectEqual(2, list.len);
+        try testing.expectEqual(@as(?bool, false), list[1].primary);
+    }
+    {
+        var o = named_monitors;
+        o.randr = false;
+        const f = try Fake.start(o);
+        defer f.stop();
+        var w = try mappedOn(f);
+        defer w.close();
+        try testing.expect(!w.canListOutputs());
+    }
 }

@@ -46,6 +46,7 @@ pub const op = struct {
     pub const get_output_info = 9;
     pub const get_crtc_info = 20;
     pub const get_screen_resources_current = 25;
+    pub const get_output_primary = 31;
 };
 
 /// The events RandR numbers from its first event.
@@ -333,13 +334,78 @@ pub fn testCrtcWith(buf: *[40]u8, seq: u16, mode: u32, rect: [4]i32, output: u32
 /// #939: a GetOutputInfo reply (test-only): connected, `mm` in size,
 /// no CRTCs, modes or name listed.
 pub fn testOutput(buf: *[40]u8, seq: u16, mm: [2]u32) []const u8 {
-    @memset(buf, 0);
+    return testOutputNamed(buf, seq, mm, "");
+}
+
+/// #958: `testOutput` naming the output: one CRTC and one mode listed
+/// before the name, so its offset is read, not assumed.
+pub fn testOutputNamed(buf: []u8, seq: u16, mm: [2]u32, name: []const u8) []const u8 {
+    const extra = if (name.len == 0) 0 else 8 + name.len;
+    const len = 36 + extra + (4 - (36 + extra) % 4) % 4;
+    @memset(buf[0..@max(len, 40)], 0);
     buf[0] = 1;
     std.mem.writeInt(u16, buf[2..4], seq, .little);
-    std.mem.writeInt(u32, buf[4..8], 2, .little);
+    std.mem.writeInt(u32, buf[4..8], @intCast((@max(len, 40) - 32) / 4), .little);
     std.mem.writeInt(u32, buf[16..20], mm[0], .little);
     std.mem.writeInt(u32, buf[20..24], mm[1], .little);
-    return buf[0..40];
+    if (name.len > 0) {
+        std.mem.writeInt(u16, buf[26..28], 1, .little); // a CRTC
+        std.mem.writeInt(u16, buf[28..30], 1, .little); // a mode
+        std.mem.writeInt(u16, buf[34..36], @intCast(name.len), .little);
+        @memcpy(buf[44..][0..name.len], name);
+    }
+    return buf[0..@max(len, 40)];
+}
+
+/// #958: GetOutputPrimary (RandR 1.3): the output the user made primary
+/// on `window`'s screen.
+pub fn getOutputPrimary(buf: *[8]u8, major: u8, window: u32) []const u8 {
+    var w = wire.Writer.begin(buf, major, op.get_output_primary);
+    w.card32(window);
+    return w.finish(2) catch unreachable;
+}
+
+/// #958: GetOutputPrimary's output (0: none); null when short.
+pub fn primaryOf(reply: []const u8) ?u32 {
+    if (reply.len < 12) return null;
+    return std.mem.readInt(u32, reply[8..12], .little);
+}
+
+/// #958: GetOutputInfo's name (the connector's: "DP-1"), after its
+/// CRTCs, modes and clones; null when it passes the reply, the reply is
+/// short or its status isn't Success.
+pub fn outputName(reply: []const u8) ?[]const u8 {
+    if (reply.len < 36 or reply[1] != 0) return null;
+    const lists: usize = @as(usize, std.mem.readInt(u16, reply[26..28], .little)) + std.mem.readInt(u16, reply[28..30], .little) + std.mem.readInt(u16, reply[32..34], .little);
+    const at = 36 + 4 * lists;
+    const n: usize = std.mem.readInt(u16, reply[34..36], .little);
+    if (at > reply.len or reply.len - at < n) return null;
+    return reply[at..][0..n];
+}
+
+test "#958: GetOutputPrimary's bytes and answer; an output's name after its lists, none past the reply" {
+    var b8: [8]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 140, 31, 2, 0, 0x20, 1, 0, 0 }, getOutputPrimary(&b8, 140, 0x120));
+    var reply: [32]u8 = @splat(0);
+    std.mem.writeInt(u32, reply[8..12], 0x142, .little);
+    try testing.expectEqual(@as(?u32, 0x142), primaryOf(&reply));
+    try testing.expectEqual(@as(?u32, null), primaryOf(reply[0..11]));
+    var b: [64]u8 = undefined;
+    const named = testOutputNamed(&b, 3, .{ 600, 340 }, "HDMI-A-1");
+    try testing.expectEqualStrings("HDMI-A-1", outputName(named).?);
+    try testing.expectEqual([2]u32{ 600, 340 }, outputMm(named).?);
+    var b2: [64]u8 = undefined;
+    try testing.expectEqualStrings("", outputName(testOutputNamed(&b2, 3, .{ 1, 1 }, "")).?);
+    // Cut short: the name passes the reply.
+    try testing.expectEqual(@as(?[]const u8, null), outputName(named[0 .. named.len - 5]));
+    // A clone count pushing it past.
+    var hostile: [64]u8 = undefined;
+    @memcpy(hostile[0..named.len], named);
+    std.mem.writeInt(u16, hostile[32..34], 0xffff, .little);
+    try testing.expectEqual(@as(?[]const u8, null), outputName(hostile[0..named.len]));
+    @memcpy(hostile[0..named.len], named);
+    hostile[1] = 1; // a status other than Success
+    try testing.expectEqual(@as(?[]const u8, null), outputName(hostile[0..named.len]));
 }
 
 /// `testCrtc` at `rect` on the root (x, y, width, height).
