@@ -17,11 +17,11 @@
 //! never past the caller's limit, its CRC-32 compared; a size more than
 //! Deflate's 1032:1 could make from the bytes there refused before any is
 //! inflated. `part` reads an OPC part: the entry of that name (case
-//! aside, a leading `/` dropped), else its pieces `[0].piece` to
-//! `[n].last.piece` joined.
+//! aside, a leading `/` dropped, through an index made by `open`), else
+//! its pieces `[0].piece` to `[n].last.piece` joined, their compressed
+//! bytes together no more than the file.
 // ponytail: encrypted entries, methods other than 0 and 8, archives over
-// several disks are `Unsupported`; names are found by a scan of the
-// directory.
+// several disks are `Unsupported`; names past 1 KiB aren't found.
 
 const std = @import("std");
 const inflate = @import("inflate.zig");
@@ -60,6 +60,11 @@ pub const Entry = struct {
 pub const Archive = struct {
     bytes: []const u8,
     entries: []Entry,
+    /// Entries by name, lowercased, a leading `/` dropped (the first of
+    /// a name kept): one lookup, however many entries.
+    index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The lowercased names the index keys borrow.
+    lowered: []u8 = &.{},
 
     /// Reads the central directory of `bytes` (borrowed, as the entries'
     /// names are). Freed by `deinit`.
@@ -109,18 +114,37 @@ pub const Archive = struct {
             try zip64Extra(e, dir[at + 46 + name_len ..][0..extra_len]);
             at += 46 + @as(usize, name_len) + extra_len + comment_len;
         }
-        return .{ .bytes = bytes, .entries = entries };
+        // The names fit the directory: lowering them all copies at most it.
+        var total: usize = 0;
+        for (entries) |e| total += e.name.len;
+        const lowered = try gpa.alloc(u8, total);
+        errdefer gpa.free(lowered);
+        var index: std.StringHashMapUnmanaged(u32) = .empty;
+        errdefer index.deinit(gpa);
+        try index.ensureTotalCapacity(gpa, @intCast(entries.len));
+        var k: usize = 0;
+        for (entries, 0..) |e, i| {
+            const low = std.ascii.lowerString(lowered[k..][0..e.name.len], e.name);
+            k += e.name.len;
+            const gop = index.getOrPutAssumeCapacity(std.mem.trimStart(u8, low, "/"));
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+        }
+        return .{ .bytes = bytes, .entries = entries, .index = index, .lowered = lowered };
     }
 
     pub fn deinit(a: *Archive, gpa: std.mem.Allocator) void {
+        a.index.deinit(gpa);
+        gpa.free(a.lowered);
         gpa.free(a.entries);
     }
 
     /// The entry named `name`, ASCII case aside, a leading `/` dropped.
     pub fn find(a: *const Archive, name: []const u8) ?*const Entry {
         const want = std.mem.trimStart(u8, name, "/");
-        for (a.entries) |*e| if (std.ascii.eqlIgnoreCase(std.mem.trimStart(u8, e.name, "/"), want)) return e;
-        return null;
+        var buf: [1024]u8 = undefined;
+        if (want.len > buf.len) return null;
+        const i = a.index.get(std.ascii.lowerString(buf[0..want.len], want)) orelse return null;
+        return &a.entries[i];
     }
 
     /// The entry's data, at most `limit` bytes (`TooLarge` past it).
@@ -170,10 +194,15 @@ pub const Archive = struct {
         errdefer out.deinit(gpa);
         var buf: [1024]u8 = undefined;
         var n: usize = 0;
+        // Honest pieces are each their own bytes: together no more than
+        // the file (entries can share data).
+        var read_from: u64 = 0;
         while (n <= a.entries.len) : (n += 1) {
             const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return error.Malformed;
             const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return error.Malformed;
             const e = a.find(piece) orelse a.find(last) orelse break;
+            read_from += e.compressed;
+            if (read_from > a.bytes.len) return error.Malformed;
             const data = try a.read(gpa, e, limit - out.items.len);
             defer gpa.free(data);
             try out.appendSlice(gpa, data);
@@ -339,10 +368,14 @@ test "zip (#979): hostile archives: a size Deflate can't make, too many entries,
     }
     // Pieces without a last one.
     {
-        var p = try Archive.open(gpa, @embedFile("testdata/zip/pieces.zip"), .{});
+        // The last piece renamed in the directory: [2].xxxx.piece.
+        const f = @embedFile("testdata/zip/pieces.zip");
+        const out = buf[0..f.len];
+        @memcpy(out, f);
+        const at = std.mem.lastIndexOf(u8, out, "[2].last.piece").?;
+        @memcpy(out[at + 4 ..][0..4], "xxxx");
+        var p = try Archive.open(gpa, out, .{});
         defer p.deinit(gpa);
-        const last = @constCast(p.find("Documents/1/Pages/1.fpage/[2].last.piece").?);
-        last.name = "Documents/1/Pages/1.fpage/[2].piece";
         try testing.expectError(error.Malformed, p.part(gpa, "Documents/1/Pages/1.fpage", 1 << 20));
     }
     try testing.expect(isZip(file) and !isZip("PK\x05\x06"));
@@ -432,4 +465,65 @@ test "zip (#979): ZIP64 named by any field; signatures checked; a lying count or
     e = .{ .name = "", .method = 0, .flags = 0, .crc = 0, .compressed = 0xffffffff, .size = 0xffffffff, .offset = 0xffffffff };
     try zip64Extra(&e, "\x09\x00\x00\x00" ++ "\x01\x00\x18\x00" ++ "\x01\x00\x00\x00\x00\x00\x00\x00" ++ "\x02\x00\x00\x00\x00\x00\x00\x00" ++ "\x03\x00\x00\x00\x00\x00\x00\x00");
     try testing.expectEqual(@as(u64, 3), e.offset);
+}
+
+/// An archive of `n` entries, all sharing one stored local entry's data,
+/// named by `name` with `{d}` the entry's number (a test writer).
+fn manyEntries(gpa: std.mem.Allocator, n: usize, comptime name: []const u8, comptime last: []const u8, payload: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var w: std.Io.Writer.Allocating = .fromArrayList(gpa, &out);
+    const crc = std.hash.Crc32.hash(payload);
+    const local = &w.writer;
+    try local.writeAll("PK\x03\x04");
+    try local.writeAll(&.{ 20, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try local.writeInt(u32, crc, .little);
+    try local.writeInt(u32, @intCast(payload.len), .little);
+    try local.writeInt(u32, @intCast(payload.len), .little);
+    try local.writeInt(u16, 0, .little);
+    try local.writeInt(u16, 0, .little);
+    try local.writeAll(payload);
+    const dir_at = w.writer.end;
+    var buf: [64]u8 = undefined;
+    for (0..n) |k| {
+        const nm = if (k + 1 == n) try std.fmt.bufPrint(&buf, last, .{k}) else try std.fmt.bufPrint(&buf, name, .{k});
+        try local.writeAll("PK\x01\x02");
+        try local.writeAll(&.{ 20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        try local.writeInt(u32, crc, .little);
+        try local.writeInt(u32, @intCast(payload.len), .little);
+        try local.writeInt(u32, @intCast(payload.len), .little);
+        try local.writeInt(u16, @intCast(nm.len), .little);
+        try local.writeAll(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        try local.writeInt(u32, 0, .little);
+        try local.writeAll(nm);
+    }
+    const dir_size = w.writer.end - dir_at;
+    try local.writeAll("PK\x05\x06\x00\x00\x00\x00");
+    try local.writeInt(u16, @intCast(n), .little);
+    try local.writeInt(u16, @intCast(n), .little);
+    try local.writeInt(u32, @intCast(dir_size), .little);
+    try local.writeInt(u32, @intCast(dir_at), .little);
+    try local.writeInt(u16, 0, .little);
+    out = w.toArrayList();
+    return out.toOwnedSlice(gpa);
+}
+
+test "zip (#979 review): names found by an index, case aside; pieces sharing one entry's data refused past the file's size" {
+    const gpa = testing.allocator;
+    // Every name found, case aside, whatever its place.
+    const many = try manyEntries(gpa, 4096, "e{d}", "e{d}", "x");
+    defer gpa.free(many);
+    var a = try Archive.open(gpa, many, .{});
+    defer a.deinit(gpa);
+    for (0..4096) |k| {
+        var buf: [16]u8 = undefined;
+        try testing.expect(a.find(try std.fmt.bufPrint(&buf, "E{d}", .{k})) != null);
+    }
+    // Pieces all naming one 4 KiB entry: joined, more than the file holds.
+    const payload: [4096]u8 = @splat('p');
+    const pieces = try manyEntries(gpa, 64, "p/[{d}].piece", "p/[{d}].last.piece", &payload);
+    defer gpa.free(pieces);
+    var b = try Archive.open(gpa, pieces, .{});
+    defer b.deinit(gpa);
+    try testing.expectError(error.Malformed, b.part(gpa, "p", 1 << 30));
 }
