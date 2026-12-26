@@ -34,6 +34,10 @@ pub const Kind = enum(u4) { consonant = 0, broken = 1, non_myanmar = 2 };
 /// Characters a syllable may hold; longer ones are cut.
 pub const max_syllable = 63;
 
+/// The glyphs of a syllable reordered: `ccmp` (before the reorder) may
+/// add more; those past it stay where they are, as the Indic shaper's.
+const max_window = max_syllable + 1 + 8;
+
 const first_stage = [_]gsub.Stage{.{ .tags = &.{ "locl".*, "ccmp".* }, .per_syllable = true }};
 const basic_stages = [_]gsub.Stage{
     .{ .tags = &.{"rphf".*}, .per_syllable = true },
@@ -133,7 +137,8 @@ fn isConsonant(it: Item) bool {
 /// HarfBuzz's initial_reordering_consonant_syllable: positions, then a
 /// stable sort by them (clusters merged over each move), then a run of
 /// pre-base vowels flipped, each keeping what follows it.
-fn reorder(items: []Item, start: usize, end: usize) void {
+fn reorder(items: []Item, start: usize, end_in: usize) void {
+    const end = @min(end_in, start + max_window);
     var base = end;
     var has_reph = false;
     var limit = start;
@@ -272,6 +277,17 @@ test "#824: reorder: no consonant: the first glyph is the base; a second below-b
     var b = testItems(4, .{ .c, .v_blw, .v_blw, .a });
     reorder(&b, 0, b.len);
     try testing.expectEqualSlices(u16, &.{ 1, 4, 2, 3 }, glyphsOf(&b)[0..4]);
+}
+
+test "#824: reorder: a syllable ccmp grew past max_window: only its first max_window glyphs reordered" {
+    var a: [max_window + 40]Item = undefined;
+    for (&a, 0..) |*it, k| it.* = .{ .glyph = @intCast(k + 1), .byte = @intCast(k), .origin = @intCast(k), .cat = .v_abv, .syllable = 1 << 4 };
+    a[0].cat = .c;
+    a[a.len - 1].cat = .v_pre; // past the window: stays last
+    a[max_window - 1].cat = .v_pre; // the window's last: moves first
+    reorder(&a, 0, a.len);
+    try testing.expectEqual(@as(u16, max_window), a[0].glyph);
+    try testing.expectEqual(@as(u16, a.len), a[a.len - 1].glyph);
 }
 
 test "#824: reorder: a ligated glyph is no base" {

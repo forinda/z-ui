@@ -705,6 +705,7 @@ const Ctx = struct {
         var so_far = last_num;
         for (at[1..], 1..) |k, p| {
             if (is_ligature) for (items[at[p - 1] + 1 .. k]) |*it| {
+                if (!c.spend(1)) break;
                 if (it.flags.gone) continue;
                 const this: usize = if (ligComp(it.*) == 0) last_num else ligComp(it.*);
                 setLigMark(it, id, so_far - last_num + @min(this, last_num));
@@ -714,7 +715,11 @@ const Ctx = struct {
             so_far += last_num;
         }
         if (is_ligature) items[at[0]].lig = @as(u8, id) << 5 | lig_base | @as(u4, @truncate(total));
+        // Charged to the work budget: a chain of ligatures over a long run
+        // of marks would walk it again for each (out of work, the rest
+        // keep their old numbers).
         if (!is_mark and last_id != 0) for (items[at[at.len - 1] + 1 ..]) |*it| {
+            if (!c.spend(1)) return;
             if (it.flags.gone) continue;
             if (ligId(it.*) != last_id or ligComp(it.*) == 0) break;
             setLigMark(it, id, so_far - last_num + @min(ligComp(it.*), last_num));
@@ -1244,6 +1249,32 @@ test "#823: a mark of a ligature ligated again keeps its component; a stage's li
     try testing.expectEqual(@as(u3, 2), ligSeed(&.{.{ .glyph = 1, .byte = 0, .lig = 1 << 5 | 0x12 }}));
     try testing.expectEqual(@as(u3, 1), ligSeed(&.{.{ .glyph = 1, .byte = 0, .lig = 7 << 5 | 1 }}));
     try testing.expectEqual(@as(u3, 1), ligSeed(&.{}));
+}
+
+test "#823: renumbering the marks after a ligature is charged to the work budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    // A (base) and B (a ligature of two, id 3) ligate; 100 marks of B's
+    // second component follow. With 10 units of work, about 10 are
+    // renumbered and the rest keep id 3: the walk stops, nothing breaks.
+    var buf: std.ArrayList(Item) = .empty;
+    try buf.append(gpa, .{ .glyph = 1, .byte = 0 });
+    try buf.append(gpa, .{ .glyph = 2, .byte = 1, .lig = 3 << 5 | lig_base | 2 });
+    for (0..100) |k| try buf.append(gpa, .{ .glyph = 40, .byte = @intCast(2 + k), .lig = 3 << 5 | 2 });
+    var c: Ctx = .{ .gpa = gpa, .list = &.{}, .gdef = .init(try gdefTable(gpa, &.{ .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 40, 40, 3 } })), .items = &buf, .max_len = buf.items.len, .budget = 10, .next_lig = 4 };
+    c.ligProps(&.{ 0, 1 });
+    try testing.expectEqual(@as(u3, 4), ligId(buf.items[0]));
+    try testing.expectEqual(@as(u3, 4), ligId(buf.items[2]));
+    try testing.expectEqual(@as(u4, 3), ligComp(buf.items[2])); // A one component, then B's second: the third
+    try testing.expectEqual(@as(u3, 3), ligId(buf.items[101]));
+    try testing.expectEqual(@as(u64, 0), c.budget);
+    // With work to spare, all of them.
+    buf.items[0].lig = 0;
+    for (buf.items[2..]) |*it| it.lig = 3 << 5 | 2;
+    c.budget = 1000;
+    c.ligProps(&.{ 0, 1 });
+    for (buf.items[2..]) |it| try testing.expectEqual(ligId(buf.items[0]), ligId(it));
 }
 
 test "a mark filtering set: marks outside it are skipped, marks in it are not" {
