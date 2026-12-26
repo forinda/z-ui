@@ -251,6 +251,16 @@ pub const Package = struct {
 /// The most stops a gradient keeps.
 const max_stops = 64;
 
+/// The longest text a matrix, colour, point or box is read from (its
+/// numbers and the space between them).
+const max_short = 512;
+
+/// Numbers in `s`, or null past `max_short` bytes.
+fn shortNumbers(s: ?[]const u8) ?Numbers {
+    const t = s orelse return null;
+    return if (t.len > max_short) null else .{ .s = t };
+}
+
 /// The longest text a number is read from.
 const max_number = 64;
 
@@ -372,6 +382,7 @@ fn pointsInto(n: *Numbers, out: []f32) bool {
 
 /// "m11,m12,m21,m22,dx,dy": x' = m11·x + m21·y + dx, y' = m12·x + m22·y + dy.
 fn matrix(s: []const u8) ?Transform {
+    if (s.len > max_short) return null;
     var n: Numbers = .{ .s = s };
     var v: [6]f32 = undefined;
     for (&v) |*x| x.* = n.next() orelse return null;
@@ -381,6 +392,7 @@ fn matrix(s: []const u8) ?Transform {
 /// `#AARRGGBB`, `#RRGGBB`, `sc#A,R,G,B` or `sc#R,G,B` (scRGB: linear);
 /// null for what isn't one.
 fn parseColor(s: []const u8) ?Color {
+    if (s.len > max_short) return null;
     const t = std.mem.trim(u8, s, " \t\r\n");
     if (std.mem.startsWith(u8, t, "sc#")) {
         var n: Numbers = .{ .s = t[3..] };
@@ -790,15 +802,15 @@ const Walker = struct {
                 break :blk if (std.mem.eql(u8, s, "Reflect")) .reflect else if (std.mem.eql(u8, s, "Repeat")) .repeat else .pad;
             };
             if (kind[0] == 'L') {
-                var sp: Numbers = .{ .s = n.attr("StartPoint") orelse return null };
-                var ep: Numbers = .{ .s = n.attr("EndPoint") orelse return null };
+                var sp = shortNumbers(n.attr("StartPoint")) orelse return null;
+                var ep = shortNumbers(n.attr("EndPoint")) orelse return null;
                 const from: Point = .{ .x = sp.next() orelse return null, .y = sp.next() orelse return null };
                 const to: Point = .{ .x = ep.next() orelse return null, .y = ep.next() orelse return null };
                 return .{ .paint = .{ .linear = .{ .from = from, .to = to, .gradient = .{ .stops = list, .spread = spread, .transform = bt } } } };
             }
-            var cp: Numbers = .{ .s = n.attr("Center") orelse return null };
+            var cp = shortNumbers(n.attr("Center")) orelse return null;
             const center: Point = .{ .x = cp.next() orelse return null, .y = cp.next() orelse return null };
-            var op: Numbers = .{ .s = n.attr("GradientOrigin") orelse n.attr("Center").? };
+            var op = shortNumbers(n.attr("GradientOrigin")) orelse cp;
             const origin: Point = .{ .x = op.next() orelse center.x, .y = op.next() orelse center.y };
             const rx = number(n.attr("RadiusX")) orelse return null;
             const ry = number(n.attr("RadiusY")) orelse return null;
@@ -809,8 +821,8 @@ const Walker = struct {
         }
         if (std.mem.eql(u8, kind, "ImageBrush")) {
             const img = try w.image(n.attr("ImageSource") orelse return null) orelse return null;
-            var vb: Numbers = .{ .s = n.attr("Viewbox") orelse return null };
-            var vp: Numbers = .{ .s = n.attr("Viewport") orelse return null };
+            var vb = shortNumbers(n.attr("Viewbox")) orelse return null;
+            var vp = shortNumbers(n.attr("Viewport")) orelse return null;
             var box: [4]f32 = undefined;
             var port: [4]f32 = undefined;
             for (&box) |*v| v.* = vb.next() orelse return null;
@@ -2179,4 +2191,20 @@ test "xps (#979 review 4): numbers past their length read as none; a PathGeometr
     var shapes: usize = 0;
     for (c.items) |it| shapes += @intFromBool(it == .shape);
     try testing.expect(shapes <= 2);
+}
+
+test "xps (#979 review 5): matrices, colours, points and boxes past their length read as none; each piece of a part costs" {
+    var long: [max_short + 1]u8 = @splat(' ');
+    @memcpy(long[0..11], "1,0,0,1,0,0");
+    try testing.expect(matrix(long[0..11]) != null);
+    try testing.expect(matrix(&long) == null);
+    @memcpy(long[0..9], "#FF000000");
+    try testing.expect(parseColor(long[0..9]) != null);
+    try testing.expect(parseColor(&long) == null);
+    try testing.expect(shortNumbers(&long) == null);
+    try testing.expect(shortNumbers("0,0,1,1") != null);
+    const gpa = testing.allocator;
+    var a = try zip.Archive.open(gpa, @embedFile("../testdata/zip/pieces.zip"), .{});
+    defer a.deinit(gpa);
+    try testing.expect(a.partCost("/Documents/1/Pages/1.fpage").? >= 2 * zip.piece_cost);
 }

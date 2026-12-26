@@ -210,7 +210,8 @@ pub const Archive = struct {
 
     /// What reading part `name` costs, before anything is inflated: the
     /// larger of each entry's stored and inflated sizes, summed over its
-    /// pieces (saturating); null when there's no such part.
+    /// pieces with `piece_cost` more each (finding them is work too;
+    /// saturating); null when there's no such part.
     pub fn partCost(a: *const Archive, name: []const u8) ?u64 {
         if (a.find(name)) |e| return @max(e.compressed, e.size);
         var buf: [1024]u8 = undefined;
@@ -220,7 +221,7 @@ pub const Archive = struct {
             const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return null;
             const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return null;
             const e = a.find(piece) orelse a.find(last) orelse break;
-            cost +|= @max(e.compressed, e.size);
+            cost +|= piece_cost +| @max(e.compressed, e.size);
             if (e == a.find(last)) return cost;
         }
         return if (n == 0) null else cost;
@@ -256,6 +257,9 @@ pub const Archive = struct {
 
 /// Whether an entry's name in `bytes`' central directory satisfies `pred`:
 /// a sniff, nothing allocated, at most `Options.max_entries` names read.
+/// What `partCost` adds for each piece beyond its bytes.
+pub const piece_cost = 4096;
+
 pub fn hasName(bytes: []const u8, comptime pred: fn ([]const u8) bool) bool {
     const end = endRecord(bytes) orelse return false;
     var count: u64 = le(u16, bytes, end + 10);
