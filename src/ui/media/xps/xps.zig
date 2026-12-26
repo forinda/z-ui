@@ -481,6 +481,8 @@ const Walker = struct {
         while (s > 0) {
             s -= 1;
             for (w.node(w.scopes.items[s]).kids) |dict| {
+                if (w.lookups_left == 0) return null;
+                w.lookups_left -= 1;
                 if (!std.mem.eql(u8, local(w.node(dict).name), "ResourceDictionary")) continue;
                 for (w.node(dict).kids) |r| {
                     if (w.lookups_left == 0) return null;
@@ -614,13 +616,24 @@ const Walker = struct {
         return w.abbreviated(s);
     }
 
+    /// Whether `s` (and a little for the element holding it) fits what the
+    /// page may still scan, charged if so.
+    fn scanned(w: *Walker, s: []const u8) bool {
+        const cost = s.len + 16;
+        if (cost > w.scan_left) {
+            w.scan_left = 0;
+            return false;
+        }
+        w.scan_left -= cost;
+        return true;
+    }
+
     /// Abbreviated geometry alone: never a resource (a PathGeometry's
     /// Figures), so nothing names itself.
     fn abbreviated(w: *Walker, s: []const u8) Error!?Geometry {
         // Its bytes charged before they're read: a long resource named
         // many times can't be scanned without end.
-        if (s.len > w.scan_left) return null;
-        w.scan_left -= s.len;
+        if (!w.scanned(s)) return null;
         var t = std.mem.trim(u8, s, " \t\r\n");
         var rule: path.FillRule = .even_odd;
         if (t.len >= 2 and t[0] == 'F' and (t[1] == '0' or t[1] == '1')) {
@@ -657,9 +670,12 @@ const Walker = struct {
         // Each figure's first segment and whether it's filled.
         var figures: std.ArrayList(struct { start: usize, filled: bool }) = .empty;
         var unfilled = false;
+        if (!w.scanned(n.attr("Transform") orelse "")) return null;
         figs: for (n.kids) |fig| {
+            if (!w.scanned(local(w.node(fig).name))) break;
             if (!std.mem.eql(u8, local(w.node(fig).name), "PathFigure")) continue;
             const fnode = w.node(fig);
+            if (!w.scanned(fnode.attr("StartPoint") orelse "")) break;
             var sp: Numbers = .{ .s = fnode.attr("StartPoint") orelse continue };
             const start: Point = .{ .x = sp.next() orelse continue, .y = sp.next() orelse continue };
             // Every segment checked against what's left before it's made
@@ -672,6 +688,9 @@ const Walker = struct {
             for (fnode.kids) |seg| {
                 const sn = w.node(seg);
                 const kind = local(sn.name);
+                // Every attribute read charged as it's scanned, and the
+                // element itself: a resource named again scans again.
+                if (!w.scanned(kind) or !w.scanned(sn.attr("Points") orelse sn.attr("Point") orelse "") or !w.scanned(sn.attr("Size") orelse "")) break :figs;
                 var pts: Numbers = .{ .s = sn.attr("Points") orelse sn.attr("Point") orelse "" };
                 if (std.mem.eql(u8, kind, "PolyLineSegment")) {
                     while (pts.next()) |x| {
@@ -830,15 +849,30 @@ const Walker = struct {
     /// whether it decodes or not, a refused one at its limit); null when
     /// it's missing, broken or past either.
     fn readPart(w: *Walker, a: Allocator, name: []const u8, limit: u64) Error!?[]u8 {
-        const cap = @min(limit, w.reads_left);
+        // Each read a little, and an entry the larger of its stored and
+        // inflated sizes before it's inflated; pieces once they're in.
+        const fixed = 4096;
+        if (w.reads_left < fixed) return null;
+        w.reads_left -= fixed;
+        var charged = false;
+        if (w.pkg.archive.find(name)) |e| {
+            const cost = @max(e.compressed, e.size);
+            if (cost > w.reads_left or e.size > limit) {
+                w.reads_left = if (cost > w.reads_left) 0 else w.reads_left - cost;
+                return null;
+            }
+            w.reads_left -= cost;
+            charged = true;
+        }
+        const cap = if (charged) limit else @min(limit, w.reads_left);
         const data = w.pkg.archive.part(a, name, cap) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                w.reads_left -|= cap;
+                if (!charged) w.reads_left -|= cap;
                 return null;
             },
         } orelse return null;
-        w.reads_left -|= data.len;
+        if (!charged) w.reads_left -|= data.len;
         return data;
     }
 
@@ -847,24 +881,29 @@ const Walker = struct {
     fn image(w: *Walker, src: []const u8) Error!?Img {
         if (w.text_only) return null;
         const name = try resolve(w.a, w.dir, src);
-        const gop = try w.images.getOrPut(w.a, name);
+        // Part names are ASCII case aside (OPC): one entry each.
+        const gop = try w.images.getOrPut(w.a, try std.ascii.allocLowerString(w.a, name));
         if (!gop.found_existing) {
             gop.value_ptr.* = null;
             const data = try w.readPart(w.pkg.gpa, name, w.pkg.opts.max_part) orelse return null;
             defer w.pkg.gpa.free(data);
             // Held to what the page's budget has left before decoding.
             const opts = @min(w.pkg.opts.max_pixels, (w.limits.max_decoded -| w.decoded) / 4);
+            // Decoded aside, so a broken one's memory goes with it; kept
+            // in the page's arena only once it's whole.
+            const gpa = w.pkg.gpa;
             const img: ?png.Image = blk: {
-                if (std.mem.startsWith(u8, data, "\x89PNG")) break :blk png.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
-                if (std.mem.startsWith(u8, data, "\xff\xd8")) break :blk jpeg.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
-                if (tiff.isTiff(data)) break :blk tiff.decode(w.a, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                if (std.mem.startsWith(u8, data, "\x89PNG")) break :blk png.decode(gpa, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                if (std.mem.startsWith(u8, data, "\xff\xd8")) break :blk jpeg.decode(gpa, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
+                if (tiff.isTiff(data)) break :blk tiff.decode(gpa, data, .{ .max_pixels = opts }) catch |e| if (e == error.OutOfMemory) return e else null;
                 break :blk null;
             };
             if (img) |m| {
+                defer m.deinit(gpa);
                 const cost = @as(u64, m.width) * m.height * 4;
                 if (cost <= w.limits.max_decoded -| w.decoded) {
                     w.decoded += cost;
-                    gop.value_ptr.* = .{ .width = m.width, .height = m.height, .pixels = m.pixels };
+                    gop.value_ptr.* = .{ .width = m.width, .height = m.height, .pixels = try w.a.dupe(u32, m.pixels) };
                 }
             }
         }
@@ -949,7 +988,7 @@ const Walker = struct {
         const name = try resolve(w.a, w.dir, uri);
         const face: u32 = if (std.mem.indexOfScalar(u8, uri, '#')) |h| std.fmt.parseInt(u32, uri[h + 1 ..], 10) catch 0 else 0;
         // Keyed by part and face: a collection's faces are fonts apart.
-        const key = try std.fmt.allocPrint(w.a, "{s}#{d}", .{ name, face });
+        const key = try std.fmt.allocPrint(w.a, "{s}#{d}", .{ try std.ascii.allocLowerString(w.a, name), face });
         const gop = try w.fonts.getOrPut(w.a, key);
         if (!gop.found_existing) {
             gop.value_ptr.* = null;
@@ -986,7 +1025,8 @@ const Walker = struct {
         var carets: std.ArrayList(f32) = .empty;
         var x: f32 = 0;
         var it = Mapping.init(text, n.attr("Indices") orelse "");
-        var cut = false;
+        // Nothing left: no outline made at all.
+        var cut = w.segments_left == 0;
         while (it.next()) |g| {
             const glyph: u16 = g.index orelse font.glyphIndex(g.cp orelse break);
             const adv = if (g.advance) |a| a * em / 100 else @as(f32, @floatFromInt(font.hMetric(glyph).advance)) * scale;
@@ -1001,14 +1041,16 @@ const Walker = struct {
                 var sink: Sink = .{ .b = &b, .limit = w.segments_left, .t = .{ .a = scale, .c = if (italic) scale * 0.364 else 0, .d = -scale, .e = ox + gx, .f = oy + gy } };
                 font.outline(w.a, glyph, &sink) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory;
                 if (sink.failed) return error.OutOfMemory;
-                if (sink.full) {
+                if (sink.out) {
                     b.segments.shrinkRetainingCapacity(before);
                     cut = true;
                 }
             }
             x = if (rtl) x - adv else x + adv;
         }
-        w.segments_left -|= b.segments.items.len;
+        // A glyph that didn't fit spends what was left: no later Glyphs
+        // outlines one to drop it again.
+        w.segments_left = if (cut) 0 else w.segments_left -| b.segments.items.len;
         const fill_brush = try w.brushOf(i, "Fill", "Glyphs.Fill", t);
         if (!w.text_only and b.segments.items.len > 0) {
             const opened = try w.openGroup(i, "Glyphs", t, boundsOf(b.segments.items, t.then(w.root), w.page_box, if (bold) em / 48 else 0));
@@ -1073,19 +1115,23 @@ const Walker = struct {
 };
 
 /// A font outline's segments, each point through `t`, into a builder
-/// holding at most `limit`; `full` once one more wouldn't fit, `failed`
-/// once memory ran out (nothing more added after either).
+/// holding at most `limit`; `out` once one more wouldn't fit, `failed`
+/// once memory ran out (nothing more added after either). `full` tells
+/// the font, so a composite stops decoding there.
 const Sink = struct {
     b: *path.Builder,
     t: Transform,
     limit: usize,
-    full: bool = false,
+    out: bool = false,
     failed: bool = false,
 
+    pub fn full(s: *const Sink) bool {
+        return s.out or s.failed;
+    }
     fn room(s: *Sink) bool {
-        if (s.full or s.failed) return false;
+        if (s.out or s.failed) return false;
         if (s.b.segments.items.len >= s.limit) {
-            s.full = true;
+            s.out = true;
             return false;
         }
         return true;
@@ -1991,12 +2037,105 @@ test "xps (#979 review 2): geometry scanned and parts read within the page's bud
     for ([_][]const u8{ "/x.png", "/X.png", "/x.Png", "/x.pNg" }) |n| try markup.print(gpa, "<Path Data=\"M0,0 L10,0 L10,10 Z\"><Path.Fill><ImageBrush ImageSource=\"{s}\" Viewbox=\"0,0,64,64\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\"/></Path.Fill></Path>", .{n});
     const file = try testPackageWith(gpa, markup.items, png_file);
     defer gpa.free(file);
-    var p = try Package.open(gpa, file, .{ .limits = .{ .max_scan = png_file.len * 3 / 2 } });
+    // One part under four names: read once (names are case aside), and
+    // not at all when the page can't read it.
+    for ([_]struct { scan: usize, want: usize }{ .{ .scan = png_file.len + 8192, .want = 4 }, .{ .scan = png_file.len, .want = 0 } }) |case| {
+        var p = try Package.open(gpa, file, .{ .limits = .{ .max_scan = case.scan } });
+        defer p.deinit();
+        const c = try p.page(arena.allocator(), 0, false);
+        var images: usize = 0;
+        for (c.items) |it| images += @intFromBool(it == .image);
+        try testing.expectEqual(case.want, images);
+    }
+}
+
+test "xps (#979 review 3): PathFigure attributes scanned within the page's budget however often named" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    try markup.appendSlice(gpa, "<FixedPage.Resources><ResourceDictionary><PathGeometry x:Key=\"g\"><PathFigure StartPoint=\"0,0\"><PolyLineSegment Points=\"");
+    try markup.appendNTimes(gpa, ' ', 100_000);
+    try markup.appendSlice(gpa, "1,0 1,1\"/></PathFigure></PathGeometry></ResourceDictionary></FixedPage.Resources>");
+    for (0..100) |_| try markup.appendSlice(gpa, "<Path Fill=\"#FF000000\"><Path.Data><StaticResourceHolder/></Path.Data></Path>");
+    const page = try std.mem.replaceOwned(u8, gpa, markup.items, "<Path.Data><StaticResourceHolder/></Path.Data></Path>", "</Path>");
+    defer gpa.free(page);
+    const refs = try std.mem.replaceOwned(u8, gpa, page, "<Path Fill=\"#FF000000\"></Path>", "<Path Fill=\"#FF000000\" Data=\"{StaticResource g}\"/>");
+    defer gpa.free(refs);
+    const file = try testPackage(gpa, refs);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_scan = 250_000 } });
     defer p.deinit();
     const c = try p.page(arena.allocator(), 0, false);
-    var images: usize = 0;
-    for (c.items) |it| images += @intFromBool(it == .image);
-    try testing.expectEqual(@as(usize, 1), images);
+    var shapes: usize = 0;
+    for (c.items) |it| shapes += @intFromBool(it == .shape);
+    // Two read whole, a third cut where the budget ran out.
+    try testing.expect(shapes >= 2 and shapes <= 3);
+}
+
+test "xps (#979 review 3): a glyph that didn't fit spends the page's segments; an image drawn many times mirrored shares one copy; a broken image's memory goes" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    {
+        var counts: [2]usize = undefined;
+        for ([_][]const u8{ "H", "i" }, &counts) |ch, *n| {
+            const one = try testPackage(gpa, try std.fmt.allocPrint(arena.allocator(), "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"10\" OriginY=\"30\" UnicodeString=\"{s}\" Fill=\"#FF000000\"/>", .{ch}));
+            defer gpa.free(one);
+            var p1 = try Package.open(gpa, one, .{});
+            defer p1.deinit();
+            n.* = try checkPage(try p1.page(arena.allocator(), 0, false));
+        }
+        // The larger glyph twice, then the smaller in another element:
+        // room for one of each, the second large one dropped, and the
+        // small one after it not drawn either.
+        const big_first = counts[0] > counts[1];
+        const big: []const u8 = if (big_first) "H" else "i";
+        const small: []const u8 = if (big_first) "i" else "H";
+        const h = @max(counts[0], counts[1]);
+        try testing.expect(counts[0] != counts[1]);
+        const file = try testPackage(gpa, try std.fmt.allocPrint(arena.allocator(),
+            \\<Glyphs FontUri="/f.ttf" FontRenderingEmSize="20" OriginX="10" OriginY="30" UnicodeString="{s}{s}" Fill="#FF000000"/>
+            \\<Glyphs FontUri="/f.ttf" FontRenderingEmSize="20" OriginX="10" OriginY="60" UnicodeString="{s}" Fill="#FF000000"/>
+        , .{ big, big, small }));
+        defer gpa.free(file);
+        var p = try Package.open(gpa, file, .{ .limits = .{ .max_segments = counts[0] + counts[1] } });
+        defer p.deinit();
+        const c = try p.page(arena.allocator(), 0, false);
+        try testing.expectEqual(h, try checkPage(c));
+    }
+    const side = 256;
+    const pixels = try gpa.alloc(u32, side * side);
+    defer gpa.free(pixels);
+    @memset(pixels, 0xffff0000);
+    const png_file = try @import("../../render/png.zig").encode(gpa, .{ .pixels = pixels, .width = side, .height = side, .stride = side });
+    defer gpa.free(png_file);
+    {
+        var markup: std.ArrayList(u8) = .empty;
+        defer markup.deinit(gpa);
+        for (0..200) |_| try markup.appendSlice(gpa, "<Path Data=\"M0,0 L10,0 L10,10 Z\"><Path.Fill><ImageBrush ImageSource=\"/x.png\" Viewbox=\"0,0,256,256\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\" Transform=\"-1,0,0,1,10,0\"/></Path.Fill></Path>");
+        const file = try testPackageWith(gpa, markup.items, png_file);
+        defer gpa.free(file);
+        var d = try pdf.Document.openXps(gpa, file, .{});
+        defer d.deinit();
+        var counting: @import("../../core/stats.zig").Counting = .{ .child = gpa };
+        var pg = try d.page(counting.allocator(), 0);
+        defer pg.deinit();
+        try testing.expect(counting.peak < 4 << 20);
+    }
+    {
+        // A PNG cut short: decoded aside and dropped, nothing kept.
+        const file = try testPackageWith(gpa, "<Path Data=\"M0,0 L10,0 L10,10 Z\"><Path.Fill><ImageBrush ImageSource=\"/x.png\" Viewbox=\"0,0,256,256\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\"/></Path.Fill></Path>", png_file[0 .. png_file.len / 2]);
+        defer gpa.free(file);
+        var p = try Package.open(gpa, file, .{});
+        defer p.deinit();
+        var counting: @import("../../core/stats.zig").Counting = .{ .child = gpa };
+        var page_arena: std.heap.ArenaAllocator = .init(counting.allocator());
+        defer page_arena.deinit();
+        _ = try p.page(page_arena.allocator(), 0, false);
+        try testing.expect(counting.in_use < 128 << 10);
+    }
 }
 
 test "xps (#979 review 2): through pdf.Document: the image pixel limit forwarded, a mirrored image's pixels drawn mirrored" {

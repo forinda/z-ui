@@ -232,10 +232,28 @@ pub const Document = struct {
         return p.text(gpa);
     }
 
-    fn orientAll(a: std.mem.Allocator, items: []content.Item, screen: anytype) Error!void {
+    /// Each image turned as it's shown. One image drawn many times the
+    /// same way shares one copy (by its pixels and the transform's signs:
+    /// its orientation); copies together within `budget` bytes, past it
+    /// left as stored.
+    fn orientAll(a: std.mem.Allocator, items: []content.Item, screen: anytype, budget: usize) Error!void {
+        const Key = struct { ptr: usize, w: u32, h: u32, signs: u8 };
+        var seen: std.AutoHashMapUnmanaged(Key, Oriented) = .empty;
+        var spent: usize = 0;
         for (items) |*it| if (it.* == .image) {
             const img = &it.image;
-            const o = try orient(a, img.pixels, img.width, img.height, img.transform.then(screen));
+            const m = img.transform.then(screen);
+            var signs: u8 = 0;
+            for ([_]f32{ m.a, m.b, m.c, m.d }) |v| signs = signs * 3 + @as(u8, if (v > 0) 1 else if (v < 0) 2 else 0);
+            const key: Key = .{ .ptr = @intFromPtr(img.pixels.ptr), .w = img.width, .h = img.height, .signs = signs };
+            const o = seen.get(key) orelse blk: {
+                const cost = img.pixels.len * 4;
+                if (cost > budget -| spent) continue;
+                const got = try orient(a, img.pixels, img.width, img.height, m);
+                if (got.pixels.ptr != img.pixels.ptr) spent += cost;
+                try seen.put(a, key, got);
+                break :blk got;
+            };
             img.pixels = o.pixels;
             img.width = o.w;
             img.height = o.h;
@@ -261,7 +279,7 @@ pub const Document = struct {
             // Images turned to how they're shown, as a PDF page's are: a
             // copy of the items, in the page's arena, holding them.
             const items = try a.dupe(content.Item, got.items);
-            try orientAll(a, items, p.shown.screen());
+            try orientAll(a, items, p.shown.screen(), d.opts.limits.max_decoded);
             p.items = items;
             p.spans = got.spans;
             return p;
@@ -312,7 +330,7 @@ pub const Document = struct {
         limits.text_only = how.text_only;
         try content.runWith(d.file, d.cache, a, pg.resources, single orelse data.items, forms, .identity, &out, limits);
         // Images turned to how they're shown, so drawing needn't.
-        try orientAll(a, out.items.items, p.shown.screen());
+        try orientAll(a, out.items.items, p.shown.screen(), d.file.page_left);
         p.items = out.items.items;
         p.spans = out.spans.items;
         return p;
