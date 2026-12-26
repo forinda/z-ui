@@ -241,7 +241,11 @@ fn decodeInto(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, out: Out
     const p = try picks(&h);
     const dw = h.data.?;
     const disp = h.display.?;
-    if (disp.width() * disp.height() > opts.max_pixels or dw.width() * dw.height() > opts.max_pixels) return error.TooLarge;
+    // Sides up to 2^32 each: within u32 and their products saturated.
+    for ([_]Box{ disp, dw }) |b| {
+        if (b.width() > std.math.maxInt(u32) or b.height() > std.math.maxInt(u32)) return error.TooLarge;
+        if (b.width() *| b.height() > opts.max_pixels) return error.TooLarge;
+    }
     const width: u32 = @intCast(disp.width());
     const height: u32 = @intCast(disp.height());
     const n: usize = @intCast(@as(u64, width) * height);
@@ -338,8 +342,12 @@ fn sampleOf(h: *const Header, row: []const u8, nx: u64, c: usize, x: usize) f32 
     };
 }
 
-/// The most a chunk's pixels may outnumber its bytes.
-const max_ratio = 4096;
+/// The most a chunk's pixels may outnumber its bytes (RLE's 64 aside).
+const max_ratio = 2048;
+
+/// The most bytes of pixels a chunk may hold (256 MiB: a 32-line block
+/// of 2 million float RGBA pixels).
+pub const max_chunk = 256 << 20;
 
 /// What decoding a chunk reuses.
 const Scratch = struct {
@@ -380,12 +388,16 @@ fn chunk(s: *Scratch, bytes: []const u8, at: u64, h: *const Header, ti: u64, tj:
     const size = r.int(i32) catch return null;
     if (size < 0) return null;
     const data = r.take(@intCast(size)) catch return null;
-    const raw_size: usize = @intCast(nx * ny * pixel_bytes);
+    // At most `max_chunk` bytes of pixels, and no more than its codec
+    // could make of its bytes: RLE 64 to 1, the others about 1400
+    // (zlib's 1032, PIZ's runs about 410), so a block claiming more is
+    // refused before its room is taken.
+    const raw64 = nx *| ny *| pixel_bytes;
+    if (raw64 > max_chunk) return null;
+    const raw_size: usize = @intCast(raw64);
     if (data.len == raw_size) return data;
-    // No codec here expands past about 1400 to 1 (zlib's 1032, PIZ's
-    // runs about 410): a block claiming more is refused before its room
-    // is taken.
-    if (h.compression == 0 or raw_size > data.len *| max_ratio +| 65536) return null;
+    const ratio: usize = if (h.compression == 1) 64 else max_ratio;
+    if (h.compression == 0 or raw_size > data.len *| ratio +| 65536) return null;
     if (s.raw.len < raw_size) {
         s.gpa.free(s.raw);
         s.raw = &.{};
@@ -1076,4 +1088,23 @@ test "exr (#971): a chunk claiming far more pixels than its bytes could hold is 
     var fba: std.heap.FixedBufferAllocator = .init(&mem);
     const img = try decode(fba.allocator(), &copy, .{});
     for (img.pixels) |p| try testing.expectEqual(@as(u32, 0), p);
+}
+
+test "exr (#971): windows the whole i32 range wide are TooLarge, whatever max_pixels says; a chunk past the cap refused" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/exr/rle_half.exr");
+    var copy: [file.len]u8 = file.*;
+    inline for (.{ "dataWindow", "displayWindow" }) |name| {
+        const at = find(&copy, name);
+        for ([_]i32{ std.math.minInt(i32), std.math.minInt(i32), std.math.maxInt(i32), std.math.maxInt(i32) }, 0..) |v, k| std.mem.writeInt(i32, copy[at + 4 * k ..][0..4], v, .little);
+    }
+    try testing.expectError(error.TooLarge, decode(gpa, &copy, .{}));
+    try testing.expectError(error.TooLarge, decode(gpa, &copy, .{ .max_pixels = std.math.maxInt(u64) }));
+    // One line 2^32 wide, allowed by a caller's max_pixels: still too wide.
+    copy = file.*;
+    inline for (.{ "dataWindow", "displayWindow" }) |name| {
+        const at = find(&copy, name);
+        for ([_]i32{ std.math.minInt(i32), 0, std.math.maxInt(i32), 0 }, 0..) |v, k| std.mem.writeInt(i32, copy[at + 4 * k ..][0..4], v, .little);
+    }
+    try testing.expectError(error.TooLarge, decode(gpa, &copy, .{ .max_pixels = 1 << 40 }));
 }
