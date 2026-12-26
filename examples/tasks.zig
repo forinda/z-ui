@@ -1004,8 +1004,11 @@ pub const App = struct {
         // As tall as it is, from the top: the window's bottom corner,
         // where toasts show, stays clear while it fits.
         const box: Rect = .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = view.y + view.h - rect.y };
-        const card = try w.beginPanel(f, box, .{ .style = f.style("card") orelse .{}, .title = heading });
+        // A card: its title is the header's, named on the group within.
+        const card = try w.beginPanel(f, box, .{ .style = f.style("card") orelse .{} });
         defer card.end();
+        try f.beginNode(.{ .role = .group, .label = heading, .bounds = box });
+        defer f.endNode();
 
         try w.label(f, hl.rect(head_label), heading, .{ .role = .heading });
         // Delete: a destructive action, an outline in the error color.
