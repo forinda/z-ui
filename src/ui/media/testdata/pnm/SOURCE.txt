@@ -1,0 +1,9 @@
+Netpbm fixtures for src/ui/media/pnm.zig's tests (#967), made by
+make_fixtures.py: binary PPM, PGM, PBM and a 16-bit PGM saved by Pillow
+12.1.1 (Ubuntu's python3-pil); plain PPM (maxval 1000, comments), PGM
+and PBM written by the script. Each <name>_<ext>.png is Pillow's decode
+of that file, the pixels expected; the 16-bit one scaled to 8 bits
+rounded, as Netpbm's pamdepth does. PAM files are written in the tests
+(Pillow doesn't read P7).
+
+    python3 -I make_fixtures.py
