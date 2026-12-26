@@ -91,6 +91,17 @@ pub fn loadLocal(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, op
     return .{ .zone = .utc };
 }
 
+/// `Zone.load`'s work (#1005): a zone by its name in the tree.
+pub fn loadNamed(gpa: std.mem.Allocator, name: []const u8, opts: Zone.LoadOptions) error{ NotFound, OutOfMemory }!Zone {
+    // ponytail: Linux only, until #584 and #585 find the tree elsewhere.
+    if (builtin.os.tag != .linux) return error.NotFound;
+    if (name.len == 0 or name[0] == '/') return error.NotFound;
+    var none: std.process.Environ.Map = .init(gpa);
+    defer none.deinit();
+    const env = opts.env orelse &none;
+    return try fromName(gpa, env, .{ .zoneinfo = opts.zoneinfo }, name) orelse error.NotFound;
+}
+
 /// The zone of `path` (`/etc/localtime`), named by its link after
 /// `zoneinfo/`, else by `path`; null when it can't be read.
 fn fromLocaltime(gpa: std.mem.Allocator, path: [:0]const u8) error{OutOfMemory}!?Zone {
@@ -285,6 +296,44 @@ test "TZ a name, with or without a colon: under TZDIR, else the zoneinfo tree" {
     defer l.deinit(testing.allocator);
     try testing.expectEqualStrings("Paris", l.zone.id());
     try testing.expectEqual(7200, julyOffset(&l));
+}
+
+test "#1005: Zone.load: a zone by name, from TZDIR else the tree; hostile names refused" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var t = try Tree.init();
+    defer t.deinit();
+    var a: [512]u8 = undefined;
+    var b: [512]u8 = undefined;
+    const tree = treeOptions(&t, &a, &b).zoneinfo;
+    var z = try Zone.load(testing.allocator, "Europe/Paris", .{ .zoneinfo = tree });
+    defer z.deinit(testing.allocator);
+    try testing.expectEqualStrings("Europe/Paris", z.id());
+    try testing.expectEqual(7200, z.offsetAt(.{ .ns = @as(i128, 1_782_907_200) * std.time.ns_per_s }));
+    // TZDIR first.
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var dir_buf: [512]u8 = undefined;
+    try env.put("TZDIR", try std.fmt.bufPrint(&dir_buf, "{s}/America", .{tree}));
+    var ny = try Zone.load(testing.allocator, "New_York", .{ .env = &env, .zoneinfo = "/nonexistent-zui" });
+    defer ny.deinit(testing.allocator);
+    try testing.expectEqualStrings("New_York", ny.id());
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "zoneinfo/zone1970.tab", .data = "# not a zone\n" });
+    try t.tmp.dir.writeFile(testing.io, .{ .sub_path = "outside", .data = paris });
+    const long: [max_name + 1]u8 = @splat('a');
+    var cwd_buf: [4096]u8 = undefined;
+    const cwd = cwd_buf[0..try std.process.currentPath(testing.io, &cwd_buf)];
+    var abs_buf: [4608]u8 = undefined;
+    const abs = try std.fmt.bufPrint(&abs_buf, "{s}/{s}", .{ cwd, t.path("zoneinfo/Europe/Paris") });
+    for ([_][]const u8{ "", "Nowhere/City", "Europe", "zone1970.tab", "../outside", "Europe/../../outside", "Europe/Paris\x00", abs, &long }) |name| {
+        try testing.expectError(error.NotFound, Zone.load(testing.allocator, name, .{ .zoneinfo = tree }));
+    }
+    // Out of memory: nothing left behind.
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, dir: []const u8) !void {
+            var zz = Zone.load(gpa, "Europe/Paris", .{ .zoneinfo = dir }) catch |e| return if (e == error.NotFound) error.Unexpected else e;
+            zz.deinit(gpa);
+        }
+    }.f, .{tree});
 }
 
 test "TZ an absolute path: read as given, named after zoneinfo/" {

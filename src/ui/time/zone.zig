@@ -171,6 +171,23 @@ pub const Zone = struct {
         return .{ .rule = .{ .posix = try posix_tz.parse(text) }, .name = text };
     }
 
+    /// Where `load` looks: the environment's `$TZDIR` (null: none),
+    /// else `zoneinfo`.
+    pub const LoadOptions = struct {
+        env: ?*const std.process.Environ.Map = null,
+        zoneinfo: []const u8 = "/usr/share/zoneinfo",
+    };
+
+    /// #1005: the zone the tz database names `name` (`Europe/Paris`),
+    /// from `$TZDIR` else `opts.zoneinfo`; the caller frees with
+    /// `deinit`. Untrusted names: empty, absolute, with `..` or a NUL,
+    /// or past `local.max_name` bytes are `NotFound` before any file is
+    /// opened, so is a name with no regular TZif file (the tree's
+    /// `zone1970.tab` too). Linux only (else `NotFound`).
+    pub fn load(gpa: std.mem.Allocator, name: []const u8, opts: LoadOptions) error{ NotFound, OutOfMemory }!Zone {
+        return @import("local.zig").loadNamed(gpa, name, opts);
+    }
+
     /// Frees what `parseTzif` allocated; nothing for other zones.
     pub fn deinit(z: *Zone, gpa: std.mem.Allocator) void {
         if (z.rule == .tzif) {
