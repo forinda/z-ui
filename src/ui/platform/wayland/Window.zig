@@ -3148,6 +3148,21 @@ pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
     }
 }
 
+/// This window's newest grabbing popup but `skip`, where its grab chain
+/// ends; null for none (the window itself).
+fn grabTop(w: *Window, skip: *const Window) ?*Window {
+    const first = w.root();
+    var i = first.others.items.len;
+    while (i > 0) {
+        i -= 1;
+        const p = first.others.items[i];
+        if (p == skip) continue;
+        const role = p.role orelse continue;
+        if (role.owner == w and role.ask.grab and !role.done) return p;
+    }
+    return null;
+}
+
 /// This window's popup `key`; null for none.
 fn popupOf(w: *Window, key: u64) ?*Window {
     for (w.root().others.items) |p| if (p.role) |role| if (role.owner == w and role.ask.key == key) return p;
@@ -3266,8 +3281,10 @@ fn openPopup(w: *Window, over: ?*Window, a: WindowFrame.Popup) Error!void {
     try c.request(p.xdg_surface, op.xdg_surface_get_popup, .{ p.xdg_popup, if (over) |o| o.xdg_surface else w.xdg_surface, pos });
     try c.request(pos, op.positioner_destroy, .{});
     // A grab needs the serial of the press that opened it; without one
-    // (opened from code) the compositor would refuse and close it.
-    if (a.grab and first.input_serial != 0) try c.request(p.xdg_popup, op.popup_grab, .{ p.seat, first.input_serial });
+    // (opened from code) the compositor would refuse and close it. It
+    // must open from the end of the grab chain, else the compositor ends
+    // the connection (not_the_topmost_popup, #921): elsewhere, no grab.
+    if (a.grab and first.input_serial != 0 and w.grabTop(p) == over) try c.request(p.xdg_popup, op.popup_grab, .{ p.seat, first.input_serial });
     try c.request(p.surface, op.surface_commit, .{});
 }
 
@@ -8092,6 +8109,25 @@ test "#392: a submenu: a popup opened from a popup once that one shows, its anch
     try settle(&w);
     try testing.expect(f.find(from, s.popup, op.popup_destroy).? < f.find(from, f.others[0].popup, op.popup_destroy).?);
     try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+}
+
+test "#921: a grabbing popup asked to open from anything but the end of the grab chain opens without the grab" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 1), w.surface, fx(10), fx(10) }); // enter
+    try f.server.request(w.pointer, 3, .{ @as(u32, 77), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try waitFor(&w, .pointer_button);
+    const from = f.log_len;
+    var beside = menu_ask;
+    beside.key = 2;
+    try w.syncPopups(&.{ menu_ask, beside });
+    _ = try waitPlaced(&w, 2);
+    try testing.expectEqual(2, f.others_len);
+    try testing.expect(f.find(from, f.others[0].popup, op.popup_grab) != null);
+    try testing.expectEqual(null, f.find(from, f.others[1].popup, op.popup_grab));
     w.close();
     f.join();
 }

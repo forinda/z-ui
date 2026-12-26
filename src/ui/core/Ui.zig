@@ -2875,6 +2875,19 @@ pub const Frame = struct {
                 break;
             }
         }
+        // #921: a grabbing popup opens from the end of the grab chain (the
+        // last grabbing one asked this frame), as xdg-shell requires, even
+        // when built beside it rather than inside it.
+        if (a.grab) {
+            var k = f.popup_asks.items.len;
+            while (k > 0) {
+                k -= 1;
+                if (f.popup_asks.items[k].grab) {
+                    a.parent = f.popup_asks.items[k].key;
+                    break;
+                }
+            }
+        }
         try f.popup_asks.append(f.arena, a);
         f.layers.items[open[open.len - 1].index].popup = a.key;
         return true;
@@ -6425,6 +6438,30 @@ test "#392: a popup's layer on a surface of its own: out of the window's list, i
     try f.end();
     try testing.expectEqual(1, f.list.commands.items.len);
     try testing.expectEqual(0, f.popup_asks.items.len);
+}
+
+test "#921: two grabbing popups built one after the other: the second opens from the first, the end of the grab chain; a tooltip beside them from the window" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var f = try ui.begin(100, 100, 1);
+    f.popup_native = true;
+    const ask: platform_frame.Popup = .{ .key = 7, .anchor = .{ .x = 0, .y = 0, .w = 10, .h = 10 }, .width = 20, .height = 20, .grab = true };
+    try testing.expect(try f.pushPopup(.popup, ask));
+    try f.popLayer();
+    var second = ask;
+    second.key = 8;
+    try testing.expect(try f.pushPopup(.popup, second));
+    try f.popLayer();
+    var tip = ask;
+    tip.key = 9;
+    tip.grab = false;
+    try testing.expect(try f.pushPopup(.tooltip, tip));
+    try f.popLayer();
+    try f.end();
+    try testing.expectEqual(3, f.popup_asks.items.len);
+    try testing.expectEqual(0, f.popup_asks.items[0].parent);
+    try testing.expectEqual(7, f.popup_asks.items[1].parent);
+    try testing.expectEqual(0, f.popup_asks.items[2].parent);
 }
 
 test "a layer's regions take input before the base's beneath them" {
