@@ -239,6 +239,8 @@ pub const media = struct {
     pub const LoadOptions = @import("media/load.zig").Options;
     pub const LoadError = @import("media/load.zig").Error;
     pub const sniff = @import("media/load.zig").sniff;
+    /// #966: `sniff` with a file name as a hint (a TGA without its footer).
+    pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
@@ -255,6 +257,8 @@ pub const media = struct {
     pub const qoi = @import("media/qoi.zig");
     /// #967: Netpbm images.
     pub const pnm = @import("media/pnm.zig");
+    /// #966: TGA images.
+    pub const tga = @import("media/tga.zig");
     /// ICO and CUR files: the image nearest a size decoded.
     pub const ico = @import("media/ico.zig");
     /// WebP files, lossy and lossless, still or animated.
@@ -522,6 +526,7 @@ test {
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
     _ = @import("media/pnm.zig");
+    _ = @import("media/tga.zig");
     _ = @import("media/ico.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");

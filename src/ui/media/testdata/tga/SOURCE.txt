@@ -1,0 +1,11 @@
+TGA fixtures for src/ui/media/tga.zig's tests (#966), made by
+make_fixtures.py: RGBA, RGB, gray, gray with alpha and 16-colour
+palette images saved by Pillow 12.1.1 (Ubuntu's python3-pil), plain and
+run-length encoded; and files written by the script by hand: 16-bit
+5-5-5 with the attribute bit (bgra16), top-down right-to-left rows
+(topright24), a 16-bit colour map (cmap16) and one without a footer
+(old24). Each .png beside a .tga is Pillow's decode of it, the pixels
+expected, but bgra16's: Pillow reads its attribute bit inverted (set as
+transparent), so the tests write its pixels by the spec instead.
+
+    python3 -I make_fixtures.py

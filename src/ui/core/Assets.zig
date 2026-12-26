@@ -129,12 +129,17 @@ const Entry = struct {
     /// The file as last loaded, and when it was last looked at.
     stamp: ?Stamp = null,
     checked_ms: ?u64 = null,
+    /// A name for bytes that have none (an embedded TGA's, #966): what
+    /// `media.sniffNamed` is given.
+    hint: []const u8 = "",
 };
 
 const Job = struct {
     /// Null once the asset it was for went (`remove`, a newer job).
     entry: ?*Entry,
     source: Source,
+    /// The entry's `hint`, for a source of bytes.
+    hint: []const u8 = "",
     result: Error!Media = error.UnknownAsset,
     /// What the bytes said they are (`load.sniff`), read or not.
     kind: ?load.Kind = null,
@@ -226,7 +231,11 @@ pub fn chose(a: *Assets, id: u32, paths: []const []const u8) error{OutOfMemory}!
 pub fn addEmbedded(a: *Assets, comptime set: type) error{OutOfMemory}!void {
     inline for (comptime std.meta.declarations(set)) |d| {
         const v = @field(set, d);
-        if (@TypeOf(v) == load.Embedded) try a.addBytes(v.name, v.bytes);
+        if (@TypeOf(v) == load.Embedded) {
+            try a.addBytes(v.name, v.bytes);
+            // A TGA without its footer is known by its name (#966).
+            if (v.kind == .tga) a.entries.get(v.name).?.hint = "embedded.tga";
+        }
     }
 }
 
@@ -384,7 +393,7 @@ fn startJob(a: *Assets, e: *Entry, check: ?(?Stamp)) error{OutOfMemory}!void {
         .path => |p| .{ .path = try a.gpa.dupeSentinel(u8, p, 0) },
     };
     errdefer if (source == .path) a.gpa.free(source.path);
-    j.* = .{ .entry = e, .source = source, .check = check };
+    j.* = .{ .entry = e, .source = source, .check = check, .hint = e.hint };
     const io = a.io orelse {
         try a.jobs.append(a.gpa, j);
         e.job = j;
@@ -412,8 +421,10 @@ fn task(a: *Assets, j: *Job) void {
 fn work(a: *Assets, j: *Job) void {
     const result: Error!Media = switch (j.source) {
         .bytes, .owned => |b| blk: {
-            j.kind = load.sniff(b);
-            break :blk load.load(a.gpa, b, a.opts);
+            j.kind = load.sniffNamed(b, j.hint);
+            var o = a.opts;
+            o.name = j.hint;
+            break :blk load.load(a.gpa, b, o);
         },
         .path => |p| blk: {
             j.stamp = a.stampOf(p);
@@ -425,11 +436,12 @@ fn work(a: *Assets, j: *Job) void {
             const bytes = (a.readFile(p, max + 1) catch break :blk error.OutOfMemory) orelse break :blk error.Unreadable;
             defer a.gpa.free(bytes);
             j.read_len = bytes.len;
-            j.kind = load.sniff(bytes);
+            j.kind = load.sniffNamed(bytes, p);
             if (bytes.len > max) break :blk error.TooLarge;
             // A PDF keeps its own copy: the bytes go when this ends.
             var o = a.opts;
             o.borrow = false;
+            o.name = p;
             break :blk load.load(a.gpa, bytes, o);
         },
     };
@@ -897,6 +909,27 @@ test "#881: a built-in set registered whole, each under its declaration's name" 
     try testing.expectEqual(2, a.entries.count());
     try testing.expectEqual(Media.Size{ .w = 13, .h = 7 }, a.get("logo", 1, 0).ready.size());
     try testing.expectEqual(Media.Size{ .w = 16, .h = 16 }, a.get("icon", 1, 0).ready.size());
+}
+
+test "#966: a TGA without its footer, embedded or a file, read by its name" {
+    const old = @embedFile("../media/testdata/tga/old24.tga");
+    const set = struct {
+        pub const old_tga: load.Embedded = .{ .name = "old", .kind = .tga, .bytes = old };
+    };
+    var sc: Scratch = .init();
+    defer sc.tmp.cleanup();
+    try sc.write("old.tga", old);
+    try sc.write("old.bin", old);
+    var a: Assets = .init(testing.allocator);
+    defer a.deinit();
+    try a.addEmbedded(set);
+    try a.addFile("file", sc.path("old.tga"));
+    try a.addFile("nameless", sc.path("old.bin"));
+    try a.addBytes("bytes", old);
+    try testing.expectEqual(Media.Size{ .w = 4, .h = 2 }, a.get("old", 1, 0).ready.size());
+    try testing.expectEqual(Media.Size{ .w = 4, .h = 2 }, a.get("file", 1, 0).ready.size());
+    try testing.expectEqual(error.Unsupported, a.get("nameless", 1, 0).failed.err);
+    try testing.expectEqual(error.Unsupported, a.get("bytes", 1, 0).failed.err);
 }
 
 test "#880 review: a file too large for the budget isn't read again until it changes" {
