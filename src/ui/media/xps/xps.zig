@@ -251,6 +251,9 @@ pub const Package = struct {
 /// The most stops a gradient keeps.
 const max_stops = 64;
 
+/// The longest text a number is read from.
+const max_number = 64;
+
 /// Points an XPS unit.
 const unit: f32 = 72.0 / 96.0;
 
@@ -338,9 +341,12 @@ fn resolve(a: Allocator, dir: []const u8, target: []const u8) Error![]const u8 {
     return out.items;
 }
 
-/// A finite number, or null.
+/// A finite number, or null; past `max_number` bytes (white space
+/// around it too) none, so no attribute is scanned without bound.
 fn number(s: ?[]const u8) ?f32 {
-    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, s orelse return null, " \t\r\n")) catch return null;
+    const t = s orelse return null;
+    if (t.len > max_number) return null;
+    const v = std.fmt.parseFloat(f32, std.mem.trim(u8, t, " \t\r\n")) catch return null;
     return if (std.math.isFinite(v)) v else null;
 }
 
@@ -660,6 +666,7 @@ const Walker = struct {
         const n = w.node(g);
         if (!std.mem.eql(u8, local(n.name), "PathGeometry")) return null;
         const rule: path.FillRule = if (std.mem.eql(u8, n.attr("FillRule") orelse "EvenOdd", "NonZero")) .non_zero else .even_odd;
+        if (!w.scanned(n.attr("Transform") orelse "")) return null;
         const tr: Transform = matrix(n.attr("Transform") orelse "") orelse .identity;
         var b: path.Builder = .init(w.a);
         if (n.attr("Figures")) |f| {
@@ -670,7 +677,6 @@ const Walker = struct {
         // Each figure's first segment and whether it's filled.
         var figures: std.ArrayList(struct { start: usize, filled: bool }) = .empty;
         var unfilled = false;
-        if (!w.scanned(n.attr("Transform") orelse "")) return null;
         figs: for (n.kids) |fig| {
             if (!w.scanned(local(w.node(fig).name))) break;
             if (!std.mem.eql(u8, local(w.node(fig).name), "PathFigure")) continue;
@@ -854,26 +860,17 @@ const Walker = struct {
         const fixed = 4096;
         if (w.reads_left < fixed) return null;
         w.reads_left -= fixed;
-        var charged = false;
-        if (w.pkg.archive.find(name)) |e| {
-            const cost = @max(e.compressed, e.size);
-            if (cost > w.reads_left or e.size > limit) {
-                w.reads_left = if (cost > w.reads_left) 0 else w.reads_left - cost;
-                return null;
-            }
-            w.reads_left -= cost;
-            charged = true;
+        // Pieces as an entry: each piece's sizes, summed, before any.
+        const cost = w.pkg.archive.partCost(name) orelse return null;
+        if (cost > w.reads_left) {
+            w.reads_left = 0;
+            return null;
         }
-        const cap = if (charged) limit else @min(limit, w.reads_left);
-        const data = w.pkg.archive.part(a, name, cap) catch |e| switch (e) {
+        w.reads_left -= cost;
+        return w.pkg.archive.part(a, name, limit) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                if (!charged) w.reads_left -|= cap;
-                return null;
-            },
-        } orelse return null;
-        if (!charged) w.reads_left -|= data.len;
-        return data;
+            else => return null,
+        };
     }
 
     /// An image part, decoded once a page (PNG, JPEG, TIFF); null when it
@@ -2158,4 +2155,28 @@ test "xps (#979 review 2): through pdf.Document: the image pixel limit forwarded
     defer gpa.free(px);
     try near(at(px, 200, 10, 50), .{ 0, 0, 255 }, 8);
     try near(at(px, 200, 190, 50), .{ 255, 0, 0 }, 8);
+}
+
+test "xps (#979 review 4): numbers past their length read as none; a PathGeometry's Transform charged before it's read" {
+    try testing.expectEqual(@as(?f32, 1.5), number("1.5"));
+    var long: [max_number + 1]u8 = @splat(' ');
+    long[0] = '1';
+    try testing.expect(number(&long) == null);
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    try markup.appendSlice(gpa, "<FixedPage.Resources><ResourceDictionary><PathGeometry x:Key=\"g\" Figures=\"M0,0 L1,0 L1,1 Z\" Transform=\"1,0,0,1,0,0");
+    try markup.appendNTimes(gpa, ' ', 100_000);
+    try markup.appendSlice(gpa, "\"/></ResourceDictionary></FixedPage.Resources>");
+    for (0..100) |_| try markup.appendSlice(gpa, "<Path Fill=\"#FF000000\" Data=\"{StaticResource g}\"/>");
+    const file = try testPackage(gpa, markup.items);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_scan = 250_000 } });
+    defer p.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    var shapes: usize = 0;
+    for (c.items) |it| shapes += @intFromBool(it == .shape);
+    try testing.expect(shapes <= 2);
 }

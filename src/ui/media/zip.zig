@@ -208,6 +208,24 @@ pub const Archive = struct {
         return out;
     }
 
+    /// What reading part `name` costs, before anything is inflated: the
+    /// larger of each entry's stored and inflated sizes, summed over its
+    /// pieces (saturating); null when there's no such part.
+    pub fn partCost(a: *const Archive, name: []const u8) ?u64 {
+        if (a.find(name)) |e| return @max(e.compressed, e.size);
+        var buf: [1024]u8 = undefined;
+        var cost: u64 = 0;
+        var n: usize = 0;
+        while (n <= a.entries.len) : (n += 1) {
+            const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return null;
+            const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return null;
+            const e = a.find(piece) orelse a.find(last) orelse break;
+            cost +|= @max(e.compressed, e.size);
+            if (e == a.find(last)) return cost;
+        }
+        return if (n == 0) null else cost;
+    }
+
     /// The OPC part `name`: its entry, or its pieces joined; null when
     /// there's neither. At most `limit` bytes all told.
     pub fn part(a: *const Archive, gpa: std.mem.Allocator, name: []const u8, limit: u64) Error!?[]u8 {
@@ -617,4 +635,18 @@ test "zip (#979): hasName reads the directory's names without allocating" {
     try testing.expect(hasName(@embedFile("testdata/zip/zip64.zip"), has.big));
     for (0..file.len) |n| _ = hasName(file[0..n], has.deflated);
     try testing.expect(!hasName("PK\x03\x04", has.deflated));
+}
+
+test "zip (#979 review): a part's cost before reading: an entry's larger size, a pieced part's summed" {
+    const gpa = testing.allocator;
+    var p = try Archive.open(gpa, @embedFile("testdata/zip/pieces.zip"), .{});
+    defer p.deinit(gpa);
+    const cost = p.partCost("/Documents/1/Pages/1.fpage").?;
+    // Every piece's bytes at least: no less than the part read whole.
+    try testing.expect(cost >= text.len);
+    try testing.expect(p.partCost("/Documents/1/Pages/2.fpage") == null);
+    var a = try Archive.open(gpa, @embedFile("testdata/zip/plain.zip"), .{});
+    defer a.deinit(gpa);
+    const e = a.find("stored.txt").?;
+    try testing.expectEqual(@max(e.compressed, e.size), a.partCost("stored.txt").?);
 }
