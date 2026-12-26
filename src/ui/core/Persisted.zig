@@ -12,6 +12,10 @@
 //! `pub fn upgrade(gpa, old: *Prev) !Next`: an older file is read as its
 //! shape and upgraded step by step. Its bytes are kept as
 //! `<name>.v<old>` by the first save after (never over an earlier one).
+//! A version 1 file with no `value` (and some other key) is read whole
+//! as version 1's shape:
+//! an app's own file from before, `{"version": 1, ...}` beside its
+//! fields, upgraded as any other.
 //!
 //! The file is untrusted: at most `Options.max_bytes`, read without
 //! blocking (a FIFO never waits), anything malformed, of the wrong
@@ -430,7 +434,12 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
             };
             if (v == 0) return .broken;
             if (v > version) return .{ .too_new = v };
-            const jv = obj.get("value") orelse return .broken;
+            // #1004: a version 1 file with no `value` is an app's own
+            // from before it kept its state here (`{"version": 1, ...}`
+            // beside its fields): read whole as version 1's shape, the
+            // `version` key passed over as unknown; one with nothing
+            // beside it says nothing.
+            const jv = obj.get("value") orelse if (v == 1 and obj.count() > 1) j else return .broken;
             inline for (shapes, 1..) |S, k| if (v == k) {
                 var old = value_mod.fromJson(gpa, S, jv) catch |e| switch (e) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -883,6 +892,23 @@ test "#838 Persisted: a version 1 file is upgraded through 2 to 3, a version 2 f
     try testing.expectEqual(20, b.value.total);
     try testing.expectEqualStrings("done", b.value.tags.items[0].items);
     try testing.expectEqual(@as(?u32, 2), b.upgraded_from);
+}
+
+test "#1004 Persisted: a version 1 file with no value, an app's own from before it, is read whole as version 1" {
+    var t: Tmp = .init();
+    defer t.deinit();
+    const P = Persisted(V3, .{ .versions = &.{ V1, V2 } });
+    try t.put("a.json", "{\"version\":1,\"name\":\"Inbox\",\"count\":4}");
+    var a = try P.load(testing.allocator, testing.io, t.path(), "a.json", .{});
+    defer a.deinit();
+    try testing.expectEqualStrings("Inbox", a.value.title.items);
+    try testing.expectEqual(40, a.value.total);
+    try testing.expectEqual(@as(?u32, 1), a.upgraded_from);
+    // Only version 1: a later version always says `value`.
+    try t.put("b.json", "{\"version\":2,\"title\":\"Work\",\"count\":2}");
+    var b = try P.load(testing.allocator, testing.io, t.path(), "b.json", .{});
+    defer b.deinit();
+    try testing.expect(b.problem.? == .kept_aside);
 }
 
 test "#838 Persisted: an upgrade that fails is a file that doesn't read, kept aside" {

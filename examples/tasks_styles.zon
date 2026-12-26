@@ -1,0 +1,19 @@
+// The Tasks example's looks (#1004): named styles over the theme the
+// app picks (the desktop's, light or dark), read at run time
+// (`zui.Styles.load`) and, in a Debug run, again as this file is saved
+// (`zui.LiveStyles`). Colors here are the same in either scheme:
+// shadows and translucent grays.
+.{
+    .styles = .{
+        // The welcome's profile and the issue's drawer: a raised card.
+        .card = .{
+            .radius = 12,
+            .shadows = .{.{ .y = 4, .blur = 16, .color = "#00000030" }},
+        },
+        // An issue's row: a soft shadow under it when hovered.
+        .issue = .{
+            .radius = 10,
+            .states = .{ .hover = .{ .shadows = .{.{ .y = 2, .blur = 8, .color = "#00000026" }} } },
+        },
+    },
+}
