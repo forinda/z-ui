@@ -191,15 +191,20 @@ pub fn combiningClass(cp: u21) u8 {
 }
 
 /// A set of lengths a pattern can have matched from a start: bit k, k
-/// characters.
-const Ends = u64;
+/// characters (text/khmer.zig's and text/myanmar.zig's grammars too).
+pub const Ends = u64;
 
-/// Matches the syllable grammar over `cats` from `at`.
-const Matcher = struct {
+/// Matches the syllable grammar over `cats` from `at`: each step takes
+/// the set of lengths matched so far (`Ends`; bit 0, nothing yet) and
+/// gives the set after it. Lengths stop at 63.
+pub const Matcher = struct {
+    /// The text's categories.
     cats: []const Category,
+    /// Where the syllable starts in `cats`.
     at: usize,
 
-    fn one(m: Matcher, set: Ends, comptime want: []const Category) Ends {
+    /// One character of `want` after each length in `set`.
+    pub fn one(m: Matcher, set: Ends, comptime want: []const Category) Ends {
         var out: Ends = 0;
         var s = set;
         while (s != 0) {
@@ -212,10 +217,13 @@ const Matcher = struct {
         }
         return out;
     }
-    fn opt(m: Matcher, set: Ends, comptime f: fn (Matcher, Ends) Ends) Ends {
+    /// `f` or nothing after each length in `set`.
+    pub fn opt(m: Matcher, set: Ends, comptime f: fn (Matcher, Ends) Ends) Ends {
         return set | f(m, set);
     }
-    fn star(m: Matcher, set: Ends, comptime f: fn (Matcher, Ends) Ends) Ends {
+    /// `f` any number of times after each length in `set`: until no new
+    /// length comes, so at most 64 steps.
+    pub fn star(m: Matcher, set: Ends, comptime f: fn (Matcher, Ends) Ends) Ends {
         var all = set;
         var new = set;
         while (new != 0) {
@@ -347,7 +355,8 @@ const Matcher = struct {
     }
 };
 
-fn longest(e: Ends) usize {
+/// The longest length in `e`; 0 for none.
+pub fn longest(e: Ends) usize {
     return if (e == 0) 0 else 63 - @clz(e);
 }
 

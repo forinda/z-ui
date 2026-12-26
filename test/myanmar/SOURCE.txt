@@ -1,0 +1,22 @@
+Test data for zui's Myanmar shaper (src/ui/text/myanmar.zig's tests). Not part
+of zui's package: build.zig.zon ships src/ only.
+
+Font: Noto Sans Myanmar Regular, as Ubuntu's fonts-noto-core
+20201225-2build1 installs it (/usr/share/fonts/truetype/noto/).
+Copyright The Noto Project Authors; SIL Open Font License 1.1
+(Noto-OFL.txt).
+
+corpus.txt: a script tag and a text per line, tab between: words, then
+strings made at random from the Myanmar block (random.seed(824): built from
+its shaping categories, bases most often, with ZWJ, ZWNJ, U+25CC and a variation selector now and
+then, 120 strings; random.seed(9): any code points of the block, 60
+strings). Made by corpus.py from src/ui/text/indic_tables.zig, run here:
+
+    python3 -I corpus.py ../../src/ui/text/indic_tables.zig > corpus.txt
+
+expected.txt: HarfBuzz 12.3.2's output for each line (Ubuntu's
+libharfbuzz0b, through GObject introspection, gir1.2-harfbuzz-0.0):
+glyph@cluster+advance+x offset+y offset per glyph, in font units.
+Made by shape.py, run here:
+
+    python3 -I shape.py > expected.txt

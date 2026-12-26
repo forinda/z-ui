@@ -21,13 +21,16 @@
 // ponytail: colors are taken as sRGB unless an iCCP profile `icc` reads
 // or gAMA says otherwise; cHRM and cICP are not applied (sRGB output
 // only). 16-bit samples are rounded to 8 (through 12 bits for a gamma or
-// a profile). APNG frames are not read (the first image is).
+// a profile). APNG (#964): `decodeAnimation` composites its frames;
+// `decode` gives the default image.
 
 const std = @import("std");
 const inflate = @import("inflate.zig");
 const icc = @import("icc.zig");
 const srgb = @import("../render/color.zig");
 const Bitmap = @import("../render/Bitmap.zig");
+const Animation = @import("animation.zig").Animation;
+const Frame = @import("animation.zig").Frame;
 
 /// Why a PNG couldn't be decoded.
 pub const Error = error{
@@ -122,25 +125,66 @@ fn passSize(p: [4]u8, w: usize, h: usize) [2]usize {
     return .{ pw, ph };
 }
 
-/// Decodes a PNG file. The caller frees the result with `Image.deinit`.
-pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
-    if (bytes.len < signature.len or !std.mem.eql(u8, bytes[0..signature.len], signature)) return error.Malformed;
-    var header: ?Header = null;
-    var palette: [256][4]u8 = undefined;
-    var palette_len: usize = 0;
+/// An APNG frame's control (fcTL): its place on the canvas, delay and
+/// what happens around it.
+const Control = struct {
+    width: u32,
+    height: u32,
+    x: u32,
+    y: u32,
+    delay_ms: u32,
+    /// After it shows: 0 left, 1 cleared, 2 put back as it was.
+    dispose: u8,
+    /// 0 replaces the region, 1 goes over it.
+    blend: u8,
+};
+
+/// A frame of an APNG: its control and its zlib stream (IDAT's for the
+/// default image when that is the first frame, else its fdATs').
+const FrameData = struct { control: Control, stream: std.ArrayList(u8) = .empty };
+
+/// What the chunks say, before any pixels.
+const Parsed = struct {
+    header: Header,
+    palette: [256][4]u8 = undefined,
+    palette_len: usize = 0,
     // tRNS for gray and RGB: the one color that is transparent.
-    var key: ?[3]u16 = null;
-    var gamma: ?u32 = null;
-    var is_srgb = false;
+    key: ?[3]u16 = null,
+    gamma: ?u32 = null,
+    is_srgb: bool = false,
     // iCCP's profile, inflated: the first chunk's, if it reads.
-    var profile: ?[]u8 = null;
+    profile: ?[]u8 = null,
+    idat: std.ArrayList(u8) = .empty,
+    /// acTL's frame count and plays (0 forever), when it came before
+    /// IDAT; later, the file is a still image.
+    animation: ?struct { frames: u32, plays: u32 } = null,
+    frames: std.ArrayList(FrameData) = .empty,
+    /// Whether the default image (IDAT) is the animation's first frame.
+    default_is_frame: bool = false,
+
+    fn deinit(p: *Parsed, gpa: std.mem.Allocator) void {
+        if (p.profile) |b| gpa.free(b);
+        p.idat.deinit(gpa);
+        for (p.frames.items) |*f| f.stream.deinit(gpa);
+        p.frames.deinit(gpa);
+    }
+};
+
+/// Reads every chunk, checking each, up to IEND.
+/// `animated` off: APNG's chunks passed over unread, so a broken
+/// animation never stands in the default image's way.
+fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, animated: bool) Error!Parsed {
+    if (bytes.len < signature.len or !std.mem.eql(u8, bytes[0..signature.len], signature)) return error.Malformed;
+    var p: Parsed = .{ .header = undefined };
+    var have_header = false;
+    errdefer p.deinit(gpa);
     // PNG allows one iCCP; later ones aren't inflated again (each could
     // inflate a megabyte only to fail its checksum).
     var iccp_seen = false;
-    defer if (profile) |b| gpa.free(b);
-    var idat: std.ArrayList(u8) = .empty;
-    defer idat.deinit(gpa);
     var seen_idat = false;
+    var actl_seen = false;
+    // APNG's sequence numbers: fcTL and fdAT, 0, 1, 2... in order.
+    var seq: u32 = 0;
 
     var pos: usize = signature.len;
     while (true) {
@@ -158,62 +202,265 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
                 return std.mem.eql(u8, k, name);
             }
         }.f;
-        if (header == null) {
+        if (!have_header) {
             if (!is(kind, "IHDR")) return error.Malformed;
-            header = try readHeader(data, opts);
+            p.header = try readHeader(data, opts);
+            have_header = true;
             continue;
         }
-        const h = header.?;
+        const h = p.header;
         if (is(kind, "IHDR")) return error.Malformed;
         if (is(kind, "IEND")) break;
         if (is(kind, "IDAT")) {
+            if (!seen_idat and p.animation != null and p.frames.items.len == 1) p.default_is_frame = true;
             seen_idat = true;
-            try idat.appendSlice(gpa, data);
+            try p.idat.appendSlice(gpa, data);
         } else if (is(kind, "PLTE")) {
-            if (seen_idat or palette_len != 0 or len % 3 != 0 or len == 0 or len / 3 > 256) return error.Malformed;
+            if (seen_idat or p.palette_len != 0 or len % 3 != 0 or len == 0 or len / 3 > 256) return error.Malformed;
             if (h.kind == .gray or h.kind == .gray_alpha) return error.Malformed;
-            palette_len = len / 3;
-            for (0..palette_len) |k| palette[k] = .{ data[3 * k], data[3 * k + 1], data[3 * k + 2], 255 };
+            p.palette_len = len / 3;
+            for (0..p.palette_len) |k| p.palette[k] = .{ data[3 * k], data[3 * k + 1], data[3 * k + 2], 255 };
         } else if (is(kind, "tRNS")) {
             switch (h.kind) {
                 .indexed => {
-                    if (palette_len == 0 or len > palette_len) return error.Malformed;
-                    for (data, 0..) |a, k| palette[k][3] = a;
+                    if (p.palette_len == 0 or len > p.palette_len) return error.Malformed;
+                    for (data, 0..) |a, k| p.palette[k][3] = a;
                 },
                 // Below 16 bits only the low bits count (PNG §11.3.2.1).
                 .gray => {
                     if (len != 2) return error.Malformed;
                     const g = std.mem.readInt(u16, data[0..2], .big) & h.sampleMask();
-                    key = .{ g, g, g };
+                    p.key = .{ g, g, g };
                 },
                 .rgb => {
                     if (len != 6) return error.Malformed;
                     const m = h.sampleMask();
-                    key = .{ std.mem.readInt(u16, data[0..2], .big) & m, std.mem.readInt(u16, data[2..4], .big) & m, std.mem.readInt(u16, data[4..6], .big) & m };
+                    p.key = .{ std.mem.readInt(u16, data[0..2], .big) & m, std.mem.readInt(u16, data[2..4], .big) & m, std.mem.readInt(u16, data[4..6], .big) & m };
                 },
                 // Alpha already: tRNS isn't allowed.
                 else => return error.Malformed,
             }
         } else if (is(kind, "gAMA")) {
             if (len != 4) return error.Malformed;
-            gamma = std.mem.readInt(u32, data[0..4], .big);
+            p.gamma = std.mem.readInt(u32, data[0..4], .big);
         } else if (is(kind, "sRGB")) {
-            is_srgb = true;
+            p.is_srgb = true;
         } else if (is(kind, "iCCP")) {
             // A name of 1 to 79 bytes, NUL, method 0, a zlib stream; one
             // that doesn't read is ignored (gAMA and sRGB then apply).
-            if (!iccp_seen) profile = try iccProfile(gpa, data);
+            if (!iccp_seen) p.profile = try iccProfile(gpa, data);
             iccp_seen = true;
+        } else if (!animated and (is(kind, "acTL") or is(kind, "fcTL") or is(kind, "fdAT"))) {
+            // A still decode: the animation isn't read.
+        } else if (is(kind, "acTL")) {
+            if (actl_seen) return error.Malformed;
+            actl_seen = true;
+            if (len != 8) return error.Malformed;
+            const frames = std.mem.readInt(u32, data[0..4], .big);
+            if (frames == 0) return error.Malformed;
+            // After IDAT the file is a still image (APNG §4.1).
+            if (!seen_idat) p.animation = .{ .frames = frames, .plays = std.mem.readInt(u32, data[4..8], .big) };
+        } else if (is(kind, "fcTL") and p.animation != null) {
+            if (len != 26 or std.mem.readInt(u32, data[0..4], .big) != seq) return error.Malformed;
+            seq +%= 1;
+            const c = try control(data, h);
+            // The default image as the first frame covers the canvas.
+            if (!seen_idat and (c.x != 0 or c.y != 0 or c.width != h.width or c.height != h.height)) return error.Malformed;
+            try p.frames.append(gpa, .{ .control = c });
+        } else if (is(kind, "fdAT") and p.animation != null) {
+            if (len < 4 or std.mem.readInt(u32, data[0..4], .big) != seq) return error.Malformed;
+            seq +%= 1;
+            if (!seen_idat or p.frames.items.len == 0 or (p.frames.items.len == 1 and p.default_is_frame)) return error.Malformed;
+            try p.frames.items[p.frames.items.len - 1].stream.appendSlice(gpa, data[4..]);
         } else if (kind[0] & 0x20 == 0) {
             return error.Unsupported; // an unknown critical chunk
         }
     }
-    const h = header orelse return error.Malformed;
-    if (h.kind == .indexed and palette_len == 0) return error.Malformed;
+    if (!have_header) return error.Malformed;
+    if (p.header.kind == .indexed and p.palette_len == 0) return error.Malformed;
+    if (p.animation) |a| {
+        if (p.frames.items.len != a.frames) return error.Malformed; // a count lying against the chunks
+        for (p.frames.items, 0..) |f, k| if (f.stream.items.len == 0 and !(k == 0 and p.default_is_frame)) return error.Malformed;
+    }
+    return p;
+}
 
+/// An fcTL chunk's data, checked against the canvas.
+fn control(data: []const u8, h: Header) Error!Control {
+    const r = struct {
+        fn u(d: []const u8, at: usize) u32 {
+            return std.mem.readInt(u32, d[at..][0..4], .big);
+        }
+    }.u;
+    const c: Control = .{
+        .width = r(data, 4),
+        .height = r(data, 8),
+        .x = r(data, 12),
+        .y = r(data, 16),
+        .delay_ms = delayOf(std.mem.readInt(u16, data[20..22], .big), std.mem.readInt(u16, data[22..24], .big)),
+        .dispose = data[24],
+        .blend = data[25],
+    };
+    if (c.width == 0 or c.height == 0 or c.dispose > 2 or c.blend > 1) return error.Malformed;
+    if (@as(u64, c.x) + c.width > h.width or @as(u64, c.y) + c.height > h.height) return error.Malformed;
+    return c;
+}
+
+/// A delay of `num`/`den` seconds (a denominator of 0 is 100) in ms;
+/// 10 ms or less shown as 100 ms, as browsers do.
+fn delayOf(num: u16, den: u16) u32 {
+    const d: u32 = if (den == 0) 100 else den;
+    const ms: u32 = (@as(u32, num) * 1000 + d / 2) / d;
+    return if (ms <= 10) 100 else ms;
+}
+
+/// Decodes a PNG file: its default image (an APNG's too). The caller
+/// frees the result with `Image.deinit`.
+pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
+    var p = try parse(gpa, bytes, opts, false);
+    defer p.deinit(gpa);
+    const h = p.header;
+    var col: Colour = undefined;
+    col.init(&p);
+    return .{ .width = h.width, .height = h.height, .pixels = try pixelsOf(gpa, &p, &col, h.width, h.height, p.idat.items) };
+}
+
+/// How much `decodeAnimation` takes on.
+pub const AnimationOptions = struct {
+    /// The most pixels the canvas may have (64 Mi: 8192 × 8192).
+    max_pixels: u64 = 1 << 26,
+    /// The most pixels all frames and the working canvases together may
+    /// have.
+    max_total_pixels: u64 = 1 << 27,
+};
+
+/// Decodes an APNG's animation (#964): each frame composited over the
+/// canvas (blend source or over, then disposed: left, cleared or put
+/// back), the default image left out when it isn't a frame. A PNG
+/// that isn't animated gives its image as the one frame.
+pub fn decodeAnimation(gpa: std.mem.Allocator, bytes: []const u8, opts: AnimationOptions) Error!Animation {
+    var p = try parse(gpa, bytes, .{ .max_pixels = opts.max_pixels }, true);
+    defer p.deinit(gpa);
+    const h = p.header;
+    // Checked: the caps may allow sizes memory can't count.
+    const area = std.math.mul(usize, h.width, h.height) catch return error.TooLarge;
+    var col: Colour = undefined;
+    col.init(&p);
+    const anim = p.animation orelse {
+        // A still image's one frame counts against all of it too.
+        if (area > opts.max_total_pixels) return error.TooLarge;
+        const frames = try gpa.alloc(Frame, 1);
+        errdefer gpa.free(frames);
+        frames[0] = .{ .pixels = try pixelsOf(gpa, &p, &col, h.width, h.height, p.idat.items), .delay_ms = 0 };
+        return .{ .width = h.width, .height = h.height, .frames = frames };
+    };
+    // Every frame a canvas, and the canvas and what one disposal puts
+    // back; a frame at least `min_frame_cost`, so tiny ones count too.
+    const cost = std.math.mul(u64, @as(u64, p.frames.items.len) + 2, @max(area, min_frame_cost)) catch return error.TooLarge;
+    if (cost > opts.max_total_pixels) return error.TooLarge;
+    const canvas = try gpa.alloc(u32, area);
+    defer gpa.free(canvas);
+    @memset(canvas, 0);
+    const saved = try gpa.alloc(u32, area);
+    defer gpa.free(saved);
+    var out: std.ArrayList(Frame) = try .initCapacity(gpa, p.frames.items.len);
+    errdefer {
+        for (out.items) |f| gpa.free(f.pixels);
+        out.deinit(gpa);
+    }
+    for (p.frames.items, 0..) |f, k| {
+        const c = f.control;
+        const stream = if (k == 0 and p.default_is_frame) p.idat.items else f.stream.items;
+        // A first frame's "previous" is the empty canvas (APNG §4.2):
+        // putting it back clears.
+        const dispose = c.dispose;
+        {
+            // The frame's own pixels freed before the canvas is copied:
+            // the budget counts the canvas, what's saved and the frames.
+            const pix = try pixelsOf(gpa, &p, &col, c.width, c.height, stream);
+            defer gpa.free(pix);
+            if (dispose == 2) for (0..c.height) |y| {
+                const at = (c.y + y) * h.width + c.x;
+                @memcpy(saved[at..][0..c.width], canvas[at..][0..c.width]);
+            };
+            for (0..c.height) |y| {
+                const row = canvas[(c.y + y) * h.width + c.x ..][0..c.width];
+                const src = pix[y * c.width ..][0..c.width];
+                if (c.blend == 0) {
+                    @memcpy(row, src);
+                } else for (row, src) |*d, s| {
+                    d.* = over(s, d.*);
+                }
+            }
+        }
+        out.appendAssumeCapacity(.{ .pixels = try gpa.dupe(u32, canvas), .delay_ms = c.delay_ms });
+        for (0..c.height) |y| {
+            const at = (c.y + y) * h.width + c.x;
+            switch (dispose) {
+                1 => @memset(canvas[at..][0..c.width], 0),
+                2 => @memcpy(canvas[at..][0..c.width], saved[at..][0..c.width]),
+                else => {},
+            }
+        }
+    }
+    return .{ .width = h.width, .height = h.height, .frames = try out.toOwnedSlice(gpa), .plays = if (anim.plays == 0) null else anim.plays };
+}
+
+/// What a frame costs at least against `max_total_pixels`: its work
+/// (an inflate, a copy) beside its pixels.
+const min_frame_cost = 4096;
+
+/// Premultiplied `s` over `d`.
+fn over(s: u32, d: u32) u32 {
+    const ia: u32 = 255 - (s >> 24);
+    var o: u32 = 0;
+    inline for ([_]u5{ 0, 8, 16, 24 }) |k| {
+        const c = (s >> k & 0xff) + ((d >> k & 0xff) * ia + 127) / 255;
+        o |= @as(u32, @min(c, 255)) << k;
+    }
+    return o;
+}
+
+/// What the colour chunks make of samples: worked out once a file, its
+/// frames sharing it.
+const Colour = struct {
+    xf: ?icc.Transform,
+    profiled: bool,
+    palette: [256][4]u8,
+    levels: [256]u8,
+    levels16: ?[4096]u8,
+
+    fn init(c: *Colour, p: *const Parsed) void {
+        const h = p.header;
+        // A profile for the image's color space wins over sRGB and gAMA
+        // (PNG §4.3's order: cICP, iCCP, sRGB, gAMA).
+        c.xf = xf: {
+            const pr = icc.parse(p.profile orelse break :xf null) catch break :xf null;
+            const gray = h.kind == .gray or h.kind == .gray_alpha;
+            if (pr.gray != gray) break :xf null;
+            break :xf icc.Transform.init(pr);
+        };
+        c.profiled = if (c.xf) |*t| !t.identity else false;
+        c.palette = p.palette;
+        if (c.profiled) for (c.palette[0..p.palette_len]) |*e| {
+            const o = c.xf.?.map8(e[0..3].*);
+            e.* = .{ o[0], o[1], o[2], e[3] };
+        };
+        const gamma_used = if (p.is_srgb or c.xf != null) null else p.gamma;
+        c.levels = gammaTable(gamma_used);
+        // 16-bit samples get their gamma before they're cut to 8 bits
+        // (dark linear ones would all be 0).
+        c.levels16 = if (h.depth == 16) gammaTable16(gamma_used) else null;
+    }
+};
+
+/// The pixels of a `w` × `h` image in zlib stream `stream`, as the
+/// header, palette and colour chunks say.
+fn pixelsOf(gpa: std.mem.Allocator, p: *const Parsed, col: *const Colour, width: u32, height: u32, stream: []const u8) Error![]u32 {
+    const h = p.header;
     // The rows, filter bytes and all: exactly this long.
-    const w: usize = h.width;
-    const ht: usize = h.height;
+    const w: usize = width;
+    const ht: usize = height;
     // Checked: a caller may allow sizes memory can't count.
     const total = struct {
         fn f(hd: Header, cols: usize, rows: usize) ?usize {
@@ -223,12 +470,12 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     }.f;
     var raw_len: usize = 0;
     if (h.interlaced) {
-        for (passes) |p| {
-            const s = passSize(p, w, ht);
-            if (s[0] > 0) raw_len = std.math.add(usize, raw_len, total(h, s[0], s[1]) orelse return error.TooLarge) catch return error.TooLarge;
+        for (passes) |ps| {
+            const sz = passSize(ps, w, ht);
+            if (sz[0] > 0) raw_len = std.math.add(usize, raw_len, total(h, sz[0], sz[1]) orelse return error.TooLarge) catch return error.TooLarge;
         }
     } else raw_len = total(h, w, ht) orelse return error.TooLarge;
-    const raw = inflate.zlib(gpa, idat.items, raw_len) catch |e| return switch (e) {
+    const raw = inflate.zlib(gpa, stream, raw_len) catch |e| return switch (e) {
         error.TooLarge, error.Truncated => error.Malformed,
         error.Malformed => error.Malformed,
         error.Unsupported => error.Unsupported,
@@ -239,37 +486,26 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
 
     const pixels = try gpa.alloc(u32, std.math.mul(usize, w, ht) catch return error.TooLarge);
     errdefer gpa.free(pixels);
-    // A profile for the image's color space wins over sRGB and gAMA
-    // (PNG §4.3's order: cICP, iCCP, sRGB, gAMA).
-    const xf: ?icc.Transform = xf: {
-        const p = icc.parse(profile orelse break :xf null) catch break :xf null;
-        const gray = h.kind == .gray or h.kind == .gray_alpha;
-        if (p.gray != gray) break :xf null;
-        break :xf icc.Transform.init(p);
+    const ctx: Convert = .{
+        .h = h,
+        .palette = col.palette[0..p.palette_len],
+        .key = p.key,
+        .levels = &col.levels,
+        .levels16 = if (col.levels16) |*t| t else null,
+        .icc = if (col.profiled) &col.xf.? else null,
     };
-    const profiled = if (xf) |*t| !t.identity else false;
-    if (profiled) for (palette[0..palette_len]) |*c| {
-        const o = xf.?.map8(c[0..3].*);
-        c.* = .{ o[0], o[1], o[2], c[3] };
-    };
-    const gamma_used = if (is_srgb or xf != null) null else gamma;
-    const levels = gammaTable(gamma_used);
-    // 16-bit samples get their gamma before they're cut to 8 bits (dark
-    // linear ones would all be 0).
-    const wide = if (h.depth == 16) gammaTable16(gamma_used) else null;
-    const ctx: Convert = .{ .h = h, .palette = palette[0..palette_len], .key = key, .levels = &levels, .levels16 = if (wide) |*t| t else null, .icc = if (profiled) &xf.? else null };
     var at: usize = 0;
     if (h.interlaced) {
-        for (passes) |p| {
-            const s = passSize(p, w, ht);
-            if (s[0] == 0 or s[1] == 0) continue;
-            const n = s[1] * (1 + h.rowBytes(s[0]));
-            try unfilter(h, raw[at..][0..n], s[0], s[1]);
-            for (0..s[1]) |py| {
-                const row = raw[at + py * (1 + h.rowBytes(s[0])) + 1 ..][0..h.rowBytes(s[0])];
-                for (0..s[0]) |px| {
-                    const x = p[0] + px * p[2];
-                    const y = p[1] + py * p[3];
+        for (passes) |ps| {
+            const sz = passSize(ps, w, ht);
+            if (sz[0] == 0 or sz[1] == 0) continue;
+            const n = sz[1] * (1 + h.rowBytes(sz[0]));
+            try unfilter(h, raw[at..][0..n], sz[0], sz[1]);
+            for (0..sz[1]) |py| {
+                const row = raw[at + py * (1 + h.rowBytes(sz[0])) + 1 ..][0..h.rowBytes(sz[0])];
+                for (0..sz[0]) |px| {
+                    const x = ps[0] + px * ps[2];
+                    const y = ps[1] + py * ps[3];
                     pixels[y * w + x] = try ctx.pixel(row, px);
                 }
             }
@@ -282,7 +518,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
             for (0..w) |x| pixels[y * w + x] = try ctx.pixel(row, x);
         }
     }
-    return .{ .width = h.width, .height = h.height, .pixels = pixels };
+    return pixels;
 }
 
 /// The profile in iCCP chunk `data`, inflated (at most
@@ -960,4 +1196,302 @@ test "sizes past what memory can count are too large, never an overflow" {
     std.mem.writeInt(u32, bytes[20..24], (1 << 31) - 1, .big);
     std.mem.writeInt(u32, bytes[29..33], std.hash.Crc32.hash(bytes[12..29]), .big);
     try testing.expectError(error.TooLarge, decode(testing.allocator, bytes, .{ .max_pixels = std.math.maxInt(u64) }));
+}
+
+/// Pillow's APNG `name`.png and its frames `name`_<n>.png (`first` the
+/// first of them in the animation: Pillow counts a default image that
+/// isn't a frame); each frame within 1 of Pillow's in every channel
+/// (Pillow blends in straight alpha, zui premultiplied).
+fn checkAnimation(comptime name: []const u8, comptime first: usize, comptime count: usize, delays: []const u32, plays: ?u32) !void {
+    const gpa = testing.allocator;
+    const a = try decodeAnimation(gpa, @embedFile("testdata/apng/" ++ name ++ ".png"), .{});
+    defer a.deinit(gpa);
+    try testing.expectEqual(count, a.frames.len);
+    try testing.expectEqual(plays, a.plays);
+    inline for (0..count) |k| {
+        const want = try decode(gpa, @embedFile(std.fmt.comptimePrint("testdata/apng/{s}_{d}.png", .{ name, first + k })), .{});
+        defer want.deinit(gpa);
+        try testing.expectEqual(delays[k], a.frames[k].delay_ms);
+        for (want.pixels, a.frames[k].pixels) |wp, gp| inline for ([_]u5{ 0, 8, 16, 24 }) |sh| {
+            const x: i32 = @intCast(wp >> sh & 0xff);
+            const y: i32 = @intCast(gp >> sh & 0xff);
+            if (@abs(x - y) > 1) {
+                std.debug.print("{s} frame {d}: want {x} got {x}\n", .{ name, k, wp, gp });
+                return error.TestExpectedEqual;
+            }
+        };
+    }
+}
+
+test "#964: Pillow's APNGs: dispose none, background and previous, blend source and over, translucent frames, a default image left out" {
+    try checkAnimation("dispose", 0, 4, &.{ 100, 50, 100, 200 }, 3);
+    try checkAnimation("over", 0, 3, &.{ 40, 40, 40 }, null);
+    try checkAnimation("hidden", 1, 2, &.{ 100, 100 }, null);
+    // decode gives the default image, a frame or not.
+    const img = try decode(testing.allocator, @embedFile("testdata/apng/hidden.png"), .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(Bitmap.pack(.{ .r = 9, .g = 9, .b = 9, .a = 255 }), img.pixels[0]);
+}
+
+/// The pieces of a hand-built APNG of 8-bit RGBA.
+const Part = union(enum) {
+    actl: [2]u32,
+    /// sequence, width, height, x, y, delay num, den, dispose, blend
+    fctl: struct { seq: u32, w: u32, h: u32, x: u32 = 0, y: u32 = 0, num: u16 = 1, den: u16 = 10, dispose: u8 = 0, blend: u8 = 0 },
+    /// An image of one straight RGBA colour.
+    idat: struct { w: u32, h: u32, rgba: [4]u8 },
+    fdat: struct { seq: u32, w: u32, h: u32, rgba: [4]u8 },
+};
+
+fn solidStream(al: std.mem.Allocator, w: u32, h: u32, rgba: [4]u8) ![]u8 {
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(al);
+    for (0..h) |_| {
+        try raw.append(al, 0);
+        for (0..w) |_| try raw.appendSlice(al, &rgba);
+    }
+    var z: std.Io.Writer.Allocating = try .initCapacity(al, 64);
+    errdefer z.deinit();
+    var window: [flate.max_window_len]u8 = undefined;
+    var c = try flate.Compress.init(&z.writer, &window, .zlib, .default);
+    try c.writer.writeAll(raw.items);
+    try c.finish();
+    return z.toOwnedSlice();
+}
+
+fn apng(w: u32, h: u32, parts: []const Part) ![]u8 {
+    const al = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(al);
+    try out.appendSlice(al, signature);
+    var ihdr: [13]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0 };
+    std.mem.writeInt(u32, ihdr[0..4], w, .big);
+    std.mem.writeInt(u32, ihdr[4..8], h, .big);
+    try chunk(&out, "IHDR", &ihdr);
+    for (parts) |part| switch (part) {
+        .actl => |a| {
+            var d: [8]u8 = undefined;
+            std.mem.writeInt(u32, d[0..4], a[0], .big);
+            std.mem.writeInt(u32, d[4..8], a[1], .big);
+            try chunk(&out, "acTL", &d);
+        },
+        .fctl => |f| {
+            var d: [26]u8 = undefined;
+            for ([_]u32{ f.seq, f.w, f.h, f.x, f.y }, 0..) |v, k| std.mem.writeInt(u32, d[k * 4 ..][0..4], v, .big);
+            std.mem.writeInt(u16, d[20..22], f.num, .big);
+            std.mem.writeInt(u16, d[22..24], f.den, .big);
+            d[24] = f.dispose;
+            d[25] = f.blend;
+            try chunk(&out, "fcTL", &d);
+        },
+        .idat => |i| {
+            const z = try solidStream(al, i.w, i.h, i.rgba);
+            defer al.free(z);
+            try chunk(&out, "IDAT", z);
+        },
+        .fdat => |f| {
+            const z = try solidStream(al, f.w, f.h, f.rgba);
+            defer al.free(z);
+            const d = try al.alloc(u8, 4 + z.len);
+            defer al.free(d);
+            std.mem.writeInt(u32, d[0..4], f.seq, .big);
+            @memcpy(d[4..], z);
+            try chunk(&out, "fdAT", d);
+        },
+    };
+    try chunk(&out, "IEND", "");
+    return out.toOwnedSlice(al);
+}
+
+fn expectAnimationError(e: Error, w: u32, h: u32, parts: []const Part) !void {
+    const f = try apng(w, h, parts);
+    defer testing.allocator.free(f);
+    try testing.expectError(e, decodeAnimation(testing.allocator, f, .{}));
+}
+
+test "#964: hostile APNGs: sequence numbers out of order or repeated, frames outside the canvas, a count lying, data out of place" {
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const E = error.Malformed;
+    // A count of 2 and one frame; a count of 1 and two.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 2, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 1, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 2, .w = 1, .h = 1, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 0, 0 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    // Out of order, repeated.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 1, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 2, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 1, .w = 1, .h = 1, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 2, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 1, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 1, .w = 1, .h = 1, .rgba = red } } });
+    // Outside the canvas; the default image's frame not the canvas.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 2, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 1, .w = 2, .h = 1, .x = 1 } }, .{ .fdat = .{ .seq = 2, .w = 2, .h = 1, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 1, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1, .x = 1 } }, .{ .idat = .{ .w = 1, .h = 1, .rgba = red } } });
+    // acTL twice.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2, .dispose = 3 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    // fdAT before IDAT, or for the default image's frame; a frame of no data.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .fdat = .{ .seq = 1, .w = 2, .h = 2, .rgba = red } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 2, .h = 2 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fdat = .{ .seq = 1, .w = 2, .h = 2, .rgba = red } } });
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 2, 0 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1 } }, .{ .fctl = .{ .seq = 1, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 2, .w = 1, .h = 1, .rgba = red } } });
+    // A frame's data of another size than its control says.
+    try expectAnimationError(E, 2, 2, &.{ .{ .actl = .{ 1, 0 } }, .{ .idat = .{ .w = 2, .h = 2, .rgba = red } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 1, .w = 2, .h = 2, .rgba = red } } });
+    // Canvas × frames over the budget.
+    const f = try apng(4, 4, &.{ .{ .actl = .{ 1, 0 } }, .{ .fctl = .{ .seq = 0, .w = 4, .h = 4 } }, .{ .idat = .{ .w = 4, .h = 4, .rgba = red } } });
+    defer testing.allocator.free(f);
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * 16 - 1 }));
+    const ok = try decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * min_frame_cost });
+    ok.deinit(testing.allocator);
+    // Tiny frames count as `min_frame_cost` each.
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, f, .{ .max_total_pixels = 3 * min_frame_cost - 1 }));
+}
+
+test "#964: APNG rules: acTL after IDAT a still image, fcTL without acTL ignored, a first frame's dispose previous clears, a denominator of 0 is 100" {
+    const gpa = testing.allocator;
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    const r = Bitmap.pack(.{ .r = 255, .g = 0, .b = 0, .a = 255 });
+    const b = Bitmap.pack(.{ .r = 0, .g = 0, .b = 255, .a = 255 });
+    {
+        const f = try apng(1, 1, &.{ .{ .idat = .{ .w = 1, .h = 1, .rgba = red } }, .{ .actl = .{ 2, 0 } }, .{ .fctl = .{ .seq = 0, .w = 1, .h = 1 } }, .{ .fdat = .{ .seq = 1, .w = 1, .h = 1, .rgba = blue } } });
+        defer gpa.free(f);
+        const a = try decodeAnimation(gpa, f, .{});
+        defer a.deinit(gpa);
+        try testing.expectEqual(1, a.frames.len);
+        try testing.expectEqual(r, a.frames[0].pixels[0]);
+    }
+    {
+        const f = try apng(1, 1, &.{ .{ .fctl = .{ .seq = 7, .w = 9, .h = 9 } }, .{ .idat = .{ .w = 1, .h = 1, .rgba = red } } });
+        defer gpa.free(f);
+        const a = try decodeAnimation(gpa, f, .{});
+        defer a.deinit(gpa);
+        try testing.expectEqual(1, a.frames.len);
+    }
+    {
+        // Frame 1 over the left pixel disposed "previous": as the first
+        // frame it's cleared; frame 2 over the right one sees it gone.
+        const f = try apng(2, 1, &.{
+            .{ .actl = .{ 3, 1 } },
+            .{ .idat = .{ .w = 2, .h = 1, .rgba = blue } },
+            .{ .fctl = .{ .seq = 0, .w = 1, .h = 1, .dispose = 2, .num = 3, .den = 0 } },
+            .{ .fdat = .{ .seq = 1, .w = 1, .h = 1, .rgba = red } },
+            .{ .fctl = .{ .seq = 2, .w = 1, .h = 1, .x = 1, .dispose = 2 } },
+            .{ .fdat = .{ .seq = 3, .w = 1, .h = 1, .rgba = blue } },
+            .{ .fctl = .{ .seq = 4, .w = 1, .h = 1, .blend = 1 } },
+            .{ .fdat = .{ .seq = 5, .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+        });
+        defer gpa.free(f);
+        const a = try decodeAnimation(gpa, f, .{});
+        defer a.deinit(gpa);
+        try testing.expectEqual(@as(?u32, 1), a.plays);
+        try testing.expectEqualSlices(u32, &.{ r, 0 }, a.frames[0].pixels);
+        try testing.expectEqualSlices(u32, &.{ 0, b }, a.frames[1].pixels);
+        // Over a transparent pixel nothing changes: dispose previous put
+        // the right pixel back to empty.
+        try testing.expectEqualSlices(u32, &.{ 0, 0 }, a.frames[2].pixels);
+        try testing.expectEqual(30, a.frames[0].delay_ms);
+    }
+}
+
+test "#964: budgets: a still PNG counted against max_total_pixels; areas and costs past 64 bits refused; a frame's pixels freed before the canvas is copied" {
+    // A plain 2 × 2: four pixels, within four, past three.
+    const still = try apng(2, 2, &.{.{ .idat = .{ .w = 2, .h = 2, .rgba = .{ 1, 2, 3, 255 } } }});
+    defer testing.allocator.free(still);
+    const a = try decodeAnimation(testing.allocator, still, .{ .max_pixels = 4, .max_total_pixels = 4 });
+    a.deinit(testing.allocator);
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, still, .{ .max_pixels = 4, .max_total_pixels = 3 }));
+    // 2^31 - 1 a side, three frames, no caps: the cost overflows u64.
+    const big = 2147483647;
+    const huge = try apng(big, big, &.{
+        .{ .actl = .{ 3, 0 } },
+        .{ .fctl = .{ .seq = 0, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .idat = .{ .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+        .{ .fctl = .{ .seq = 1, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .fdat = .{ .seq = 2, .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+        .{ .fctl = .{ .seq = 3, .w = big, .h = big, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .fdat = .{ .seq = 4, .w = 1, .h = 1, .rgba = .{ 0, 0, 0, 0 } } },
+    });
+    defer testing.allocator.free(huge);
+    const max = std.math.maxInt(u64);
+    try testing.expectError(error.TooLarge, decodeAnimation(testing.allocator, huge, .{ .max_pixels = max, .max_total_pixels = max }));
+    // One 64 × 64 frame: at most three canvases' worth alive at once
+    // (canvas, saved, the frame given back), as its budget counts.
+    const one = try apng(64, 64, &.{
+        .{ .actl = .{ 1, 0 } },
+        .{ .fctl = .{ .seq = 0, .w = 64, .h = 64, .x = 0, .y = 0, .num = 1, .den = 10, .dispose = 0, .blend = 0 } },
+        .{ .idat = .{ .w = 64, .h = 64, .rgba = .{ 9, 9, 9, 255 } } },
+    });
+    defer testing.allocator.free(one);
+    var w: Watch = .{ .child = testing.allocator, .size = 64 * 64 * 4 };
+    const b = try decodeAnimation(w.allocator(), one, .{ .max_total_pixels = 3 * 4096 });
+    b.deinit(w.allocator());
+    try testing.expect(w.peak <= 3);
+}
+
+/// Test helper: an allocator counting how many blocks of `size` bytes are
+/// alive at once (`peak`).
+const Watch = struct {
+    child: std.mem.Allocator,
+    size: usize,
+    live: usize = 0,
+    peak: usize = 0,
+
+    fn allocator(w: *Watch) std.mem.Allocator {
+        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        const p = w.child.rawAlloc(len, a, ra) orelse return null;
+        if (len == w.size) {
+            w.live += 1;
+            w.peak = @max(w.peak, w.live);
+        }
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        return w.child.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const w: *Watch = @ptrCast(@alignCast(ctx));
+        if (m.len == w.size) w.live -= 1;
+        w.child.rawFree(m, a, ra);
+    }
+};
+
+test "#964: a still decode never reads the animation: a broken one leaves the default image" {
+    // acTL then a frame control out of sequence: the animation fails,
+    // the default image is there.
+    const f = try apng(2, 2, &.{
+        .{ .actl = .{ 1, 0 } },
+        .{ .fctl = .{ .seq = 5, .w = 2, .h = 2 } },
+        .{ .idat = .{ .w = 2, .h = 2, .rgba = .{ 1, 2, 3, 255 } } },
+    });
+    defer testing.allocator.free(f);
+    try testing.expectError(error.Malformed, decodeAnimation(testing.allocator, f, .{}));
+    const img = try decode(testing.allocator, f, .{});
+    defer img.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), img.width);
+    try testing.expect(img.pixels[0] != 0);
+}
+
+test "#964: every prefix and byte flips of an APNG never crash; out of memory cleanly" {
+    const seed = @embedFile("testdata/apng/dispose.png");
+    var buf: [1024]u8 = undefined;
+    for (0..seed.len) |n| {
+        if (decodeAnimation(testing.allocator, seed[0..n], .{})) |a| a.deinit(testing.allocator) else |_| {}
+    }
+    for (0..seed.len) |i| for ([_]u8{ 0x01, 0x80 }) |x| {
+        @memcpy(buf[0..seed.len], seed);
+        buf[i] ^= x;
+        fixCrcs(buf[0..seed.len]);
+        if (decodeAnimation(testing.allocator, buf[0..seed.len], .{ .max_pixels = 1 << 16, .max_total_pixels = 1 << 18 })) |a| a.deinit(testing.allocator) else |_| {}
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            const a = try decodeAnimation(gpa, @embedFile("testdata/apng/dispose.png"), .{});
+            a.deinit(gpa);
+        }
+    }.run, .{});
 }

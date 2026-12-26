@@ -22,6 +22,11 @@ const gif = @import("gif.zig");
 const webp = @import("webp.zig");
 const bmp = @import("bmp.zig");
 const ico = @import("ico.zig");
+const qoi = @import("qoi.zig");
+const pnm = @import("pnm.zig");
+const tga = @import("tga.zig");
+const xpm = @import("xpm.zig");
+const tiff = @import("tiff.zig");
 const svg = @import("svg.zig");
 const pdf = @import("pdf/pdf.zig");
 const jpeg2000 = @import("jpeg2000/jpeg2000.zig");
@@ -38,6 +43,18 @@ pub const Kind = enum {
     svg,
     pdf,
     jpeg2000,
+    /// #965: the Quite OK Image format.
+    qoi,
+    /// #967: Netpbm's PBM, PGM, PPM and PAM.
+    pnm,
+    /// #966: Truevision TGA.
+    tga,
+    /// #973: X PixMap 3.
+    xpm,
+    /// #973: X BitMap.
+    xbm,
+    /// #963: TIFF's first image.
+    tiff,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -51,6 +68,12 @@ pub const Kind = enum {
             .svg => "SVG",
             .pdf => "PDF",
             .jpeg2000 => "JPEG 2000",
+            .qoi => "QOI",
+            .pnm => "Netpbm",
+            .tga => "TGA",
+            .xpm => "XPM",
+            .xbm => "XBM",
+            .tiff => "TIFF",
         };
     }
 };
@@ -58,17 +81,23 @@ pub const Kind = enum {
 /// The MIME types of what `load` reads (#883: a file dialog's filter,
 /// what a drop or paste is taken as), the common names of each.
 pub const mimes = [_][]const u8{
-    "image/png",   "image/jpeg",               "image/gif",    "image/webp",    "image/bmp",
-    "image/x-bmp", "image/vnd.microsoft.icon", "image/x-icon", "image/svg+xml", "application/pdf",
-    "image/jp2",   "image/jpx",                "image/j2k",
+    "image/png",               "image/jpeg",               "image/gif",               "image/webp",                    "image/bmp",
+    "image/x-bmp",             "image/vnd.microsoft.icon", "image/x-icon",            "image/svg+xml",                 "application/pdf",
+    "image/jp2",               "image/jpx",                "image/j2k",               "image/qoi",                     "image/x-portable-anymap",
+    "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap", "image/x-portable-arbitrarymap", "image/x-tga",
+    "image/x-targa",           "image/tga",                "image/x-xpixmap",         "image/x-xpm",                   "image/x-xbitmap",
+    "image/x-xbm",             "image/apng",               "image/tiff",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg", "*.pdf",
-    "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG", "*.PDF",
-    "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX", "*.JPF",
+    "*.png", "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
+    "*.PNG", "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
+    "*.jp2", "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
+    "*.qoi", "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
+    "*.PNM", "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
+    "*.tif", "*.tiff", "*.TIF",  "*.TIFF",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -108,6 +137,9 @@ pub const Options = struct {
     /// A PDF keeps the caller's bytes, which must then outlive the
     /// `Media`; off, it keeps a copy of its own.
     borrow: bool = false,
+    /// The file's name or path, a hint (#966): a TGA without its footer
+    /// has no signature and is read only when this ends in `.tga`.
+    name: []const u8 = "",
     /// SVG's own budgets, its `currentColor` and fonts for its text.
     svg: svg.Options = .{},
 };
@@ -164,16 +196,31 @@ pub const Media = struct {
 
 /// The format `bytes` are in, by their signature; null: none known.
 pub fn sniff(bytes: []const u8) ?Kind {
+    return sniffNamed(bytes, "");
+}
+
+/// `sniff`, with the file's name as a hint (#966): a TGA without its
+/// footer has no signature, and is taken only when `name` ends in
+/// `.tga` (any case) and its header reads.
+pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     const starts = std.mem.startsWith;
     if (starts(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
     if (starts(u8, bytes, "\xFF\xD8\xFF")) return .jpeg;
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (starts(u8, bytes, "BM")) return .bmp;
+    if (starts(u8, bytes, qoi.signature)) return .qoi;
+    if (tiff.isTiff(bytes)) return .tiff;
+    if (pnm.sniff(bytes)) return .pnm;
+    if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
+    if (xpm.isXpm(bytes)) return .xpm;
+    if (xpm.isXbm(bytes)) return .xbm;
     if (starts(u8, bytes, jpeg2000.jp2_signature) or starts(u8, bytes, jpeg2000.codestream_signature)) return .jpeg2000;
     // Reserved 0, type 1 (ICO) or 2 (CUR), at least one image.
     if (bytes.len >= 6 and bytes[0] == 0 and bytes[1] == 0 and (bytes[2] == 1 or bytes[2] == 2) and bytes[3] == 0 and (bytes[4] | bytes[5]) != 0) return .ico;
     if (svgRoot(bytes)) return .svg;
+    // By name only after every signature: a TGA's header is loose.
+    if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
     // Last: the loosest match (readers allow junk before the header).
     if (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 1024)], "%PDF-") != null) return .pdf;
     return null;
@@ -220,11 +267,19 @@ fn svgRoot(bytes: []const u8) bool {
 /// Decodes `bytes` as the format `sniff` says. Nothing is borrowed after
 /// it returns, but a PDF's bytes with `Options.borrow`.
 pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Media {
-    const kind = sniff(bytes) orelse return error.Unsupported;
+    const kind = sniffNamed(bytes, opts.name) orelse return error.Unsupported;
     if (bytes.len > opts.max_bytes) return error.TooLarge;
     const total = opts.max_pixels *| 2;
     const value: Media.Value = switch (kind) {
-        .png => .{ .image = try png.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        // #964: an APNG an animation, any other PNG its image; one whose
+        // animation doesn't fit the budget or doesn't read, its default
+        // image, as before animations were read.
+        .png => if (png.decodeAnimation(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_total_pixels = total })) |a|
+            stillOrAnimated(gpa, a)
+        else |err| switch (err) {
+            error.TooLarge, error.Malformed => .{ .image = try png.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+            else => return err,
+        },
         .jpeg => .{ .image = try jpeg.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .bmp => .{ .image = try bmp.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         // ponytail: a cursor's hotspot isn't kept; `ico.decode` has it.
@@ -234,6 +289,12 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .svg => .{ .vector = try svg.parse(gpa, bytes, opts.svg) },
         .pdf => .{ .document = try openPdf(gpa, bytes, opts) },
         .jpeg2000 => .{ .image = try jpeg2000.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels, .max_bytes = jpeg2000Bytes(opts.max_pixels) }) },
+        .qoi => .{ .image = try qoi.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .pnm => .{ .image = try pnm.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .tga => .{ .image = try tga.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .xpm => .{ .image = try xpm.decodeXpm(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .xbm => .{ .image = try xpm.decodeXbm(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .tiff => .{ .image = try tiff.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -283,11 +344,51 @@ const fixtures = struct {
     const pdf_file = @embedFile("testdata/pdf/aes128.pdf");
     const jp2_file = @embedFile("testdata/jpeg2000/rgb_lossy.jp2");
     const j2k_file = @embedFile("testdata/jpeg2000/gray_r1.j2k");
+    const qoi_file = @embedFile("testdata/qoi/rgba.qoi");
+    const pnm_file = @embedFile("testdata/pnm/rgb.ppm");
+    const tga_file = @embedFile("testdata/tga/rgba32_rle.tga");
+    const tga_old = @embedFile("testdata/tga/old24.tga");
+    const xpm_file = @embedFile("testdata/xpm/hex2.xpm");
+    const xbm_file = @embedFile("testdata/xpm/x10.xbm");
+    const apng_file = @embedFile("testdata/apng/dispose.png");
+    const tiff_file = @embedFile("testdata/tiff/lzw.tif");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\"/></svg>";
 };
+
+test "#964: an APNG whose animation doesn't fit, or doesn't read, loads as its default image" {
+    const apng_file = @embedFile("testdata/apng/dispose.png");
+    const still = try png.decode(std.testing.allocator, apng_file, .{});
+    defer still.deinit(std.testing.allocator);
+    // A canvas's worth of pixels: the frames don't fit twice it.
+    var m = try load(std.testing.allocator, apng_file, .{ .max_pixels = @as(u64, still.width) * still.height });
+    defer m.deinit(std.testing.allocator);
+    try std.testing.expect(m.value == .image);
+    try std.testing.expectEqualSlices(u32, still.pixels, m.value.image.pixels);
+}
+
+test "#966: a name ending in .tga never outranks a signature: a cursor whose header also reads as a TGA's" {
+    // A CUR (reserved 0, type 2, one image) whose entry's hotspot and
+    // size read as a 1 × 1, 24-bit true colour TGA header.
+    const cur = [_]u8{ 0, 0, 2, 0, 1, 0, 2, 2, 0, 0, 0, 0, 1, 0, 0x01, 0x00, 0x18, 0x00, 22, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect(tga.headerOk(&cur));
+    try std.testing.expectEqual(Kind.ico, sniffNamed(&cur, "x.tga").?);
+}
+
+test "#966: a TGA without its footer only by its name, never by its content alone" {
+    try testing.expectEqual(@as(?Kind, null), sniff(fixtures.tga_old));
+    try testing.expectEqual(Kind.tga, sniffNamed(fixtures.tga_old, "pics/OLD.TGA").?);
+    try testing.expectEqual(@as(?Kind, null), sniffNamed(fixtures.tga_old, "old.tga.png"));
+    try testing.expectEqual(@as(?Kind, null), sniffNamed("hello, world: not a header", "x.tga"));
+    try testing.expectError(error.Unsupported, load(testing.allocator, fixtures.tga_old, .{}));
+    var m = try load(testing.allocator, fixtures.tga_old, .{ .name = "old.tga" });
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Kind.tga, m.kind);
+    // A footer's TGA with another format's signature in front: that format.
+    try testing.expectEqual(Kind.png, sniffNamed(fixtures.png_file, "x.tga").?);
+}
 
 test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.png, sniff(fixtures.png_file).?);
@@ -301,6 +402,12 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.svg, sniff("<svg/>").?);
     try testing.expectEqual(Kind.pdf, sniff("junk\n%PDF-1.4\n").?);
     try testing.expectEqual(Kind.ico, sniff(&.{ 0, 0, 2, 0, 1, 0 }).?); // a CUR
+    try testing.expectEqual(Kind.qoi, sniff(fixtures.qoi_file).?);
+    try testing.expectEqual(Kind.pnm, sniff(fixtures.pnm_file).?);
+    try testing.expectEqual(Kind.tga, sniff(fixtures.tga_file).?);
+    try testing.expectEqual(Kind.xpm, sniff(fixtures.xpm_file).?);
+    try testing.expectEqual(Kind.xbm, sniff(fixtures.xbm_file).?);
+    try testing.expectEqual(Kind.tiff, sniff(fixtures.tiff_file).?);
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
     for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00WAVE", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
@@ -321,6 +428,12 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.jpeg_file, Kind.jpeg },
         .{ fixtures.bmp_file, Kind.bmp },
         .{ fixtures.webp_still, Kind.webp },
+        .{ fixtures.qoi_file, Kind.qoi },
+        .{ fixtures.pnm_file, Kind.pnm },
+        .{ fixtures.tga_file, Kind.tga },
+        .{ fixtures.xpm_file, Kind.xpm },
+        .{ fixtures.xbm_file, Kind.xbm },
+        .{ fixtures.tiff_file, Kind.tiff },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -330,6 +443,12 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .jpeg => try jpeg.decode(gpa, c[0], .{}),
             .bmp => try bmp.decode(gpa, c[0], .{}),
             .webp => try webp.decode(gpa, c[0], .{}),
+            .qoi => try qoi.decode(gpa, c[0], .{}),
+            .pnm => try pnm.decode(gpa, c[0], .{}),
+            .tga => try tga.decode(gpa, c[0], .{}),
+            .xpm => try xpm.decodeXpm(gpa, c[0], .{}),
+            .xbm => try xpm.decodeXbm(gpa, c[0], .{}),
+            .tiff => try tiff.decode(gpa, c[0], .{}),
             else => unreachable,
         };
         defer want.deinit(gpa);
@@ -343,11 +462,15 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         defer want.deinit(gpa);
         try expectSamePixels(want.image, m.value.image);
     }
-    inline for (.{ .{ fixtures.gif_file, Kind.gif }, .{ fixtures.webp_anim, Kind.webp } }) |c| {
+    inline for (.{ .{ fixtures.gif_file, Kind.gif }, .{ fixtures.webp_anim, Kind.webp }, .{ fixtures.apng_file, Kind.png } }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
         try testing.expectEqual(c[1], m.kind);
-        const want = if (c[1] == .gif) try gif.decode(gpa, c[0], .{}) else try webp.decodeAnimation(gpa, c[0], .{});
+        const want = switch (c[1]) {
+            .gif => try gif.decode(gpa, c[0], .{}),
+            .png => try png.decodeAnimation(gpa, c[0], .{}),
+            else => try webp.decodeAnimation(gpa, c[0], .{}),
+        };
         defer want.deinit(gpa);
         const got = m.value.animation;
         try testing.expect(want.frames.len > 1);

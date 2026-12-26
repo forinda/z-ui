@@ -1,0 +1,11 @@
+/* XPM */
+static const char *keys[] = {
+"6 1 6 1",
+"a c light slate gray m black",
+"b m white g4 gray25 c LightSkyBlue",
+"c g gray50 m white",
+"d m white",
+"e c #fff s background",
+"f c #FFFF00000000",
+"abcdef"
+};

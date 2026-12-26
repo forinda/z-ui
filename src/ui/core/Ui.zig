@@ -1486,9 +1486,11 @@ pub const Frame = struct {
     /// size, scale. The first call starts listing them, so it's empty
     /// until the compositor sends them; a frame is built at each change
     /// (one added, removed or changed). Null where the platform can't say
-    /// (X11 for now). Wayland: wl_output, logical sizes from
-    /// xdg-output where offered; `primary` null. Out of memory: none
-    /// listed this frame.
+    /// (X11 without RandR 1.3). Wayland: wl_output, logical sizes from
+    /// xdg-output where offered; `primary` null. X11 (#958): RandR's lit
+    /// CRTCs, each its first output's name, no description, logical
+    /// sizes at the monitor's scale (`Xft.dpi`'s when set), `primary`
+    /// from GetOutputPrimary. Out of memory: none listed this frame.
     pub fn outputs(f: *Frame) ?[]const platform_frame.Output {
         f.outputs_asked = true;
         if (f.windows) |ws| ws.outputs_want = true;

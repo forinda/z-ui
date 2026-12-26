@@ -239,6 +239,8 @@ pub const media = struct {
     pub const LoadOptions = @import("media/load.zig").Options;
     pub const LoadError = @import("media/load.zig").Error;
     pub const sniff = @import("media/load.zig").sniff;
+    /// #966: `sniff` with a file name as a hint (a TGA without its footer).
+    pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
@@ -251,6 +253,16 @@ pub const media = struct {
     pub const gif = @import("media/gif.zig");
     /// BMP files (and the bitmaps in ICO and CUR) decoded to pixels.
     pub const bmp = @import("media/bmp.zig");
+    /// #965: QOI images.
+    pub const qoi = @import("media/qoi.zig");
+    /// #967: Netpbm images.
+    pub const pnm = @import("media/pnm.zig");
+    /// #966: TGA images.
+    pub const tga = @import("media/tga.zig");
+    /// #973: XPM and XBM images.
+    pub const xpm = @import("media/xpm.zig");
+    /// #963: TIFF images.
+    pub const tiff = @import("media/tiff.zig");
     /// ICO and CUR files: the image nearest a size decoded.
     pub const ico = @import("media/ico.zig");
     /// WebP files, lossy and lossless, still or animated.
@@ -516,6 +528,11 @@ test {
     _ = @import("media/gif.zig");
     _ = @import("media/icc.zig");
     _ = @import("media/bmp.zig");
+    _ = @import("media/qoi.zig");
+    _ = @import("media/pnm.zig");
+    _ = @import("media/tga.zig");
+    _ = @import("media/xpm.zig");
+    _ = @import("media/tiff.zig");
     _ = @import("media/ico.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
@@ -655,6 +672,10 @@ test {
     _ = @import("font/indic.zig");
     _ = @import("text/use.zig");
     _ = @import("font/use.zig");
+    _ = @import("text/khmer.zig");
+    _ = @import("font/khmer.zig");
+    _ = @import("text/myanmar.zig");
+    _ = @import("font/myanmar.zig");
     _ = @import("text/measure.zig");
     _ = @import("text/run.zig");
     _ = @import("text/hit.zig");

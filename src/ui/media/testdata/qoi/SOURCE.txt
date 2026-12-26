@@ -1,0 +1,6 @@
+QOI fixtures for src/ui/media/qoi.zig's tests (#965), made by
+make_fixtures.py with Pillow 12.1.1 (Ubuntu's python3-pil): a 23 × 11
+gradient with runs and alpha, saved as QOI (RGBA, and RGB); each .png
+beside it is Pillow's decode of that QOI, the pixels expected.
+
+    python3 -I make_fixtures.py

@@ -91,6 +91,10 @@ pub const orientation = @import("orientation.zig");
 /// Indic scripts' shaping categories and syllables (Devanagari to
 /// Malayalam), for the Indic shaper (#404).
 pub const indic = @import("indic.zig");
+/// Khmer's syllables and two-part vowels, for the Khmer shaper (#823).
+pub const khmer = @import("khmer.zig");
+/// Myanmar's syllables and categories, for the Myanmar shaper (#824).
+pub const myanmar = @import("myanmar.zig");
 /// Fuzzy matching: subsequence scores and match positions.
 pub const fuzzy = @import("fuzzy.zig");
 /// Letter case (Unicode 17, every script): `upper`, `lower`, `isSmall`,

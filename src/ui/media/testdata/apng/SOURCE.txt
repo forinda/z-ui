@@ -1,0 +1,11 @@
+APNG fixtures for src/ui/media/png.zig's tests (#964), made by
+make_fixtures.py with Pillow 12.1.1 (Ubuntu's python3-pil): dispose.png
+(dispose none, background, previous; blend source and over; delays of
+100, 50, 0 and 200 ms; 3 plays), over.png (translucent frames blended
+over each other) and hidden.png (a default image that isn't a frame).
+Each <name>_<n>.png is a frame as composited: Pillow's, which ffmpeg's
+decode (-fps_mode passthrough) matches pixel for pixel; over.png's are
+ffmpeg's, as Pillow's reader blends translucent frames against the
+spec (the command is in make_fixtures.py).
+
+    python3 -I make_fixtures.py

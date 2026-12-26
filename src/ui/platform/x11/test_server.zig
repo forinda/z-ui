@@ -36,7 +36,8 @@
 //! listing output crtc + 0x100, GetOutputInfo answering), each mode's
 //! size (`mode_sizes`), GetOutputInfo refused or never answered;
 //! QueryPointer (`pointer`); TranslateCoordinates per window
-//! (`window_origins`).
+//! (`window_origins`). #958: outputs' names (`output_names`),
+//! GetOutputPrimary (`primary_output`, `primary_fails`).
 //! The test sends events with `send` and looks at what came with
 //! `count`, `last` and `waitFor`.
 //! #933: TranslateCoordinates from the root through a stack of windows
@@ -190,6 +191,11 @@ pub const Options = struct {
     output_mm: []const [2]u32 = &.{},
     output_fails: bool = false,
     output_unanswered: bool = false,
+    /// #958: each output's name, in `crtcs`' order (past them none);
+    /// GetOutputPrimary's output (0: none), or BadMatch.
+    output_names: []const []const u8 = &.{},
+    primary_output: u32 = 0,
+    primary_fails: bool = false,
     /// #939: QueryPointer's answer: the pointer on the root.
     pointer: [2]i16 = .{ 10, 10 },
     /// #939: TranslateCoordinates' answer for these windows (XID, x, y),
@@ -1144,11 +1150,18 @@ pub const Fake = struct {
                     if (f.opts.output_fails) return f.extError(seq16, randr_major, randr.op.get_output_info);
                     const output = std.mem.readInt(u32, req[4..8], .little);
                     var mm: [2]u32 = .{ 0, 0 };
+                    var name: []const u8 = "";
                     for (f.opts.crtcs, 0..) |c, i| if (c + 0x100 == output and i < f.opts.output_mm.len) {
                         mm = f.opts.output_mm[i];
+                        if (i < f.opts.output_names.len) name = f.opts.output_names[i];
                     };
-                    var b: [40]u8 = undefined;
-                    f.write(randr.testOutput(&b, seq16, mm));
+                    var b: [512]u8 = undefined;
+                    f.write(randr.testOutputNamed(&b, seq16, mm, name));
+                },
+                randr.op.get_output_primary => {
+                    if (f.opts.primary_fails) return f.extError(seq16, randr_major, randr.op.get_output_primary);
+                    std.mem.writeInt(u32, out[8..12], f.opts.primary_output, .little);
+                    f.write(&out);
                 },
                 else => {},
             },

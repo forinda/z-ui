@@ -1945,8 +1945,8 @@ fn colorOf(s: []const u8) ?Color {
     return null;
 }
 
-/// CSS Color 4's named colors.
-const named = std.StaticStringMapWithEql(u24, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+/// CSS Color 4's named colors (XPM's too, #973).
+pub const named = std.StaticStringMapWithEql(u24, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
     .{ "aliceblue", 0xf0f8ff },
     .{ "antiquewhite", 0xfaebd7 },
     .{ "aqua", 0x00ffff },
