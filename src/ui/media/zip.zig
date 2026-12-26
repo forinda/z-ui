@@ -211,18 +211,22 @@ pub const Archive = struct {
     /// What reading part `name` costs, before anything is inflated: the
     /// larger of each entry's stored and inflated sizes, summed over its
     /// pieces with `piece_cost` more each (finding them is work too;
-    /// saturating); null when there's no such part.
-    pub fn partCost(a: *const Archive, name: []const u8) ?u64 {
+    /// saturating); null when there's no such part. The walk stops once
+    /// the cost passes `left`, what the caller may spend: what it gives
+    /// then is past it.
+    pub fn partCost(a: *const Archive, name: []const u8, left: u64) ?u64 {
         if (a.find(name)) |e| return @max(e.compressed, e.size);
         var buf: [1024]u8 = undefined;
         var cost: u64 = 0;
         var n: usize = 0;
         while (n <= a.entries.len) : (n += 1) {
-            const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return null;
-            const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return null;
+            // A name too long to number is no piece: what's found so far
+            // still counts.
+            const piece = std.fmt.bufPrint(&buf, "{s}/[{d}].piece", .{ name, n }) catch return if (n == 0) null else cost;
+            const last = std.fmt.bufPrint(buf[piece.len..], "{s}/[{d}].last.piece", .{ name, n }) catch return if (n == 0) null else cost;
             const e = a.find(piece) orelse a.find(last) orelse break;
             cost +|= piece_cost +| @max(e.compressed, e.size);
-            if (e == a.find(last)) return cost;
+            if (e == a.find(last) or cost > left) return cost;
         }
         return if (n == 0) null else cost;
     }
@@ -645,12 +649,14 @@ test "zip (#979 review): a part's cost before reading: an entry's larger size, a
     const gpa = testing.allocator;
     var p = try Archive.open(gpa, @embedFile("testdata/zip/pieces.zip"), .{});
     defer p.deinit(gpa);
-    const cost = p.partCost("/Documents/1/Pages/1.fpage").?;
+    const cost = p.partCost("/Documents/1/Pages/1.fpage", std.math.maxInt(u64)).?;
+    // A budget passed stops the walk after the first piece.
+    try testing.expect(p.partCost("/Documents/1/Pages/1.fpage", 0).? < cost);
     // Every piece's bytes at least: no less than the part read whole.
     try testing.expect(cost >= text.len);
-    try testing.expect(p.partCost("/Documents/1/Pages/2.fpage") == null);
+    try testing.expect(p.partCost("/Documents/1/Pages/2.fpage", std.math.maxInt(u64)) == null);
     var a = try Archive.open(gpa, @embedFile("testdata/zip/plain.zip"), .{});
     defer a.deinit(gpa);
     const e = a.find("stored.txt").?;
-    try testing.expectEqual(@max(e.compressed, e.size), a.partCost("stored.txt").?);
+    try testing.expectEqual(@max(e.compressed, e.size), a.partCost("stored.txt", 0).?);
 }

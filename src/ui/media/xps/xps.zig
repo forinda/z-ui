@@ -847,6 +847,9 @@ const Walker = struct {
         var list: std.ArrayList(path.Stop) = .empty;
         for (w.node(holder).kids) |s| {
             const sn = w.node(s);
+            // Every child charged, a stop taken or not: a gradient named
+            // many times scans its list each time.
+            if (!w.scanned(sn.attr("Color") orelse "")) break;
             if (!std.mem.eql(u8, local(sn.name), "GradientStop")) continue;
             var c = parseColor(sn.attr("Color") orelse continue) orelse continue;
             c.a = @intFromFloat(@round(@as(f32, @floatFromInt(c.a)) * opacity));
@@ -873,7 +876,7 @@ const Walker = struct {
         if (w.reads_left < fixed) return null;
         w.reads_left -= fixed;
         // Pieces as an entry: each piece's sizes, summed, before any.
-        const cost = w.pkg.archive.partCost(name) orelse return null;
+        const cost = w.pkg.archive.partCost(name, w.reads_left) orelse return null;
         if (cost > w.reads_left) {
             w.reads_left = 0;
             return null;
@@ -2207,5 +2210,25 @@ test "xps (#979 review 5): matrices, colours, points and boxes past their length
     const gpa = testing.allocator;
     var a = try zip.Archive.open(gpa, @embedFile("../testdata/zip/pieces.zip"), .{});
     defer a.deinit(gpa);
-    try testing.expect(a.partCost("/Documents/1/Pages/1.fpage").? >= 2 * zip.piece_cost);
+    try testing.expect(a.partCost("/Documents/1/Pages/1.fpage", std.math.maxInt(u64)).? >= 2 * zip.piece_cost);
+}
+
+test "xps (#979 review 6): a gradient's stops charged to the page's scan, taken or not" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    try markup.appendSlice(gpa, "<FixedPage.Resources><ResourceDictionary><LinearGradientBrush x:Key=\"b\" StartPoint=\"0,0\" EndPoint=\"1,0\"><LinearGradientBrush.GradientStops>");
+    for (0..2000) |_| try markup.appendSlice(gpa, "<GradientStop Color=\"bad\" Offset=\"0\"/>");
+    try markup.appendSlice(gpa, "<GradientStop Color=\"#FF000000\" Offset=\"0\"/></LinearGradientBrush.GradientStops></LinearGradientBrush></ResourceDictionary></FixedPage.Resources>");
+    for (0..20) |_| try markup.appendSlice(gpa, "<Path Fill=\"{StaticResource b}\" Data=\"M0,0 L1,0 L1,1 Z\"/>");
+    const file = try testPackage(gpa, markup.items);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_scan = 100_000 } });
+    defer p.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    var shapes: usize = 0;
+    for (c.items) |it| shapes += @intFromBool(it == .shape);
+    try testing.expect(shapes >= 1 and shapes < 20);
 }
