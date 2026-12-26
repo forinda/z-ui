@@ -304,6 +304,8 @@ pub const App = struct {
     undo_failed: bool = false,
     /// Which of the two failed: the warning says to try it again.
     failed_op: zui.Ui.EditOp = .undo,
+    /// The issue the history's last apply or revert set (null: none).
+    touched: ?u32 = null,
 
     profile: P,
     draft: D,
@@ -395,8 +397,11 @@ pub const App = struct {
     fn renumberRepeats(file: *IssuesFile) void {
         const v = &file.value;
         for (v.issues.items) |it| v.next_number = @max(v.next_number, it.number +| 1);
+        // Where the next search starts: past each number given, wrapping.
+        var cursor = v.next_number;
         for (v.issues.items, 0..) |*it, k| for (v.issues.items[0..k]) |earlier| if (earlier.number == it.number) {
-            it.number = unusedNumber(v.issues.items, v.next_number);
+            it.number = unusedNumber(v.issues.items, cursor);
+            cursor = if (it.number == std.math.maxInt(u32)) 1 else it.number + 1;
             v.next_number = @max(v.next_number, it.number +| 1);
             file.changed(0);
             break;
@@ -466,6 +471,7 @@ pub const App = struct {
     /// Puts a copy of `it` as issue `number`, or takes it out (null), and
     /// sets the next number: all or nothing (`History`'s rule).
     fn setIssue(app: *App, number: u32, it: ?*const Issue, next: u32) !void {
+        app.touched = number;
         const list_ = &app.issues.value.issues;
         const gpa = app.issues.gpa;
         const at = app.find(number);
@@ -500,6 +506,7 @@ pub const App = struct {
     /// couldn't (no memory) says so and offers Undo again.
     fn edit(app: *App, f: *zui.Ui.Frame, op: zui.Ui.EditOp) !void {
         app.toasts.dismiss(app.undo_toast);
+        app.touched = null;
         try app.edited(f, op, app.history.edit(f, app, op));
     }
 
@@ -507,6 +514,7 @@ pub const App = struct {
     /// keys last frame.
     fn undoFromToast(app: *App, f: *zui.Ui.Frame) !void {
         app.toasts.dismiss(app.undo_toast);
+        app.touched = null;
         try app.edited(f, .undo, app.history.undo(app));
     }
 
@@ -518,7 +526,7 @@ pub const App = struct {
                 // The issue in the drawer undone away: nothing left to edit.
                 .issue => |n| if (app.find(n) == null) {
                     app.editing = .none;
-                } else if (!app.draft.changed()) {
+                } else if (app.touched == n and !app.draft.changed()) {
                     // Its form as the issue now is, unless it holds edits.
                     try app.openIssue(f, n);
                 },
@@ -1169,7 +1177,8 @@ pub const App = struct {
             .issue => |n| &app.list()[app.find(n) orelse return],
             else => null,
         };
-        const number = if (old) |o| o.number else next;
+        // A new issue's number unused, even once they've reached the largest.
+        const number = if (old) |o| o.number else unusedNumber(app.list(), next);
         try app.record(try changeOf(app.gpa, number, old, .{
             .number = number,
             .title = v.title,
@@ -1179,7 +1188,7 @@ pub const App = struct {
             .due = v.due,
             .created = if (old) |o| o.created else now,
             .updated = now,
-        }, next, if (old == null) next + 1 else next));
+        }, next, if (old == null) @max(next, number +| 1) else next));
         // Saved: the drawer closes, the toast says so.
         app.editing = .none;
         var buf: [64]u8 = undefined;
@@ -1999,4 +2008,35 @@ test "tasks: an undo of the open issue's saved change puts its form back as the 
     try h.press(.z, .{ .ctrl = true });
     try testing.expectEqualStrings("Write the tutorial", issue(h, 1).?.title.items);
     try testing.expectEqualStrings("Write the tutorial", h.app.draft.values.title.items);
+}
+
+test "tasks: an undo of another issue leaves the open issue's form and its focus alone" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.click(.{ .role = .label, .label = "ZUI-1" });
+    zui.testing.focus(&h.ui, try h.one(.{ .role = .combobox, .label = "Status" }));
+    _ = try h.window();
+    try h.run();
+    const before = h.ui.input.focused;
+    try h.press(.z, .{ .ctrl = true }); // ZUI-2's creation
+    try testing.expect(issue(h, 2) == null);
+    try testing.expect(h.app.editing == .issue);
+    try testing.expectEqual(before, h.ui.input.focused);
+}
+
+test "tasks: a new issue beside the largest number takes an unused one" {
+    const big = std.math.maxInt(u32);
+    const h = try Harness.createWith("{\"version\":1,\"value\":{\"name\":\"Ada Lovelace\",\"email\":\"ada@example.org\",\"key\":\"ZUI\"}}", std.fmt.comptimePrint(
+        "{{\"version\":1,\"value\":{{\"next_number\":1,\"issues\":[{{\"number\":{d},\"title\":\"c\"}}]}}}}",
+        .{big},
+    ));
+    defer h.destroy();
+    try h.run();
+    try h.press(.n, .{ .ctrl = true });
+    try h.fill(.{ .role = .text_input, .label = "Title" }, "Next");
+    try h.press(.s, .{ .ctrl = true });
+    const list = h.app.list();
+    try testing.expectEqual(2, list.len);
+    try testing.expect(list[0].number != list[1].number);
 }
