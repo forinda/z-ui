@@ -363,7 +363,7 @@ fn parseColor(s: []const u8) ?Color {
 /// A brush, resolved: a paint, or an image's.
 const Brush = union(enum) {
     paint: path.Paint,
-    image: struct { img: *const Img, transform: Transform, opacity: f32 },
+    image: struct { img: Img, transform: Transform, opacity: f32 },
 };
 
 const Img = struct { width: u32, height: u32, pixels: []const u32 };
@@ -513,7 +513,7 @@ const Walker = struct {
         if (w.groups >= w.limits.max_groups) return .refused;
         // Room for the group, its mask's end and its own end: those are
         // added past the cap (`put`), so every group opened closes.
-        const ends: usize = 1 + @intFromBool(mask_brush != null);
+        const ends = @as(usize, 1) + @intFromBool(mask_brush != null);
         if (w.items.items.len + w.owed + 1 + ends > w.limits.max_items) return .refused;
         w.groups += 1;
         w.owed += ends;
@@ -558,7 +558,12 @@ const Walker = struct {
         var b: path.Builder = .init(w.a);
         svg.pathData(&b, t, w.segments_left) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
+            else => {
+                // Refused for its length: what was read still spent, so a
+                // resource named again and again can't be read each time.
+                w.segments_left -|= b.segments.items.len;
+                return null;
+            },
         };
         w.segments_left -|= b.segments.items.len;
         return .{ .segments = b.segments.items, .rule = rule };
@@ -717,7 +722,7 @@ const Walker = struct {
 
     /// An image part, decoded once a page (PNG, JPEG, TIFF); null when it
     /// can't be (JPEG XR, broken, over the budget).
-    fn image(w: *Walker, src: []const u8) Error!?*const Img {
+    fn image(w: *Walker, src: []const u8) Error!?Img {
         if (w.text_only) return null;
         const name = try resolve(w.a, w.dir, src);
         const gop = try w.images.getOrPut(w.a, name);
@@ -741,7 +746,8 @@ const Walker = struct {
                 }
             }
         }
-        return if (gop.value_ptr.*) |*m| m else null;
+        // A copy: the map may grow under a brush holding it.
+        return gop.value_ptr.*;
     }
 
     /// Fills `geo` (in an element's space, drawn through `t`) with `brush`.
@@ -1517,4 +1523,55 @@ test "xps (#979 review): the parts read at open held to max_open" {
     try testing.expectError(error.TooLarge, Package.open(gpa, file, .{ .max_open = 64 }));
     var p = try Package.open(gpa, file, .{});
     p.deinit();
+}
+
+test "xps (#979 review): geometry refused for its length still spends the page's segments: one long resource named many times" {
+    const gpa = testing.allocator;
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    try markup.appendSlice(gpa, "<FixedPage.Resources><ResourceDictionary><PathGeometry x:Key=\"g\" Figures=\"M0,0");
+    for (0..6000) |_| try markup.appendSlice(gpa, " L1,1");
+    try markup.appendSlice(gpa, "\"/></ResourceDictionary></FixedPage.Resources>");
+    for (0..200) |_| try markup.appendSlice(gpa, "<Path Fill=\"#FF000000\" Data=\"{StaticResource g}\"/>");
+    const file = try testPackage(gpa, markup.items);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{ .limits = .{ .max_segments = 10_000 } });
+    defer p.deinit();
+    var counting: @import("../../core/stats.zig").Counting = .{ .child = gpa };
+    var arena: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    var shapes: usize = 0;
+    for (c.items) |it| shapes += @intFromBool(it == .shape);
+    try testing.expectEqual(@as(usize, 1), shapes);
+    try testing.expect(counting.peak < 4 << 20);
+}
+
+test "xps (#979 review): brushes keep their image whole while other images are decoded after them" {
+    const gpa = testing.allocator;
+    const pixels = try gpa.alloc(u32, 4 * 3);
+    defer gpa.free(pixels);
+    @memset(pixels, 0xffff0000);
+    const png_file = try @import("../../render/png.zig").encode(gpa, .{ .pixels = pixels, .width = 4, .height = 3, .stride = 4 });
+    defer gpa.free(png_file);
+    var markup: std.ArrayList(u8) = .empty;
+    defer markup.deinit(gpa);
+    // The same part under names that differ in case: an entry each.
+    const names = [_][]const u8{ "/x.png", "/X.png", "/x.Png", "/x.pNg", "/x.pnG", "/X.PNG", "/x.PNG", "/X.Png", "/X.pNg", "/X.pnG", "/x.PNg", "/x.pNG" };
+    for (names[0..10]) |n| try markup.print(gpa, "<Path Data=\"M0,0 L10,0 L10,10 Z\"><Path.Fill><ImageBrush ImageSource=\"{s}\" Viewbox=\"0,0,4,3\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\"/></Path.Fill></Path>", .{n});
+    try markup.print(gpa, "<Glyphs FontUri=\"/f.ttf\" FontRenderingEmSize=\"20\" OriginX=\"10\" OriginY=\"30\" UnicodeString=\"H\"><Glyphs.Fill><ImageBrush ImageSource=\"{s}\" Viewbox=\"0,0,4,3\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\"/></Glyphs.Fill><Glyphs.OpacityMask><ImageBrush ImageSource=\"{s}\" Viewbox=\"0,0,4,3\" Viewport=\"0,0,10,10\" ViewboxUnits=\"Absolute\" ViewportUnits=\"Absolute\"/></Glyphs.OpacityMask></Glyphs>", .{ names[10], names[11] });
+    const file = try testPackageWith(gpa, markup.items, png_file);
+    defer gpa.free(file);
+    var p = try Package.open(gpa, file, .{});
+    defer p.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const c = try p.page(arena.allocator(), 0, false);
+    var images: usize = 0;
+    for (c.items) |it| if (it == .image) {
+        images += 1;
+        try testing.expectEqual(@as(u32, 4), it.image.width);
+        try testing.expectEqual(@as(u32, 3), it.image.height);
+    };
+    try testing.expect(images >= 11);
 }
