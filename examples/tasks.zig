@@ -351,7 +351,9 @@ pub const App = struct {
             else => try zui.Settings.init(gpa, io, config_dir, window_name),
         };
         errdefer window.deinit();
-        var issues = try IssuesFile.load(gpa, io, data_dir, issues_name, .{ .max_bytes = max_bytes });
+        // Every value takes a byte at least: the bytes bound the values, so a
+        // file the old loader took (16 MiB) still reads.
+        var issues = try IssuesFile.load(gpa, io, data_dir, issues_name, .{ .max_bytes = max_bytes, .max_values = max_bytes });
         errdefer issues.deinit();
         renumberRepeats(&issues);
 
@@ -484,6 +486,13 @@ pub const App = struct {
         app.toasts.dismiss(app.undo_toast);
         if (app.history.edit(f, app, op)) |_| {
             app.undo_failed = false;
+            // The issue in the drawer undone away: nothing left to edit.
+            switch (app.editing) {
+                .issue => |n| if (app.find(n) == null) {
+                    app.editing = .none;
+                },
+                else => {},
+            }
         } else |_| {
             app.undo_failed = true;
             if (op == .undo) app.undo_toast = app.toasts.show("Couldn't put it back", .{ .action = "Undo" });
@@ -541,7 +550,12 @@ pub const App = struct {
         // the keyboard.
         app.save_now = false;
         if (app.hasProfile()) {
-            const undo = app.history.actions(f);
+            var undo = app.history.actions(f);
+            // Behind Preferences only a field of theirs undoes, its own typing.
+            if (app.prefs_open) {
+                undo[0].enabled = f.canEdit(.undo);
+                undo[1].enabled = f.canEdit(.redo);
+            }
             const actions = [_]zui.Action{
                 .{ .name = "new", .label = "New Issue", .shortcut = .ctrl(.n), .enabled = !app.prefs_open },
                 .{ .name = "preferences", .label = "Preferences", .shortcut = .ctrl(.comma) },
@@ -1593,6 +1607,41 @@ test "tasks: Ctrl+Z undoes a save, an edit and a status change; Ctrl+Shift+Z red
     try h.press(.z, .{ .ctrl = true, .shift = true });
     try testing.expectEqual(Status.in_progress, issue(h, 1).?.status);
     try testing.expectEqual(Status.done, issue(h, 2).?.status);
+}
+
+test "tasks: an undo that takes away the issue in the drawer closes the drawer" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.click(.{ .role = .label, .label = "ZUI-2" });
+    try testing.expect(h.app.editing == .issue);
+    try h.press(.z, .{ .ctrl = true });
+    try testing.expect(issue(h, 2) == null);
+    try testing.expect(h.app.editing == .none);
+}
+
+test "tasks: behind Preferences, Ctrl+Z and Ctrl+Shift+Z leave the issues alone" {
+    const h = try Harness.create(true);
+    defer h.destroy();
+    try twoIssues(h);
+    try h.press(.comma, .{ .ctrl = true });
+    try testing.expect(h.app.prefs_open);
+    // The Style row, not a text field: nothing in the dialog takes it.
+    zui.testing.focus(&h.ui, try h.one(.{ .role = .combobox, .label = "Style" }));
+    _ = try h.window();
+    try h.run();
+    try h.press(.z, .{ .ctrl = true });
+    try testing.expect(issue(h, 2) != null);
+    try h.press(.escape, .{});
+    try testing.expect(!h.app.prefs_open);
+    try h.press(.z, .{ .ctrl = true });
+    try testing.expect(issue(h, 2) == null);
+    try h.press(.comma, .{ .ctrl = true });
+    zui.testing.focus(&h.ui, try h.one(.{ .role = .combobox, .label = "Style" }));
+    _ = try h.window();
+    try h.run();
+    try h.press(.z, .{ .ctrl = true, .shift = true });
+    try testing.expect(issue(h, 2) == null);
 }
 
 test "tasks: the profile's email must be one, and Preferences edit the profile" {
