@@ -103,6 +103,8 @@ fn parse(bytes: []const u8) Error!Header {
             const dxgi = int(bytes, 128);
             const dimension = int(bytes, 132);
             const array = int(bytes, 140);
+            // miscFlags2's alpha mode: 2, DDS_ALPHA_MODE_PREMULTIPLIED.
+            premultiplied = int(bytes, 144) & 7 == 2;
             data = bytes[148..];
             if (dimension == 4) return error.Unsupported; // 3D
             if (dimension != 2 and dimension != 3) return error.Malformed;
@@ -181,7 +183,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     @memset(pixels, 0);
     const img: Image = .{ .width = h.width, .height = h.height, .pixels = pixels };
     switch (h.format) {
-        .masks => |m| uncompressed(img, h.data, m),
+        .masks => |m| uncompressed(img, h.data, m, h.premultiplied),
         .bc6h => |signed| {
             var px: [16][3]f32 = undefined;
             blocks(img, h.data, 16, struct {
@@ -275,7 +277,7 @@ fn blocks(img: Image, data: []const u8, size: usize, comptime f: anytype, args: 
     };
 }
 
-fn uncompressed(img: Image, data: []const u8, m: Masks) void {
+fn uncompressed(img: Image, data: []const u8, m: Masks, premultiplied: bool) void {
     const bpp = m.bits / 8;
     const pitch = @as(usize, img.width) * bpp;
     for (0..img.height) |y| {
@@ -285,7 +287,8 @@ fn uncompressed(img: Image, data: []const u8, m: Masks) void {
             for (0..bpp) |k| v |= @as(u32, data[y * pitch + x * bpp + k]) << @intCast(8 * k);
             const r = field(v, m.r);
             const p: [4]u8 = if (m.gray) .{ r, r, r, 255 } else .{ r, field(v, m.g), field(v, m.b), 255 };
-            img.pixels[y * img.width + x] = premultiply(.{ p[0], p[1], p[2], if (m.a != 0) field(v, m.a) else 255 });
+            const px: [4]u8 = .{ p[0], p[1], p[2], if (m.a != 0) field(v, m.a) else 255 };
+            img.pixels[y * img.width + x] = if (premultiplied) pack(px) else premultiply(px);
         }
     }
 }
@@ -300,8 +303,10 @@ fn field(v: u32, mask: u32) u8 {
     return @intCast((@as(u64, n) * 255 + top / 2) / top);
 }
 
+/// Colours stored premultiplied, each held to its alpha (a file may not).
 fn pack(p: [4]u8) u32 {
-    return @as(u32, p[3]) << 24 | @as(u32, p[0]) << 16 | @as(u32, p[1]) << 8 | p[2];
+    const a = p[3];
+    return @as(u32, a) << 24 | @as(u32, @min(p[0], a)) << 16 | @as(u32, @min(p[1], a)) << 8 | @min(p[2], a);
 }
 
 fn premultiply(p: [4]u8) u32 {
@@ -877,4 +882,34 @@ test "dds (#970): equal endpoints: BC1's third mode (index 3 transparent), BC4's
     bc4(&.{ 100, 100, 0b00110111, 0, 0, 0, 0, 0 }, true, &a);
     try testing.expectEqual(@as(u8, 255), a[0]);
     try testing.expectEqual(@as(u8, 0), a[1]);
+}
+
+test "dds (#970 review): a DX10 file's premultiplied alpha mode is kept as stored, a straight one multiplied" {
+    const gpa = testing.allocator;
+    var f: [152]u8 = @splat(0);
+    @memcpy(f[0..4], "DDS ");
+    std.mem.writeInt(u32, f[4..8], 124, .little);
+    std.mem.writeInt(u32, f[12..16], 1, .little); // height
+    std.mem.writeInt(u32, f[16..20], 1, .little); // width
+    std.mem.writeInt(u32, f[76..80], 32, .little);
+    std.mem.writeInt(u32, f[80..84], 4, .little); // DDPF_FOURCC
+    @memcpy(f[84..88], "DX10");
+    std.mem.writeInt(u32, f[128..132], 28, .little); // R8G8B8A8_UNORM
+    std.mem.writeInt(u32, f[132..136], 3, .little); // 2D
+    std.mem.writeInt(u32, f[140..144], 1, .little);
+    @memcpy(f[148..152], &[_]u8{ 64, 0, 0, 128 });
+    {
+        const img = try decode(gpa, &f, .{});
+        defer img.deinit(gpa);
+        try testing.expectEqual(@as(u32, 0x80200000), img.pixels[0]);
+    }
+    std.mem.writeInt(u32, f[144..148], 2, .little); // DDS_ALPHA_MODE_PREMULTIPLIED
+    const img = try decode(gpa, &f, .{});
+    defer img.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0x80400000), img.pixels[0]);
+    // A colour past its alpha held to it.
+    @memcpy(f[148..152], &[_]u8{ 200, 0, 0, 128 });
+    const held = try decode(gpa, &f, .{});
+    defer held.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0x80800000), held.pixels[0]);
 }
