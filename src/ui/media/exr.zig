@@ -324,7 +324,8 @@ fn decodeInto(gpa: std.mem.Allocator, bytes: []const u8, opts: Options, out: Out
 fn display(v: [4]f32) u32 {
     const a = v[3];
     if (!(a > 0)) return 0;
-    const inv = if (a >= 1) 1 else 1 / a;
+    // By the alpha as stored, past one too; `tonemap` holds the result's.
+    const inv = 1 / a;
     return tonemap.pixel(v[0] * inv, v[1] * inv, v[2] * inv, a);
 }
 
@@ -1111,4 +1112,11 @@ test "exr (#971): windows the whole i32 range wide are TooLarge, whatever max_pi
         for ([_]i32{ std.math.minInt(i32), 0, std.math.maxInt(i32), 0 }, 0..) |v, k| std.mem.writeInt(i32, copy[at + 4 * k ..][0..4], v, .little);
     }
     try testing.expectError(error.TooLarge, decode(gpa, &copy, .{ .max_pixels = 1 << 40 }));
+}
+
+test "exr (#971 review): alpha past one is divided out as stored before it's held to one" {
+    try testing.expectEqual(display(.{ 1, 1, 1, 1 }), display(.{ 2, 2, 2, 2 }));
+    try testing.expectEqual(display(.{ 0.25, 0.25, 0.25, 1 }), display(.{ 0.5, 0.5, 0.5, 2 }));
+    try testing.expectEqual(@as(u32, 0), display(.{ 1, 1, 1, std.math.nan(f32) }));
+    try testing.expectEqual(display(.{ 0, 0, 0, 1 }), display(.{ 1, 1, 1, std.math.inf(f32) }));
 }
