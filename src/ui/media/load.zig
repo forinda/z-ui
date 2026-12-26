@@ -26,6 +26,7 @@ const qoi = @import("qoi.zig");
 const pnm = @import("pnm.zig");
 const tga = @import("tga.zig");
 const xpm = @import("xpm.zig");
+const tiff = @import("tiff.zig");
 const svg = @import("svg.zig");
 const pdf = @import("pdf/pdf.zig");
 const jpeg2000 = @import("jpeg2000/jpeg2000.zig");
@@ -52,6 +53,8 @@ pub const Kind = enum {
     xpm,
     /// #973: X BitMap.
     xbm,
+    /// #963: TIFF's first image.
+    tiff,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -70,6 +73,7 @@ pub const Kind = enum {
             .tga => "TGA",
             .xpm => "XPM",
             .xbm => "XBM",
+            .tiff => "TIFF",
         };
     }
 };
@@ -82,17 +86,18 @@ pub const mimes = [_][]const u8{
     "image/jp2",               "image/jpx",                "image/j2k",               "image/qoi",                     "image/x-portable-anymap",
     "image/x-portable-bitmap", "image/x-portable-graymap", "image/x-portable-pixmap", "image/x-portable-arbitrarymap", "image/x-tga",
     "image/x-targa",           "image/tga",                "image/x-xpixmap",         "image/x-xpm",                   "image/x-xbitmap",
-    "image/x-xbm",             "image/apng",
+    "image/x-xbm",             "image/apng",               "image/tiff",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
 pub const globs = [_][]const u8{
-    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
-    "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
-    "*.jp2", "*.j2k", "*.j2c",  "*.jpx", "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
-    "*.qoi", "*.QOI", "*.pbm",  "*.pgm", "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
-    "*.PNM", "*.PAM", "*.tga",  "*.TGA", "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
+    "*.png", "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp", "*.ico", "*.cur", "*.svg",  "*.pdf",
+    "*.PNG", "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP", "*.ICO", "*.CUR", "*.SVG",  "*.PDF",
+    "*.jp2", "*.j2k",  "*.j2c",  "*.jpx",  "*.jpf",  "*.JP2", "*.J2K", "*.J2C", "*.JPX",  "*.JPF",
+    "*.qoi", "*.QOI",  "*.pbm",  "*.pgm",  "*.ppm",  "*.pnm", "*.pam", "*.PBM", "*.PGM",  "*.PPM",
+    "*.PNM", "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm", "*.XPM", "*.XBM", "*.apng", "*.APNG",
+    "*.tif", "*.tiff", "*.TIF",  "*.TIFF",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -205,6 +210,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (starts(u8, bytes, "BM")) return .bmp;
     if (starts(u8, bytes, qoi.signature)) return .qoi;
+    if (tiff.isTiff(bytes)) return .tiff;
     if (pnm.sniff(bytes)) return .pnm;
     if (tga.hasFooter(bytes) and tga.headerOk(bytes)) return .tga;
     if (std.ascii.endsWithIgnoreCase(name, ".tga") and tga.headerOk(bytes)) return .tga;
@@ -280,6 +286,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .tga => .{ .image = try tga.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .xpm => .{ .image = try xpm.decodeXpm(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .xbm => .{ .image = try xpm.decodeXbm(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .tiff => .{ .image = try tiff.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -336,6 +343,7 @@ const fixtures = struct {
     const xpm_file = @embedFile("testdata/xpm/hex2.xpm");
     const xbm_file = @embedFile("testdata/xpm/x10.xbm");
     const apng_file = @embedFile("testdata/apng/dispose.png");
+    const tiff_file = @embedFile("testdata/tiff/lzw.tif");
     const svg_file =
         "\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- drawn by hand -->\n" ++
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n" ++
@@ -372,6 +380,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.tga, sniff(fixtures.tga_file).?);
     try testing.expectEqual(Kind.xpm, sniff(fixtures.xpm_file).?);
     try testing.expectEqual(Kind.xbm, sniff(fixtures.xbm_file).?);
+    try testing.expectEqual(Kind.tiff, sniff(fixtures.tiff_file).?);
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
     for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00WAVE", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
@@ -397,6 +406,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.tga_file, Kind.tga },
         .{ fixtures.xpm_file, Kind.xpm },
         .{ fixtures.xbm_file, Kind.xbm },
+        .{ fixtures.tiff_file, Kind.tiff },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -411,6 +421,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .tga => try tga.decode(gpa, c[0], .{}),
             .xpm => try xpm.decodeXpm(gpa, c[0], .{}),
             .xbm => try xpm.decodeXbm(gpa, c[0], .{}),
+            .tiff => try tiff.decode(gpa, c[0], .{}),
             else => unreachable,
         };
         defer want.deinit(gpa);

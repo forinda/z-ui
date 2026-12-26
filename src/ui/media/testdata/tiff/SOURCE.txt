@@ -1,0 +1,14 @@
+TIFF fixtures for media/tiff.zig (#963), made by make_fixtures.py
+(python3 -I make_fixtures.py, in this folder):
+
+- lzw, lzw_pred, lzw_big, deflate_la, packbits_p, jpeg, g3, g4, ccitt_rle,
+  bits_raw, cmyk, big_tiff, rgba_lzw: written by Pillow 12.1 (libtiff 4.7.0).
+- yuv420p, yuv422p: written by ffmpeg 8.0 (raw YCbCr, subsampled).
+- tiled, planar, mm16_pred, orient6, unassoc, assoc, pal4, pal4_8bit,
+  gray2_wiz, fill2, cmyk_k: written by the script's own encoder.
+
+Each .png beside a .tif is libtiff's decode: Pillow's (orient6 turned by
+ImageOps.exif_transpose), except yuv420p, yuv422p and pal4_8bit, read by
+libtiff's TIFFReadRGBAImageOriented through ctypes (Pillow converts YCbCr
+without ReferenceBlackWhite and reads 8-bit colour maps as 16-bit).
+All are test data made for zui; no third-party images.

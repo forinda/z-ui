@@ -832,7 +832,7 @@ fn ycc(y: u8, cb: u8, cr: u8) u32 {
 /// (1 as stored, 2 mirrored, 3 turned half, 4 flipped, 5 transposed,
 /// 6 turned right, 7 transversed, 8 turned left). Frees `img` once it
 /// has made another; on an error `img` is still the caller's.
-fn reorient(gpa: std.mem.Allocator, img: Image, o: u8) Error!Image {
+pub fn reorient(gpa: std.mem.Allocator, img: Image, o: u8) Error!Image {
     if (o <= 1 or o > 8) return img;
     const w: usize = img.width;
     const h: usize = img.height;

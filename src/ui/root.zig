@@ -261,6 +261,8 @@ pub const media = struct {
     pub const tga = @import("media/tga.zig");
     /// #973: XPM and XBM images.
     pub const xpm = @import("media/xpm.zig");
+    /// #963: TIFF images.
+    pub const tiff = @import("media/tiff.zig");
     /// ICO and CUR files: the image nearest a size decoded.
     pub const ico = @import("media/ico.zig");
     /// WebP files, lossy and lossless, still or animated.
@@ -530,6 +532,7 @@ test {
     _ = @import("media/pnm.zig");
     _ = @import("media/tga.zig");
     _ = @import("media/xpm.zig");
+    _ = @import("media/tiff.zig");
     _ = @import("media/ico.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
