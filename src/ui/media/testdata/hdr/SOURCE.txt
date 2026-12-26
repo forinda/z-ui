@@ -1,0 +1,5 @@
+grad.hdr: made with ffmpeg 7 (its `hdr` encoder: new run-length scanlines) from a lavfi gradient:
+  ffmpeg -f lavfi -i "gradients=s=37x23:c0=0x204080:c1=0xffe0a0:seed=7,format=gbrpf32le,geq=r='r(X,Y)*4':g='g(X,Y)*2':b='b(X,Y)*0.5'" -frames:v 1 -c:v hdr grad.hdr
+grad.gbrpf32: ffmpeg's own decode of it, planar float32 G, B, R (no half step added):
+  ffmpeg -i grad.hdr -f rawvideo -pix_fmt gbrpf32le grad.gbrpf32
+Neither is a creative work; both are free to use.
