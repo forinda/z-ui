@@ -1,0 +1,5 @@
+Made by make_fixtures.sh (sh make_fixtures.sh in this folder) with ffmpeg 8.0.1: each <name>.obu
+an AV1 still (OBUs with size fields) from libaom-av1, each <name>.yuv libdav1d's decode of it, its
+planes one after another (Y, then U, then V; 16-bit little-endian samples past 8 bits). The decoder
+matches them sample for sample. What each exercises is in the script and in av1.zig's test. The
+pictures are ffmpeg's test patterns (testsrc2, mandelbrot, noise), free to use.

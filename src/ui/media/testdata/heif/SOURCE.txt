@@ -5,7 +5,7 @@ writer of its own (ISO/IEC 23008-12 and 14496-12 boxes) putting JPEG items (Anne
 - grid: a 2 x 2 grid of 32 x 16 tiles, output 60 x 30, its data in idat.
 - alpha: an alpha auxiliary image (auxl, auxC). prem: the same, premultiplied (prem).
 - turned: clap, irot (a quarter anticlockwise), imir 0 (top to bottom), in that order.
-- av1: an AV1 item (av1C), parsed, not decoded.
+- av1: an AV1 item (av1C) whose four bytes hold no frame: parsed, then refused as Malformed.
 - Hostile: refs (65,025 tiles naming one 4 KiB item), cycle (a grid whose tile is itself), huge (3 x 3 tiles of 8192 x 8192 over the cap),
   mixed (tiles of two sizes), alpha_size (an alpha of another size), colr (a colr 'prof' whose
   bytes aren't a profile).
@@ -15,3 +15,15 @@ against ffmpeg 8.0.1's HEIF reader (its tile grids, clap, irot and imir): within
 JPEG decoders' rounding; imir 0 flips top to bottom, as ffmpeg and libheif read it. ffmpeg doesn't
 read items of several extents (large), so that one's reference is Pillow's alone. No libheif or
 MP4Box here. The pictures (gradients) aren't creative works; all are free to use.
+
+AVIF (#976), made by make_avif.sh (sh make_avif.sh in this folder; it runs python3 -I make_avif.py):
+AV1 stills encoded by ffmpeg 8.0.1's libaom-av1, each <name>.rgba ffmpeg's own reading of it
+(libdav1d, then swscale with bilinear chroma, accurate rounding, full chroma interpolation),
+straight RGBA:
+- basic: ffmpeg's AVIF muxer, 4:2:0, nclx unspecified (BT.601, limited). hbd10: 10 bits.
+  full709: 4:4:4, full range, BT.709 in nclx. mono: 4:0:0.
+- alpha_av1: a colour item and an AV1 alpha item (auxl, auxC), put together by make_avif.py; its
+  alpha the alpha OBUs' (full range) as dav1d decodes them.
+- grid_av1: a 2 x 2 grid of four 32 x 24 AV1 tiles, each a quarter of one picture, the reference
+  ffmpeg's decode of each tile placed by make_avif.py.
+Matched within 2 a channel: the chroma filters' rounding. The pictures are ffmpeg's test patterns.

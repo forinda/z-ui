@@ -21,6 +21,13 @@ pub const Picture = struct {
     height: [3]usize,
     num_planes: usize,
     bit_depth: u5,
+    /// The chroma planes' subsampling, across and down.
+    sub_x: u1 = 0,
+    sub_y: u1 = 0,
+    /// The sequence header's matrix coefficients and range (a container's
+    /// own, such as AVIF's `nclx`, may replace them).
+    matrix: u8 = 2,
+    full_range: bool = false,
 
     pub fn deinit(p: *Picture) void {
         for (p.planes) |x| p.gpa.free(x);
@@ -608,6 +615,10 @@ pub fn apply(gpa: std.mem.Allocator, f: *Frame) !Picture {
         .height = heights,
         .num_planes = np,
         .bit_depth = @intCast(f.seq.color.bit_depth),
+        .sub_x = f.seq.color.subsampling_x,
+        .sub_y = f.seq.color.subsampling_y,
+        .matrix = f.seq.color.matrix_coefficients,
+        .full_range = f.seq.color.color_range,
     };
     errdefer pic.deinit();
     for (0..np) |p| {

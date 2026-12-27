@@ -1,7 +1,6 @@
 #!/bin/sh
 # AV1 fixtures: still pictures encoded by libaom, decoded by dav1d, both
 # through ffmpeg 8 (libaom 3.x, dav1d 1.x). Run in this folder.
-# basic_420.obu came first: testsrc2 64x48, -crf 30 -cpu-used 8.
 set -e
 enc() { # name lavfi-source pix_fmt encoder-options...
   name=$1; src=$2; pix=$3; shift 3
