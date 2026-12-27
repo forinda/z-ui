@@ -36,9 +36,10 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/patterns/toolbar/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/
 // ponytail: text only: a button shows its action's label, or its icon's
-// name when the label is empty; icons drawn come with #418.
-// ponytail: one row, left to right; a vertical toolbar and right-to-left
-// layout come with a layout direction.
+// name when the label is empty (`Action.icon` is a name, with no lookup
+// to a `zui.icons.Icon` yet); a lookup table the app passes when asked.
+// ponytail: one row, left to right in a right-to-left frame too; a
+// vertical toolbar and a mirrored row when an app needs them.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");
