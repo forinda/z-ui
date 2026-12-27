@@ -1535,6 +1535,12 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     try testing.expect(app.prefs_open);
     try testing.expect(find(&ui, .list, "Pages") != null);
     try testing.expect(find(&ui, .group, "Appearance") != null);
+    // #1038: open, it passes the audit.
+    {
+        var audit = try zui.testing.audit(gpa, .fromUi(&ui, w1.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{});
+    }
     // The whole switch row is the switch.
     var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w2.close();
@@ -1550,6 +1556,11 @@ test "widgets (#698): Ctrl+, opens the Preferences dialog: pages in a sidebar, a
     const advanced = find(&ui, .button, "Advanced").?;
     try testing.expect(advanced.state.expandable and !advanced.state.expanded);
     try testing.expect(find(&ui, .@"switch", "Show hidden files") == null); // closed: not built
+    {
+        var audit = try zui.testing.audit(gpa, .fromUi(&ui, w3.bitmap()));
+        defer audit.deinit();
+        try audit.expectAccessible(.{});
+    }
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
     click(&w4, advanced.bounds);

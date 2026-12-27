@@ -186,6 +186,12 @@ pub const PreferencesDialog = struct {
     /// The first node of the page shown, once `next` gave it.
     page_nodes: ?usize = null,
     opts_open: *bool,
+    /// Close pressed this frame (built in `begin`, taken at `end`).
+    close_pressed: bool = false,
+    /// Opened this frame: the search field takes the focus at `end`.
+    opening: bool = false,
+    /// The search field's id this frame (`.none` where not built).
+    search: Id = .none,
 
     /// The row a search picked while it is sought: its page's builder
     /// opens what hides it (an expander row) so it can be focused.
@@ -218,7 +224,8 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
     std.debug.assert(pages.len > 0); // a dialog of no pages
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
-    if (open.* and !st.was_open) {
+    const opening = open.* and !st.was_open;
+    if (opening) {
         prefs.query.clearRetainingCapacity();
         prefs.seek = null;
         prefs.result = 0;
@@ -242,7 +249,12 @@ pub fn beginPreferencesDialog(f: *Ui.Frame, comptime src: std.builtin.SourceLoca
     } else if (narrow != prefs.narrow) {
         fold(prefs, pages, narrow);
     }
-    var d: PreferencesDialog = .{ .f = f, .id = id, .gpa = gpa, .prefs = prefs, .pages = pages, .opts = opts, .inside = in, .dialog = dlg, .view = undefined, .opts_open = open };
+    var d: PreferencesDialog = .{ .f = f, .id = id, .gpa = gpa, .prefs = prefs, .pages = pages, .opts = opts, .inside = in, .dialog = dlg, .view = undefined, .opts_open = open, .opening = opening };
+    // Close, on the title's row: built first, so Tab reaches it before
+    // what's under it, as it reads (#1038); its press taken at `end`.
+    const th = common.controlHeight(f);
+    const ty = in.y - th - @round(f.theme.spacing.sm * s);
+    d.close_pressed = try button.iconButton(f, @src(), .{ .x = in.x + in.w - th, .y = ty, .w = th, .h = th }, lucide.x, "Close", .{ .variant = .flat });
     var body = in;
     if (!narrow) {
         const side = @round(@min(sidebar_w * s, in.w * 0.4));
@@ -284,6 +296,7 @@ fn sidebar(d: *PreferencesDialog, rect: Rect) !void {
     const gap = @round(f.theme.spacing.md * s);
     const pad = @round(f.theme.spacing.md * s);
     const sr = try search_field.searchField(f, @src(), .{ .x = rect.x, .y = rect.y, .w = rect.w, .h = row_h }, d.gpa, &prefs.query, .{ .placeholder = "Search Preferences", .delay_ms = 0 });
+    d.search = sr.id;
     const lr: Rect = .{ .x = rect.x, .y = rect.y + row_h + gap, .w = rect.w, .h = @max(0, rect.h - row_h - gap) };
     if (prefs.query.items.len == 0) {
         var sel = prefs.page;
@@ -382,12 +395,10 @@ fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
         f.escape_taken = true;
         break;
     };
-    // Close, on the title's row.
-    const in = d.inside;
-    const th = common.controlHeight(f);
-    const y = in.y - th - @round(f.theme.spacing.sm * f.scale);
-    if (try button.iconButton(f, @src(), .{ .x = in.x + in.w - th, .y = y, .w = th, .h = th }, lucide.x, "Close", .{ .variant = .flat })) d.opts_open.* = false;
+    if (d.close_pressed) d.opts_open.* = false;
     try d.dialog.end();
+    // Opened: the search field, not Close (built first for Tab's order).
+    if (d.opening and d.search != .none) f.focus(d.search);
     f.popId();
 }
 
@@ -721,6 +732,31 @@ test "#698: narrow, the sidebar and the page fold into one navigation: the pages
     try testing.expect(s.shows("appearance"));
     try testing.expect(s.node(.list, "Pages") != null);
     try testing.expect(s.node(.list_item, "Appearance").?.state.selected);
+}
+
+test "#1038: the dialog passes the accessibility audit, on a page, with results and narrow, dark, light and high contrast" {
+    inline for (.{ Theme.dark, Theme.light, Theme.dark.highContrast() }) |theme| {
+        for ([_][2]f32{ .{ 0, 800 }, .{ 1, 800 }, .{ 0, 420 } }) |c| {
+            const searching = c[0] == 1;
+            var s: Scene = .{ .w = c[1], .h = 520 };
+            try s.t.init();
+            defer s.deinit();
+            s.t.ui.reduced_motion = true;
+            s.t.ui.theme = theme;
+            try s.frame();
+            if (searching) {
+                s.typeText("dark");
+                try s.frame();
+            }
+            s.rendering = true;
+            try s.frame();
+            const b = try s.t.render(&s.f);
+            defer testing.allocator.free(b.pixels);
+            var found = try audit.audit(testing.allocator, .fromFrame(&s.f, b));
+            defer found.deinit();
+            try found.expectAccessible(.{});
+        }
+    }
 }
 
 test "#698: goldens, wide and narrow, dark, light and high contrast" {
