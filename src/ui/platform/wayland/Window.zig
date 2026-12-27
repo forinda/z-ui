@@ -1503,8 +1503,9 @@ pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
         .minimize => try c.request(w.toplevel, op.toplevel_set_minimized, .{}),
         .maximize => try c.request(w.toplevel, op.toplevel_set_maximized, .{}),
         .unmaximize => try c.request(w.toplevel, op.toplevel_unset_maximized, .{}),
-        // ponytail: no output picked (null: the compositor's choice); an
-        // output argument when apps can list monitors.
+        // ponytail: no output picked (null: the compositor's choice);
+        // apps list outputs now (#924), so an output on the request
+        // (`Request.fullscreen` naming one) when an app asks.
         .fullscreen => try c.request(w.toplevel, op.toplevel_set_fullscreen, .{@as(u32, 0)}),
         .unfullscreen => try c.request(w.toplevel, op.toplevel_unset_fullscreen, .{}),
         .close => w.events.push(.close),
