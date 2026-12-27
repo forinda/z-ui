@@ -468,6 +468,7 @@ const signup = @import("signup");
 const tasks = @import("tasks");
 const showcase = @import("showcase");
 const widgets = @import("widgets");
+const custom = @import("custom");
 
 /// An app's picture: its path under the folder given (without `.png`),
 /// the window's size, and how it gets there (`Ctx.done` when it has).
@@ -791,6 +792,7 @@ pub const app_shots = [_]AppShot{
     .{ .path = "examples/showcase", .width = 640, .height = 480, .drive = showcaseFirst },
     .{ .path = "examples/showcase_hc", .width = 640, .height = 480, .high_contrast = true, .drive = showcaseFirst },
     .{ .path = "examples/widgets", .width = 720, .height = 480, .drive = first(widgets.App) },
+    .{ .path = "examples/custom", .width = 400, .height = 420, .drive = first(custom.App) },
     .{ .path = "tutorials/tasks/01-window", .width = 1280, .height = 800, .drive = tutorialEmpty },
     .{ .path = "tutorials/tasks/02-issues", .width = 1280, .height = 800, .drive = tutorialIssues },
     .{ .path = "tutorials/tasks/03-validation", .width = 1280, .height = 800, .drive = tutorialValidation },

@@ -652,4 +652,4 @@ const khmer_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansK
 /// test/myanmar's files `text/myanmar.zig`'s tests read (#824).
 const myanmar_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansMyanmar-Regular.ttf" };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom" };

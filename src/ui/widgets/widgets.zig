@@ -181,6 +181,20 @@ pub const DropZoneResult = @import("drop_zone.zig").Result;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;
+/// For an app's own widget (#1041): 0..1 gliding toward 1 while `on`
+/// and 0 while not, on the kit's transition (a hover fading, a check
+/// coming); `glide` a value to its target the same way; `appear` 0 the
+/// first frame it's asked for, rising to 1; `hoverFill` the theme's
+/// control color fading to its hover color under the pointer. Each keyed
+/// by an id of its own (`Id.of(id, @src(), n)`); all jump under reduced
+/// motion.
+pub const transition = @import("common.zig").transition;
+pub const glide = @import("common.zig").glide;
+pub const appear = @import("common.zig").appear;
+pub const hoverFill = @import("common.zig").hoverFill;
+/// Whether the frame's event `n` (a key or text) goes to the widget
+/// `id`, whose `interact` gave `i` (#1041): the focused one when it came.
+pub const sentTo = @import("common.zig").sentTo;
 pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;

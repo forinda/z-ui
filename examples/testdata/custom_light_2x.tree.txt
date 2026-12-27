@@ -1,0 +1,16 @@
+label "Volume" @32,32 110x37
+slider "Volume" = "40" @32,93 192x192
+label "40%" @32,309 64x34
+button "Reset" @32,367 123x50
+label "Color" @256,32 79x37
+slider "Color" = "hue 210°, saturation 60%" @256,93 256x256
+label "#66b3ff" @256,373 107x34
+label "Plays this week" @32,441 224x37
+image "Plays this week" (Mon 3, Tue 5, Wed 2, Thu 8, Fri 6, Sat 9, Sun 4) @32,502 560x240
+label "Mon" @32,706 70x36
+label "Tue" @114,706 70x36
+label "Wed" @195,706 70x36
+label "Thu" @277,706 70x36
+label "Fri" @359,706 70x36
+label "Sat" @441,706 70x36
+label "Sun" @522,706 70x36
