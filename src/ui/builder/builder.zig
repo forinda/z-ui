@@ -1904,7 +1904,9 @@ pub fn Ui(comptime App: type) type {
                             if (p.width.kind == .fit) st.width = .grow;
                         },
                         .toolbar, .menu_bar => {
-                            st.height = .fixed(ch);
+                            // A hidden menu bar (#1043) takes no room: shown,
+                            // it lies over what's below at its rect.
+                            st.height = .fixed(if (a.kind == .menu_bar and hiddenBar(p)) 0 else ch);
                             if (p.width.kind == .fit) st.width = .grow;
                         },
                         .menu_button, .split_button => {
@@ -2559,7 +2561,11 @@ pub fn Ui(comptime App: type) type {
                                 try ui.sent.append(f.arena, .{ .at = f.events.len, .msg = m(d), .ack = .{ .heard = heard, .value = d } });
                         },
                         .toolbar => try w.toolbar(f, @src(), r, itemsAt(w.ToolbarItem, a), optsOf(w.ToolbarOptions, p, a.path)),
-                        .menu_bar => _ = try w.menuBar(f, @src(), r, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path)),
+                        .menu_bar => {
+                            var at = r;
+                            if (hiddenBar(p)) at.h = w.controlHeight(f);
+                            _ = try w.menuBar(f, @src(), at, itemsAt(w.Menu, a), optsOf(w.MenuOptions, p, a.path));
+                        },
                         .menu_button => _ = try w.menuButton(f, @src(), r, a.text, itemsAt(w.MenuItem, a), optsOf(w.MenuButtonOptions, p, a.path)),
                         .split_button => {
                             const from = f.semantics.nodes.items.len;
@@ -2828,6 +2834,12 @@ fn scaledTracks(arena: std.mem.Allocator, given: []const layout.Track, n: usize,
 }
 
 /// `O` (a widget's Options) from `p`'s fields of the same names.
+/// Whether a node's props hide it as a menu bar does (#1043).
+fn hiddenBar(p: anytype) bool {
+    const T = @typeInfo(@TypeOf(p)).pointer.child;
+    return if (comptime @hasField(T, "hidden")) p.hidden else false;
+}
+
 fn optsOf(comptime O: type, p: anytype, key: u64) O {
     var o: O = .{};
     inline for (@typeInfo(O).@"struct".field_names) |n| {
