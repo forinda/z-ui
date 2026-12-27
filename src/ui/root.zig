@@ -119,6 +119,11 @@ pub const Derived = state.Derived;
 /// loaded, stale, failed, retried, mutations rolled back when refused
 /// (`core/Resource.zig`).
 pub const Resource = @import("core/Resource.zig").Resource;
+/// An app's own work off the frame thread, its progress and result heard
+/// in frames (a startup splash; #1022): `core/Task.zig`.
+pub const Task = @import("core/Task.zig").Task;
+/// What a `Task`'s function reports through, and what frames read of it.
+pub const task = @import("core/Task.zig");
 /// Why a `Resource` key has no value: the fetch didn't start, the
 /// network failed, the status wasn't 2xx, or the body didn't parse.
 pub const ResourceFailure = @import("core/Resource.zig").Failure;
@@ -553,6 +558,7 @@ test {
     _ = @import("core/cldr.zig");
     _ = @import("widgets/table.zig");
     _ = @import("widgets/ellipse.zig");
+    _ = @import("core/Task.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
     _ = @import("time/time.zig");
