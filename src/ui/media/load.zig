@@ -350,7 +350,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         } },
         .exr => .{ .image = try exr.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .icns => .{ .image = try icns.decode(gpa, bytes, .{ .size = opts.icon_size, .max_pixels = opts.max_pixels }) },
-        // ponytail: AV1 and HEVC items Unsupported until their codecs.
+        // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
