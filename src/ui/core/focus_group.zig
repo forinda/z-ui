@@ -91,7 +91,7 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
             // Sent to a member: a frame built by hand has no targets.
             const from = if (f.targets.len == f.events.len) f.targets[k] else in.focused;
             if (from == .none or from != in.focused) continue;
-            const to = step(in.neighbours(id), e.key.sym, opts, f.direction == .rtl) orelse continue;
+            const to = step(in.neighbours(id), e.key.sym, opts) orelse continue;
             if (to == from) continue;
             f.focusAfter(to, k);
             in.focus_by_key = true;
@@ -103,10 +103,12 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
 }
 
 /// Where `key` moves focus from the focused member (`n`); null for a
-/// key that doesn't move it, or focus outside the group. Right to left
-/// (`rtl`, #379), Left is forward and Right back, as the members are
-/// laid out from the right.
-fn step(n: Input.Neighbours, key: Key, opts: Options, rtl: bool) ?Id {
+/// key that doesn't move it, or focus outside the group. Members laid
+/// out from the right (`Neighbours.reversed`: a right-to-left frame's
+/// mirrored layout, #379) make Left forward and Right back; a group a
+/// right-to-left frame still lays out from the left keeps Right forward.
+fn step(n: Input.Neighbours, key: Key, opts: Options) ?Id {
+    const rtl = n.reversed;
     if (!n.seen) return null;
     const across = opts.orientation != .vertical;
     const down = opts.orientation != .horizontal;
@@ -175,9 +177,14 @@ const t_ui = @import("../widgets/test_ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 
 /// A focusable widget at x = 30 × `k`.
+/// Tests' layout: members from the right in a right-to-left frame,
+/// unless `ltr_anyway` (a widget that doesn't mirror).
+var ltr_anyway = false;
+
 fn item(f: *Ui.Frame, k: usize) !Id {
     const id = f.id(@src(), k);
-    const r: Rect = .{ .x = @floatFromInt(30 * k), .y = 0, .w = 20, .h = 20 };
+    const x: f32 = @floatFromInt(30 * k);
+    const r: Rect = .{ .x = if (f.direction == .rtl and !ltr_anyway) 180 - x else x, .y = 0, .w = 20, .h = 20 };
     _ = try f.interact(id, r, .{ .click = true, .focus = true });
     try f.describe(.{ .id = id, .role = .button, .bounds = r });
     return id;
@@ -273,6 +280,21 @@ test "#379: right to left, Left moves to the next member and Right to the one be
     _ = try press(&t, &.{}, .{}, null);
     _ = try press(&t, &.{ .tab, .tab }, .{}, null);
     for ([_]struct { Key, usize }{ .{ .left, 1 }, .{ .left, 2 }, .{ .right, 1 }, .{ .down, 2 }, .{ .up, 1 } }) |c| {
+        const r = try press(&t, &.{c[0]}, .{}, null);
+        try testing.expectEqual(r[0].members[c[1]], r[1]);
+    }
+}
+
+test "#379 review: a group a right-to-left frame lays out from the left keeps Right forward" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    ltr_anyway = true;
+    defer ltr_anyway = false;
+    _ = try press(&t, &.{}, .{}, null);
+    _ = try press(&t, &.{ .tab, .tab }, .{}, null);
+    for ([_]struct { Key, usize }{ .{ .right, 1 }, .{ .right, 2 }, .{ .left, 1 } }) |c| {
         const r = try press(&t, &.{c[0]}, .{}, null);
         try testing.expectEqual(r[0].members[c[1]], r[1]);
     }
