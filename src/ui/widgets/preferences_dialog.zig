@@ -396,9 +396,12 @@ fn endPreferencesDialog(f: *Ui.Frame, d: *PreferencesDialog) !void {
         break;
     };
     if (d.close_pressed) d.opts_open.* = false;
+    const before = f.input.?.focused;
     try d.dialog.end();
-    // Opened: the search field, not Close (built first for Tab's order).
-    if (d.opening and d.search != .none) f.focus(d.search);
+    // Opened: the search field, not Close (built first for Tab's order),
+    // only when the dialog gave its first control the focus just now: a
+    // child dialog opened with it keeps its own (review of #1038).
+    if (d.opening and d.search != .none and f.input.?.focused != before) f.focus(d.search);
     f.popId();
 }
 
@@ -443,6 +446,8 @@ const Scene = struct {
     outside: Id = .none,
     /// Leave the frame for `t.render` to end.
     rendering: bool = false,
+    /// A child dialog the General page opens over it (review of #1038).
+    child: bool = false,
 
     fn deinit(s: *Scene) void {
         s.prefs.deinit(testing.allocator);
@@ -467,6 +472,10 @@ const Scene = struct {
                     _ = try g.switchRow(@src(), "Reset sub-tasks", &s.reset, .{ .subtitle = "When a task is done again" });
                     if (try g.actionRow(@src(), "Advanced", .{ .end_icon = lucide.chevron_right })) try s.prefs.push(f, "advanced", "Advanced");
                     _ = try g.end();
+                    if (try @import("dialog.zig").beginDialog(f, @src(), &s.child, 200, 120, .{ .title = "Child" })) |cd| {
+                        _ = try button.button(f, @src(), .{ .x = cd.rect.x, .y = cd.rect.y, .w = 80, .h = 30 }, "Inside", .{});
+                        try cd.end();
+                    }
                 } else if (std.mem.eql(u8, p.name, "advanced")) {
                     var g = try preferences.beginPreferencesGroup(f, @src(), at, "", "", .{});
                     _ = try g.switchRow(@src(), "Keep logs", &s.logs, .{});
@@ -757,6 +766,17 @@ test "#1038: the dialog passes the accessibility audit, on a page, with results 
             try found.expectAccessible(.{});
         }
     }
+}
+
+test "review of #1038: a child dialog opened with Preferences keeps the focus" {
+    var s: Scene = .{ .child = true };
+    try s.t.init();
+    defer s.deinit();
+    s.t.ui.reduced_motion = true;
+    try s.frame();
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(s.node(.button, "Inside").?.id, s.focused());
 }
 
 test "#698: goldens, wide and narrow, dark, light and high contrast" {

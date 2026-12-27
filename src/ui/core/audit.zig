@@ -497,6 +497,22 @@ test "#1038: contrast: text under a modal dialog (inactive, its panel over it) i
     try testing.expectEqualStrings("Faint", fs.items[0].node.?.label);
 }
 
+test "review of #1038: an empty modal layer (a dialog closing) leaves the text beneath checked" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try widgets.label(f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+            try f.pushLayer(.modal);
+            try f.popLayer();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+}
+
 test "review of #705: contrast: text on a popup's own surface (a native menu) is checked too" {
     var t: t_ui.TestUi = undefined;
     try t.init();

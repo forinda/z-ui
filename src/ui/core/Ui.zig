@@ -2932,7 +2932,9 @@ pub const Frame = struct {
             if (layer.popup != 0) {
                 try f.native_layers.append(f.arena, .{ .key = layer.popup, .list = layer.list });
             } else {
-                if (z == .modal) f.inactive_until = f.list.commands.items.len;
+                // Only a modal that draws (one closing this frame leaves
+                // an empty layer, review of #1038).
+                if (z == .modal and layer.list.commands.items.len > 0) f.inactive_until = f.list.commands.items.len;
                 try f.list.commands.appendSlice(f.arena, layer.list.commands.items);
             }
             if (f.input) |in| try in.next.appendSlice(in.gpa, layer.regions);
