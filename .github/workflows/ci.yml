@@ -78,8 +78,9 @@ jobs:
 
   appimage:
     # #469: the hello example packaged as an AppImage by zui's own
-    # build helper and launched under Xvfb: still running after five
-    # seconds (timeout's 124) is a window up.
+    # build helper and launched under Xvfb: passes once its window,
+    # titled "hello", is on the X server's tree (within ten seconds),
+    # with the program still running.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -94,10 +95,18 @@ jobs:
         run: zig build hello-appimage -Dappimage-runtime=runtime-x86_64
       - name: Launch it headless
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
-          set +e
-          APPIMAGE_EXTRACT_AND_RUN=1 timeout 5 xvfb-run -a env ZUI_BACKEND=x11 ./zig-out/hello-x86_64.AppImage
-          status=$?
-          set -e
-          echo "exit status $status"
-          test "$status" -eq 124
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils
+          timeout 60 xvfb-run -a sh -c '
+            APPIMAGE_EXTRACT_AND_RUN=1 ZUI_BACKEND=x11 ./zig-out/hello-x86_64.AppImage &
+            pid=$!
+            up=0
+            for i in $(seq 50); do
+              if xwininfo -root -tree | grep -q "\"hello\""; then up=1; break; fi
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 0.2
+            done
+            kill -0 "$pid" 2>/dev/null && alive=1 || alive=0
+            kill "$pid" 2>/dev/null
+            echo "window up: $up, running: $alive"
+            test "$up" -eq 1 && test "$alive" -eq 1
+          '

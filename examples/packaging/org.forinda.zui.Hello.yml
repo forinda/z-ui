@@ -26,7 +26,9 @@ modules:
       - install -Dm755 hello /app/bin/hello
       - install -Dm644 hello.svg /app/share/icons/hicolor/scalable/apps/org.forinda.zui.Hello.svg
       - install -Dm644 org.forinda.zui.Hello.desktop /app/share/applications/org.forinda.zui.Hello.desktop
-      - install -Dm644 -t /app/share/licenses/org.forinda.zui.Hello licenses/*.txt
+      # zui's notices and its bundled fonts' (hello draws with Inter),
+      # as build.zig's named path `licenses` gathers them.
+      - install -Dm644 -t /app/share/licenses/org.forinda.zui.Hello licenses/*.txt fonts/*.txt
     sources:
       - type: file
         path: ../../zig-out/bin/hello
@@ -35,6 +37,12 @@ modules:
       - type: dir
         path: ../../licenses
         dest: licenses
+      - type: file
+        path: ../../src/ui/font/bundled/Inter-OFL.txt
+        dest: fonts
+      - type: file
+        path: ../../src/ui/font/bundled/JetBrainsMono-OFL.txt
+        dest: fonts
       - type: inline
         dest-filename: org.forinda.zui.Hello.desktop
         contents: |

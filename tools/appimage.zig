@@ -312,6 +312,15 @@ pub const App = struct {
 
 pub const AppError = Error || error{ InvalidAppId, InvalidIcon, InvalidText };
 
+/// A desktop entry string value: a backslash written as `\\`, as the
+/// spec's escapes read it back.
+const Escaped = struct {
+    s: []const u8,
+    pub fn format(e: Escaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (e.s) |ch| if (ch == '\\') try w.writeAll("\\\\") else try w.writeByte(ch);
+    }
+};
+
 /// The AppDir of `app` as entries (arena-owned strings): `AppRun` and
 /// `.DirIcon` links, the .desktop file and icon at the top and under
 /// usr/share, the binary under usr/bin, the licenses.
@@ -320,10 +329,13 @@ pub fn appDir(arena: std.mem.Allocator, app: App) AppError![]Entry {
     if (!std.mem.eql(u8, app.icon_ext, "png") and !std.mem.eql(u8, app.icon_ext, "svg")) return error.InvalidIcon;
     for ([_][]const u8{ app.title, app.comment, app.categories, app.name }) |t|
         if (!std.unicode.utf8ValidateSlice(t) or std.mem.indexOfAny(u8, t, "\n\r\x00") != null) return error.InvalidText;
-    if (app.name.len == 0 or std.mem.indexOfAny(u8, app.name, "/ \t%\"'\\") != null) return error.InvalidText;
+    // The program's name goes unquoted into `Exec=`: only characters
+    // the desktop entry spec reserves nothing for (no quoting needed).
+    if (app.name.len == 0) return error.InvalidText;
+    for (app.name) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '.' or ch == '_' or ch == '-' or ch == '+')) return error.InvalidText;
     var desktop: std.ArrayList(u8) = .empty;
-    try desktop.print(arena, "[Desktop Entry]\nType=Application\nName={s}\nExec={s}\nIcon={s}\nTerminal=false\nCategories={s}\n", .{ app.title, app.name, app.app_id, app.categories });
-    if (app.comment.len > 0) try desktop.print(arena, "Comment={s}\n", .{app.comment});
+    try desktop.print(arena, "[Desktop Entry]\nType=Application\nName={f}\nExec={s}\nIcon={s}\nTerminal=false\nCategories={s}\n", .{ Escaped{ .s = app.title }, app.name, app.app_id, app.categories });
+    if (app.comment.len > 0) try desktop.print(arena, "Comment={f}\n", .{Escaped{ .s = app.comment }});
     const icon_name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ app.app_id, app.icon_ext });
     const desktop_name = try std.fmt.allocPrint(arena, "{s}.desktop", .{app.app_id});
     const icon_dir = if (std.mem.eql(u8, app.icon_ext, "svg")) "scalable" else "256x256";
@@ -616,6 +628,16 @@ test "#469: an AppDir: AppRun and .DirIcon links, the desktop file and icon at t
     try testing.expectError(error.InvalidIcon, appDir(arena, .{ .name = "hello", .app_id = "org.example.Hello", .title = "H", .binary = "", .icon = "", .icon_ext = "jpg" }));
     try testing.expectError(error.InvalidText, appDir(arena, .{ .name = "hello", .app_id = "org.example.Hello", .title = "H\nExec=evil", .binary = "", .icon = "", .icon_ext = "png" }));
     try testing.expectError(error.InvalidText, appDir(arena, .{ .name = "a b", .app_id = "org.example.Hello", .title = "H", .binary = "", .icon = "", .icon_ext = "png" }));
+    // Review of #469: names `Exec=` would need quoting refused; text's
+    // backslashes escaped.
+    for ([_][]const u8{ "hello;test", "a=b", "x$y" }) |bad|
+        try testing.expectError(error.InvalidText, appDir(arena, .{ .name = bad, .app_id = "org.example.Hello", .title = "H", .binary = "", .icon = "", .icon_ext = "png" }));
+    const notes = try appDir(arena, .{ .name = "notes", .app_id = "org.example.Notes", .title = "Notes\\todo", .comment = "a\\b", .binary = "", .icon = "", .icon_ext = "png" });
+    const entry = for (notes) |e| {
+        if (std.mem.eql(u8, e.path, "org.example.Notes.desktop")) break e.kind.file.data;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, entry, "Name=Notes\\\\todo\n") != null);
+    try testing.expect(std.mem.indexOf(u8, entry, "Comment=a\\\\b\n") != null);
 }
 
 test "#469: out of memory writing an image leaks nothing" {
