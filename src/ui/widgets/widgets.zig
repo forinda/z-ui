@@ -164,6 +164,18 @@ pub const TextAreaUnderline = text_area_mod.Underline;
 pub const drawUnderline = text_area_mod.drawUnderline;
 /// The underline metrics a text area draws with, in whole pixels.
 pub const underlineMetrics = text_area_mod.underlineMetrics;
+/// zui's focus ring for an app's own widget (#1020): the accent, 2
+/// logical px just outside the rect, only once the keyboard is in use
+/// (`Frame.focusVisible`); `focusEdge` whatever brought the focus (a text
+/// control's edge); `focusOutline`/`focusEdgeWith` as a `Style.Outline`
+/// says, high contrast's width kept.
+pub const focusRing = @import("common.zig").focusRing;
+/// An ellipse's fill and border inside a rect, as paths (#1021).
+pub const ellipse = @import("ellipse.zig").ellipse;
+pub const EllipseOptions = @import("ellipse.zig").Options;
+pub const focusEdge = @import("common.zig").focusEdge;
+pub const focusOutline = @import("common.zig").focusOutline;
+pub const focusEdgeWith = @import("common.zig").focusEdgeWith;
 pub const TextAreaSelection = text_area_mod.Selection;
 pub const TextAreaVisible = text_area_mod.Visible;
 pub const TextAreaFold = text_area_mod.Fold;
@@ -419,6 +431,33 @@ pub const palette = palette_mod.palette;
 pub const PaletteItem = palette_mod.Item;
 pub const PaletteOptions = palette_mod.Options;
 pub const paletteFieldId = palette_mod.fieldId;
+
+test "#1020: an app's own widget draws zui's focus ring: only once the keyboard is in use; its edge whatever brought the focus" {
+    const std = @import("std");
+    const Rect = @import("../render/DrawList.zig").Rect;
+    const t_ui = @import("test_ui.zig");
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const box: Rect = .{ .x = 20, .y = 20, .w = 60, .h = 30 };
+    // No key yet: the ring hides, the edge shows.
+    var f = try t.frame(120, 80, 1);
+    try focusRing(&f, box, 4);
+    try std.testing.expect(!t_ui.ringed(&f, null));
+    try focusEdge(&f, box, 4);
+    try std.testing.expect(t_ui.ringed(&f, box));
+    try f.end();
+    // Always shown: the ring too, around the box, at the scale.
+    t.ui.focus_visible = .always;
+    var g = try t.frame(240, 160, 2);
+    const big: Rect = .{ .x = 40, .y = 40, .w = 120, .h = 60 };
+    try focusRing(&g, big, 8);
+    try std.testing.expect(t_ui.ringed(&g, big));
+    const b = t_ui.first(&g, .border).?;
+    try std.testing.expectEqual(@as(f32, 4), b.width);
+    try std.testing.expectEqual(big.x - 4, b.bounds.x);
+    try g.end();
+}
 
 test "golden: the basic widgets laid out together, dark and light" {
     const std = @import("std");

@@ -3019,6 +3019,24 @@ pub const Frame = struct {
     /// Registers `widget` as interactive over `rect` (pixels) for the
     /// next frame's events, and says how it is being interacted with in
     /// this one (routed to where it was last frame).
+    /// The frame's scroll events routed to `widget` (#1019), in order:
+    /// those over the region it registered with `Sense.scroll` last
+    /// frame and over no scroll region above it. Their deltas, source
+    /// (wheel notches or touchpad pixels) and the modifiers held. In the
+    /// frame's arena; none in a frame built by hand or inert.
+    pub fn scrolled(f: *Frame, widget: Id) error{OutOfMemory}![]const Event.Scroll {
+        if (f.inert or f.targets.len != f.events.len) return &.{};
+        var n: usize = 0;
+        for (f.events, f.targets) |e, t| n += @intFromBool(e == .scroll and t == widget);
+        const out = try f.arena.alloc(Event.Scroll, n);
+        n = 0;
+        for (f.events, f.targets) |e, t| if (e == .scroll and t == widget) {
+            out[n] = e.scroll;
+            n += 1;
+        };
+        return out;
+    }
+
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });
@@ -4208,6 +4226,23 @@ pub fn addEvent(ui: *Ui, e: Event) void {
         },
         else => ui.pending.push(e),
     }
+}
+
+/// Ends `f` and draws it into a bitmap of its own size from `gpa`, over
+/// the theme's background (#1024): a screen off any window, for a
+/// thumbnail (shrink it with `media.thumbnail`) or a PNG (`png.encode`).
+/// Long work: on `run`'s `Io` through a `zui.Task`, the frame begun with
+/// a `Ui` of its own (one `Ui` builds on one thread).
+pub fn toBitmap(ui: *Ui, f: *Frame, gpa: std.mem.Allocator) (software.Error || error{OutOfMemory})!Bitmap {
+    try f.end();
+    const w = std.math.cast(i32, @as(i64, @intFromFloat(@max(0, f.width)))) orelse return error.OutOfMemory;
+    const h = std.math.cast(i32, @as(i64, @intFromFloat(@max(0, f.height)))) orelse return error.OutOfMemory;
+    const px = try gpa.alloc(u32, @as(usize, @intCast(w)) * @as(usize, @intCast(h)));
+    errdefer gpa.free(px);
+    var b: Bitmap = .{ .pixels = px, .width = w, .height = h, .stride = @intCast(w) };
+    b.clear(f.theme.colors.background);
+    try ui.render(f, &b);
+    return b;
 }
 
 /// Draws a built frame into `target`.

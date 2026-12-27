@@ -119,6 +119,11 @@ pub const Derived = state.Derived;
 /// loaded, stale, failed, retried, mutations rolled back when refused
 /// (`core/Resource.zig`).
 pub const Resource = @import("core/Resource.zig").Resource;
+/// An app's own work off the frame thread, its progress and result heard
+/// in frames (a startup splash; #1022): `core/Task.zig`.
+pub const Task = @import("core/Task.zig").Task;
+/// What a `Task`'s function reports through, and what frames read of it.
+pub const task = @import("core/Task.zig");
 /// Why a `Resource` key has no value: the fetch didn't start, the
 /// network failed, the status wasn't 2xx, or the body didn't parse.
 pub const ResourceFailure = @import("core/Resource.zig").Failure;
@@ -242,6 +247,8 @@ pub const media = struct {
     /// #966: `sniff` with a file name as a hint (a TGA without its footer).
     pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
+    /// An image shrunk within a side, as the renderer shrinks it (#1024).
+    pub const thumbnail = @import("media/thumbnail.zig").thumbnail;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
@@ -396,6 +403,9 @@ pub const portal = struct {
 /// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
 /// `paths.create`).
 pub const paths = @import("platform/paths.zig");
+/// App ids (#1031): `app_id.valid`, the reverse-DNS rule every backend's
+/// `setAppId` checks, for an app checking an id it reads from a file.
+pub const app_id = @import("platform/app_id.zig");
 /// Clipboard formats: MIME type names (`text`, `html`, `png`, `jpeg`),
 /// `Item` for `Frame.copyData`, `Data` from `Frame.pasteData`, `valid`.
 pub const clipboard = @import("platform/formats.zig");
@@ -475,6 +485,21 @@ const NoWindow = struct {
     }
 };
 
+test "#1031: zui.app_id.valid from an app: the ids setAppId takes" {
+    try @import("std").testing.expect(app_id.valid("org.example.Notes"));
+    for ([_][]const u8{ "", "notes", ".org.example", "org.1example", "org.ex ample" }) |id|
+        try @import("std").testing.expect(!app_id.valid(id));
+    const long: [app_id.max_len]u8 = @splat('a');
+    try @import("std").testing.expect(!app_id.valid("a." ++ long));
+}
+
+test "#1032: zui.builder.shallow from an app: its own untrusted ZON checked before Zig's parser" {
+    try builder.shallow(".{ .name = \"Notes\", .size = .{ 900, -600 } }", 8);
+    try @import("std").testing.expectError(error.Malformed, builder.shallow(".{ .x = @import(\"f\") }", 8));
+    try @import("std").testing.expectError(error.Malformed, builder.shallow(".{ .x = -.y }", 8));
+    try @import("std").testing.expectError(error.TooDeep, builder.shallow(".{ .a = .{ .b = .{ .c = 1 } } }", 2));
+}
+
 test "#697: fonts.Sans gives a Ui Inter with its real SemiBold and Bold" {
     const std = @import("std");
     var ui = Ui.init(std.testing.allocator);
@@ -534,6 +559,9 @@ test {
     _ = @import("core/number.zig");
     _ = @import("core/cldr.zig");
     _ = @import("widgets/table.zig");
+    _ = @import("widgets/ellipse.zig");
+    _ = @import("core/Task.zig");
+    _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
     _ = @import("time/time.zig");

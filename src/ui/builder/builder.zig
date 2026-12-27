@@ -75,6 +75,10 @@ pub const write = file.write;
 pub const Loaded = file.Loaded;
 pub const Problem = file.Problem;
 pub const LoadError = file.LoadError;
+/// The token check screens and styles files pass before Zig's parser
+/// runs (#1032): an app reading its own ZON from untrusted bytes runs it
+/// too, then `std.zon`.
+pub const shallow = file.shallow;
 /// A screen file read again when it changes (#725): `live.zig`.
 pub const Live = @import("live.zig").Live;
 
@@ -536,6 +540,9 @@ pub fn Ui(comptime App: type) type {
         beside_label: ?Rect = null,
         /// The first error a call hit.
         failed: ?anyerror = null,
+        /// A dock's or dock layout's panel being placed (`buildOne`'s
+        /// `fill`): left at its fit height, it grows to the panel's (#1017).
+        filling: ?*const Any = null,
         top: ?*Any = null,
         /// Set by `render`: messages sent, dialogs to build last.
         sent: std.ArrayList(Sent) = .empty,
@@ -1996,6 +2003,9 @@ pub fn Ui(comptime App: type) type {
                             if (p.height.kind == .fit) st.height = .grow;
                         },
                     }
+                    // A panel's content fills it down too, its height unset:
+                    // a custom node's fit height is none (#1017).
+                    if (ui.filling == a and p.height.kind == .fit and st.height.kind == .fit) st.height = .grow;
                     a.node = try l.node(parent, st);
                     // Laid out in their own room when built.
                     if (comptime ownRoom(k)) return;
@@ -2132,14 +2142,17 @@ pub fn Ui(comptime App: type) type {
         }
 
         /// `kid` alone laid out in `r` and built: a list's row, a
-        /// table's cell (centred across), a dock's panel (`fill`: from
-        /// the top, as wide as `r`).
+        /// table's cell (centred across), a dock's panel (`fill`: as wide
+        /// as `r` and, its height left unset, as high).
         fn buildOne(ui: *Self, kid: *Any, path: u64, r: Rect, fill: bool) anyerror!void {
             var l: layout.Layout = .init(ui.f.arena);
             l.direction = ui.f.direction;
             // Checked first: the list or table it's in is open.
             try checkTree(kid);
             const top = try l.node(.none, .{ .dir = if (fill) .column else .row, .cross_align = if (fill) .stretch else .center, .width = .fixed(r.w), .height = .fixed(r.h) });
+            const was = ui.filling;
+            ui.filling = if (fill) kid else null;
+            defer ui.filling = was;
             try ui.place(&l, kid, top, path, .{});
             l.solve(r);
             try ui.build(&l, kid);
@@ -2999,6 +3012,29 @@ test "builder: a label over a button in a padded column, each its content's size
     f = try t.frame(400, 200, 1);
     try render(&f, &app, Counter.screen);
     _ = nodeOf(&f, .label, "Clicked 1 times.") orelse return error.NoLabel;
+}
+
+test "#1024: a builder screen drawn off any window into a bitmap of its own, at 2x, and encoded as PNG" {
+    var ui = Ui_.init(testing.allocator);
+    defer ui.deinit();
+    var sans: @import("../font/sans.zig").Sans = undefined;
+    try sans.init(&ui);
+    var app: Counter = .{};
+    var f = try ui.begin(200, 100, 2);
+    try render(&f, &app, Counter.screen);
+    const b = try ui.toBitmap(&f, testing.allocator);
+    defer testing.allocator.free(b.pixels);
+    try testing.expectEqual(@as(i32, 200), b.width);
+    try testing.expectEqual(@import("../render/Bitmap.zig").pack(ui.theme.colors.background), b.pixels[0]);
+    const bytes = try @import("../render/png.zig").encode(testing.allocator, b);
+    defer testing.allocator.free(bytes);
+    const back = try @import("../media/png.zig").decode(testing.allocator, bytes, .{});
+    defer back.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 200), back.width);
+    // Something drawn on it: the label and the button.
+    var differs = false;
+    for (b.pixels) |px| differs = differs or px != b.pixels[0];
+    try testing.expect(differs);
 }
 
 test "#943: the debug server hears each message's tag" {
@@ -4806,7 +4842,7 @@ test "#920 review: a list row or a table cell the tree gets wrong is refused bef
 /// #935: a dock and a dock layout, each panel the app's function's node.
 const Docks = struct {
     gpa: std.mem.Allocator,
-    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after, actions, bad_actions, failing_actions } = .dock,
+    mode: enum { dock, layout, no_center, two_centers, bad_dock, bad_layout, tall, dup, fail_after, actions, bad_actions, failing_actions, canvas } = .dock,
     /// `fail_after`: the node after the layout fails.
     fail: bool = false,
     dock_panels: [3]w.DockPanel = .{
@@ -4846,6 +4882,12 @@ const Docks = struct {
         // By id: a dock's indexes move with its tabs.
         const p = if (app.mode == .dock or app.mode == .bad_dock or app.mode == .no_center or app.mode == .two_centers or app.mode == .actions or app.mode == .bad_actions or app.mode == .failing_actions) app.dock_panels[i] else app.lay_panels[i];
         const body = ui.label(ui.fmt("{s} body", .{p.title}));
+        // #1017: a custom node alone, no size set: it fills its panel.
+        if (app.mode == .canvas) return ui.custom({}, struct {
+            fn draw(_: void, _: *Frame, r: Rect) !void {
+                docks_canvas = r;
+            }
+        }.draw).node();
         // Taller than its stack: what's past it is clipped.
         if (app.mode == .tall and std.mem.eql(u8, p.id, "a")) return ui.column().set(.cross_align, .stretch).mount(.{ ui.column().set(.height, .fixed(320)), ui.textField("Deep", .note) }).node();
         if (app.mode == .tall and std.mem.eql(u8, p.id, "c")) return ui.column().set(.cross_align, .stretch).mount(.{ body, ui.textField("Low", .low) }).node();
@@ -4869,7 +4911,7 @@ const Docks = struct {
         _ = switch (app.mode) {
             .dock, .bad_dock => root.mount(.{ui.dock(.dock, panel).mount(.{ui.label("Editor")})}),
             .actions, .bad_actions, .failing_actions => root.mount(.{ui.dock(.dock, panel).stripActions(actions).mount(.{ui.label("Editor")})}),
-            .layout, .bad_layout, .tall, .dup => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
+            .layout, .bad_layout, .tall, .dup, .canvas => root.mount(.{ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached)}),
             .no_center => root.mount(.{ui.dock(.dock, panel)}),
             .two_centers => root.mount(.{ui.dock(.dock, panel).mount(.{ ui.label("One"), ui.label("Two") })}),
             .fail_after => root.mount(.{ ui.dockLayout(.layout, &app.lay_panels, panel).onIndex(.detached), ui.custom(app.fail, struct {
@@ -4924,6 +4966,24 @@ test "builder #935: a dock builds its center and each shown area's shown panel o
     app.dock_panels[0].closed = true;
     try runDocks(&t, &app, Nothing{});
     try testing.expectError(error.NoNode, nodeIn(t.ui.semantics, .label, "Terminal body"));
+}
+
+/// #1017: where the canvas panel's custom node was drawn.
+var docks_canvas: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+
+test "builder #1017: a custom node alone in a dock layout's panel fills it both ways, its height unset" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.reduced_motion = true;
+    var app: Docks = .{ .gpa = testing.allocator, .mode = .canvas };
+    defer app.deinit();
+    try app.init();
+    docks_canvas = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    try runDocks(&t, &app, Nothing{});
+    // The window is 400 high; the panel below its tab strip.
+    try testing.expect(docks_canvas.h > 300);
+    try testing.expect(docks_canvas.w > 200);
 }
 
 test "builder #935: a dock layout builds each stack's shown panel only; a panel docked elsewhere keeps its widgets' ids and focus" {

@@ -242,6 +242,17 @@ pub const List = struct {
     /// The row built last: its node, then its style.
     fn endRow(l: *List) void {
         if (l.in_row) {
+            // Named by the first label built in it, when nothing named it
+            // (#1018): a screen reader reads the item, not its parts.
+            const sem = &l.f.semantics;
+            const at = sem.open.items[sem.open.items.len - 1];
+            const nodes = sem.nodes.items;
+            if (nodes[at].label.len == 0) for (nodes[at + 1 ..]) |n| {
+                if (n.role == .label and n.label.len > 0) {
+                    nodes[at].label = n.label;
+                    break;
+                }
+            };
             l.f.endNode();
             l.in_row = false;
         }
@@ -552,6 +563,33 @@ test "#465: a tree list is a tree of tree items; folders say whether they are op
         else => {},
     };
     try testing.expectEqual(3, rows);
+}
+
+test "#1018: a row's item is named by the first label built in it; one named already keeps its name" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), view, 3, &sel, .{ .row_h = test_row_h, .tree = true, .label = "Layers" });
+    const names = [_][]const u8{ "Frame 1", "Rectangle", "" };
+    while (try l.next()) |row| {
+        _ = try row.disclosure(0, .leaf);
+        if (names[row.index].len > 0) try @import("label.zig").label(&f, row.rect, names[row.index], .{});
+    }
+    _ = try l.end();
+    try f.end();
+    var got: [3][]const u8 = undefined;
+    var rows: usize = 0;
+    for (f.semantics.nodes.items) |n| if (n.role == .treeitem) {
+        got[rows] = n.label;
+        rows += 1;
+    };
+    try testing.expectEqual(3, rows);
+    try testing.expectEqualStrings("Frame 1", got[0]);
+    try testing.expectEqualStrings("Rectangle", got[1]);
+    // Nothing in it to name it: left for the audit to find.
+    try testing.expectEqualStrings("", got[2]);
 }
 
 test "disclosure marks the row's node, even with a group begun inside the row" {

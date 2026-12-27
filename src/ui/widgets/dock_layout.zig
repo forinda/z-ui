@@ -60,6 +60,9 @@ const Icon = @import("../icons/icons.zig").Icon;
 const pane = @import("pane.zig");
 const tabs = @import("tabs.zig");
 const dock = @import("dock.zig");
+const menu = @import("menu.zig");
+const menu_button = @import("menu_button.zig");
+const lucide = @import("../icons/lucide.zig");
 
 /// The app's panels: a layout names them by their index.
 pub const Panel = dock.Panel;
@@ -159,6 +162,18 @@ pub const DockLayout = struct {
     /// Where detached panels came from, newest last.
     homes: [max_homes]Home = undefined,
     n_homes: u8 = 0,
+    /// #1025: the panel whose stack takes the whole layout, if any.
+    maximized: ?u16 = null,
+    /// #1025: the panel shown in the stack whose menu fired one of the
+    /// app's `Options.stack_actions` this frame; the app clears it.
+    acted_on: ?u16 = null,
+
+    /// #1025: docks panel `panel`, closed, back where it last was: in
+    /// its stack, else beside its neighbour, else at the layout's right.
+    pub fn reopen(l: *DockLayout, panel: u16) Error!void {
+        if (l.stackOf(panel) != null) return;
+        return l.dockBack(panel);
+    }
 
     /// One stack of `panels` (past `max_tabs` left out).
     pub fn init(panels: []const u16) DockLayout {
@@ -214,7 +229,17 @@ pub const DockLayout = struct {
     }
 
     pub fn detach(l: *DockLayout, panel: u16) void {
-        const s = l.stackOf(panel) orelse return;
+        const h = l.homeOf(panel) orelse return;
+        l.drop(panel);
+        l.keepHome(h);
+        l.detached = panel;
+    }
+
+    /// Where panel `panel` is, for `dockBack` and `reopen`: a panel of
+    /// its stack, else the pane beside it and its side; null when it
+    /// isn't in the layout.
+    fn homeOf(l: *const DockLayout, panel: u16) ?Home {
+        const s = l.stackOf(panel) orelse return null;
         var h: Home = .{ .panel = panel };
         const n = &l.nodes[s];
         if (n.n_tabs > 1) {
@@ -235,19 +260,30 @@ pub const DockLayout = struct {
                 .column => if (after) .top else .bottom,
             };
         }
-        l.close(panel);
-        if (l.n_homes == max_homes) {
-            std.mem.copyForwards(Home, l.homes[0 .. max_homes - 1], l.homes[1..max_homes]);
-            l.n_homes -= 1;
-        }
-        for (l.homes[0..l.n_homes], 0..) |old, k| if (old.panel == panel) {
+        return h;
+    }
+
+    /// Keeps `h`, newest last, replacing its panel's older home.
+    fn keepHome(l: *DockLayout, h: Home) void {
+        for (l.homes[0..l.n_homes], 0..) |old, k| if (old.panel == h.panel) {
             std.mem.copyForwards(Home, l.homes[k .. l.n_homes - 1], l.homes[k + 1 .. l.n_homes]);
             l.n_homes -= 1;
             break;
         };
+        if (l.n_homes == max_homes) {
+            std.mem.copyForwards(Home, l.homes[0 .. max_homes - 1], l.homes[1..max_homes]);
+            l.n_homes -= 1;
+        }
         l.homes[l.n_homes] = h;
         l.n_homes += 1;
-        l.detached = panel;
+    }
+
+    /// Takes panel `panel` out, keeping no home; its stack, emptied, goes.
+    fn drop(l: *DockLayout, panel: u16) void {
+        const s = l.stackOf(panel) orelse return;
+        l.remove(s, panel);
+        l.collapse(s);
+        if (l.maximized == panel) l.maximized = null;
     }
 
     /// Puts panel `panel` back where it was detached from, if that place
@@ -280,11 +316,12 @@ pub const DockLayout = struct {
         return l.dock(h.panel, l.root, .right);
     }
 
-    /// Closes panel `panel`: its stack, emptied, goes.
+    /// Closes panel `panel`: its stack, emptied, goes. Where it was is
+    /// kept for `reopen` (#1025).
     pub fn close(l: *DockLayout, panel: u16) void {
-        const s = l.stackOf(panel) orelse return;
-        l.remove(s, panel);
-        l.collapse(s);
+        const h = l.homeOf(panel) orelse return;
+        l.drop(panel);
+        l.keepHome(h);
     }
 
     /// Docks panel `panel` (anywhere in the layout or not yet) at `side`
@@ -429,6 +466,11 @@ pub const DockLayout = struct {
     /// printable ASCII without spaces or parentheses (`error.InvalidId`).
     pub fn write(l: *const DockLayout, panels: []const Panel, w: *std.Io.Writer) (std.Io.Writer.Error || error{InvalidId})!void {
         try l.writeNode(l.root, panels, w);
+        // #1025: the stack maximized, by the panel it shows.
+        if (l.maximized) |m| if (m < panels.len and l.stackOf(m) != null) {
+            if (!validId(panels[m].id)) return error.InvalidId;
+            try w.print(" (maximized {s})", .{panels[m].id});
+        };
     }
 
     fn writeNode(l: *const DockLayout, i: u8, panels: []const Panel, w: *std.Io.Writer) (std.Io.Writer.Error || error{InvalidId})!void {
@@ -529,7 +571,7 @@ pub fn parseWindows(text: []const u8, panels: []const Panel, out: []Detached) Pa
             if (l.stackOf(panel) == null) continue;
             var seen = r.main.stackOf(panel) != null;
             for (out[0..r.count]) |d| seen = seen or d.layout.stackOf(panel) != null;
-            if (seen) l.close(panel);
+            if (seen) l.drop(panel);
         }
         if (l.nodes[l.root].kind == .stack and l.nodes[l.root].n_tabs == 0) continue;
         if (r.count == out.len) return error.Malformed;
@@ -609,6 +651,15 @@ const Parser = struct {
     fn layout(p: *Parser) ParseError!DockLayout {
         var l: DockLayout = .{};
         l.root = try p.node(&l, none);
+        // #1025: `(maximized id)` after the tree, if there.
+        const at = p.at;
+        if (p.peek() == '(') {
+            p.at += 1;
+            if (std.mem.eql(u8, p.word() catch "", "maximized")) {
+                l.maximized = p.panelOf(try p.word());
+                try p.expect(')');
+            } else p.at = at;
+        }
         // A collapse frees only the stack and the splits it empties.
         var again = true;
         while (again) {
@@ -678,6 +729,10 @@ const Parser = struct {
 pub const Options = struct {
     /// Tells apart layouts built by the same call (in a loop).
     key: u64 = 0,
+    /// #1025: the app's own items at the end of each stack's menu (their
+    /// `action`s fired when chosen; `DockLayout.acted_on` the panel the
+    /// stack showed).
+    stack_actions: []const menu.Item = &.{},
     /// The least a pane of a split is, logical pixels.
     min: f32 = 80,
     /// How near the layout's edges (logical pixels) a tab dropped docks
@@ -789,7 +844,9 @@ pub const LayoutView = struct {
             icons[k] = q.icon;
             fixed[k] = !q.closes();
         }
-        const bar: Rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = h };
+        // #1025: the stack's menu at the strip's end.
+        const mb = @min(h, r.w);
+        const bar: Rect = .{ .x = r.x, .y = r.y, .w = r.w - mb, .h = h };
         var sel: usize = node.active;
         const res = try tabs.tabBar(f, @src(), bar, labels, &sel, .{
             .key = @backingInt(Id.of(v.id, @src(), s)),
@@ -837,7 +894,56 @@ pub const LayoutView = struct {
             closed = rest;
         }
         if (node.n_tabs == 0) v.l.collapse(s);
+        if (node.n_tabs > 0) try v.stackMenu(s, .{ .x = r.x + r.w - mb, .y = r.y, .w = mb, .h = h });
         return .{ .x = r.x, .y = r.y + h, .w = r.w, .h = @max(0, r.h - h) };
+    }
+
+    /// #1025: stack `s`'s menu: its panels; the panel shown moved into
+    /// the stack beside, or to a window of its own; the stack maximized
+    /// or restored; the panel closed; the app's own items.
+    fn stackMenu(v: *LayoutView, s: u8, at: Rect) !void {
+        const f = v.f;
+        const l = v.l;
+        const node = &l.nodes[s];
+        const p = node.tabs[node.active];
+        const fixed = v.panels[p].pinned;
+        var items: std.ArrayList(menu.Item) = .empty;
+        for (node.panels(), 0..) |q, k| try items.append(f.arena, .{ .label = v.panels[q].title, .checked = k == node.active });
+        try items.append(f.arena, .{ .separator = true });
+        const moves = [_]struct { Side, []const u8 }{ .{ .left, "Move Left" }, .{ .right, "Move Right" }, .{ .top, "Move Up" }, .{ .bottom, "Move Down" } };
+        const first_move = items.items.len;
+        for (moves) |mv| try items.append(f.arena, .{ .label = mv[1], .disabled = fixed or besideOf(v.st, l, s, mv[0]) == null or l.maximized != null });
+        try items.append(f.arena, .{ .label = "Move to New Window", .disabled = fixed });
+        try items.append(f.arena, .{ .separator = true });
+        const maxi = items.items.len;
+        try items.append(f.arena, .{ .label = if (l.maximized != null) "Restore Stack" else "Maximize Stack" });
+        try items.append(f.arena, .{ .label = "Close Panel", .disabled = !v.panels[p].closes() });
+        const own = items.items.len + @intFromBool(v.opts.stack_actions.len > 0);
+        if (v.opts.stack_actions.len > 0) {
+            try items.append(f.arena, .{ .separator = true });
+            try items.appendSlice(f.arena, v.opts.stack_actions);
+        }
+        const pick = (try menu_button.menuButton(f, @src(), at, "", items.items, .{ .key = @backingInt(Id.of(v.id, @src(), s)), .icon = lucide.ellipsis, .label = "Stack Options", .variant = .flat })) orelse return;
+        const k = pick.item;
+        const focused = if (f.input) |in| in.focused else .none;
+        if (k < node.n_tabs) {
+            node.active = @intCast(k);
+        } else if (k >= first_move and k < first_move + moves.len) {
+            if (besideOf(v.st, l, s, moves[k - first_move][0])) |b| {
+                l.dock(p, b, .center) catch return;
+                v.st.hand = l.stackOf(p);
+                v.st.hand_from = focused;
+            }
+        } else if (k == first_move + moves.len) {
+            v.st.hand_from = focused;
+            detachFrom(v.st, l, s, p);
+        } else if (k == maxi) {
+            l.maximized = if (l.maximized != null) null else p;
+        } else if (k == maxi + 1) {
+            l.close(p);
+        } else if (k >= own) {
+            l.acted_on = p;
+        }
     }
 };
 
@@ -939,11 +1045,15 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
             }
         };
     }
+    // #1025: a stack maximized takes the layout alone; one whose panel
+    // left the layout is maximized no more.
+    const maxed: ?u8 = if (l.maximized) |m| l.stackOf(m) else null;
+    if (maxed == null) l.maximized = null;
     // Rects, top down; a split's panes by its dividers.
     var todo: [max_nodes]u8 = undefined;
     var n_todo: usize = 1;
-    todo[0] = l.root;
-    v.rects[l.root] = rect;
+    todo[0] = maxed orelse l.root;
+    v.rects[todo[0]] = rect;
     while (n_todo > 0) {
         n_todo -= 1;
         const i = todo[n_todo];
@@ -965,7 +1075,44 @@ pub fn beginDockLayout(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, r
             n_todo += 1;
         }
     }
+    sixth(&v);
     return v;
+}
+
+/// #1025: F6 and Shift+F6 round the stacks laid out, in layout order,
+/// from the one the focus is in; the stack's panel's first control (else
+/// its tabs) takes the focus as it's built.
+fn sixth(v: *LayoutView) void {
+    const f = v.f;
+    const focused = if (f.input) |in| in.focused else .none;
+    var here: ?u8 = null;
+    var seen = false;
+    for (f.events, 0..) |ev, n| {
+        if (ev != .key or !ev.key.pressed or ev.key.sym != .f6) continue;
+        const m = ev.key.mods;
+        if (m.ctrl or m.alt or m.super) continue;
+        if (!seen) here = stackAt(v.st, f, if (f.targets.len == f.events.len) f.targets[n] else focused);
+        seen = true;
+        var at: ?usize = null;
+        if (here) |h| for (v.order[0..v.n_order], 0..) |o, j| if (o == h) {
+            at = j;
+        };
+        const count = v.n_order;
+        if (count == 0) return;
+        for (1..count + 1) |step| {
+            const j = if (at) |a|
+                (if (m.shift) (a + count * 2 - step) % count else (a + step) % count)
+            else if (m.shift) count - step else step - 1;
+            const o = v.order[j];
+            if (v.l.nodes[o].n_tabs == 0) continue;
+            here = o;
+            break;
+        }
+    }
+    if (seen) if (here) |h| {
+        v.st.hand = h;
+        v.st.hand_from = focused;
+    };
 }
 
 /// Detaches panel `p` from stack `s`, the focus handed to what's left
@@ -994,6 +1141,18 @@ fn endDockLayout(f: *Ui.Frame, v: *LayoutView) !void {
     while (try v.next()) |_| {}
     const l = v.l;
     const st = v.st;
+    // #1025: Escape in a maximized stack, taken by nothing in it, restores.
+    if (l.maximized) |m| if (!f.escape_taken) if (l.stackOf(m)) |ms| {
+        const focused = if (f.input) |in| in.focused else .none;
+        for (f.events, 0..) |ev, n| if (ev == .key and ev.key.pressed and ev.key.sym == .escape and !ev.key.repeat) {
+            const to = if (f.targets.len == f.events.len) f.targets[n] else focused;
+            if (stackAt(st, f, to) == ms) {
+                l.maximized = null;
+                f.escape_taken = true;
+                break;
+            }
+        };
+    };
     st.last = @splat(zero);
     for (v.order[0..v.n_order]) |s| if (l.nodes[s].used and l.nodes[s].kind == .stack) {
         st.last[s] = v.rects[s];
@@ -1264,6 +1423,8 @@ const Scene = struct {
     /// The layout built through this (review of #997), in a window
     /// twice as big.
     moved: ?@import("../render/path.zig").Transform = null,
+    /// #1025: the app's own items in each stack's menu.
+    actions: []const menu.Item = &.{},
 
     fn init(s: *Scene) !void {
         s.* = .{};
@@ -1281,7 +1442,7 @@ const Scene = struct {
         const big: f32 = if (s.moved != null) 2 else 1;
         s.f = try s.t.frame(big * 800, big * 600, 1);
         if (s.moved) |tr| try s.f.pushTransform(tr);
-        return beginDockLayout(&s.f, @src(), .{ .x = 0, .y = 0, .w = 800, .h = 600 }, &s.l, &s.panels, .{});
+        return beginDockLayout(&s.f, @src(), .{ .x = 0, .y = 0, .w = 800, .h = 600 }, &s.l, &s.panels, .{ .stack_actions = s.actions });
     }
 
     fn frame(s: *Scene) !void {
@@ -1335,6 +1496,29 @@ const Scene = struct {
         try s.frame();
         if (hold) return;
         s.t.ui.addEvent(.{ .pointer_button = .{ .button = .left, .pressed = false, .x = x, .y = y } });
+        try s.frame();
+        try s.frame();
+    }
+
+    /// #1025: clicks the node `role` `label` within panel `panel`'s stack.
+    fn clickIn(s: *Scene, panel: u16, role: semantics.Role, label: []const u8) !void {
+        const r = s.rectOf(panel);
+        for (s.f.semantics.nodes.items) |n| if (n.role == role and std.mem.eql(u8, n.label, label)) {
+            const cx = n.bounds.x + n.bounds.w / 2;
+            if (cx >= r.x and cx < r.x + r.w) {
+                t_ui.click(&s.t.ui, cx, n.bounds.y + n.bounds.h / 2);
+                return;
+            }
+        };
+        return error.TestNoNode;
+    }
+
+    /// #1025: picks `item` from panel `panel`'s stack's menu.
+    fn pick(s: *Scene, panel: u16, item: []const u8) !void {
+        try s.clickIn(panel, .button, "Stack Options");
+        try s.frame();
+        const b = s.node(.menuitem, item) orelse return error.TestNoItem;
+        t_ui.click(&s.t.ui, b.bounds.x + b.bounds.w / 2, b.bounds.y + b.bounds.h / 2);
         try s.frame();
         try s.frame();
     }
@@ -1591,6 +1775,109 @@ test "#231: commands move the focus to the stack beside, split the panel shown t
     try testing.expectEqualStrings("(row 1 (stack 1 files b.zig) 3 (stack 0 a.zig))", try s.layoutText());
 }
 
+test "#1025: F6 and Shift+F6 round the stacks in layout order, each stack's panel's first control focused" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.t.ui.input.focused = s.node(.button, "files").?.id;
+    t_ui.key(&s.t.ui, .f6);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("b.zig", s.focused());
+    t_ui.key(&s.t.ui, .f6); // round to the first
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("files", s.focused());
+    t_ui.keyWith(&s.t.ui, .f6, .{ .shift = true });
+    try s.frame();
+    try s.frame();
+    try testing.expectEqualStrings("b.zig", s.focused());
+}
+
+test "#1025: a stack's menu maximizes it (saved), Escape or the menu restores; it closes, moves and detaches the panel shown" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    // Its panels, checked the one shown.
+    try s.clickIn(1, .button, "Stack Options");
+    try s.frame();
+    try testing.expect(s.node(.menuitem, "a.zig") != null);
+    try testing.expect(s.node(.menuitem, "b.zig").?.state.checked);
+    var found = try @import("../core/audit.zig").audit(testing.allocator, .fromFrame(&s.f, null));
+    defer found.deinit();
+    try found.expectAccessible(.{});
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.pick(1, "Maximize Stack");
+    try testing.expectEqual(1, s.count);
+    try testing.expectEqual(@as(f32, 800), s.built[0].rect.w);
+    try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (stack 1 a.zig b.zig)) (maximized b.zig)", try s.layoutText());
+    // Read back maximized.
+    const back = try DockLayout.parse(try s.layoutText(), &s.panels);
+    try testing.expectEqual(@as(?u16, 2), back.maximized);
+    // Escape with the focus in it restores.
+    s.t.ui.input.focused = s.node(.button, "b.zig").?.id;
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    try s.frame();
+    try testing.expectEqual(2, s.count);
+    try testing.expectEqual(@as(?u16, null), s.l.maximized);
+    // And the menu restores.
+    try s.pick(1, "Maximize Stack");
+    try s.pick(1, "Restore Stack");
+    try testing.expectEqual(2, s.count);
+    // Closed, then reopened where it was.
+    try s.pick(1, "Close Panel");
+    try testing.expectEqualStrings("(row 1 (stack 0 files) 3 (stack 0 a.zig))", try s.layoutText());
+    try s.l.reopen(2);
+    try s.frame();
+    try testing.expectEqual(s.l.stackOf(2), s.l.stackOf(1));
+    // Moved into the stack beside it (reopened, it's shown).
+    try s.pick(1, "Move Left");
+    try testing.expectEqual(s.l.stackOf(0), s.l.stackOf(2));
+    // To a window of its own.
+    try s.pick(1, "Move to New Window");
+    try testing.expectEqual(@as(?u16, 1), s.l.detached);
+    try testing.expectEqual(@as(?u8, null), s.l.stackOf(1));
+}
+
+test "#1025: a pinned panel's stack offers no close or move; an app's own items fire their actions, the stack's panel told" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    s.panels[2].pinned = true;
+    try s.frame();
+    try s.clickIn(1, .button, "Stack Options");
+    try s.frame();
+    try testing.expect(s.node(.menuitem, "Close Panel").?.state.disabled);
+    try testing.expect(s.node(.menuitem, "Move Left").?.state.disabled);
+    try testing.expect(s.node(.menuitem, "Move to New Window").?.state.disabled);
+    t_ui.key(&s.t.ui, .escape);
+    try s.frame();
+    s.actions = &.{.{ .label = "Copy Path" }};
+    try s.frame();
+    try s.pick(1, "Copy Path");
+    try testing.expectEqual(@as(?u16, 2), s.l.acted_on);
+}
+
+test "#1025: a panel closed from its tab reopens in its stack; one whose stack went, beside its neighbour" {
+    var s: Scene = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.frame();
+    s.l.close(0); // files' stack goes
+    try s.frame();
+    try testing.expectEqualStrings("(stack 1 a.zig b.zig)", try s.layoutText());
+    try s.l.reopen(0);
+    try s.frame();
+    try testing.expectEqualStrings("(row 1 (stack 0 files) 1 (stack 1 a.zig b.zig))", try s.layoutText());
+    // Never closed: the default side.
+    try s.l.reopen(3);
+    try testing.expect(s.l.stackOf(3) != null);
+}
+
 test "golden: a dock layout with a tab dragged over a stack's edge, dark and light" {
     var s: Scene = undefined;
     try s.init();
@@ -1717,7 +2004,9 @@ test "review of #762: a home beside a pane of splits docks beside all of it; kep
     full.close(5);
     try full.dockBack(1);
     try testing.expectEqual(full.root, full.stackOf(1).?);
-    try testing.expectEqual(0, full.n_homes);
+    // Docked, its home goes; the panel closed keeps one (#1025).
+    try testing.expectEqual(1, full.n_homes);
+    try testing.expectEqual(@as(u16, 5), full.homes[0].panel);
     // Saved and read back with the windows, homes go to the same place.
     var main: DockLayout = .init(&.{ 0, 1 });
     main.detach(1);

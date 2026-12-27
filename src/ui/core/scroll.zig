@@ -248,6 +248,37 @@ fn frame(ui: *Ui, s: *Scroll, b: Scroll.Bounds, events: []const Event) !void {
     try s.update(&f, testId(1), b);
 }
 
+test "#1019: a widget that takes scrolls hears the wheel over it with its modifiers; one beside it hears nothing" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const canvas: @import("../render/DrawList.zig").Rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    const beside: @import("../render/DrawList.zig").Rect = .{ .x = 100, .y = 0, .w = 100, .h = 100 };
+    const Build = struct {
+        fn run(u: *Ui, events: []const Event, out: *std.ArrayList(Event.Scroll), other: *usize) !void {
+            for (events) |e| u.addEvent(e);
+            var f = try u.begin(200, 200, 1);
+            _ = try f.interact(testId(1), canvas, .{ .scroll = true });
+            _ = try f.interact(testId(2), beside, .{ .scroll = true });
+            for (try f.scrolled(testId(1))) |d| try out.append(testing.allocator, d);
+            other.* += (try f.scrolled(testId(2))).len;
+        }
+    };
+    var got: std.ArrayList(Event.Scroll) = .empty;
+    defer got.deinit(testing.allocator);
+    var other: usize = 0;
+    try Build.run(&ui, &.{.{ .pointer_enter = inside }}, &got, &other);
+    try Build.run(&ui, &.{.{ .scroll = .{ .x = 0, .y = -15, .steps_y = -1, .source = .wheel, .mods = .{ .ctrl = true } } }}, &got, &other);
+    try testing.expectEqual(1, got.items.len);
+    try testing.expect(got.items[0].mods.ctrl);
+    try testing.expectEqual(-1, got.items[0].steps_y);
+    try testing.expectEqual(.wheel, got.items[0].source);
+    try testing.expectEqual(0, other);
+    // Over the region beside it: that one's, not the canvas's.
+    try Build.run(&ui, &.{ .{ .pointer_motion = .{ .x = 150, .y = 20 } }, .{ .scroll = .{ .x = 4, .y = 0, .source = .finger } } }, &got, &other);
+    try testing.expectEqual(1, got.items.len);
+    try testing.expectEqual(1, other);
+}
+
 test "wheel notches move by the step, touchpads by their distance" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();

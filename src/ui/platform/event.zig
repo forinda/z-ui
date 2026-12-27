@@ -125,6 +125,8 @@ pub const Event = union(enum) {
         steps_x: f32 = 0,
         steps_y: f32 = 0,
         source: Source = .unknown,
+        /// The modifiers held as it scrolled (#1019: Ctrl+wheel zooms).
+        mods: keys.Mods = .{},
 
         /// What scrolled: a wheel, fingers on a touchpad, a knob.
         pub const Source = enum { unknown, wheel, finger, continuous, wheel_tilt };
