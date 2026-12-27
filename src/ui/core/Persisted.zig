@@ -162,8 +162,10 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         gpa: std.mem.Allocator,
         io: std.Io,
         opts: Options,
-        /// The directory and file name (owned).
+        /// The directory and file name (owned); `dir` empty with `at`.
         dir: []u8,
+        /// #1033: the app's open directory (`loadIn`), never closed here.
+        at: ?std.Io.Dir = null,
         name: []u8,
         /// A change not saved yet.
         dirty: bool = false,
@@ -183,20 +185,31 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         /// there's no file; see the file's header for one that doesn't
         /// read. Free with `deinit`.
         pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, opts: Options) LoadError!Self {
+            return loadWhere(gpa, io, .{ .path = dir }, name, opts);
+        }
+
+        fn loadWhere(gpa: std.mem.Allocator, io: std.Io, at: Where, name: []const u8, opts: Options) LoadError!Self {
             if (!validName(name)) return error.InvalidName;
-            const d = try gpa.dupe(u8, dir);
+            const d = try gpa.dupe(u8, switch (at) {
+                .path => |x| x,
+                .dir => "",
+            });
             errdefer gpa.free(d);
             const n = try gpa.dupe(u8, name);
             errdefer gpa.free(n);
             // The defaults copied: a text default may be static bytes.
-            var p: Self = .{ .value = try value_mod.dupeValue(gpa, T, .{}), .gpa = gpa, .io = io, .opts = opts, .dir = d, .name = n };
+            var p: Self = .{ .value = try value_mod.dupeValue(gpa, T, .{}), .gpa = gpa, .io = io, .opts = opts, .dir = d, .name = n, .at = switch (at) {
+                .path => null,
+                .dir => |x| x,
+            } };
             errdefer value_mod.freeValue(gpa, T, &p.value);
-            const path = try std.fs.path.joinZ(gpa, &.{ dir, name });
+            const path = try std.fs.path.joinZ(gpa, &.{ d, name });
             defer gpa.free(path);
-            const bytes = (try Assets.readWhole(gpa, io, path, opts.max_bytes +| 1)) orelse {
+            const in: std.Io.Dir = p.at orelse std.Io.Dir.cwd();
+            const bytes = (if (p.at) |x| try Assets.readIn(gpa, io, x, name, opts.max_bytes +| 1) else try Assets.readWhole(gpa, io, path, opts.max_bytes +| 1)) orelse {
                 // None, or not one to read (a FIFO, a directory, no
                 // permission): that one is never written over.
-                _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |e| switch (e) {
+                _ = in.statFile(io, if (p.at != null) name else path, .{}) catch |e| switch (e) {
                     error.FileNotFound => return p,
                     else => {},
                 };
@@ -224,7 +237,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
                 },
                 .broken => {
                     var aside: Aside = .{};
-                    if (keepAside(io, dir, name, &aside)) {
+                    if (keepAside(io, p.where(), name, &aside)) {
                         log.info("state file doesn't read, kept aside", .{});
                         p.problem = .{ .kept_aside = aside };
                     } else |e| {
@@ -235,6 +248,20 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
                 },
             }
             return p;
+        }
+
+        /// #1033: the state in `name` within `dir`, a directory the app
+        /// opened and keeps open (`Persisted` never closes it): every read,
+        /// keep-aside rename, temporary file, rename and sync goes through
+        /// it, so a check the app made on it holds through every save.
+        pub fn loadIn(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, opts: Options) LoadError!Self {
+            return loadWhere(gpa, io, .{ .dir = dir }, name, opts);
+        }
+
+        /// Where the file is: by path (`load`) or in a directory the app
+        /// keeps open (`loadIn`).
+        fn where(p: *const Self) Where {
+            return if (p.at) |d| .{ .dir = d } else .{ .path = p.dir };
         }
 
         /// Frees the state, saving it first if a change wasn't (a failure
@@ -320,7 +347,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         }
 
         fn saveTask(p: *Self, sv: *Saving) void {
-            sv.result = writeBytes(sv.io, p.dir, p.name, p.upgraded_from, sv.bytes, &sv.old, p.gpa);
+            sv.result = writeBytes(sv.io, p.where(), p.name, p.upgraded_from, sv.bytes, &sv.old, p.gpa);
             const waker = sv.waker; // `sv` may be gone once landed
             sv.landed.store(true, .release);
             waker.nudge();
@@ -381,7 +408,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
         fn write(p: *Self) SaveError!void {
             const bytes = try p.serialize();
             defer p.gpa.free(bytes);
-            try writeBytes(p.io, p.dir, p.name, p.upgraded_from, bytes, &p.old, p.gpa);
+            try writeBytes(p.io, p.where(), p.name, p.upgraded_from, bytes, &p.old, p.gpa);
         }
 
         /// The file's bytes (owned), within `Options.max_bytes`, `max_depth` and `Options.max_values`.
@@ -478,9 +505,12 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
 /// upgraded file's bytes, first kept as `<name>.v<from>` (never over an
 /// earlier one), then freed and null. Any thread: it reads only what it's
 /// given.
-fn writeBytes(io: std.Io, dir: []const u8, name: []const u8, from: ?u32, bytes: []const u8, old: *?[]u8, gpa: std.mem.Allocator) SaveError!void {
-    var d = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{ .permissions = paths.private_dir });
-    defer d.close(io);
+fn writeBytes(io: std.Io, at: Where, name: []const u8, from: ?u32, bytes: []const u8, old: *?[]u8, gpa: std.mem.Allocator) SaveError!void {
+    const d = switch (at) {
+        .path => |dir| try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{ .permissions = paths.private_dir }),
+        .dir => |x| x,
+    };
+    defer if (at == .path) d.close(io);
     if (old.*) |o| {
         var b: [max_name + 16]u8 = undefined;
         const kept = std.fmt.bufPrint(&b, "{s}.v{d}", .{ name, from.? }) catch unreachable;
@@ -529,9 +559,12 @@ fn bounded(bytes: []const u8, limit: usize) bool {
 /// Renames `name` in `dir`, a file that doesn't read, to the first of
 /// its `.broken` names not taken (never over an earlier one), named in
 /// `aside`. Every name taken is `error.PathAlreadyExists`.
-fn keepAside(io: std.Io, dir: []const u8, name: []const u8, aside: *Aside) !void {
-    var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
-    defer d.close(io);
+fn keepAside(io: std.Io, at: Where, name: []const u8, aside: *Aside) !void {
+    const d = switch (at) {
+        .path => |dir| try std.Io.Dir.cwd().openDir(io, dir, .{}),
+        .dir => |x| x,
+    };
+    defer if (at == .path) d.close(io);
     for (1..max_kept_aside + 1) |k| {
         const to = if (k == 1)
             std.fmt.bufPrint(&aside.buf, "{s}.broken", .{name}) catch unreachable
@@ -546,6 +579,9 @@ fn keepAside(io: std.Io, dir: []const u8, name: []const u8, aside: *Aside) !void
     }
     return error.PathAlreadyExists;
 }
+
+/// Where a state file is (#1033).
+const Where = union(enum) { path: []const u8, dir: std.Io.Dir };
 
 /// Makes a rename in `d` last: POSIX's file sync doesn't cover its name.
 /// Windows can't sync a directory.
@@ -568,6 +604,52 @@ fn validName(name: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "#1033: state loaded on an opened directory is read and saved there, even after its path became a link elsewhere" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var t = Tmp.init();
+    defer t.tmp.cleanup();
+    try t.put("state.json", "{\"version\": 1, \"value\": {\"zoom\": 2}}");
+    var d = try t.tmp.dir.openDir(testing.io, "data", .{});
+    defer d.close(testing.io);
+    var p = try Plain.loadIn(testing.allocator, testing.io, d, "state.json", .{});
+    defer p.deinit();
+    try testing.expectEqual(@as(f64, 2), p.value.zoom);
+    // The path swapped for a link to another folder while it's open.
+    try t.tmp.dir.createDirPath(testing.io, "elsewhere");
+    try t.tmp.dir.rename("data", t.tmp.dir, "moved", testing.io);
+    try t.tmp.dir.symLink(testing.io, "elsewhere", "data", .{ .is_directory = true });
+    p.value.zoom = 3;
+    try p.save();
+    // Written into the directory it opened, nothing through the link.
+    var e = try t.tmp.dir.openDir(testing.io, "elsewhere", .{ .iterate = true });
+    defer e.close(testing.io);
+    var it = e.iterate();
+    try testing.expect((try it.next(testing.io)) == null);
+    const got = try t.tmp.dir.readFileAlloc(testing.io, "moved/state.json", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "\"zoom\": 3") != null);
+}
+
+test "#1033: a broken file in an opened directory is kept aside there; out of memory leaks nothing" {
+    var t = Tmp.init();
+    defer t.tmp.cleanup();
+    try t.put("state.json", "not json");
+    var d = try t.tmp.dir.openDir(testing.io, "data", .{});
+    defer d.close(testing.io);
+    var p = try Plain.loadIn(testing.allocator, testing.io, d, "state.json", .{});
+    p.deinit();
+    try t.expectNoFile("state.json");
+    const kept = (try t.get("state.json.broken")) orelse return error.TestExpectedFile;
+    testing.allocator.free(kept);
+    try t.put("state.json", "{\"version\": 1, \"value\": {\"zoom\": 2}}");
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn go(gpa: std.mem.Allocator, dir: std.Io.Dir) !void {
+            var q = try Plain.loadIn(gpa, testing.io, dir, "state.json", .{});
+            q.deinit();
+        }
+    }.go, .{d});
+}
 
 const Item = struct { text: std.ArrayList(u8) = .empty, done: bool = false };
 /// The tests' state at version 1.

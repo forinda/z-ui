@@ -471,10 +471,16 @@ pub fn readWhole(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize)
 
 /// `readWhole` off Linux, through `io`.
 fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    return readIn(gpa, io, std.Io.Dir.cwd(), path, max);
+}
+
+/// `readWhole` of `path` within `dir` (#1033: `Persisted.loadIn`'s):
+/// regular files only, a look by name first so a FIFO isn't opened.
+pub fn readIn(gpa: std.mem.Allocator, io: Io, dir: std.Io.Dir, path: []const u8, max: usize) error{OutOfMemory}!?[]u8 {
     // By path first: a FIFO isn't opened (it would wait for a writer).
-    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    const st = dir.statFile(io, path, .{}) catch return null;
     if (st.kind != .file) return null;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    const file = dir.openFile(io, path, .{}) catch return null;
     defer file.close(io);
     // Past `max`, its first `max` bytes: the caller's check refuses it,
     // as files.read's, and can still sniff what it is. To its end, not
