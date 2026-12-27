@@ -353,6 +353,9 @@ const Tile = struct {
     col_start: usize,
     col_end: usize,
     current_q: i32,
+    /// A block no stream may have (a chroma block of no size, 4:2:2's
+    /// 4×8): the tile stops there, and the frame is `Malformed`.
+    broken: bool = false,
     delta_lf: [4]i32 = .{ 0, 0, 0, 0 },
     read_deltas: bool = false,
     ref_wiener: [3][2][3]i32 = undefined,
@@ -499,7 +502,7 @@ const Tile = struct {
 
     fn partition(tl: *Tile, r: usize, c: usize, bsize: u8) void {
         const f = tl.f;
-        if (r >= f.h.mi_rows or c >= f.h.mi_cols) return;
+        if (tl.broken or r >= f.h.mi_rows or c >= f.h.mi_cols) return;
         const ri: isize = @intCast(r);
         const ci: isize = @intCast(c);
         const avail_u = tl.inside(ri - 1, ci);
@@ -594,7 +597,7 @@ const Tile = struct {
         const f = tl.f;
         // A partition beyond the frame (HORZ_A's third, for one) isn't
         // decoded: the specification's streams never ask for it there.
-        if (r >= f.h.mi_rows or c >= f.h.mi_cols) return;
+        if (tl.broken or r >= f.h.mi_rows or c >= f.h.mi_cols) return;
         tl.row = r;
         tl.col = c;
         tl.size = bsize;
@@ -620,6 +623,10 @@ const Tile = struct {
         } else {
             tl.avail_uc = false;
             tl.avail_lc = false;
+        }
+        if (tl.has_chroma and planeSize(bsize, sx, sy) == t.BLOCK_INVALID) {
+            tl.broken = true;
+            return;
         }
         tl.modeInfo();
         tl.paletteTokens();
@@ -1239,7 +1246,7 @@ const Tile = struct {
             if (plane == 0) tl.readTxType(x4, y4, tx);
             const ty = tl.txTypeOf(plane, tx, x4, y4);
             const scan = scanFor(tx, ty);
-            const eob_ms = @min(t.Tx_Width_Log2[tx], 5) + @min(t.Tx_Height_Log2[tx], 5) - 4;
+            const eob_ms = @as(usize, @min(t.Tx_Width_Log2[tx], 5)) + @min(t.Tx_Height_Log2[tx], 5) - 4;
             const cls = txClass(ty);
             const ectx: usize = if (cls == t.TX_CLASS_2D) 0 else 1;
             const eob_pt: u32 = 1 + switch (eob_ms) {
@@ -1422,7 +1429,13 @@ const Tile = struct {
             }
             const col_start = (c * num + den - 1) / den;
             const col_end = @min(cols, ((c + w) * num + den - 1) / den);
-            for (row_start..row_end) |ur| for (col_start..col_end) |uc| tl.readLrUnit(p, ur, uc);
+            // A start can pass its end (the frame's last unit absorbs a
+            // short one): then no unit starts in this superblock.
+            var ur = row_start;
+            while (ur < row_end) : (ur += 1) {
+                var uc = col_start;
+                while (uc < col_end) : (uc += 1) tl.readLrUnit(p, ur, uc);
+            }
         }
     }
 
@@ -1654,6 +1667,7 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
             .left_dc = .{ ctx[3][0], ctx[3][1], ctx[3][2] },
         };
         tile.decodeTile();
+        if (tile.broken) return error.Malformed;
         at += size;
     }
 }
