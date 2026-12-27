@@ -289,6 +289,9 @@ pub const media = struct {
     /// XPS and OpenXPS documents (`xps.Package.open`); `pdf.Document.openXps`
     /// pages through them as a PDF's.
     pub const xps = @import("media/xps/xps.zig");
+    /// JPEG XL (#974): bare codestreams and the container; lossless
+    /// Modular images so far.
+    pub const jxl = @import("media/jxl/jxl.zig");
     /// WebP files, lossy and lossless, still or animated.
     pub const webp = @import("media/webp.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
@@ -590,6 +593,7 @@ test {
     _ = @import("media/zip.zig");
     _ = @import("media/xps/xps.zig");
     _ = @import("media/av1/av1.zig");
+    _ = @import("media/jxl/jxl.zig");
     _ = @import("media/webp.zig");
     _ = @import("media/vp8l.zig");
     _ = @import("media/vp8.zig");

@@ -26,6 +26,7 @@ const icns = @import("icns.zig");
 const heif = @import("heif.zig");
 const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
+const jxl = @import("jxl/jxl.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
 const psd = @import("psd.zig");
@@ -78,6 +79,8 @@ pub const Kind = enum {
     avif,
     /// #979: XPS and OpenXPS documents, paged as a PDF's (`document`).
     xps,
+    /// #974: JPEG XL, a bare codestream or in its container.
+    jxl,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -105,6 +108,7 @@ pub const Kind = enum {
             .heif => "HEIF",
             .avif => "AVIF",
             .xps => "XPS",
+            .jxl => "JPEG XL",
         };
     }
 };
@@ -120,7 +124,7 @@ pub const mimes = [_][]const u8{
     "image/x-xbm",             "image/apng",               "image/tiff",                "image/vnd.radiance",             "image/x-hdr",
     "image/vnd-ms.dds",        "image/x-dds",              "image/vnd.adobe.photoshop", "image/x-photoshop",              "image/x-exr",
     "image/icns",              "image/x-icns",             "image/heif",                "application/vnd.ms-xpsdocument", "application/oxps",
-    "image/avif",
+    "image/avif",              "image/jxl",
 };
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
@@ -133,7 +137,7 @@ pub const globs = [_][]const u8{
     "*.PNM",  "*.PAM",  "*.tga",  "*.TGA",  "*.xpm",  "*.xbm",  "*.XPM",  "*.XBM",  "*.apng", "*.APNG",
     "*.tif",  "*.tiff", "*.TIF",  "*.TIFF", "*.hdr",  "*.pic",  "*.HDR",  "*.PIC",  "*.dds",  "*.DDS",
     "*.psd",  "*.psb",  "*.PSD",  "*.PSB",  "*.exr",  "*.EXR",  "*.icns", "*.ICNS", "*.heif", "*.hif",
-    "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS", "*.avif", "*.AVIF",
+    "*.HEIF", "*.HIF",  "*.xps",  "*.oxps", "*.XPS",  "*.OXPS", "*.avif", "*.AVIF", "*.jxl",  "*.JXL",
 };
 
 /// Decoded pixels: premultiplied 0xAARRGGBB, rows top first.
@@ -243,6 +247,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     const starts = std.mem.startsWith;
     if (starts(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
     if (starts(u8, bytes, "\xFF\xD8\xFF")) return .jpeg;
+    if (jxl.isJxl(bytes)) return .jxl;
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (starts(u8, bytes, "BM")) return .bmp;
@@ -352,6 +357,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         .icns => .{ .image = try icns.decode(gpa, bytes, .{ .size = opts.icon_size, .max_pixels = opts.max_pixels }) },
         // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -503,6 +509,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.heif, sniff(fixtures.heif_file).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/av1.heif")).?);
     try testing.expectEqual(Kind.avif, sniff(@embedFile("testdata/heif/basic.avif")).?);
+    try testing.expectEqual(Kind.jxl, sniff(@embedFile("testdata/jxl/lossless_rgb.jxl")).?);
     // Its "bitstream" is four bytes, no frame.
     try testing.expectError(error.Malformed, load(testing.allocator, @embedFile("testdata/heif/av1.heif"), .{}));
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/psd/no_composite.psd"), .{}));
@@ -539,6 +546,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
         .{ fixtures.icns_file, Kind.icns },
         .{ fixtures.heif_file, Kind.heif },
         .{ @as([]const u8, @embedFile("testdata/heif/alpha_av1.avif")), Kind.avif },
+        .{ @as([]const u8, @embedFile("testdata/jxl/lossless_rgba.jxl")), Kind.jxl },
     }) |c| {
         var m = try load(gpa, c[0], .{});
         defer m.deinit(gpa);
@@ -560,6 +568,7 @@ test "#879: load gives each format's own decoder's pixels; a still GIF or WebP i
             .exr => try exr.decode(gpa, c[0], .{}),
             .icns => try icns.decode(gpa, c[0], .{ .size = (Options{}).icon_size }),
             .heif, .avif => try heif.decode(gpa, c[0], .{}),
+            .jxl => try jxl.decode(gpa, c[0], .{}),
             else => unreachable,
         };
         defer want.deinit(gpa);
