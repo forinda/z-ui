@@ -10,6 +10,114 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-27
+
+### Added
+
+- **widgets:** a menu bar can be hidden, shown for a moment by F10, Alt or Alt+letter ([#1043](https://github.com/forinda/z-ui/pull/1043))
+- **widgets:** an app's own widgets from scratch: a knob, a color wheel and a bar chart as an example; the transition helpers and sentTo public ([#1041](https://github.com/forinda/z-ui/pull/1041))
+- **media:** JPEG XL's lossy VarDCT images ([#974](https://github.com/forinda/z-ui/pull/974))
+- **media:** JPEG XL's lossless Modular images, bare or in the container ([#974](https://github.com/forinda/z-ui/pull/974))
+- **debug:** screenshots as compressed PNGs (zui.png.encodeCompressed); the debug layer's shortcuts decided ([#381](https://github.com/forinda/z-ui/pull/381))
+- **build:** appImage packs an app as an AppImage with no tool but the runtime; a Flatpak manifest example ([#469](https://github.com/forinda/z-ui/pull/469))
+- **widgets:** a drop zone, a dashed box taking files dropped on it or chosen with its Browse button ([#1039](https://github.com/forinda/z-ui/pull/1039))
+- **widgets:** actions carry a tooltip, saying why they're disabled, on toolbars, menus and the palette ([#1037](https://github.com/forinda/z-ui/pull/1037))
+- **core:** child processes started in a directory and in a process group of their own ([#1036](https://github.com/forinda/z-ui/pull/1036))
+- **core:** Persisted.loadIn keeps state in a directory the app opened ([#1033](https://github.com/forinda/z-ui/pull/1033))
+- **media:** thumbnails as the renderer shrinks; Ui.toBitmap draws a screen off any window ([#1024](https://github.com/forinda/z-ui/pull/1024))
+- **core:** zui.Task, an app's own background work with progress heard in frames ([#1022](https://github.com/forinda/z-ui/pull/1022))
+- **widgets:** dock layout stacks get a menu, maximize, F6 and reopen ([#1025](https://github.com/forinda/z-ui/pull/1025))
+- **core:** scroll events carry their modifiers; Frame.scrolled gives a custom widget the wheel over it ([#1019](https://github.com/forinda/z-ui/pull/1019))
+- **widgets:** ellipses, filled and bordered, drawn as paths ([#1021](https://github.com/forinda/z-ui/pull/1021))
+- **widgets:** zui's focus ring helpers exported for apps' own widgets ([#1020](https://github.com/forinda/z-ui/pull/1020))
+- zui.app_id and zui.builder.shallow public, for apps checking ids and their own ZON (#1031, #1032)
+- **media:** AVIF: AV1 items in HEIF, nclx colour, AV1 alpha and grids; media.load's avif ([#976](https://github.com/forinda/z-ui/pull/976))
+- **media:** AV1's loop filter, CDEF, superres and loop restoration; stills decode as dav1d does ([#976](https://github.com/forinda/z-ui/pull/976))
+- **media:** AV1 tiles: partitions, intra modes, palettes, coefficients, intra prediction and inverse transforms ([#976](https://github.com/forinda/z-ui/pull/976))
+- **media:** AV1's symbol decoder ([#976](https://github.com/forinda/z-ui/pull/976))
+- **media:** AV1 headers and the specification's tables, generated from its source ([#976](https://github.com/forinda/z-ui/pull/976))
+- **widgets:** the find bar's ctrl_g option leaves Ctrl+G to the app, for an editor's Go to Line ([#923](https://github.com/forinda/z-ui/pull/923))
+- **net:** Request.public_only refuses loopback, private and link-local servers, checked on each connection and every redirect ([#1015](https://github.com/forinda/z-ui/pull/1015))
+- **media:** XPS and OpenXPS documents, paged through the PDF view ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** a ZIP reader for packages: stored and Deflate entries, ZIP64, OPC pieces, bombs refused ([#979](https://github.com/forinda/z-ui/pull/979))
+- **widgets:** imageView takes a zoom request from the app and says where it drew the image ([#1013](https://github.com/forinda/z-ui/pull/1013))
+- **media:** the HEIF container: the primary item, grids, alpha, ICC, clap, irot and imir; JPEG items decoded, AVIF and HEIC parsed for their codecs ([#975](https://github.com/forinda/z-ui/pull/975))
+- **media:** ICNS icons: PNG, JPEG 2000, ARGB and RLE entries with their masks, the size nearest the one asked for ([#969](https://github.com/forinda/z-ui/pull/969))
+- **tools:** docs-shots draws every example's picture and the Tasks tutorial's, each driven to its state ([#1007](https://github.com/forinda/z-ui/pull/1007))
+- **examples:** Tasks on Persisted, History, State and styles from a file; Persisted reads an app's own version 1 file ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **time:** zones by name, the zone list with places, sunrise and sunset ([#1005](https://github.com/forinda/z-ui/pull/1005))
+- **media:** OpenEXR images: scanline and tiled, RLE, ZIP, PIZ, PXR24, tone-mapped ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** PSD and PSB images, their merged composite ([#968](https://github.com/forinda/z-ui/pull/968))
+- **media:** DDS textures: uncompressed, BC1 to BC7, BC6H tone-mapped ([#970](https://github.com/forinda/z-ui/pull/970))
+- **media:** Radiance HDR images, tone-mapped by a shared filmic curve ([#972](https://github.com/forinda/z-ui/pull/972))
+- **text:** Khmer and Myanmar shapers (#823, #824)
+- **x11:** Frame.outputs() from RandR: names, logical sizes, scales, the primary ([#958](https://github.com/forinda/z-ui/pull/958))
+- **media:** TIFF images ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** animated PNG (APNG) as an animation ([#964](https://github.com/forinda/z-ui/pull/964))
+- **media:** XPM and XBM images ([#973](https://github.com/forinda/z-ui/pull/973))
+- **media:** TGA images; media.sniffNamed and Options.name for formats known by name ([#966](https://github.com/forinda/z-ui/pull/966))
+- **media:** Netpbm images: PBM, PGM, PPM and PAM ([#967](https://github.com/forinda/z-ui/pull/967))
+- **media:** QOI images ([#965](https://github.com/forinda/z-ui/pull/965))
+
+### Fixed
+
+- **core:** a focus group's arrows follow how its members are laid out, not the frame's direction: a group still laid out from the left in a right-to-left frame keeps Right forward ([#379](https://github.com/forinda/z-ui/pull/379))
+- **build:** AppImage desktop entries refuse names Exec= would need quoted and escape backslashes; the Flatpak example ships the fonts' notices; CI waits for hello's window ([#469](https://github.com/forinda/z-ui/pull/469))
+- **widgets:** the custom example's knob and color wheel take a drag let go within one frame, land each change in range, count stops from the minimum, and take a key ([#1041](https://github.com/forinda/z-ui/pull/1041))
+- **widgets:** the drop zone takes no dialog answer once disabled, says a failed dialog, counts each drop or choice against the limit alone, and matches a name starting with a star ([#1039](https://github.com/forinda/z-ui/pull/1039))
+- **media:** JPEG XL review: RCT type 2, earlier channels' properties as libjxl orders them, synthetic palette alpha, single-symbol prefix code lengths, Lehmer codes in O(n log n), dim_shift, zero nits, the opsin matrix's own flag, grey with an ICC profile, raw and DCT dequant matrices, output pixels in the budget ([#974](https://github.com/forinda/z-ui/pull/974))
+- **core:** in a right-to-left frame a focus group's Left moves forward, its Right back; the UI core's shortcuts decided ([#379](https://github.com/forinda/z-ui/pull/379))
+- **font:** names in Mac Roman read whole, not only their ASCII; the font engine's shortcuts decided ([#377](https://github.com/forinda/z-ui/pull/377))
+- **widgets:** only a modal that draws hides text from the audit; a child dialog opened with Preferences keeps the focus ([#1038](https://github.com/forinda/z-ui/pull/1038))
+- **widgets:** a disabled toolbar action with a tooltip stays a keyboard stop, so its reason is read ([#1037](https://github.com/forinda/z-ui/pull/1037))
+- **core:** a child's folder opened before it's forked, its program checked there, its group killed if it can't be watched ([#1036](https://github.com/forinda/z-ui/pull/1036))
+- **core:** Persisted.loadIn's read stays in the opened folder and never waits on a FIFO ([#1033](https://github.com/forinda/z-ui/pull/1033))
+- **widgets:** the preferences dialog passes the accessibility audit; text under a modal isn't checked for contrast ([#1038](https://github.com/forinda/z-ui/pull/1038))
+- **widgets:** action tooltips copied into the frame, as screen readers read them after it ([#1037](https://github.com/forinda/z-ui/pull/1037))
+- **widgets:** list and tree rows named by their first label; the audit finds unnamed items ([#1018](https://github.com/forinda/z-ui/pull/1018))
+- **builder:** a dock or dock layout panel's content fills it down too when its height is unset ([#1017](https://github.com/forinda/z-ui/pull/1017))
+- **media:** AV1 stills: the sequence fixed once a frame is made, tile groups in order, invalid chroma block sizes and short restoration rows refused ([#976](https://github.com/forinda/z-ui/pull/976))
+- **wayland:** a popup whose anchor leaves the popup it names opens from the window; public_only's https failure documented (#921, #1015)
+- **wayland:** only a grab actually sent holds the popup grab chain; public_only's connection tests skipped on Windows (#921, #1015)
+- **net:** public_only refuses every request on Windows until the connection's address can be read there ([#1015](https://github.com/forinda/z-ui/pull/1015))
+- **net:** public_only builds for Windows: the host's lookup checked there, the connection's address once std can read it ([#1015](https://github.com/forinda/z-ui/pull/1015))
+- **net:** public_only checks the host before connecting and follows IANA's special-purpose address registries ([#1015](https://github.com/forinda/z-ui/pull/1015))
+- **wayland:** two popups open side by side no longer end the app on GNOME: a grabbing popup opens from the end of the grab chain, else without the grab ([#921](https://github.com/forinda/z-ui/pull/921))
+- **media:** an image whose turned copy doesn't fit the page's budget is drawn through its transform, not left out ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** HEIF grid sizes in u128; images oriented by the turn they take and left out past the page's budget; XPS refuses odd UTF-16 and makes carets only for text it keeps (#975, #979)
+- **media:** XPS resolves each brush once a page, its stops' names charged too ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS charges every gradient stop it looks at, and a part's cost walk stops once past the page's budget ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS reads no matrix, colour, point or box past 512 bytes, and each piece of a part costs a read ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS charges a pieced part's sizes before reading it, a PathGeometry's Transform before parsing it, and reads no number past 64 bytes; zip.Archive.partCost ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS charges every read and scan before it's done, keys parts case aside, decodes images aside and stops outlining once a glyph didn't fit; one oriented copy per image and orientation ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS reads UTF-16 parts and IsFilled figures, holds every segment, scan and read to the page's budgets, and orients its images; HEIF maps premultiplied colour straight and reads 64-bit ftyp; zui.media.xps exported (#979, #975)
+- **media:** XPS brushes copy their image, refused geometry spends the page's segments, and an opacity mask no longer overflows ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** XPS refuses text that isn't UTF-8 and geometry naming itself, holds a page's segments and open's reads, and keeps groups closed ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** ZIP finds names by binary search, and a piece's size can't overflow the pieces' total ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** ZIP names found through an index, and pieces sharing data held to the file's size ([#979](https://github.com/forinda/z-ui/pull/979))
+- **media:** HEIF refuses a transform given twice and holds the bytes a grid's tiles decode to the file's size ([#975](https://github.com/forinda/z-ui/pull/975))
+- **widgets:** a text area's placeholder too wide ends in an ellipsis inside its padding again; zui.widgets.TextAreaAtomic ([#1001](https://github.com/forinda/z-ui/pull/1001))
+- **examples:** Tasks' undo puts the open issue's form back, the toast's Undo goes to the issues' history, a save clears a failed Redo's warning, repeated numbers get unused ones
+- **examples:** Tasks' warning after a failed Redo says to try Redo; a newer file's warning says it wasn't loaded ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **time:** the solar day by its corrected noon; a sunrise or sunset found by the midnight beside it before calling the day polar ([#1005](https://github.com/forinda/z-ui/pull/1005))
+- **examples:** Tasks reads its old issue files whole; an undo taking away the drawer's issue closes it; Ctrl+Z behind Preferences leaves the issues alone ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **core:** Persisted's most values an option, so a large file still reads; Tasks raises it with its 16 MiB ([#1004](https://github.com/forinda/z-ui/pull/1004))
+- **media:** PSD finds 16 and 32 bits' transparency in its Lr16/Lr32 block; a cut PackBits table decodes no rows ([#968](https://github.com/forinda/z-ui/pull/968))
+- **media:** Radiance HDR divides by its exposure in f64, so a tiny one doesn't overflow ([#972](https://github.com/forinda/z-ui/pull/972))
+- **media:** OpenEXR divides colour by alpha as stored, past one too ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** DDS keeps a DX10 file's premultiplied alpha mode, stored colours held to their alpha ([#970](https://github.com/forinda/z-ui/pull/970))
+- **media:** OpenEXR windows checked within u32 and saturated; a chunk's pixels capped at 256 MiB, RLE's expansion at 64 to 1 ([#971](https://github.com/forinda/z-ui/pull/971))
+- **media:** an XPM symbolic name with no value refused; QOI's end marker taken over chunks that look like it (#965, #973)
+- **media:** a still PNG decode never reads the animation; an APNG past the budget or broken loads as its default image (#964); docs on the shapers' matcher (#823, #824)
+- **x11:** a CRTC's output named even when its mode's size isn't listed ([#958](https://github.com/forinda/z-ui/pull/958))
+- **media:** TIFF's ICC profile on JPEG chunks, a JPEG held to its tile, planar regions drawn only with every plane ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** APNG budgets checked and counted for still images, PNM comments before the raster, QOI and TGA trailers kept out of pixels, XPM keys as values, a CUR before a .tga name (#964, #965, #966, #967, #973)
+- **text:** Khmer and Myanmar kerned by GPOS alone; a Myanmar stretch composes by its own marks (#823, #824)
+- **text:** ligature renumbering charged to GSUB's work budget, Myanmar's reorder held to a window (#823, #824)
+- **media:** TIFF chunks' padded area held to four times the image's, JPEG tables charged per chunk ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** TIFF tiles held to the image budget, chunks' reads to twice the file, only predictors 1 and 2 ([#963](https://github.com/forinda/z-ui/pull/963))
+- **media:** APNG colour state made once a file, each frame charged at least 4096 pixels ([#964](https://github.com/forinda/z-ui/pull/964))
+
 ## [0.15.0] - 2026-12-25
 
 ### Added
@@ -693,7 +801,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/forinda/z-ui/releases/tag/v0.16.0
 [0.15.0]: https://github.com/forinda/z-ui/releases/tag/v0.15.0
 [0.14.0]: https://github.com/forinda/z-ui/releases/tag/v0.14.0
 [0.13.0]: https://github.com/forinda/z-ui/releases/tag/v0.13.0
