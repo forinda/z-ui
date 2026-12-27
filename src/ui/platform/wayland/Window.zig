@@ -2470,7 +2470,11 @@ fn boxOrigin(w: *const Window) [2]i32 {
 
 /// Queues the gathered scroll, if any axis moved, and starts over.
 fn flushScroll(w: *Window) void {
-    if (w.scroll_pending) (w.pointer_on orelse w).events.push(.{ .scroll = w.scroll });
+    if (w.scroll_pending) {
+        var sc = w.scroll;
+        sc.mods = w.keys.currentMods();
+        (w.pointer_on orelse w).events.push(.{ .scroll = sc });
+    }
     w.scroll = .{ .x = 0, .y = 0 };
     w.scroll_pending = false;
 }

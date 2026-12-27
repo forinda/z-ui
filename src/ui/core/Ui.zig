@@ -3019,6 +3019,24 @@ pub const Frame = struct {
     /// Registers `widget` as interactive over `rect` (pixels) for the
     /// next frame's events, and says how it is being interacted with in
     /// this one (routed to where it was last frame).
+    /// The frame's scroll events routed to `widget` (#1019), in order:
+    /// those over the region it registered with `Sense.scroll` last
+    /// frame and over no scroll region above it. Their deltas, source
+    /// (wheel notches or touchpad pixels) and the modifiers held. In the
+    /// frame's arena; none in a frame built by hand or inert.
+    pub fn scrolled(f: *Frame, widget: Id) error{OutOfMemory}![]const Event.Scroll {
+        if (f.inert or f.targets.len != f.events.len) return &.{};
+        var n: usize = 0;
+        for (f.events, f.targets) |e, t| n += @intFromBool(e == .scroll and t == widget);
+        const out = try f.arena.alloc(Event.Scroll, n);
+        n = 0;
+        for (f.events, f.targets) |e, t| if (e == .scroll and t == widget) {
+            out[n] = e.scroll;
+            n += 1;
+        };
+        return out;
+    }
+
     pub fn interact(f: *Frame, widget: Id, rect: DrawList.Rect, sense: routing.Sense) error{OutOfMemory}!routing.Interaction {
         const in = f.input.?;
         try in.add(.{ .id = widget, .rect = rect, .sense = sense });

@@ -4226,7 +4226,11 @@ fn corePointer(w: *Window, b: *const [32]u8, off: [2]f32) Error!void {
 /// press kept while held, `at`, for a move or the window menu).
 fn button(w: *Window, detail: u32, pressed: bool, at: Press, mods: @import("../key.zig").Mods) void {
     switch (xinput.press(detail)) {
-        .wheel => |d| if (pressed) w.push(.{ .scroll = xinput.notch(d) }),
+        .wheel => |d| if (pressed) {
+            var sc = xinput.notch(d);
+            sc.mods = mods;
+            w.push(.{ .scroll = sc });
+        },
         .button => |which| {
             w.notePress(at, pressed);
             w.push(.{ .pointer_button = .{ .button = which, .pressed = pressed, .x = at.x, .y = at.y, .time = at.time, .mods = mods } });
@@ -4468,7 +4472,11 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
                 // A wheel's emulated valuators: its button scrolled
                 // already, but the baseline moves with them.
                 const sc = w.scroller.scroll(w.devices.find(d.sourceid), &d);
-                if (d.flags & xinput.pointer_emulated == 0) if (sc) |s| t.push(.{ .scroll = s });
+                if (d.flags & xinput.pointer_emulated == 0) if (sc) |s| {
+                    var m = s;
+                    m.mods = w.keys.modsOf(d.mods);
+                    t.push(.{ .scroll = m });
+                };
                 return;
             }
             // Wheels the server also sends as scroll valuators; other
@@ -4477,7 +4485,11 @@ fn handleGeneric(w: *Window, b: []const u8) Error!void {
             // motion only set the baseline.
             if (d.flags & xinput.pointer_emulated != 0 and d.detail >= 4 and d.detail <= 7) {
                 if (d.evtype == xinput.ev.button_press and w.scroller.seeded(d.sourceid)) switch (xinput.press(d.detail)) {
-                    .wheel => |n| t.push(.{ .scroll = xinput.notch(n) }),
+                    .wheel => |n| {
+                        var m = xinput.notch(n);
+                        m.mods = w.keys.modsOf(d.mods);
+                        t.push(.{ .scroll = m });
+                    },
                     .button => {},
                 };
                 return;
