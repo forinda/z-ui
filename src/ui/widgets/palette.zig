@@ -176,6 +176,10 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
             // Described too: a screen reader reads the row's shortcut.
             try label.label(f, .{ .x = r.x + r.w - dw, .y = r.y, .w = dw, .h = r.h }, item.detail, .{ .size = f.theme.text_sizes.caption, .color = c.text_muted, .@"align" = .end });
         } else try label.label(f, r, item.label, .{ .highlight = lit });
+        // #1037: an action's tooltip read with its row.
+        if (item.action) |a| if (a.tooltip.len > 0) {
+            f.semantics.nodes.items[row.node].description = a.tooltip;
+        };
     }
     if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });
     const res = try l.end();
@@ -549,6 +553,27 @@ test "actions in the palette: label and shortcut shown, disabled ones left out, 
     try testing.expect(!x.open);
     try x.frame();
     try testing.expectEqual(0, x.ran.items.len);
+}
+
+test "#1037: an action's tooltip describes its palette row" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tipped = [_]action.Action{.{ .name = "build", .label = "Build", .tooltip = "Build the project" }};
+    const items = [_]Item{.{ .action = &tipped[0] }};
+    var open = true;
+    var q: std.ArrayList(u8) = .empty;
+    defer q.deinit(testing.allocator);
+    for (0..2) |_| {
+        var f = try t.frame(800, 600, 1);
+        _ = try palette(&f, @src(), &open, testing.allocator, &q, &items, .{});
+        try f.end();
+        if (open) for (f.semantics.nodes.items) |n| if (n.role == .list_item) {
+            try testing.expectEqualStrings("Build the project", n.description);
+            return;
+        };
+    }
+    return error.TestNoRow;
 }
 
 test "with more items than fit, the shortcuts stay clear of the scrollbar" {

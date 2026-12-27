@@ -192,6 +192,7 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
     const i: Interaction = if (disabled) .{} else try f.interact(id, slot, .{ .click = true, .focus = true });
     if (!disabled and common.activated(f, id, i)) try f.fire(a.name);
     const shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(f.arena, "{f}", .{sc}) else "";
+    const at = f.semantics.nodes.items.len;
     try f.describe(.{
         .id = if (disabled) .none else id,
         .role = if (a.checked != null) .toggle_button else .button,
@@ -201,7 +202,10 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
         .pressed = a.checked orelse false,
         .shortcut = shortcut,
     });
+    if (a.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = a.tooltip;
     try segmented.face(f, id, slot, textOf(a), a.checked orelse false, i, disabled, false);
+    // #1037: shown on hover (a disabled one's too: why) and keyboard focus.
+    if (a.tooltip.len > 0) try @import("tooltip.zig").tooltip(f, @src(), slot, a.tooltip, .{ .key = @backingInt(id), .widget = if (disabled) .none else id });
 }
 
 /// A vertical line down the middle of `slot`, a quarter in from each end.
@@ -248,6 +252,24 @@ fn build(t: *t_ui.TestUi, w: f32, items: []const Item) !struct { Ui.Frame, []con
     const ran = try action.dispatch(&f, &acts);
     try f.end(); // the menu's layer into routing
     return .{ f, ran };
+}
+
+test "#1037: an action's tooltip describes its button, a disabled one's too (why it's disabled)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tipped = [_]action.Action{
+        .{ .name = "build", .label = "Build", .tooltip = "Build the project" },
+        .{ .name = "run", .label = "Run", .enabled = false, .tooltip = "Open a project first" },
+    };
+    const items = [_]Item{ .{ .action = &tipped[0] }, .{ .action = &tipped[1] } };
+    var f = try t.frame(500, 300, 1);
+    try toolbar(&f, @src(), .{ .x = 10, .y = 10, .w = 400, .h = bar_h }, &items, .{ .label = "Main" });
+    try f.end();
+    try testing.expectEqualStrings("Build the project", nodeNamed(&f, "Build").?.description);
+    const run = nodeNamed(&f, "Run").?;
+    try testing.expect(run.state.disabled);
+    try testing.expectEqualStrings("Open a project first", run.description);
 }
 
 /// The toolbar's node and its children, in order.
