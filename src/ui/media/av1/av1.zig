@@ -48,24 +48,36 @@ pub const Options = struct {
 /// (an AVIF item's data, after its `av1C` OBUs if any are given first).
 pub fn decodeStill(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Picture {
     var it: obu.Iterator = .{ .bytes = bytes };
-    var seq: ?obu.Sequence = null;
+    // The frame points at these: neither changes once it's made.
+    var seq: obu.Sequence = undefined;
+    var have_seq = false;
     var header: obu.Frame = undefined;
     var frame: ?decode.Frame = null;
     defer if (frame) |*fr| fr.deinit();
-    while (try it.next()) |o| switch (o.kind) {
-        tables.OBU_SEQUENCE_HEADER => seq = try obu.sequenceHeader(o.data),
-        tables.OBU_FRAME, tables.OBU_FRAME_HEADER => {
-            if (frame != null) break;
-            const s = &(seq orelse return error.Malformed);
-            header = try obu.frameHeader(s, o.data, o.temporal_id, o.spatial_id);
-            frame = try decode.initFrame(gpa, s, &header, opts.max_pixels);
-            if (o.kind == tables.OBU_FRAME) try decode.tileGroup(&frame.?, o.data[header.header_bytes..]);
-        },
-        tables.OBU_TILE_GROUP => if (frame) |*fr| try decode.tileGroup(fr, o.data),
-        else => {},
-    };
-    if (frame == null) return error.Malformed;
-    return filter.apply(gpa, &frame.?);
+    while (try it.next()) |o| {
+        if (frame) |*fr| if (fr.next_tile == fr.h.tile.cols * fr.h.tile.rows) break;
+        switch (o.kind) {
+            tables.OBU_SEQUENCE_HEADER => if (frame == null) {
+                seq = try obu.sequenceHeader(o.data);
+                have_seq = true;
+            },
+            tables.OBU_FRAME, tables.OBU_FRAME_HEADER => {
+                // A second frame header before the first's tiles are all
+                // there (a redundant copy, or another frame): not this one's.
+                if (frame != null) continue;
+                if (!have_seq) return error.Malformed;
+                header = try obu.frameHeader(&seq, o.data, o.temporal_id, o.spatial_id);
+                frame = try decode.initFrame(gpa, &seq, &header, opts.max_pixels);
+                if (o.kind == tables.OBU_FRAME) try decode.tileGroup(&frame.?, o.data[header.header_bytes..]);
+            },
+            tables.OBU_TILE_GROUP => if (frame) |*fr| try decode.tileGroup(fr, o.data),
+            else => {},
+        }
+    }
+    const fr = if (frame) |*x| x else return error.Malformed;
+    // Tiles missing: the stream was cut short.
+    if (fr.next_tile != fr.h.tile.cols * fr.h.tile.rows) return error.Truncated;
+    return filter.apply(gpa, fr);
 }
 
 /// Test-only: `name`.obu decoded and compared with dav1d's `name`.yuv
@@ -98,4 +110,60 @@ test "libaom stills decode to dav1d's pictures sample for sample" {
     // lossless; Wiener and self-guided restoration; quantizer matrices and
     // 128×128 superblocks; screen content; delta q; TX_MODE_LARGEST.
     inline for (.{ "basic_420", "tiles_420", "hbd10_420", "hbd12_444", "yuv422", "gray", "lossless", "restore", "qm128", "wiener128", "sb128_sct", "sgr_noise", "sgr_luma", "deltaq", "txlargest" }) |name| try expectDav1d(name);
+}
+
+fn decodeAny(gpa: std.mem.Allocator, bytes: []const u8) !void {
+    var pic = decodeStill(gpa, bytes, .{ .max_pixels = 1 << 20 }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    pic.deinit();
+}
+
+test "every prefix and byte flip of the fixtures decodes or is refused, never a panic" {
+    const gpa = std.testing.allocator;
+    // Small ones: each is decoded thousands of times.
+    inline for (.{ "basic_420", "gray", "lossless" }) |name| {
+        const bytes = @embedFile("../testdata/av1/" ++ name ++ ".obu");
+        for (0..bytes.len) |n| try decodeAny(gpa, bytes[0..n]);
+        const copy = try gpa.dupe(u8, bytes);
+        defer gpa.free(copy);
+        for (0..copy.len) |i| for ([_]u8{ 0xff, 0x01 }) |x| {
+            copy[i] ^= x;
+            try decodeAny(gpa, copy);
+            copy[i] ^= x;
+        };
+    }
+}
+
+test "out of memory anywhere frees what was made" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, decodeAny, .{@as([]const u8, @embedFile("../testdata/av1/basic_420.obu"))});
+}
+
+test "headers and tiles after the frame's last tile change nothing; a tile group out of order is refused" {
+    const gpa = std.testing.allocator;
+    const basic = @embedFile("../testdata/av1/basic_420.obu");
+    const other = @embedFile("../testdata/av1/hbd12_444.obu");
+    // basic's frame, then another stream's sequence header and frame.
+    const both = basic ++ other;
+    var a = try decodeStill(gpa, basic, .{});
+    defer a.deinit();
+    var b = try decodeStill(gpa, both, .{});
+    defer b.deinit();
+    try std.testing.expectEqual(a.width, b.width);
+    for (0..3) |p| try std.testing.expectEqualSlices(u16, a.planes[p], b.planes[p]);
+    // A frame header, then a tile group whose first tile isn't 0.
+    var it: obu.Iterator = .{ .bytes = @embedFile("../testdata/av1/tiles_420.obu") };
+    var seq: obu.Sequence = undefined;
+    while (try it.next()) |o| switch (o.kind) {
+        tables.OBU_SEQUENCE_HEADER => seq = try obu.sequenceHeader(o.data),
+        tables.OBU_FRAME => {
+            const h = try obu.frameHeader(&seq, o.data, o.temporal_id, o.spatial_id);
+            var f = try decode.initFrame(gpa, &seq, &h, 1 << 24);
+            defer f.deinit();
+            f.next_tile = 1;
+            try std.testing.expectError(error.Malformed, decode.tileGroup(&f, o.data[h.header_bytes..]));
+        },
+        else => {},
+    };
 }

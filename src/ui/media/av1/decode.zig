@@ -64,6 +64,9 @@ pub const Frame = struct {
     lr: [3][]LrUnit,
     lr_cols: [3]usize,
     lr_rows: [3]usize,
+    /// The tile the next tile group must start with: each tile is
+    /// decoded once, in order.
+    next_tile: u32 = 0,
 
     pub fn deinit(f: *Frame) void {
         for (f.planes) |p| f.gpa.free(p.data);
@@ -1619,6 +1622,7 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
         end = try r.f(tile_bits);
         if (end < start or end >= num_tiles) return error.Malformed;
     }
+    if (start != f.next_tile) return error.Malformed;
     try r.alignByte();
     var at = r.bytePos();
     const gpa = f.gpa;
@@ -1640,6 +1644,7 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
         var size: usize = undefined;
         if (n == end) {
             size = data.len - at;
+            if (size == 0) return error.Truncated;
         } else {
             const sb: usize = h.tile.size_bytes;
             if (data.len - at < sb) return error.Truncated;
@@ -1670,6 +1675,7 @@ pub fn tileGroup(f: *Frame, data: []const u8) Error!void {
         if (tile.broken) return error.Malformed;
         at += size;
     }
+    f.next_tile = end + 1;
 }
 
 /// Test-only: the fixture's frame decoded through its tiles alone.
