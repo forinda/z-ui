@@ -173,6 +173,11 @@ pub const focusRing = @import("common.zig").focusRing;
 /// An ellipse's fill and border inside a rect, as paths (#1021).
 pub const ellipse = @import("ellipse.zig").ellipse;
 pub const EllipseOptions = @import("ellipse.zig").Options;
+/// A dashed box taking files dropped on it or chosen with its Browse
+/// button (#1039).
+pub const dropZone = @import("drop_zone.zig").dropZone;
+pub const DropZoneOptions = @import("drop_zone.zig").Options;
+pub const DropZoneResult = @import("drop_zone.zig").Result;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;

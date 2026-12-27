@@ -560,6 +560,7 @@ test {
     _ = @import("core/cldr.zig");
     _ = @import("widgets/table.zig");
     _ = @import("widgets/ellipse.zig");
+    _ = @import("widgets/drop_zone.zig");
     _ = @import("core/Task.zig");
     _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
