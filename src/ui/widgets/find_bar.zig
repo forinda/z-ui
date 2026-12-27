@@ -177,6 +177,10 @@ pub const Options = struct {
     /// Alt+Enter in the field asks `Change.select_all`, and the field
     /// tells screen readers so. Off, Alt+Enter is the app's.
     select_all: bool = false,
+    /// Ctrl+G and Shift+Ctrl+G step to the next and previous match, as
+    /// GNOME's. Off, they're the app's (Go to Line): the bar leaves them
+    /// and `takes` says so; F3 and Enter still step.
+    ctrl_g: bool = true,
 };
 
 /// The texts a replace was asked with: a field edited later in the same
@@ -389,7 +393,7 @@ pub fn findBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     const query_at: usize = if (fr.changed) firstEdit(f, ids.field) else std.math.maxInt(usize);
     var changes: std.ArrayList(Change) = .empty;
     if (find.revealed) {
-        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replace = opts.replace, .replacing_was = was_replacing, .flip = flip, .select_all = opts.select_all };
+        var in_frame: Events = .{ .f = f, .find = find, .ids = ids, .changes = &changes, .can_go = can_go, .query_at = query_at, .queries = fr.texts, .replacements = replacements, .replace = opts.replace, .replacing_was = was_replacing, .flip = flip, .select_all = opts.select_all, .ctrl_g = opts.ctrl_g };
         try in_frame.run(&ins);
     }
     if (changes.items.len > 0 and changes.items[changes.items.len - 1] == .closed) {
@@ -548,7 +552,7 @@ pub fn takes(f: *const Ui.Frame, comptime src: std.builtin.SourceLocation, opts:
 }
 
 fn offersOf(find: *const Find, opts: Options) Offers {
-    return .{ .replacing = opts.replace and find.replacing, .select_all = opts.select_all };
+    return .{ .replacing = opts.replace and find.replacing, .select_all = opts.select_all, .ctrl_g = opts.ctrl_g };
 }
 
 /// What the bar offers this frame, for `actOn`.
@@ -557,6 +561,8 @@ const Offers = struct {
     replacing: bool,
     /// `Options.select_all`.
     select_all: bool,
+    /// `Options.ctrl_g`.
+    ctrl_g: bool,
 };
 
 /// What key `k` at `place` does in the bar.
@@ -574,7 +580,7 @@ fn actOn(k: Event.Key, place: Place, offers: Offers) ?Act {
     return switch (k.sym) {
         .escape => if (plain and !k.repeat) .{ .part = .close } else null,
         .f3 => if (plain) step else null,
-        .g => if (m.ctrl and !m.alt and !m.super) step else null,
+        .g => if (offers.ctrl_g and m.ctrl and !m.alt and !m.super) step else null,
         .c, .w, .r => if (m.alt and !m.ctrl and !m.super and !k.repeat) for (toggles) |tg| {
             if (tg.key == k.sym) break .{ .part = tg.part };
         } else null else null,
@@ -655,6 +661,8 @@ const Events = struct {
     flip: ?usize,
     /// `Options.select_all`.
     select_all: bool,
+    /// `Options.ctrl_g`.
+    ctrl_g: bool,
     closed: bool = false,
 
     /// Whether the replace row shows at event `n`: replaces are asked
@@ -689,7 +697,7 @@ const Events = struct {
             const to = if (f.targets.len == f.events.len) f.targets[n] else if (f.input) |in| in.focused else Id.none;
             if (!fr.ids.has(to)) continue;
             const place: Place = if (to == fr.ids.field) .field else if (to == fr.ids.replace) .replace else .control;
-            switch (actOn(e.key, place, .{ .replacing = fr.replacingAt(n), .select_all = fr.select_all }) orelse continue) {
+            switch (actOn(e.key, place, .{ .replacing = fr.replacingAt(n), .select_all = fr.select_all, .ctrl_g = fr.ctrl_g }) orelse continue) {
                 .press => try fr.press(to, n),
                 .part => |p| if (p != .close) try fr.apply(p, n) else if (!f.escape_taken) {
                     f.escape_taken = true;
@@ -1431,6 +1439,27 @@ test "#455: F3 and Ctrl+G go next, with Shift previous, while the bar has focus;
     t_ui.key(&s.t.ui, .f3);
     try s.frame();
     try s.expectChanges(&.{});
+}
+
+test "#923: with ctrl_g off, Ctrl+G and Shift+Ctrl+G are the app's: the bar neither steps nor says it takes them; F3 and Enter still step" {
+    var s: Scene = undefined;
+    try scene(&s);
+    defer s.deinit();
+    s.opts.ctrl_g = false;
+    try s.find.query.appendSlice(testing.allocator, "a");
+    try s.open(false);
+    t_ui.keyWith(&s.t.ui, .g, .{ .ctrl = true });
+    t_ui.keyWith(&s.t.ui, .g, .{ .ctrl = true, .shift = true });
+    t_ui.key(&s.t.ui, .f3);
+    t_ui.key(&s.t.ui, .enter);
+    s.f = try s.t.frame(480, 200, 1);
+    try testing.expect(!takes(&s.f, bar_src, s.opts, &s.find, 0));
+    try testing.expect(!takes(&s.f, bar_src, s.opts, &s.find, 1));
+    try testing.expect(takes(&s.f, bar_src, s.opts, &s.find, 2));
+    try testing.expect(takes(&s.f, bar_src, s.opts, &s.find, 3));
+    s.last = try findBar(&s.f, bar_src, at, testing.allocator, &s.find, s.opts);
+    try s.f.end();
+    try s.expectChanges(&.{ .next, .next });
 }
 
 test "#455: in the replace field Enter replaces one and Ctrl+Alt+Enter all; the buttons do the same" {
