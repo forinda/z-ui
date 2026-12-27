@@ -378,6 +378,7 @@ const notice_files = [_][]const u8{
     "licenses/unicode.txt",
     "licenses/lucide.txt",
     "licenses/x11-keysyms.txt",
+    "licenses/aom.txt",
     "src/ui/font/bundled/Inter-OFL.txt",
     "src/ui/font/bundled/JetBrainsMono-OFL.txt",
 };

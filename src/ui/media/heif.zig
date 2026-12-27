@@ -3,11 +3,12 @@
 //! The HEIF container (#975): the primary image item of an ISO/IEC
 //! 23008-12 file in ISO/IEC 14496-12 (ISOBMFF) boxes, with its coded
 //! bitstreams and properties, for a codec to decode; and those coded as
-//! JPEG (HEIF Annex H) decoded here.
+//! JPEG (HEIF Annex H) or AV1 (AVIF, #976) decoded here.
 //!
 //! Spec: ISO/IEC 23008-12:2022 (HEIF), ISO/IEC 14496-12:2022 (ISOBMFF
 //! § 8.11: meta, hdlr, pitm, iloc, iinf, iref, idat; § 8.11.14 iprp),
-//! ISO/IEC 23000-22 (MIAF) for the order of transformations.
+//! ISO/IEC 23000-22 (MIAF) for the order of transformations; AV1 Image
+//! File Format (AVIF) 1.1 for AV1 items, ITU-T H.273 for `nclx`.
 //!
 //! `parse` reads `ftyp` (a HEIF brand), then the file-level `meta`: its
 //! `hdlr` (`pict`), `pitm` (the primary item), `iinf`'s `infe` entries
@@ -15,13 +16,14 @@
 //! in `idat`, construction methods 0 and 1), `iref` (versions 0 and 1)
 //! and `iprp`'s `ipco` and `ipma`. The primary item is a coded image
 //! (`jpeg`, `av01`, `hvc1`/`hev1`) or a `grid` of them; its `ispe`,
-//! `colr` (an ICC profile; nclx is the codec's), `clap`, `irot` and
+//! `colr` (an ICC profile, and `nclx` coded colour), `clap`, `irot` and
 //! `imir` in the order associated, `av1C`/`hvcC`/`jpgC` configuration,
 //! and an alpha auxiliary image (`auxl`, `auxC`; `prem` premultiplied)
 //! are given as a `Container`. Thumbnails and metadata items are passed
-//! over. `decode` decodes JPEG items, puts grids together, applies the
-//! alpha, the profile and the transformations; AV1 and HEVC are
-//! `Unsupported` until their codecs come.
+//! over. `decode` decodes JPEG items and AV1 ones (`media.av1`: av1C's
+//! OBUs then the item's, turned to colour by nclx's matrix and range,
+//! else the sequence header's), puts grids together, applies the alpha,
+//! the profile and the transformations; HEVC is `Unsupported`.
 //!
 //! Untrusted input: every box's size checked against what holds it
 //! (64-bit sizes too), boxes read only at the levels the spec puts them
@@ -31,8 +33,9 @@
 //! never a grid (so references can't loop).
 // ponytail: derived images other than grids (iden, iovl), image
 // sequences (tracks), protected items, external data references and
-// construction method 2 are `Unsupported`; nclx colour is left to the
-// codec (sRGB assumed for JPEG); a premultiplied image's JPEG items'
+// construction method 2 are `Unsupported`; nclx's primaries and
+// transfer aren't applied (sRGB assumed), its matrix only for AV1; AV1's
+// a1op/lsel/a1lx and film grain aren't read; a premultiplied image's JPEG items'
 // own ICC profile isn't applied (only colr's is, once the alpha is
 // known: the JPEG decoder would map premultiplied colour).
 
@@ -40,6 +43,7 @@ const std = @import("std");
 const png = @import("png.zig");
 const jpeg = @import("jpeg.zig");
 const icc = @import("icc.zig");
+const av1 = @import("av1/av1.zig");
 const test_icc = @import("test_icc.zig");
 
 /// Why a file couldn't be read.
@@ -111,6 +115,14 @@ pub const Transform = union(enum) {
     mirror: u1,
 };
 
+/// H.273's code points, as a `colr` box of type `nclx` gives them.
+pub const Nclx = struct {
+    primaries: u16,
+    transfer: u16,
+    matrix: u16,
+    full_range: bool,
+};
+
 /// The primary image of a file, as `parse` found it.
 pub const Container = struct {
     arena: std.heap.ArenaAllocator,
@@ -120,6 +132,9 @@ pub const Container = struct {
     premultiplied: bool = false,
     /// Its ICC profile, from `colr`.
     profile: ?[]const u8 = null,
+    /// Its coded colour (a `colr` of type `nclx`): an AV1 item's matrix and
+    /// range in place of its sequence header's.
+    nclx: ?Nclx = null,
     transforms: []const Transform = &.{},
 
     pub fn deinit(c: *Container) void {
@@ -132,6 +147,16 @@ const brands = [_]*const [4]u8{ "mif1", "mif2", "msf1", "heic", "heix", "heim", 
 
 /// Whether `bytes` start with an `ftyp` box naming a HEIF brand.
 pub fn isHeif(bytes: []const u8) bool {
+    return ftypNames(bytes, &brands);
+}
+
+/// Whether `bytes` are HEIF whose brands name AV1 images (AVIF § 9.1:
+/// `avif` for still images, `avis` for sequences).
+pub fn isAvif(bytes: []const u8) bool {
+    return ftypNames(bytes, &.{ "avif", "avis" });
+}
+
+fn ftypNames(bytes: []const u8, names: []const *const [4]u8) bool {
     if (bytes.len < 16 or !std.mem.eql(u8, bytes[4..8], "ftyp")) return false;
     // A size of 1: the 64-bit size follows the type, the brands after it.
     var size: u64 = std.mem.readInt(u32, bytes[0..4], .big);
@@ -145,7 +170,7 @@ pub fn isHeif(bytes: []const u8) bool {
     // The major brand, the minor version, then the compatible brands.
     var at: usize = head;
     while (at + 4 <= size) : (at += if (at == head) 8 else 4) {
-        for (brands) |b| if (std.mem.eql(u8, bytes[at..][0..4], b)) return true;
+        for (names) |b| if (std.mem.eql(u8, bytes[at..][0..4], b)) return true;
     }
     return false;
 }
@@ -515,11 +540,32 @@ const Parser = struct {
         return list.items;
     }
 
-    fn profileOf(p: *Parser, item: *const Item) ?[]const u8 {
-        const b = p.prop(item, "colr") orelse return null;
-        if (b.len < 4) return null;
-        if (std.mem.eql(u8, b[0..4], "prof") or std.mem.eql(u8, b[0..4], "rICC")) return b[4..];
+    /// The body of the item's first `colr` of colour type `a` or `b`
+    /// (an item may have an ICC profile and coded colour both).
+    fn colrOf(p: *Parser, item: *const Item, a: *const [4]u8, b: *const [4]u8) ?[]const u8 {
+        for (item.props orelse return null) |s| {
+            if (s.index == 0) continue;
+            const x = p.props.items[s.index - 1];
+            if (!is(x.kind, "colr") or x.body.len < 4) continue;
+            if (std.mem.eql(u8, x.body[0..4], a) or std.mem.eql(u8, x.body[0..4], b)) return x.body[4..];
+        }
         return null;
+    }
+
+    fn profileOf(p: *Parser, item: *const Item) ?[]const u8 {
+        return p.colrOf(item, "prof", "rICC");
+    }
+
+    fn nclxOf(p: *Parser, item: *const Item) ?Nclx {
+        const b = p.colrOf(item, "nclx", "nclx") orelse return null;
+        // One shorter than its 7 bytes says nothing.
+        if (b.len < 7) return null;
+        return .{
+            .primaries = std.mem.readInt(u16, b[0..2], .big),
+            .transfer = std.mem.readInt(u16, b[2..4], .big),
+            .matrix = std.mem.readInt(u16, b[4..6], .big),
+            .full_range = b[6] & 0x80 != 0,
+        };
     }
 };
 
@@ -575,6 +621,10 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Con
         const first = p.refFrom(primary.id, "dimg").?.to[0];
         break :blk p.profileOf(p.find(first).?);
     } else null;
+    c.nclx = p.nclxOf(primary) orelse if (is(primary.kind, "grid")) blk: {
+        const first = p.refFrom(primary.id, "dimg").?.to[0];
+        break :blk p.nclxOf(p.find(first).?);
+    } else null;
     for (p.refs.items) |r| {
         if (!is(r.kind, "auxl") or std.mem.indexOfScalar(u32, r.to, primary_id) == null) continue;
         const aux = p.find(r.from) orelse continue;
@@ -592,7 +642,7 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Con
     return c;
 }
 
-/// Decodes the primary image: JPEG items; AV1 and HEVC `Unsupported`.
+/// Decodes the primary image: JPEG and AV1 items; HEVC `Unsupported`.
 /// The caller frees it with `Image.deinit`.
 pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Image {
     var c = try parse(gpa, bytes, opts);
@@ -600,7 +650,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     // A premultiplied colour is mapped through its profile only once the
     // alpha is known (straight, then premultiplied again), after it.
     const prem = c.alpha != null and c.premultiplied;
-    var img = try render(gpa, c.color, opts, c.profile == null and !prem);
+    var img = try render(gpa, c.color, opts, c.profile == null and !prem, c.nclx);
     errdefer img.deinit(gpa);
     const profile: ?icc.Transform = if (c.profile) |bytes_| if (icc.parse(bytes_)) |prof| blk: {
         const t: icc.Transform = .init(prof);
@@ -608,7 +658,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     } else |_| null else null;
     if (!prem) if (profile) |t| t.mapPixels(img.pixels);
     if (c.alpha) |pic| {
-        const alpha = try render(gpa, pic, opts, false);
+        // The alpha's range is its own sequence header's.
+        const alpha = try render(gpa, pic, opts, false, null);
         defer alpha.deinit(gpa);
         if (alpha.width != img.width or alpha.height != img.height) return error.Malformed;
         for (img.pixels, alpha.pixels) |*px, al| {
@@ -647,13 +698,13 @@ fn mapPremultiplied(t: *const icc.Transform, pixels: []u32) void {
 }
 
 /// A picture's tiles decoded and put together.
-fn render(gpa: std.mem.Allocator, pic: Picture, opts: Options, profile: bool) Error!Image {
+fn render(gpa: std.mem.Allocator, pic: Picture, opts: Options, profile: bool, nclx: ?Nclx) Error!Image {
     if (pic.tiles.len == 1 and pic.tiles[0].width == pic.width and pic.tiles[0].height == pic.height)
-        return decodeTile(gpa, pic.tiles[0], opts, profile);
+        return decodeTile(gpa, pic.tiles[0], opts, profile, nclx);
     const pixels = try gpa.alloc(u32, @as(usize, pic.width) * pic.height);
     errdefer gpa.free(pixels);
     for (pic.tiles, 0..) |t, i| {
-        const tile = try decodeTile(gpa, t, opts, profile);
+        const tile = try decodeTile(gpa, t, opts, profile, nclx);
         defer tile.deinit(gpa);
         const x0 = (i % pic.columns) * t.width;
         const y0 = (i / pic.columns) * t.height;
@@ -665,8 +716,12 @@ fn render(gpa: std.mem.Allocator, pic: Picture, opts: Options, profile: bool) Er
     return .{ .width = pic.width, .height = pic.height, .pixels = pixels };
 }
 
-fn decodeTile(gpa: std.mem.Allocator, t: Coded, opts: Options, profile: bool) Error!Image {
-    if (t.codec != .jpeg) return error.Unsupported;
+fn decodeTile(gpa: std.mem.Allocator, t: Coded, opts: Options, profile: bool, nclx: ?Nclx) Error!Image {
+    switch (t.codec) {
+        .jpeg => {},
+        .av1 => return decodeAv1(gpa, t, opts, nclx),
+        .hevc => return error.Unsupported,
+    }
     // jpgC: the JPEG's header, before each item's data.
     const joined = if (t.config.len == 0) null else try std.mem.concat(gpa, u8, &.{ t.config, t.data });
     defer if (joined) |j| gpa.free(j);
@@ -677,6 +732,25 @@ fn decodeTile(gpa: std.mem.Allocator, t: Coded, opts: Options, profile: bool) Er
         return error.Malformed;
     }
     return img;
+}
+
+/// An AV1 item (AVIF, ISO/IEC 23000-22 and the AV1 Image File Format):
+/// av1C's configuration OBUs, then the item's, decoded as a still and
+/// turned to colour by nclx's matrix and range, else its sequence
+/// header's.
+fn decodeAv1(gpa: std.mem.Allocator, t: Coded, opts: Options, nclx: ?Nclx) Error!Image {
+    const joined = if (t.config.len > 4) try std.mem.concat(gpa, u8, &.{ t.config[4..], t.data }) else null;
+    defer if (joined) |j| gpa.free(j);
+    var pic = av1.decodeStill(gpa, joined orelse t.data, .{ .max_pixels = opts.max_pixels }) catch |err| return switch (err) {
+        error.Truncated => error.Malformed,
+        else => |e| e,
+    };
+    defer pic.deinit();
+    if (pic.width[0] != t.width or pic.height[0] != t.height) return error.Malformed;
+    var colour: av1.Colour = .of(&pic);
+    if (nclx) |n| colour = .{ .matrix = @truncate(@min(n.matrix, 255)), .full_range = n.full_range };
+    const pixels = try av1.toPixels(gpa, &pic, colour);
+    return .{ .width = t.width, .height = t.height, .pixels = pixels };
 }
 
 /// A clean aperture in a `width` × `height` picture: its left, top, right
@@ -791,7 +865,7 @@ test "heif (#975): JPEG items: one, in two extents with 64-bit and zero sizes, a
     try testing.expect(isHeif(@embedFile("testdata/heif/jpeg.heif")) and isHeif(@embedFile("testdata/heif/av1.heif")));
 }
 
-test "heif (#975): an AV1 item is parsed, its bitstream and av1C given, and Unsupported to decode" {
+test "heif (#975): an AV1 item is parsed, its bitstream and av1C given, its four bytes no frame to decode" {
     const gpa = testing.allocator;
     const file = @embedFile("testdata/heif/av1.heif");
     var c = try parse(gpa, file, .{});
@@ -804,7 +878,7 @@ test "heif (#975): an AV1 item is parsed, its bitstream and av1C given, and Unsu
     try testing.expectEqual(@as(u32, 64), t.width);
     try testing.expectEqual(@as(u32, 48), c.color.height);
     try testing.expect(c.alpha == null and c.profile == null and c.transforms.len == 0);
-    try testing.expectError(error.Unsupported, decode(gpa, file, .{}));
+    try testing.expectError(error.Malformed, decode(gpa, file, .{}));
 }
 
 /// `file` with the first `from` after `at` (a box's type, an item's) made `to`.
@@ -916,8 +990,8 @@ test "heif (#975): rotations and mirrors move each pixel where libheif does" {
 
 test "heif (#975): every prefix and byte flips decode or fail, never panic; out of memory leaks nothing" {
     const gpa = testing.allocator;
-    inline for (.{ "jpeg", "large", "grid", "alpha", "turned", "av1", "cycle", "huge" }) |name| {
-        const file = @embedFile("testdata/heif/" ++ name ++ ".heif");
+    inline for (.{ "jpeg.heif", "large.heif", "grid.heif", "alpha.heif", "turned.heif", "av1.heif", "cycle.heif", "huge.heif", "mono.avif", "alpha_av1.avif" }) |name| {
+        const file = @embedFile("testdata/heif/" ++ name);
         for (0..file.len) |n| {
             if (decode(gpa, file[0..n], .{})) |img| img.deinit(gpa) else |_| {}
         }
@@ -1127,4 +1201,47 @@ test "heif (#975 review): a grid's pixels worked out past u64: tiles of 2^32 −
     }
     try testing.expectEqual(@as(usize, 2), n);
     try testing.expectError(error.TooLarge, decode(gpa, f, .{ .max_pixels = std.math.maxInt(u64) }));
+}
+
+/// Test-only: `name`.avif decoded and compared with ffmpeg's `ref`.rgba
+/// (straight; premultiplied here as `decode` gives it), each channel within
+/// `tolerance`: the chroma filters' and alpha's rounding.
+fn expectAvif(comptime name: []const u8, comptime ref: []const u8, w: u32, h: u32, tolerance: u32) !void {
+    const gpa = testing.allocator;
+    const img = try decode(gpa, @embedFile("testdata/heif/" ++ name ++ ".avif"), .{});
+    defer img.deinit(gpa);
+    try testing.expectEqual(w, img.width);
+    try testing.expectEqual(h, img.height);
+    const want = @embedFile("testdata/heif/" ++ ref ++ ".rgba");
+    try testing.expectEqual(@as(usize, w * h * 4), want.len);
+    var worst: u32 = 0;
+    for (img.pixels, 0..) |px, i| {
+        const a: u32 = want[i * 4 + 3];
+        for (0..4) |c| {
+            const got: i32 = @intCast((px >> @intCast(if (c == 3) 24 else 16 - 8 * c)) & 0xff);
+            const v: u32 = if (c == 3) a else (@as(u32, want[i * 4 + c]) * a + 127) / 255;
+            worst = @max(worst, @abs(got - @as(i32, @intCast(v))));
+        }
+    }
+    if (worst > tolerance) std.debug.print("{s}: off by {d}; first pixel {x} wanted {any}\n", .{ name, worst, img.pixels[0], want[0..4] });
+    try testing.expect(worst <= tolerance);
+}
+
+test "heif (#976): AVIF images decode to ffmpeg's within its chroma filter's rounding" {
+    try expectAvif("basic", "basic", 80, 56, 2);
+    try expectAvif("hbd10", "hbd10", 72, 40, 2);
+    try expectAvif("full709", "full709", 48, 32, 2);
+    try expectAvif("mono", "mono", 40, 24, 2);
+    try expectAvif("alpha_av1", "alpha_av1", 64, 48, 2);
+    try expectAvif("grid_av1", "grid_av1", 64, 48, 2);
+}
+
+test "heif (#976): an AV1 item of another size than its ispe says, or with no frame, is refused" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/heif/basic.avif");
+    var buf: [file.len]u8 = undefined;
+    // ispe 80 x 56 said 81 x 56.
+    try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "ispe\x00\x00\x00\x00\x00\x00\x00\x50", "ispe\x00\x00\x00\x00\x00\x00\x00\x51"), .{}));
+    // The pixel cap holds before the frame's planes are made.
+    try testing.expectError(error.TooLarge, decode(gpa, file, .{ .max_pixels = 1000 }));
 }
