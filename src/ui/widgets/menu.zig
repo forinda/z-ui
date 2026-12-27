@@ -263,7 +263,7 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         const sub_shown = st.sub == k and st.sub_open;
         const at = f.semantics.nodes.items.len;
         try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub, .shortcut = it.shortcut });
-        if (it.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = it.tooltip;
+        if (it.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = try f.arena.dupe(u8, it.tooltip);
         if (i.clicked and !it.disabled) {
             if (has_sub) {
                 try openSub(f, id, st, k, null, false);

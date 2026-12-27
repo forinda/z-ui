@@ -178,7 +178,7 @@ pub fn palette(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, open: *bo
         } else try label.label(f, r, item.label, .{ .highlight = lit });
         // #1037: an action's tooltip read with its row.
         if (item.action) |a| if (a.tooltip.len > 0) {
-            f.semantics.nodes.items[row.node].description = a.tooltip;
+            f.semantics.nodes.items[row.node].description = try f.arena.dupe(u8, a.tooltip);
         };
     }
     if (matches.len == 0) try label.draw(f, .{ .x = list_rect.x + pad_x, .y = list_rect.y, .w = @max(0, list_rect.w - 2 * pad_x), .h = row_h }, "No matches", .{ .color = c.text_muted });

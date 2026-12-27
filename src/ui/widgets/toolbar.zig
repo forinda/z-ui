@@ -202,7 +202,7 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
         .pressed = a.checked orelse false,
         .shortcut = shortcut,
     });
-    if (a.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = a.tooltip;
+    if (a.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = try f.arena.dupe(u8, a.tooltip);
     try segmented.face(f, id, slot, textOf(a), a.checked orelse false, i, disabled, false);
     // #1037: shown on hover (a disabled one's too: why) and keyboard focus.
     if (a.tooltip.len > 0) try @import("tooltip.zig").tooltip(f, @src(), slot, a.tooltip, .{ .key = @backingInt(id), .widget = if (disabled) .none else id });
