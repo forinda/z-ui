@@ -74,6 +74,7 @@
         "src",
         "tools/gen_icons.zig",
         "tools/gen_assets.zig",
+        "tools/appimage.zig",
         "licenses",
         "LICENSE",
         "README.md",

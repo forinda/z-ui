@@ -31,6 +31,9 @@ pub const App = struct {
     tab: usize = 0,
     wrap: bool = true,
     light: bool = false,
+    /// View › Menu Bar off (#1043): the bar hidden until F10, Alt or
+    /// Alt+letter shows it for a moment.
+    menu_hidden: bool = false,
     size: Size = .medium,
     /// The segmented control: how the preview's text is aligned.
     text_align: usize = 0,
@@ -137,6 +140,7 @@ pub const App = struct {
                 if (is(name, "count")) app.clicks += 1;
                 if (is(name, "wrap")) app.wrap = !app.wrap;
                 if (is(name, "light")) app.light = !app.light;
+                if (is(name, "menu_bar")) app.menu_hidden = !app.menu_hidden;
                 if (is(name, "about")) app.about_open = true;
                 if (is(name, "reset")) app.clicks = 0;
                 if (is(name, "zoom_in")) f.setZoom(@round(f.zoom * 10 + 1) / 10);
@@ -214,12 +218,13 @@ pub const App = struct {
             .{ .name = "open_image", .label = "Open Image…", .shortcut = .ctrl(.o), .enabled = app.open_dialog == null },
             .{ .name = "print", .label = "Print…", .shortcut = .ctrl(.p), .enabled = app.print_dialog == null and app.print_job == null },
             .{ .name = "export_pdf", .label = "Export as PDF…", .shortcut = .{ .key = .e, .mods = .{ .ctrl = true, .shift = true } }, .enabled = app.export_dialog == null },
+            .{ .name = "menu_bar", .label = "Menu Bar", .checked = !app.menu_hidden },
             // The menus' own words for the toolbar's actions: not heard
-            // apart (`acts[..15]` is), fired by the same names.
+            // apart (`acts[..16]` is), fired by the same names.
             .{ .name = "light", .label = "Light theme", .checked = app.light },
             .{ .name = "wrap", .label = "Wrap text", .checked = app.wrap },
         }) catch return;
-        ui.actions(acts[0..15]);
+        ui.actions(acts[0..16]);
         const dark = f.theme.scheme == .dark;
         // In its own tone: a style on the panel holds for every widget
         // in it (Catppuccin's crust on dark; on light a paler surface).
@@ -232,8 +237,8 @@ pub const App = struct {
         _ = ui.root().mount(.{
             ui.menuBar(&.{
                 .{ .label = "File", .items = &.{ .{ .action = &acts[12] }, .{ .action = &acts[13] }, .{ .action = &acts[14] }, .{ .separator = true }, .{ .action = &acts[11] }, .{ .action = &acts[3] } } },
-                .{ .label = "View", .items = &.{ .{ .action = &acts[15] }, .{ .action = &acts[16] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
-            }).set(.label, "Menu").set(.width, .grow).set(.height, row_h),
+                .{ .label = "View", .items = &.{ .{ .action = &acts[16] }, .{ .action = &acts[17] }, .{ .action = &acts[15] }, .{ .separator = true }, .{ .action = &acts[5] }, .{ .action = &acts[6] }, .{ .action = &acts[7] } } },
+            }).set(.label, "Menu").set(.hidden, app.menu_hidden).set(.width, .grow).set(.height, row_h),
             // Sidebar and main area, with a divider to drag. The panes
             // may shrink past what they hold, so the status bar stays in
             // the window.
@@ -1155,6 +1160,42 @@ test "widgets: Working shows a spinner and an indeterminate bar, the panel busy;
         try testing.expectEqual(k == 0, find(&ui, .progressbar, "Working") != null);
         try testing.expectEqual(k == 0, find(&ui, .tab_panel, "").?.state.busy);
     }
+}
+
+test "widgets: View › Menu Bar hides the bar; F10 shows it with the keyboard on File, Escape hides it (#1043)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{};
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(find(&ui, .menubar, "Menu") != null);
+    // View › Menu Bar, through the menus.
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, find(&ui, .menuitem, "View").?.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    click(&w3, find(&ui, .menuitem, "Menu Bar").?.bounds);
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expect(app.menu_hidden);
+    try testing.expect(find(&ui, .menubar, "Menu") == null);
+    // F10 shows it with the keyboard on File; Escape hides it again.
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .key = .{ .sym = .f10, .code = 0, .pressed = true } });
+    w4.inject(.{ .key = .{ .sym = .f10, .code = 0, .pressed = false } });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expect(find(&ui, .menubar, "Menu") != null);
+    try testing.expect(find(&ui, .menuitem, "File").?.state.focused);
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    w5.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = true } });
+    w5.inject(.{ .key = .{ .sym = .escape, .code = 0, .pressed = false } });
+    try ui.run(testing.io, &w5, &app, App.build);
+    try testing.expect(find(&ui, .menubar, "Menu") == null);
 }
 
 test "widgets: File › Open Image… is in the menu; the picture it opened shows in a dialog, accessible" {

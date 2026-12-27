@@ -23,9 +23,8 @@
 //!
 //! Spec: https://learn.microsoft.com/typography/opentype/spec/cbdt,
 //! .../cblc, .../eblc (the index formats CBLC shares), .../colr, .../cpal
-// ponytail: COLRv1 (gradients, transforms, compositing: #406) and sbix
-// (Apple's PNGs) aren't read: such glyphs draw as their outlines, if any.
-// A v1 table's v0 records still are.
+// ponytail: sbix (Apple's PNGs) isn't read: such glyphs draw as their
+// outlines, if any. (COLRv1 is colr.zig's, #406.)
 
 const std = @import("std");
 const Color = @import("../render/color.zig").Color;

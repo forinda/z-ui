@@ -22,6 +22,9 @@ const App = struct {
     /// Always another frame, each different: never idle.
     animate: bool = false,
     tick: u8 = 0,
+    /// Draws `noise` over the window: a screenshot the PNG compressor
+    /// can't shrink (#381), for tests of big replies.
+    noise: []const u32 = &.{},
 
     fn build(app: *App, f: *Ui.Frame) !void {
         if (app.animate) {
@@ -43,8 +46,19 @@ const App = struct {
             else => {},
         };
         try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .color = .hex(0xff0000 | @as(u24, app.tick)) } });
+        if (app.noise.len == noise_side * noise_side) try f.draw(.{ .image = .{ .bounds = .{ .x = 0, .y = 0, .w = noise_side, .h = noise_side }, .pixel_width = noise_side, .pixel_height = noise_side, .pixels = app.noise, .filter = .nearest } });
     }
 };
+
+const noise_side = 600;
+
+/// Opaque pixels of random colours: `App.noise`.
+fn makeNoise() ![]u32 {
+    const px = try testing.allocator.alloc(u32, noise_side * noise_side);
+    var rng: std.Random.DefaultPrng = .init(381);
+    for (px) |*p| p.* = 0xff000000 | @as(u32, rng.random().int(u24));
+    return px;
+}
 
 const Setup = struct {
     path_buf: [64]u8 = undefined,
@@ -524,7 +538,9 @@ test "a client slow to read its replies holds nothing up; they come whole as it 
     try s.init();
     defer s.deinit();
     s.w.close();
-    s.w = try .open(testing.allocator, 600, 600, 1); // a screenshot far bigger than the socket's buffer
+    s.w = try .open(testing.allocator, 600, 600, 1);
+    s.app.noise = try makeNoise(); // a screenshot far bigger than the socket's buffer
+    defer testing.allocator.free(s.app.noise);
     s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
     s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"wait_idle\"}");
     const start = msNow();
@@ -544,7 +560,9 @@ test "a client whose unread replies pile up past the limit is dropped" {
     defer s.deinit();
     s.server.max_queued = 1 << 20;
     s.w.close();
-    s.w = try .open(testing.allocator, 600, 600, 1); // ~2 MB a screenshot
+    s.w = try .open(testing.allocator, 600, 600, 1);
+    s.app.noise = try makeNoise(); // ~1.4 MB a screenshot, compressed or not
+    defer testing.allocator.free(s.app.noise);
     s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
     try s.run();
     for (s.server.clients) |c| try testing.expectEqual(null, c);
@@ -555,7 +573,9 @@ test "a client done sending, its reply waiting for room, leaves nothing pending:
     try s.init();
     defer s.deinit();
     s.w.close();
-    s.w = try .open(testing.allocator, 600, 600, 1); // a screenshot far bigger than the socket's buffer
+    s.w = try .open(testing.allocator, 600, 600, 1);
+    s.app.noise = try makeNoise(); // a screenshot far bigger than the socket's buffer
+    defer testing.allocator.free(s.app.noise);
     s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"screenshot\"}");
     _ = linux.shutdown(s.client, linux.SHUT.WR); // as `nc -N` or `echo … |` do
     try s.run();

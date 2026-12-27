@@ -28,8 +28,6 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/#kbd_roving_tabindex,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/radio/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/toolbar/
-// ponytail: Left and Right don't swap for right-to-left: zui has no
-// layout direction yet. An app-wide direction would swap them here.
 // ponytail: one group open at a time (no toolbar holding a radio
 // group); a stack of open groups would lift it.
 // ponytail: the arrows are read before the frame's Tabs are undone: an
@@ -105,16 +103,20 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
 }
 
 /// Where `key` moves focus from the focused member (`n`); null for a
-/// key that doesn't move it, or focus outside the group.
+/// key that doesn't move it, or focus outside the group. Members laid
+/// out from the right (`Neighbours.reversed`: a right-to-left frame's
+/// mirrored layout, #379) make Left forward and Right back; a group a
+/// right-to-left frame still lays out from the left keeps Right forward.
 fn step(n: Input.Neighbours, key: Key, opts: Options) ?Id {
+    const rtl = n.reversed;
     if (!n.seen) return null;
     const across = opts.orientation != .vertical;
     const down = opts.orientation != .horizontal;
     const forward = switch (key) {
         .home => return n.first,
         .end => return n.last,
-        .right => if (across) true else return null,
-        .left => if (across) false else return null,
+        .right => if (across) !rtl else return null,
+        .left => if (across) rtl else return null,
         .down => if (down) true else return null,
         .up => if (down) false else return null,
         else => return null,
@@ -175,9 +177,14 @@ const t_ui = @import("../widgets/test_ui.zig");
 const Rect = @import("../render/DrawList.zig").Rect;
 
 /// A focusable widget at x = 30 × `k`.
+/// Tests' layout: members from the right in a right-to-left frame,
+/// unless `ltr_anyway` (a widget that doesn't mirror).
+var ltr_anyway = false;
+
 fn item(f: *Ui.Frame, k: usize) !Id {
     const id = f.id(@src(), k);
-    const r: Rect = .{ .x = @floatFromInt(30 * k), .y = 0, .w = 20, .h = 20 };
+    const x: f32 = @floatFromInt(30 * k);
+    const r: Rect = .{ .x = if (f.direction == .rtl and !ltr_anyway) 180 - x else x, .y = 0, .w = 20, .h = 20 };
     _ = try f.interact(id, r, .{ .click = true, .focus = true });
     try f.describe(.{ .id = id, .role = .button, .bounds = r });
     return id;
@@ -260,6 +267,34 @@ test "arrows move within the group, wrapping; Home and End go to its ends" {
         .{ .left, 2 },  .{ .up, 1 },   .{ .home, 0 },
         .{ .end, 2 },
     }) |c| {
+        const r = try press(&t, &.{c[0]}, .{}, null);
+        try testing.expectEqual(r[0].members[c[1]], r[1]);
+    }
+}
+
+test "#379: right to left, Left moves to the next member and Right to the one before" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    _ = try press(&t, &.{}, .{}, null);
+    _ = try press(&t, &.{ .tab, .tab }, .{}, null);
+    for ([_]struct { Key, usize }{ .{ .left, 1 }, .{ .left, 2 }, .{ .right, 1 }, .{ .down, 2 }, .{ .up, 1 } }) |c| {
+        const r = try press(&t, &.{c[0]}, .{}, null);
+        try testing.expectEqual(r[0].members[c[1]], r[1]);
+    }
+}
+
+test "#379 review: a group a right-to-left frame lays out from the left keeps Right forward" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    ltr_anyway = true;
+    defer ltr_anyway = false;
+    _ = try press(&t, &.{}, .{}, null);
+    _ = try press(&t, &.{ .tab, .tab }, .{}, null);
+    for ([_]struct { Key, usize }{ .{ .right, 1 }, .{ .right, 2 }, .{ .left, 1 } }) |c| {
         const r = try press(&t, &.{c[0]}, .{}, null);
         try testing.expectEqual(r[0].members[c[1]], r[1]);
     }

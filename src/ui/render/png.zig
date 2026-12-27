@@ -12,6 +12,8 @@
 //! byte. We write 8-bit RGBA (color type 6), straight (not premultiplied)
 //! alpha as PNG requires, filter 0 (none) and DEFLATE "stored" blocks:
 //! no compression, so no compressor to write. Any image viewer opens it.
+//! `encodeCompressed` (#381) deflates the rows with std's zlib instead:
+//! screenshots a debug client or the website takes.
 
 const std = @import("std");
 const Bitmap = @import("Bitmap.zig");
@@ -112,6 +114,50 @@ pub fn encode(gpa: std.mem.Allocator, b: Bitmap) Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// `b` as a compressed PNG (#381): rows filtered Sub (each byte less
+/// the one a pixel before it) and deflated by std's zlib at its best
+/// level; far smaller than `encode`'s stored blocks for screenshots (a
+/// debug client's, the website's pictures), slower to write.
+pub fn encodeCompressed(gpa: std.mem.Allocator, b: Bitmap) Error![]u8 {
+    if (b.width <= 0 or b.height <= 0) return error.Unsupported;
+    const w: usize = @intCast(b.width);
+    const h: usize = @intCast(b.height);
+    if (w * h > max_pixels) return error.TooLarge;
+    const raw = try gpa.alloc(u8, h * (1 + 4 * w));
+    defer gpa.free(raw);
+    for (0..h) |y| {
+        const row = raw[y * (1 + 4 * w) ..][0 .. 1 + 4 * w];
+        row[0] = 1; // Sub
+        var prev: [4]u8 = @splat(0);
+        for (b.pixels[y * b.stride ..][0..w], 0..) |p, x| {
+            const px = toStraight(p);
+            for (0..4) |i| row[1 + 4 * x + i] = px[i] -% prev[i];
+            prev = px;
+        }
+    }
+    var z: std.Io.Writer.Allocating = try .initCapacity(gpa, 1 << 16);
+    defer z.deinit();
+    {
+        const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
+        defer gpa.free(window);
+        var c = std.compress.flate.Compress.init(&z.writer, window, .zlib, .best) catch return error.OutOfMemory;
+        c.writer.writeAll(raw) catch return error.OutOfMemory;
+        c.finish() catch return error.OutOfMemory;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, signature.len + 3 * 12 + 13 + z.written().len);
+    out.appendSliceAssumeCapacity(signature);
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], @intCast(w), .big);
+    std.mem.writeInt(u32, ihdr[4..8], @intCast(h), .big);
+    ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
+    chunk(&out, "IHDR", &ihdr);
+    chunk(&out, "IDAT", z.written());
+    chunk(&out, "IEND", "");
+    return out.toOwnedSlice(gpa);
+}
+
 fn chunk(out: *std.ArrayList(u8), kind: *const [4]u8, data: []const u8) void {
     appendU32(out, @intCast(data.len));
     const start = out.items.len;
@@ -160,6 +206,24 @@ const testing = std.testing;
 fn sample(px: *[6]u32) Bitmap {
     px.* = .{ 0xff112233, 0x80400000, 0x00000000, 0xffffffff, 0x01010101, 0xc0102030 };
     return .{ .pixels = px, .width = 3, .height = 2, .stride = 3 };
+}
+
+test "#381: encodeCompressed: the same pixels back, far smaller than stored blocks for a flat image" {
+    const gpa = testing.allocator;
+    var px: [64 * 48]u32 = undefined;
+    for (&px, 0..) |*p, i| p.* = if (i % 64 < 32) 0xff1e1e2e else 0x80406080; // half opaque, half translucent
+    const b: Bitmap = .{ .pixels = &px, .width = 64, .height = 48, .stride = 64 };
+    const small = try encodeCompressed(gpa, b);
+    defer gpa.free(small);
+    const big = try encode(gpa, b);
+    defer gpa.free(big);
+    try testing.expect(small.len * 4 < big.len);
+    var a = try decode(gpa, small);
+    defer a.deinit(gpa);
+    var c = try decode(gpa, big);
+    defer c.deinit(gpa);
+    try testing.expectEqualSlices(u32, c.pixels, a.pixels);
+    try testing.expectError(error.Unsupported, encodeCompressed(gpa, .{ .pixels = &px, .width = 0, .height = 1, .stride = 0 }));
 }
 
 test "premultiplied pixels survive the trip through straight alpha" {

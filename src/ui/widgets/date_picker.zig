@@ -51,9 +51,10 @@
 //! https://www.iso.org/iso-8601-date-and-time-format.html,
 //! https://howardhinnant.github.io/date_algorithms.html
 // ponytail: English month and day names, Monday first and ISO text only
-// (locales are E31, #439); arrows not swapped for right to left (#440);
-// no seconds shown; 12 or 24 hours the app's choice (the desktop's clock
-// format is #577); no range selection, week numbers or per-day callback;
+// (locales are E31, #439); the grid not mirrored nor its arrows swapped
+// in a right-to-left frame; no seconds shown (12 or 24 hours the
+// app's, else the desktop's clock, #577); no range selection, week
+// numbers or per-day callback;
 // the other reading's link shares the field's one message line: a
 // narrow field cuts it (a second line would move what is below);
 // hours and minutes clamp, not wrap.

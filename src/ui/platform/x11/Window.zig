@@ -133,8 +133,7 @@
 //! event's fields are read from its fixed 32 bytes, sizes are clamped,
 //! and errors are logged once per code (at warn), never a panic.
 //!
-//! ponytail: what this window doesn't do yet, each a story of epic #750:
-//! D-Bus input methods (#937); TCP displays (#928). Of #930's: no
+//! ponytail: of #930's touches and pens: no
 //! TouchOwnership (touches heard once the server gives them to us), a
 //! touchpad's own touches left to its pointer, at most `max_touches`
 //! fingers; an eraser told by its name, every other tool a pen, no pen

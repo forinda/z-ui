@@ -99,6 +99,22 @@ pub fn build(b: *std.Build) void {
         b.step(name, b.fmt("Run the {s} example", .{name})).dependOn(&run_example.step);
     }
 
+    // #469: `zig build hello-appimage -Dappimage-runtime=<runtime>`: the
+    // hello example as an AppImage (zig-out/hello-<arch>.AppImage), the
+    // runtime from https://github.com/AppImage/type2-runtime.
+    if (b.option([]const u8, "appimage-runtime", "The AppImage type 2 runtime for hello-appimage")) |runtime| {
+        const hello_exe = b.addExecutable(.{ .name = "hello", .root_module = examples[0] });
+        const img = appImageWith(b, appImageTool(b, b.graph.host), hello_exe, notices.getDirectory(), .{
+            .app_id = "org.forinda.zui.Hello",
+            .title = "Hello",
+            .comment = "zui's hello example",
+            .icon = b.path("examples/hello.svg"),
+            .runtime = .{ .cwd_relative = runtime },
+        });
+        const install = b.addInstallFile(img, b.fmt("hello-{t}.AppImage", .{target.result.cpu.arch}));
+        b.step("hello-appimage", "Package the hello example as an AppImage").dependOn(&install.step);
+    }
+
     const test_step = b.step("test", "Run tests");
     // -Dtest-filter=<text>: only the tests whose names hold it (several allowed).
     const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose names contain this") orelse &.{};
@@ -311,11 +327,70 @@ pub fn build(b: *std.Build) void {
     gen_icons_tests.setCwd(b.path("."));
     test_step.dependOn(&gen_icons_tests.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/appimage.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zui", .module = zui }},
+    }), .filters = test_filters })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/gen_assets.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "zui", .module = zui }},
     }), .filters = test_filters })).step);
+}
+
+/// What `appImage` packs besides the program (#469).
+pub const AppImage = struct {
+    /// Reverse DNS (`zui.app_id.valid`): names the .desktop file and icon.
+    app_id: []const u8,
+    /// What people see in menus (`Name=`).
+    title: []const u8,
+    comment: []const u8 = "",
+    /// `;`-separated desktop entry categories.
+    categories: []const u8 = "Utility;",
+    /// A PNG (256 × 256) or an SVG.
+    icon: std.Build.LazyPath,
+    /// The AppImage type 2 runtime for the target's architecture
+    /// (https://github.com/AppImage/type2-runtime, MIT), which mounts the
+    /// image when the file runs; downloaded by the app's build, pinned.
+    runtime: std.Build.LazyPath,
+};
+
+/// For an app's build.zig (#469): `exe` as an AppImage, a single file
+/// that runs on most Linux desktops: an AppDir (`AppRun`, the .desktop
+/// file, the icon, `usr/bin/<exe>`, zui's notices under
+/// `usr/share/licenses/<exe>/`) written as a SquashFS image by
+/// tools/appimage.zig and appended to the runtime. No tool but the
+/// runtime is needed.
+///
+///     const img = @import("z_ui").appImage(b, zui_dep, exe, .{ .app_id = "org.example.App", .title = "App", .icon = b.path("icon.svg"), .runtime = b.path("runtime-x86_64") });
+///     b.getInstallStep().dependOn(&b.addInstallFile(img, "App-x86_64.AppImage").step);
+pub fn appImage(b: *std.Build, zui_dep: *std.Build.Dependency, exe: *std.Build.Step.Compile, opts: AppImage) std.Build.LazyPath {
+    return appImageWith(b, appImageTool(zui_dep.builder, b.graph.host), exe, zui_dep.namedLazyPath("licenses"), opts);
+}
+
+fn appImageTool(b: *std.Build, host: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    const host_zui = b.createModule(.{ .root_source_file = b.path("src/ui/root.zig"), .target = host });
+    host_zui.addOptions("build_options", buildOptions(b));
+    return b.addExecutable(.{ .name = "appimage", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/appimage.zig"),
+        .target = host,
+        .imports = &.{.{ .name = "zui", .module = host_zui }},
+    }) });
+}
+
+fn appImageWith(b: *std.Build, tool: *std.Build.Step.Compile, exe: *std.Build.Step.Compile, licenses: std.Build.LazyPath, opts: AppImage) std.Build.LazyPath {
+    const run = b.addRunArtifact(tool);
+    run.addArg("--runtime");
+    run.addFileArg(opts.runtime);
+    run.addArg("--binary");
+    run.addArtifactArg(exe);
+    run.addArg("--icon");
+    run.addFileArg(opts.icon);
+    run.addArgs(&.{ "--name", exe.name, "--id", opts.app_id, "--title", opts.title, "--comment", opts.comment, "--categories", opts.categories, "--licenses" });
+    run.addDirectoryArg(licenses);
+    return run.addOutputFileArg(b.fmt("{s}.AppImage", .{exe.name}));
 }
 
 /// zui's module (src/ui/root.zig) for `target`, built with `optimize`.
@@ -577,4 +652,4 @@ const khmer_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansK
 /// test/myanmar's files `text/myanmar.zig`'s tests read (#824).
 const myanmar_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansMyanmar-Regular.ttf" };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom" };

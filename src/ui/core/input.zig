@@ -482,6 +482,8 @@ pub const Input = struct {
         after: Id = .none,
         /// The focused widget is among them.
         seen: bool = false,
+        /// The first lies right of the last: laid out from the right.
+        reversed: bool = false,
     };
 
     /// The focusable regions around the focused one: those Tab may land
@@ -490,6 +492,8 @@ pub const Input = struct {
     /// group's members.
     pub fn neighbours(in: *const Input, group: ?Id) Neighbours {
         var n: Neighbours = .{};
+        var first_x: f32 = 0;
+        var last_x: f32 = 0;
         const regions = in.regions.items[in.trapStart()..];
         // Tab leaves the focused widget's group whole: its other members
         // (its Tab stop too, until the group's end moves it) are passed over.
@@ -501,8 +505,12 @@ pub const Input = struct {
             if (group) |g| {
                 if (r.group != g) continue;
             } else if (r.id != in.focused and (!r.tab_stop or (own != .none and r.group == own))) continue;
-            if (n.first == .none) n.first = r.id;
+            if (n.first == .none) {
+                n.first = r.id;
+                first_x = r.rect.x + r.rect.w / 2;
+            }
             n.last = r.id;
+            last_x = r.rect.x + r.rect.w / 2;
             if (r.id == in.focused) {
                 n.seen = true;
             } else if (!n.seen) {
@@ -511,6 +519,7 @@ pub const Input = struct {
                 n.after = r.id;
             }
         }
+        n.reversed = last_x < first_x;
         return n;
     }
 };

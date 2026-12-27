@@ -81,63 +81,7 @@ pub fn draw(io: std.Io, ui: *zui.Ui, win: *zui.headless.Window, shot: *const Sho
 
 /// `b` as a PNG, 8-bit RGBA, rows filtered Sub and zlib compressed.
 pub fn encode(gpa: std.mem.Allocator, b: zui.Bitmap) ![]u8 {
-    const width: usize = @intCast(b.width);
-    const height: usize = @intCast(b.height);
-    const raw = try gpa.alloc(u8, height * (1 + 4 * width));
-    defer gpa.free(raw);
-    for (0..height) |y| {
-        const row = raw[y * (1 + 4 * width) ..][0 .. 1 + 4 * width];
-        row[0] = 1; // Sub: each byte less the one a pixel before it
-        var prev: [4]u8 = @splat(0);
-        for (b.pixels[y * b.stride ..][0..width], 0..) |p, x| {
-            const px = straight(p);
-            for (0..4) |i| row[1 + 4 * x + i] = px[i] -% prev[i];
-            prev = px;
-        }
-    }
-    // The compressor writes through a buffer of at least 8 bytes.
-    var z: std.Io.Writer.Allocating = try .initCapacity(gpa, 1 << 16);
-    defer z.deinit();
-    {
-        const window = try gpa.alloc(u8, std.compress.flate.max_window_len);
-        defer gpa.free(window);
-        var c = try std.compress.flate.Compress.init(&z.writer, window, .zlib, .best);
-        try c.writer.writeAll(raw);
-        try c.finish();
-    }
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
-    try out.writer.writeAll("\x89PNG\r\n\x1a\n");
-    var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], @intCast(width), .big);
-    std.mem.writeInt(u32, ihdr[4..8], @intCast(height), .big);
-    ihdr[8..13].* = .{ 8, 6, 0, 0, 0 };
-    try chunk(&out.writer, "IHDR", &ihdr);
-    try chunk(&out.writer, "IDAT", z.written());
-    try chunk(&out.writer, "IEND", "");
-    return out.toOwnedSlice();
-}
-
-fn chunk(out: *std.Io.Writer, kind: *const [4]u8, data: []const u8) !void {
-    try out.writeInt(u32, @intCast(data.len), .big);
-    var crc: std.hash.Crc32 = .init();
-    crc.update(kind);
-    crc.update(data);
-    try out.writeAll(kind);
-    try out.writeAll(data);
-    try out.writeInt(u32, crc.final(), .big);
-}
-
-/// A premultiplied ARGB pixel as straight RGBA bytes.
-fn straight(p: u32) [4]u8 {
-    const a: u32 = p >> 24;
-    if (a == 0) return @splat(0);
-    const un = struct {
-        fn f(c: u32, al: u32) u8 {
-            return @intCast(@min(255, (c * 255 + al / 2) / al));
-        }
-    }.f;
-    return .{ un((p >> 16) & 0xff, a), un((p >> 8) & 0xff, a), un(p & 0xff, a), @intCast(a) };
+    return zui.png.encodeCompressed(gpa, b);
 }
 
 // Layout: boxes and the containers they sit in.
@@ -524,6 +468,7 @@ const signup = @import("signup");
 const tasks = @import("tasks");
 const showcase = @import("showcase");
 const widgets = @import("widgets");
+const custom = @import("custom");
 
 /// An app's picture: its path under the folder given (without `.png`),
 /// the window's size, and how it gets there (`Ctx.done` when it has).
@@ -847,6 +792,7 @@ pub const app_shots = [_]AppShot{
     .{ .path = "examples/showcase", .width = 640, .height = 480, .drive = showcaseFirst },
     .{ .path = "examples/showcase_hc", .width = 640, .height = 480, .high_contrast = true, .drive = showcaseFirst },
     .{ .path = "examples/widgets", .width = 720, .height = 480, .drive = first(widgets.App) },
+    .{ .path = "examples/custom", .width = 400, .height = 420, .drive = first(custom.App) },
     .{ .path = "tutorials/tasks/01-window", .width = 1280, .height = 800, .drive = tutorialEmpty },
     .{ .path = "tutorials/tasks/02-issues", .width = 1280, .height = 800, .drive = tutorialIssues },
     .{ .path = "tutorials/tasks/03-validation", .width = 1280, .height = 800, .drive = tutorialValidation },

@@ -82,6 +82,10 @@ pub const Options = struct {
     /// itself (a debugger's Step Over): Alt alone and Alt+letter still
     /// reach the bar. A context menu's Shift+F10 is `keys`'s alone.
     f10: bool = true,
+    /// A menu bar (#1043) not drawn and taking no room until F10, Alt
+    /// alone or Alt+letter shows it over what's below (a popup layer at
+    /// its rect), hiding again once the keyboard leaves it.
+    hidden: bool = false,
 };
 
 const MenuState = struct {
@@ -695,49 +699,21 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         else => {},
     };
     const was = st.open;
-    try f.beginNode(.{ .id = .none, .role = .menubar, .label = opts.label, .bounds = rect });
-    const titles = try f.arena.alloc(Rect, menus_.len);
-    // Each title's node: `expanded` is set once the menus below are done
-    // (a hover, Left/Right or Escape there changes which one is open).
-    const title_nodes = try f.arena.alloc(usize, menus_.len);
-    const moved = if (f.pointer) |pt| if (f.pointer_before) |q| pt.x != q.x or pt.y != q.y else true else false;
-    const underline = opts.keys and (st.alt_down or st.keyed != null);
-    var x = rect.x;
-    for (marks, titles, tids, title_nodes, 0..) |mk, *t, tid, *tn, k| {
-        const w = @ceil(measure.width(f.faces, mk.text, text_px)) + 2 * pad;
-        t.* = .{ .x = x, .y = rect.y, .w = @min(w, @max(0, rect.x + rect.w - x)), .h = rect.h };
-        x += w;
-        const i = try f.interact(tid, t.*, .{ .click = true });
-        if (i.clicked) {
-            st.open = if (st.open == k) null else k;
-            st.by_keys = false;
-            st.keyed = null;
-            st.start = null;
-        } else if (i.hovered and moved and st.open != null and st.open != k) {
-            st.open = k;
-            // Opened by keys: the menu pointed at is now the keyboard's,
-            // its first item not highlighted (the pointer's to choose).
-            if (st.by_keys) st.keyed = k;
-            st.start = null;
-        }
-        tn.* = f.semantics.nodes.items.len;
-        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.*, .expandable = true, .has_popup = true });
-        const keyed = st.keyed == k and st.open == null;
-        const lit = st.open == k or i.hovered or keyed;
-        const radius = f.theme.radii.md * s;
-        if (lit) try f.draw(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
-        if (keyed) try common.focusRing(f, t.*, radius);
-        try label.draw(f, t.*, mk.text, .{ .@"align" = .center });
-        if (underline) if (mk.key != null) {
-            const tw = measure.width(f.faces, mk.text, text_px);
-            const end = mk.at + @as(usize, std.unicode.utf8ByteSequenceLength(mk.text[mk.at]) catch 1);
-            const ux = @round(t.x + (t.w - tw) / 2 + measure.width(f.faces, mk.text[0..mk.at], text_px));
-            const uw = @max(1, @round(measure.width(f.faces, mk.text[mk.at..@min(end, mk.text.len)], text_px)));
-            const uy = @round(t.y + t.h / 2 + text_px * 0.55) + 0.5;
-            try f.draw(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
-        };
+    // Hidden (#1043): drawn only while the keyboard or a menu has it,
+    // then over what's below; else a region of no size keeps its keys
+    // reachable (`inTrap` looks for the first title's).
+    const visible = !opts.hidden or st.keyed != null or st.open != null;
+    const overlay = opts.hidden and visible;
+    if (!visible and menus_.len > 0) _ = try f.interact(tids[0], .{ .x = rect.x, .y = rect.y, .w = 0, .h = 0 }, .{});
+    if (overlay) {
+        try f.pushLayer(.popup);
+        try f.draw(.{ .rect = .{ .bounds = rect, .color = c.surface } });
     }
-    f.endNode();
+    const titles = try f.arena.alloc(Rect, menus_.len);
+    @memset(titles, rect);
+    const title_nodes = try f.arena.alloc(usize, menus_.len);
+    if (visible) try drawTitles(f, st, rect, opts, marks, tids, titles, title_nodes, pad, text_px);
+    if (overlay) try f.popLayer();
     if (was == null and st.open != null and st.keyed == null) st.focus_before = f.input.?.focused;
     var chosen: ?Choice = null;
     var was_id: Id = .none;
@@ -776,9 +752,72 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
         st.keyed = null;
         st.by_keys = false;
     } else if (was != null and st.open == null and !st.by_keys) giveBack(f, was_id, st.focus_before);
+    // Hidden (#1043): a press outside the bar that closed its menu ends
+    // the keyboard's visit too, so the bar hides; Escape in the menu
+    // still goes back to its title.
+    if (opts.hidden and was != null and st.open == null) if (st.keyed) |k| {
+        for (f.events) |e| if (e == .pointer_button and e.pointer_button.pressed) {
+            const b = e.pointer_button;
+            if (b.x < rect.x or b.x >= rect.x + rect.w or b.y < rect.y or b.y >= rect.y + rect.h) {
+                giveBack(f, tids[k], st.focus_before);
+                st.keyed = null;
+                break;
+            }
+        };
+    };
     if (st.open == null) st.by_keys = false;
-    for (title_nodes, 0..) |tn, k| f.semantics.nodes.items[tn].state.expanded = st.open == k;
+    if (visible) for (title_nodes, 0..) |tn, k| {
+        f.semantics.nodes.items[tn].state.expanded = st.open == k;
+    };
     return chosen;
+}
+
+/// The bar's titles across `rect`, each a `menuitem` node (`title_nodes`
+/// their indexes: `expanded` is set once the menus below are done, as a
+/// hover, Left/Right or Escape there changes which one is open), under
+/// a `menubar` node.
+fn drawTitles(f: *Ui.Frame, st: *BarState, rect: Rect, opts: Options, marks: []const Mnemonic, tids: []const Id, titles: []Rect, title_nodes: []usize, pad: f32, text_px: f32) error{OutOfMemory}!void {
+    const s = f.scale;
+    const c = f.theme.colors;
+    try f.beginNode(.{ .id = .none, .role = .menubar, .label = opts.label, .bounds = rect });
+    const moved = if (f.pointer) |pt| if (f.pointer_before) |q| pt.x != q.x or pt.y != q.y else true else false;
+    const underline = opts.keys and (st.alt_down or st.keyed != null);
+    var x = rect.x;
+    for (marks, titles, tids, title_nodes, 0..) |mk, *t, tid, *tn, k| {
+        const w = @ceil(measure.width(f.faces, mk.text, text_px)) + 2 * pad;
+        t.* = .{ .x = x, .y = rect.y, .w = @min(w, @max(0, rect.x + rect.w - x)), .h = rect.h };
+        x += w;
+        const i = try f.interact(tid, t.*, .{ .click = true });
+        if (i.clicked) {
+            st.open = if (st.open == k) null else k;
+            st.by_keys = false;
+            st.keyed = null;
+            st.start = null;
+        } else if (i.hovered and moved and st.open != null and st.open != k) {
+            st.open = k;
+            // Opened by keys: the menu pointed at is now the keyboard's,
+            // its first item not highlighted (the pointer's to choose).
+            if (st.by_keys) st.keyed = k;
+            st.start = null;
+        }
+        tn.* = f.semantics.nodes.items.len;
+        try f.describe(.{ .id = tid, .role = .menuitem, .label = mk.text, .bounds = t.*, .expandable = true, .has_popup = true });
+        const keyed = st.keyed == k and st.open == null;
+        const lit = st.open == k or i.hovered or keyed;
+        const radius = f.theme.radii.md * s;
+        if (lit) try f.draw(.{ .rect = .{ .bounds = t.*, .color = if (st.open == k) c.control_hover else c.control, .radius = .all(radius) } });
+        if (keyed) try common.focusRing(f, t.*, radius);
+        try label.draw(f, t.*, mk.text, .{ .@"align" = .center });
+        if (underline) if (mk.key != null) {
+            const tw = measure.width(f.faces, mk.text, text_px);
+            const end = mk.at + @as(usize, std.unicode.utf8ByteSequenceLength(mk.text[mk.at]) catch 1);
+            const ux = @round(t.x + (t.w - tw) / 2 + measure.width(f.faces, mk.text[0..mk.at], text_px));
+            const uw = @max(1, @round(measure.width(f.faces, mk.text[mk.at..@min(end, mk.text.len)], text_px)));
+            const uy = @round(t.y + t.h / 2 + text_px * 0.55) + 0.5;
+            try f.draw(.{ .line = .{ .from = .{ .x = ux, .y = uy }, .to = .{ .x = ux + uw, .y = uy }, .width = @max(1, @round(s)), .color = c.text } });
+        };
+    }
+    f.endNode();
 }
 
 /// F10 or Alt alone: the bar takes the keyboard at its first title, or
@@ -1593,10 +1632,11 @@ test "a menu bar: closing a menu by its title while its submenu has the keys giv
 const KeyBar = struct {
     var keys_on: bool = true;
     var f10_on: bool = true;
+    var hidden: bool = false;
     var menus_: []const Menu = &bar_menus;
     fn build(f: *Ui.Frame, txt: *std.ArrayList(u8)) !?Choice {
         _ = try fieldAt(f, txt);
-        const r = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, menus_, .{ .keys = keys_on, .f10 = f10_on });
+        const r = try menuBar(f, @src(), .{ .x = 0, .y = 0, .w = 400, .h = 30 }, menus_, .{ .keys = keys_on, .f10 = f10_on, .hidden = hidden });
         try f.end();
         return r;
     }
@@ -1816,6 +1856,95 @@ test "#934: Options.f10 off: F10 is the app's, Alt alone and Alt+letter still re
     f = try t.frame(400, 300, 1);
     _ = try KeyBar.build(&f, &text);
     try testing.expect(node(&f, .menu, "Edit") != null);
+}
+
+fn barShown(f: *const Ui.Frame) bool {
+    for (f.semantics.nodes.items) |n| if (n.role == .menubar) return true;
+    return false;
+}
+
+test "#1043: a hidden menu bar draws nothing; F10 shows it with the keyboard on its first title, Escape hides it and gives the keyboard back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.hidden = true;
+    defer KeyBar.hidden = false;
+    KeyBar.menus_ = &bar_menus;
+    const field = try keyBarStart(&t, &text);
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(!barShown(&f));
+    t_ui.key(&t.ui, .f10);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(barShown(&f));
+    try testing.expect(keyFocused(&f, "File"));
+    t_ui.key(&t.ui, .escape);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(!barShown(&f));
+    try testing.expectEqual(field, f.input.?.focused);
+}
+
+test "#1043: hidden, Alt+letter shows the bar with that menu open; a choice hides it and gives the keyboard back" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.hidden = true;
+    defer KeyBar.hidden = false;
+    KeyBar.menus_ = &mnemonic_menus;
+    defer KeyBar.menus_ = &bar_menus;
+    const field = try keyBarStart(&t, &text);
+    t_ui.keyWith(&t.ui, .e, .{ .alt = true });
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(barShown(&f));
+    try testing.expect(node(&f, .menu, "Edit") != null);
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(400, 300, 1);
+    try testing.expect((try KeyBar.build(&f, &text)) != null);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(!barShown(&f));
+    try testing.expectEqual(field, f.input.?.focused);
+}
+
+test "#1043: hidden, Alt alone shows the bar; a press outside its open menu hides it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    KeyBar.hidden = true;
+    defer KeyBar.hidden = false;
+    KeyBar.menus_ = &bar_menus;
+    _ = try keyBarStart(&t, &text);
+    t_ui.key(&t.ui, .alt_left);
+    release(&t, .alt_left);
+    var f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(keyFocused(&f, "File"));
+    t_ui.key(&t.ui, .down);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(node(&f, .menu, "File") != null);
+    clickOn(&t, .{ .x = 300, .y = 250, .w = 10, .h = 10 });
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    f = try t.frame(400, 300, 1);
+    _ = try KeyBar.build(&f, &text);
+    try testing.expect(!barShown(&f));
+    try testing.expectEqual(null, node(&f, .menu, "File"));
 }
 
 test "the Menu key or Shift+F10 opens a context menu at the focused widget in its area, at its first item" {

@@ -30,8 +30,8 @@ height: i32,
 maximized: bool = false,
 
 /// The keys used in the store.
-// ponytail: fixed keys, one window's state; a key prefix per window when
-// several windows come (#230).
+// ponytail: fixed keys, one window's state (the main one's); a key
+// prefix per window if an app keeps its other windows' places too.
 pub const width_key = "window.width";
 pub const height_key = "window.height";
 pub const maximized_key = "window.maximized";

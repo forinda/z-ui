@@ -16,9 +16,9 @@
 //! `animation` does.
 //!
 //! Spec: https://developer.gnome.org/hig/patterns/containers/image-views.html
-// ponytail: the wheel always zooms (scroll events carry no modifiers, so
-// Ctrl+wheel can't be told apart); an image view inside a scrolled page
-// takes the page's wheel over it.
+// ponytail: the wheel always zooms, as image viewers' do, so an image
+// view inside a scrolled page takes the page's wheel over it; zooming
+// only with Ctrl (`Frame.scrolled`'s mods, #1019) if an app embeds one.
 
 const std = @import("std");
 const Ui = @import("../core/Ui.zig");

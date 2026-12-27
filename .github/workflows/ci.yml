@@ -75,3 +75,41 @@ jobs:
           version: 0.17.0
       - name: Build an app against the package
         run: test/consumer/check.sh
+
+  appimage:
+    # #469: the hello example packaged as an AppImage by zui's own
+    # build helper and launched under Xvfb: passes once its window,
+    # titled "hello", is mapped (within ten seconds), with the program
+    # still running.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: The AppImage runtime, pinned
+        run: |
+          curl -fsSL -o runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64" | sha256sum -c -
+      - name: Package hello
+        run: zig build hello-appimage -Dappimage-runtime=runtime-x86_64
+      - name: Launch it headless
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb x11-utils
+          timeout 60 xvfb-run -a sh -c '
+            APPIMAGE_EXTRACT_AND_RUN=1 ZUI_BACKEND=x11 ./zig-out/hello-x86_64.AppImage &
+            pid=$!
+            up=0
+            for i in $(seq 50); do
+              # The window titled "hello", and mapped: its title is set
+              # before the first frame maps it.
+              id=$(xwininfo -root -tree | grep "\"hello\"" | awk '"'"'{print $1}'"'"' | head -n 1)
+              if [ -n "$id" ] && xwininfo -id "$id" | grep -q "Map State: IsViewable"; then up=1; break; fi
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 0.2
+            done
+            kill -0 "$pid" 2>/dev/null && alive=1 || alive=0
+            kill "$pid" 2>/dev/null
+            echo "window up: $up, running: $alive"
+            test "$up" -eq 1 && test "$alive" -eq 1
+          '
