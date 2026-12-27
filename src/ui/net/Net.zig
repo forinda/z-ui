@@ -214,9 +214,12 @@ pub const Request = struct {
     /// and its connection checked again once made, by the address the
     /// system connected it to, before a byte of the request goes: a name
     /// that answers otherwise the second time (DNS rebinding) gains
-    /// nothing. For an app fetching URLs from untrusted input. `Net`
-    /// uses no proxy, so the address is always the server's. On Windows,
-    /// for now, every such request is refused.
+    /// nothing. Over https the TLS handshake comes before that check, so
+    /// a rebound name whose server can't show a certificate for the host
+    /// fails as `Tls`, not `RefusedAddress`; either way not a byte of the
+    /// request is sent. For an app fetching URLs from untrusted input.
+    /// `Net` uses no proxy, so the address is always the server's. On
+    /// Windows, for now, every such request is refused.
     // ponytail: a rebound name is refused once connected, so over https
     // its server still saw the TLS ClientHello (no request, header or
     // credential); a connect of our own to the address looked up if

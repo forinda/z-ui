@@ -3125,7 +3125,10 @@ pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
         if (role.owner != w) continue;
         const keep = for (asks) |a| {
             if (a.key != role.ask.key) continue;
-            break a.parent == role.ask.parent and a.grab == role.ask.grab and !(role.done and !a.grab);
+            // One whose anchor left the popup it opens from is opened
+            // again from the window (xdg-shell's anchor rule).
+            const inside = if (role.over) |o| w.anchorWithin(o, a) else true;
+            break a.parent == role.ask.parent and a.grab == role.ask.grab and !(role.done and !a.grab) and inside;
         } else false;
         if (!keep) p.close();
     }
@@ -3139,9 +3142,15 @@ pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
             try p.reposition(a);
             continue;
         }
-        const over: ?*Window = if (a.parent == 0) null else w.popupOf(a.parent) orelse continue;
+        var over: ?*Window = if (a.parent == 0) null else w.popupOf(a.parent) orelse continue;
         // The one it opens from must show first; the caller syncs again.
         if (over) |o| if (!o.role.?.mapped) continue;
+        // xdg-shell: the anchor may not leave the parent's geometry. One
+        // that does opens from the window, where it was asked (and, the
+        // grab chain's end elsewhere, without a grab).
+        if (over) |o| if (!w.anchorWithin(o, a)) {
+            over = null;
+        };
         if (count == max_popups) {
             log.warn("more than {d} popups open: one left out", .{max_popups});
             continue;
@@ -3184,6 +3193,14 @@ fn closePopups(w: *Window) void {
         const role = p.role orelse continue;
         if (role.over == w or (role.over == null and role.owner == w)) p.close();
     }
+}
+
+/// Whether `a`'s anchor lies within `o`'s box, as xdg_positioner's
+/// anchor rectangle must within its parent's window geometry.
+fn anchorWithin(w: *const Window, o: *const Window, a: WindowFrame.Popup) bool {
+    const r = w.positioned(o, a).anchor;
+    const box = o.role.?.box;
+    return r[0] >= 0 and r[1] >= 0 and r[0] + r[2] <= box[2] and r[1] + r[3] <= box[3];
 }
 
 /// `a` as the compositor gets it: logical pixels, the anchor relative
@@ -8115,6 +8132,53 @@ test "#392: a submenu: a popup opened from a popup once that one shows, its anch
     try settle(&w);
     try testing.expect(f.find(from, s.popup, op.popup_destroy).? < f.find(from, f.others[0].popup, op.popup_destroy).?);
     try testing.expectEqual(0, w.others.items.len);
+    w.close();
+    f.join();
+}
+
+test "#921 review: a popup whose anchor lies outside the popup it names opens from the window, where it was asked, without a grab" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    try f.server.request(w.pointer, 0, .{ @as(u32, 1), w.surface, fx(10), fx(10) }); // enter
+    try f.server.request(w.pointer, 3, .{ @as(u32, 77), @as(u32, 6), @as(u32, 0x110), @as(u32, 1) }); // left down
+    try waitFor(&w, .pointer_button);
+    // The menu at (10, 15, 40, 30); the other names it but is anchored far
+    // to its right: xdg-shell says an anchor mustn't leave its parent.
+    const odd: WindowFrame.Popup = .{ .key = 9, .parent = 1, .anchor = .{ .x = 200, .y = 5, .w = 20, .h = 8 }, .width = 25, .height = 20, .gap = 1, .grab = true, .margin = 4 };
+    try w.syncPopups(&.{ menu_ask, odd });
+    _ = try waitPlaced(&w, 1);
+    try showPopup(&w, 1);
+    const from = f.log_len;
+    try w.syncPopups(&.{ menu_ask, odd });
+    _ = try waitPlaced(&w, 9);
+    try testing.expectEqual(2, f.others_len);
+    try testing.expectEqual(f.others[0].over, f.others[1].over); // the window's, as the menu
+    try testing.expectEqual([4]i32{ 200, 5, 20, 8 }, f.positioner.rect); // where it was asked
+    try testing.expectEqual(null, f.find(from, f.others[1].popup, op.popup_grab));
+    w.close();
+    f.join();
+}
+
+test "#921 review: a submenu whose anchor moves out of its menu is opened again from the window" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .seat_caps = 3 };
+    defer f.closePool();
+    var w = try popupWindow(&f);
+    var sub: WindowFrame.Popup = .{ .key = 9, .parent = 1, .side = .right, .anchor = .{ .x = 14, .y = 20, .w = 32, .h = 6 }, .width = 25, .height = 20, .gap = 1, .margin = 4 };
+    try w.syncPopups(&.{ menu_ask, sub });
+    _ = try waitPlaced(&w, 1);
+    try showPopup(&w, 1);
+    try w.syncPopups(&.{ menu_ask, sub });
+    _ = try waitPlaced(&w, 9);
+    try testing.expectEqual(f.others[0].xdg_surface, f.others[1].over);
+    const first_sub = f.others[1].popup;
+    const from = f.log_len;
+    sub.anchor.x = 300;
+    try w.syncPopups(&.{ menu_ask, sub });
+    try settle(&w);
+    try testing.expect(f.find(from, first_sub, op.popup_destroy) != null);
+    try testing.expectEqual(null, f.find(from, first_sub, op.popup_reposition));
+    try testing.expectEqual([4]i32{ 300, 20, 32, 6 }, f.positioner.rect);
     w.close();
     f.join();
 }
