@@ -75,6 +75,10 @@ pub const write = file.write;
 pub const Loaded = file.Loaded;
 pub const Problem = file.Problem;
 pub const LoadError = file.LoadError;
+/// The token check screens and styles files pass before Zig's parser
+/// runs (#1032): an app reading its own ZON from untrusted bytes runs it
+/// too, then `std.zon`.
+pub const shallow = file.shallow;
 /// A screen file read again when it changes (#725): `live.zig`.
 pub const Live = @import("live.zig").Live;
 

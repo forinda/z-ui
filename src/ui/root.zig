@@ -396,6 +396,9 @@ pub const portal = struct {
 /// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
 /// `paths.create`).
 pub const paths = @import("platform/paths.zig");
+/// App ids (#1031): `app_id.valid`, the reverse-DNS rule every backend's
+/// `setAppId` checks, for an app checking an id it reads from a file.
+pub const app_id = @import("platform/app_id.zig");
 /// Clipboard formats: MIME type names (`text`, `html`, `png`, `jpeg`),
 /// `Item` for `Frame.copyData`, `Data` from `Frame.pasteData`, `valid`.
 pub const clipboard = @import("platform/formats.zig");
@@ -474,6 +477,21 @@ const NoWindow = struct {
         @compileError("zui has no window for this system yet: Linux (Wayland) only until zui v1.0");
     }
 };
+
+test "#1031: zui.app_id.valid from an app: the ids setAppId takes" {
+    try @import("std").testing.expect(app_id.valid("org.example.Notes"));
+    for ([_][]const u8{ "", "notes", ".org.example", "org.1example", "org.ex ample" }) |id|
+        try @import("std").testing.expect(!app_id.valid(id));
+    const long: [app_id.max_len]u8 = @splat('a');
+    try @import("std").testing.expect(!app_id.valid("a." ++ long));
+}
+
+test "#1032: zui.builder.shallow from an app: its own untrusted ZON checked before Zig's parser" {
+    try builder.shallow(".{ .name = \"Notes\", .size = .{ 900, -600 } }", 8);
+    try @import("std").testing.expectError(error.Malformed, builder.shallow(".{ .x = @import(\"f\") }", 8));
+    try @import("std").testing.expectError(error.Malformed, builder.shallow(".{ .x = -.y }", 8));
+    try @import("std").testing.expectError(error.TooDeep, builder.shallow(".{ .a = .{ .b = .{ .c = 1 } } }", 2));
+}
 
 test "#697: fonts.Sans gives a Ui Inter with its real SemiBold and Bold" {
     const std = @import("std");
