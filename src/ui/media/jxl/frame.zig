@@ -265,16 +265,54 @@ pub fn toc(arena: std.mem.Allocator, r: *Reader, h: *const Header) Error!Toc {
     if (at > r.bytes.len) return error.Truncated;
     // A permutation names, for each logical section in turn, which of
     // those left comes next.
-    var rest = sections;
-    for (lehmer) |x| {
-        if (x >= rest.len) return error.Malformed;
-        const t = rest[x];
-        var k: usize = x;
-        while (k > 0) : (k -= 1) rest[k] = rest[k - 1];
-        rest[0] = t;
-        rest = rest[1..];
-    }
+    try applyLehmer(Section, arena, sections, lehmer);
     return .{ .single = single, .sections = sections, .end = at };
+}
+
+/// Puts `items` in the order a Lehmer code names: entry i takes the
+/// x-th of those not yet taken (x = `lehmer[i]`), the rest following in
+/// their order. A Fenwick tree finds each in O(log n), so a hostile code
+/// over many sections costs O(n log n), not O(n²) shifts.
+pub fn applyLehmer(comptime T: type, arena: std.mem.Allocator, items: []T, lehmer: []const u32) Error!void {
+    if (lehmer.len == 0) return;
+    if (lehmer.len > items.len) return error.Malformed;
+    const n = items.len;
+    const orig = try arena.dupe(T, items);
+    // tree[i] (1-based) counts the untaken items in (i - lowbit(i), i].
+    const tree = try arena.alloc(u32, n + 1);
+    @memset(tree, 0);
+    for (1..n + 1) |i| {
+        tree[i] += 1;
+        const j = i + (i & (~i + 1));
+        if (j <= n) tree[j] += tree[i];
+    }
+    const taken = try arena.alloc(bool, n);
+    @memset(taken, false);
+    var top: usize = 1;
+    while (top * 2 <= n) top *= 2;
+    for (lehmer, 0..) |x, i| {
+        if (x >= n - i) return error.Malformed;
+        // The (x + 1)-th untaken item: binary lifting down the tree.
+        var pos: usize = 0;
+        var left: u32 = x + 1;
+        var step = top;
+        while (step > 0) : (step /= 2) {
+            const next = pos + step;
+            if (next <= n and tree[next] < left) {
+                pos = next;
+                left -= tree[next];
+            }
+        }
+        items[i] = orig[pos];
+        taken[pos] = true;
+        var k = pos + 1;
+        while (k <= n) : (k += k & (~k + 1)) tree[k] -= 1;
+    }
+    var at = lehmer.len;
+    for (orig, taken) |v, t| if (!t) {
+        items[at] = v;
+        at += 1;
+    };
 }
 
 /// A Lehmer code of `size` entries, the first `skip` left in place:
@@ -452,4 +490,34 @@ test "jxl frame: ceilLog2" {
     try testing.expectEqual(@as(u32, 2), ceilLog2(3));
     try testing.expectEqual(@as(u32, 3), ceilLog2(8));
     try testing.expectEqual(@as(u32, 4), ceilLog2(9));
+}
+
+test "jxl frame: review of #974: a Lehmer code applied as the shifting loop does, fast" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng: std.Random.DefaultPrng = .init(7);
+    const rnd = prng.random();
+    for (0..200) |_| {
+        const n = rnd.uintLessThan(usize, 40) + 1;
+        const m = rnd.uintLessThan(usize, n + 1);
+        const code = try arena.alloc(u32, m);
+        for (code, 0..) |*c, i| c.* = rnd.uintLessThan(u32, @intCast(n - i));
+        const want = try arena.alloc(u32, n);
+        for (want, 0..) |*v, i| v.* = @intCast(i);
+        var rest = want;
+        for (code) |x| {
+            const t = rest[x];
+            var k: usize = x;
+            while (k > 0) : (k -= 1) rest[k] = rest[k - 1];
+            rest[0] = t;
+            rest = rest[1..];
+        }
+        const got = try arena.alloc(u32, n);
+        for (got, 0..) |*v, i| v.* = @intCast(i);
+        try applyLehmer(u32, arena, got, code);
+        try testing.expectEqualSlices(u32, want, got);
+    }
+    var one = [_]u32{ 0, 1 };
+    try testing.expectError(error.Malformed, applyLehmer(u32, arena, &one, &.{2}));
 }

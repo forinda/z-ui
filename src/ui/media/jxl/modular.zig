@@ -441,19 +441,21 @@ fn property(m: *const Image, c: *const Channel, refs: []const usize, wp: *const 
         },
         else => blk: {
             const ri = (prop - 16) / 4;
-            if (ri >= refs.len) return error.Malformed;
+            // No earlier channel to look at: the property is 0.
+            if (ri >= refs.len) break :blk 0;
             const rc = &m.channels[refs[ri]];
             const i = y * rc.w + x;
             var v: i64 = rc.data[i];
-            // As J40 numbers them: bit 1 the gradient taken off, bit 0
-            // the magnitude (checked against libjxl's decodes).
+            // libjxl's order (PrecomputeReferences): |rC|, rC,
+            // |rC - gradient|, rC - gradient (J40 has the magnitudes on
+            // the odd ones).
             if (prop & 2 != 0) {
                 const rw: i64 = if (x > 0) rc.data[i - 1] else 0;
                 const rn: i64 = if (y > 0) rc.data[i - rc.w] else rw;
                 const rnw: i64 = if (x > 0 and y > 0) rc.data[i - rc.w - 1] else rw;
                 v -= gradient(rw, rn, rnw);
             }
-            if (prop & 1 != 0) v = @intCast(@abs(v));
+            if (prop & 1 == 0) v = @intCast(@abs(v));
             _ = c;
             break :blk v;
         },
@@ -476,7 +478,7 @@ fn inverseRct(cs: []Channel, ty: u32) void {
         switch (ty % 7) {
             0 => {},
             1 => p2.* = clampI32(v2 + v0),
-            2 => p2.* = clampI32(v1 + v0),
+            2 => p1.* = clampI32(v1 + v0),
             3 => {
                 p1.* = clampI32(v1 + v0);
                 p2.* = clampI32(v2 + v0);
@@ -552,11 +554,13 @@ fn inversePalette(arena: std.mem.Allocator, list: *std.ArrayList(Channel), t: an
                     }
                 } else if (idx < t.colours) {
                     v = pal.data[@as(usize, @intCast(i)) * pal.w + @as(usize, @intCast(idx))];
-                } else {
+                } else if (i < 3) {
+                    // Synthetic colours: the RGB cube; components past
+                    // it (alpha) are 0.
                     idx -= t.colours;
                     const maxv: i64 = (@as(i64, 1) << bd) - 1;
                     if (idx < 64) {
-                        const part: i64 = if (i < 3) @mod(idx >> @intCast(2 * i), 4) else 0;
+                        const part: i64 = @mod(idx >> @intCast(2 * i), 4);
                         v = @divTrunc(part * maxv, 4) + (@as(i64, 1) << @intCast(@max(0, @as(i32, bd) - 3)));
                     } else {
                         v = idx - 64;

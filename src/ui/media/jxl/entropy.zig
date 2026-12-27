@@ -170,7 +170,9 @@ fn readPrefix(arena: std.mem.Allocator, r: *Reader, alphabet: u32) Error!Prefix 
             nonzero += 1;
         }
     }
-    if (total != 32 or nonzero == 0) return error.Malformed;
+    // One code length symbol needs no full code space (Brotli, libjxl's
+    // ReadHuffmanCode); more must fill it.
+    if (nonzero == 0 or (nonzero > 1 and total != 32)) return error.Malformed;
     var l1code: Prefix = undefined;
     if (nonzero == 1) {
         for (l1, 0..) |c, s| if (c != 0) {
@@ -669,4 +671,32 @@ test "jxl entropy: an alias table maps every state to a symbol with its share" {
         got[sym] += 1;
     }
     for (d, got) |want, g| try testing.expectEqual(@as(u32, @intCast(want)), g);
+}
+
+test "jxl entropy: review of #974: a complex prefix code whose code lengths use one symbol" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The fixed code length code (l0_table) for a symbol: its bits.
+    const put = struct {
+        fn f(w: *TestWriter, sym: u8) void {
+            for (l0_table, 0..) |e, v| if (e[0] == sym and v < (@as(usize, 1) << @intCast(e[1]))) {
+                w.put(v, @intCast(e[1]));
+                return;
+            };
+            unreachable;
+        }
+    }.f;
+    var w: TestWriter = .{};
+    w.put(0, 2); // complex, no skip
+    // Code length symbols in order 1, 2, 3, ...: only 3 has a length.
+    put(&w, 0);
+    put(&w, 0);
+    put(&w, 1);
+    for (0..15) |_| put(&w, 0);
+    // Every symbol's length is then 3 with no bits read: eight of 3.
+    w.put(0b101, 3);
+    var r: Reader = .init(w.bytes());
+    const p = try readPrefix(arena, &r, 8);
+    _ = try p.decode(&r);
 }

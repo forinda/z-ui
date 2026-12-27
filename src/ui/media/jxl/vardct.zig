@@ -475,12 +475,18 @@ fn readDq(arena: std.mem.Allocator, r: *Reader, rows: u32, cols: u32, sidx: u32,
             const got = try subImage(arena, r, &chans, tree, depth, sidx);
             for (0..3) |c| {
                 d.raw[c] = try arena.alloc(f32, rows * cols);
-                for (d.raw[c], got[c].data) |*o, v| o.* = @as(f32, @floatFromInt(v)) / denom;
+                // The weight divided by, as libjxl's quant_weights.cc:
+                // 1 / (denom * sample) (J40 has sample / denom).
+                for (d.raw[c], got[c].data) |*o, v| {
+                    if (v == 0) return error.Malformed;
+                    o.* = 1 / (denom * @as(f32, @floatFromInt(v)));
+                }
             }
         },
         else => {
-            // requires 8×8, fixed parameters, of them scaled by 64, DCT parameter sets
-            const how = [7][4]u8{ .{ 0, 0, 0, 0 }, .{ 1, 3, 3, 0 }, .{ 1, 6, 6, 0 }, .{ 1, 2, 2, 1 }, .{ 1, 1, 0, 1 }, .{ 1, 9, 6, 2 }, .{ 1, 0, 0, 1 } };
+            // requires 8×8 (modes 1-5 only: mode 6, DCT, any size),
+            // fixed parameters, of them scaled by 64, DCT parameter sets
+            const how = [7][4]u8{ .{ 0, 0, 0, 0 }, .{ 1, 3, 3, 0 }, .{ 1, 6, 6, 0 }, .{ 1, 2, 2, 1 }, .{ 1, 1, 0, 1 }, .{ 1, 9, 6, 2 }, .{ 0, 0, 0, 1 } };
             const hw = how[@backingInt(mode)];
             if (hw[0] == 1 and !(rows == 8 and cols == 8)) return error.Malformed;
             const params = try arena.alloc(P, hw[1] + @as(usize, hw[3]) * 16);
@@ -753,15 +759,7 @@ fn orderOf(g: *Global, arena: std.mem.Allocator, idx: usize) Error![3][]u32 {
     const skip = (@as(usize, 1) << (@as(u5, lr) + lc)) / 64;
     for (0..3) |c| {
         out[c] = try naturalOrder(arena, lr, lc);
-        var target = out[c][skip..];
-        for (g.lehmer[idx][c]) |x| {
-            if (x >= target.len) return error.Malformed;
-            const t = target[x];
-            var k: usize = x;
-            while (k > 0) : (k -= 1) target[k] = target[k - 1];
-            target[0] = t;
-            target = target[1..];
-        }
+        try @import("frame.zig").applyLehmer(u32, arena, out[c][skip..], g.lehmer[idx][c]);
     }
     g.orders[idx] = out;
     return out;
@@ -957,4 +955,17 @@ test "jxl vardct: the library's matrices are positive where they divide" {
     for (0..17) |i| _ = try matrix(&g, arena_state.allocator(), i);
     // DCT 8×8's first weight is the band's start.
     try testing.expectApproxEqAbs(@as(f32, 3150), g.dq[0].?[0][0], 1e-3);
+}
+
+test "jxl vardct: review of #974: a DCT parameter set (mode 6) for a 16×16 matrix is read" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var w: @import("headers.zig").TestWriter = .{};
+    w.put(6, 3); // mode 6, DCT
+    w.put(0, 4); // one band
+    for (0..3) |_| w.put(0x3c00, 16); // 1.0 each
+    var r: Reader = .init(w.bytes());
+    const d = try readDq(arena_state.allocator(), &r, 16, 16, 0, null, 0);
+    try testing.expectEqual(@as(usize, 1), d.params.len);
+    try testing.expectEqual(@as(f32, 64), d.params[0][0]);
 }

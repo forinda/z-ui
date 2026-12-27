@@ -192,7 +192,7 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     var budget: Budget = .{ .backing = gpa, .left = opts.max_bytes };
     var arena_state: std.heap.ArenaAllocator = .init(budget.allocator());
     defer arena_state.deinit();
-    const img = decodeIn(gpa, arena_state.allocator(), bytes, opts) catch |err| switch (err) {
+    const img = decodeIn(gpa, arena_state.allocator(), &budget, bytes, opts) catch |err| switch (err) {
         error.OutOfMemory => return if (budget.over) error.TooLarge else error.OutOfMemory,
         error.Truncated => return error.Malformed,
         else => |e| return e,
@@ -200,20 +200,26 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     return img;
 }
 
-fn decodeIn(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, opts: Options) (Error || bits.Error)!Image {
+fn decodeIn(gpa: std.mem.Allocator, arena: std.mem.Allocator, budget: *Budget, bytes: []const u8, opts: Options) (Error || bits.Error)!Image {
     const cs = try codestream(arena, bytes);
     var r: bits.Reader = .init(cs);
     try headers.signature(&r);
     const m = try headers.metadata(arena, &r);
     if (@as(u64, m.width) * m.height > opts.max_pixels) return error.TooLarge;
     if (m.colour.want_icc) try skipIcc(arena, &r);
-    if (!m.colour.isSrgb() and !(m.colour.space == .grey and m.colour.transfer == .srgb and m.colour.gamma == 0)) return error.Unsupported;
+    // Grey with sRGB's transfer, unless an ICC profile (skipped, not
+    // applied) says otherwise.
+    const srgb_grey = m.colour.space == .grey and !m.colour.want_icc and m.colour.transfer == .srgb and m.colour.gamma == 0;
+    if (!m.colour.isSrgb() and !srgb_grey) return error.Unsupported;
     if (m.depth.float() or m.depth.bits > 16) return error.Unsupported;
     // ponytail: an XYB image's own ICC profile, or grey XYB, not mapped.
     if (m.xyb and (m.colour.want_icc or m.colour.space == .grey)) return error.Unsupported;
     const h = try frame.header(arena, &r, &m);
     if (h.type != .regular or !h.full_frame or h.x0 != 0 or h.y0 != 0 or h.width != m.width or h.height != m.height) return error.Unsupported;
     const d = try frame.decode(arena, &r, h, &m);
+    // The pixels handed back and the copy a turn makes, from `gpa`
+    // beside the arena still held: charged to the budget too.
+    if (!budget.take(2 * @as(usize, m.width) * m.height * 4)) return error.OutOfMemory;
     var img = try toPixels(gpa, d, &m);
     errdefer img.deinit(gpa);
     return jpeg.reorient(gpa, img, m.orientation) catch |err| switch (err) {

@@ -295,7 +295,9 @@ pub fn metadata(gpa: std.mem.Allocator, r: *Reader) (Error || std.mem.Allocator.
         const t = try r.enumv();
         e.type = @fromBackingInt(@intCast(t));
         e.depth = try bitDepth(r);
-        e.dim_shift = @intCast(try r.u32of(0, 0, 3, 0, 4, 0, 1, 3) & 3);
+        const shift = try r.u32of(0, 0, 3, 0, 4, 0, 1, 3);
+        if (shift > 3) return error.Malformed;
+        e.dim_shift = @intCast(shift);
         try name(r);
         switch (e.type) {
             .alpha => e.alpha_associated = try r.flag(),
@@ -314,7 +316,7 @@ pub fn metadata(gpa: std.mem.Allocator, r: *Reader) (Error || std.mem.Allocator.
         m.intensity_target = try r.f16v();
         if (!(m.intensity_target > 0)) return error.Malformed;
         const min_nits = try r.f16v();
-        if (!(min_nits > 0 and min_nits <= m.intensity_target)) return error.Malformed;
+        if (!(min_nits >= 0 and min_nits <= m.intensity_target)) return error.Malformed;
         const relative = try r.flag();
         const below = try r.f16v();
         if (below < 0 or (relative and below > 1)) return error.Malformed;
@@ -326,7 +328,9 @@ pub fn metadata(gpa: std.mem.Allocator, r: *Reader) (Error || std.mem.Allocator.
 
 fn defaultTransform(r: *Reader, m: *Metadata) Error!void {
     if (try r.flag()) return; // default_m
-    if (m.xyb) {
+    // OpsinInverseMatrix is a bundle of its own, with its own
+    // all_default (J40 leaves it out; libjxl reads it).
+    if (m.xyb and !try r.flag()) {
         for (&m.opsin_inv) |*row| for (row) |*v| {
             v.* = try r.f16v();
         };
@@ -432,4 +436,72 @@ test "jxl headers: extra channels, a preview refused, prefixes and out of memory
     pv.put(1, 1); // a preview
     var pr: Reader = .init(pv.bytes());
     try testing.expectError(error.Unsupported, metadata(testing.allocator, &pr));
+}
+
+test "jxl headers: review of #974: an extra channel's dim_shift past 3 refused" {
+    var w: TestWriter = .{};
+    w.put(1, 1);
+    w.put(0, 5);
+    w.put(1, 3); // 8 x 8
+    w.put(0, 1); // not all default
+    w.put(0, 1); // no extra fields
+    w.put(0, 1); // integer depth
+    w.put(0, 2); // 8 bits
+    w.put(1, 1); // 16-bit buffers
+    w.put(1, 2); // one extra channel
+    w.put(0, 1); // not d_alpha
+    w.put(0, 2); // type: alpha
+    w.put(0, 1); // integer depth
+    w.put(0, 2); // 8 bits
+    w.put(2, 2); // dim_shift 4
+    var r: Reader = .init(w.bytes());
+    try testing.expectError(error.Malformed, metadata(testing.allocator, &r));
+}
+
+test "jxl headers: review of #974: a custom transform's opsin matrix left at its defaults by its own flag" {
+    var w: TestWriter = .{};
+    w.put(1, 1);
+    w.put(7, 5);
+    w.put(1, 3);
+    w.put(1, 1); // all_default metadata (XYB)
+    w.put(0, 1); // not default_m
+    w.put(1, 1); // OpsinInverseMatrix all_default
+    w.put(0, 3); // no custom upsampling weights
+    w.put(0x5a5a, 16); // what follows: not read as the matrix
+    var r: Reader = .init(w.bytes());
+    var m = try metadata(testing.allocator, &r);
+    defer m.deinit(testing.allocator);
+    const d: Metadata = .{ .width = 0, .height = 0 };
+    try testing.expectEqual(d.opsin_inv, m.opsin_inv);
+    try testing.expectEqual(@as(u64, 0x5a5a), try r.u(16));
+}
+
+test "jxl headers: review of #974: tone mapping with a minimum of 0 nits" {
+    var w: TestWriter = .{};
+    w.put(1, 1);
+    w.put(0, 5);
+    w.put(1, 3); // 8 x 8
+    w.put(0, 1); // not all default
+    w.put(1, 1); // extra fields
+    w.put(0, 3); // orientation 1
+    w.put(0, 1); // no intrinsic size
+    w.put(0, 1); // no preview
+    w.put(0, 1); // no animation
+    w.put(0, 1); // integer depth
+    w.put(0, 2); // 8 bits
+    w.put(1, 1); // 16-bit buffers
+    w.put(0, 2); // no extra channels
+    w.put(0, 1); // not xyb
+    w.put(1, 1); // colour all default
+    w.put(0, 1); // tone mapping not all default
+    w.put(0x5500, 16); // intensity target 80
+    w.put(0, 16); // min_nits 0
+    w.put(0, 1); // not relative
+    w.put(0, 16); // linear below 0
+    w.put(0, 2); // no extensions
+    w.put(1, 1); // default_m
+    var r: Reader = .init(w.bytes());
+    var m = try metadata(testing.allocator, &r);
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(@as(f32, 80), m.intensity_target);
 }
