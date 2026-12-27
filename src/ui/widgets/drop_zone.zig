@@ -93,23 +93,34 @@ pub fn dropZone(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     var got: std.ArrayList([]const u8) = .empty;
 
     // A choice the dialog answered.
+    // A choice the dialog answered: taken unless the zone is now
+    // disabled; a failure said, a cancel not.
     if (st.dialog) |dlg| for (f.chosen) |c| if (c.id == dlg) {
         st.dialog = null;
-        if (c.result == .chosen) {
-            for (c.paths) |p| try take(f, &got, &res, p, opts);
-            try say(st, got.items.len, res.refused);
+        if (opts.disabled) break;
+        switch (c.result) {
+            .chosen => {
+                const start = got.items.len;
+                const refused = res.refused;
+                for (c.paths) |p| try take(f, &got, start, &res, p, opts);
+                try say(st, got.items.len - start, res.refused - refused);
+            },
+            .failed => try sayText(st, "The file dialog failed."),
+            .cancelled => {},
         }
     };
     // A drop.
     if (!opts.disabled) if (f.dropTarget(rect, &uri_kinds)) |d| {
         res.over = !d.dropped;
         if (d.dropped) {
+            const start = got.items.len;
+            const refused = res.refused;
             var it = drag.uris(d.payload.data);
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             while (it.next(&buf) catch null) |u| {
-                if (u.path) |p| try take(f, &got, &res, p, opts) else res.refused += 1;
+                if (u.path) |p| try take(f, &got, start, &res, p, opts) else res.refused += 1;
             }
-            try say(st, got.items.len, res.refused);
+            try say(st, got.items.len - start, res.refused - refused);
         } else st.said_len = 0;
     };
     res.paths = got.items;
@@ -185,10 +196,10 @@ fn face(f: *Ui.Frame, id: Id, st: *State, rect: Rect, opts: Options, over: f32) 
     }
 }
 
-/// `p` into `got` when the zone takes it and has room, else counted
-/// refused.
-fn take(f: *Ui.Frame, got: *std.ArrayList([]const u8), res: *Result, p: []const u8, opts: Options) error{OutOfMemory}!void {
-    if (!accepts(opts.accept, std.fs.path.basename(p)) or (opts.max_files > 0 and got.items.len >= opts.max_files)) {
+/// `p` into `got` when the zone takes it and this drop or choice (its
+/// paths from `start`) has room, else counted refused.
+fn take(f: *Ui.Frame, got: *std.ArrayList([]const u8), start: usize, res: *Result, p: []const u8, opts: Options) error{OutOfMemory}!void {
+    if (!accepts(opts.accept, std.fs.path.basename(p)) or (opts.max_files > 0 and got.items.len - start >= opts.max_files)) {
         res.refused += 1;
         return;
     }
@@ -214,7 +225,7 @@ fn globMatch(glob: []const u8, name: []const u8) bool {
     var star: ?usize = null;
     var from: usize = 0;
     while (n < name.len) {
-        if (g < glob.len and (glob[g] == '?' or std.ascii.toLower(glob[g]) == std.ascii.toLower(name[n]))) {
+        if (g < glob.len and glob[g] != '*' and (glob[g] == '?' or std.ascii.toLower(glob[g]) == std.ascii.toLower(name[n]))) {
             g += 1;
             n += 1;
         } else if (g < glob.len and glob[g] == '*') {
@@ -274,6 +285,9 @@ test "#1039: globs match names as the file dialog does, ASCII case aside; no glo
     try testing.expect(!globMatch("a*b*c", "aXXbYY"));
     try testing.expect(globMatch("?.txt", "a.txt"));
     try testing.expect(globMatch("*", ""));
+    // A name starting with a star still matches `*.png`.
+    try testing.expect(globMatch("*.png", "*photo.png"));
+    try testing.expect(globMatch("*.png", "photo.png"));
 }
 
 test "#1039: a group named by its title and described by its hint, Browse its one Tab stop; disabled, Browse is too" {
@@ -319,6 +333,41 @@ test "#1039: files the dialog chose come back, those it doesn't take or past the
     f.chosen = &.{.{ .id = 8, .result = .cancelled }};
     const none = try dropZone(&f, zone_src, zone, .{ .accept = &images });
     try testing.expectEqual(0, none.paths.len);
+    try f.end();
+}
+
+test "#1039 review: a dialog answering once the zone is disabled takes nothing; a failed dialog says so" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(400, 240, 1);
+    (try f.state(State, f.id(zone_src, 0))).dialog = 7;
+    f.chosen = &.{.{ .id = 7, .result = .chosen, .paths = &.{"/home/u/a.png"} }};
+    const off = try dropZone(&f, zone_src, zone, .{ .accept = &images, .disabled = true });
+    try testing.expectEqual(0, off.paths.len);
+    try testing.expect(!off.browsing);
+    try f.end();
+    f = try t.frame(400, 240, 1);
+    (try f.state(State, f.id(zone_src, 0))).dialog = 9;
+    f.chosen = &.{.{ .id = 9, .result = .failed }};
+    _ = try dropZone(&f, zone_src, zone, .{ .accept = &images });
+    try f.end();
+    try testing.expectEqualStrings("The file dialog failed.", nodeOf(&f, .status).?.label);
+}
+
+test "#1039 review: the limit counts each drop or choice on its own" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var got: std.ArrayList([]const u8) = .empty;
+    var res: Result = .{};
+    var f = try t.frame(400, 240, 1);
+    for ([_][]const u8{ "/a.png", "/b.png" }) |p| try take(&f, &got, 0, &res, p, .{ .max_files = 2 });
+    // A second event in the same frame: its own two.
+    const start = got.items.len;
+    try take(&f, &got, start, &res, "/c.png", .{ .max_files = 2 });
+    try testing.expectEqual(3, got.items.len);
+    try testing.expectEqual(0, res.refused);
     try f.end();
 }
 
