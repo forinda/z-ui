@@ -109,9 +109,8 @@
 //! Found by tools (#944, `discover.zig`): `listenRuntime` listens at
 //! `$XDG_RUNTIME_DIR/zui/<app-id>-<pid>.sock`, as `Ui.run` does for
 //! `ZUI_DEBUG=1` (`wanted`, `Mode`) when the app started none.
-// ponytail: Linux only (Unix socket, epoll). Screenshots are stored
-// PNGs, base64: big for a big window (compress or scale them if that
-// shows).
+// ponytail: Linux only (Unix socket, epoll): Windows' and macOS'
+// transports come with their backends (#467, #468).
 
 const Server = @This();
 const std = @import("std");
@@ -1122,7 +1121,7 @@ pub fn frameOf(s: *Server, id: u32, width: i32, height: i32, ctx: anytype, compt
         }
     }
     if (!shot) return;
-    const result: ?[]u8 = if (drawn) png.encode(s.gpa, b) catch null else null;
+    const result: ?[]u8 = if (drawn) png.encodeCompressed(s.gpa, b) catch null else null;
     defer if (result) |p| s.gpa.free(p);
     var shots = try s.take(.screenshot, id);
     defer shots.deinit(s.gpa);

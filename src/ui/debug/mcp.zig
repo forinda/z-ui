@@ -282,8 +282,8 @@ pub const Socket = struct {
     /// (wait_idle waits for the app).
     timeout_ms: i64 = 30_000,
     /// Largest reply read (a 4K screenshot, base64).
-    // ponytail: a screenshot is copied a few times on its way (PNG,
-    // base64, JSON), ~250 MB at 4K: compress the PNG, or scale it down.
+    // A screenshot's PNG is compressed (#381); still copied as base64
+    // and JSON on its way, so the reply's room stays generous.
     const max_reply = 128 << 20;
 
     pub fn call(s: *Socket, arena: std.mem.Allocator, method: []const u8, params: []const u8) Forward.Error!Forward.Reply {
