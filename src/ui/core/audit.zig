@@ -164,9 +164,11 @@ pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
     const a = fs.arena.allocator();
     var out: std.ArrayList(Finding) = .empty;
     for (in.nodes) |n| {
+        // A tree's or a list's item is read as one: it needs a name too
+        // (#1018), not a target of its own.
+        if ((interactive(n.role) or n.role == .treeitem or n.role == .list_item) and n.label.len == 0 and n.labelled_by == .none)
+            try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
         if (interactive(n.role)) {
-            if (n.label.len == 0 and n.labelled_by == .none)
-                try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
             // Through a transform its sides as drawn at their least (#954).
             const sides = n.target orelse [2]f32{ n.bounds.w, n.bounds.h };
             const w = sides[0] / in.scale;
@@ -372,6 +374,24 @@ fn count(fs: Findings, rule: Rule) usize {
 
 fn background(f: *Ui.Frame) !void {
     try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+}
+
+test "#1018: name: a tree or list item with no name is found" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 200, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            try f.beginNode(.{ .role = .tree, .label = "Layers", .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 } });
+            try f.describe(.{ .id = f.id(@src(), 0), .role = .treeitem, .label = "", .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 30 } });
+            try f.describe(.{ .id = f.id(@src(), 1), .role = .treeitem, .label = "Frame 1", .bounds = .{ .x = 0, .y = 30, .w = 200, .h = 30 } });
+            try f.describe(.{ .id = f.id(@src(), 2), .role = .list_item, .label = "", .bounds = .{ .x = 0, .y = 60, .w = 200, .h = 30 } });
+            f.endNode();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(2, count(fs, .name));
 }
 
 test "#684: name: an interactive node with no name is found; with a label, or labelled by another, it isn't" {
