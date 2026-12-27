@@ -170,6 +170,9 @@ pub const underlineMetrics = text_area_mod.underlineMetrics;
 /// control's edge); `focusOutline`/`focusEdgeWith` as a `Style.Outline`
 /// says, high contrast's width kept.
 pub const focusRing = @import("common.zig").focusRing;
+/// An ellipse's fill and border inside a rect, as paths (#1021).
+pub const ellipse = @import("ellipse.zig").ellipse;
+pub const EllipseOptions = @import("ellipse.zig").Options;
 pub const focusEdge = @import("common.zig").focusEdge;
 pub const focusOutline = @import("common.zig").focusOutline;
 pub const focusEdgeWith = @import("common.zig").focusEdgeWith;

@@ -552,6 +552,7 @@ test {
     _ = @import("core/number.zig");
     _ = @import("core/cldr.zig");
     _ = @import("widgets/table.zig");
+    _ = @import("widgets/ellipse.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
     _ = @import("time/time.zig");

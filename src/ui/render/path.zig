@@ -745,6 +745,27 @@ fn normal(a: Point, b: Point, hw: f32) Point {
     return .{ .x = -d.y * hw, .y = d.x * hw };
 }
 
+/// The ellipse filling `r` (#1021), into `buf`: a move, four cubics, a
+/// close (`Builder.ellipse`'s curves, nothing allocated). A rect with no
+/// width or height, or not finite, is no segments.
+pub fn ellipseIn(buf: *[6]Segment, r: Rect) []const Segment {
+    if (!(r.w > 0 and r.h > 0) or !std.math.isFinite(r.x + r.y + r.w + r.h)) return buf[0..0];
+    const k = 0.5522847498; // a quarter circle's cubic handles, per radius
+    const rx = r.w / 2;
+    const ry = r.h / 2;
+    const cx = r.x + rx;
+    const cy = r.y + ry;
+    buf.* = .{
+        .{ .move = .{ .x = cx + rx, .y = cy } },
+        .{ .cubic = .{ .c1 = .{ .x = cx + rx, .y = cy + k * ry }, .c2 = .{ .x = cx + k * rx, .y = cy + ry }, .to = .{ .x = cx, .y = cy + ry } } },
+        .{ .cubic = .{ .c1 = .{ .x = cx - k * rx, .y = cy + ry }, .c2 = .{ .x = cx - rx, .y = cy + k * ry }, .to = .{ .x = cx - rx, .y = cy } } },
+        .{ .cubic = .{ .c1 = .{ .x = cx - rx, .y = cy - k * ry }, .c2 = .{ .x = cx - k * rx, .y = cy - ry }, .to = .{ .x = cx, .y = cy - ry } } },
+        .{ .cubic = .{ .c1 = .{ .x = cx + k * rx, .y = cy - ry }, .c2 = .{ .x = cx + rx, .y = cy - k * ry }, .to = .{ .x = cx + rx, .y = cy } } },
+        .close,
+    };
+    return buf;
+}
+
 /// The outline of `r` with its corners rounded by `radii`, clockwise on
 /// screen, into `buf`: a move, a line along each side and a quarter
 /// circle (one cubic) at each rounded corner, then a close. Radii are fit
@@ -1428,4 +1449,18 @@ test "at a hard stop the latter stop's color: SVG's overlap rule, COLR's too" {
     try testing.expectEqual(blue_c, stopsAt(g, 0.5));
     try testing.expectEqual(red, stopsAt(g, 0.49));
     try testing.expectEqual(blue_c, stopsAt(g, 0.51));
+}
+
+test "#1021: ellipseIn: the ellipse touching each side of its rect at its middle, none for an empty rect" {
+    var buf: [6]Segment = undefined;
+    const segs = ellipseIn(&buf, .{ .x = 10, .y = 20, .w = 80, .h = 40 });
+    try std.testing.expectEqual(6, segs.len);
+    try std.testing.expectEqual(Point{ .x = 90, .y = 40 }, segs[0].move);
+    try std.testing.expectEqual(Point{ .x = 50, .y = 60 }, segs[1].cubic.to);
+    try std.testing.expectEqual(Point{ .x = 10, .y = 40 }, segs[2].cubic.to);
+    try std.testing.expectEqual(Point{ .x = 50, .y = 20 }, segs[3].cubic.to);
+    try std.testing.expectEqual(Point{ .x = 90, .y = 40 }, segs[4].cubic.to);
+    try std.testing.expect(segs[5] == .close);
+    try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = 0, .y = 0, .w = 0, .h = 10 }).len);
+    try std.testing.expectEqual(0, ellipseIn(&buf, .{ .x = std.math.nan(f32), .y = 0, .w = 5, .h = 10 }).len);
 }
