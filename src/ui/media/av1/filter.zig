@@ -89,8 +89,12 @@ fn filterLevel(f: *const Frame, m: *const decode.Mi, plane: usize, pass: usize) 
 const Strength = struct { lvl: i32, limit: i32, blimit: i32, thresh: i32 };
 
 fn strength(f: *const Frame, m: *const decode.Mi, plane: usize, pass: usize) Strength {
-    const lvl = filterLevel(f, m, plane, pass);
-    const sharp: i32 = f.h.lf.sharpness;
+    return limits(filterLevel(f, m, plane, pass), f.h.lf.sharpness);
+}
+
+/// The adaptive filter strength's limits (§ 7.14.4) of a level at a
+/// sharpness.
+fn limits(lvl: i32, sharp: i32) Strength {
     const shift: u5 = if (sharp > 4) 2 else if (sharp > 0) 1 else 0;
     const limit = if (sharp > 0) std.math.clamp(lvl >> shift, 1, 9 - sharp) else @max(1, lvl >> shift);
     return .{ .lvl = lvl, .limit = limit, .blimit = 2 * (lvl + 2) + limit, .thresh = lvl >> 4 };
@@ -354,6 +358,8 @@ fn cdef(f: *const Frame, cur: [3]Buf, out: [3]Buf) void {
 }
 
 // --- Superres (§7.16) ---
+// ponytail: written from the spec, not yet checked against a reference
+// decode (no encoder at hand makes superres stills); a fixture when one is.
 
 fn upscale(gpa: std.mem.Allocator, f: *const Frame, in: [3]Buf, widths: [3]usize, heights: [3]usize) ![3][]u16 {
     const h = f.h;
@@ -631,4 +637,15 @@ pub fn apply(gpa: std.mem.Allocator, f: *Frame) !Picture {
         restore(f, cur, cd, out, widths, heights);
     }
     return pic;
+}
+
+test "the deblocking limits follow the sharpness (7.14.4)" {
+    // Worked by hand from the spec: shift 0, 1 (sharpness 1–4), 2 (5–7);
+    // the limit then held to 1..9 − sharpness.
+    try std.testing.expectEqual(Strength{ .lvl = 40, .limit = 40, .blimit = 124, .thresh = 2 }, limits(40, 0));
+    try std.testing.expectEqual(Strength{ .lvl = 40, .limit = 6, .blimit = 90, .thresh = 2 }, limits(40, 3));
+    try std.testing.expectEqual(Strength{ .lvl = 10, .limit = 5, .blimit = 29, .thresh = 0 }, limits(10, 4));
+    try std.testing.expectEqual(Strength{ .lvl = 40, .limit = 3, .blimit = 87, .thresh = 2 }, limits(40, 6));
+    try std.testing.expectEqual(Strength{ .lvl = 2, .limit = 1, .blimit = 9, .thresh = 0 }, limits(2, 7));
+    try std.testing.expectEqual(Strength{ .lvl = 1, .limit = 1, .blimit = 7, .thresh = 0 }, limits(1, 0));
 }

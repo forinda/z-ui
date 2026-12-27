@@ -271,3 +271,42 @@ test "headers and tiles after the frame's last tile change nothing; a tile group
         else => {},
     };
 }
+
+/// Test-only: an OBU of `kind` with a size field around `payload`.
+fn obuOf(out: *std.ArrayList(u8), gpa: std.mem.Allocator, kind: u4, payload: []const u8) !void {
+    try out.append(gpa, (@as(u8, kind) << 3) | 2);
+    var n = payload.len;
+    while (true) {
+        const b: u8 = @intCast(n & 0x7f);
+        n >>= 7;
+        try out.append(gpa, if (n == 0) b else b | 0x80);
+        if (n == 0) break;
+    }
+    try out.appendSlice(gpa, payload);
+}
+
+test "a frame header without its tiles, or with an empty tile group, is cut short" {
+    const gpa = std.testing.allocator;
+    var it: obu.Iterator = .{ .bytes = @embedFile("../testdata/av1/basic_420.obu") };
+    var seq_bytes: []const u8 = &.{};
+    var header_bytes: []const u8 = &.{};
+    var seq: obu.Sequence = undefined;
+    while (try it.next()) |o| switch (o.kind) {
+        tables.OBU_SEQUENCE_HEADER => {
+            seq_bytes = o.data;
+            seq = try obu.sequenceHeader(o.data);
+        },
+        tables.OBU_FRAME => {
+            const h = try obu.frameHeader(&seq, o.data, o.temporal_id, o.spatial_id);
+            header_bytes = o.data[0..h.header_bytes];
+        },
+        else => {},
+    };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(gpa);
+    try obuOf(&bytes, gpa, tables.OBU_SEQUENCE_HEADER, seq_bytes);
+    try obuOf(&bytes, gpa, tables.OBU_FRAME_HEADER, header_bytes);
+    try std.testing.expectError(error.Truncated, decodeStill(gpa, bytes.items, .{}));
+    try obuOf(&bytes, gpa, tables.OBU_TILE_GROUP, &.{});
+    try std.testing.expectError(error.Truncated, decodeStill(gpa, bytes.items, .{}));
+}

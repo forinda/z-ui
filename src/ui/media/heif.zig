@@ -1235,3 +1235,13 @@ test "heif (#976): AVIF images decode to ffmpeg's within its chroma filter's rou
     try expectAvif("alpha_av1", "alpha_av1", 64, 48, 2);
     try expectAvif("grid_av1", "grid_av1", 64, 48, 2);
 }
+
+test "heif (#976): an AV1 item of another size than its ispe says, or with no frame, is refused" {
+    const gpa = testing.allocator;
+    const file = @embedFile("testdata/heif/basic.avif");
+    var buf: [file.len]u8 = undefined;
+    // ispe 80 x 56 said 81 x 56.
+    try testing.expectError(error.Malformed, decode(gpa, retagged(&buf, file, "ispe\x00\x00\x00\x00\x00\x00\x00\x50", "ispe\x00\x00\x00\x00\x00\x00\x00\x51"), .{}));
+    // The pixel cap holds before the frame's planes are made.
+    try testing.expectError(error.TooLarge, decode(gpa, file, .{ .max_pixels = 1000 }));
+}
