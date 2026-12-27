@@ -4,7 +4,7 @@
 //! crop, blending, duration, restoration filters), the table of contents
 //! (section sizes, permuted or not), LfGlobal and the groups' sections,
 //! decoded from the codestream held whole. Modular frames here; VarDCT's
-//! sections are `vardct.zig`'s.
+//! sections are `vardct.zig`'s, its filters and colour `filters.zig`'s.
 //!
 //! Written from J40 (Kang Seonghoon's public-domain decoder,
 //! https://github.com/lifthrasiir/j40), read as a reference to the spec.
@@ -17,6 +17,8 @@ const bits = @import("bits.zig");
 const headers = @import("headers.zig");
 const entropy = @import("entropy.zig");
 const modular = @import("modular.zig");
+const vardct = @import("vardct.zig");
+const filters = @import("filters.zig");
 
 pub const Error = modular.Error;
 const Reader = bits.Reader;
@@ -246,7 +248,7 @@ pub fn toc(arena: std.mem.Allocator, r: *Reader, h: *const Header) Error!Toc {
     if (try r.flag()) {
         const spec = try entropy.Spec.read(arena, r, 8, true);
         var code: entropy.Code = .init(&spec);
-        lehmer = try permutation(arena, r, &code, n);
+        lehmer = try permutation(arena, r, &code, n, 0);
         try code.finish(r);
     }
     try r.padToByte();
@@ -275,15 +277,16 @@ pub fn toc(arena: std.mem.Allocator, r: *Reader, h: *const Header) Error!Toc {
     return .{ .single = single, .sections = sections, .end = at };
 }
 
-/// A Lehmer code of `size` entries: how many, then each index.
-pub fn permutation(arena: std.mem.Allocator, r: *Reader, code: *entropy.Code, size: usize) Error![]u32 {
+/// A Lehmer code of `size` entries, the first `skip` left in place:
+/// how many, then each index.
+pub fn permutation(arena: std.mem.Allocator, r: *Reader, code: *entropy.Code, size: usize, skip: usize) Error![]u32 {
     const end = try code.read(arena, r, @min(7, ceilLog2(size + 1)), 0);
-    if (end > size) return error.Malformed;
+    if (end > size - skip) return error.Malformed;
     const out = try arena.alloc(u32, end);
     var prev: u32 = 0;
     for (out, 0..) |*o, i| {
         prev = try code.read(arena, r, @min(7, ceilLog2(@as(usize, prev) + 1)), 0);
-        if (prev >= size - i) return error.Malformed;
+        if (prev >= size - skip - i) return error.Malformed;
         o.* = prev;
     }
     return out;
@@ -294,11 +297,14 @@ pub fn ceilLog2(v: usize) u32 {
     return @intCast(@bitSizeOf(usize) - @clz(v - 1));
 }
 
-/// A decoded Modular frame: its channels in the frame's size, colour
-/// first (one or three), then the extra channels.
+/// A decoded frame. Modular: `channels` the colour (one or three) then
+/// the extra channels, integers in the image's bit depth. VarDCT:
+/// `colour` sRGB-encoded (0..1 nominal, row by row) and `channels` the
+/// extra channels alone.
 pub const Decoded = struct {
     header: Header,
     channels: []modular.Channel,
+    colour: ?[3][]f32 = null,
 };
 
 /// The global modular image's channels before its header: colour (one
@@ -311,57 +317,107 @@ fn globalChannels(arena: std.mem.Allocator, h: *const Header, m: *const Metadata
     return out;
 }
 
-/// Decodes a Modular frame from the codestream at `r` (just after its
-/// header).
-pub fn decodeModular(arena: std.mem.Allocator, r: *Reader, h: Header, m: *const Metadata) Error!Decoded {
-    if (!h.modular) return error.Unsupported;
+/// Decodes a frame from the codestream at `r` (just after its header).
+pub fn decode(arena: std.mem.Allocator, r: *Reader, h: Header, m: *const Metadata) Error!Decoded {
     if (h.patches or h.splines or h.noise or h.use_lf_frame) return error.Unsupported;
-    if (h.log_upsampling != 0 or h.passes != 1 or m.xyb or h.ycbcr) return error.Unsupported;
+    if (h.log_upsampling != 0 or h.passes != 1 or h.ycbcr) return error.Unsupported;
     if (m.depth.float()) return error.Unsupported;
+    if (h.modular) {
+        // ponytail: lossy Modular (XYB, squeeze, its filters) not read.
+        if (m.xyb or h.gab.enabled or h.epf.iters != 0) return error.Unsupported;
+    } else if (!m.xyb) return error.Unsupported;
     const t = try toc(arena, r, &h);
     const bytes = r.bytes;
-    const lf_global = t.sections[0];
-    var lr: Reader = .init(bytes[lf_global.start..][0..lf_global.len]);
-    if (t.single) lr = .init(bytes[lf_global.start..][0..lf_global.len]);
-    // LfGlobal: the LF dequantization (unused by Modular), the global
-    // tree and the global modular image.
-    if (!try lr.flag()) for (0..3) |_| {
-        _ = try lr.f16v();
+    var shared: Reader = .init(bytes[t.sections[0].start..][0..t.sections[0].len]);
+    const lr = &shared;
+    // LfGlobal: the LF dequantization, VarDCT's globals, the global tree
+    // and the global modular image.
+    var m_lf: [3]f32 = .{ 1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0 };
+    if (!try lr.flag()) for (&m_lf) |*v| {
+        v.* = (try lr.f16v()) / 128.0;
     };
+    var g: ?vardct.Global = null;
+    if (!h.modular) g = try vardct.readGlobal(arena, lr, m_lf);
     const chans = try globalChannels(arena, &h, m);
     var global_tree: ?*const modular.Tree = null;
     if (try lr.flag()) {
-        var size: u64 = 1024 + (@as(u64, h.width) * h.height * chans.len) / 16;
+        var size: u64 = 1024 + (@as(u64, h.width) * h.height * @max(chans.len, 1)) / 16;
         size = @min(size, 1 << 22);
         const tr = try arena.create(modular.Tree);
-        tr.* = try modular.Tree.read(arena, &lr, @intCast(@min(size, modular.max_tree_nodes)));
+        tr.* = try modular.Tree.read(arena, lr, @intCast(@min(size, modular.max_tree_nodes)));
         global_tree = tr;
     }
-    var gm = try modular.Image.header(arena, &lr, chans, global_tree, m.depth.bits);
-    try gm.allocate(arena);
     const gs = h.groupSize();
     const one_group = h.width <= gs and h.height <= gs;
-    const num_gm: usize = if (one_group) gm.channels.len else gm.nb_meta;
-    try gm.decodeChannels(arena, &lr, 0, num_gm, 0);
-    if (!t.single) {
-        // LF groups: Modular frames without squeeze have nothing there,
-        // but each section must still read as its stream's end.
-        const nlf: usize = @intCast(h.numLfGroups());
-        const ngroups: usize = @intCast(h.numGroups());
-        // Pass groups (one pass).
-        for (0..ngroups) |g| {
-            const sec = t.sections[1 + nlf + 1 + g];
-            var gr: Reader = .init(bytes[sec.start..][0..sec.len]);
-            const gx = @as(u32, @intCast(g % h.groupsX())) * gs;
-            const gy = @as(u32, @intCast(g / h.groupsX())) * gs;
+    var gm: ?modular.Image = null;
+    var num_gm: usize = 0;
+    if (chans.len > 0) {
+        gm = try modular.Image.header(arena, lr, chans, global_tree, m.depth.bits);
+        try gm.?.allocate(arena);
+        num_gm = if (one_group) gm.?.channels.len else gm.?.nb_meta;
+        try gm.?.decodeChannels(arena, lr, 0, num_gm, 0);
+    }
+    const nlf: u32 = @intCast(h.numLfGroups());
+    const ngroups: usize = @intCast(h.numGroups());
+    var sec: Reader = undefined;
+    const Sections = struct {
+        fn at(tt: *const Toc, b: []const u8, one: *Reader, own: *Reader, i: usize) *Reader {
+            if (tt.single) return one;
+            own.* = .init(b[tt.sections[i].start..][0..tt.sections[i].len]);
+            return own;
+        }
+    };
+    var lfs: []vardct.LfGroup = &.{};
+    if (g) |*gl| {
+        lfs = try arena.alloc(vardct.LfGroup, nlf);
+        for (lfs, 0..) |*lf, i| {
+            const sr = Sections.at(&t, bytes, lr, &sec, 1 + i);
+            lf.* = try vardct.lfGroup(arena, sr, gl, h.width, h.height, gs, h.lfGroupsX(), nlf, @intCast(i), global_tree, m.depth.bits);
+        }
+        try vardct.finishLf(arena, gl, lfs, h.lfGroupsX(), !h.skip_adaptive_lf_smoothing);
+        const sr = Sections.at(&t, bytes, lr, &sec, 1 + nlf);
+        try vardct.hfGlobal(arena, sr, gl, h.numGroups(), nlf, global_tree, m.depth.bits);
+    }
+    if (!t.single or !h.modular) {
+        for (0..ngroups) |gi| {
+            const sr = Sections.at(&t, bytes, lr, &sec, 2 + nlf + gi);
+            const col = gi % h.groupsX();
+            const row = gi / h.groupsX();
+            const gx = @as(u32, @intCast(col)) * gs;
+            const gy = @as(u32, @intCast(row)) * gs;
             const gw = @min(gs, h.width - gx);
             const gh = @min(gs, h.height - gy);
-            const sidx: u32 = @intCast(1 + 3 * nlf + 17 + g);
-            try passGroup(arena, &gr, &gm, num_gm, gx, gy, gw, gh, global_tree, sidx, m.depth.bits);
+            if (g) |*gl| {
+                const lf = &lfs[(row / 8) * h.lfGroupsX() + col / 8];
+                try vardct.passGroup(arena, sr, gl, lf, gx - lf.left, gy - lf.top, gw, gh);
+            }
+            if (gm) |*img| {
+                const sidx: u32 = @intCast(1 + 3 * nlf + 17 + gi);
+                try passGroup(arena, sr, img, num_gm, gx, gy, gw, gh, global_tree, sidx, m.depth.bits);
+            }
         }
     } else if (!one_group) return error.Malformed;
-    try gm.inverse(arena);
-    return .{ .header = h, .channels = gm.channels };
+    var extra: []modular.Channel = &.{};
+    if (gm) |*img| {
+        try img.inverse(arena);
+        extra = img.channels;
+    }
+    if (h.modular) return .{ .header = h, .channels = extra };
+    // VarDCT: the XYB samples, restored, then colour.
+    const w: usize = h.width;
+    const hh: usize = h.height;
+    var planes: [3][]f32 = undefined;
+    for (&planes) |*p| {
+        p.* = try arena.alloc(f32, w * hh);
+        @memset(p.*, 0);
+    }
+    const w8 = (w + 7) / 8;
+    const sigma = try arena.alloc(f32, w8 * ((hh + 7) / 8));
+    for (lfs) |*lf| try vardct.reconstruct(arena, &g.?, lf, m.quant_bias, m.quant_bias_num, h.x_qm_scale, h.b_qm_scale, h.epf.quant_mul, h.epf.sharp_lut, planes, w, sigma, w8);
+    if (h.gab.enabled) try filters.gaborish(arena, planes, w, hh, h.gab);
+    try filters.edgePreserving(arena, planes, w, hh, sigma, w8, h.epf);
+    filters.xybToSrgb(planes, m.opsin_inv, m.opsin_bias, m.intensity_target);
+    return .{ .header = h, .channels = extra, .colour = planes };
 }
 
 fn passGroup(arena: std.mem.Allocator, r: *Reader, gm: *modular.Image, num_gm: usize, gx: u32, gy: u32, gw: u32, gh: u32, tree: ?*const modular.Tree, sidx: u32, depth: u6) Error!void {

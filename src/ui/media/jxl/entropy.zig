@@ -420,7 +420,7 @@ pub const Spec = struct {
             s.lz_len = try readHybrid(r, 8);
             s.num_dist += 1;
         }
-        const cm = try clusterMap(arena, r, s.num_dist);
+        const cm = try clusterMap(arena, r, s.num_dist, 256);
         s.map = cm.map;
         s.clusters = try arena.alloc(Cluster, cm.count);
         for (s.clusters) |*c| c.* = .{};
@@ -449,11 +449,13 @@ pub const Spec = struct {
     }
 };
 
-fn clusterMap(arena: std.mem.Allocator, r: *Reader, num_dist: u32) Error!struct { map: []u8, count: usize } {
+/// A cluster map of `num_dist` contexts into at most `max_clusters`
+/// (256 for an entropy code's, 16 for VarDCT's block contexts).
+pub fn clusterMap(arena: std.mem.Allocator, r: *Reader, num_dist: u32, max_clusters: u32) Error!struct { map: []u8, count: usize } {
     const map = try arena.alloc(u8, num_dist);
     @memset(map, 0);
     if (num_dist == 1) return .{ .map = map, .count = 1 };
-    const max_allowed = @min(num_dist, 256);
+    const max_allowed = @min(num_dist, max_clusters);
     if (try r.flag()) {
         const nbits: u6 = @intCast(try r.u(2));
         for (map) |*m| {

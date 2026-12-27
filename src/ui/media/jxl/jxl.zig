@@ -13,9 +13,10 @@
 //! Written from J40 (Kang Seonghoon's public-domain decoder,
 //! https://github.com/lifthrasiir/j40), read as a reference to the spec,
 //! checked against libjxl's decodes (ffmpeg's `libjxl`).
-// ponytail: so far lossless Modular frames, one regular frame, 8 to 16
-// bits, in sRGB or grey; the rest `Unsupported`: VarDCT, XYB, ICC
-// profiles applied, animation, blending, Brotli boxes (`brob`).
+// ponytail: one regular frame: lossless Modular (8 to 16 bits, sRGB or
+// grey) or VarDCT in XYB to 8-bit sRGB; the rest `Unsupported`: lossy
+// Modular, ICC profiles applied, animation, blending, Brotli boxes
+// (`brob`). The whole frame is held in floats while it's restored.
 
 const std = @import("std");
 const png = @import("../png.zig");
@@ -205,9 +206,11 @@ fn decodeIn(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8,
     if (m.colour.want_icc) try skipIcc(arena, &r);
     if (!m.colour.isSrgb() and !(m.colour.space == .grey and m.colour.transfer == .srgb and m.colour.gamma == 0)) return error.Unsupported;
     if (m.depth.float() or m.depth.bits > 16) return error.Unsupported;
+    // ponytail: an XYB image's own ICC profile, or grey XYB, not mapped.
+    if (m.xyb and (m.colour.want_icc or m.colour.space == .grey)) return error.Unsupported;
     const h = try frame.header(arena, &r, &m);
     if (h.type != .regular or !h.full_frame or h.x0 != 0 or h.y0 != 0 or h.width != m.width or h.height != m.height) return error.Unsupported;
-    const d = try frame.decodeModular(arena, &r, h, &m);
+    const d = try frame.decode(arena, &r, h, &m);
     var img = try toPixels(gpa, d, &m);
     errdefer img.deinit(gpa);
     return jpeg.reorient(gpa, img, m.orientation) catch |err| switch (err) {
@@ -218,8 +221,8 @@ fn decodeIn(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8,
 
 fn toPixels(gpa: std.mem.Allocator, d: frame.Decoded, m: *const headers.Metadata) Error!Image {
     const n = @as(usize, m.width) * m.height;
-    const grey = m.colour.space == .grey;
-    const colours: usize = if (grey) 1 else 3;
+    const grey = m.colour.space == .grey and d.colour == null;
+    const colours: usize = if (d.colour != null) 0 else if (grey) 1 else 3;
     if (d.channels.len < colours + m.extra.len) return error.Malformed;
     for (d.channels) |c| if (c.w != m.width or c.h != m.height) return error.Malformed;
     const alpha = m.alpha();
@@ -233,10 +236,24 @@ fn toPixels(gpa: std.mem.Allocator, d: frame.Decoded, m: *const headers.Metadata
             return @intCast(@divTrunc(c * 255 + @divTrunc(mx, 2), mx));
         }
     }.f;
+    const f8 = struct {
+        fn f(v: f32) u32 {
+            return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+        }
+    }.f;
     for (pixels, 0..) |*p, i| {
-        const r = to8(d.channels[0].data[i], max);
-        const g = if (grey) r else to8(d.channels[1].data[i], max);
-        const b = if (grey) r else to8(d.channels[2].data[i], max);
+        var r: u32 = undefined;
+        var g: u32 = undefined;
+        var b: u32 = undefined;
+        if (d.colour) |cp| {
+            r = f8(cp[0][i]);
+            g = f8(cp[1][i]);
+            b = f8(cp[2][i]);
+        } else {
+            r = to8(d.channels[0].data[i], max);
+            g = if (grey) r else to8(d.channels[1].data[i], max);
+            b = if (grey) r else to8(d.channels[2].data[i], max);
+        }
         const a: u32 = if (alpha) |ai| to8(d.channels[colours + ai].data[i], amax) else 255;
         const premul = alpha != null and !m.extra[alpha.?].alpha_associated;
         const mul = struct {
@@ -282,6 +299,41 @@ fn expectDecodes(comptime name: []const u8) !void {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+/// Decodes `name`.jxl and compares it with libjxl's decode (`name`.png):
+/// each channel within `max` levels, their mean within `mean` (VarDCT is
+/// floating point: libjxl's float steps round differently).
+fn expectNear(comptime name: []const u8, max: u32, mean: f64) !void {
+    const gpa = testing.allocator;
+    const img = try decode(gpa, @embedFile("../testdata/jxl/" ++ name ++ ".jxl"), .{});
+    defer img.deinit(gpa);
+    const want = try png.decode(gpa, @embedFile("../testdata/jxl/" ++ name ++ ".png"), .{});
+    defer want.deinit(gpa);
+    try testing.expectEqual(want.width, img.width);
+    try testing.expectEqual(want.height, img.height);
+    var worst: u32 = 0;
+    var sum: u64 = 0;
+    for (img.pixels, want.pixels) |p, q| for (0..4) |k| {
+        const sh: u5 = @intCast(k * 8);
+        const d: u32 = @abs(@as(i32, @intCast(p >> sh & 0xff)) - @as(i32, @intCast(q >> sh & 0xff)));
+        worst = @max(worst, d);
+        sum += d;
+    };
+    const avg = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(img.pixels.len * 4));
+    if (worst > max or avg > mean) {
+        std.debug.print("{s}: worst {d}, mean {d:.3}\n", .{ name, worst, avg });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "jxl: VarDCT images decode within a level of libjxl" {
+    try expectNear("lossy_small_d1", 1, 0.25);
+    try expectNear("lossy_small_d3", 1, 0.25);
+    try expectNear("lossy_smooth_d3", 1, 0.25);
+    try expectNear("lossy_big_d1", 1, 0.25);
+    try expectNear("lossy_two_groups", 1, 0.25);
+    try expectNear("lossy_cfl", 1, 0.25);
 }
 
 test "jxl: lossless Modular images decode as libjxl does" {
@@ -338,7 +390,7 @@ test "jxl: the container: one jxlc box, or jxlp pieces, with other boxes beside"
 test "jxl: every prefix and byte flips are an error or an image, never a panic; a budget is TooLarge" {
     const gpa = testing.allocator;
     const opts: Options = .{ .max_bytes = 64 << 20 };
-    inline for (.{ "lossless_rgb", "lossless_rgba", "lossless_grey" }) |name| {
+    inline for (.{ "lossless_rgb", "lossless_rgba", "lossless_grey", "lossy_small_d3" }) |name| {
         const file = @embedFile("../testdata/jxl/" ++ name ++ ".jxl");
         for (0..file.len) |n| {
             if (decode(gpa, file[0..n], opts)) |img| img.deinit(gpa) else |_| {}
@@ -354,17 +406,25 @@ test "jxl: every prefix and byte flips are an error or an image, never a panic; 
     }
     try testing.expectError(error.TooLarge, decode(gpa, @embedFile("../testdata/jxl/lossless_big.jxl"), .{ .max_bytes = 4096 }));
     try testing.expectError(error.TooLarge, decode(gpa, @embedFile("../testdata/jxl/lossless_big.jxl"), .{ .max_pixels = 1000 }));
+    const two = @embedFile("../testdata/jxl/lossy_two_groups.jxl");
+    for (0..two.len) |n| {
+        if (decode(gpa, two[0..n], opts)) |img| img.deinit(gpa) else |_| {}
+    }
+    try testing.expectError(error.TooLarge, decode(gpa, @embedFile("../testdata/jxl/lossy_big_d1.jxl"), .{ .max_bytes = 1 << 20 }));
+    try testing.expectError(error.TooLarge, decode(gpa, @embedFile("../testdata/jxl/lossy_big_d1.jxl"), .{ .max_pixels = 1000 }));
 }
 
 test "jxl: out of memory at any allocation leaks nothing" {
-    const file = @embedFile("../testdata/jxl/lossless_rgba.jxl");
-    var i: usize = 0;
-    while (true) : (i += 1) {
-        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
-        if (decode(fa.allocator(), file, .{})) |img| {
-            img.deinit(fa.allocator());
-            break;
-        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    inline for (.{ "lossless_rgba", "lossy_small_d3" }) |name| {
+        const file = @embedFile("../testdata/jxl/" ++ name ++ ".jxl");
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+            if (decode(fa.allocator(), file, .{})) |img| {
+                img.deinit(fa.allocator());
+                break;
+            } else |err| try testing.expectEqual(error.OutOfMemory, err);
+        }
     }
 }
 
@@ -374,4 +434,7 @@ test {
     _ = entropy;
     _ = @import("modular.zig");
     _ = frame;
+    _ = @import("vardct.zig");
+    _ = @import("dct.zig");
+    _ = @import("filters.zig");
 }

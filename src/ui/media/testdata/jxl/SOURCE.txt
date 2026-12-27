@@ -1,7 +1,13 @@
 JPEG XL fixtures for src/ui/media/jxl/ (#974), made by make_fixtures.sh
-with ffmpeg and its libjxl encoder and decoder (ffmpeg 8.0.1, libjxl 0.11): lossless
-Modular images (lossless_*.jxl) of lavfi test patterns, RGB 40x30,
-RGBA 40x30 (alpha a ramp), a 300x280 Mandelbrot (several groups) and
-grey 33x17; each .rgba is libjxl's decode, straight RGBA bytes.
+with ffmpeg and its libjxl encoder and decoder (ffmpeg 8.0.1, libjxl 0.11):
+
+- lossless_*.jxl: Modular images of lavfi test patterns, RGB 40x30,
+  RGBA 40x30 (alpha a ramp), a 300x280 Mandelbrot (several groups) and
+  grey 33x17; each .rgba is libjxl's decode, straight RGBA bytes.
+- lossy_*.jxl: VarDCT images (XYB, Gaborish, EPF): testsrc2 40x30 at
+  distance 1 and 3, gradients 320x240 (seed 1), the Mandelbrot at
+  distance 1, red 2120x64 (two LF groups across) and the first 448x72 of
+  testsrc2 at 2120x72 (32x64 blocks with chroma from luma); each .png is
+  libjxl's decode.
 
     sh make_fixtures.sh
