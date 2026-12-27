@@ -75,3 +75,29 @@ jobs:
           version: 0.17.0
       - name: Build an app against the package
         run: test/consumer/check.sh
+
+  appimage:
+    # #469: the hello example packaged as an AppImage by zui's own
+    # build helper and launched under Xvfb: still running after five
+    # seconds (timeout's 124) is a window up.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: The AppImage runtime, pinned
+        run: |
+          curl -fsSL -o runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64" | sha256sum -c -
+      - name: Package hello
+        run: zig build hello-appimage -Dappimage-runtime=runtime-x86_64
+      - name: Launch it headless
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
+          set +e
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 5 xvfb-run -a env ZUI_BACKEND=x11 ./zig-out/hello-x86_64.AppImage
+          status=$?
+          set -e
+          echo "exit status $status"
+          test "$status" -eq 124

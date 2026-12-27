@@ -1,0 +1,48 @@
+# A Flatpak manifest for zui's hello example (#469), from a binary built
+# outside the sandbox (`zig build -Doptimize=ReleaseSafe`): zui needs no
+# libraries, so the freedesktop runtime is enough. Build and install it
+# with
+#
+#   flatpak-builder --user --install build-dir examples/packaging/org.forinda.zui.Hello.yml
+#
+# A release would build from source with Zig inside the sandbox instead
+# (a module fetching Zig's tarball by its sha256).
+id: org.forinda.zui.Hello
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+command: hello
+finish-args:
+  # Wayland first, X11 where there's none (zui picks, ZUI_BACKEND).
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  # Screen readers (AT-SPI's own bus).
+  - --talk-name=org.a11y.Bus
+modules:
+  - name: hello
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 hello /app/bin/hello
+      - install -Dm644 hello.svg /app/share/icons/hicolor/scalable/apps/org.forinda.zui.Hello.svg
+      - install -Dm644 org.forinda.zui.Hello.desktop /app/share/applications/org.forinda.zui.Hello.desktop
+      - install -Dm644 -t /app/share/licenses/org.forinda.zui.Hello licenses/*.txt
+    sources:
+      - type: file
+        path: ../../zig-out/bin/hello
+      - type: file
+        path: ../hello.svg
+      - type: dir
+        path: ../../licenses
+        dest: licenses
+      - type: inline
+        dest-filename: org.forinda.zui.Hello.desktop
+        contents: |
+          [Desktop Entry]
+          Type=Application
+          Name=Hello
+          Comment=zui's hello example
+          Exec=hello
+          Icon=org.forinda.zui.Hello
+          Terminal=false
+          Categories=Utility;
