@@ -98,7 +98,10 @@ pub const SpawnOptions = struct {
     /// relative is found from there, as `exec` will.
     cwd: std.process.Child.Cwd = .inherit,
     /// #1036: the child leads a process group of its own, so `kill`
-    /// ends what it started too (a build's compilers).
+    /// ends what it started too (a build's compilers), while the child
+    /// itself hasn't been reaped: once its exit is heard (`Frame.exits`)
+    /// its pid may name another process, and what it left running in
+    /// the group stays.
     process_group: bool = false,
 };
 
@@ -327,23 +330,28 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
     // the app exits. A path is checked here first, so only a bare name
     // not on PATH (or a file that won't run) leaves one; our own
     // fork/exec would reap it.
+    // The folder it starts in opened first (review of #1036): one
+    // that isn't there would fail in the child after the fork, and std
+    // leaves that child unreaped too.
+    var cwd_fd: i32 = -1;
+    defer if (cwd_fd >= 0) {
+        _ = linux.close(cwd_fd);
+    };
+    if (opts.cwd == .path) {
+        const z = pathZ(opts.cwd.path) orelse return error.SpawnFailed;
+        const rc = linux.open(&z.buf, .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.SpawnFailed;
+        cwd_fd = @intCast(rc);
+    }
     if (std.mem.indexOfScalar(u8, argv[0], '/') != null) {
-        var buf: [std.fs.max_path_bytes:0]u8 = undefined;
-        if (argv[0].len >= buf.len) return error.SpawnFailed;
-        @memcpy(buf[0..argv[0].len], argv[0]);
-        buf[argv[0].len] = 0;
+        const z = pathZ(argv[0]) orelse return error.SpawnFailed;
         // From where the child starts, as `exec` will look (#1036).
         const at: i32 = switch (opts.cwd) {
             .inherit => linux.AT.FDCWD,
             .dir => |d| d.handle,
-            .path => linux.AT.FDCWD,
+            .path => cwd_fd,
         };
-        if (opts.cwd == .path and argv[0][0] != '/') {
-            var whole: [std.fs.max_path_bytes:0]u8 = undefined;
-            const full = std.fmt.bufPrint(whole[0 .. whole.len - 1], "{s}/{s}", .{ opts.cwd.path, argv[0] }) catch return error.SpawnFailed;
-            whole[full.len] = 0;
-            if (linux.errno(linux.faccessat(at, &whole, linux.X_OK, 0)) != .SUCCESS) return error.SpawnFailed;
-        } else if (linux.errno(linux.faccessat(at, &buf, linux.X_OK, 0)) != .SUCCESS) return error.SpawnFailed;
+        if (linux.errno(linux.faccessat(at, &z.buf, linux.X_OK, 0)) != .SUCCESS) return error.SpawnFailed;
     }
     try s.procs.ensureUnusedCapacity(s.gpa, 1);
     try s.watches.ensureUnusedCapacity(s.gpa, 2);
@@ -372,6 +380,8 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
         // No way to hear it end without waiting: not started after all.
         // ponytail: pidfd_open needs Linux 5.3; older kernels could poll
         // wait4 on a timer instead.
+        // Its group too: what it already started has no handle either.
+        if (opts.process_group) _ = linux.kill(-pid, .KILL);
         _ = linux.kill(pid, .KILL);
         var st: i32 = 0;
         while (linux.errno(linux.wait4(pid, &st, 0, null)) == .INTR) {}
@@ -387,6 +397,17 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
     if (ps.stdout >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stdout, .want = .{ .readable = true } });
     if (ps.stderr >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stderr, .want = .{ .readable = true } });
     return id;
+}
+
+const PathZ = struct { buf: [std.fs.max_path_bytes:0]u8 };
+
+/// `path` NUL-ended in a buffer of its own; null when it can't be one.
+fn pathZ(path: []const u8) ?PathZ {
+    var out: PathZ = undefined;
+    if (path.len >= out.buf.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    @memcpy(out.buf[0..path.len], path);
+    out.buf[path.len] = 0;
+    return out;
 }
 
 fn stdio(x: Stdio) std.process.SpawnOptions.StdIo {
@@ -444,7 +465,9 @@ pub fn closeStdin(s: *Sources, p: Process) void {
 /// Kills `p` (SIGKILL) if it still runs, closes its pipes and forgets
 /// it, its exit unheard; it's reaped on a later turn without waiting.
 /// Call it once done with a process, after its exit too. A process
-/// that isn't is ignored.
+/// that isn't is ignored. One started with `process_group` has its
+/// group killed too, until its own exit is heard (then only it: its pid
+/// may name another group by then).
 pub fn kill(s: *Sources, p: Process) void {
     if (builtin.os.tag != .linux) return;
     const i = s.procOf(p) orelse return;
@@ -1114,6 +1137,22 @@ test "#1036: a child starts in the directory asked, a path or an opened one; a r
     try testing.expectError(error.SpawnFailed, s.spawn(testing.io, &.{"./no-such-tool"}, .{ .cwd = .{ .dir = tmp.dir } }));
 }
 
+test "review of #1036: a cwd that isn't there is refused before anything is forked (no zombie left)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.SpawnFailed, s.spawn(testing.io, &.{"/bin/true"}, .{ .stdin = .ignore, .stdout = .ignore, .cwd = .{ .path = "/no/such/folder/zui-1036" } }));
+    // No child of ours left over (ECHILD, or none ended): nothing was forked.
+    // (A child std forked would exit at once, unreaped: a zombie.)
+    for (0..100) |_| {
+        var st: i32 = 0;
+        const rc = linux.wait4(-1, &st, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .CHILD) return;
+        try testing.expect(linux.errno(rc) == .SUCCESS and rc == 0);
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
 test "#1036: a child in a process group of its own: kill ends what it started too" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var s: Sources = .init(testing.allocator);
@@ -1125,12 +1164,16 @@ test "#1036: a child in a process group of its own: kill ends what it started to
     const line = std.mem.trim(u8, stdout_buf[0..stdout_len], " \n");
     const grandchild = try std.fmt.parseInt(i32, line, 10);
     s.kill(cat_process);
-    // Gone (or a zombie no one here reaps), within two seconds.
+    // Gone (or a zombie: dead, its reaping its new parent's, init's or a
+    // subreaper's, not this process'), within two seconds.
     for (0..200) |_| {
         if (linux.errno(linux.kill(grandchild, @fromBackingInt(@intCast(0)))) == .SRCH) break;
         var b: [64]u8 = undefined;
         const st = std.fmt.bufPrint(&b, "/proc/{d}/stat", .{grandchild}) catch unreachable;
-        const got = std.Io.Dir.cwd().readFile(testing.io, st, &b) catch break;
+        const got = std.Io.Dir.cwd().readFile(testing.io, st, &b) catch |e| switch (e) {
+            error.FileNotFound => break, // reaped meanwhile
+            else => return e,
+        };
         if (std.mem.indexOf(u8, got, ") Z ") != null) break;
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     } else return error.TestGrandchildRuns;
