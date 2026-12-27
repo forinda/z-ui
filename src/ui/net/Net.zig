@@ -3356,6 +3356,8 @@ fn testRebound(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: a name that looked public and connected elsewhere (rebinding) is refused once connected, before a byte of the request" {
+    // Windows refuses public_only before any lookup or connection (vetHost).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
     test_rebind_calls = 0;
@@ -3377,6 +3379,8 @@ fn testAllowed(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: public_only checks every redirect: an allowed origin leading to loopback is refused" {
+    // Windows refuses public_only before any lookup or connection (vetHost).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
     var other: TestServer = try .start(testing.io);
