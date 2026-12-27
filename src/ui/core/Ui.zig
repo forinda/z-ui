@@ -4228,6 +4228,23 @@ pub fn addEvent(ui: *Ui, e: Event) void {
     }
 }
 
+/// Ends `f` and draws it into a bitmap of its own size from `gpa`, over
+/// the theme's background (#1024): a screen off any window, for a
+/// thumbnail (shrink it with `media.thumbnail`) or a PNG (`png.encode`).
+/// Long work: on `run`'s `Io` through a `zui.Task`, the frame begun with
+/// a `Ui` of its own (one `Ui` builds on one thread).
+pub fn toBitmap(ui: *Ui, f: *Frame, gpa: std.mem.Allocator) (software.Error || error{OutOfMemory})!Bitmap {
+    try f.end();
+    const w = std.math.cast(i32, @as(i64, @intFromFloat(@max(0, f.width)))) orelse return error.OutOfMemory;
+    const h = std.math.cast(i32, @as(i64, @intFromFloat(@max(0, f.height)))) orelse return error.OutOfMemory;
+    const px = try gpa.alloc(u32, @as(usize, @intCast(w)) * @as(usize, @intCast(h)));
+    errdefer gpa.free(px);
+    var b: Bitmap = .{ .pixels = px, .width = w, .height = h, .stride = @intCast(w) };
+    b.clear(f.theme.colors.background);
+    try ui.render(f, &b);
+    return b;
+}
+
 /// Draws a built frame into `target`.
 pub fn render(ui: *Ui, f: *const Frame, target: *Bitmap) software.Error!void {
     try ui.renderArea(f, target, .{ .x0 = 0, .y0 = 0, .x1 = target.width, .y1 = target.height });

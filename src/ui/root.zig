@@ -247,6 +247,8 @@ pub const media = struct {
     /// #966: `sniff` with a file name as a hint (a TGA without its footer).
     pub const sniffNamed = @import("media/load.zig").sniffNamed;
     pub const load = @import("media/load.zig").load;
+    /// An image shrunk within a side, as the renderer shrinks it (#1024).
+    pub const thumbnail = @import("media/thumbnail.zig").thumbnail;
     /// DEFLATE and zlib streams, decompressed within a size limit.
     pub const inflate = @import("media/inflate.zig");
     /// PNG files decoded to premultiplied pixels (`png.decode`).
@@ -559,6 +561,7 @@ test {
     _ = @import("widgets/table.zig");
     _ = @import("widgets/ellipse.zig");
     _ = @import("core/Task.zig");
+    _ = @import("media/thumbnail.zig");
     _ = @import("icons/icons.zig");
     _ = @import("icons/iconify.zig");
     _ = @import("time/time.zig");

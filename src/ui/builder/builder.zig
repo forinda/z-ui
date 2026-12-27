@@ -3014,6 +3014,29 @@ test "builder: a label over a button in a padded column, each its content's size
     _ = nodeOf(&f, .label, "Clicked 1 times.") orelse return error.NoLabel;
 }
 
+test "#1024: a builder screen drawn off any window into a bitmap of its own, at 2x, and encoded as PNG" {
+    var ui = Ui_.init(testing.allocator);
+    defer ui.deinit();
+    var sans: @import("../font/sans.zig").Sans = undefined;
+    try sans.init(&ui);
+    var app: Counter = .{};
+    var f = try ui.begin(200, 100, 2);
+    try render(&f, &app, Counter.screen);
+    const b = try ui.toBitmap(&f, testing.allocator);
+    defer testing.allocator.free(b.pixels);
+    try testing.expectEqual(@as(i32, 200), b.width);
+    try testing.expectEqual(@import("../render/Bitmap.zig").pack(ui.theme.colors.background), b.pixels[0]);
+    const bytes = try @import("../render/png.zig").encode(testing.allocator, b);
+    defer testing.allocator.free(bytes);
+    const back = try @import("../media/png.zig").decode(testing.allocator, bytes, .{});
+    defer back.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 200), back.width);
+    // Something drawn on it: the label and the button.
+    var differs = false;
+    for (b.pixels) |px| differs = differs or px != b.pixels[0];
+    try testing.expect(differs);
+}
+
 test "#943: the debug server hears each message's tag" {
     const Server = @import("../debug/Server.zig");
     var buf: [8 << 10]u8 = undefined;
