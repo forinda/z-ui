@@ -474,10 +474,6 @@ fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) 
     return readIn(gpa, io, std.Io.Dir.cwd(), path, max);
 }
 
-/// `readWhole` of `path` within `dir` (#1033: `Persisted.loadIn`'s):
-/// regular files only. On Linux opened through `dir` itself, never
-/// following a link at the path's end and never waiting on a FIFO
-/// (`openIn`).
 /// Linux: `path` opened within `dir` without following a link at its
 /// end (review of #1033: a state file swapped for a link out of an
 /// app's no-follow folder isn't read through), nonblocking (a FIFO put
@@ -502,6 +498,12 @@ fn openIn(dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!?std.os.linux.fd
     return fd;
 }
 
+/// `readWhole` of `path` within `dir` (#1033: `Persisted.loadIn`'s):
+/// regular files only, at most `max` bytes (past it, its first `max`:
+/// the caller's size check refuses it); null when it can't be read.
+/// On Linux opened through `dir` itself, never following a link at
+/// the path's end and never waiting on a FIFO (`openIn`); off Linux a
+/// look by name first, links followed.
 pub fn readIn(gpa: std.mem.Allocator, io: Io, dir: std.Io.Dir, path: []const u8, max: usize) error{OutOfMemory}!?[]u8 {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
