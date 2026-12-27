@@ -17,6 +17,9 @@
 // grey) or VarDCT in XYB to 8-bit sRGB; the rest `Unsupported`: lossy
 // Modular, ICC profiles applied, animation, blending, Brotli boxes
 // (`brob`). The whole frame is held in floats while it's restored.
+// Lossless files from libjxl's effort 9 (trees on properties 2-8 and
+// 14, large palettes) don't decode yet: their samples go wrong a few
+// pixels in and the stream runs out (`Malformed`); efforts up to 7 do.
 
 const std = @import("std");
 const png = @import("../png.zig");
