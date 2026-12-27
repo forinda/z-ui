@@ -93,6 +93,13 @@ pub const SpawnOptions = struct {
     /// a debug server of its own); a given one keeps it. Null where the
     /// app's can't be read (no /proc, past 1 MiB): `SpawnFailed`.
     environ: ?*const std.process.Environ.Map = null,
+    /// #1036: where the child starts: the app's own directory, a path
+    /// or a directory the app opened. A program named with a `/` but
+    /// relative is found from there, as `exec` will.
+    cwd: std.process.Child.Cwd = .inherit,
+    /// #1036: the child leads a process group of its own, so `kill`
+    /// ends what it started too (a build's compilers).
+    process_group: bool = false,
 };
 
 /// A child's pipes, the app's ends (nonblocking; -1 where not a pipe).
@@ -216,6 +223,8 @@ const Proc = struct {
     heard: bool = false,
     /// `kill`ed: gone for the app, kept only until reaped.
     killed: bool = false,
+    /// It leads a process group of its own (#1036): killed as a group.
+    group: bool = false,
 };
 
 const Watch = struct {
@@ -323,7 +332,18 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
         if (argv[0].len >= buf.len) return error.SpawnFailed;
         @memcpy(buf[0..argv[0].len], argv[0]);
         buf[argv[0].len] = 0;
-        if (linux.errno(linux.access(&buf, linux.X_OK)) != .SUCCESS) return error.SpawnFailed;
+        // From where the child starts, as `exec` will look (#1036).
+        const at: i32 = switch (opts.cwd) {
+            .inherit => linux.AT.FDCWD,
+            .dir => |d| d.handle,
+            .path => linux.AT.FDCWD,
+        };
+        if (opts.cwd == .path and argv[0][0] != '/') {
+            var whole: [std.fs.max_path_bytes:0]u8 = undefined;
+            const full = std.fmt.bufPrint(whole[0 .. whole.len - 1], "{s}/{s}", .{ opts.cwd.path, argv[0] }) catch return error.SpawnFailed;
+            whole[full.len] = 0;
+            if (linux.errno(linux.faccessat(at, &whole, linux.X_OK, 0)) != .SUCCESS) return error.SpawnFailed;
+        } else if (linux.errno(linux.faccessat(at, &buf, linux.X_OK, 0)) != .SUCCESS) return error.SpawnFailed;
     }
     try s.procs.ensureUnusedCapacity(s.gpa, 1);
     try s.watches.ensureUnusedCapacity(s.gpa, 2);
@@ -335,6 +355,8 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
         .stdout = stdio(opts.stdout),
         .stderr = stdio(opts.stderr),
         .environ_map = if (own) |*m| m else opts.environ,
+        .cwd = opts.cwd,
+        .pgid = if (opts.process_group) 0 else null,
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.SpawnFailed;
     const pid: i32 = child.id.?;
     var ps: Pipes = .{};
@@ -361,7 +383,7 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
     const pidfd: i32 = @intCast(rc);
     const id: Process = @fromBackingInt(@intCast(s.next_process));
     s.next_process +%= 1;
-    s.procs.appendAssumeCapacity(.{ .id = id, .pid = pid, .pidfd = pidfd, .pipes = ps });
+    s.procs.appendAssumeCapacity(.{ .id = id, .pid = pid, .pidfd = pidfd, .pipes = ps, .group = opts.process_group });
     if (ps.stdout >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stdout, .want = .{ .readable = true } });
     if (ps.stderr >= 0) s.watches.appendAssumeCapacity(.{ .owned = true, .fd = ps.stderr, .want = .{ .readable = true } });
     return id;
@@ -433,6 +455,11 @@ pub fn kill(s: *Sources, p: Process) void {
     };
     x.pipes = .{};
     if (x.status == null) {
+        // Its group too (#1036): the leader not yet reaped, its pid
+        // still names the group and nothing else.
+        // ponytail: members still running after the leader exited and
+        // was reaped aren't killed (its pid may name another by then).
+        if (x.group) _ = linux.kill(-x.pid, .KILL);
         _ = linux.kill(x.pid, .KILL);
         x.killed = true; // its pidfd wakes the loop to reap it
         return;
@@ -1044,6 +1071,69 @@ test "#633: a child with piped stdin and stdout: what's written comes back, hear
     try testing.expectEqual(0, h.exits.len);
     s.kill(cat_process);
     try testing.expectEqual(null, s.pipes(cat_process));
+}
+
+/// #1036: what a child wrote to stdout before it exited, read whole.
+fn outputOf(s: *Sources, p: Process, out: []u8) ![]const u8 {
+    try s.turnUntil(heardExit);
+    const fd = s.pipes(p).?.stdout;
+    var n: usize = 0;
+    while (n < out.len) {
+        const rc = linux.read(fd, out[n..].ptr, out.len - n);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+        n += rc;
+    }
+    return out[0..n];
+}
+
+test "#1036: a child starts in the directory asked, a path or an opened one; a relative program found from there" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "marker", .data = "here" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tool", .data = "#!/bin/sh\nprintf tool\n" });
+    try tmp.dir.setFilePermissions(testing.io, "tool", .fromMode(0o755), .{});
+    var path_buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var out: [64]u8 = undefined;
+    exits_heard = 0;
+    cat_process = try s.spawn(testing.io, &.{ "/bin/sh", "-c", "cat marker" }, .{ .stdin = .ignore, .cwd = .{ .path = path } });
+    try testing.expectEqualStrings("here", try outputOf(&s, cat_process, &out));
+    s.kill(cat_process);
+    exits_heard = 0;
+    cat_process = try s.spawn(testing.io, &.{ "/bin/sh", "-c", "cat marker" }, .{ .stdin = .ignore, .cwd = .{ .dir = tmp.dir } });
+    try testing.expectEqualStrings("here", try outputOf(&s, cat_process, &out));
+    s.kill(cat_process);
+    exits_heard = 0;
+    cat_process = try s.spawn(testing.io, &.{"./tool"}, .{ .stdin = .ignore, .cwd = .{ .dir = tmp.dir } });
+    try testing.expectEqualStrings("tool", try outputOf(&s, cat_process, &out));
+    s.kill(cat_process);
+    // Not there: refused before anything forks.
+    try testing.expectError(error.SpawnFailed, s.spawn(testing.io, &.{"./no-such-tool"}, .{ .cwd = .{ .dir = tmp.dir } }));
+}
+
+test "#1036: a child in a process group of its own: kill ends what it started too" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    exits_heard = 0;
+    stdout_len = 0;
+    cat_process = try s.spawn(testing.io, &.{ "/bin/sh", "-c", "sleep 30 & echo $!; wait" }, .{ .stdin = .ignore, .process_group = true });
+    try s.turnUntil(heardOutput);
+    const line = std.mem.trim(u8, stdout_buf[0..stdout_len], " \n");
+    const grandchild = try std.fmt.parseInt(i32, line, 10);
+    s.kill(cat_process);
+    // Gone (or a zombie no one here reaps), within two seconds.
+    for (0..200) |_| {
+        if (linux.errno(linux.kill(grandchild, @fromBackingInt(@intCast(0)))) == .SRCH) break;
+        var b: [64]u8 = undefined;
+        const st = std.fmt.bufPrint(&b, "/proc/{d}/stat", .{grandchild}) catch unreachable;
+        const got = std.Io.Dir.cwd().readFile(testing.io, st, &b) catch break;
+        if (std.mem.indexOf(u8, got, ") Z ") != null) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestGrandchildRuns;
 }
 
 test "#931: a child's environment never holds DESKTOP_STARTUP_ID, the rest as given" {
