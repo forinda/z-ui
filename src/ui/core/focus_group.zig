@@ -28,8 +28,6 @@
 //! Spec: https://www.w3.org/WAI/ARIA/apg/practices/keyboard-interface/#kbd_roving_tabindex,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/radio/,
 //! https://www.w3.org/WAI/ARIA/apg/patterns/toolbar/
-// ponytail: Left and Right don't swap for right-to-left: zui has no
-// layout direction yet. An app-wide direction would swap them here.
 // ponytail: one group open at a time (no toolbar holding a radio
 // group); a stack of open groups would lift it.
 // ponytail: the arrows are read before the frame's Tabs are undone: an
@@ -93,7 +91,7 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
             // Sent to a member: a frame built by hand has no targets.
             const from = if (f.targets.len == f.events.len) f.targets[k] else in.focused;
             if (from == .none or from != in.focused) continue;
-            const to = step(in.neighbours(id), e.key.sym, opts) orelse continue;
+            const to = step(in.neighbours(id), e.key.sym, opts, f.direction == .rtl) orelse continue;
             if (to == from) continue;
             f.focusAfter(to, k);
             in.focus_by_key = true;
@@ -105,16 +103,18 @@ pub fn begin(f: *Ui.Frame, id: Id, opts: Options) error{OutOfMemory}!void {
 }
 
 /// Where `key` moves focus from the focused member (`n`); null for a
-/// key that doesn't move it, or focus outside the group.
-fn step(n: Input.Neighbours, key: Key, opts: Options) ?Id {
+/// key that doesn't move it, or focus outside the group. Right to left
+/// (`rtl`, #379), Left is forward and Right back, as the members are
+/// laid out from the right.
+fn step(n: Input.Neighbours, key: Key, opts: Options, rtl: bool) ?Id {
     if (!n.seen) return null;
     const across = opts.orientation != .vertical;
     const down = opts.orientation != .horizontal;
     const forward = switch (key) {
         .home => return n.first,
         .end => return n.last,
-        .right => if (across) true else return null,
-        .left => if (across) false else return null,
+        .right => if (across) !rtl else return null,
+        .left => if (across) rtl else return null,
         .down => if (down) true else return null,
         .up => if (down) false else return null,
         else => return null,
@@ -260,6 +260,19 @@ test "arrows move within the group, wrapping; Home and End go to its ends" {
         .{ .left, 2 },  .{ .up, 1 },   .{ .home, 0 },
         .{ .end, 2 },
     }) |c| {
+        const r = try press(&t, &.{c[0]}, .{}, null);
+        try testing.expectEqual(r[0].members[c[1]], r[1]);
+    }
+}
+
+test "#379: right to left, Left moves to the next member and Right to the one before" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    t.ui.direction = .rtl;
+    _ = try press(&t, &.{}, .{}, null);
+    _ = try press(&t, &.{ .tab, .tab }, .{}, null);
+    for ([_]struct { Key, usize }{ .{ .left, 1 }, .{ .left, 2 }, .{ .right, 1 }, .{ .down, 2 }, .{ .up, 1 } }) |c| {
         const r = try press(&t, &.{c[0]}, .{}, null);
         try testing.expectEqual(r[0].members[c[1]], r[1]);
     }

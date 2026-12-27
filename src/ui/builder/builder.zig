@@ -391,8 +391,8 @@ pub const PictureProps = struct {
 
 /// Options fields the builder sets itself, or whose results no message
 /// carries yet (a tab strip's closes and moves).
-// ponytail: tabs neither close nor move: `tabBar`'s results as messages
-// (`.close`, `.move` events) would bring them.
+// ponytail: a `tabs` node's tabs neither close nor move; `tabBar`
+// (#865) carries both as messages (`onIndex`, `onMove`).
 const dropped = [_][]const u8{ "key", "history", "on_key", "texts", "panel", "title", "closable", "reorder", "field", "strip_actions" };
 
 /// A kind's props: `Common`, then its container's or widget's own

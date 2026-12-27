@@ -4451,9 +4451,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             main.touch();
             ui.markOthers(null);
         }
-        // ponytail: the debug server sees the main window only (its
-        // `screenshot`, `tree`, input); a `window` argument once tools
-        // need the others.
+        // The debug server sees every window (#562).
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
@@ -9491,7 +9489,7 @@ test "#883: a picture opened through the file dialog: filtered to what media rea
 
 test "#883: a file dropped on a media target and an image dropped from another app become the asset; a link to no local file adds nothing" {
     // ponytail: `file:` URIs are read as POSIX paths (`open_uri.filePath`):
-    // drops and pastes of files come only from Wayland so far; tested on
+    // drops and pastes of files come only from Linux backends so far; tested on
     // Windows once its backend takes drops (a `C:\` path's URI).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Headless = @import("../platform/headless/Window.zig");
@@ -9566,7 +9564,7 @@ test "#883: a file dropped on a media target and an image dropped from another a
 
 test "#883: an image pasted, a copied file pasted; text alone pastes nothing" {
     // ponytail: `file:` URIs are read as POSIX paths (`open_uri.filePath`):
-    // drops and pastes of files come only from Wayland so far; tested on
+    // drops and pastes of files come only from Linux backends so far; tested on
     // Windows once its backend takes drops (a `C:\` path's URI).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Headless = @import("../platform/headless/Window.zig");
@@ -9609,7 +9607,7 @@ test "#883: an image pasted, a copied file pasted; text alone pastes nothing" {
 
 test "#883: a file of a type media doesn't read is refused with a message; a JPEG it can't read names its format" {
     // ponytail: `file:` URIs are read as POSIX paths (`open_uri.filePath`):
-    // drops and pastes of files come only from Wayland so far; tested on
+    // drops and pastes of files come only from Linux backends so far; tested on
     // Windows once its backend takes drops (a `C:\` path's URI).
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const Headless = @import("../platform/headless/Window.zig");
