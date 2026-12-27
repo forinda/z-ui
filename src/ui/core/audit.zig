@@ -90,16 +90,19 @@ pub const Input = struct {
     scale: f32,
     /// What the frame was drawn into; null skips `contrast`.
     bitmap: ?Bitmap = null,
+    /// #1038: `commands` before this index lie under a modal dialog
+    /// (`Frame.inactive_until`): their text isn't checked.
+    inactive_until: usize = 0,
 
     /// The last frame `ui.run` built, drawn into `bitmap` (a headless
     /// window's `bitmap()`).
     pub fn fromUi(ui: *const Ui, bitmap: ?Bitmap) Input {
-        return .{ .nodes = ui.semantics, .regions = ui.input.next.items, .commands = ui.drawn, .popups = ui.drawn_popups, .scale = ui.semantics_size.scale, .bitmap = bitmap };
+        return .{ .nodes = ui.semantics, .regions = ui.input.next.items, .commands = ui.drawn, .popups = ui.drawn_popups, .inactive_until = ui.drawn_inactive, .scale = ui.semantics_size.scale, .bitmap = bitmap };
     }
 
     /// A frame after `Frame.end`, drawn into `bitmap`.
     pub fn fromFrame(f: *const Ui.Frame, bitmap: ?Bitmap) Input {
-        return .{ .nodes = f.semantics.nodes.items, .regions = if (f.input) |i| i.next.items else &.{}, .commands = f.list.commands.items, .popups = f.native_layers.items, .scale = f.scale, .bitmap = bitmap };
+        return .{ .nodes = f.semantics.nodes.items, .regions = if (f.input) |i| i.next.items else &.{}, .commands = f.list.commands.items, .popups = f.native_layers.items, .inactive_until = f.inactive_until, .scale = f.scale, .bitmap = bitmap };
     }
 };
 
@@ -268,7 +271,7 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
     var alphas: std.ArrayList(f32) = .empty;
     var dead: usize = 0;
     const whole: Rect = .{ .x = 0, .y = 0, .w = @floatFromInt(b.width), .h = @floatFromInt(b.height) };
-    for (commands) |c| switch (c) {
+    for (commands, 0..) |c, ci| switch (c) {
         .push_group => |g| {
             const outer: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
             const t: ?Transform = if (g.transform) |gt| (if (outer) |o| gt.then(o) else gt) else outer;
@@ -292,6 +295,9 @@ fn contrastIn(a: std.mem.Allocator, in: Input, commands: []const DrawList.Comman
         .pop_clip => _ = clips.pop(),
         .glyph => |g| {
             if (dead > 0) continue;
+            // #1038: under a modal dialog, inactive (1.4.3's exception),
+            // as Tab stops under its trap aren't checked.
+            if (commands.ptr == in.commands.ptr and ci < in.inactive_until) continue;
             const t: ?Transform = if (groups.items.len > 0) groups.items[groups.items.len - 1] else null;
             const clip = if (clips.items.len > 0) clips.items[clips.items.len - 1] else whole;
             const em: Rect = .{ .x = g.x, .y = g.y - g.size * 0.75, .w = g.size * 0.6, .h = g.size * 0.75 };
@@ -469,6 +475,42 @@ test "#684: contrast: text too close to what's behind it is found; readable text
     var fs2 = try audit(testing.allocator, .fromFrame(&f, null));
     defer fs2.deinit();
     try testing.expectEqual(0, count(fs2, .contrast));
+}
+
+test "#1038: contrast: text under a modal dialog (inactive, its panel over it) isn't checked; the dialog's is" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 200, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+            // Drawn in the panel's color: read against the panel over it, it fails.
+            try widgets.label(f, .{ .x = 100, .y = 90, .w = 120, .h = 20 }, "Under", .{ .color = f.theme.colors.surface });
+            var open = true;
+            const d = (try widgets.beginDialog(f, @src(), &open, 260, 160, .{ .title = "Over" })).?;
+            try widgets.label(f, .{ .x = d.rect.x, .y = d.rect.y, .w = 80, .h = 20 }, "Faint", .{ .color = f.theme.colors.surface });
+            try d.end();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
+    try testing.expectEqualStrings("Faint", fs.items[0].node.?.label);
+}
+
+test "review of #1038: an empty modal layer (a dialog closing) leaves the text beneath checked" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 300, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0xffffff) } });
+            try widgets.label(f, .{ .x = 10, .y = 10, .w = 120, .h = 20 }, "Faint", .{ .color = .hex(0xcccccc) });
+            try f.pushLayer(.modal);
+            try f.popLayer();
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .contrast));
 }
 
 test "review of #705: contrast: text on a popup's own surface (a native menu) is checked too" {

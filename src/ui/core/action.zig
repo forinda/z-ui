@@ -87,6 +87,10 @@ pub const Action = struct {
     /// empty for none.
     // ponytail: a name only, drawn by nothing yet; icons come with #418.
     icon: []const u8 = "",
+    /// #1037: a line saying more, or why it's disabled ("Open a project
+    /// first"): a tooltip where a toolbar, a menu or the palette shows
+    /// it, and its node's description; empty for none.
+    tooltip: []const u8 = "",
 };
 
 /// The actions triggered this frame, as indices into `actions`, in the

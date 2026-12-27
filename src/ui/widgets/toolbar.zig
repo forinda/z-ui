@@ -189,11 +189,16 @@ fn textOf(a: *const Action) []const u8 {
 /// checkable, muted and inert when disabled.
 fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
     const disabled = !a.enabled;
-    const i: Interaction = if (disabled) .{} else try f.interact(id, slot, .{ .click = true, .focus = true });
+    // A disabled one saying why (its tooltip) keeps a focus-only stop,
+    // so the keyboard reaches its reason too (review of #1037); it
+    // still runs nothing.
+    const told = disabled and a.tooltip.len > 0;
+    const i: Interaction = if (!disabled) try f.interact(id, slot, .{ .click = true, .focus = true }) else if (told) try f.interact(id, slot, .{ .focus = true }) else .{};
     if (!disabled and common.activated(f, id, i)) try f.fire(a.name);
     const shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(f.arena, "{f}", .{sc}) else "";
+    const at = f.semantics.nodes.items.len;
     try f.describe(.{
-        .id = if (disabled) .none else id,
+        .id = if (disabled and !told) .none else id,
         .role = if (a.checked != null) .toggle_button else .button,
         .label = textOf(a),
         .bounds = slot,
@@ -201,7 +206,10 @@ fn actionButton(f: *Ui.Frame, id: Id, slot: Rect, a: *const Action) !void {
         .pressed = a.checked orelse false,
         .shortcut = shortcut,
     });
+    if (a.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = try f.arena.dupe(u8, a.tooltip);
     try segmented.face(f, id, slot, textOf(a), a.checked orelse false, i, disabled, false);
+    // #1037: shown on hover (a disabled one's too: why) and keyboard focus.
+    if (a.tooltip.len > 0) try @import("tooltip.zig").tooltip(f, @src(), slot, a.tooltip, .{ .key = @backingInt(id), .widget = if (disabled and !told) .none else id });
 }
 
 /// A vertical line down the middle of `slot`, a quarter in from each end.
@@ -248,6 +256,54 @@ fn build(t: *t_ui.TestUi, w: f32, items: []const Item) !struct { Ui.Frame, []con
     const ran = try action.dispatch(&f, &acts);
     try f.end(); // the menu's layer into routing
     return .{ f, ran };
+}
+
+test "#1037: an action's tooltip describes its button, a disabled one's too (why it's disabled)" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tipped = [_]action.Action{
+        .{ .name = "build", .label = "Build", .tooltip = "Build the project" },
+        .{ .name = "run", .label = "Run", .enabled = false, .tooltip = "Open a project first" },
+    };
+    const items = [_]Item{ .{ .action = &tipped[0] }, .{ .action = &tipped[1] } };
+    var f = try t.frame(500, 300, 1);
+    try toolbar(&f, @src(), .{ .x = 10, .y = 10, .w = 400, .h = bar_h }, &items, .{ .label = "Main" });
+    try f.end();
+    try testing.expectEqualStrings("Build the project", nodeNamed(&f, "Build").?.description);
+    const run = nodeNamed(&f, "Run").?;
+    try testing.expect(run.state.disabled);
+    try testing.expectEqualStrings("Open a project first", run.description);
+}
+
+test "review of #1037: a disabled action with a tooltip is reached by the keyboard and shows it, still not running" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tipped = [_]action.Action{
+        .{ .name = "build", .label = "Build" },
+        .{ .name = "run", .label = "Run", .enabled = false, .tooltip = "Open a project first" },
+    };
+    const items = [_]Item{ .{ .action = &tipped[0] }, .{ .action = &tipped[1] } };
+    var f: Ui.Frame = undefined;
+    var ran: []const usize = &.{};
+    const steps = [_]?@import("../platform/key.zig").Key{ null, .tab, .right, .enter, null };
+    for (steps) |k| {
+        if (k) |key| t_ui.key(&t.ui, key);
+        if (k == null) t.ui.clock_ms += 2000; // the tooltip's delay
+        f = try t.frame(500, 300, 1);
+        try toolbar(&f, @src(), .{ .x = 10, .y = 10, .w = 400, .h = bar_h }, &items, .{ .label = "Main" });
+        ran = try action.dispatch(&f, &tipped);
+        try testing.expectEqual(0, ran.len); // Enter on it runs nothing
+        try f.end();
+    }
+    const run = nodeNamed(&f, "Run").?;
+    try testing.expect(run.state.focused and run.state.disabled);
+    var shown = false;
+    for (f.semantics.nodes.items) |n| if (n.role == .tooltip and std.mem.eql(u8, n.label, "Open a project first")) {
+        shown = true;
+    };
+    try testing.expect(shown);
 }
 
 /// The toolbar's node and its children, in order.

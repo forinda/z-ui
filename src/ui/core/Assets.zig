@@ -471,10 +471,66 @@ pub fn readWhole(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize)
 
 /// `readWhole` off Linux, through `io`.
 fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    return readIn(gpa, io, std.Io.Dir.cwd(), path, max);
+}
+
+/// Linux: `path` opened within `dir` without following a link at its
+/// end (review of #1033: a state file swapped for a link out of an
+/// app's no-follow folder isn't read through), nonblocking (a FIFO put
+/// there after any look never waits for a writer), and only when what
+/// was opened is a regular file; null otherwise.
+// ponytail: a link in a folder above the last part is followed, as
+// openat does; RESOLVE_BENEATH (openat2) when callers pass subpaths.
+fn openIn(dir: std.Io.Dir, path: []const u8) error{OutOfMemory}!?std.os.linux.fd_t {
+    const linux = std.os.linux;
+    var z: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len == 0 or path.len >= z.len or std.mem.indexOfScalar(u8, path, 0) != null) return null;
+    @memcpy(z[0..path.len], path);
+    z[path.len] = 0;
+    const rc = linux.openat(dir.handle, &z, .{ .CLOEXEC = true, .NONBLOCK = true, .NOCTTY = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) != .SUCCESS or !linux.S.ISREG(st.mode)) {
+        _ = linux.close(fd);
+        return null;
+    }
+    return fd;
+}
+
+/// `readWhole` of `path` within `dir` (#1033: `Persisted.loadIn`'s):
+/// regular files only, at most `max` bytes (past it, its first `max`:
+/// the caller's size check refuses it); null when it can't be read.
+/// On Linux opened through `dir` itself, never following a link at
+/// the path's end and never waiting on a FIFO (`openIn`); off Linux a
+/// look by name first, links followed.
+pub fn readIn(gpa: std.mem.Allocator, io: Io, dir: std.Io.Dir, path: []const u8, max: usize) error{OutOfMemory}!?[]u8 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const fd = (try openIn(dir, path)) orelse return null;
+        defer _ = linux.close(fd);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var chunk: [16 << 10]u8 = undefined;
+        while (out.items.len < max) {
+            const n = linux.read(fd, &chunk, @min(chunk.len, max - out.items.len));
+            switch (linux.errno(n)) {
+                .SUCCESS => if (n == 0) break else try out.appendSlice(gpa, chunk[0..n]),
+                .INTR => {},
+                else => {
+                    out.deinit(gpa);
+                    return null;
+                },
+            }
+        }
+        return try out.toOwnedSlice(gpa);
+    }
+    // ponytail: off Linux (only `readPortable`'s cwd), a look by name
+    // first and links followed; a no-follow open when a backend needs it.
     // By path first: a FIFO isn't opened (it would wait for a writer).
-    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    const st = dir.statFile(io, path, .{}) catch return null;
     if (st.kind != .file) return null;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    const file = dir.openFile(io, path, .{}) catch return null;
     defer file.close(io);
     // Past `max`, its first `max` bytes: the caller's check refuses it,
     // as files.read's, and can still sniff what it is. To its end, not
@@ -493,6 +549,27 @@ fn readPortable(gpa: std.mem.Allocator, io: Io, path: [:0]const u8, max: usize) 
         if (n < into.len) break; // its end
     }
     return try buf.toOwnedSlice(gpa);
+}
+
+test "review of #1033: readIn refuses a link in the directory, and a FIFO without waiting for a writer" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside", .data = "secret" });
+    try tmp.dir.createDirPath(testing.io, "d");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d/plain", .data = "ok" });
+    try tmp.dir.symLink(testing.io, "../outside", "d/link", .{});
+    var d = try tmp.dir.openDir(testing.io, "d", .{});
+    defer d.close(testing.io);
+    const ok = (try readIn(testing.allocator, testing.io, d, "plain", 64)).?;
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("ok", ok);
+    // A link in it isn't followed out of it.
+    try testing.expect((try readIn(testing.allocator, testing.io, d, "link", 64)) == null);
+    // A FIFO: refused at once (the open never waits for a writer).
+    try testing.expectEqual(@as(usize, 0), std.os.linux.mknodat(d.handle, "fifo", std.os.linux.S.IFIFO | 0o600, 0));
+    try testing.expect((try openIn(d, "fifo")) == null);
+    try testing.expect((try readIn(testing.allocator, testing.io, d, "fifo", 64)) == null);
 }
 
 /// What file calls block on off Linux: the jobs' `io`, else (decoded as

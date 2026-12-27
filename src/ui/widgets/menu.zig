@@ -43,6 +43,11 @@ pub const Item = struct {
     /// label, shortcut text, enabled and checked state stand for this
     /// item's own. Borrowed for the frame.
     action: ?*const Action = null,
+    /// #1037: a line saying more, or why it's disabled: its node's
+    /// description (an action's `tooltip` stands for it).
+    // ponytail: read, not drawn: menu items show no tooltip (GTK's draw
+    // none either); a drawn one beside the highlighted item if asked.
+    tooltip: []const u8 = "",
 };
 
 /// What was chosen in a context menu: the item, and the one in its
@@ -256,7 +261,9 @@ fn menuPopup(f: *Ui.Frame, id: Id, open: *bool, items_in: []const Item, o: Open)
         const i = if (!scrolls) try f.interact(item_id, row, .{ .click = !it.disabled }) else if (bottom > top) try f.interact(item_id, .{ .x = row.x, .y = top, .w = row.w, .h = bottom - top }, .{ .click = !it.disabled }) else @import("../core/input.zig").Interaction{};
         const has_sub = subs and it.items.len > 0;
         const sub_shown = st.sub == k and st.sub_open;
+        const at = f.semantics.nodes.items.len;
         try f.describe(.{ .id = if (it.disabled) .none else item_id, .role = .menuitem, .label = it.label, .bounds = row, .disabled = it.disabled, .checked = it.checked orelse false, .checkable = it.checked != null, .expanded = sub_shown, .expandable = has_sub, .has_popup = has_sub, .shortcut = it.shortcut });
+        if (it.tooltip.len > 0 and f.semantics.nodes.items.len > at) f.semantics.nodes.items[at].description = try f.arena.dupe(u8, it.tooltip);
         if (i.clicked and !it.disabled) {
             if (has_sub) {
                 try openSub(f, id, st, k, null, false);
@@ -405,6 +412,7 @@ fn resolve(arena: std.mem.Allocator, items: []const Item) error{OutOfMemory}![]c
         it.shortcut = if (a.shortcut) |sc| try std.fmt.allocPrint(arena, "{f}", .{sc}) else "";
         it.disabled = !a.enabled;
         it.checked = a.checked;
+        if (a.tooltip.len > 0) it.tooltip = a.tooltip;
     }
     return out;
 }
@@ -2114,6 +2122,26 @@ test "an action's item shows its label, shortcut and state, and tells screen rea
     // Plain items' shortcuts reach screen readers too.
     f = try openContext(&t);
     try testing.expectEqualStrings("Ctrl+X", nodeNamed(&f, "Cut").?.shortcut);
+}
+
+test "#1037: an action's tooltip describes its menu item, a disabled one's too" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const tipped = [_]action.Action{
+        .{ .name = "save", .label = "Save", .tooltip = "Save the design" },
+        .{ .name = "run", .label = "Run", .enabled = false, .tooltip = "No usable Zig" },
+    };
+    const items = [_]Item{ .{ .action = &tipped[0] }, .{ .action = &tipped[1] } };
+    var f: Ui.Frame = undefined;
+    for (0..2) |k| {
+        if (k == 1) rightClick(&t, 50, 40);
+        f = try t.frame(400, 300, 1);
+        _ = try contextMenu(&f, @src(), whole, &items, .{ .label = "Acts" });
+        try f.end();
+    }
+    try testing.expectEqualStrings("Save the design", nodeNamed(&f, "Save").?.description);
+    try testing.expectEqualStrings("No usable Zig", nodeNamed(&f, "Run").?.description);
 }
 
 test "an action's shortcut is drawn at the right of its item" {
