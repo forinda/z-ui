@@ -34,6 +34,9 @@ pub const App = struct {
     /// View › Menu Bar off (#1043): the bar hidden until F10, Alt or
     /// Alt+letter shows it for a moment.
     menu_hidden: bool = false,
+    /// Settings › Count shortcut (#1044): recorded by a shortcut field,
+    /// the Count action's from then on.
+    count_keys: zui.widgets.ShortcutChord = .of(.ctrl(.k)),
     size: Size = .medium,
     /// The segmented control: how the preview's text is aligned.
     text_align: usize = 0,
@@ -203,7 +206,7 @@ pub const App = struct {
         // or Ctrl+,. Every action the toolbar, the menus and the
         // shortcuts fire reaches `update` by name.
         const acts = f.arena.dupe(zui.Action, &.{
-            .{ .name = "count", .label = "Count", .shortcut = .ctrl(.k) },
+            .{ .name = "count", .label = "Count", .shortcut = if (app.count_keys.len == 1) app.count_keys.keys[0] else null },
             .{ .name = "wrap", .label = "Wrap", .checked = app.wrap },
             .{ .name = "light", .label = "Light", .checked = app.light },
             .{ .name = "about", .label = "About…" },
@@ -477,6 +480,16 @@ fn settings(app: *App, f: *zui.Ui.Frame, body: Rect) ![]const u8 {
     const when_src = @src();
     try w.timeLabel(f, when_src, ol.rect(owhen), opened, .{ .focusable = true });
     f.relate(f.id(when_src, 0), .labelled_by, name_id);
+    // A shortcut field (#1044): click it (or Enter) and press keys;
+    // Enter keeps them, Escape puts back the last. Count's from then on.
+    const sy = ol.rect(oname).y + ol.rect(oname).h + gap;
+    const kc = try w.fieldContent(f, "Count shortcut", try w.fixedContent(f, 220 * f.scale, w.controlHeight(f)), .{});
+    var kl: L.Layout = .init(f.arena);
+    const krow = try kl.node(.none, .{ .content = kc });
+    kl.solve(.{ .x = body.x, .y = sy, .w = body.w, .h = @max(0, body.y + body.h - sy) });
+    var kf = try w.beginField(f, @src(), kl.rect(krow), "Count shortcut", .{});
+    _ = try w.shortcutField(f, @src(), kf.control, &app.count_keys, .{ .label = "Count shortcut" });
+    try kf.end();
     return if (app.prefs_open) "Preferences open" else "Settings";
 }
 
@@ -1160,6 +1173,35 @@ test "widgets: Working shows a spinner and an indeterminate bar, the panel busy;
         try testing.expectEqual(k == 0, find(&ui, .progressbar, "Working") != null);
         try testing.expectEqual(k == 0, find(&ui, .tab_panel, "").?.state.busy);
     }
+}
+
+test "widgets: Settings › Count shortcut records Ctrl+J; Ctrl+J counts from then on, Ctrl+K doesn't (#1044)" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var app: App = .{ .tab = 5 };
+    var w: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w.close();
+    try ui.run(testing.io, &w, &app, App.build);
+    const at = find(&ui, .text_input, "Count shortcut").?;
+    try testing.expectEqualStrings("Control+K", at.value);
+    var w2: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w2.close();
+    click(&w2, at.bounds);
+    try ui.run(testing.io, &w2, &app, App.build);
+    var w3: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w3.close();
+    w3.inject(.{ .key = .{ .sym = .j, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    w3.inject(.{ .key = .{ .sym = .enter, .code = 0, .pressed = true } });
+    try ui.run(testing.io, &w3, &app, App.build);
+    try testing.expectEqual(0, app.clicks); // recorded, not fired
+    try testing.expectEqualStrings("Control+J", find(&ui, .text_input, "Count shortcut").?.value);
+    var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w4.close();
+    w4.inject(.{ .key = .{ .sym = .j, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    w4.inject(.{ .key = .{ .sym = .k, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(1, app.clicks);
 }
 
 test "widgets: View › Menu Bar hides the bar; F10 shows it with the keyboard on File, Escape hides it (#1043)" {

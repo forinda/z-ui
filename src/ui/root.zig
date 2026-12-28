@@ -769,6 +769,7 @@ test {
     _ = @import("widgets/menu_button.zig");
     _ = @import("widgets/search_field.zig");
     _ = @import("widgets/shortcut_label.zig");
+    _ = @import("widgets/shortcut_field.zig");
     _ = @import("widgets/shortcuts_dialog.zig");
     _ = @import("core/finder.zig");
     _ = @import("core/audit.zig");

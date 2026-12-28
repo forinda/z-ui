@@ -3079,6 +3079,21 @@ pub const Frame = struct {
     /// What `beginInert` saved.
     pub const Inert = struct { targets: []const Id, inert: bool };
 
+    /// #1044: every key going to `widget` is its own this frame and the
+    /// next (a shortcut field recording): `action.dispatch` and the
+    /// menu bar pass them by. Asked again each frame it holds.
+    pub fn keepKeys(f: *Frame, widget: Id) void {
+        if (f.input) |in| in.keeps_keys_next = widget;
+    }
+
+    /// Whether key event `n` went to the widget keeping its keys
+    /// (`keepKeys`), last frame's or this one's.
+    pub fn keysKept(f: *const Frame, n: usize) bool {
+        const in = f.input orelse return false;
+        const to = if (f.targets.len == f.events.len) f.targets[n] else in.focused;
+        return to != .none and (to == in.keeps_keys or to == in.keeps_keys_next);
+    }
+
     /// Moves keyboard focus to `widget` (a find bar's field opened by a
     /// shortcut). Events already routed this frame keep their target;
     /// the next ones go to `widget`, while a frame registers it.
