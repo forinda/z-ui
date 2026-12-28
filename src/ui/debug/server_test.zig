@@ -2320,3 +2320,48 @@ test "#1027 review: a method removing itself as it runs; a result on several lin
     try testing.expect((try s.reply(arena)).object.get("result").?.object.get("gone").?.bool);
     try testing.expectEqualStrings("method not found", errorOf(try s.reply(arena)));
 }
+
+test "#1029: clients listed with their pid and hello's name; read-only refuses every write, reads answered, writes timed" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try app.console.register(&s.ui);
+    try runConsole(&s, &app.console);
+    var buf: [Server.max_clients]Server.ClientInfo = undefined;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"name\":\"studio-agent\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hello\",\"params\":{\"name\":\"bad\\nname\"}}");
+    try runConsole(&s, &app.console);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("read_only").?.bool);
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    const list = s.ui.debug.?.clientList(&buf);
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqualStrings("studio-agent", list[0].name);
+    try testing.expectEqual(@as(i32, @intCast(linux.getpid())), list[0].pid); // the test is its own client
+    try testing.expectEqual(0, list[0].last_write_ms);
+
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":4}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fire\",\"params\":{\"name\":\"save\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":5}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"app.state\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"get\",\"params\":{\"name\":\"zoom\"}}");
+    try runConsole(&s, &app.console);
+    for (0..4) |_| try testing.expectEqualStrings(Server.read_only_message, errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.object.get("zoom").?.integer);
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.object.get("value").?.integer);
+    try testing.expectEqual(1, app.console.zoom);
+    try testing.expectEqual(0, s.ui.debug.?.clientList(&buf)[0].last_write_ms); // refused: no write
+
+    s.ui.debug_read_only = false;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":3}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expectEqual(3, app.console.zoom);
+    try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
+}

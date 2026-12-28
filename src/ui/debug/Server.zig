@@ -143,6 +143,11 @@ path: [:0]u8,
 /// watch it (`Window.watch_fds`), so a request wakes the frame loop.
 epoll: linux.fd_t,
 clients: [max_clients]?Client = @splat(null),
+/// Refuses every request that changes the app (#1029): `click`, `type`,
+/// `key`, `scroll`, `fire`, `set` and app methods that write, each
+/// answered `read_only_message`; reads still answered. The app's to
+/// set (`Ui.debug_read_only`, copied before each poll).
+read_only: bool = false,
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
 /// Most reply bytes a client may leave unread: past it, it is dropped.
@@ -242,7 +247,7 @@ const Acts = struct {
 
 /// A fired action waiting for its window's frame.
 const Fired = struct { window: u32, name: []u8 };
-const max_clients = 4;
+pub const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
 /// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
 /// a few more. A request runs only when the queue has this much room.
@@ -260,6 +265,13 @@ const Client = struct {
     sent: usize = 0,
     /// Its `logs` and `events` subscriptions, while it follows.
     follows: [2]?Follow = .{ null, null },
+    /// Its process, as the socket says (SO_PEERCRED; 0 unknown) (#1029).
+    pid: i32 = 0,
+    /// What it called itself (`hello {name}`), `name_len` bytes.
+    name: [max_client_name]u8 = undefined,
+    name_len: u8 = 0,
+    /// When it last asked for a change (ms since 1970; 0 never).
+    last_write_ms: i64 = 0,
 
     fn unsent(c: *const Client) usize {
         return c.out.items.len - c.sent;
@@ -1194,6 +1206,59 @@ fn take(s: *Server, what: @FieldType(Waiting, "what"), window: ?u32) error{OutOf
     return out;
 }
 
+/// Longest name a client gives itself (`hello`).
+pub const max_client_name = 64;
+/// What a write is answered while `read_only`.
+pub const read_only_message = "the app is read-only to debug clients";
+
+/// A client, as `clientList` lists it (#1029).
+pub const ClientInfo = struct {
+    /// Its process (0 unknown).
+    pid: i32,
+    /// What it called itself; empty until its `hello`.
+    name: []const u8,
+    /// When it last asked for a change, ms since 1970; 0 never.
+    last_write_ms: i64,
+};
+
+/// The clients connected now, into `out` (borrowed until the next
+/// poll): for an indicator that an agent is there, and acting.
+pub fn clientList(s: *const Server, out: *[max_clients]ClientInfo) []ClientInfo {
+    var n: usize = 0;
+    for (&s.clients) |*slot| if (slot.*) |*c| {
+        out[n] = .{ .pid = c.pid, .name = c.name[0..c.name_len], .last_write_ms = c.last_write_ms };
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// SO_PEERCRED's answer (`struct ucred`).
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+fn peerPid(fd: linux.fd_t) i32 {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS or len != @sizeOf(Ucred)) return 0;
+    return @max(cred.pid, 0);
+}
+
+/// Whether request `m` changes the app; an app method's own `writes`
+/// are its (`appMethod`).
+fn writes(m: []const u8) bool {
+    inline for (.{ "click", "type", "key", "scroll", "fire", "set" }) |w| if (std.mem.eql(u8, m, w)) return true;
+    return false;
+}
+
+/// A write let through (false: refused, answered); its time noted.
+fn mayWrite(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
+    if (s.read_only) {
+        try s.replyError(client, id, -32000, read_only_message);
+        return false;
+    }
+    if (s.clients[client]) |*c| c.last_write_ms = Log.nowMs();
+    return true;
+}
+
 fn accept(s: *Server) void {
     while (true) {
         const rc = linux.accept4(s.listener, null, null, linux.SOCK.CLOEXEC);
@@ -1222,7 +1287,7 @@ fn accept(s: *Server) void {
             _ = linux.close(fd);
             continue;
         };
-        slot.* = .{ .fd = fd };
+        slot.* = .{ .fd = fd, .pid = peerPid(fd) };
     }
 }
 
@@ -1315,6 +1380,17 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     const params: ?std.json.ObjectMap = if (req.object.get("params")) |p| (if (p == .object) p.object else null) else null;
     const m = method.string;
 
+    if (writes(m) and !try s.mayWrite(client, id)) return false;
+    if (std.mem.eql(u8, m, "hello")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        if (name.len == 0 or name.len > max_client_name) return s.invalid(client, id);
+        for (name) |ch| if (ch < 0x20 or ch > 0x7e) return s.invalid(client, id);
+        const c = &s.clients[client].?;
+        @memcpy(c.name[0..name.len], name);
+        c.name_len = @intCast(name.len);
+        try s.replyResult(client, id, .{ .read_only = s.read_only });
+        return false;
+    }
     if (std.mem.eql(u8, m, "stats")) {
         try s.replyResult(client, id, stats);
         return false;
@@ -1447,6 +1523,7 @@ fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocato
     const ms = s.methods orelse return s.fail(client, id, -32601, "method not found");
     // A copy: the handler may remove or add methods (its own too).
     const e = (ms.find(name) orelse return s.fail(client, id, -32601, "method not found")).*;
+    if (e.writes and !try s.mayWrite(client, id)) return false;
     switch (try Methods.run(e, arena, params)) {
         .ok => |json| try s.replyRaw(client, id, json),
         .invalid_params => return s.invalid(client, id),

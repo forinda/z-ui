@@ -335,6 +335,9 @@ values: Values,
 /// The app's own debug-server methods (#1027, `zui.debug.Methods`):
 /// `run` hands them to the debug server; zui-mcp lists them as tools.
 methods: Methods,
+/// Debug clients may look but not change the app (#1029,
+/// `DebugServer.read_only`): `run` hands it to the debug server.
+debug_read_only: bool = false,
 /// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
 /// what the debug socket is named by (#944; empty, the program's name).
 /// `singleInstance` sets it to a copy of its own when empty.
@@ -4523,6 +4526,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
             d.methods = &ui.methods;
+            d.read_only = ui.debug_read_only;
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);

@@ -270,7 +270,7 @@ pub fn sanitize(out: []u8, text: []const u8) []const u8 {
     return out[0..n];
 }
 
-fn nowMs() i64 {
+pub fn nowMs() i64 {
     if (builtin.os.tag != .linux) return 0;
     var ts: linux.timespec = undefined;
     if (linux.errno(linux.clock_gettime(.REALTIME, &ts)) != .SUCCESS) return 0;
