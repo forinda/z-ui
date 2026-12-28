@@ -641,7 +641,15 @@ test "#469: an AppDir: AppRun and .DirIcon links, the desktop file and icon at t
 }
 
 test "#469: out of memory writing an image leaks nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
+    // A bump allocator under the failing one: the arena's in-place
+    // growth then succeeds or fails the same way on every run, as
+    // testing.allocator's doesn't (its blocks' places differ, so the
+    // count of allocations did, in ReleaseSafe). Leaks are still counted
+    // by the failing allocator.
+    const buf = try testing.allocator.alloc(u8, 8 << 20);
+    defer testing.allocator.free(buf);
+    var fba: std.heap.FixedBufferAllocator = .init(buf);
+    try testing.checkAllAllocationFailures(fba.allocator(), struct {
         fn run(gpa: std.mem.Allocator) !void {
             var img: std.ArrayList(u8) = .empty;
             defer img.deinit(gpa);
