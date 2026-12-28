@@ -10,6 +10,13 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-28
+
+### Fixed
+
+- review: pending must be its own chord, not the value's (asserted); dropFont's documentation says fonts are matched by where their bytes start
+- **widgets:** the shortcut field starts recording from code and gives the strokes so far ([#1049](https://github.com/forinda/z-ui/pull/1049))
+
 ## [0.17.0] - 2026-12-28
 
 ### Added
@@ -816,7 +823,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/forinda/z-ui/releases/tag/v0.17.1
 [0.17.0]: https://github.com/forinda/z-ui/releases/tag/v0.17.0
 [0.16.0]: https://github.com/forinda/z-ui/releases/tag/v0.16.0
 [0.15.0]: https://github.com/forinda/z-ui/releases/tag/v0.15.0
