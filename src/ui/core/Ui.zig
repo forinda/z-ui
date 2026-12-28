@@ -126,6 +126,9 @@ const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Deskto
 };
 /// Secrets in the desktop's keyring (`Frame.storeSecret`, `Frame.secrets`).
 const secrets = @import("../platform/portal/secrets.zig");
+const launch = @import("../platform/launch.zig");
+/// A launch token for another process (`Frame.launchToken`, #1040).
+pub const LaunchToken = launch.Answer;
 /// What the desktop says about how apps should look and behave
 /// (`Ui.system`, `Frame.system`).
 pub const System = @import("../platform/portal/settings.zig").System;
@@ -717,6 +720,12 @@ pub const Windows = struct {
     main_gone: bool = false,
     /// `Frame.raiseWindow(.main)` asked: raised after this turn's frames.
     raise_main: bool = false,
+    /// #1040: launch tokens frames asked for (`Frame.launchToken`), sent
+    /// after this turn's frames, and the answers waiting for a frame.
+    launch_next: u32 = 1,
+    launch_asked: [launch.max_pending]u32 = undefined,
+    launch_asked_n: usize = 0,
+    launch_answers: launch.Answers = .{},
     /// A frame asked to lock the session (true) or end the lock (false),
     /// done on `run`'s next turn; where the lock is as of that turn.
     lock_ask: ?bool = null,
@@ -1206,6 +1215,10 @@ pub const Frame = struct {
     /// Colors picked from the screen (`pickColor`) answered since the
     /// last frame, oldest first.
     picked_colors: []const PickedColor = &.{},
+    /// #1040: launch tokens answered since the last frame
+    /// (`launchToken`), by request id; `token` null when none could be
+    /// made. Each once, to the frames that hear what no window owns.
+    launch_tokens: []const LaunchToken = &.{},
     /// Print dialogs (`print`) answered since the last frame, oldest
     /// first: what the user chose, to draw the pages by
     /// (`PrintSetup.page_setup`) and print (`printPages`); in the
@@ -1504,6 +1517,24 @@ pub const Frame = struct {
         const window = f.outputs_window orelse return null;
         if (f.outputs_list == null) f.outputs_list = f.outputs_read(window, f.arena) catch &.{};
         return f.outputs_list;
+    }
+
+    /// #1040: asks a launch token for another process the app is about to
+    /// start, so the window it opens comes to the front: answered in a
+    /// later frame's `launch_tokens` by the id returned (null: more than
+    /// `launch.max_pending` waiting). Put `token.text()` in the child's
+    /// environment as `token.kind.env()` names (`XDG_ACTIVATION_TOKEN`
+    /// on Wayland, `DESKTOP_STARTUP_ID` on X11; `Sources.SpawnOptions`
+    /// passes an environment). A platform without them answers none.
+    pub fn launchToken(f: *Frame) ?u32 {
+        const ws = f.windows orelse return null;
+        if (ws.launch_asked_n == launch.max_pending) return null;
+        const req = ws.launch_next;
+        ws.launch_next +%= 1;
+        if (ws.launch_next == 0) ws.launch_next = 1;
+        ws.launch_asked[ws.launch_asked_n] = req;
+        ws.launch_asked_n += 1;
+        return req;
     }
 
     /// Asks the system to bring window `which` to the front and focus it
@@ -3862,7 +3893,7 @@ fn releases(e: Event, outside: bool) ?Event.Point {
 /// Whether frame `f` took input or an answer that can change the app's
 /// state mid-build: `run` builds it again without them before showing it.
 fn tookInput(f: *const Frame) bool {
-    return actsOn(f.events) or f.debug_fired or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or
+    return actsOn(f.events) or f.debug_fired or f.value_request != null or f.opened.len > 0 or f.chosen.len > 0 or f.picked_colors.len > 0 or f.print_setups.len > 0 or f.printed.len > 0 or f.notification_actions.len > 0 or f.activations.len > 0 or f.tray_events.len > 0 or f.global_shortcuts.len > 0 or f.secrets.len > 0 or f.launch_tokens.len > 0 or
         f.fetched.len > 0 or f.chunks.len > 0 or f.server_events.len > 0 or f.socket_events.len > 0 or f.downloaded.len > 0 or f.signed_in.len > 0 or f.timers.len > 0 or f.fds.len > 0 or f.posts.len > 0 or f.exits.len > 0;
 }
 
@@ -4508,6 +4539,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             }
             if (d.opened.items.len > 0 or d.chosen.items.len > 0 or d.picked.items.len > 0 or d.prepared.items.len > 0 or d.printed.items.len > 0 or d.actions.items.len > 0 or d.activations.items.len > 0 or d.tray.events.items.len > 0 or d.shortcuts.activated.items.len > 0 or d.keyring.answers.items.len > 0) ui.hearLoop(&main).touch();
         };
+        // #1040: launch tokens frames asked for, and those answered.
+        try launchTokens(ui, window);
+        if (ui.windows.launch_answers.len > 0) ui.hearLoop(&main).touch();
         // The zone changed (the system's followed, or the app read it
         // again): every window is built in it, and hears so.
         _ = try ui.followZone();
@@ -4591,6 +4625,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             i += 1;
         }
         try ui.raiseAsked(window);
+        // Launch tokens this turn's frames asked for (#1040); one answered
+        // at once (X11, headless) builds the frame that hears it.
+        try launchTokens(ui, window);
+        if (ui.windows.launch_answers.len > 0) ui.hearLoop(&main).touch();
         // What no window's last frame read goes (#835).
         ui.sweepPollers();
         // The main window closed (or never was, #925), then the last
@@ -5065,6 +5103,22 @@ fn activationTarget(ui: *Ui, window: anytype) @TypeOf(window) {
 fn activateLaunch(to: anytype, a: Activation) !void {
     if (@hasDecl(@TypeOf(to.*), "activateLaunch")) return to.activateLaunch(a.token, a.startup_id);
     if (a.token.len > 0) try to.activate(a.token);
+}
+
+/// #1040: sends the launch tokens frames asked for to the platform
+/// window (none it can't make: answered none), then takes its answers.
+fn launchTokens(ui: *Ui, window: anytype) !void {
+    const W = @TypeOf(window.*);
+    const ws = &ui.windows;
+    for (ws.launch_asked[0..ws.launch_asked_n]) |id| {
+        const sent = if (@hasDecl(W, "launchToken")) try window.launchToken(id) else false;
+        if (!sent) _ = ws.launch_answers.push(.{ .request = id, .token = null });
+    }
+    ws.launch_asked_n = 0;
+    if (@hasDecl(W, "takeLaunchToken")) while (ws.launch_answers.len < launch.max_pending) {
+        const a = window.takeLaunchToken() orelse break;
+        _ = ws.launch_answers.push(a);
+    };
 }
 
 /// Raises the windows frames asked to (`Frame.raiseWindow`), each once.
@@ -5777,6 +5831,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     var tray_events: []const TrayEvent = &.{};
     var global_shortcuts: []const []const u8 = &.{};
     var secret_answers: []const secrets.Answer = &.{};
+    var launch_tokens: []const LaunchToken = &.{};
     // They go to the main window's frames (`run` builds it first), or
     // once it closed to the first window still open (#563).
     const is_main = ui.building == ui.windows.hearer();
@@ -5826,6 +5881,11 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         // The secrets the last frame heard are zeroed here.
         secret_answers = try d.keyring.takeAnswers(arena);
     };
+    if (!ui.hold_events and is_main and ui.windows.launch_answers.len > 0) {
+        const lt = try arena.alloc(LaunchToken, ui.windows.launch_answers.len);
+        for (lt) |*t| t.* = ui.windows.launch_answers.pop().?;
+        launch_tokens = lt;
+    }
     // And by a held rebuild of the frame that heard them, which hears
     // nothing: they live one frame, not until the next input.
     if (ui.desktop) |*d| if (ui.hold_events and is_main) d.keyring.wipeHanded();
@@ -5952,6 +6012,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
         .opened = opened,
         .chosen = chosen,
         .picked_colors = picked_colors,
+        .launch_tokens = launch_tokens,
         .print_setups = print_setups,
         .printed = printed,
         .glyphs = &ui.glyphs,
@@ -12205,6 +12266,47 @@ test "#564: Frame.raiseWindow raises the window named, the main one or another" 
     try testing.expect(app.frames >= 2);
     try testing.expectEqual(1, ui.platformWindow(Headless, other).?.raises);
     try testing.expectEqual(1, w.raises);
+}
+
+test "#1040: a launch token asked in a frame is heard in a later one, by its id; none where the platform makes none" {
+    const Headless = @import("../platform/headless/Window.zig");
+    inline for (.{ false, true }) |refuse| {
+        var w: Headless = try .open(testing.allocator, 8, 4, 1);
+        defer w.close();
+        w.launch_refuse = refuse;
+        var ui = Ui.init(testing.allocator);
+        defer ui.deinit();
+        const App = struct {
+            asked: ?u32 = null,
+            heard: u32 = 0,
+            token: [64]u8 = undefined,
+            token_len: usize = 0,
+            none: bool = false,
+            env: []const u8 = "",
+            fn build(app: *@This(), f: *Frame) !void {
+                if (app.asked == null) app.asked = f.launchToken();
+                for (f.launch_tokens) |t| {
+                    try testing.expectEqual(app.asked.?, t.request);
+                    app.heard += 1;
+                    if (t.token) |tok| {
+                        @memcpy(app.token[0..tok.len], tok.text());
+                        app.token_len = tok.len;
+                        app.env = tok.kind.env();
+                    } else app.none = true;
+                }
+            }
+        };
+        var app: App = .{};
+        w.advance(1000);
+        try ui.run(std.testing.io, &w, &app, App.build);
+        try testing.expectEqual(1, app.heard);
+        if (refuse) {
+            try testing.expect(app.none);
+        } else {
+            try testing.expectEqualStrings("headless-token-1", app.token[0..app.token_len]);
+            try testing.expectEqualStrings("XDG_ACTIVATION_TOKEN", app.env);
+        }
+    }
 }
 
 test "review of #719: a window raised in the frame that opens it is raised once it opens" {

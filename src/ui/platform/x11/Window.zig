@@ -188,6 +188,7 @@ const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
+const launch = @import("../launch.zig");
 const wall_timer = @import("../wall_timer.zig");
 const xkb = @import("xkb.zig");
 const xinput = @import("xinput.zig");
@@ -375,6 +376,10 @@ activate_at: ?u32 = null,
 startup_id: [ewmh.max_startup_id]u8 = undefined,
 startup_len: usize = 0,
 startup_owed: bool = false,
+/// #1040: launch tokens made for other processes (`launchToken`), for
+/// `takeLaunchToken`; the first window's. How many made, for their ids.
+launch_answers: launch.Answers = .{},
+launch_seq: u32 = 0,
 remove_id: [ewmh.max_startup_id]u8 = undefined,
 remove_len: usize = 0,
 /// A key or button pressed on the window since its _NET_WM_USER_TIME
@@ -3477,6 +3482,39 @@ fn sendUserTime(w: *Window) Error!void {
     }
     try w.changeProperty(w.atoms.net_wm_user_time, p.cardinal, 32, std.mem.asBytes(&w.user_time));
     w.user_time_owed = false;
+}
+
+/// #1040: a startup id for another process the app starts, its window
+/// then let to the front: `<app>-<pid>-<n>_TIME<latest input's time>`
+/// (the time is what window managers read), announced to launchers with
+/// `_NET_STARTUP_INFO`'s `new:` (when the out buffer has room: the id
+/// works without it), answered at once for `takeLaunchToken` by `req`.
+pub fn launchToken(w: *Window, req: u32) Error!bool {
+    const top = w.firstWindow();
+    const name: []const u8 = if (top.class_len > 0) std.mem.sliceTo(top.class[0..top.class_len], 0) else "zui";
+    top.launch_seq +%= 1;
+    var idb: [ewmh.max_startup_id]u8 = undefined;
+    const pid = linux.getpid();
+    const id = std.fmt.bufPrint(&idb, "{s}-{d}-{d}_TIME{d}", .{ name, pid, top.launch_seq, top.input_time }) catch return top.launch_answers.push(.{ .request = req, .token = null });
+    if (!top.gone and !top.orphaned) {
+        var buf: [ewmh.max_startup_new_bytes]u8 = undefined;
+        if (ewmh.startupNewChunks(&buf, id, name, top.conn.setup.screen_number)) |chunks| {
+            const n = chunks.len * 44;
+            if (top.conn.fits(n)) {
+                try top.conn.reserve(n);
+                for (chunks, 0..) |*c, i| {
+                    var piece: [44]u8 = undefined;
+                    _ = try top.conn.send(ewmh.startupEvent(&piece, top.root, top.window, if (i == 0) top.atoms.net_startup_info_begin else top.atoms.net_startup_info, c), &.{});
+                }
+            }
+        }
+    }
+    return top.launch_answers.push(.{ .request = req, .token = launch.Token.of(req, .startup_id, id) });
+}
+
+/// The oldest launch token made (`launchToken`), null for none.
+pub fn takeLaunchToken(w: *Window) ?launch.Answer {
+    return w.firstWindow().launch_answers.pop();
 }
 
 /// `activate` at the latest input's time (#564: another window of the
@@ -11195,6 +11233,29 @@ test "x11: startup notification: no id, an empty or hostile one: no property, no
         try testing.expect(propertyOn(f, w.window, f.atom("_NET_STARTUP_ID")) != null);
         try testing.expectEqual(null, propertyOn(f, w.window, f.atom("_NET_WM_USER_TIME")));
     }
+}
+
+test "#1040: x11: a launch token is a startup id at the latest input's time, announced with new:" {
+    var buf: [1024]u8 = undefined;
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    try w.setAppId("org.zui.Test");
+    w.input_time = 1234;
+    try testing.expect(try w.launchToken(9));
+    const a = w.takeLaunchToken().?;
+    try testing.expectEqual(9, a.request);
+    try testing.expectEqual(.startup_id, a.token.?.kind);
+    var want: [128]u8 = undefined;
+    const id = try std.fmt.bufPrint(&want, "org.zui.Test-{d}-1_TIME1234", .{linux.getpid()});
+    try testing.expectEqualStrings(id, a.token.?.text());
+    try testing.expectEqual(null, w.takeLaunchToken());
+    try f.waitSeq(w.conn.sent);
+    var msg: [256]u8 = undefined;
+    const sent = try std.fmt.bufPrint(&msg, "new: ID=\"{s}\" NAME=\"org.zui.Test\" SCREEN=0", .{id});
+    try testing.expectEqualStrings(sent, try startupSent(f, w.window, w.root, &buf));
 }
 
 test "x11: activate with another launch's startup id: _NET_ACTIVE_WINDOW at its time and its remove; before mapping the remove at once; without a window manager the remove alone; an empty token neither" {

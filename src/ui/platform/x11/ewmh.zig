@@ -209,6 +209,39 @@ pub fn startupChunks(buf: *[max_startup_bytes]u8, id: []const u8) ?[]const [20]u
     return @ptrCast(buf[0..end]);
 }
 
+/// #1040: room for a "new:" message (`startupNewChunks`).
+pub const max_startup_new_bytes = 1024;
+
+/// The "new:" message announcing a launch the app starts (spec §
+/// "Messages": `new: ID=<id> NAME=<name> SCREEN=<n>`, values quoted,
+/// '"' and '\\' after a backslash), NUL-ended, in zero-padded 20-byte
+/// pieces; null for an id `validStartupId` refuses or one that doesn't
+/// fit. `name` is what launchers show while it starts.
+pub fn startupNewChunks(buf: *[max_startup_new_bytes]u8, id: []const u8, name: []const u8, screen: u32) ?[]const [20]u8 {
+    if (!validStartupId(id)) return null;
+    var w: std.Io.Writer = .fixed(buf[0 .. buf.len - 21]);
+    w.writeAll("new: ID=") catch return null;
+    quoted(&w, id) catch return null;
+    w.writeAll(" NAME=") catch return null;
+    quoted(&w, name) catch return null;
+    w.print(" SCREEN={d}", .{screen}) catch return null;
+    const n = w.end;
+    const end = (n + 1 + 19) / 20 * 20;
+    @memset(buf[n..end], 0);
+    return @ptrCast(buf[0..end]);
+}
+
+/// `value` in double quotes, '"' and '\\' escaped, control bytes left out.
+fn quoted(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (value) |c| {
+        if (c < 0x20 or c == 0x7f) continue;
+        if (c == '"' or c == '\\') try w.writeByte('\\');
+        try w.writeByte(c);
+    }
+    try w.writeByte('"');
+}
+
 /// SendEvent of one piece (`type`: _NET_STARTUP_INFO_BEGIN for the
 /// first, _NET_STARTUP_INFO after) about `window` to `root`, format 8,
 /// PropertyChangeMask.

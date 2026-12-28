@@ -30,6 +30,7 @@
 //! all of them (each window's frame callbacks), and its time running out
 //! closes only it.
 
+const launch = @import("../launch.zig");
 const std = @import("std");
 const event = @import("../event.zig");
 const Event = event.Event;
@@ -145,6 +146,11 @@ retired: bool = false,
 /// Times `raise` was called (#564): what a Wayland window would ask of
 /// the compositor.
 raises: u32 = 0,
+/// #1040: launch tokens made (`launchToken`), waiting to be taken; set
+/// `launch_refuse` to have none made.
+launch_answers: launch.Answers = .{},
+launch_made: u32 = 0,
+launch_refuse: bool = false,
 /// Other clients' windows as a compositor would list them (#810): null
 /// when it lists none (GNOME); set by `setForeign`. The first window's.
 foreign: ?[]const WindowFrame.ForeignWindow = null,
@@ -711,6 +717,21 @@ pub fn activateForeign(w: *Window, id: WindowFrame.ForeignWindow.Id) Error!bool 
 /// compositor to bring it to the front.
 pub fn raise(w: *Window) Error!void {
     w.raises += 1;
+}
+
+/// #1040: a launch token for another process, answered at once as
+/// "headless-token-<n>" (or none with `launch_refuse`).
+pub fn launchToken(w: *Window, req: u32) Error!bool {
+    if (w.launch_refuse) return false;
+    w.launch_made += 1;
+    var buf: [32]u8 = undefined;
+    const t = std.fmt.bufPrint(&buf, "headless-token-{d}", .{w.launch_made}) catch unreachable;
+    return w.launch_answers.push(.{ .request = req, .token = launch.Token.of(req, .xdg_activation, t) });
+}
+
+/// The oldest launch token made, null for none.
+pub fn takeLaunchToken(w: *Window) ?launch.Answer {
+    return w.launch_answers.pop();
 }
 
 /// #931: the startup id last given to `activateLaunch`, if any.
