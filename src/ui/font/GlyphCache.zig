@@ -130,6 +130,12 @@ pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
 /// list still naming one never reads freed memory. Ids aren't reused.
 /// `error.LastFont` when no font on other bytes is registered.
 ///
+/// Fonts are matched by where their bytes start (`Font.data.ptr`), not
+/// by the allocation holding them: before freeing, the caller makes sure
+/// no other font registered starts elsewhere in that allocation (one
+/// from a subslice of it is neither moved nor kept from being the
+/// replacement). One allocation per font, as `zui.fonts` makes, holds.
+///
 /// Only for bytes about to be freed: every font registered on them is
 /// moved, so a font on bytes something else still reads (the bundled
 /// fonts, embedded and shared by every face set; another live font's)

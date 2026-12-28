@@ -87,7 +87,7 @@ pub const Options = struct {
     start: bool = false,
     /// #1049: filled each frame with the strokes so far while it records
     /// (empty when it doesn't), for an app warning as they come ("Ctrl+K
-    /// is already Quick Open's").
+    /// is already Quick Open's"). Its own `Chord`, never `value`'s.
     pending: ?*Chord = null,
 };
 
@@ -125,6 +125,8 @@ fn strokeMods(m: Mods) Mods {
 /// Draws the field in `rect` and records into `value` (see the file's
 /// header). Returns what happened.
 pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Chord, opts: Options) !Result {
+    // `pending` emptied as Enter keeps into `value` would empty it too.
+    if (opts.pending) |p| std.debug.assert(p != value);
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const cap = @max(1, @min(opts.max_strokes, max_strokes));
