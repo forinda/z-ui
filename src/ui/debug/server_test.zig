@@ -2255,7 +2255,7 @@ const EventApp = struct {
         for (f.events) |e| if (e == .key and e.key.pressed) {
             app.saves += 1;
             var buf: [64]u8 = undefined;
-            try f.debugEvent("file.saved", try std.fmt.bufPrint(&buf, "{{\"count\":{d}}}", .{app.saves}));
+            try f.debugEvent("file.saved", try std.fmt.bufPrint(&buf, "{{\n  \"count\": {d}\n}}", .{app.saves}));
             f.debugEvent("bad name", "1") catch |err| {
                 app.bad = err;
             };

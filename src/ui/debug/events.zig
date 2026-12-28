@@ -138,7 +138,9 @@ pub fn write(w: *std.Io.Writer, n: Note) std.Io.Writer.Error!void {
         .app => |a| {
             try field(w, "name", a.name);
             try w.writeAll(",\"data\":");
-            try w.writeAll(a.data);
+            // Line breaks only stand between tokens in valid JSON: as
+            // spaces, so the stream's lines hold (a pretty-printed value).
+            for (a.data) |c| try w.writeByte(if (c == '\n' or c == '\r') ' ' else c);
         },
     }
 }
@@ -289,6 +291,9 @@ test "#1028: an app's event: its name and JSON as members; names and data checke
     try testing.expectEqual(2, o.get("window").?.integer);
     try testing.expectEqualStrings("node.changed", o.get("name").?.string);
     try testing.expectEqual(7, o.get("data").?.object.get("id").?.integer);
+    var lines: [Log.max_text]u8 = undefined;
+    const pretty = text(&lines, .{ .app = .{ .window = 0, .name = "x", .data = "{\n  \"a\": 1\r\n}" } });
+    try testing.expect(std.mem.indexOfAny(u8, pretty, "\r\n") == null);
     try testing.expectEqual(Kind.app, (Note{ .app = .{ .window = 0, .name = "x", .data = "1" } }).kind());
     try testing.expect(appEvent("saved", "null"));
     try testing.expect(appEvent("a", "[1,2,{\"b\":true}]"));
