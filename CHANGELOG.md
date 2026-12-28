@@ -10,6 +10,21 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-28
+
+### Added
+
+- **platform:** launch tokens for processes the app starts, so their windows come to the front ([#1040](https://github.com/forinda/z-ui/pull/1040))
+- **font:** fonts loaded at run time from bytes or a file, drawn as faces with the app's fallbacks ([#1026](https://github.com/forinda/z-ui/pull/1026))
+- **widgets:** a shortcut field that records a key or chord as it's pressed ([#1044](https://github.com/forinda/z-ui/pull/1044))
+- **a11y:** a heading role with a level; titles and headings are headings to screen readers ([#1046](https://github.com/forinda/z-ui/pull/1046))
+
+### Fixed
+
+- review: a held frame moves the key claim on; a font another loaded font falls back on can't be unloaded; launch tokens tested through Ui.run
+- review of the v0.20.0 batch: launch tokens never lost or misaddressed, the shortcut field in event order, headings audited as 2.4.6
+- **font:** unloading fonts in turn leaves no glyph cache slot on freed memory ([#1026](https://github.com/forinda/z-ui/pull/1026))
+
 ## [0.16.0] - 2026-12-27
 
 ### Added
@@ -801,7 +816,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/forinda/z-ui/releases/tag/v0.17.0
 [0.16.0]: https://github.com/forinda/z-ui/releases/tag/v0.16.0
 [0.15.0]: https://github.com/forinda/z-ui/releases/tag/v0.15.0
 [0.14.0]: https://github.com/forinda/z-ui/releases/tag/v0.14.0
