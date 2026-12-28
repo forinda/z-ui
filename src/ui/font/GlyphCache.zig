@@ -119,19 +119,24 @@ pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
     return @intCast(c.fonts.items.len - 1);
 }
 
-/// #1026: takes font `id` out (a font loaded at run time, unloaded):
-/// every mask goes (they're made again as drawn) and its slot holds
-/// another registered font, so a draw list still naming it reads only
-/// memory the cache owns. Ids aren't reused. `error.LastFont` when no
-/// other font is registered.
+/// #1026: takes font `id` out (a font loaded at run time, about to be
+/// freed): every mask goes (they're made again as drawn), and every slot
+/// reading its bytes (it, slots a font dropped earlier pointed at it,
+/// its variable instances) now holds a font on other bytes, so a draw
+/// list still naming one never reads freed memory. Ids aren't reused.
+/// `error.LastFont` when no font on other bytes is registered.
 // ponytail: clears every font's masks, not only its; unloading is rare.
 pub fn dropFont(c: *GlyphCache, id: FontId) error{LastFont}!void {
     if (id >= c.fonts.items.len) return;
-    const other: usize = for (c.fonts.items, 0..) |_, k| {
-        if (k != id) break k;
+    const victim = c.fonts.items[id].data.ptr;
+    const other: usize = for (c.fonts.items, 0..) |f, k| {
+        if (f.data.ptr != victim) break k;
     } else return error.LastFont;
     c.clear();
-    c.fonts.items[id] = c.fonts.items[other];
+    const keep = c.fonts.items[other];
+    for (c.fonts.items) |*f| if (f.data.ptr == victim) {
+        f.* = keep;
+    };
 }
 
 /// Number of cached glyphs (including ones without ink).

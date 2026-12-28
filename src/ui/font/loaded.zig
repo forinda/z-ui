@@ -224,3 +224,20 @@ test "#1026 golden: a label drawn in a loaded font" {
     defer testing.allocator.free(b.pixels);
     try golden.expectMatches(b, "font_loaded_label");
 }
+
+test "#1026 review: unloading two in turn leaves no slot on freed memory" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const a = try load(&ui, testing.allocator, bundled.mono, .{});
+    const b = try load(&ui, testing.allocator, bundled.mono, .{});
+    const c = try load(&ui, testing.allocator, bundled.mono, .{});
+    const ids = [_]u16{ a.id, b.id, c.id };
+    const c_data = c.font.data.ptr;
+    try a.unload(&ui);
+    try b.unload(&ui);
+    // Every slot now reads the font still loaded.
+    for (ids) |id| try testing.expectEqual(c_data, ui.glyphs.fonts.items[id].data.ptr);
+    for (ids) |id| _ = try ui.glyphs.get(id, 36, 16, 0);
+    try testing.expectError(error.LastFont, c.unload(&ui));
+    dropForTest(&ui, c);
+}
