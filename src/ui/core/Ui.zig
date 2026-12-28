@@ -48,6 +48,7 @@ const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 const Values = @import("../debug/Values.zig");
 const Methods = @import("../debug/Methods.zig");
+const DebugEvents = @import("../debug/events.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
@@ -2797,6 +2798,17 @@ pub const Frame = struct {
     pub fn setBusy(f: *Frame, widget: Id) void {
         const n = f.lastNode(widget) orelse return;
         n.state.busy = true;
+    }
+
+    /// Tells debug clients following `events` something of the app's
+    /// own (#1028): a document's node changed, a file saved. `name` is 1
+    /// to 64 of `[A-Za-z0-9_.-]`, `json` one JSON value of at most
+    /// `zui.debug.events.max_app_data` bytes; kind `app`. Nothing is
+    /// allocated past the server's ring; without a debug server, or in a
+    /// frame built again (which heard nothing), nothing is told.
+    pub fn debugEvent(f: *Frame, name: []const u8, json: []const u8) error{InvalidEvent}!void {
+        if (!DebugEvents.appEvent(name, json)) return error.InvalidEvent;
+        if (f.debug) |d| d.note(.{ .app = .{ .window = @backingInt(f.window_id), .name = name, .data = json } });
     }
 
     /// The last node described this frame with `id`; null for none.

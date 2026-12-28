@@ -1445,7 +1445,8 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
 /// for one that writes and ran.
 fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, name: []const u8, params: ?std.json.Value) error{OutOfMemory}!bool {
     const ms = s.methods orelse return s.fail(client, id, -32601, "method not found");
-    const e = ms.find(name) orelse return s.fail(client, id, -32601, "method not found");
+    // A copy: the handler may remove or add methods (its own too).
+    const e = (ms.find(name) orelse return s.fail(client, id, -32601, "method not found")).*;
     switch (try Methods.run(e, arena, params)) {
         .ok => |json| try s.replyRaw(client, id, json),
         .invalid_params => return s.invalid(client, id),

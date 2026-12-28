@@ -2246,3 +2246,77 @@ test "#1027: an unknown method, params that aren't an object or nest too deep, a
     try testing.expectEqualStrings("give a \"zoom\"", errorOf(try s.reply(arena)));
     try testing.expectEqual(1, app.console.zoom);
 }
+
+/// Tells an app's event each frame it hears a key (#1028).
+const EventApp = struct {
+    saves: u32 = 0,
+    bad: ?anyerror = null,
+    fn build(app: *EventApp, f: *Ui.Frame) !void {
+        for (f.events) |e| if (e == .key and e.key.pressed) {
+            app.saves += 1;
+            var buf: [64]u8 = undefined;
+            try f.debugEvent("file.saved", try std.fmt.bufPrint(&buf, "{{\"count\":{d}}}", .{app.saves}));
+            f.debugEvent("bad name", "1") catch |err| {
+                app.bad = err;
+            };
+        };
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x101010) } });
+    }
+};
+
+test "#1028: an app's events are followed as kind app, in the backlog too; a bad one refused, never told" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: EventApp = .{};
+    s.w.inject(.{ .key = .{ .sym = .s, .code = 31, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, EventApp.build);
+    try testing.expectEqual(error.InvalidEvent, app.bad.?);
+    // Told before the request: in its backlog.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"app\"]}}");
+    s.w.inject(.{ .key = .{ .sym = .s, .code = 31, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, EventApp.build);
+    const kept = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(1, kept.len);
+    try testing.expectEqualStrings("app", kept[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("file.saved", kept[0].object.get("name").?.string);
+    try testing.expectEqual(1, kept[0].object.get("data").?.object.get("count").?.integer);
+    const h = try Heard.of(&s, arena);
+    try testing.expectEqual(1, h.count("app"));
+    try testing.expectEqual(2, h.events.items[0].get("data").?.object.get("count").?.integer);
+    try testing.expect(!inRing(&s, "bad name"));
+}
+
+/// Removes its own method as it runs, adding others (#1027 review).
+const SelfRemoving = struct {
+    ui: *Ui,
+    fn go(a: *SelfRemoving, call: *Methods.Call) !void {
+        _ = a.ui.methods.remove("app.once");
+        var buf: [16]u8 = undefined;
+        for (0..40) |i| try a.ui.methods.add(.{ .name = try std.fmt.bufPrint(&buf, "app.m{d}", .{i}) }, a, go);
+        try call.out.writeAll("{\n  \"gone\": true\n}");
+    }
+};
+
+test "#1027 review: a method removing itself as it runs; a result on several lines answered on one" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    var self: SelfRemoving = .{ .ui = &s.ui };
+    try s.ui.methods.add(.{ .name = "app.once", .writes = true }, &self, SelfRemoving.go);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.once\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.once\"}");
+    try runConsole(&s, &app.console);
+    try testing.expect((try s.reply(arena)).object.get("result").?.object.get("gone").?.bool);
+    try testing.expectEqualStrings("method not found", errorOf(try s.reply(arena)));
+}

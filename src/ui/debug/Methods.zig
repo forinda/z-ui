@@ -144,6 +144,7 @@ pub fn add(m: *Methods, spec: Spec, ctx: anytype, comptime handler: anytype) Add
     const description = try m.gpa.dupe(u8, spec.description);
     errdefer m.gpa.free(description);
     const params = try m.gpa.dupe(u8, spec.params);
+    oneLine(params);
     m.entries.appendAssumeCapacity(.{ .name = name, .description = description, .params = params, .writes = spec.writes, .ctx = @ptrCast(@constCast(ctx)), .handler = &W.h });
 }
 
@@ -231,8 +232,9 @@ pub const Answer = union(enum) {
     failed: []const u8,
 };
 
-/// Calls `e` with `params` (null: `{}`), everything in `arena`.
-pub fn run(e: *const Entry, arena: std.mem.Allocator, params: ?std.json.Value) error{OutOfMemory}!Answer {
+/// Calls `e` with `params` (null: `{}`), everything in `arena`. Takes the
+/// entry by value: a handler may remove or add methods while it runs.
+pub fn run(e: Entry, arena: std.mem.Allocator, params: ?std.json.Value) error{OutOfMemory}!Answer {
     const p: std.json.ObjectMap = if (params) |v| switch (v) {
         .object => |o| o,
         else => return .invalid_params,
@@ -251,7 +253,17 @@ pub fn run(e: *const Entry, arena: std.mem.Allocator, params: ?std.json.Value) e
     if (!(std.json.validate(arena, written) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
     })) return .bad_result;
+    oneLine(written);
     return .{ .ok = written };
+}
+
+/// Valid JSON on one line: a line break can only stand between tokens
+/// (a string can't hold one raw), so each becomes a space, and the
+/// server's line framing holds (a pretty-printed result is one reply).
+fn oneLine(json: []u8) void {
+    for (json) |*c| if (c.* == '\n' or c.* == '\r') {
+        c.* = ' ';
+    };
 }
 
 /// `s` cut to at most `n` bytes on a character; not UTF-8: empty.
@@ -282,6 +294,9 @@ const TestApp = struct {
     fn nothing(_: *TestApp, _: *Call) !void {}
     fn broken(_: *TestApp, call: *Call) !void {
         try call.out.writeAll("{not json");
+    }
+    fn pretty(_: *TestApp, call: *Call) !void {
+        try call.out.writeAll("{\n  \"a\": [\r\n 1 ]\n}\n");
     }
     fn huge(_: *TestApp, call: *Call) !void {
         try call.out.writeByte('"');
@@ -321,28 +336,32 @@ test "#1027: run gives the handler's JSON, null for nothing, its error in words;
     try m.add(.{ .name = "app.nothing" }, &app, TestApp.nothing);
     try m.add(.{ .name = "app.broken" }, &app, TestApp.broken);
     try m.add(.{ .name = "app.huge" }, &app, TestApp.huge);
+    try m.add(.{ .name = "app.pretty", .params = "{\n\"type\": \"object\"\n}" }, &app, TestApp.pretty);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"title\":\"Doc\",\"edits\":0}", (try run(m.find("app.doc").?, a, null)).ok);
-    try testing.expectEqualStrings("null", (try run(m.find("app.nothing").?, a, null)).ok);
-    const missing = try run(m.find("app.rename").?, a, null);
+    // On one line, its schema too: the server frames replies by lines.
+    try testing.expect(std.mem.indexOfAny(u8, m.find("app.pretty").?.params, "\r\n") == null);
+    try testing.expect(std.mem.indexOfAny(u8, (try run(m.find("app.pretty").?.*, a, null)).ok, "\r\n") == null);
+    try testing.expectEqualStrings("{\"title\":\"Doc\",\"edits\":0}", (try run(m.find("app.doc").?.*, a, null)).ok);
+    try testing.expectEqualStrings("null", (try run(m.find("app.nothing").?.*, a, null)).ok);
+    const missing = try run(m.find("app.rename").?.*, a, null);
     try testing.expectEqualStrings("give a \"title\"", missing.failed);
     const params = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"title\":\"New\"}", .{});
-    _ = (try run(m.find("app.rename").?, a, params)).ok;
+    _ = (try run(m.find("app.rename").?.*, a, params)).ok;
     try testing.expectEqual(1, app.edits);
     const wrong = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"title\":3}", .{});
-    try testing.expectEqualStrings("InvalidParams", (try run(m.find("app.rename").?, a, wrong)).failed);
-    try testing.expectEqual(Answer.invalid_params, try run(m.find("app.doc").?, a, .{ .integer = 3 }));
+    try testing.expectEqualStrings("InvalidParams", (try run(m.find("app.rename").?.*, a, wrong)).failed);
+    try testing.expectEqual(Answer.invalid_params, try run(m.find("app.doc").?.*, a, .{ .integer = 3 }));
     var deep: std.ArrayList(u8) = .empty;
     try deep.appendSlice(a, "{\"a\":");
     for (0..max_depth + 2) |_| try deep.append(a, '[');
     for (0..max_depth + 2) |_| try deep.append(a, ']');
     try deep.append(a, '}');
     const nested = try std.json.parseFromSliceLeaky(std.json.Value, a, deep.items, .{});
-    try testing.expectEqual(Answer.invalid_params, try run(m.find("app.doc").?, a, nested));
-    try testing.expectEqual(Answer.bad_result, try run(m.find("app.broken").?, a, null));
-    try testing.expectEqual(Answer.bad_result, try run(m.find("app.huge").?, a, null));
+    try testing.expectEqual(Answer.invalid_params, try run(m.find("app.doc").?.*, a, nested));
+    try testing.expectEqual(Answer.bad_result, try run(m.find("app.broken").?.*, a, null));
+    try testing.expectEqual(Answer.bad_result, try run(m.find("app.huge").?.*, a, null));
 }
 
 test "#1027: add leaves nothing behind when memory runs out" {
