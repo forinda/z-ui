@@ -817,6 +817,11 @@ fn copyActions(s: *Server, items: *std.ArrayList(Act), arena: std.mem.Allocator,
 /// for its frame's `Frame.fired` (`Ui.begin`); taken only when all are.
 pub fn takeFired(s: *Server, window: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
+    // Read-only since they were let through (#1029): none run.
+    if (s.read_only) {
+        s.dropFired(window);
+        return out;
+    }
     for (s.fired.items) |x| if (x.window == window) try out.append(arena, try arena.dupe(u8, x.name));
     if (out.items.len > 0) s.dropFired(window);
     return out;

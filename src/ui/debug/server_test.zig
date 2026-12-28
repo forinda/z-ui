@@ -2365,3 +2365,21 @@ test "#1029: clients listed with their pid and hello's name; read-only refuses e
     try testing.expectEqual(3, app.console.zoom);
     try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
 }
+
+test "#1029 review: an action fired, then read-only before its frame: it doesn't run" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"open\"}}");
+    // Polled (answered true) without a frame built after it.
+    _ = try s.server.poll(&s.w, &.{}, .{}, 0);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    s.ui.debug_read_only = true;
+    try runConsole(&s, &app);
+    try testing.expectEqualStrings("", app.heardText());
+}

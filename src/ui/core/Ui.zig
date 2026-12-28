@@ -5941,6 +5941,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
     // Actions a debug client fired for this window (#946), before the frame's own.
+    if (ui.debug) |d| d.read_only = ui.debug_read_only; // as it is now, not as the last poll saw it
     const debug_fired: std.ArrayList([]const u8) = if (ui.hold_events) .empty else if (ui.debug) |d| try d.takeFired(@backingInt(ui.building), arena) else .empty;
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;
