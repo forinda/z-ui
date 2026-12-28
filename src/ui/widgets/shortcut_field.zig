@@ -80,6 +80,15 @@ pub const Options = struct {
     /// Enter and Escape are recorded too; a second click ends recording.
     literal: bool = false,
     disabled: bool = false,
+    /// #1049: starts recording from code in this frame (a "Change
+    /// Keys…" button), focused, as a click would: set it for one frame.
+    /// Keys this frame sends to the field are its first strokes. Nothing
+    /// while disabled or already recording.
+    start: bool = false,
+    /// #1049: filled each frame with the strokes so far while it records
+    /// (empty when it doesn't), for an app warning as they come ("Ctrl+K
+    /// is already Quick Open's"). Its own `Chord`, never `value`'s.
+    pending: ?*Chord = null,
 };
 
 /// What happened this frame.
@@ -116,6 +125,8 @@ fn strokeMods(m: Mods) Mods {
 /// Draws the field in `rect` and records into `value` (see the file's
 /// header). Returns what happened.
 pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, value: *Chord, opts: Options) !Result {
+    // `pending` emptied as Enter keeps into `value` would empty it too.
+    if (opts.pending) |p| std.debug.assert(p != value);
     const id = f.id(src, opts.key);
     const st = try f.state(State, id);
     const cap = @max(1, @min(opts.max_strokes, max_strokes));
@@ -135,6 +146,11 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         // Keys this frame's recording took: kept from the app even when
         // it ends in this frame (review of #1044).
         var took = false;
+        if (opts.start and !st.recording) {
+            st.* = .{ .recording = true };
+            result = .started;
+            if (!i.focused) f.focus(id);
+        }
         // A Tab recorded after Enter began it in this frame moved the
         // focus on before the field heard it: taken back.
         var tab_taken = false;
@@ -195,6 +211,7 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         }
         if (st.recording or took) f.keepKeys(id);
     }
+    if (opts.pending) |p| p.* = if (st.recording) st.pending else .{};
 
     // The box, as a text field's.
     const c = f.theme.colors;
@@ -557,4 +574,82 @@ test "#1044 review: the key caps are cut at the field's box" {
     };
     try testing.expect(clipped);
     try f.end();
+}
+
+test "#1049: start from code begins recording, focused, from another widget's frame; the next keys are its strokes" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Chord = .of(.ctrl(.s));
+    var f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    Bench.opts = .{ .label = "Save", .start = true };
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.started, try Bench.build(&f, &v));
+    Bench.opts = .{ .label = "Save" };
+    press(&t, .j, .{ .ctrl = true });
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.kept, try Bench.build(&f, &v));
+    try testing.expectEqual(Key.j, v.keys[0].key);
+    try testing.expect(nodeOf(&f).?.state.focused);
+}
+
+test "#1049: started in the frame its keys come, they're strokes; disabled or already recording, start does nothing" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Chord = .{};
+    var f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    t_ui.key(&t.ui, .tab); // focused, not recording
+    f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    Bench.opts = .{ .label = "Save", .start = true, .max_strokes = 2 };
+    defer Bench.opts = .{ .label = "Save" };
+    press(&t, .k, .{ .ctrl = true });
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.started, try Bench.build(&f, &v));
+    try testing.expectEqualStrings("Control+K", nodeOf(&f).?.value);
+    // Already recording: start again keeps the strokes.
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.none, try Bench.build(&f, &v));
+    try testing.expectEqualStrings("Control+K", nodeOf(&f).?.value);
+    // Disabled: nothing.
+    Bench.opts = .{ .label = "Save", .start = true, .disabled = true };
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.none, try Bench.build(&f, &v));
+    Bench.opts.disabled = false;
+    Bench.opts.start = false;
+    f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    try testing.expectEqualStrings("Press Enter to record a shortcut", nodeOf(&f).?.description);
+}
+
+test "#1049: pending holds the strokes so far after each one, and is empty once it ends" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var pending: Chord = .of(.ctrl(.q));
+    Bench.opts = .{ .label = "Save", .max_strokes = 2, .pending = &pending };
+    defer Bench.opts = .{ .label = "Save" };
+    var v: Chord = .{};
+    try recording(&t, &v);
+    try testing.expectEqual(0, pending.len);
+    press(&t, .k, .{ .ctrl = true });
+    var f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    try testing.expectEqual(1, pending.len);
+    try testing.expectEqual(Key.k, pending.keys[0].key);
+    press(&t, .s, .{ .ctrl = true });
+    f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    try testing.expectEqual(2, pending.len);
+    try testing.expectEqual(Key.s, pending.keys[1].key);
+    try testing.expectEqual(0, v.len); // not kept yet
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.kept, try Bench.build(&f, &v));
+    try testing.expectEqual(0, pending.len);
+    try testing.expectEqual(2, v.len);
 }
