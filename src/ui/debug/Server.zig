@@ -146,7 +146,10 @@ clients: [max_clients]?Client = @splat(null),
 /// Refuses every request that changes the app (#1029): `click`, `type`,
 /// `key`, `scroll`, `fire`, `set` and app methods that write, each
 /// answered `read_only_message`; reads still answered. The app's to
-/// set (`Ui.debug_read_only`, copied before each poll).
+/// set (`Ui.debug_read_only`, copied before each poll). It refuses
+/// requests from then on: an action fired before is dropped
+/// (`takeFired`), but input injected before is already the window's,
+/// heard like the user's own.
 read_only: bool = false,
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
