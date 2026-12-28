@@ -27,20 +27,31 @@ const measure = @import("../text/measure.zig");
 pub const Options = struct {
     /// Drawn muted, as in a disabled menu item.
     disabled: bool = false,
+    /// #1044: the shortcuts are one chord's strokes, pressed one after
+    /// another ("Ctrl+K, Ctrl+S"), not alternatives ("or").
+    chord: bool = false,
+    /// Described as a `label` node; off for a widget whose own node says
+    /// the keys (a shortcut field).
+    describe: bool = true,
 };
 
 /// `shortcuts` as key caps in `rect`, "or" between them.
 pub fn shortcutLabel(f: *Ui.Frame, rect: Rect, shortcuts: []const Shortcut, opts: Options) !void {
     const m = metrics(f);
     const y = @round(rect.y + (rect.h - m.cap_h) / 2);
-    const w = try walk(f, shortcuts, m, .{ .x = rect.x, .y = y, .muted = opts.disabled });
-    try f.describe(.{ .id = .none, .role = .label, .label = try spoken(f.arena, shortcuts), .bounds = .{ .x = rect.x, .y = y, .w = w, .h = m.cap_h } });
+    const w = try walk(f, shortcuts, m, .{ .x = rect.x, .y = y, .muted = opts.disabled }, opts.chord);
+    if (opts.describe) try f.describe(.{ .id = .none, .role = .label, .label = try spokenAs(f.arena, shortcuts, opts.chord), .bounds = .{ .x = rect.x, .y = y, .w = w, .h = m.cap_h } });
 }
 
 /// The size of `shortcutLabel` for layout: its caps' width, a cap high.
 pub fn content(f: *Ui.Frame, shortcuts: []const Shortcut) !layout.Content {
     const m = metrics(f);
-    return common.fixedContent(f, try walk(f, shortcuts, m, null), m.cap_h);
+    return common.fixedContent(f, try walk(f, shortcuts, m, null, false), m.cap_h);
+}
+
+/// #1044: the width `shortcutLabel` draws `shortcuts` at, in pixels.
+pub fn width(f: *Ui.Frame, shortcuts: []const Shortcut, chord: bool) !f32 {
+    return walk(f, shortcuts, metrics(f), null, chord);
 }
 
 /// Sizes at the frame's scale, whole pixels.
@@ -58,10 +69,10 @@ const At = struct { x: f32, y: f32, muted: bool };
 
 /// Lays out (and draws, given `at`) every cap, plus and "or"; returns
 /// the width.
-fn walk(f: *Ui.Frame, shortcuts: []const Shortcut, m: Metrics, at: ?At) !f32 {
+fn walk(f: *Ui.Frame, shortcuts: []const Shortcut, m: Metrics, at: ?At, chord: bool) !f32 {
     var x: f32 = 0;
     for (shortcuts, 0..) |sc, i| {
-        if (i > 0) x += try word(f, " or ", m, at, x);
+        if (i > 0) x += try word(f, if (chord) ", " else " or ", m, at, x);
         var keys: [5][]const u8 = undefined;
         var n: usize = 0;
         for ([_]struct { bool, []const u8 }{ .{ sc.mods.ctrl, "Ctrl" }, .{ sc.mods.alt, "Alt" }, .{ sc.mods.shift, "Shift" }, .{ sc.mods.super, "Super" } }) |mod| if (mod[0]) {
@@ -103,12 +114,13 @@ fn word(f: *Ui.Frame, text: []const u8, m: Metrics, at: ?At, x: f32) !f32 {
     return w;
 }
 
-/// What a screen reader says: "Control+Shift+S or F3".
-fn spoken(arena: std.mem.Allocator, shortcuts: []const Shortcut) ![]const u8 {
+/// What a screen reader says: "Control+Shift+S or F3", or (#1044) a
+/// chord's strokes: "Control+K, Control+S".
+pub fn spokenAs(arena: std.mem.Allocator, shortcuts: []const Shortcut, chord: bool) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     for (shortcuts, 0..) |sc, i| {
-        if (i > 0) try w.writeAll(" or ");
+        if (i > 0) try w.writeAll(if (chord) ", " else " or ");
         if (sc.mods.ctrl) try w.writeAll("Control+");
         if (sc.mods.alt) try w.writeAll("Alt+");
         if (sc.mods.shift) try w.writeAll("Shift+");

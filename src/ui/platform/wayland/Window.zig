@@ -58,6 +58,7 @@ const Event = event.Event;
 const Cursor = @import("../cursor.zig").Cursor;
 const xcursor = @import("xcursor.zig");
 const WindowFrame = @import("../frame.zig");
+const launch = @import("../launch.zig");
 const app_id = @import("../app_id.zig");
 const Keyboard = @import("keyboard.zig").Keyboard;
 const Bitmap = @import("../../render/Bitmap.zig");
@@ -251,6 +252,7 @@ const op = struct {
     const activation_get_token = 1;
     const activation_activate = 2;
     const token_set_serial = 0;
+    const token_set_app_id = 1;
     const token_set_surface = 2;
     const token_commit = 3;
     const token_destroy = 4;
@@ -389,6 +391,9 @@ xdg_output_global: ?Global = null,
 /// Serial of the latest key or button press: setting the selection needs
 /// one, to show the user asked for it.
 input_serial: u32 = 0,
+/// The window `input_serial` came on (review of #1040: a touch on one
+/// window may leave the keyboard on another); null for the first.
+input_on: ?*Window = null,
 /// Serial of the latest button press: a drag out starts from it.
 press_serial: u32 = 0,
 /// Bound wl_seat version (wl_pointer has the same).
@@ -498,6 +503,12 @@ lock_surface: u32 = 0,
 lock_output: u32 = 0,
 /// The xdg_activation_token_v1 `raise` waits on, 0 for none.
 raise_token: u32 = 0,
+/// #1040: tokens asked for other processes (`launchToken`), each its
+/// xdg_activation_token_v1 and the app's request id; the first window's.
+launch_pending: [launch.max_pending]struct { obj: u32, request: u32 } = undefined,
+launch_n: usize = 0,
+/// Their answers, for `takeLaunchToken`.
+launch_answers: launch.Answers = .{},
 /// Of the first window: the window the pointer is over, the one with
 /// the keyboard focus, and the one a drag from another app last entered
 /// (this one or another); null for none.
@@ -930,6 +941,13 @@ fn destroyToplevel(w: *Window) void {
     if (w.exported != 0) c.request(w.exported, op.exported_destroy, .{}) catch {};
     if (w.raise_token != 0) c.request(w.raise_token, op.token_destroy, .{}) catch {};
     w.raise_token = 0;
+    // Review of #1040: each one still asked answered none, not lost
+    // (a retired first window's others keep running).
+    for (w.launch_pending[0..w.launch_n]) |p| {
+        c.request(p.obj, op.token_destroy, .{}) catch {};
+        _ = w.launch_answers.push(.{ .request = p.request, .token = null });
+    }
+    w.launch_n = 0;
     if (w.dialog != 0) c.request(w.dialog, op.dialog_destroy, .{}) catch {};
     if (w.toplevel != 0) c.request(w.toplevel, op.toplevel_destroy, .{}) catch {};
     if (w.xdg_popup != 0) c.request(w.xdg_popup, op.popup_destroy, .{}) catch {};
@@ -1159,6 +1177,7 @@ fn windowOf(w: *Window, obj: u32) ?*Window {
 }
 
 fn owns(w: *const Window, obj: u32) bool {
+    for (w.launch_pending[0..w.launch_n]) |p| if (p.obj == obj) return true;
     for ([_]u32{ w.lock_surface, w.layer_surface, w.surface, w.xdg_surface, w.toplevel, w.xdg_popup, w.fractional, w.decoration, w.frame_callback, w.buffers[0].id, w.buffers[1].id, w.exported, w.raise_token }) |id| {
         if (id == obj) return true;
     }
@@ -1189,6 +1208,7 @@ pub fn close(w: *Window) void {
                 break;
             };
             if (first.pointer_on == w) first.pointer_on = null;
+            if (first.input_on == w) first.input_on = null;
             if (first.keyboard_on == w) first.keyboard_on = null;
             if (first.drag_on == w) first.drag_on = null;
             if (first.drag_from == w) first.drag_from = null;
@@ -1665,9 +1685,36 @@ pub fn raise(w: *Window) Error!void {
     try c.request(w.activation, op.activation_get_token, .{t});
     w.raise_token = t;
     if (first.input_serial != 0 and first.seat != 0) try c.request(t, op.token_set_serial, .{ first.input_serial, first.seat });
-    const had = first.focusWindow();
+    const had = first.input_on orelse first;
     if (had.surface != 0) try c.request(t, op.token_set_surface, .{had.surface});
     try c.request(t, op.token_commit, .{});
+}
+
+/// #1040: asks a token for another process the app starts (its window
+/// then comes to the front): xdg_activation_v1.get_activation_token
+/// with the latest input's serial, the surface that had it and the app
+/// id; answered as `takeLaunchToken` gives, by `req`. False without
+/// xdg-activation; past `launch.max_pending` waiting, answered none.
+pub fn launchToken(w: *Window, req: u32) Error!bool {
+    const first = w.root();
+    if (first.activation == 0) return false;
+    if (first.launch_n == launch.max_pending) return first.launch_answers.push(.{ .request = req, .token = null });
+    const c = w.link();
+    const t = try c.newObject(.xdg_activation_token_v1);
+    try c.request(first.activation, op.activation_get_token, .{t});
+    first.launch_pending[first.launch_n] = .{ .obj = t, .request = req };
+    first.launch_n += 1;
+    if (first.input_serial != 0 and first.seat != 0) try c.request(t, op.token_set_serial, .{ first.input_serial, first.seat });
+    if (first.app_id_len > 0) try c.request(t, op.token_set_app_id, .{first.app_id_buf[0..first.app_id_len]});
+    const had = first.input_on orelse first;
+    if (had.surface != 0) try c.request(t, op.token_set_surface, .{had.surface});
+    try c.request(t, op.token_commit, .{});
+    return true;
+}
+
+/// The oldest launch token answered (`launchToken`), null for none.
+pub fn takeLaunchToken(w: *Window) ?launch.Answer {
+    return w.root().launch_answers.pop();
 }
 
 /// Longest title sent.
@@ -1942,6 +1989,7 @@ fn handleTouch(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const x: f32 = @as(f32, @floatCast((try r.fixed()).toFloat())) + at[0];
             const y: f32 = @as(f32, @floatCast((try r.fixed()).toFloat())) + at[1];
             const to = over.inputWindow();
+            w.input_on = to;
             // A finger down twice (a compositor's mistake) is the latest.
             const slot = for (&w.touches) |*t| {
                 if (t.on != null and t.id == id) break t;
@@ -2122,6 +2170,7 @@ fn handleTool(w: *Window, t: *PenTool, opcode: u16, r: *wire.Reader) Error!void 
             // it as a seat serial; Mutter grabs from a tablet).
             const serial = try r.uint();
             w.input_serial = serial;
+            w.input_on = t.on;
             w.press_serial = serial;
             st.down = true;
             t.pending.down = true;
@@ -2290,7 +2339,10 @@ fn handleKeyboard(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             _ = try r.uint(); // time
             const code = try r.uint();
             const state = try r.uint();
-            if (state == 1) w.input_serial = serial;
+            if (state == 1) {
+                w.input_serial = serial;
+                w.input_on = w.keyboard_on;
+            }
             // 1 pressed; 0 released (2, repeated, only from v10).
             w.keys.key(&w.focusWindow().events, code, state == 1, now());
         },
@@ -2392,8 +2444,11 @@ fn handlePointer(w: *Window, opcode: u16, r: *wire.Reader) Error!void {
             const time = try r.uint();
             const code = try r.uint();
             const pressed = (try r.uint()) == 1;
-            if (pressed) w.input_serial = serial;
-            if (pressed) w.press_serial = serial;
+            if (pressed) {
+                w.input_serial = serial;
+                w.input_on = w.pointer_on;
+                w.press_serial = serial;
+            }
             to.events.push(.{ .pointer_button = .{ .button = mouseButton(code), .pressed = pressed, .x = (w.pointer_x + w.pointer_dx) * scale, .y = (w.pointer_y + w.pointer_dy) * scale, .time = time, .mods = w.keys.currentMods() } });
         },
         op.pointer_axis => {
@@ -2910,6 +2965,15 @@ fn handle(w: *Window, m: Connection.Message, globals: *Globals) Error!void {
 /// buffer (`windowOf`): every window's come through the first's
 /// connection.
 fn handleSurface(w: *Window, obj: u32, opcode: u16, r: *wire.Reader) Error!void {
+    for (w.launch_pending[0..w.launch_n], 0..) |p, k| if (p.obj == obj and opcode == op.token_done) {
+        const token = (try r.string()) orelse "";
+        const c = w.link();
+        try c.request(obj, op.token_destroy, .{});
+        std.mem.copyForwards(@TypeOf(p), w.launch_pending[k .. w.launch_n - 1], w.launch_pending[k + 1 .. w.launch_n]);
+        w.launch_n -= 1;
+        _ = w.launch_answers.push(.{ .request = p.request, .token = launch.Token.of(p.request, .xdg_activation, token) });
+        return;
+    };
     if (obj == w.raise_token and opcode == op.token_done) {
         const token = (try r.string()) orelse "";
         const c = w.link();
@@ -5400,6 +5464,79 @@ test "#564: raise asks a token with the latest input's serial and surface, then 
     try testing.expectEqualStrings("fake-token-1", (try a.string()).?);
     try testing.expectEqual(surface, try a.uint());
     try testing.expect(f.find(0, token, op.token_destroy) != null);
+}
+
+test "#1040: a launch token is asked with the serial, the app id and the surface, and answered by its request" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try w.setAppId("org.zui.Test");
+    w.input_serial = 7;
+    try testing.expect(try w.launchToken(41));
+    var tries: u32 = 0;
+    var got: ?launch.Answer = null;
+    while (got == null and tries < 50) : (tries += 1) {
+        _ = try w.wait(20);
+        got = w.takeLaunchToken();
+    }
+    const surface = w.surface;
+    w.close();
+    f.join();
+    try testing.expectEqual(41, got.?.request);
+    try testing.expectEqualStrings("fake-token-1", got.?.token.?.text());
+    try testing.expectEqual(.xdg_activation, got.?.token.?.kind);
+    const token = f.token_id;
+    var s = try f.logged(f.find(0, token, op.token_set_serial).?, token, op.token_set_serial);
+    try testing.expectEqual(7, try s.uint());
+    var a = try f.logged(f.find(0, token, op.token_set_app_id).?, token, op.token_set_app_id);
+    try testing.expectEqualStrings("org.zui.Test", (try a.string()).?);
+    var t = try f.logged(f.find(0, token, op.token_set_surface).?, token, op.token_set_surface);
+    try testing.expectEqual(surface, try t.uint());
+    try testing.expect(f.find(0, token, op.token_destroy) != null);
+    // Not activated: the token is for another process.
+    try testing.expectEqual(null, f.find(0, f.activation_id, op.activation_activate));
+}
+
+test "#1040 review: a launch token names the window the latest input was on, not the keyboard's" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const o = try w.openWindow("second", 30, 20);
+    w.input_serial = 9;
+    w.keyboard_on = &w; // the keys on the first, a touch just now on the second
+    w.input_on = o;
+    try testing.expect(try w.launchToken(5));
+    const surface = o.surface;
+    o.close();
+    w.close();
+    f.join();
+    const token = f.token_id;
+    var t = try f.logged(f.find(0, token, op.token_set_surface).?, token, op.token_set_surface);
+    try testing.expectEqual(surface, try t.uint());
+}
+
+test "#1040 review: the first window retired, a launch token still asked is answered none" {
+    var f: Fake = .{ .server = undefined, .client = undefined, .activation = true, .seat_caps = 1 };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    const o = try w.openWindow("second", 30, 20);
+    try testing.expect(try w.launchToken(6));
+    w.retire();
+    const a = w.takeLaunchToken().?;
+    try testing.expectEqual(6, a.request);
+    try testing.expectEqual(null, a.token);
+    o.close();
+    w.close();
+    f.join();
+}
+
+test "#1040: without xdg-activation, no launch token" {
+    var f: Fake = .{ .server = undefined, .client = undefined };
+    try f.init();
+    var w = try Window.open(testing.allocator, f.client, "t", null);
+    try testing.expect(!try w.launchToken(1));
+    w.close();
+    f.join();
 }
 
 test "#564: without xdg-activation, raise sends nothing" {

@@ -3004,7 +3004,7 @@ test "builder: a label over a button in a padded column, each its content's size
     for ([_]f32{ 1, 2 }) |s| {
         var f = try t.frame(400 * s, 200 * s, s);
         try render(&f, &app, Counter.screen);
-        const lbl = nodeOf(&f, .label, "Clicked 0 times.") orelse return error.NoLabel;
+        const lbl = nodeOf(&f, .heading, "Clicked 0 times.") orelse return error.NoLabel;
         const btn = nodeOf(&f, .button, "Click me") orelse return error.NoButton;
         const pad = 16 * s;
         try testing.expectEqual(pad, lbl.bounds.x);
@@ -3023,7 +3023,28 @@ test "builder: a label over a button in a padded column, each its content's size
     try testing.expectEqual(1, app.clicks);
     f = try t.frame(400, 200, 1);
     try render(&f, &app, Counter.screen);
-    _ = nodeOf(&f, .label, "Clicked 1 times.") orelse return error.NoLabel;
+    _ = nodeOf(&f, .heading, "Clicked 1 times.") orelse return error.NoLabel;
+}
+
+test "#1046: a label's role makes it a heading, its level set or the role's" {
+    const App = struct {
+        pub const Msg = enum { none };
+        pub fn update(_: *@This(), _: Msg) void {}
+        fn screen(_: *const @This(), ui: *Ui(@This())) void {
+            _ = ui.root().mount(.{
+                ui.label("Tasks").set(.role, .title),
+                ui.label("Network").set(.role, .heading).set(.level, 3),
+            });
+        }
+    };
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var app: App = .{};
+    var f = try t.frame(400, 200, 1);
+    try render(&f, &app, App.screen);
+    try testing.expectEqual(1, (nodeOf(&f, .heading, "Tasks") orelse return error.NoHeading).level);
+    try testing.expectEqual(3, (nodeOf(&f, .heading, "Network") orelse return error.NoHeading).level);
 }
 
 test "#1024: a builder screen drawn off any window into a bitmap of its own, at 2x, and encoded as PNG" {

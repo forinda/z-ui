@@ -1196,6 +1196,14 @@ const Call = struct {
                 try c.w.string("valuetext");
                 try c.text(n.value);
             };
+            // A heading's level (aria-level), as GTK gives it: Orca's
+            // 1 to 6 keys walk headings of that level.
+            if (c.asNode()) |n| if (n.role == .heading and n.level > 0) {
+                try c.w.structure();
+                try c.w.string("level");
+                var lb: [3]u8 = undefined;
+                try c.w.string(std.fmt.bufPrint(&lb, "{d}", .{n.level}) catch unreachable);
+            };
             try c.w.endArray(a);
             return "a{ss}";
         }
@@ -4042,6 +4050,34 @@ test "value text: a progress bar's is Value's Text and the valuetext attribute, 
     // valuetext only from VALUE_TEXT): none.
     var p: [max_path]u8 = undefined;
     try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, idPath(f.semantics.nodes.items[4].id, &p), &buf));
+}
+
+test "#1046: a heading is ROLE_HEADING with its level in the attributes; a body label stays a label" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var t: TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 40, 1);
+    try widgets.label(&f, .{ .x = 0, .y = 0, .w = 200, .h = 20 }, "Account", .{ .role = .heading });
+    try widgets.label(&f, .{ .x = 0, .y = 20, .w = 200, .h = 20 }, "Plain", .{});
+    try f.end();
+    const view: View = .{ .nodes = f.semantics.nodes.items, .width = 200, .height = 40 };
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ path_prefix ++ "x_0", path_prefix ++ "x_1" }, [_]u32{ 83, 29 }, [_][]const u8{ "heading", "label" }) |p, role, name| {
+        var r = try h.ok(view, p, accessible_iface, "GetRole", "", .{});
+        defer r.deinit();
+        try testing.expectEqual(role, try r.reader.uint32());
+        var nm = try h.ok(view, p, accessible_iface, "GetRoleName", "", .{});
+        defer nm.deinit();
+        try testing.expectEqualStrings(name, try nm.reader.string());
+    }
+    try testing.expectEqualStrings("toolkit=zui;level=2;", try attributesOf(&h, view, path_prefix ++ "x_0", &buf));
+    try testing.expectEqualStrings("toolkit=zui;", try attributesOf(&h, view, path_prefix ++ "x_1", &buf));
+    // Its text is its label, as a label's.
+    var text = try h.ok(view, path_prefix ++ "x_0", "org.a11y.atspi.Text", "GetText", "ii", .{ @as(i32, 0), @as(i32, -1) });
+    defer text.deinit();
+    try testing.expectEqualStrings("Account", try text.reader.string());
 }
 
 test "Value: a slider's range read, and its value set through the app" {

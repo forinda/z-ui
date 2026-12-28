@@ -195,7 +195,7 @@ test "todo: the title, then the field taking the row less Add, the items going d
         const height: f32 = @floatFromInt(size.h);
         const pad = zui.Theme.dark.spacing.lg * size.scale;
         const gap = zui.Theme.dark.spacing.sm * size.scale;
-        const title = find(&ui, .label, "Tasks").?.bounds;
+        const title = find(&ui, .heading, "Tasks").?.bounds;
         try testing.expectEqual(pad, title.y);
         const top = title.y + title.h + pad;
         const field = find(&ui, .text_input, "").?.bounds;

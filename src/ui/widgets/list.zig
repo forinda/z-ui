@@ -248,7 +248,7 @@ pub const List = struct {
             const at = sem.open.items[sem.open.items.len - 1];
             const nodes = sem.nodes.items;
             if (nodes[at].label.len == 0) for (nodes[at + 1 ..]) |n| {
-                if (n.role == .label and n.label.len > 0) {
+                if ((n.role == .label or n.role == .heading) and n.label.len > 0) {
                     nodes[at].label = n.label;
                     break;
                 }
@@ -590,6 +590,19 @@ test "#1018: a row's item is named by the first label built in it; one named alr
     try testing.expectEqualStrings("Rectangle", got[1]);
     // Nothing in it to name it: left for the audit to find.
     try testing.expectEqualStrings("", got[2]);
+}
+
+test "#1046 review: a row holding only a heading label is named by it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var sel: usize = 0;
+    var f = try t.frame(200, 100, 1);
+    var l = try beginList(&f, @src(), view, 1, &sel, .{ .row_h = test_row_h, .label = "Sections" });
+    while (try l.next()) |row| try @import("label.zig").label(&f, row.rect, "Network", .{ .role = .heading });
+    _ = try l.end();
+    try f.end();
+    for (f.semantics.nodes.items) |n| if (n.role == .list_item) try testing.expectEqualStrings("Network", n.label);
 }
 
 test "disclosure marks the row's node, even with a group begun inside the row" {

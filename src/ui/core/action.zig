@@ -127,7 +127,7 @@ pub fn dispatchAt(f: *Ui.Frame, actions: []const Action) error{OutOfMemory}![]co
     const activations = if (f.dispatched) &.{} else f.activations;
     const tray = if (f.dispatched) &.{} else f.tray_events;
     const global = if (f.dispatched) &.{} else f.global_shortcuts;
-    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key)) {
+    for (events, 0..) |e, n| if (e == .key and !fieldKeeps(f, n, e.key) and !f.keysKept(n)) {
         for (actions, 0..) |a, k| if (a.enabled) if (a.shortcut) |s| if (s.matches(e.key)) {
             try out.append(f.arena, .{ .action = k, .event = n });
         };

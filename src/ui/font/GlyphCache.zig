@@ -34,6 +34,9 @@ gpa: std.mem.Allocator,
 /// Fonts by id. Each still borrows its file data from the caller.
 fonts: std.ArrayList(Font) = .empty,
 map: std.AutoHashMapUnmanaged(Key, ?raster.GlyphBitmap) = .empty,
+/// Loaded fonts' fallbacks borrowing a font (review of #1026): how many
+/// by its id. `zui.fonts` refuses to unload one still borrowed.
+borrows: std.AutoHashMapUnmanaged(FontId, u16) = .empty,
 /// Scratch canvas shared by all rasterizations.
 rasterizer: ?Rasterizer = null,
 /// Bytes of coverage held, and the most we hold before clearing.
@@ -105,6 +108,7 @@ pub fn init(gpa: std.mem.Allocator, budget_bytes: usize) GlyphCache {
 pub fn deinit(c: *GlyphCache) void {
     c.clear();
     c.map.deinit(c.gpa);
+    c.borrows.deinit(c.gpa);
     c.fonts.deinit(c.gpa);
     if (c.rasterizer) |*r| r.deinit(c.gpa);
 }
@@ -117,6 +121,26 @@ pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
     if (f.x_height == null) f.x_height = raster.measureXHeight(c.gpa, &f);
     try c.fonts.append(c.gpa, f);
     return @intCast(c.fonts.items.len - 1);
+}
+
+/// #1026: takes font `id` out (a font loaded at run time, about to be
+/// freed): every mask goes (they're made again as drawn), and every slot
+/// reading its bytes (it, slots a font dropped earlier pointed at it,
+/// its variable instances) now holds a font on other bytes, so a draw
+/// list still naming one never reads freed memory. Ids aren't reused.
+/// `error.LastFont` when no font on other bytes is registered.
+// ponytail: clears every font's masks, not only its; unloading is rare.
+pub fn dropFont(c: *GlyphCache, id: FontId) error{LastFont}!void {
+    if (id >= c.fonts.items.len) return;
+    const victim = c.fonts.items[id].data.ptr;
+    const other: usize = for (c.fonts.items, 0..) |f, k| {
+        if (f.data.ptr != victim) break k;
+    } else return error.LastFont;
+    c.clear();
+    const keep = c.fonts.items[other];
+    for (c.fonts.items) |*f| if (f.data.ptr == victim) {
+        f.* = keep;
+    };
 }
 
 /// Number of cached glyphs (including ones without ink).

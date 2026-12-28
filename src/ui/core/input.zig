@@ -155,6 +155,12 @@ pub const Input = struct {
     /// press but a modifier's alone, off at a pointer press (mouse, a
     /// touch's tap, a pen's tip); the app moving the focus keeps it.
     focus_visible: bool = false,
+    /// #1044: the widget whose keys are all its own (a shortcut field
+    /// recording), as last frame said (`Frame.keepKeys`): the app's
+    /// shortcuts and the menu bar's keys pass its keys by.
+    keeps_keys: Id = .none,
+    /// This frame's, for the next.
+    keeps_keys_next: Id = .none,
     /// This frame's presses that set the focus (to the widget it was on
     /// too), by event index, in order: `focusPressAfter`.
     focus_presses: [max_focus_presses]u32 = undefined,
@@ -195,6 +201,11 @@ pub const Input = struct {
             in.regions_scale = in.next_scale;
             in.regions_base = in.next_base;
         }
+        // A held frame (a split batch's next part) is a frame for keys
+        // too: the claim the last part made is this one's, and one no
+        // longer made is gone (review of #1044).
+        in.keeps_keys = in.keeps_keys_next;
+        in.keeps_keys_next = .none;
         in.next.clearRetainingCapacity();
         in.next_scale = scale;
         in.next_base = std.math.maxInt(usize);
@@ -1009,4 +1020,16 @@ test "review of #953: holdsFocus: a within region holds the focus while a region
     in.focused = testId(32);
     try testing.expect(!in.holdsFocus(card.id));
     try testing.expect(!in.holdsFocus(testId(31)));
+}
+
+test "#1044 review: a held frame moves the key claim on too: one the last part made holds, one it didn't is gone" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const field: Id = @fromBackingInt(@intCast(7));
+    in.keeps_keys_next = field;
+    in.beginFrame(&.{}, &.{}, null, 1, 1, true);
+    try testing.expectEqual(field, in.keeps_keys);
+    // The field ended recording in that part and claimed nothing.
+    in.beginFrame(&.{}, &.{}, null, 1, 1, true);
+    try testing.expectEqual(Id.none, in.keeps_keys);
 }

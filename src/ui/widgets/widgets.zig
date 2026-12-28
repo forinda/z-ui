@@ -54,6 +54,7 @@ const navigation_mod = @import("navigation.zig");
 const menu_button_mod = @import("menu_button.zig");
 const search_field_mod = @import("search_field.zig");
 const shortcut_label_mod = @import("shortcut_label.zig");
+const shortcut_field_mod = @import("shortcut_field.zig");
 const shortcuts_dialog_mod = @import("shortcuts_dialog.zig");
 const field_mod = @import("field.zig");
 const form_mod = @import("form.zig");
@@ -381,6 +382,12 @@ pub const SearchFieldResult = search_field_mod.Result;
 pub const shortcutLabel = shortcut_label_mod.shortcutLabel;
 pub const shortcutLabelContent = shortcut_label_mod.content;
 pub const ShortcutLabelOptions = shortcut_label_mod.Options;
+/// A field recording a shortcut as it's pressed (`shortcut_field.zig`,
+/// #1044).
+pub const shortcutField = shortcut_field_mod.shortcutField;
+pub const ShortcutFieldOptions = shortcut_field_mod.Options;
+pub const ShortcutFieldResult = shortcut_field_mod.Result;
+pub const ShortcutChord = shortcut_field_mod.Chord;
 /// The app's keys in a dialog, from its actions (`shortcuts_dialog.zig`, #682).
 pub const shortcutsDialog = shortcuts_dialog_mod.shortcutsDialog;
 pub const ShortcutsSection = shortcuts_dialog_mod.Section;

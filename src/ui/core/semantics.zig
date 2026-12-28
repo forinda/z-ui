@@ -42,6 +42,10 @@ pub const Role = enum {
     group,
     /// Text that isn't edited.
     label,
+    /// A heading over what follows it (a page's title, a section's
+    /// heading), its `level` from 1 to 6 (#1046): screen readers walk a
+    /// window by its headings.
+    heading,
     button,
     checkbox,
     /// A one-line text field.
@@ -231,6 +235,8 @@ pub const Node = struct {
     /// The keys that do what this does, as menus show them ("Ctrl+S"):
     /// a menu item's shortcut (aria-keyshortcuts). Empty for none.
     shortcut: []const u8 = "",
+    /// A `heading`'s level, 1 to 6 (aria-level); 0 for other roles.
+    level: u8 = 0,
 };
 
 /// How one node points at another (`Frame.relate`): the fields of
@@ -332,6 +338,9 @@ pub const Description = struct {
     described_by: Id = .none,
     controls: Id = .none,
     shortcut: []const u8 = "",
+    /// A `heading`'s level, 1 to 6; 0 (or past 6) is 2, the usual
+    /// section's. Ignored for other roles.
+    level: u8 = 0,
 };
 
 /// A frame's nodes, being built.
@@ -361,6 +370,7 @@ pub const Tree = struct {
             .described_by = d.described_by,
             .controls = d.controls,
             .shortcut = try arena.dupe(u8, d.shortcut),
+            .level = if (d.role != .heading) 0 else if (d.level >= 1 and d.level <= 6) d.level else 2,
         });
         return @intCast(t.nodes.items.len - 1);
     }
@@ -396,7 +406,9 @@ pub const Tree = struct {
 pub fn write(nodes: []const Node, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (nodes) |n| {
         try w.splatByteAll(' ', 2 * @as(usize, n.depth));
-        try w.print("{t} \"{f}\"", .{ n.role, std.zig.fmtString(n.label) });
+        try w.print("{t}", .{n.role});
+        if (n.level > 0) try w.print("[{d}]", .{n.level});
+        try w.print(" \"{f}\"", .{std.zig.fmtString(n.label)});
         if (n.value.len > 0) try w.print(" = \"{f}\"", .{std.zig.fmtString(n.value)});
         if (n.description.len > 0) try w.print(" ({f})", .{std.zig.fmtString(n.description)});
         if (n.shortcut.len > 0) try w.print(" keys \"{f}\"", .{std.zig.fmtString(n.shortcut)});
@@ -481,4 +493,24 @@ test "#747: a large text's window is copied with the node, its edits' text too" 
     try std.testing.expectEqual(6, w.caret);
     try std.testing.expectEqualStrings("zë", w.edits[0].inserted);
     try std.testing.expect(w.edits.ptr != &edits);
+}
+
+test "#1046: a heading's level prints after its role; 0 or past 6 is level 2, other roles keep none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t: Tree = .{};
+    _ = try t.add(a, .{ .role = .heading, .label = "Account", .level = 3, .bounds = r(0, 0, 10, 10) }, .{});
+    _ = try t.add(a, .{ .role = .heading, .label = "A", .bounds = r(0, 0, 10, 10) }, .{});
+    _ = try t.add(a, .{ .role = .heading, .label = "B", .level = 9, .bounds = r(0, 0, 10, 10) }, .{});
+    _ = try t.add(a, .{ .role = .label, .label = "C", .level = 4, .bounds = r(0, 0, 10, 10) }, .{});
+    try testing.expectEqual(3, t.nodes.items[0].level);
+    try testing.expectEqual(2, t.nodes.items[1].level);
+    try testing.expectEqual(2, t.nodes.items[2].level);
+    try testing.expectEqual(0, t.nodes.items[3].level);
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try write(t.nodes.items[0..1], &w);
+    try write(t.nodes.items[3..4], &w);
+    try testing.expectEqualStrings("heading[3] \"Account\" @0,0 10x10\nlabel \"C\" @0,0 10x10\n", w.buffered());
 }
