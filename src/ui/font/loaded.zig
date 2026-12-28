@@ -10,12 +10,17 @@
 //! builder draw with it as with the bundled fonts. A family's other
 //! files go in `styles` (bold, italic), so styled text uses them.
 //!
+//!     var sans: zui.fonts.Sans = undefined; // the bundled fonts, kept
+//!     try sans.init(&ui);                   // registered, so unloading works
 //!     const brand = try zui.fonts.loadFile(&ui, gpa, io, "Brand.ttf", .{ .fallbacks = ui.faces });
-//!     defer brand.unload(&ui) catch {};
+//!     defer brand.unload(&ui) catch unreachable;
 //!     ui.faces = brand.faces();
 //!
 //! `unload` takes it out of the glyph cache and frees it: call it once
-//! no frame still to be drawn uses it.
+//! no frame still to be drawn uses it, and once no face still in use
+//! holds it: another loaded font's `fallbacks` or `styles` borrow it, as
+//! `ui.faces` does, so those go first. The only font registered can't
+//! be unloaded (`error.LastFont`).
 //!
 //! Spec: https://learn.microsoft.com/en-us/typography/opentype/spec/name
 
@@ -38,7 +43,7 @@ pub const Options = struct {
     fallbacks: []const text.Face = &.{},
 };
 
-pub const Error = Font.Error || error{ OutOfMemory, TooLarge, TooManyFallbacks };
+pub const Error = Font.Error || error{ OutOfMemory, TooLarge, TooManyFallbacks, TooManyFonts };
 
 /// A font loaded at run time; at a fixed address (`load` gives a
 /// pointer) while the `Ui` draws with it.
@@ -81,6 +86,8 @@ pub const Loaded = struct {
     /// Takes it out of `ui`'s glyph cache and frees it. Glyphs a draw
     /// list still names draw as another registered font's (never past
     /// its memory); `error.LastFont` when it is the only font there.
+    /// Faces borrowing it (`face`, `faces`, another loaded font's
+    /// `fallbacks` or `styles`) must be let go of first.
     pub fn unload(l: *Loaded, ui: *Ui) error{LastFont}!void {
         try ui.glyphs.dropFont(l.id);
         const gpa = l.gpa;
@@ -102,6 +109,9 @@ pub fn load(ui: *Ui, gpa: std.mem.Allocator, bytes: []const u8, opts: Options) E
         if (names.family(t, &l.name_buf)) |n| l.family_len = n.len;
         if (names.style(t, &l.style_buf)) |n| l.style_len = n.len;
     }
+    // Ids aren't reused (a draw list may still name an unloaded one):
+    // past the last one, no more (review of #1026).
+    if (ui.glyphs.fonts.items.len > std.math.maxInt(u16)) return error.TooManyFonts;
     l.id = try ui.glyphs.addFont(l.font);
     l.list_len = 1 + opts.fallbacks.len;
     for (opts.fallbacks, 1..) |fb, k| l.list[k] = fb;

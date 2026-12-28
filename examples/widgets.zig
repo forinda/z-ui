@@ -1196,11 +1196,17 @@ test "widgets: Settings › Count shortcut records Ctrl+J; Ctrl+J counts from th
     try ui.run(testing.io, &w3, &app, App.build);
     try testing.expectEqual(0, app.clicks); // recorded, not fired
     try testing.expectEqualStrings("Control+J", find(&ui, .text_input, "Count shortcut").?.value);
+    // Each shortcut on its own run (review of #1044): Ctrl+J counts,
+    // Ctrl+K, the one it replaced, doesn't.
     var w4: zui.headless.Window = try .open(gpa, 720, 480, 1);
     defer w4.close();
     w4.inject(.{ .key = .{ .sym = .j, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
-    w4.inject(.{ .key = .{ .sym = .k, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
     try ui.run(testing.io, &w4, &app, App.build);
+    try testing.expectEqual(1, app.clicks);
+    var w5: zui.headless.Window = try .open(gpa, 720, 480, 1);
+    defer w5.close();
+    w5.inject(.{ .key = .{ .sym = .k, .code = 0, .pressed = true, .mods = .{ .ctrl = true } } });
+    try ui.run(testing.io, &w5, &app, App.build);
     try testing.expectEqual(1, app.clicks);
 }
 

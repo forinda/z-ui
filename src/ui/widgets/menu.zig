@@ -641,8 +641,12 @@ pub fn menuBar(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
     // A modal dialog over the bar keeps the keyboard: its keys are off.
     const reachable = menus_.len > 0 and f.input.?.inTrap(tids[0]);
     if (opts.keys and reachable) for (f.events, 0..) |e, n| switch (e) {
-        // A shortcut field recording keeps every key (#1044).
-        .key => |k| if (!f.keysKept(n)) {
+        // A shortcut field recording keeps every key (#1044): no menu
+        // opens, and Alt held across it isn't Alt alone after it (review).
+        .key => |k| if (f.keysKept(n)) {
+            st.alt_down = false;
+            st.alt_alone = false;
+        } else {
             if (k.sym == .alt_left or k.sym == .alt_right) {
                 if (k.pressed and !k.repeat) {
                     st.alt_down = true;

@@ -3490,12 +3490,17 @@ fn sendUserTime(w: *Window) Error!void {
 /// `_NET_STARTUP_INFO`'s `new:` (when the out buffer has room: the id
 /// works without it), answered at once for `takeLaunchToken` by `req`.
 pub fn launchToken(w: *Window, req: u32) Error!bool {
+    // Review of #1040: an orphan's parent and connection are gone.
+    if (w.orphaned) return false;
     const top = w.firstWindow();
     const name: []const u8 = if (top.class_len > 0) std.mem.sliceTo(top.class[0..top.class_len], 0) else "zui";
     top.launch_seq +%= 1;
     var idb: [ewmh.max_startup_id]u8 = undefined;
     const pid = linux.getpid();
     const id = std.fmt.bufPrint(&idb, "{s}-{d}-{d}_TIME{d}", .{ name, pid, top.launch_seq, top.input_time }) catch return top.launch_answers.push(.{ .request = req, .token = null });
+    // One the app couldn't hand on (past `launch.max_token`) isn't
+    // announced either (review of #1040).
+    const token = launch.Token.of(req, .startup_id, id) orelse return top.launch_answers.push(.{ .request = req, .token = null });
     if (!top.gone and !top.orphaned) {
         var buf: [ewmh.max_startup_new_bytes]u8 = undefined;
         if (ewmh.startupNewChunks(&buf, id, name, top.conn.setup.screen_number)) |chunks| {
@@ -3509,7 +3514,7 @@ pub fn launchToken(w: *Window, req: u32) Error!bool {
             }
         }
     }
-    return top.launch_answers.push(.{ .request = req, .token = launch.Token.of(req, .startup_id, id) });
+    return top.launch_answers.push(.{ .request = req, .token = token });
 }
 
 /// The oldest launch token made (`launchToken`), null for none.
@@ -9522,6 +9527,7 @@ test "x11: #929: the first window retired: unmapped, withdrawn, its XID kept; th
     f.flusher = null;
     w.close();
     try testing.expect(o.orphaned and o.gone and !o.canDraw());
+    try testing.expect(!try o.launchToken(1)); // review of #1040: its connection is gone
     try testing.expectError(error.Disconnected, o.frame());
     try o.present(undefined, null);
     try o.request(.minimize);
@@ -11256,6 +11262,27 @@ test "#1040: x11: a launch token is a startup id at the latest input's time, ann
     var msg: [256]u8 = undefined;
     const sent = try std.fmt.bufPrint(&msg, "new: ID=\"{s}\" NAME=\"org.zui.Test\" SCREEN=0", .{id});
     try testing.expectEqualStrings(sent, try startupSent(f, w.window, w.root, &buf));
+}
+
+test "#1040 review: x11: a startup id past what a token holds is answered none and not announced" {
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try mappedOn(f);
+    defer w.close();
+    defer f.flusher = null;
+    // An app id making the id 256 bytes: "<id>-<pid>-1_TIME1234".
+    const pid_len = std.fmt.count("{d}", .{linux.getpid()});
+    var idb: [255]u8 = @splat('b');
+    @memcpy(idb[0..4], "org.");
+    try w.setAppId(idb[0 .. 256 - 1 - pid_len - 11]);
+    w.input_time = 1234;
+    try testing.expect(try w.launchToken(3));
+    const a = w.takeLaunchToken().?;
+    try testing.expectEqual(3, a.request);
+    try testing.expectEqual(null, a.token);
+    try f.waitSeq(w.conn.sent);
+    var out: [4]Sent = undefined;
+    try testing.expectEqual(0, sentOfType(f, f.atom("_NET_STARTUP_INFO_BEGIN"), &out).len);
 }
 
 test "x11: activate with another launch's startup id: _NET_ACTIVE_WINDOW at its time and its remove; before mapping the remove at once; without a window manager the remove alone; an empty token neither" {

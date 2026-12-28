@@ -29,7 +29,10 @@
 //! ponytail: `action.dispatch` matches one stroke, so a chord the field
 //! records is the app's to match (a later `action` chord type); the
 //! context menu's Menu and Shift+F10 still open while it records; no
-//! check that a shortcut is already taken.
+//! check that a shortcut is already taken; in the frame Enter starts it,
+//! a menu bar built before the field still hears that frame's later keys
+//! (F10 typed in the same frame as Enter): the field's claim comes from
+//! the next frame on.
 //!
 //! Spec: https://developer.gnome.org/hig/patterns/feedback/keyboard.html
 
@@ -122,26 +125,42 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
     if (opts.disabled) {
         st.recording = false;
     } else {
-        // A click: starts it, or ends it (kept) while it records.
-        if (i.clicked) {
-            if (st.recording) {
-                if (st.pending.len > 0) value.* = st.pending;
-                st.recording = false;
-                result = .kept;
-            } else {
-                st.* = .{ .recording = true };
-                result = .started;
-            }
-        }
-        for (f.events, 0..) |e, n| if (e == .key and common.sentTo(f, n, id, i)) {
-            const k = e.key;
-            if (!st.recording) {
-                if (k.pressed and !k.repeat and (k.sym == .enter or k.sym == .space) and strokeMods(k.mods) == Mods{}) {
+        // The click (its left release) taken in event order with the
+        // keys (review of #1044): a stroke before it is kept, one after
+        // isn't.
+        var click_at: ?usize = null;
+        if (i.clicked) for (f.events, 0..) |e, n| {
+            if (e == .pointer_button and e.pointer_button.button == .left and !e.pointer_button.pressed) click_at = n;
+        };
+        // Keys this frame's recording took: kept from the app even when
+        // it ends in this frame (review of #1044).
+        var took = false;
+        // A Tab recorded after Enter began it in this frame moved the
+        // focus on before the field heard it: taken back.
+        var tab_taken = false;
+        for (f.events, 0..) |e, n| {
+            if (click_at == n) {
+                if (st.recording) {
+                    if (st.pending.len > 0) value.* = st.pending;
+                    st.recording = false;
+                    result = .kept;
+                } else {
                     st.* = .{ .recording = true };
                     result = .started;
                 }
                 continue;
             }
+            if (e != .key or !common.sentTo(f, n, id, i)) continue;
+            const k = e.key;
+            if (!st.recording) {
+                if (k.pressed and !k.repeat and (k.sym == .enter or k.sym == .space) and strokeMods(k.mods) == Mods{}) {
+                    st.* = .{ .recording = true };
+                    result = .started;
+                    took = true;
+                }
+                continue;
+            }
+            took = true;
             if (isModifier(k.sym)) {
                 st.held = strokeMods(k.mods);
                 continue;
@@ -161,18 +180,20 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
                 continue;
             }
             if (k.sym == .escape) f.escape_taken = true;
+            if (k.sym == .tab) tab_taken = true;
             if (st.pending.len < cap) {
                 st.pending.keys[st.pending.len] = .{ .key = k.sym, .mods = strokeMods(k.mods) };
                 st.pending.len += 1;
             }
             st.held = .{};
-        };
+        }
+        if (tab_taken and st.recording and !i.focused) f.focus(id);
         // Leaving the field ends it, as it was.
-        if (st.recording and !i.focused and result != .started) {
+        if (st.recording and !i.focused and result != .started and !tab_taken) {
             st.recording = false;
             result = .cancelled;
         }
-        if (st.recording) f.keepKeys(id);
+        if (st.recording or took) f.keepKeys(id);
     }
 
     // The box, as a text field's.
@@ -186,6 +207,8 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
     const inner: Rect = .{ .x = rect.x + pad, .y = rect.y, .w = @max(0, rect.w - 2 * pad), .h = rect.h };
     const shown = if (st.recording) st.pending.strokes() else value.strokes();
     var x = inner.x;
+    // Caps past the box are cut, not drawn over what's beside it.
+    try f.draw(.{ .push_clip = inner });
     if (shown.len > 0) {
         try shortcut_label.shortcutLabel(f, .{ .x = x, .y = inner.y, .w = inner.w, .h = inner.h }, shown, .{ .chord = true, .describe = false, .disabled = opts.disabled });
         x += try shortcut_label.width(f, shown, true);
@@ -203,6 +226,7 @@ pub fn shortcutField(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rec
         break :blk w.buffered();
     } else if (shown.len == 0) "None" else "";
     if (hint.len > 0) try label.draw(f, .{ .x = x, .y = inner.y, .w = @max(0, inner.x + inner.w - x), .h = inner.h }, hint, .{ .color = c.text_muted });
+    try f.draw(.pop_clip);
 
     try f.describe(.{
         .id = if (opts.disabled) .none else id,
@@ -438,4 +462,99 @@ test "#1044: while it records, F10 and Alt are strokes, not the menu bar's" {
     try Bar.build(&f, &v);
     try testing.expectEqualStrings("F10", nodeOf(&f).?.value);
     for (f.semantics.nodes.items) |n| if (n.role == .menuitem) try testing.expect(!n.state.focused);
+}
+
+test "#1044 review: literal, the finishing click is taken in order: a stroke before it kept, one after it not" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Bench.opts = .{ .label = "Save", .literal = true, .max_strokes = 2 };
+    defer Bench.opts = .{ .label = "Save" };
+    var v: Chord = .{};
+    try recording(&t, &v);
+    press(&t, .k, .{ .ctrl = true });
+    var f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    press(&t, .s, .{ .ctrl = true });
+    t_ui.click(&t.ui, 50, 20);
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.kept, try Bench.build(&f, &v));
+    try testing.expectEqual(2, v.len);
+    try testing.expectEqual(Key.s, v.keys[1].key);
+    // Again: the click first, then a key: the key isn't a stroke.
+    try recording(&t, &v);
+    press(&t, .j, .{ .ctrl = true });
+    f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    t_ui.click(&t.ui, 50, 20);
+    press(&t, .m, .{ .ctrl = true });
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.kept, try Bench.build(&f, &v));
+    try testing.expectEqual(1, v.len);
+    try testing.expectEqual(Key.j, v.keys[0].key);
+}
+
+test "#1044 review: Enter, Ctrl+S, Enter in one frame records Ctrl+S and doesn't save" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    Bench.opts = .{ .label = "Save" };
+    Bench.acts = &.{.{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) }};
+    defer Bench.acts = &.{};
+    var v: Chord = .{};
+    var f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(300, 60, 1);
+    _ = try Bench.build(&f, &v);
+    t_ui.key(&t.ui, .enter);
+    press(&t, .s, .{ .ctrl = true });
+    t_ui.key(&t.ui, .enter);
+    f = try t.frame(300, 60, 1);
+    try testing.expectEqual(.kept, try Bench.build(&f, &v));
+    try testing.expectEqual(Key.s, v.keys[0].key);
+    try testing.expectEqual(0, Bench.fired);
+}
+
+test "#1044 review: Enter then Tab in one frame: Tab recorded, the focus kept" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const B = struct {
+        fn build(f: *Ui.Frame, v: *Chord) !Result {
+            const r = try shortcutField(f, @src(), field, v, .{ .label = "Save" });
+            _ = try @import("button.zig").button(f, @src(), .{ .x = 10, .y = 50, .w = 80, .h = 30 }, "Next", .{});
+            try f.end();
+            return r;
+        }
+    };
+    var v: Chord = .{};
+    var f = try t.frame(300, 100, 1);
+    _ = try B.build(&f, &v);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(300, 100, 1);
+    _ = try B.build(&f, &v);
+    t_ui.key(&t.ui, .enter);
+    t_ui.key(&t.ui, .tab);
+    f = try t.frame(300, 100, 1);
+    try testing.expectEqual(.started, try B.build(&f, &v));
+    f = try t.frame(300, 100, 1);
+    _ = try B.build(&f, &v);
+    try testing.expectEqualStrings("Tab", nodeOf(&f).?.value);
+    try testing.expect(nodeOf(&f).?.state.focused);
+}
+
+test "#1044 review: the key caps are cut at the field's box" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var v: Chord = .{ .keys = @splat(.{ .key = .page_down, .mods = .{ .ctrl = true, .shift = true, .alt = true } }), .len = max_strokes };
+    var f = try t.frame(300, 60, 1);
+    _ = try shortcutField(&f, @src(), .{ .x = 10, .y = 10, .w = 60, .h = 32 }, &v, .{});
+    var clipped = false;
+    for (f.list.commands.items) |c| if (c == .push_clip and c.push_clip.x >= 10 and c.push_clip.x + c.push_clip.w <= 70) {
+        clipped = true;
+    };
+    try testing.expect(clipped);
+    try f.end();
 }

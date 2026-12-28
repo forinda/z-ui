@@ -201,8 +201,10 @@ pub const Input = struct {
             in.regions_scale = in.next_scale;
             in.regions_base = in.next_base;
             in.keeps_keys = in.keeps_keys_next;
-            in.keeps_keys_next = .none;
         }
+        // A held rebuild asks its claim again: one the first build made
+        // and this one doesn't is gone (review of #1044).
+        in.keeps_keys_next = .none;
         in.next.clearRetainingCapacity();
         in.next_scale = scale;
         in.next_base = std.math.maxInt(usize);

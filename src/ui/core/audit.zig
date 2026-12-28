@@ -54,6 +54,8 @@ pub const Rule = enum {
     focus_order,
     hidden_focus,
     relation,
+    /// A heading with no words (#1046).
+    heading,
 
     /// The WCAG 2.2 success criterion it checks.
     pub fn criterion(r: Rule) []const u8 {
@@ -63,6 +65,7 @@ pub const Rule = enum {
             .contrast => "1.4.3",
             .focus_order => "2.4.3",
             .hidden_focus => "2.4.11",
+            .heading => "2.4.6",
         };
     }
 };
@@ -173,8 +176,8 @@ pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
             try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
         // A heading with no words heads nothing a screen reader can say
         // (#1046; WCAG 2.4.6).
-        if (n.role == .heading and std.mem.trim(u8, n.label, " ").len == 0 and n.labelled_by == .none)
-            try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "an empty heading: say what it heads" });
+        if (n.role == .heading and !hasWords(in.nodes, n))
+            try out.append(a, .{ .rule = .heading, .node = n, .bounds = n.bounds, .detail = "an empty heading: say what it heads" });
         if (interactive(n.role)) {
             // Through a transform its sides as drawn at their least (#954).
             const sides = n.target orelse [2]f32{ n.bounds.w, n.bounds.h };
@@ -386,19 +389,38 @@ fn background(f: *Ui.Frame) !void {
     try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
 }
 
-test "#1046: name: an empty heading is found; one with words isn't" {
+/// Whether a heading says something: its own label, or the label of
+/// the node it's labelled by, with more than white space.
+fn hasWords(nodes: []const Node, n: Node) bool {
+    const blank = " \t\r\n";
+    if (std.mem.trim(u8, n.label, blank).len > 0) return true;
+    if (n.labelled_by == .none) return false;
+    for (nodes) |m| if (m.id == n.labelled_by) return std.mem.trim(u8, m.label, blank).len > 0;
+    return false;
+}
+
+test "#1046: an empty heading is found (white space, labelled by an empty label); one with words isn't" {
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
     var fs = try auditOf(&t, 200, 100, struct {
         fn do(f: *Ui.Frame) !void {
             try background(f);
-            try f.describe(.{ .role = .heading, .label = " ", .level = 2, .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 30 } });
-            try f.describe(.{ .role = .heading, .label = "Account", .level = 2, .bounds = .{ .x = 0, .y = 30, .w = 200, .h = 30 } });
+            try f.describe(.{ .role = .heading, .label = " ", .level = 2, .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 10 } });
+            try f.describe(.{ .role = .heading, .label = "\t\n", .level = 2, .bounds = .{ .x = 0, .y = 10, .w = 200, .h = 10 } });
+            try f.describe(.{ .role = .heading, .label = "Account", .level = 2, .bounds = .{ .x = 0, .y = 20, .w = 200, .h = 10 } });
+            const empty = f.id(@src(), 0);
+            const named = f.id(@src(), 1);
+            try f.describe(.{ .id = empty, .role = .label, .label = "", .bounds = .{ .x = 0, .y = 30, .w = 200, .h = 10 } });
+            try f.describe(.{ .id = named, .role = .label, .label = "Network", .bounds = .{ .x = 0, .y = 40, .w = 200, .h = 10 } });
+            try f.describe(.{ .role = .heading, .labelled_by = empty, .level = 2, .bounds = .{ .x = 0, .y = 50, .w = 200, .h = 10 } });
+            try f.describe(.{ .role = .heading, .labelled_by = named, .level = 2, .bounds = .{ .x = 0, .y = 60, .w = 200, .h = 10 } });
         }
     }{});
     defer fs.deinit();
-    try testing.expectEqual(1, count(fs, .name));
+    try testing.expectEqual(3, count(fs, .heading));
+    try testing.expectEqual(0, count(fs, .name));
+    try testing.expectEqualStrings("2.4.6", Rule.heading.criterion());
 }
 
 test "#1018: name: a tree or list item with no name is found" {

@@ -726,6 +726,10 @@ pub const Windows = struct {
     launch_asked: [launch.max_pending]u32 = undefined,
     launch_asked_n: usize = 0,
     launch_answers: launch.Answers = .{},
+    /// Sent to the platform window and not yet answered: with those asked
+    /// and those waiting, never more than `launch.max_pending`, so every
+    /// answer has room (review of #1040).
+    launch_inflight: usize = 0,
     /// A frame asked to lock the session (true) or end the lock (false),
     /// done on `run`'s next turn; where the lock is as of that turn.
     lock_ask: ?bool = null,
@@ -1528,7 +1532,7 @@ pub const Frame = struct {
     /// passes an environment). A platform without them answers none.
     pub fn launchToken(f: *Frame) ?u32 {
         const ws = f.windows orelse return null;
-        if (ws.launch_asked_n == launch.max_pending) return null;
+        if (ws.launch_asked_n + ws.launch_answers.len + ws.launch_inflight >= launch.max_pending) return null;
         const req = ws.launch_next;
         ws.launch_next +%= 1;
         if (ws.launch_next == 0) ws.launch_next = 1;
@@ -4674,6 +4678,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 timeout = 0;
             };
             if (ui.windows.queued.items.len > 0 or (redo_main and window.canDraw())) timeout = 0;
+            // An answer the backend gave at once (X11's launch token) has
+            // no fd to wake the wait: the main window hears it now.
+            if (ui.windows.launch_answers.len > 0 and ui.windows.hearer() == .main and window.canDraw()) timeout = 0;
             // A lock or unlock asked: done next turn, whatever was drawn.
             if (ui.windows.lock_ask != null) timeout = 0;
             if (ui.zone_reloaded) timeout = 0; // read in a frame: the next turn tells every window
@@ -5112,12 +5119,13 @@ fn launchTokens(ui: *Ui, window: anytype) !void {
     const ws = &ui.windows;
     for (ws.launch_asked[0..ws.launch_asked_n]) |id| {
         const sent = if (@hasDecl(W, "launchToken")) try window.launchToken(id) else false;
-        if (!sent) _ = ws.launch_answers.push(.{ .request = id, .token = null });
+        if (sent) ws.launch_inflight += 1 else _ = ws.launch_answers.push(.{ .request = id, .token = null });
     }
     ws.launch_asked_n = 0;
     if (@hasDecl(W, "takeLaunchToken")) while (ws.launch_answers.len < launch.max_pending) {
         const a = window.takeLaunchToken() orelse break;
         _ = ws.launch_answers.push(a);
+        ws.launch_inflight -|= 1;
     };
 }
 
@@ -12307,6 +12315,18 @@ test "#1040: a launch token asked in a frame is heard in a later one, by its id;
             try testing.expectEqualStrings("XDG_ACTIVATION_TOKEN", app.env);
         }
     }
+}
+
+test "#1040 review: a launch token is refused while those asked, sent and waiting fill the answers' room" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    for (0..5) |k| _ = ui.windows.launch_answers.push(.{ .request = @intCast(k + 100), .token = null });
+    ui.windows.launch_inflight = 2;
+    ui.hold_events = true; // the answers stay waiting for this frame
+    var f = try ui.begin(20, 10, 1);
+    try testing.expect(f.launchToken() != null);
+    try testing.expectEqual(null, f.launchToken());
+    try f.end();
 }
 
 test "review of #719: a window raised in the frame that opens it is raised once it opens" {

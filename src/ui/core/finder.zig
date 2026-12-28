@@ -79,6 +79,10 @@ pub const Query = struct {
             try w.print("{s}description \"{s}\"", .{ sep, d });
             sep = ", ";
         }
+        if (q.level) |l| {
+            try w.print("{s}level {d}", .{ sep, l });
+            sep = ", ";
+        }
         inline for (@typeInfo(State).@"struct".field_names) |name| {
             if (@field(q.state, name)) {
                 try w.print("{s}{s}", .{ sep, name });
@@ -346,4 +350,10 @@ test "#683: focus gives a node the keys; typeText and press go to it" {
         }
     }{ .n = agree });
     try testing.expect((try Finder.of(&r.ui).one(.{ .label = "Agree" })).state.hovered);
+}
+
+test "#1046 review: a query's level is in what a failure says it looked for" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("level 2", try std.fmt.bufPrint(&buf, "{f}", .{Query{ .level = 2 }}));
+    try testing.expectEqualStrings("role heading, level 1", try std.fmt.bufPrint(&buf, "{f}", .{Query{ .role = .heading, .level = 1 }}));
 }
