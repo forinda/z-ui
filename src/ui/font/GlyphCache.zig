@@ -129,6 +129,12 @@ pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
 /// its variable instances) now holds a font on other bytes, so a draw
 /// list still naming one never reads freed memory. Ids aren't reused.
 /// `error.LastFont` when no font on other bytes is registered.
+///
+/// Only for bytes about to be freed: every font registered on them is
+/// moved, so a font on bytes something else still reads (the bundled
+/// fonts, embedded and shared by every face set; another live font's)
+/// is never dropped. Those need no dropping: their bytes stay, and
+/// `clear` alone frees the masks.
 // ponytail: clears every font's masks, not only its; unloading is rare.
 pub fn dropFont(c: *GlyphCache, id: FontId) error{LastFont}!void {
     if (id >= c.fonts.items.len) return;

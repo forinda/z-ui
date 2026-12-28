@@ -21,7 +21,10 @@
 //! holds it: `ui.faces` and `styles` borrow it, so those go first. One
 //! another loaded font holds among its `fallbacks` refuses (`InUse`)
 //! until that one is unloaded; the only font registered can't be
-//! unloaded (`error.LastFont`).
+//! unloaded (`error.LastFont`). A face on bytes the app keeps (the
+//! bundled fonts, embedded) is never unloaded or dropped
+//! (`GlyphCache.dropFont`): its bytes aren't freed, and dropping moves
+//! every font on them, a new face set's copy too.
 //!
 //! Spec: https://learn.microsoft.com/en-us/typography/opentype/spec/name
 
