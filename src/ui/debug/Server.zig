@@ -127,6 +127,7 @@ const audit = @import("../core/audit.zig");
 const Log = @import("log.zig");
 const Events = @import("events.zig");
 const Values = @import("Values.zig");
+const Methods = @import("Methods.zig");
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -176,6 +177,9 @@ pid: i32 = 0,
 /// The app's values the console reads and sets (#946, `Ui.values`):
 /// `run` sets it before each poll.
 values: ?*Values = null,
+/// The app's own methods (#1027, `Ui.methods`): `run` sets it before
+/// each poll.
+methods: ?*Methods = null,
 /// Each window's actions as its last frame dispatched them (#946).
 acts: [max_action_windows]?Acts = @splat(null),
 /// Actions a client fired, for each window's next frame (`takeFired`).
@@ -1339,6 +1343,11 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         return false;
     }
     if (std.mem.eql(u8, m, "set")) return s.setRequest(client, id, params);
+    if (std.mem.eql(u8, m, "methods")) {
+        try s.replyResult(client, id, MethodList{ .methods = s.methods });
+        return false;
+    }
+    if (std.mem.startsWith(u8, m, Methods.prefix)) return s.appMethod(client, id, arena, m, req.object.get("params"));
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
@@ -1429,6 +1438,24 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     }
     try s.replyResult(client, id, true);
     return true;
+}
+
+/// An app's method (#1027): its params checked, its handler run on this
+/// (the frame's) thread, its JSON result or error sent; true (a frame)
+/// for one that writes and ran.
+fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, name: []const u8, params: ?std.json.Value) error{OutOfMemory}!bool {
+    const ms = s.methods orelse return s.fail(client, id, -32601, "method not found");
+    const e = ms.find(name) orelse return s.fail(client, id, -32601, "method not found");
+    switch (try Methods.run(e, arena, params)) {
+        .ok => |json| try s.replyRaw(client, id, json),
+        .invalid_params => return s.invalid(client, id),
+        .bad_result => return s.fail(client, id, -32603, "result too large or not JSON"),
+        .failed => |why| {
+            try s.replyErrorText(client, id, -32000, why);
+            return e.writes; // it may have changed things before it failed
+        },
+    }
+    return e.writes;
 }
 
 fn fail(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!bool {
@@ -1550,6 +1577,32 @@ const ValueList = struct {
     }
 };
 
+/// The app's methods as `methods` gives them (#1027): name,
+/// description, params (the schema, as the app gave it: checked JSON)
+/// and writes.
+const MethodList = struct {
+    methods: ?*const Methods,
+
+    pub fn jsonStringify(x: MethodList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        if (x.methods) |ms| for (ms.entries.items) |e| {
+            try w.beginObject();
+            try w.objectField("name");
+            try w.write(e.name);
+            try w.objectField("description");
+            try w.write(e.description);
+            try w.objectField("params");
+            try w.beginWriteRaw();
+            try w.writer.writeAll(e.params);
+            w.endWriteRaw();
+            try w.objectField("writes");
+            try w.write(e.writes);
+            try w.endObject();
+        };
+        try w.endArray();
+    }
+};
+
 /// The actions as `actions` gives them (#946).
 const ActList = struct {
     acts: []const Act,
@@ -1650,6 +1703,27 @@ fn replyResult(s: *Server, client: usize, id: ?[]const u8, result: anytype) erro
     w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id_text}) catch return error.OutOfMemory;
     std.json.Stringify.value(result, .{}, w) catch return error.OutOfMemory;
     w.writeAll("}\n") catch return error.OutOfMemory;
+    try s.send(client, out.written());
+}
+
+/// A result that is JSON already (an app method's, checked).
+fn replyRaw(s: *Server, client: usize, id: ?[]const u8, json: []const u8) error{OutOfMemory}!void {
+    const id_text = id orelse return;
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}\n", .{ id_text, json }) catch return error.OutOfMemory;
+    try s.send(client, out.written());
+}
+
+/// An error whose message is the app's text, escaped.
+fn replyErrorText(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
+    const id_text = id orelse return;
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_text, code }) catch return error.OutOfMemory;
+    std.json.Stringify.value(message, .{}, w) catch return error.OutOfMemory;
+    w.writeAll("}}\n") catch return error.OutOfMemory;
     try s.send(client, out.written());
 }
 

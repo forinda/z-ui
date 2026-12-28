@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const testing = std.testing;
 const Server = @import("Server.zig");
 const Ui = @import("../core/Ui.zig");
+const Methods = @import("Methods.zig");
 const Headless = @import("../platform/headless/Window.zig");
 const png = @import("../render/png.zig");
 
@@ -2168,4 +2169,80 @@ test "#839: a State exposed is listed and set over the debug socket; the window 
     try testing.expectEqual(2, list[0].object.get("value").?.integer);
     try testing.expect((try s.reply(arena)).object.get("result").?.bool);
     try testing.expectEqual(5, app.seen);
+}
+
+/// The app's own methods for #1027's tests: its zoom as JSON, a rename
+/// that writes, one that fails saying why.
+const MethodApp = struct {
+    console: ConsoleApp = .{},
+    fn state(a: *MethodApp, call: *Methods.Call) !void {
+        try std.json.Stringify.value(.{ .zoom = a.console.zoom, .title = a.console.title }, .{}, call.out);
+    }
+    fn setZoom(a: *MethodApp, call: *Methods.Call) !void {
+        const v = call.params.get("zoom") orelse {
+            call.why = "give a \"zoom\"";
+            return error.InvalidParams;
+        };
+        if (v != .integer) return error.InvalidParams;
+        a.console.zoom = v.integer;
+    }
+    fn register(a: *MethodApp, ui: *Ui) !void {
+        try ui.methods.add(.{ .name = "app.state", .description = "Zoom and title.", .params = "{\"type\":\"object\",\"properties\":{}}" }, a, state);
+        try ui.methods.add(.{ .name = "app.set_zoom", .description = "Sets the zoom.", .params = "{\"type\":\"object\",\"properties\":{\"zoom\":{\"type\":\"integer\"}},\"required\":[\"zoom\"]}", .writes = true }, a, setZoom);
+    }
+};
+
+test "#1027: methods lists the app's with their schemas; a call answers its JSON; a write is seen by the next frame" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"methods\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.state\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":5}}");
+    try runConsole(&s, &app.console);
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("app.state", list[0].object.get("name").?.string);
+    try testing.expectEqualStrings("Zoom and title.", list[0].object.get("description").?.string);
+    try testing.expectEqualStrings("object", list[0].object.get("params").?.object.get("type").?.string);
+    try testing.expect(!list[0].object.get("writes").?.bool);
+    try testing.expect(list[1].object.get("writes").?.bool);
+    const st = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqual(1, st.get("zoom").?.integer);
+    try testing.expectEqualStrings("Untitled", st.get("title").?.string);
+    try testing.expect((try s.reply(arena)).object.get("result").? == .null);
+    try testing.expectEqual(5, app.console.seen); // the frame after the write saw it
+}
+
+test "#1027: an unknown method, params that aren't an object or nest too deep, and a handler's error in its words" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.nope\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":[1]}");
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":");
+    for (0..Methods.max_depth + 4) |_| try deep.append(arena, '[');
+    for (0..Methods.max_depth + 4) |_| try deep.append(arena, ']');
+    try deep.appendSlice(arena, "}}");
+    s.send(deep.items);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"app.set_zoom\",\"params\":{}}");
+    try runConsole(&s, &app.console);
+    try testing.expectEqualStrings("method not found", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("give a \"zoom\"", errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, app.console.zoom);
 }

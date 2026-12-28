@@ -23,6 +23,7 @@ pub const Server = @import("Server.zig");
 pub const discover = @import("discover.zig");
 /// Values an app shows the debug console by name (#946): `Ui.values`.
 pub const Values = @import("Values.zig");
+pub const Methods = @import("Methods.zig");
 /// A `std.Options.logFn`: each line kept for debug clients, then
 /// written as std's default does.
 pub const logFn = log.logFn;

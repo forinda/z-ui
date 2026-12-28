@@ -47,6 +47,7 @@ const locales = @import("locale.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 const Values = @import("../debug/Values.zig");
+const Methods = @import("../debug/Methods.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
@@ -330,6 +331,9 @@ debug_tried: bool = false,
 /// The app's values a debug client reads and sets (#946,
 /// `zui.debug.Values`): `run` hands them to the debug server.
 values: Values,
+/// The app's own debug-server methods (#1027, `zui.debug.Methods`):
+/// `run` hands them to the debug server; zui-mcp lists them as tools.
+methods: Methods,
 /// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
 /// what the debug socket is named by (#944; empty, the program's name).
 /// `singleInstance` sets it to a copy of its own when empty.
@@ -3499,7 +3503,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -4225,6 +4229,7 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.methods.deinit();
     ui.reads.deinit();
     // A `Resource` or `Persisted` left attached would be polled after it went.
     std.debug.assert(ui.pollers.items.len == 0);
@@ -4505,6 +4510,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
+            d.methods = &ui.methods;
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);

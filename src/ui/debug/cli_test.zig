@@ -1030,3 +1030,31 @@ test "#945 review: cli.Real's follow times out when the app never answers its re
     t.join();
     try testing.expectError(error.TimedOut, got);
 }
+
+test "#1027 methods lists an app's own, call sends one its params and prints its JSON; a bad name or params is usage" {
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+        .{ .method = "methods", .reply = .{ .result = "[{\"name\":\"app.document\",\"description\":\"The document.\",\"params\":{},\"writes\":false},{\"name\":\"app.rename\",\"description\":\"\",\"params\":{},\"writes\":true}]" } },
+        .{ .method = "app.document", .reply = .{ .result = "{\"title\":\"Doc\"}" } },
+        .{ .method = "app.rename", .reply = .{ .failed = "give a \"title\"" } },
+    } };
+    defer fake.deinit();
+    var l = runIn(&fake, &one, &.{"methods"});
+    defer l.deinit();
+    try testing.expectEqual(@as(u8, 0), l.code);
+    try testing.expectEqualStrings("app.document  The document.\napp.rename  (writes)\n", l.stdout());
+    var c = runIn(&fake, &one, &.{ "call", "app.document" });
+    defer c.deinit();
+    try testing.expectEqual(@as(u8, 0), c.code);
+    try testing.expectEqualStrings("{}", fake.only("app.document").?.params);
+    try testing.expectEqualStrings("{\"title\":\"Doc\"}\n", c.stdout());
+    var e = runIn(&fake, &one, &.{ "call", "app.rename", "{\"name\":\"x\"}" });
+    defer e.deinit();
+    try testing.expectEqual(@as(u8, 1), e.code);
+    try testing.expectEqualStrings("{\"name\":\"x\"}", fake.only("app.rename").?.params);
+    try has(e.stderr(), "give a \"title\"");
+    for ([_][]const []const u8{ &.{ "call", "tree" }, &.{ "call", "app." }, &.{ "call", "app.x", "[1]" }, &.{ "call", "app.x", "{" }, &.{"call"} }) |args| {
+        var u = runIn(&fake, &one, args);
+        defer u.deinit();
+        try testing.expectEqual(@as(u8, 2), u.code);
+    }
+}
