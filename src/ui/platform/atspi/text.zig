@@ -27,7 +27,7 @@ pub const Granularity = enum(u32) { char, word, sentence, line, paragraph };
 /// by characters, words and lines.
 pub fn hasText(role: semantics.Role) bool {
     return switch (role) {
-        .label, .text_input, .password_input, .search_input, .document, .status, .alert, .tooltip => true,
+        .label, .heading, .text_input, .password_input, .search_input, .document, .status, .alert, .tooltip => true,
         else => false,
     };
 }

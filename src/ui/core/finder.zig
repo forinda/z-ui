@@ -44,6 +44,8 @@ pub const Query = struct {
     description: ?[]const u8 = null,
     /// States the node must have (each true here true there).
     state: State = .{},
+    /// A heading's level (#1046).
+    level: ?u8 = null,
 
     /// Whether `n` is what `q` asks for.
     pub fn matches(q: Query, n: Node) bool {
@@ -51,6 +53,7 @@ pub const Query = struct {
         if (q.label) |l| if (!std.mem.eql(u8, n.label, l)) return false;
         if (q.label_contains) |l| if (std.mem.indexOf(u8, n.label, l) == null) return false;
         if (q.description) |d| if (!std.mem.eql(u8, n.description, d)) return false;
+        if (q.level) |l| if (n.level != l) return false;
         inline for (@typeInfo(State).@"struct".field_names) |name| {
             if (@field(q.state, name) and !@field(n.state, name)) return false;
         }

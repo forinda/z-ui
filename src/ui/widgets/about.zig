@@ -403,7 +403,9 @@ test "#429: the about dialog shows the app's name, version and developer, and ro
     defer s.t.deinit();
     try s.frame();
     try testing.expect(s.node(.dialog, "About Demo") != null);
-    for ([_][]const u8{ "Demo", "1.0.0", "Ada Lovelace" }) |l| try testing.expect(s.node(.label, l) != null);
+    // The name is the dialog's title: a heading (#1046).
+    try testing.expect(s.node(.heading, "Demo") != null);
+    for ([_][]const u8{ "1.0.0", "Ada Lovelace" }) |l| try testing.expect(s.node(.label, l) != null);
     for ([_][]const u8{ "Website", "What's New", "Credits", "Legal" }) |l| try testing.expect(s.node(.button, l) != null);
     try testing.expect(s.node(.button, "Close") != null);
     // Rows with nothing behind them are left out.

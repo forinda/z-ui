@@ -52,6 +52,7 @@ pub const Role = enum(u32) {
     tree_item = 91,
     tree = 65,
     link = 88,
+    heading = 83,
     tool_bar = 63,
     alert = 2,
     panel = 39,
@@ -90,7 +91,7 @@ pub const Role = enum(u32) {
             .toggle_button => "toggle button",
             .password_text => "password text",
             .entry => "entry",
-            .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel => @tagName(r),
+            .dialog, .frame, .image, .label, .list, .menu, .button, .separator, .slider, .table, .text, .application, .grouping, .@"switch", .tree, .link, .alert, .panel, .heading => @tagName(r),
         };
     }
 };
@@ -103,6 +104,7 @@ pub fn of(role: semantics.Role) Role {
         .window => .frame,
         .group => .grouping,
         .label => .label,
+        .heading => .heading,
         .button => .button,
         .checkbox => .check_box,
         .text_input => .text, // ARIA textbox; single-line comes as a state
@@ -327,6 +329,7 @@ test "every zui role maps to the AT-SPI role GTK gives its ARIA role" {
         .{ .window, 23, "frame" },
         .{ .group, 99, "grouping" },
         .{ .label, 29, "label" },
+        .{ .heading, 83, "heading" },
         .{ .button, 43, "button" },
         .{ .checkbox, 7, "check box" },
         .{ .text_input, 61, "text" },

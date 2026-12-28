@@ -171,6 +171,10 @@ pub fn audit(gpa: std.mem.Allocator, in: Input) error{OutOfMemory}!Findings {
         // (#1018), not a target of its own.
         if ((interactive(n.role) or n.role == .treeitem or n.role == .list_item) and n.label.len == 0 and n.labelled_by == .none)
             try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "no name: give it a label" });
+        // A heading with no words heads nothing a screen reader can say
+        // (#1046; WCAG 2.4.6).
+        if (n.role == .heading and std.mem.trim(u8, n.label, " ").len == 0 and n.labelled_by == .none)
+            try out.append(a, .{ .rule = .name, .node = n, .bounds = n.bounds, .detail = "an empty heading: say what it heads" });
         if (interactive(n.role)) {
             // Through a transform its sides as drawn at their least (#954).
             const sides = n.target orelse [2]f32{ n.bounds.w, n.bounds.h };
@@ -380,6 +384,21 @@ fn count(fs: Findings, rule: Rule) usize {
 
 fn background(f: *Ui.Frame) !void {
     try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = f.theme.colors.background } });
+}
+
+test "#1046: name: an empty heading is found; one with words isn't" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var fs = try auditOf(&t, 200, 100, struct {
+        fn do(f: *Ui.Frame) !void {
+            try background(f);
+            try f.describe(.{ .role = .heading, .label = " ", .level = 2, .bounds = .{ .x = 0, .y = 0, .w = 200, .h = 30 } });
+            try f.describe(.{ .role = .heading, .label = "Account", .level = 2, .bounds = .{ .x = 0, .y = 30, .w = 200, .h = 30 } });
+        }
+    }{});
+    defer fs.deinit();
+    try testing.expectEqual(1, count(fs, .name));
 }
 
 test "#1018: name: a tree or list item with no name is found" {

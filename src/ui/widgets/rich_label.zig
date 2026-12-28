@@ -98,6 +98,9 @@ pub const Options = struct {
     /// Drawn and described, links and all, but takes no clicks, keys
     /// or focus: inside something sliding in or out (an info bar).
     inert: bool = false,
+    /// #1046: the whole label a heading of this level (1 to 6), its
+    /// links still links under it: a Markdown heading. Null: a label.
+    heading: ?u8 = null,
 };
 
 /// What happened to a rich label this frame.
@@ -296,7 +299,8 @@ pub fn richLabel(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: R
 
     try f.beginNode(.{
         .id = if (opts.selectable) id else .none,
-        .role = .label,
+        .role = if (opts.heading != null) .heading else .label,
+        .level = opts.heading orelse 0,
         .label = text,
         .bounds = rect,
         .caret = if (opts.selectable) .of(st.caret, st.anchor, text.len) else null,
@@ -1153,4 +1157,18 @@ test "review of #959: content keeps the line height of the style it was made in,
     const want = 3 * r.lineH();
     r.t.ui.theme.line_height = null;
     try testing.expectEqual(want, c.height(c.ctx, r.rect.w));
+}
+
+test "#1046: a rich label with a heading level is a heading, its links under it" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(300, 40, 1);
+    _ = try richLabel(&f, @src(), .{ .x = 0, .y = 0, .w = 300, .h = 40 }, "Install zui", &.{.{ .start = 8, .end = 11, .link = "https://zui.forinda.org" }}, .{ .heading = 2 });
+    try f.end();
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(.heading, n[0].role);
+    try testing.expectEqual(2, n[0].level);
+    try testing.expectEqual(.link, n[1].role);
+    try testing.expectEqual(0, n[1].parent.?);
 }

@@ -1,4 +1,4 @@
-label "Showcase" @16,16 101x25
+heading[1] "Showcase" @16,16 101x25
 group "Ocean" @16,53 298x87
   label "Cards lift on hover." @24,86 125x17
   button "Open" @24,107 60x25

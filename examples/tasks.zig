@@ -1438,7 +1438,7 @@ test "tasks: an issue is checked, saved, numbered by the key, and there at the n
     const h = try Harness.create(true);
     defer h.destroy();
     try h.run();
-    try testing.expect(h.has(.{ .role = .label, .label_contains = "No issues yet" }));
+    try testing.expect(h.has(.{ .role = .heading, .label_contains = "No issues yet" }));
 
     // Ctrl+N: a new issue's form; Save with no title says so.
     try h.press(.n, .{ .ctrl = true });
@@ -1600,7 +1600,7 @@ test "tasks: the filter and the search choose the rows, worked out again only wh
     try testing.expect(h.app.rows.deps.seen[0].seen != before.seen[0].seen);
     try h.fill(.{ .role = .search_input, .label = "Search issues" }, "nothing like it");
     try h.press(.enter, .{});
-    try testing.expect(h.has(.{ .role = .label, .label = "No issues match." }));
+    try testing.expect(h.has(.{ .role = .heading, .label = "No issues match." }));
 }
 
 test "tasks: a deleted issue comes back with Undo, and both are saved" {

@@ -49,6 +49,10 @@ pub const Options = struct {
     /// Null for the role's weight: the family's face of it, else bold
     /// for semibold, else made-up bold (`measure.Weight`).
     weight: ?measure.Weight = null,
+    /// #1046: a `title` or `heading` label is described as a heading,
+    /// of level 1 or 2; this level in its place (a sub-section's 3).
+    /// Body and caption labels stay labels.
+    level: ?u8 = null,
     @"align": Align = .start,
     /// Break lines between words to the rectangle's width.
     wrap: bool = false,
@@ -70,7 +74,13 @@ const ellipsis = "\u{2026}";
 /// Draws `text` into `rect` (pixels) and describes it (role `label`).
 /// Draws nothing but the description in a frame without fonts.
 pub fn label(f: *Ui.Frame, rect: Rect, text: []const u8, opts: Options) error{OutOfMemory}!void {
-    try f.describe(.{ .role = .label, .label = text, .bounds = rect });
+    const level: u8 = opts.level orelse switch (opts.role) {
+        .title => 1,
+        .heading => 2,
+        .body, .caption => 0,
+    };
+    const heading = opts.role == .title or opts.role == .heading;
+    try f.describe(.{ .role = if (heading) .heading else .label, .label = text, .bounds = rect, .level = level });
     try draw(f, rect, text, opts);
 }
 
@@ -771,4 +781,26 @@ test "#796 golden: vertical labels, upright CJK and sideways Latin, dark and lig
         defer testing.allocator.free(b.pixels);
         try golden.expectMatches(b, name);
     }
+}
+
+test "#1046: a title is a heading of level 1, a heading's of level 2, unless the label says its level; body and caption stay labels" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try t.frame(200, 200, 1);
+    const at: Rect = .{ .x = 0, .y = 0, .w = 200, .h = 20 };
+    try label(&f, at, "Tasks", .{ .role = .title });
+    try label(&f, at, "Account", .{ .role = .heading });
+    try label(&f, at, "Network", .{ .role = .heading, .level = 3 });
+    try label(&f, at, "Plain", .{});
+    try label(&f, at, "Hint", .{ .role = .caption });
+    try f.end();
+    const n = f.semantics.nodes.items;
+    try testing.expectEqual(.heading, n[0].role);
+    try testing.expectEqual(1, n[0].level);
+    try testing.expectEqual(.heading, n[1].role);
+    try testing.expectEqual(2, n[1].level);
+    try testing.expectEqual(3, n[2].level);
+    try testing.expectEqual(.label, n[3].role);
+    try testing.expectEqual(.label, n[4].role);
 }
