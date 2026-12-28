@@ -200,10 +200,11 @@ pub const Input = struct {
             std.mem.swap(std.ArrayList(Region), &in.regions, &in.next);
             in.regions_scale = in.next_scale;
             in.regions_base = in.next_base;
-            in.keeps_keys = in.keeps_keys_next;
         }
-        // A held rebuild asks its claim again: one the first build made
-        // and this one doesn't is gone (review of #1044).
+        // A held frame (a split batch's next part) is a frame for keys
+        // too: the claim the last part made is this one's, and one no
+        // longer made is gone (review of #1044).
+        in.keeps_keys = in.keeps_keys_next;
         in.keeps_keys_next = .none;
         in.next.clearRetainingCapacity();
         in.next_scale = scale;
@@ -1019,4 +1020,16 @@ test "review of #953: holdsFocus: a within region holds the focus while a region
     in.focused = testId(32);
     try testing.expect(!in.holdsFocus(card.id));
     try testing.expect(!in.holdsFocus(testId(31)));
+}
+
+test "#1044 review: a held frame moves the key claim on too: one the last part made holds, one it didn't is gone" {
+    var in: Input = .init(testing.allocator);
+    defer in.deinit();
+    const field: Id = @fromBackingInt(@intCast(7));
+    in.keeps_keys_next = field;
+    in.beginFrame(&.{}, &.{}, null, 1, 1, true);
+    try testing.expectEqual(field, in.keeps_keys);
+    // The field ended recording in that part and claimed nothing.
+    in.beginFrame(&.{}, &.{}, null, 1, 1, true);
+    try testing.expectEqual(Id.none, in.keeps_keys);
 }

@@ -12317,6 +12317,31 @@ test "#1040: a launch token asked in a frame is heard in a later one, by its id;
     }
 }
 
+test "#1040 review: a token asked from a timer's frame, the drawing the same, is heard before the window closes" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 8, 4, 1);
+    defer w.close();
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    _ = try ui.sources.addTimer(50, false);
+    const App = struct {
+        asked: ?u32 = null,
+        heard: bool = false,
+        fn build(app: *@This(), f: *Frame) !void {
+            // Nothing else asks a frame: no redraw, no change drawn.
+            if (f.timers.len > 0) app.asked = f.launchToken();
+            for (f.launch_tokens) |t| if (t.request == app.asked) {
+                app.heard = true;
+            };
+        }
+    };
+    var app: App = .{};
+    w.advance(1000);
+    try ui.run(std.testing.io, &w, &app, App.build);
+    try testing.expect(app.asked != null);
+    try testing.expect(app.heard);
+}
+
 test "#1040 review: a launch token is refused while those asked, sent and waiting fill the answers' room" {
     var ui = Ui.init(testing.allocator);
     defer ui.deinit();

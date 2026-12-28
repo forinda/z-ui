@@ -11285,6 +11285,37 @@ test "#1040 review: x11: a startup id past what a token holds is answered none a
     try testing.expectEqual(0, sentOfType(f, f.atom("_NET_STARTUP_INFO_BEGIN"), &out).len);
 }
 
+test "#1040 review: x11: under Ui.run, a token asked with no input after it is heard without waiting for an X event" {
+    const Ui = @import("../../core/Ui.zig");
+    const f = try Fake.start(.{ .shm = false, .wm = true, .supported = all_supported });
+    defer f.stop();
+    var w = try openOn(f);
+    f.flusher = w.conn;
+    defer w.close();
+    try w.setAppId("org.zui.Test");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    ui.reduced_motion = true;
+    _ = try ui.sources.addTimer(3000, false); // only so a lost answer can't hang the test
+    const App = struct {
+        asked: ?u32 = null,
+        heard: bool = false,
+        timed_out: bool = false,
+        fn build(app: *@This(), fr: *Ui.Frame) !void {
+            if (app.asked == null) app.asked = fr.launchToken();
+            for (fr.launch_tokens) |t| if (t.request == app.asked) {
+                app.heard = true;
+            };
+            if (fr.timers.len > 0) app.timed_out = true;
+            if (app.heard or app.timed_out) fr.closeWindow();
+        }
+    };
+    var app: App = .{};
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.heard);
+    try testing.expect(!app.timed_out);
+}
+
 test "x11: activate with another launch's startup id: _NET_ACTIVE_WINDOW at its time and its remove; before mapping the remove at once; without a window manager the remove alone; an empty token neither" {
     var buf: [1024]u8 = undefined;
     {

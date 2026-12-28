@@ -34,6 +34,9 @@ gpa: std.mem.Allocator,
 /// Fonts by id. Each still borrows its file data from the caller.
 fonts: std.ArrayList(Font) = .empty,
 map: std.AutoHashMapUnmanaged(Key, ?raster.GlyphBitmap) = .empty,
+/// Loaded fonts' fallbacks borrowing a font (review of #1026): how many
+/// by its id. `zui.fonts` refuses to unload one still borrowed.
+borrows: std.AutoHashMapUnmanaged(FontId, u16) = .empty,
 /// Scratch canvas shared by all rasterizations.
 rasterizer: ?Rasterizer = null,
 /// Bytes of coverage held, and the most we hold before clearing.
@@ -105,6 +108,7 @@ pub fn init(gpa: std.mem.Allocator, budget_bytes: usize) GlyphCache {
 pub fn deinit(c: *GlyphCache) void {
     c.clear();
     c.map.deinit(c.gpa);
+    c.borrows.deinit(c.gpa);
     c.fonts.deinit(c.gpa);
     if (c.rasterizer) |*r| r.deinit(c.gpa);
 }

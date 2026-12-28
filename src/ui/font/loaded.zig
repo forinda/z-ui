@@ -18,9 +18,10 @@
 //!
 //! `unload` takes it out of the glyph cache and frees it: call it once
 //! no frame still to be drawn uses it, and once no face still in use
-//! holds it: another loaded font's `fallbacks` or `styles` borrow it, as
-//! `ui.faces` does, so those go first. The only font registered can't
-//! be unloaded (`error.LastFont`).
+//! holds it: `ui.faces` and `styles` borrow it, so those go first. One
+//! another loaded font holds among its `fallbacks` refuses (`InUse`)
+//! until that one is unloaded; the only font registered can't be
+//! unloaded (`error.LastFont`).
 //!
 //! Spec: https://learn.microsoft.com/en-us/typography/opentype/spec/name
 
@@ -44,6 +45,14 @@ pub const Options = struct {
 };
 
 pub const Error = Font.Error || error{ OutOfMemory, TooLarge, TooManyFallbacks, TooManyFonts };
+
+/// Why `unload` refused.
+pub const UnloadError = error{
+    /// The only font registered.
+    LastFont,
+    /// Another loaded font's `fallbacks` still holds it: unload that first.
+    InUse,
+};
 
 /// A font loaded at run time; at a fixed address (`load` gives a
 /// pointer) while the `Ui` draws with it.
@@ -86,10 +95,13 @@ pub const Loaded = struct {
     /// Takes it out of `ui`'s glyph cache and frees it. Glyphs a draw
     /// list still names draw as another registered font's (never past
     /// its memory); `error.LastFont` when it is the only font there.
-    /// Faces borrowing it (`face`, `faces`, another loaded font's
-    /// `fallbacks` or `styles`) must be let go of first.
-    pub fn unload(l: *Loaded, ui: *Ui) error{LastFont}!void {
+    /// Faces borrowing it (`face`, `faces`, `styles`, `ui.faces`) must
+    /// be let go of first; another loaded font holding it among its
+    /// `fallbacks` makes it `error.InUse` until that one is unloaded.
+    pub fn unload(l: *Loaded, ui: *Ui) UnloadError!void {
+        if (ui.glyphs.borrows.get(l.id) != null) return error.InUse;
         try ui.glyphs.dropFont(l.id);
+        for (l.list[1..l.list_len]) |fb| release(ui, fb.id);
         const gpa = l.gpa;
         gpa.free(l.bytes);
         gpa.destroy(l);
@@ -112,10 +124,23 @@ pub fn load(ui: *Ui, gpa: std.mem.Allocator, bytes: []const u8, opts: Options) E
     // Ids aren't reused (a draw list may still name an unloaded one):
     // past the last one, no more (review of #1026).
     if (ui.glyphs.fonts.items.len > std.math.maxInt(u16)) return error.TooManyFonts;
+    // Room for every borrow first, so none is counted half.
+    try ui.glyphs.borrows.ensureUnusedCapacity(ui.glyphs.gpa, @intCast(opts.fallbacks.len));
     l.id = try ui.glyphs.addFont(l.font);
     l.list_len = 1 + opts.fallbacks.len;
-    for (opts.fallbacks, 1..) |fb, k| l.list[k] = fb;
+    for (opts.fallbacks, 1..) |fb, k| {
+        l.list[k] = fb;
+        const e = ui.glyphs.borrows.getOrPutAssumeCapacity(fb.id);
+        e.value_ptr.* = if (e.found_existing) e.value_ptr.* +| 1 else 1;
+    }
     return l;
+}
+
+/// One borrow of font `id` let go of.
+fn release(ui: *Ui, id: u16) void {
+    const e = ui.glyphs.borrows.getPtr(id) orelse return;
+    e.* -= 1;
+    if (e.* == 0) _ = ui.glyphs.borrows.remove(id);
 }
 
 /// `load`, of the file at `path` (a regular file, at most `max_bytes`,
@@ -250,4 +275,16 @@ test "#1026 review: unloading two in turn leaves no slot on freed memory" {
     for (ids) |id| _ = try ui.glyphs.get(id, 36, 16, 0);
     try testing.expectError(error.LastFont, c.unload(&ui));
     dropForTest(&ui, c);
+}
+
+test "#1026 review: a font another loaded font falls back on is in use until that one is unloaded" {
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    _ = try ui.glyphs.addFont(try Font.parse(bundled.sans)); // kept: neither is the last font
+    const a = try load(&ui, testing.allocator, bundled.mono, .{});
+    const b = try load(&ui, testing.allocator, bundled.mono_bold, .{ .fallbacks = a.faces() });
+    try testing.expectError(error.InUse, a.unload(&ui));
+    try b.unload(&ui);
+    try a.unload(&ui);
+    try testing.expectEqual(0, ui.glyphs.borrows.count());
 }
