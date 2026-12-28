@@ -207,6 +207,11 @@ pub const fonts = struct {
     pub const sans = bundled.sans;
     /// Inter SemiBold, OFL 1.1 (`text.Styles.semibold`).
     pub const sans_semibold = bundled.sans_semibold;
+    /// #1026: fonts loaded at run time (`font/loaded.zig`).
+    pub const load = @import("font/loaded.zig").load;
+    pub const loadFile = @import("font/loaded.zig").loadFile;
+    pub const Loaded = @import("font/loaded.zig").Loaded;
+    pub const LoadOptions = @import("font/loaded.zig").Options;
     /// Inter Bold, OFL 1.1 (`text.Styles.bold`).
     pub const sans_bold = bundled.sans_bold;
     /// Inter in its three weights as a `Ui`'s widget font (`font/sans.zig`).
@@ -770,6 +775,7 @@ test {
     _ = @import("widgets/search_field.zig");
     _ = @import("widgets/shortcut_label.zig");
     _ = @import("widgets/shortcut_field.zig");
+    _ = @import("font/loaded.zig");
     _ = @import("widgets/shortcuts_dialog.zig");
     _ = @import("core/finder.zig");
     _ = @import("core/audit.zig");

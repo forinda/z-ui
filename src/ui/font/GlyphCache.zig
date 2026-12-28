@@ -119,6 +119,21 @@ pub fn addFont(c: *GlyphCache, font: Font) error{OutOfMemory}!FontId {
     return @intCast(c.fonts.items.len - 1);
 }
 
+/// #1026: takes font `id` out (a font loaded at run time, unloaded):
+/// every mask goes (they're made again as drawn) and its slot holds
+/// another registered font, so a draw list still naming it reads only
+/// memory the cache owns. Ids aren't reused. `error.LastFont` when no
+/// other font is registered.
+// ponytail: clears every font's masks, not only its; unloading is rare.
+pub fn dropFont(c: *GlyphCache, id: FontId) error{LastFont}!void {
+    if (id >= c.fonts.items.len) return;
+    const other: usize = for (c.fonts.items, 0..) |_, k| {
+        if (k != id) break k;
+    } else return error.LastFont;
+    c.clear();
+    c.fonts.items[id] = c.fonts.items[other];
+}
+
 /// Number of cached glyphs (including ones without ink).
 pub fn count(c: *const GlyphCache) usize {
     return c.map.count();
