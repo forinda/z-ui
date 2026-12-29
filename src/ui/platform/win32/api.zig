@@ -400,6 +400,248 @@ pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL)
 /// `DwmSetWindowAttribute` (dwmapi).
 pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
 
+// #72: the clipboard, cursors and input methods.
+
+/// `CF_DIB`: a bitmap, its header then its pixels.
+pub const CF_DIB = 8;
+/// `CF_UNICODETEXT`: NUL-ended UTF-16 text.
+pub const CF_UNICODETEXT = 13;
+/// `GlobalAlloc`: movable memory, what the clipboard takes.
+pub const GMEM_MOVEABLE = 0x0002;
+/// `GlobalAlloc`: zeroed.
+pub const GMEM_ZEROINIT = 0x0040;
+/// `OpenClipboard` (user32).
+pub extern "user32" fn OpenClipboard(owner: ?HWND) callconv(.winapi) BOOL;
+/// `CloseClipboard` (user32).
+pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
+/// `EmptyClipboard` (user32).
+pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
+/// `SetClipboardData` (user32): on success the memory is the system's.
+pub extern "user32" fn SetClipboardData(format: u32, mem: ?HANDLE) callconv(.winapi) ?HANDLE;
+/// `GetClipboardData` (user32): the clipboard's memory, not ours to free.
+pub extern "user32" fn GetClipboardData(format: u32) callconv(.winapi) ?HANDLE;
+/// `IsClipboardFormatAvailable` (user32).
+pub extern "user32" fn IsClipboardFormatAvailable(format: u32) callconv(.winapi) BOOL;
+/// `RegisterClipboardFormatW` (user32): 0 when it fails.
+pub extern "user32" fn RegisterClipboardFormatW(name: [*:0]const u16) callconv(.winapi) u32;
+/// `GlobalAlloc` (kernel32).
+pub extern "kernel32" fn GlobalAlloc(flags: u32, bytes: usize) callconv(.winapi) ?HANDLE;
+/// `GlobalLock` (kernel32).
+pub extern "kernel32" fn GlobalLock(mem: HANDLE) callconv(.winapi) ?*anyopaque;
+/// `GlobalUnlock` (kernel32).
+pub extern "kernel32" fn GlobalUnlock(mem: HANDLE) callconv(.winapi) BOOL;
+/// `GlobalSize` (kernel32).
+pub extern "kernel32" fn GlobalSize(mem: HANDLE) callconv(.winapi) usize;
+/// `GlobalFree` (kernel32).
+pub extern "kernel32" fn GlobalFree(mem: HANDLE) callconv(.winapi) ?HANDLE;
+/// `Sleep` (kernel32).
+pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+
+/// `SetCursor` (user32): null hides it.
+pub extern "user32" fn SetCursor(cursor: ?HCURSOR) callconv(.winapi) ?HCURSOR;
+/// `GetCursor` (user32).
+pub extern "user32" fn GetCursor() callconv(.winapi) ?HCURSOR;
+/// `GetCursorPos` (user32): the pointer on the screen.
+pub extern "user32" fn GetCursorPos(p: *POINT) callconv(.winapi) BOOL;
+/// `ScreenToClient` (user32).
+pub extern "user32" fn ScreenToClient(hwnd: HWND, p: *POINT) callconv(.winapi) BOOL;
+
+/// An input method context.
+pub const HIMC = *opaque {};
+/// The `WM_IME_SETCONTEXT` message.
+pub const WM_IME_SETCONTEXT = 0x0281;
+/// The `WM_IME_STARTCOMPOSITION` message.
+pub const WM_IME_STARTCOMPOSITION = 0x010D;
+/// The `WM_IME_ENDCOMPOSITION` message.
+pub const WM_IME_ENDCOMPOSITION = 0x010E;
+/// The `WM_IME_COMPOSITION` message.
+pub const WM_IME_COMPOSITION = 0x010F;
+/// `WM_IME_SETCONTEXT`: the input method would show its own composition window.
+pub const ISC_SHOWUICOMPOSITIONWINDOW: usize = 0x80000000;
+/// `ImmGetCompositionStringW`: the text being composed.
+pub const GCS_COMPSTR = 0x0008;
+/// `ImmGetCompositionStringW`: the caret in it, in UTF-16 units.
+pub const GCS_CURSORPOS = 0x0080;
+/// `ImmGetCompositionStringW`: the text composed.
+pub const GCS_RESULTSTR = 0x0800;
+/// `COMPOSITIONFORM`: at `ptCurrentPos`.
+pub const CFS_POINT = 0x0002;
+/// `CANDIDATEFORM`: kept off `rcArea`.
+pub const CFS_EXCLUDE = 0x0080;
+/// `ImmAssociateContextEx`: the window's default context back.
+pub const IACE_DEFAULT = 0x0010;
+/// Where the input method shows what's being composed.
+pub const COMPOSITIONFORM = extern struct { dwStyle: u32 = 0, ptCurrentPos: POINT = .{}, rcArea: RECT = .{} };
+/// Where the input method shows its candidates.
+pub const CANDIDATEFORM = extern struct { dwIndex: u32 = 0, dwStyle: u32 = 0, ptCurrentPos: POINT = .{}, rcArea: RECT = .{} };
+/// `ImmGetContext` (imm32).
+pub extern "imm32" fn ImmGetContext(hwnd: HWND) callconv(.winapi) ?HIMC;
+/// `ImmReleaseContext` (imm32).
+pub extern "imm32" fn ImmReleaseContext(hwnd: HWND, himc: HIMC) callconv(.winapi) BOOL;
+/// `ImmGetCompositionStringW` (imm32): bytes, or a negative error.
+pub extern "imm32" fn ImmGetCompositionStringW(himc: HIMC, index: u32, buf: ?*anyopaque, len: u32) callconv(.winapi) i32;
+/// `ImmSetCompositionWindow` (imm32).
+pub extern "imm32" fn ImmSetCompositionWindow(himc: HIMC, form: *const COMPOSITIONFORM) callconv(.winapi) BOOL;
+/// `ImmSetCandidateWindow` (imm32).
+pub extern "imm32" fn ImmSetCandidateWindow(himc: HIMC, form: *const CANDIDATEFORM) callconv(.winapi) BOOL;
+/// `ImmAssociateContext` (imm32): the window's context set, the last returned.
+pub extern "imm32" fn ImmAssociateContext(hwnd: HWND, himc: ?HIMC) callconv(.winapi) ?HIMC;
+/// `ImmAssociateContextEx` (imm32).
+pub extern "imm32" fn ImmAssociateContextEx(hwnd: HWND, himc: ?HIMC, flags: u32) callconv(.winapi) BOOL;
+
+// #228: the app's own window frame.
+
+/// The `WM_NCCALCSIZE` message: where the client area is in the window.
+pub const WM_NCCALCSIZE = 0x0083;
+/// The `WM_NCHITTEST` message: what part of the window a point is on.
+pub const WM_NCHITTEST = 0x0084;
+/// The `WM_NCMOUSEMOVE` message.
+pub const WM_NCMOUSEMOVE = 0x00A0;
+/// The `WM_NCLBUTTONDOWN` message.
+pub const WM_NCLBUTTONDOWN = 0x00A1;
+/// The `WM_NCLBUTTONUP` message.
+pub const WM_NCLBUTTONUP = 0x00A2;
+/// The `WM_NCLBUTTONDBLCLK` message.
+pub const WM_NCLBUTTONDBLCLK = 0x00A3;
+/// The `WM_NCMOUSELEAVE` message.
+pub const WM_NCMOUSELEAVE = 0x02A2;
+/// The `WM_SYSCOMMAND` message: a window menu command.
+pub const WM_SYSCOMMAND = 0x0112;
+/// `TrackMouseEvent`: the pointer leaving the window's frame.
+pub const TME_NONCLIENT = 0x0010;
+/// `ShowWindow`: minimize.
+pub const SW_MINIMIZE = 6;
+/// `ShowWindow`: maximize.
+pub const SW_MAXIMIZE = 3;
+/// `ShowWindow`: back to the floating size.
+pub const SW_RESTORE = 9;
+/// `WM_SIZE`: the window was maximized.
+pub const SIZE_MAXIMIZED = 2;
+/// `WM_SIZE`: the window floats.
+pub const SIZE_RESTORED = 0;
+/// `SetWindowPos`: the frame changed (`WM_NCCALCSIZE` again).
+pub const SWP_FRAMECHANGED = 0x0020;
+/// `SetWindowPos`: keep the size.
+pub const SWP_NOSIZE = 0x0001;
+/// `SetWindowPos`: leave owned windows' order.
+pub const SWP_NOOWNERZORDER = 0x0200;
+/// `GetWindowLongPtrW`: the window's style.
+pub const GWL_STYLE = -16;
+/// A window with no frame (fullscreen).
+pub const WS_POPUP: u32 = 0x80000000;
+/// `GetSystemMetricsForDpi`: the sizing border's width.
+pub const SM_CXFRAME = 32;
+/// `GetSystemMetricsForDpi`: the sizing border's height.
+pub const SM_CYFRAME = 33;
+/// `GetSystemMetricsForDpi`: the border's padding.
+pub const SM_CXPADDEDBORDER = 92;
+/// `EnableMenuItem`: by command.
+pub const MF_BYCOMMAND = 0x0000;
+/// `EnableMenuItem`: grayed.
+pub const MF_GRAYED = 0x0001;
+/// `TrackPopupMenu`: return the command chosen.
+pub const TPM_RETURNCMD = 0x0100;
+/// `TrackPopupMenu`: the right button chooses too.
+pub const TPM_RIGHTBUTTON = 0x0002;
+/// Window menu commands.
+pub const SC_SIZE = 0xF000;
+pub const SC_MOVE = 0xF010;
+pub const SC_MINIMIZE = 0xF020;
+pub const SC_MAXIMIZE = 0xF030;
+pub const SC_CLOSE = 0xF060;
+pub const SC_RESTORE = 0xF120;
+/// A menu.
+pub const HMENU = *opaque {};
+/// `WM_NCCALCSIZE`'s rectangles: the first the client area proposed.
+pub const NCCALCSIZE_PARAMS = extern struct { rgrc: [3]RECT, lppos: ?*anyopaque };
+/// Where a window is, floating and otherwise.
+pub const WINDOWPLACEMENT = extern struct {
+    length: u32 = @sizeOf(WINDOWPLACEMENT),
+    flags: u32 = 0,
+    showCmd: u32 = 0,
+    ptMinPosition: POINT = .{},
+    ptMaxPosition: POINT = .{},
+    rcNormalPosition: RECT = .{},
+};
+/// How far DWM's frame reaches into the client area.
+pub const MARGINS = extern struct { cxLeftWidth: i32 = 0, cxRightWidth: i32 = 0, cyTopHeight: i32 = 0, cyBottomHeight: i32 = 0 };
+/// `GetSystemMetricsForDpi` (user32).
+pub extern "user32" fn GetSystemMetricsForDpi(index: i32, dpi: u32) callconv(.winapi) i32;
+/// `IsZoomed` (user32): maximized.
+pub extern "user32" fn IsZoomed(hwnd: HWND) callconv(.winapi) BOOL;
+/// `IsIconic` (user32): minimized.
+pub extern "user32" fn IsIconic(hwnd: HWND) callconv(.winapi) BOOL;
+/// `GetWindowRect` (user32): on the screen, frame and all.
+pub extern "user32" fn GetWindowRect(hwnd: HWND, r: *RECT) callconv(.winapi) BOOL;
+/// `GetWindowPlacement` (user32).
+pub extern "user32" fn GetWindowPlacement(hwnd: HWND, p: *WINDOWPLACEMENT) callconv(.winapi) BOOL;
+/// `SetWindowPlacement` (user32).
+pub extern "user32" fn SetWindowPlacement(hwnd: HWND, p: *const WINDOWPLACEMENT) callconv(.winapi) BOOL;
+/// `ClientToScreen` (user32).
+pub extern "user32" fn ClientToScreen(hwnd: HWND, p: *POINT) callconv(.winapi) BOOL;
+/// `GetSystemMenu` (user32).
+pub extern "user32" fn GetSystemMenu(hwnd: HWND, revert: BOOL) callconv(.winapi) ?HMENU;
+/// `EnableMenuItem` (user32).
+pub extern "user32" fn EnableMenuItem(menu: HMENU, id: u32, flags: u32) callconv(.winapi) BOOL;
+/// `SetMenuDefaultItem` (user32).
+pub extern "user32" fn SetMenuDefaultItem(menu: HMENU, id: u32, by_position: u32) callconv(.winapi) BOOL;
+/// `TrackPopupMenu` (user32): with `TPM_RETURNCMD`, the command chosen, 0 none.
+pub extern "user32" fn TrackPopupMenu(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, hwnd: HWND, rect: ?*const RECT) callconv(.winapi) BOOL;
+/// `DwmExtendFrameIntoClientArea` (dwmapi).
+pub extern "dwmapi" fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const MARGINS) callconv(.winapi) i32;
+
+// #1055: several windows.
+
+/// `SetWindowLongPtrW`: the window's owner (a dialog's parent).
+pub const GWLP_HWNDPARENT = -8;
+/// `ShowWindow`: hide.
+pub const SW_HIDE = 0;
+/// `IsWindowVisible` (user32).
+pub extern "user32" fn IsWindowVisible(hwnd: HWND) callconv(.winapi) BOOL;
+/// `IsWindowEnabled` (user32).
+pub extern "user32" fn IsWindowEnabled(hwnd: HWND) callconv(.winapi) BOOL;
+/// `EnableWindow` (user32): a disabled window takes no input.
+pub extern "user32" fn EnableWindow(hwnd: HWND, enable: BOOL) callconv(.winapi) BOOL;
+
+// #1056: popups on windows of their own.
+
+/// A GDI object (a bitmap).
+pub const HGDIOBJ = *opaque {};
+/// A size in pixels.
+pub const SIZE = extern struct { cx: i32 = 0, cy: i32 = 0 };
+/// How `UpdateLayeredWindow` blends: premultiplied alpha over what's behind.
+pub const BLENDFUNCTION = extern struct { BlendOp: u8 = 0, BlendFlags: u8 = 0, SourceConstantAlpha: u8 = 255, AlphaFormat: u8 = 1 };
+/// `UpdateLayeredWindow`: by the pixels' alpha.
+pub const ULW_ALPHA = 0x00000002;
+/// A layered window: drawn from a bitmap with alpha.
+pub const WS_EX_LAYERED = 0x00080000;
+/// A tool window: off the task bar and Alt+Tab.
+pub const WS_EX_TOOLWINDOW = 0x00000080;
+/// Never activated by a click.
+pub const WS_EX_NOACTIVATE = 0x08000000;
+/// `GetWindowLongPtrW`: the extended style.
+pub const GWL_EXSTYLE = -20;
+/// The `WM_MOUSEACTIVATE` message.
+pub const WM_MOUSEACTIVATE = 0x0021;
+/// `WM_MOUSEACTIVATE`: don't activate it.
+pub const MA_NOACTIVATE = 3;
+/// `ShowWindow`: show without activating.
+pub const SW_SHOWNOACTIVATE = 4;
+/// `MonitorFromRect`'s monitor nearest the rect.
+pub extern "user32" fn MonitorFromRect(r: *const RECT, flags: u32) callconv(.winapi) ?HMONITOR;
+/// `UpdateLayeredWindow` (user32).
+pub extern "user32" fn UpdateLayeredWindow(hwnd: HWND, dst: ?HDC, at: ?*const POINT, size: ?*const SIZE, src: ?HDC, src_at: ?*const POINT, key: u32, blend: ?*const BLENDFUNCTION, flags: u32) callconv(.winapi) BOOL;
+/// `CreateDIBSection` (gdi32): the pixels' memory in `bits`.
+pub extern "gdi32" fn CreateDIBSection(dc: ?HDC, info: *const BITMAPINFO, usage: u32, bits: *?*anyopaque, section: ?HANDLE, offset: u32) callconv(.winapi) ?HGDIOBJ;
+/// `CreateCompatibleDC` (gdi32).
+pub extern "gdi32" fn CreateCompatibleDC(dc: ?HDC) callconv(.winapi) ?HDC;
+/// `SelectObject` (gdi32).
+pub extern "gdi32" fn SelectObject(dc: HDC, obj: HGDIOBJ) callconv(.winapi) ?HGDIOBJ;
+/// `DeleteObject` (gdi32).
+pub extern "gdi32" fn DeleteObject(obj: HGDIOBJ) callconv(.winapi) BOOL;
+/// `DeleteDC` (gdi32).
+pub extern "gdi32" fn DeleteDC(dc: HDC) callconv(.winapi) BOOL;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);
@@ -413,4 +655,5 @@ pub fn hi(x: usize) u16 {
 comptime {
     std.debug.assert(@sizeOf(DEVMODEW) == 220);
     std.debug.assert(@sizeOf(MONITORINFOEXW) == 104);
+    std.debug.assert(@sizeOf(WINDOWPLACEMENT) == 44);
 }

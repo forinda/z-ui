@@ -13,6 +13,8 @@
 const std = @import("std");
 const keys = @import("../key.zig");
 const Key = keys.Key;
+const Cursor = @import("../cursor.zig").Cursor;
+const Preedit = @import("../event.zig").Event.Preedit;
 
 /// What a key message's lParam says (`keystroke message flags`).
 pub const Stroke = struct {
@@ -204,6 +206,80 @@ pub fn isText(cp: u21) bool {
     return cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp < 0xa0);
 }
 
+/// The system cursor (`IDC_*`, `LoadCursorW`) a cursor shape is shown
+/// as (#72): the nearest Windows has.
+// ponytail: alias, copy, zoom, the drag-and-drop ask and the context
+// menu are the arrow (Windows has none of them built in); grab and
+// grabbing the hand.
+pub fn cursorId(c: Cursor) usize {
+    return switch (c) {
+        .default, .context_menu, .alias, .copy, .zoom_in, .zoom_out, .dnd_ask => 32512, // IDC_ARROW
+        .text, .vertical_text => 32513, // IDC_IBEAM
+        .wait => 32514, // IDC_WAIT
+        .cell, .crosshair => 32515, // IDC_CROSS
+        .nw_resize, .se_resize, .nwse_resize => 32642, // IDC_SIZENWSE
+        .ne_resize, .sw_resize, .nesw_resize => 32643, // IDC_SIZENESW
+        .e_resize, .w_resize, .ew_resize, .col_resize => 32644, // IDC_SIZEWE
+        .n_resize, .s_resize, .ns_resize, .row_resize => 32645, // IDC_SIZENS
+        .move, .all_scroll, .all_resize => 32646, // IDC_SIZEALL
+        .no_drop, .not_allowed => 32648, // IDC_NO
+        .pointer, .grab, .grabbing => 32649, // IDC_HAND
+        .progress => 32650, // IDC_APPSTARTING
+        .help => 32651, // IDC_HELP
+    };
+}
+
+/// An input method's result (`GCS_RESULTSTR`) as UTF-8 in `out`, control
+/// characters left out, a lone surrogate U+FFFD; cut on a character where
+/// `out` ends. Pushed as one text, so a long commit takes few events
+/// (review of #72).
+pub fn resultText(units: []const u16, out: []u8) []const u8 {
+    var n: usize = 0;
+    var cps: [2]u21 = undefined;
+    var u: Utf16 = .{};
+    for (0..units.len + 1) |i| {
+        // A high surrogate left at the end is fed a zero, and the U+FFFD
+        // it gives kept (the zero itself is a control character).
+        const got = u.feed(if (i < units.len) units[i] else 0, &cps);
+        for (got) |cp| {
+            if (!isText(cp)) continue;
+            var b: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(cp, &b) catch continue;
+            if (n + len > out.len) return out[0..n];
+            @memcpy(out[n..][0..len], b[0..len]);
+            n += len;
+        }
+    }
+    return out[0..n];
+}
+
+/// An input method's composition (`GCS_COMPSTR`, UTF-16) as a preedit,
+/// its caret (`GCS_CURSORPOS`, in UTF-16 units) as a byte offset; cut at
+/// `Preedit.max_preedit` bytes on a character, a lone surrogate U+FFFD
+/// (#72).
+pub fn preeditOf(units: []const u16, cursor: ?usize) Preedit {
+    var buf: [Preedit.max_preedit]u8 = undefined;
+    var len: usize = 0;
+    var caret: ?usize = if (cursor == 0) 0 else null;
+    var i: usize = 0;
+    while (i < units.len) {
+        var cp: u21 = units[i];
+        var step: usize = 1;
+        if (cp >= 0xd800 and cp < 0xdc00 and i + 1 < units.len and units[i + 1] >= 0xdc00 and units[i + 1] < 0xe000) {
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (units[i + 1] - 0xdc00);
+            step = 2;
+        } else if (cp >= 0xd800 and cp < 0xe000) cp = 0xfffd;
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch unreachable; // no surrogates left
+        if (len + n > buf.len) break;
+        @memcpy(buf[len..][0..n], enc[0..n]);
+        len += n;
+        i += step;
+        if (cursor == i) caret = len;
+    }
+    return .init(buf[0..len], caret);
+}
+
 const testing = std.testing;
 
 fn lparamOf(scan: u32, extended: bool, repeat: bool) isize {
@@ -291,4 +367,48 @@ test "#71: UTF-16 units: pairs joined, lone surrogates U+FFFD" {
     _ = u.feed(0xd83d, &out);
     try testing.expectEqualSlices(u21, &.{ 0xfffd, 'b' }, u.feed('b', &out)); // a high one alone
     try testing.expect(isText('a') and isText(0x1f600) and !isText(0x08) and !isText(0x7f) and !isText(0x85) and !isText(0x01));
+}
+
+test "#72: cursor shapes as Windows' system cursors" {
+    try testing.expectEqual(@as(usize, 32512), cursorId(.default)); // IDC_ARROW
+    try testing.expectEqual(@as(usize, 32513), cursorId(.text)); // IDC_IBEAM
+    try testing.expectEqual(@as(usize, 32649), cursorId(.pointer)); // IDC_HAND
+    try testing.expectEqual(@as(usize, 32514), cursorId(.wait));
+    try testing.expectEqual(@as(usize, 32650), cursorId(.progress)); // IDC_APPSTARTING
+    try testing.expectEqual(@as(usize, 32515), cursorId(.crosshair)); // IDC_CROSS
+    try testing.expectEqual(@as(usize, 32644), cursorId(.ew_resize)); // IDC_SIZEWE
+    try testing.expectEqual(@as(usize, 32644), cursorId(.col_resize));
+    try testing.expectEqual(@as(usize, 32645), cursorId(.ns_resize)); // IDC_SIZENS
+    try testing.expectEqual(@as(usize, 32642), cursorId(.nwse_resize)); // IDC_SIZENWSE
+    try testing.expectEqual(@as(usize, 32643), cursorId(.sw_resize)); // IDC_SIZENESW
+    try testing.expectEqual(@as(usize, 32646), cursorId(.move)); // IDC_SIZEALL
+    try testing.expectEqual(@as(usize, 32648), cursorId(.not_allowed)); // IDC_NO
+    try testing.expectEqual(@as(usize, 32651), cursorId(.help));
+}
+
+test "#72: an input method's composition as a preedit, its caret in bytes" {
+    const jp = std.unicode.utf8ToUtf16LeStringLiteral("日本");
+    const a = preeditOf(jp, 1);
+    try testing.expectEqualStrings("日本", a.slice());
+    try testing.expectEqual(@as(?u8, 3), a.cursor);
+    try testing.expectEqual(@as(?u8, 6), preeditOf(jp, 2).cursor);
+    try testing.expectEqual(@as(?u8, null), preeditOf(jp, null).cursor);
+    // Inside a surrogate pair or past the end: no caret; a lone one U+FFFD.
+    const emoji = std.unicode.utf8ToUtf16LeStringLiteral("😀");
+    try testing.expectEqual(@as(?u8, null), preeditOf(emoji, 1).cursor);
+    try testing.expectEqual(@as(?u8, null), preeditOf(jp, 9).cursor);
+    try testing.expectEqualStrings("a\u{fffd}", preeditOf(&.{ 'a', 0xdc00 }, 2).slice());
+    // Longer than a preedit: cut on a character, the caret past it gone.
+    var long: [60]u16 = @splat(0x65e5); // 日, 3 bytes each
+    const cut = preeditOf(&long, 60);
+    try testing.expectEqual(@as(usize, 123), cut.slice().len);
+    try testing.expectEqual(@as(?u8, null), cut.cursor);
+}
+
+test "#72 review: an input method's result as one text, control characters out, cut on a character" {
+    var out: [16]u8 = undefined;
+    const units = [_]u16{ 'a', 0x65e5, 0x0a, 0xd83d, 0xde00, 0xd800, 'b' };
+    try testing.expectEqualStrings("a\u{65e5}\u{1f600}\u{fffd}b", resultText(&units, &out));
+    var small: [5]u8 = undefined;
+    try testing.expectEqualStrings("a\u{65e5}", resultText(&units, &small));
 }

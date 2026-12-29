@@ -436,6 +436,18 @@ pub const TabsResult = tabs_mod.Result;
 pub const TabMove = tabs_mod.Move;
 /// The tab chosen after one is closed.
 pub const tabAfterClose = tabs_mod.afterClose;
+/// The drag kind a tab strip's tabs carry (#1071): give it to
+/// `Frame.dropTarget` to take a tab dropped outside its strip (another
+/// strip, an editor area's side, a panel).
+pub const tab_drag_kind = tabs_mod.tab_kind;
+/// What a tab's drag carries: its strip (`TabsResult.strip`), its index
+/// and its `TabsOptions.tags` entry, `no_tag` without one.
+pub const TabDrag = tabs_mod.TabDrag;
+/// A tab drag's tag when its strip gave none.
+pub const no_tag = tabs_mod.no_tag;
+/// The tab a drop's payload carries (`Drop.payload`), null when it isn't a
+/// strip's tab.
+pub const tabDragOf = tabs_mod.tabDragOf;
 
 pub const beginList = list_mod.beginList;
 pub const List = list_mod.List;
