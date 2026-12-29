@@ -138,15 +138,21 @@ pub const Stream = struct {
         return n;
     }
 
-    /// Stops a read under way (waiting for it to stop: its buffer is
-    /// about to go) and closes the pipe.
+    /// Stops a read under way, waiting until it has: its buffer is
+    /// about to go.
+    pub fn stop(st: *Stream) void {
+        if (!st.pending) return;
+        _ = CancelIoEx(st.handle, &st.ov);
+        // Not a wait on the event: every stream shares it, so another's
+        // read may have set it. This read's own status says it stopped.
+        var got: u32 = 0;
+        while (GetOverlappedResult(st.handle, &st.ov, &got, 0) == 0 and w32.GetLastError() == ERROR_IO_INCOMPLETE) Sleep(0);
+        st.pending = false;
+    }
+
+    /// Stops a read under way and closes the pipe.
     pub fn close(st: *Stream) void {
-        if (st.pending) {
-            _ = CancelIoEx(st.handle, &st.ov);
-            var got: u32 = 0;
-            _ = GetOverlappedResult(st.handle, &st.ov, &got, 1);
-            st.pending = false;
-        }
+        st.stop();
         _ = w32.CloseHandle(st.handle);
     }
 };
@@ -253,3 +259,20 @@ pub const Child = struct {
         return info.active_processes;
     }
 };
+
+/// The status an overlapped operation has while it's under way.
+const STATUS_PENDING: usize = 0x103;
+
+test "#1064 review: stopping a read waits for that read, not the event every stream shares" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var s: @import("../../core/Sources.zig") = .init(std.testing.allocator);
+    defer s.deinit();
+    // Nothing written for a while: both its reads stay under way.
+    _ = try s.spawn(std.testing.io, &.{ "cmd.exe", "/c", "ping -n 5 127.0.0.1 >nul" }, .{ .stdin = .ignore, .stderr = .pipe });
+    _ = s.tick(0);
+    const x = s.procs.items[0].child;
+    try std.testing.expect(x.stdout.?.pending and x.stderr.?.pending);
+    _ = w32.SetEvent(s.pipe_event.?); // as another stream's read finishing would
+    x.stdout.?.stop();
+    try std.testing.expect(@atomicLoad(usize, &x.stdout.?.ov.internal, .acquire) != STATUS_PENDING);
+}
