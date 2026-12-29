@@ -246,24 +246,18 @@ fn timeKey(t: []const u8) ?TimeKey {
     return .{ .secs = t[0..19].*, .frac = if (rest.len > 0) rest[1..] else "" };
 }
 
-/// The prefixes that name the spec's namespaces in scope: every
-/// `xmlns:P` naming one on the elements from the root down to where
-/// they're read (`within`: each element's own declarations over those
-/// around it, a prefix declared again for another namespace no longer
-/// ours), and the spec's own `bookmark` and `mime` unless bound to
-/// another. A default namespace (`xmlns=`) isn't followed: the spec's
-/// elements are prefixed.
+/// The namespaces in scope: the declarations of each element from the
+/// root down to where they're read (`within`), a prefix resolved from
+/// the innermost out, as namespace-aware XML does; the spec's own
+/// `bookmark` and `mime` theirs where nothing declares them. A default
+/// namespace (`xmlns=`) isn't followed: the spec's elements are prefixed.
 const Names = struct {
-    const max_prefixes = 8;
-    const max_seen = 16;
+    /// Deeper than what's read (root, bookmark, info, metadata, a part,
+    /// an entry).
+    const max_depth = 8;
     const Which = enum { bookmark, mime };
-    bound: [2][max_prefixes][]const u8 = undefined,
-    count: [2]usize = .{ 0, 0 },
-    /// `bookmark` (`mime`) bound to another namespace here.
-    taken: [2]bool = .{ false, false },
-    /// Every prefix declared in scope (`pick` declares none of them).
-    seen: [max_seen][]const u8 = undefined,
-    seen_len: usize = 0,
+    scopes: [max_depth][]const xml.Attr = undefined,
+    len: usize = 0,
 
     fn of(root: ?*const xml.Node) Names {
         return if (root) |r| (Names{}).within(r) else .{};
@@ -271,62 +265,54 @@ const Names = struct {
 
     /// These names inside element `el`, with what it declares.
     fn within(n: Names, el: *const xml.Node) Names {
+        std.debug.assert(n.len < max_depth);
         var m = n;
-        for (el.attrs) |a| {
-            if (!std.mem.startsWith(u8, a.name, "xmlns:")) continue;
-            const p = a.name["xmlns:".len..];
-            if (!m.declared(p) and m.seen_len < max_seen) {
-                m.seen[m.seen_len] = p;
-                m.seen_len += 1;
-            }
-            inline for (.{ .bookmark, .mime }, .{ ns_bookmark, ns_mime }) |w, uri| {
-                const k = @backingInt(@as(Which, w));
-                var j: usize = 0;
-                for (m.bound[k][0..m.count[k]]) |x| if (!std.mem.eql(u8, x, p)) {
-                    m.bound[k][j] = x;
-                    j += 1;
-                };
-                m.count[k] = j;
-                const ours = std.mem.eql(u8, a.value, uri);
-                if (ours and m.count[k] < max_prefixes) {
-                    m.bound[k][m.count[k]] = p;
-                    m.count[k] += 1;
-                }
-                if (std.mem.eql(u8, p, @tagName(w))) m.taken[k] = !ours;
-            }
-        }
+        m.scopes[m.len] = el.attrs;
+        m.len += 1;
         return m;
     }
 
-    fn declared(n: *const Names, p: []const u8) bool {
-        for (n.seen[0..n.seen_len]) |x| if (std.mem.eql(u8, x, p)) return true;
-        return false;
+    /// The namespace prefix `p` names here; null for none declared.
+    fn uriOf(n: *const Names, p: []const u8) ?[]const u8 {
+        var i = n.len;
+        while (i > 0) {
+            i -= 1;
+            for (n.scopes[i]) |a| if (std.mem.startsWith(u8, a.name, "xmlns:") and std.mem.eql(u8, a.name["xmlns:".len..], p)) return a.value;
+        }
+        return null;
+    }
+
+    fn means(n: *const Names, p: []const u8, which: Which) bool {
+        const uri = switch (which) {
+            .bookmark => ns_bookmark,
+            .mime => ns_mime,
+        };
+        return if (n.uriOf(p)) |u| std.mem.eql(u8, u, uri) else std.mem.eql(u8, p, @tagName(which));
     }
 
     /// Whether `name` is `<a prefix of which>:local`.
     fn is(n: *const Names, name: []const u8, which: Which, local: []const u8) bool {
         const colon = std.mem.indexOfScalar(u8, name, ':') orelse return false;
-        if (!std.mem.eql(u8, name[colon + 1 ..], local)) return false;
-        const p = name[0..colon];
-        const k = @backingInt(which);
-        for (n.bound[k][0..n.count[k]]) |b| if (std.mem.eql(u8, b, p)) return true;
-        return !n.taken[k] and std.mem.eql(u8, p, @tagName(which));
+        return std.mem.eql(u8, name[colon + 1 ..], local) and n.means(name[0..colon], which);
     }
 
     const Pick = struct { prefix: []const u8, declare: bool };
 
     /// The prefix `add` writes `which`'s elements with here: the spec's
-    /// own while it's ours (the root declares it), else one bound to it,
-    /// else a new one declared on our metadata, never one declared around
-    /// it (so what it holds means what it did); null past nine tried.
+    /// own while it means them (the root declares it where nothing
+    /// does), else one declared for them, else a new one declared on our
+    /// metadata that nothing around declares, so what it holds means what
+    /// it did; null past nine tried.
     fn pick(n: *const Names, which: Which, buf: *[16]u8) ?Pick {
-        const k = @backingInt(which);
-        if (!n.taken[k]) return .{ .prefix = @tagName(which), .declare = false };
-        if (n.count[k] > 0) return .{ .prefix = n.bound[k][n.count[k] - 1], .declare = false };
-        if (n.seen_len == max_seen) return null; // what's declared isn't all known
+        if (n.means(@tagName(which), which)) return .{ .prefix = @tagName(which), .declare = false };
+        for (n.scopes[0..n.len]) |attrs| for (attrs) |a| {
+            if (!std.mem.startsWith(u8, a.name, "xmlns:")) continue;
+            const p = a.name["xmlns:".len..];
+            if (p.len > 0 and n.means(p, which) and n.uriOf(p) != null) return .{ .prefix = p, .declare = false };
+        };
         for (1..10) |i| {
             const p = std.fmt.bufPrint(buf, "{s}{d}", .{ @tagName(which), i }) catch unreachable;
-            if (!n.declared(p)) return .{ .prefix = p, .declare = true };
+            if (n.uriOf(p) == null) return .{ .prefix = p, .declare = true };
         }
         return null;
     }
@@ -1013,6 +999,14 @@ test "#1023 review: the info and metadata written again keep their declarations,
             return error.TestUnexpectedResult;
         }
     }
+    // Each element's namespace as an XML namespace reader resolves it.
+    for ([_][2][]const u8{
+        .{ "x:icon", "urn:x" },
+        .{ "y:thing", "urn:y" },
+        .{ "bookmark:foo", "urn:other" },
+    }) |want| try testing.expectEqualStrings(want[1], nsOfFirst(&doc, want[0]) orelse "(none)");
+    for ([_][]const u8{ "applications", "application" }) |local| try testing.expectEqualStrings(ns_bookmark, nsOfLocal(&doc, local, ns_bookmark) orelse "(none)");
+    try testing.expectEqualStrings(ns_mime, nsOfLocal(&doc, "mime-type", ns_mime) orelse "(none)");
     var other = try parseList(testing.allocator, text, "org.other.App");
     defer other.deinit();
     try testing.expectEqual(1, other.items.len);
@@ -1022,6 +1016,56 @@ test "#1023 review: the info and metadata written again keep their declarations,
     try testing.expectEqualStrings("text/plain", notes.items[0].mime);
 }
 
+/// Test-only: an element's namespace URI as namespace-aware XML resolves
+/// it, from its own declarations out to the root's; null unbound.
+const NsWalk = struct {
+    doc: *const xml.Document,
+    stack: [16][]const xml.Attr = undefined,
+    len: usize = 0,
+
+    fn uri(w: *const NsWalk, name: []const u8) ?[]const u8 {
+        const colon = std.mem.indexOfScalar(u8, name, ':') orelse return null;
+        var i = w.len;
+        while (i > 0) {
+            i -= 1;
+            for (w.stack[i]) |a| if (std.mem.startsWith(u8, a.name, "xmlns:") and std.mem.eql(u8, a.name["xmlns:".len..], name[0..colon])) return a.value;
+        }
+        return null;
+    }
+
+    /// The first element (document order) `pred` takes: its URI.
+    fn find(w: *NsWalk, el: *const xml.Node, ctx: anytype, comptime pred: fn (@TypeOf(ctx), []const u8, ?[]const u8) bool) ?[]const u8 {
+        w.stack[w.len] = el.attrs;
+        w.len += 1;
+        defer w.len -= 1;
+        const u = w.uri(el.name);
+        if (pred(ctx, el.name, u)) return u;
+        for (el.kids) |k| if (w.find(w.doc.node(k), ctx, pred)) |r| return r;
+        return null;
+    }
+};
+
+fn nsOfFirst(doc: *const xml.Document, name: []const u8) ?[]const u8 {
+    var w: NsWalk = .{ .doc = doc };
+    return w.find(doc.root(), name, struct {
+        fn f(want: []const u8, n: []const u8, _: ?[]const u8) bool {
+            return std.mem.eql(u8, n, want);
+        }
+    }.f);
+}
+
+/// The URI of the first element whose local name is `local` and whose
+/// namespace is `uri`: null when none is.
+fn nsOfLocal(doc: *const xml.Document, local: []const u8, uri: []const u8) ?[]const u8 {
+    var w: NsWalk = .{ .doc = doc };
+    return w.find(doc.root(), [2][]const u8{ local, uri }, struct {
+        fn f(want: [2][]const u8, n: []const u8, u: ?[]const u8) bool {
+            const colon = std.mem.indexOfScalar(u8, n, ':') orelse return false;
+            return std.mem.eql(u8, n[colon + 1 ..], want[0]) and u != null and std.mem.eql(u8, u.?, want[1]);
+        }
+    }.f);
+}
+
 test "#1023 review: a file whose rewrite would pass the reader's limits refused, not written" {
     var big: std.Io.Writer.Allocating = .init(testing.allocator);
     defer big.deinit();
@@ -1029,4 +1073,19 @@ test "#1023 review: a file whose rewrite would pass the reader's limits refused,
     for (0..xml.max_attrs) |i| try big.writer.print(" a{d}=\"\"", .{i});
     try big.writer.writeAll("/>");
     try testing.expectError(error.TooLarge, update(testing.allocator, big.written(), .{ .path = "/x", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text));
+}
+
+test "#1023 review: a binding past any number declared around it still read" {
+    var big: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer big.deinit();
+    try big.writer.writeAll("<xbel");
+    for (0..12) |i| try big.writer.print(" xmlns:p{d}=\"" ++ ns_bookmark ++ "\"", .{i});
+    try big.writer.writeAll("><bookmark href=\"file:///doc\" modified=\"2026-01-01T00:00:00Z\"><info><metadata owner=\"http://freedesktop.org\"><q:applications xmlns:q=\"" ++ ns_bookmark ++ "\"><q:application name=\"org.other.App\" count=\"5\"/></q:applications></metadata></info></bookmark></xbel>");
+    var l = try parseList(testing.allocator, big.written(), "org.other.App");
+    defer l.deinit();
+    try testing.expectEqual(1, l.items.len);
+    const text = try update(testing.allocator, big.written(), .{ .path = "/doc", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text);
+    defer testing.allocator.free(text);
+    try testing.expectEqual(1, std.mem.count(u8, text, "count=\"5\""));
+    try testing.expectEqual(0, std.mem.count(u8, text, "q:applications"));
 }

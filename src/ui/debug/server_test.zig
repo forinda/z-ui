@@ -2391,6 +2391,42 @@ test "#1029 review: a write refused for its params, or an app method's params no
     try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
 }
 
+const Ran = struct {
+    yes: bool = false,
+    fn bump(r: *Ran, call: *Methods.Call) !void {
+        r.yes = true;
+        try call.out.writeAll("{\"bumped\":[1,2,3,4,5,6,7,8]}");
+    }
+};
+
+test "#1029 review: a writing method's handler run, then out of memory: its write still noted" {
+    var i: usize = 0;
+    var seen_ran_and_failed = false;
+    while (i < 256) : (i += 1) {
+        var s: Setup = .{};
+        try s.init();
+        defer s.deinit();
+        var app: MethodApp = .{};
+        var ran: Ran = .{};
+        try s.ui.methods.add(.{ .name = "app.bump", .description = "Bumps and says so.", .params = "{\"type\":\"object\"}", .writes = true }, &ran, Ran.bump);
+        try runConsole(&s, &app.console);
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        const gpa = s.server.gpa;
+        s.server.gpa = failing.allocator();
+        s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.bump\",\"params\":{}}");
+        runConsole(&s, &app.console) catch {};
+        s.server.gpa = gpa;
+        var buf: [Server.max_clients]Server.ClientInfo = undefined;
+        const list = s.server.clientList(&buf);
+        if (ran.yes) {
+            if (list.len > 0) try testing.expect(list[0].last_write_ms > 0);
+            if (failing.has_induced_failure) seen_ran_and_failed = true;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(seen_ran_and_failed);
+}
+
 test "#1029 review: an action fired, then read-only before its frame: it doesn't run" {
     var s: Setup = .{};
     try s.init();

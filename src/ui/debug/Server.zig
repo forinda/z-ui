@@ -1562,7 +1562,10 @@ fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocato
     // A copy: the handler may remove or add methods (its own too).
     const e = (ms.find(name) orelse return s.fail(client, id, -32601, "method not found")).*;
     if (e.writes and !try s.mayWrite(client, id)) return false;
-    const answer = try Methods.run(e, arena, params);
+    const answer = Methods.run(e, arena, params) catch |err| {
+        if (e.writes) s.wrote(client); // it may have run, and changed things
+        return err;
+    };
     if (e.writes and answer != .invalid_params) s.wrote(client); // it ran
     switch (answer) {
         .ok => |json| try s.replyRaw(client, id, json),
