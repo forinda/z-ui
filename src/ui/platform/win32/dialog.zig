@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const file_chooser = @import("../portal/file_chooser.zig");
+const open_uri = @import("../portal/open_uri.zig");
 
 /// `FILEOPENDIALOGOPTIONS` used.
 pub const fos = struct {
@@ -116,6 +117,24 @@ pub fn build(gpa: std.mem.Allocator, mode: file_chooser.Mode, opts: file_chooser
     return s;
 }
 
+/// A `file:` link's Windows path, local drives only: `file:///C:/Users/ada/a.txt` is `C:\Users\ada\a.txt`.
+/// Null for anything else: another host, a share (`file:////server/share`, `\\server` however escaped, which
+/// Windows would reach over SMB, sending the user's credentials), a device or long path (`\\?\`, `\\.\`), a
+/// relative or drive-relative path, `..` segments. Untrusted (a link in an app's text): #1058 review.
+pub fn localPathOf(uri: []const u8, buf: []u8) ?[]u8 {
+    const decoded = buf[0..(open_uri.filePath(uri, buf) orelse return null).len];
+    // `/C:/...`: the drive after the path's leading slash.
+    if (decoded.len < 4 or decoded[0] != '/' or !std.ascii.isAlphabetic(decoded[1]) or decoded[2] != ':' or (decoded[3] != '/' and decoded[3] != '\\')) return null;
+    const path = decoded[1..];
+    for (path) |*c| {
+        if (c.* == '/') c.* = '\\';
+    }
+    if (std.mem.indexOf(u8, path, "\\\\") != null) return null; // an empty segment: never a share's start
+    var parts = std.mem.splitScalar(u8, path[3..], '\\');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return null;
+    return path;
+}
+
 const testing = std.testing;
 
 fn eqlWide(want: []const u8, got: ?[:0]u16) !void {
@@ -188,4 +207,24 @@ test "#1058: out of memory anywhere: an error, nothing left allocated" {
             s.deinit(gpa);
         }
     }.run, .{});
+}
+
+test "#1058 review: a file: link opens only a local drive's path; shares, devices and escapes of them refused" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("C:\\Users\\ada\\a b.txt", localPathOf("file:///C:/Users/ada/a%20b.txt", &buf).?);
+    try testing.expectEqualStrings("d:\\x", localPathOf("file:/d:/x", &buf).?);
+    for ([_][]const u8{
+        "file:////host/share/x",
+        "file://host/share/x",
+        "file:/%5Chost%5Cshare%5Cx",
+        "file:///%5C%5Chost/share",
+        "file:///C:%5C%5Chost",
+        "file:///%5C%5C%3F%5CC:%5Cx",
+        "file:///C:x",
+        "file:///x/y",
+        "file:///C:/a/../../Windows",
+        "file:///C:/a/./b",
+        "file:///C:",
+        "https://example.com/a.exe",
+    }) |u| try testing.expectEqual(@as(?[]u8, null), localPathOf(u, &buf));
 }

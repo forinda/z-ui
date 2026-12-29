@@ -194,7 +194,8 @@ pub fn chooseFile(d: *Desktop, mode: file_chooser.Mode, opts: file_chooser.Optio
 pub fn openUri(d: *Desktop, uri: []const u8) open_uri.Error!u32 {
     const kind = try open_uri.check(uri);
     var buf: [4096]u8 = undefined;
-    const target = if (kind == .file) open_uri.filePath(uri, &buf) orelse return error.CantOpenFile else uri;
+    // Review: a link names a local drive's file only (never a share: SMB sends the user's credentials).
+    const target = if (kind == .file) dialog.localPathOf(uri, &buf) orelse return error.CantOpenFile else uri;
     return d.startOpen(.shell, target);
 }
 
@@ -386,6 +387,9 @@ fn openNow(how: Job.How, target: [:0]u16, parent: usize) bool {
     const hwnd: ?*anyopaque = if (parent == 0) null else @ptrFromInt(parent);
     switch (how) {
         .shell => {
+            // Review: what Windows calls dangerous to open (programs, scripts, shortcuts) isn't run: shown in its
+            // folder instead, as a link to one should be.
+            if (dangerous(target)) return openNow(.select, target, parent);
             const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
             const r = com.ShellExecuteW(hwnd, verb, target.ptr, null, null, com.SW_SHOWNORMAL);
             return @intFromPtr(r) > 32;
@@ -396,6 +400,17 @@ fn openNow(how: Job.How, target: [:0]u16, parent: usize) bool {
             return com.SHOpenFolderAndSelectItems(pidl, 0, null, 0) >= 0;
         },
     }
+}
+
+/// Whether `target` is a path whose type Windows says is dangerous to open (`AssocIsDangerous`: .exe, .bat, .lnk,
+/// .js...); links (`scheme:`) aren't paths. No extension: not a program Windows would run by association, but a
+/// file with none is refused to be safe.
+fn dangerous(target: [:0]u16) bool {
+    const t = std.mem.span(target.ptr);
+    if (t.len < 3 or t[1] != ':') return false; // a link (http:, mailto:), not a drive's path
+    const dot = std.mem.lastIndexOfScalar(u16, t, '.') orelse return true;
+    if (std.mem.lastIndexOfScalar(u16, t, '\\')) |slash| if (slash > dot) return true;
+    return com.AssocIsDangerous(target[dot..].ptr) != 0;
 }
 
 /// The COM and shell calls used, as the SDK writes them (shobjidl_core.h, shellapi.h, shlobj_core.h).
@@ -498,6 +513,7 @@ const com = struct {
     extern "shell32" fn ShellExecuteW(hwnd: ?*anyopaque, verb: [*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: i32) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILCreateFromPathW(path: [*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILFree(pidl: ?*anyopaque) callconv(.winapi) void;
+    extern "shlwapi" fn AssocIsDangerous(assoc: [*:0]const u16) callconv(.winapi) i32;
     extern "shell32" fn SHOpenFolderAndSelectItems(pidl: *anyopaque, count: u32, items: ?*anyopaque, flags: u32) callconv(.winapi) HRESULT;
 };
 
@@ -537,6 +553,8 @@ test "#1058: what's refused before a thread starts: unsafe links, relative paths
     defer d.deinit();
     try testing.expectError(error.UnsafeUri, d.openUri("javascript:alert(1)"));
     try testing.expectError(error.UnsafeUri, d.openUri("https://a b"));
+    try testing.expectError(error.CantOpenFile, d.openUri("file:////attacker/share/x"));
+    try testing.expectError(error.CantOpenFile, d.openUri("file:/%5Cattacker%5Cshare%5Cx"));
     try testing.expectError(error.CantOpenFile, d.openFile("notes.txt"));
     try testing.expectError(error.CantOpenFile, d.openDirectory("/home/ada"));
     try testing.expectError(error.InvalidOptions, d.chooseFile(.open, .{ .current_folder = "Pictures" }));
