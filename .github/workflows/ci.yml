@@ -113,3 +113,44 @@ jobs:
             echo "window up: $up, running: $alive"
             test "$up" -eq 1 && test "$alive" -eq 1
           '
+
+  windows-screenshot:
+    # The hello example on real Windows (#70): built and opened on the
+    # runner's desktop, then the screen captured as a PNG artifact, so
+    # each change shows what Win32 really draws. Fails when no window
+    # comes up.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Open hello and capture the screen
+        shell: pwsh
+        run: |
+          $zig = Start-Process zig -ArgumentList 'build', 'hello' -PassThru -RedirectStandardError zig-err.txt
+          $win = $null
+          for ($i = 0; $i -lt 900 -and -not $win; $i++) {
+            $win = Get-Process hello -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0
+            if (-not $win) {
+              if ($zig.HasExited) { Get-Content zig-err.txt; throw "zig build hello ended before a window came up ($($zig.ExitCode))" }
+              Start-Sleep 1
+            }
+          }
+          if (-not $win) { Get-Content zig-err.txt; throw 'no hello window within 15 minutes' }
+          Start-Sleep 3 # its first frames
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $r = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = New-Object System.Drawing.Bitmap $r.Width, $r.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+          $bmp.Save("$PWD\hello-windows.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $alive = -not $win.HasExited
+          Stop-Process -Name hello -ErrorAction SilentlyContinue
+          if (-not $alive) { throw 'hello exited on its own' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hello-windows
+          path: hello-windows.png
+          if-no-files-found: ignore
