@@ -315,6 +315,34 @@ pub extern "kernel32" fn SetEvent(HANDLE) callconv(.winapi) BOOL;
 pub extern "kernel32" fn ResetEvent(HANDLE) callconv(.winapi) BOOL;
 /// `CloseHandle` (kernel32).
 pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+
+/// #584: a transition's date in `DYNAMIC_TIME_ZONE_INFORMATION` (and `SYSTEMTIME` generally).
+pub const SYSTEMTIME = extern struct {
+    wYear: u16,
+    wMonth: u16,
+    wDayOfWeek: u16,
+    wDay: u16,
+    wHour: u16,
+    wMinute: u16,
+    wSecond: u16,
+    wMilliseconds: u16,
+};
+
+/// #584: the local zone as `GetDynamicTimeZoneInformation` gives it.
+pub const DYNAMIC_TIME_ZONE_INFORMATION = extern struct {
+    Bias: i32,
+    StandardName: [32]u16,
+    StandardDate: SYSTEMTIME,
+    StandardBias: i32,
+    DaylightName: [32]u16,
+    DaylightDate: SYSTEMTIME,
+    DaylightBias: i32,
+    TimeZoneKeyName: [128]u16,
+    DynamicDaylightTimeDisabled: u8,
+};
+/// `GetDynamicTimeZoneInformation`'s failure.
+pub const TIME_ZONE_ID_INVALID: u32 = 0xFFFFFFFF;
+pub extern "kernel32" fn GetDynamicTimeZoneInformation(info: *DYNAMIC_TIME_ZONE_INFORMATION) callconv(.winapi) u32;
 /// `WaitForSingleObject` (kernel32).
 pub extern "kernel32" fn WaitForSingleObject(HANDLE, ms: u32) callconv(.winapi) u32;
 /// `GetTickCount64` (kernel32).

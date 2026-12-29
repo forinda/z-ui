@@ -540,6 +540,7 @@ test {
     _ = @import("platform/pulse/wire.zig");
     if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
     _ = @import("audio/audio.zig");
+    _ = @import("time/windows_zone.zig");
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
     _ = @import("platform/x11/xinput.zig");

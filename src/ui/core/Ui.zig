@@ -4462,6 +4462,12 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     // The system's zone, once, from the window's environment, unless
     // the app read it (`loadLocalZone`).
     if (ui.local_zone == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| try ui.loadLocalZone(env);
+    // #584: a Windows window keeps no environment: the zone is Windows' own.
+    if (ui.local_zone == null and builtin.os.tag == .windows and !@hasDecl(W, "zoneEnv")) {
+        var none: std.process.Environ.Map = .init(ui.gpa);
+        defer none.deinit();
+        try ui.loadLocalZone(&none);
+    }
     // The locale, the same way.
     if (ui.locale == null and @hasDecl(W, "zoneEnv")) if (window.zoneEnv()) |env| {
         ui.locale = locales.fromEnv(env);
