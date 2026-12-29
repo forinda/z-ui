@@ -588,6 +588,19 @@ pub extern "user32" fn TrackPopupMenu(menu: HMENU, flags: u32, x: i32, y: i32, r
 /// `DwmExtendFrameIntoClientArea` (dwmapi).
 pub extern "dwmapi" fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const MARGINS) callconv(.winapi) i32;
 
+// #1055: several windows.
+
+/// `SetWindowLongPtrW`: the window's owner (a dialog's parent).
+pub const GWLP_HWNDPARENT = -8;
+/// `ShowWindow`: hide.
+pub const SW_HIDE = 0;
+/// `IsWindowVisible` (user32).
+pub extern "user32" fn IsWindowVisible(hwnd: HWND) callconv(.winapi) BOOL;
+/// `IsWindowEnabled` (user32).
+pub extern "user32" fn IsWindowEnabled(hwnd: HWND) callconv(.winapi) BOOL;
+/// `EnableWindow` (user32): a disabled window takes no input.
+pub extern "user32" fn EnableWindow(hwnd: HWND, enable: BOOL) callconv(.winapi) BOOL;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);

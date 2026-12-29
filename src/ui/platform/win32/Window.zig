@@ -143,6 +143,18 @@ capabilities: WindowFrame.Capabilities = .{},
 max_button: ?decor.Rect = null,
 /// Where the window was and its style before it went fullscreen.
 before_fullscreen: ?struct { place: w32.WINDOWPLACEMENT, style: isize } = null,
+/// The first window of the app, for another (`openWindow`, #1055):
+/// whose `wait` runs the loop for all of them; null for the first.
+first: ?*Window = null,
+/// The first's: the others open, so its `wait` is paced by their frames
+/// and ends on their events.
+others: std.ArrayList(*Window) = .empty,
+/// The first window closed while others stay (`retire`): hidden, it
+/// draws and hears nothing.
+retired: bool = false,
+/// The parent a modal dialog disabled (`setDialog`), enabled again as
+/// it closes or stops being modal.
+disabled_parent: ?w32.HWND = null,
 /// The window's input method context is associated: something takes
 /// text (`setTextInput`). Off from the start (#72).
 ime_on: bool = true,
@@ -236,13 +248,66 @@ fn darkTitleBar(w: *Window, dark: bool) void {
     _ = w32.DwmSetWindowAttribute(w.hwnd, w32.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(w32.BOOL));
 }
 
-/// Destroys the window and frees its pixels.
+/// Destroys the window and frees its pixels; another window
+/// (`openWindow`) is freed too. The first's leaves the others open,
+/// each closed by its own `close`.
 pub fn close(w: *Window) void {
     w.bind();
+    w.enableParent(); // before it goes, so the parent takes the activation
     if (!w.gone) _ = w32.DestroyWindow(w.hwnd);
     w.gone = true;
     w.gpa.free(w.pixels);
     w.pixels = &.{};
+    for (w.others.items) |o| o.first = null;
+    w.others.deinit(w.gpa);
+    if (w.first) |f| {
+        if (std.mem.indexOfScalar(*Window, f.others.items, w)) |i| _ = f.others.orderedRemove(i);
+        w.gpa.destroy(w);
+    }
+}
+
+/// Opens another top-level window (#1055) on the same thread and
+/// message loop: messages reach it by its HWND, the first window's
+/// `wait` waits for them all. Freed by its `close`.
+pub fn openWindow(w: *Window, title: []const u8, width: i32, height: i32) Error!*Window {
+    const root = w.first orelse w;
+    try root.others.ensureUnusedCapacity(root.gpa, 1);
+    const o = try root.gpa.create(Window);
+    errdefer root.gpa.destroy(o);
+    o.* = try open(root.gpa, title, width, height);
+    o.first = root;
+    o.bind(); // at its lasting place
+    root.others.appendAssumeCapacity(o);
+    return o;
+}
+
+/// The first window closed while others stay open (#563): hidden (not
+/// destroyed: its dialogs would go with it), drawing and hearing
+/// nothing; its `wait` still runs the loop, `close` still ends it.
+pub fn retire(w: *Window) void {
+    w.retired = true;
+    _ = w32.ShowWindow(w.hwnd, w32.SW_HIDE);
+    w.events = .{};
+}
+
+/// Makes the window a dialog of `parent` (null: none): owned by it
+/// (`GWLP_HWNDPARENT`: above it, minimized with it, off the task bar);
+/// `modal` disables the parent while the dialog is open, so a click on
+/// it brings the dialog forward.
+pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
+    w.enableParent();
+    const owner: isize = if (parent) |p| @bitCast(@intFromPtr(p.hwnd)) else 0;
+    _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWLP_HWNDPARENT, owner);
+    if (parent) |p| if (modal) {
+        _ = w32.EnableWindow(p.hwnd, 0);
+        w.disabled_parent = p.hwnd;
+    };
+}
+
+fn enableParent(w: *Window) void {
+    const p = w.disabled_parent orelse return;
+    w.disabled_parent = null;
+    _ = w32.EnableWindow(p, 1);
 }
 
 /// The window procedure finds this window through its user data: set it
@@ -314,6 +379,7 @@ pub fn inject(w: *Window, e: Event) void {
 
 /// Whether a frame may be drawn now: its time has come.
 pub fn canDraw(w: *const Window) bool {
+    if (w.retired) return false;
     return !w.gone and w32.GetTickCount64() >= w.next_frame_ms;
 }
 
@@ -630,12 +696,15 @@ fn imeComposition(w: *Window, lparam: w32.LPARAM) void {
 /// handles the messages waiting. True when something came.
 pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     w.bind();
-    if (w.events.len > 0) return true;
+    if (w.anyEvents()) return true;
     var ms: u32 = if (timeout_ms) |t| @intCast(@max(t, 0)) else w32.INFINITE;
-    // Up to the next frame's time, whatever was asked: a loop still
-    // dirty after a present draws again then (#70 review).
+    // Up to the next frame's time of any window, whatever was asked: a
+    // loop still dirty after a present draws again then (#70 review).
     const now = w32.GetTickCount64();
-    if (w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, w.frame_time))));
+    if (!w.retired and w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, w.frame_time))));
+    for (w.others.items) |o| if (o.next_frame_ms > now) {
+        ms = @min(ms, @as(u32, @intCast(@min(o.next_frame_ms - now, o.frame_time))));
+    };
     var handles: [2 + Sources.max_handles]w32.HANDLE = undefined;
     var n: u32 = 0;
     for ([_]?w32.HANDLE{ w.wake_event, w.watch_events[0] }) |h| if (h) |x| {
@@ -650,7 +719,14 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
     if (r >= w32.WAIT_OBJECT_0 + app_from and r < w32.WAIT_OBJECT_0 + n) w.app_signalled = handles[r - w32.WAIT_OBJECT_0];
     w.pump();
-    return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n;
+    return w.anyEvents() or r < w32.WAIT_OBJECT_0 + n;
+}
+
+/// Any of the app's windows has events waiting.
+fn anyEvents(w: *const Window) bool {
+    if (w.events.len > 0) return true;
+    for (w.others.items) |o| if (o.events.len > 0) return true;
+    return false;
 }
 
 /// Handles every message waiting, without blocking.
@@ -671,6 +747,7 @@ fn windowProc(hwnd: w32.HWND, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) 
 
 /// What a message does; null: Windows' default.
 fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRESULT {
+    if (w.retired and msg != w32.WM_DESTROY) return null; // hidden: hears nothing (#1055)
     switch (msg) {
         w32.WM_CLOSE => {
             w.events.push(.close); // the app decides (`Ui.confirm_close`)
@@ -1268,6 +1345,95 @@ test "#70: setSize resizes by logical pixels at the window's scale" {
     try testing.expectEqual(scaled(300, w.dpi()), r.width);
     try testing.expectEqual(scaled(150, w.dpi()), r.height);
     try w.setTitle("Renamed ✓");
+}
+
+test "#1055: another window on the same loop: messages go to the window they're for" {
+    try skipOffWindows();
+    var a = try open(testing.allocator, "zui first", 200, 120);
+    defer a.close();
+    const b = try a.openWindow("zui second", 160, 100);
+    try testing.expectEqual(@as(usize, 1), a.others.items.len);
+    a.bind(); // where the test keeps it
+    while (a.nextEvent()) |_| {}
+    while (b.nextEvent()) |_| {}
+    _ = w32.SendMessageW(b.hwnd, w32.WM_CHAR, 'b', 0);
+    _ = w32.SendMessageW(a.hwnd, w32.WM_CHAR, 'a', 0);
+    try testing.expectEqualStrings("b", b.nextEvent().?.text.slice());
+    try testing.expectEqualStrings("a", a.nextEvent().?.text.slice());
+    try testing.expect(a.nextEvent() == null and b.nextEvent() == null);
+    // The first's wait hears the other's messages too.
+    _ = w32.PostMessageW(b.hwnd, w32.WM_CHAR, 'c', 0);
+    try testing.expect(try a.wait(1000));
+    try testing.expectEqualStrings("c", b.nextEvent().?.text.slice());
+    // And is paced by its frames.
+    try b.present(try b.frame(), null);
+    try b.requestFrame();
+    const start = w32.GetTickCount64();
+    while (!b.canDraw()) {
+        _ = try a.wait(5000);
+        while (a.nextEvent()) |_| {}
+        while (b.nextEvent()) |_| {}
+        try testing.expect(w32.GetTickCount64() - start < 1000);
+    }
+    b.close(); // freed, out of the first's list
+    try testing.expectEqual(@as(usize, 0), a.others.items.len);
+}
+
+test "#1055: the first window retired while another stays: hidden, it hears nothing more" {
+    try skipOffWindows();
+    var a = try open(testing.allocator, "zui first", 200, 120);
+    defer a.close();
+    try a.present(try a.frame(), null);
+    const b = try a.openWindow("zui second", 160, 100);
+    defer b.close();
+    a.retire();
+    try testing.expect(w32.IsWindowVisible(a.hwnd) == 0);
+    try testing.expect(!a.canDraw());
+    _ = w32.SendMessageW(a.hwnd, w32.WM_CHAR, 'a', 0);
+    try testing.expect(a.nextEvent() == null);
+    while (b.nextEvent()) |_| {}
+    _ = w32.SendMessageW(b.hwnd, w32.WM_CHAR, 'b', 0);
+    try testing.expectEqualStrings("b", b.nextEvent().?.text.slice());
+}
+
+test "#1055: a dialog is owned by its parent; a modal one disables it until it closes" {
+    try skipOffWindows();
+    var a = try open(testing.allocator, "zui first", 200, 120);
+    defer a.close();
+    const d = try a.openWindow("zui dialog", 120, 80);
+    try d.setDialog(&a, true);
+    try testing.expectEqual(@as(isize, @bitCast(@intFromPtr(a.hwnd))), w32.GetWindowLongPtrW(d.hwnd, w32.GWLP_HWNDPARENT));
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) == 0);
+    try d.setDialog(&a, false); // no longer modal
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) != 0);
+    try d.setDialog(&a, true);
+    d.close();
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) != 0);
+}
+
+test "#1055: Ui.run opens another window, and ends once both are closed" {
+    try skipOffWindows();
+    const Ui = @import("../../core/Ui.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w = try open(testing.allocator, "zui run", 200, 120);
+    defer w.close();
+    const App = struct {
+        frames: [2]u32 = .{ 0, 0 },
+        first: *Window,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            const i: usize = if (f.window_id == .main) 0 else 1;
+            app.frames[i] += 1;
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x204060) } });
+            // The main window closed first, the other after its first frame.
+            if (i == 0 and app.frames[0] == 1) _ = w32.PostMessageW(app.first.hwnd, w32.WM_CLOSE, 0, 0);
+            if (i == 1 and app.frames[1] == 1) _ = w32.PostMessageW(app.first.others.items[0].hwnd, w32.WM_CLOSE, 0, 0);
+        }
+    };
+    var app: App = .{ .first = &w };
+    _ = try ui.openWindow(.{ .title = "zui other", .width = 160, .height = 100 });
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.frames[0] >= 1 and app.frames[1] >= 1);
 }
 
 test "#70: Ui.run draws frames on the window and ends at its close" {
