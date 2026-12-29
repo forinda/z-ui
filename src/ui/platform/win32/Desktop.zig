@@ -229,7 +229,8 @@ fn id(d: *Desktop) u32 {
 /// memory for its answer's room: the job freed, an error.
 fn spawn(d: *Desktop, job: *Job) error{OutOfMemory}!void {
     d.shared.reserve() catch |e| {
-        job.free();
+        // Review: the job alone; its spec or target is the caller's to free (its `errdefer`).
+        d.shared.gpa.destroy(job);
         return e;
     };
     job.parent = d.shared.parent.load(.acquire); // review: the window the frame that asked is for
@@ -660,4 +661,17 @@ test "#1058: what's refused before a thread starts: unsafe links, relative paths
     try testing.expectError(error.CantOpenFile, d.openDirectory("/home/ada"));
     try testing.expectError(error.CantOpenFile, d.openFile("C:\\a\x01b.txt"));
     try testing.expectError(error.InvalidOptions, d.chooseFile(.open, .{ .current_folder = "Pictures" }));
+}
+
+test "#1058 review: out of memory before a job starts frees what it holds once" {
+    var waker: Waker = .init();
+    defer waker.deinit();
+    // After the shared state (allocation 0), each of an open's three fails in turn: its target, the job, the
+    // answer's room. A fourth would start a real open. `chooseFile` goes through the same `spawn`.
+    for (1..4) |i| {
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        var d = try openWith(testing.allocator, failing.allocator(), &waker);
+        defer d.deinit();
+        try testing.expectError(error.OutOfMemory, d.openFile("C:\\nowhere\\a.txt"));
+    }
 }
