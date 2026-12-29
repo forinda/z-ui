@@ -323,7 +323,7 @@ widgets. Each lives under `src/ui/<layer>/`.
   `docs/releasing.md`.
 - **Explain as you go.** This codebase is also for learning: every file starts with a `//!` header saying what it does
   and linking the spec it follows (Wayland protocol, OpenType, Unicode annexes). Public declarations get `///` docs.
-- **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `x11`, `dbus`, `atspi`, `portal`, `net`, `font`, `text`, `time`, `render`, `core`) and picks
+- **Logging.** zui logs through `std.log.scoped(.<layer>)` (`wayland`, `x11`, `win32`, `dbus`, `atspi`, `portal`, `net`, `font`, `text`, `time`, `render`, `core`) and picks
   each message's severity; the app picks which levels are shown and where they go (swala: `SWALA_LOG`).
 - **Keep it small.** Deliberate shortcuts get a `ponytail:` comment naming the limit and the upgrade path.
 - **Code style:** file layout, naming, doc comments, errors and tests follow

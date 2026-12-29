@@ -20,6 +20,7 @@ const WindowFrame = @import("../platform/frame.zig");
 const Cursor = @import("../platform/cursor.zig").Cursor;
 const label = @import("label.zig");
 const common = @import("common.zig");
+const transform = @import("../render/transform.zig");
 
 /// Options every window-frame widget takes.
 pub const Options = struct {
@@ -201,7 +202,9 @@ fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, at: enum
     };
     for (shown[0..n]) |c| {
         const box: Rect = .{ .x = x, .y = rect.y + pad, .w = side, .h = side };
-        if (c == .maximize or c == .restore) f.maximize_button = box; // Snap Layouts at it (#228)
+        // Snap Layouts at it (#228), where it's drawn; none through a
+        // transform it can't be drawn through (review of #228).
+        if (c == .maximize or c == .restore) f.maximize_button = if (f.openTransform()) |t| (if (transform.usable(t)) f.drawnRect(box) else null) else box;
         if (try control(f, f.id(@src(), @backingInt(c)), box, c)) f.window_request = c.request();
         x += side + pad;
     }
@@ -380,6 +383,24 @@ test "the controls sit at the bar's right end, close last" {
     try testing.expect(min.x < max.x and max.x < close.x);
     try testing.expect(close.x + close.w <= bar.w and close.x + close.w > bar.w - 16);
     for ([_]Rect{ min, max, close }) |r| try testing.expect(r.y >= 0 and r.y + r.h <= bar.h);
+}
+
+test "#228 review: the maximize button told to the window is where it's drawn; none through a transform that can't be drawn" {
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    var f = try clientFrame(&t, 400, 100);
+    try f.pushTransform(.translation(0, 30));
+    try notes(&f);
+    try f.popTransform();
+    const drawn = f.maximize_button.?;
+    try testing.expectEqual(node(&f, "Maximize").?, drawn);
+    try testing.expectEqual(@as(f32, 30), drawn.y - @round(f.theme.spacing.sm * f.scale));
+    var g = try clientFrame(&t, 400, 100);
+    try g.pushTransform(.scaling(0, 0)); // flattened: nothing there can be pressed
+    try notes(&g);
+    try g.popTransform();
+    try testing.expectEqual(@as(?Rect, null), g.maximize_button);
 }
 
 test "maximized, the maximize button restores" {

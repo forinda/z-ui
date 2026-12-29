@@ -158,6 +158,9 @@ pointer_on: ?w32.HWND = null,
 /// The first window of the app, for another (`openWindow`, #1055):
 /// whose `wait` runs the loop for all of them; null for the first.
 first: ?*Window = null,
+/// Made by `openWindow` on the heap: freed by its `close`, whatever
+/// became of the first (review of #1055).
+owned: bool = false,
 /// The first's: the others open, so its `wait` is paced by their frames
 /// and ends on their events.
 others: std.ArrayList(*Window) = .empty,
@@ -318,8 +321,8 @@ pub fn close(w: *Window) void {
     w.others.deinit(w.gpa);
     if (w.first) |f| {
         if (std.mem.indexOfScalar(*Window, f.others.items, w)) |i| _ = f.others.orderedRemove(i);
-        w.gpa.destroy(w);
     }
+    if (w.owned) w.gpa.destroy(w);
 }
 
 /// Opens another top-level window (#1055) on the same thread and
@@ -332,6 +335,7 @@ pub fn openWindow(w: *Window, title: []const u8, width: i32, height: i32) Error!
     errdefer root.gpa.destroy(o);
     o.* = try open(root.gpa, title, width, height);
     o.first = root;
+    o.owned = true;
     o.bind(); // at its lasting place
     root.others.appendAssumeCapacity(o);
     return o;
@@ -356,15 +360,27 @@ pub fn setDialog(w: *Window, parent: ?*Window, modal: bool) Error!void {
     const owner: isize = if (parent) |p| @bitCast(@intFromPtr(p.hwnd)) else 0;
     _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWLP_HWNDPARENT, owner);
     if (parent) |p| if (modal) {
+        // A parent another app's code disabled stays as it is; one ours
+        // disabled is counted, so it comes back with the last of its
+        // modal dialogs (review of #1055).
+        if (w32.IsWindowEnabled(p.hwnd) == 0 and w.modalsOver(p.hwnd) == 0) return;
         _ = w32.EnableWindow(p.hwnd, 0);
         w.disabled_parent = p.hwnd;
     };
 }
 
+/// How many of the app's windows other than `w` hold `parent` disabled.
+fn modalsOver(w: *const Window, parent: w32.HWND) usize {
+    const root = w.first orelse w;
+    var n: usize = @intFromBool(root != w and root.disabled_parent == parent);
+    for (root.others.items) |o| n += @intFromBool(o != w and o.disabled_parent == parent);
+    return n;
+}
+
 fn enableParent(w: *Window) void {
     const p = w.disabled_parent orelse return;
     w.disabled_parent = null;
-    _ = w32.EnableWindow(p, 1);
+    if (w.modalsOver(p) == 0) _ = w32.EnableWindow(p, 1);
 }
 
 /// The window procedure finds this window through its user data: set it
@@ -637,7 +653,11 @@ fn windowMenu(w: *Window, at: Event.Point) void {
     var p: w32.POINT = .{ .x = @intFromFloat(std.math.clamp(at.x, -1e6, 1e6)), .y = @intFromFloat(std.math.clamp(at.y, -1e6, 1e6)) };
     _ = w32.ClientToScreen(w.hwnd, &p);
     const cmd = w32.TrackPopupMenu(menu, w32.TPM_RETURNCMD | w32.TPM_RIGHTBUTTON, p.x, p.y, 0, w.hwnd, null);
-    if (cmd != 0) _ = w32.PostMessageW(w.hwnd, w32.WM_SYSCOMMAND, @intCast(cmd), 0);
+    // Restore from fullscreen puts back the frame and place it had
+    // (review of #228), not Windows' restore of a maximized window.
+    if (cmd == w32.SC_RESTORE and w.before_fullscreen != null) {
+        w.leaveFullscreen();
+    } else if (cmd != 0) _ = w32.PostMessageW(w.hwnd, w32.WM_SYSCOMMAND, @intCast(cmd), 0);
 }
 
 /// A non-client message's screen point in the window's pixels.
@@ -785,7 +805,8 @@ fn clientOrigin(w: *const Window) [2]i32 {
 /// anchor is on.
 fn screenPlace(w: *const Window, ask: WindowFrame.Popup) popup.Placed {
     const o = w.clientOrigin();
-    const at = popup.onScreen(o, ask.anchor.x, ask.anchor.y);
+    // The anchor's middle, as `popup.place` documents (review of #1056).
+    const at = popup.onScreen(o, ask.anchor.x + ask.anchor.w / 2, ask.anchor.y + ask.anchor.h / 2);
     const r: w32.RECT = .{ .left = @intFromFloat(at[0]), .top = @intFromFloat(at[1]), .right = @as(i32, @intFromFloat(at[0])) + 1, .bottom = @as(i32, @intFromFloat(at[1])) + 1 };
     var info: w32.MONITORINFOEXW = .{};
     var work: popup.Box = .{ .x = 0, .y = 0, .w = popup.max_side, .h = popup.max_side };
@@ -898,6 +919,10 @@ fn popupMessage(w: *Window, hwnd: w32.HWND, msg: u32, lparam: w32.LPARAM) ?w32.L
             _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(w.cursor)));
             return 1;
         },
+        w32.WM_CAPTURECHANGED => {
+            w.held = 0; // as the window's: the next press captures again (review of #1056)
+            return 0;
+        },
         else => return null,
     }
 }
@@ -983,15 +1008,10 @@ fn imeComposition(w: *Window, lparam: w32.LPARAM) void {
     const flags: usize = @bitCast(lparam);
     var buf: [max_composition]u16 = undefined;
     if (flags & w32.GCS_RESULTSTR != 0) {
-        const units = composition(himc, w32.GCS_RESULTSTR, &buf);
-        var out: [2]u21 = undefined;
-        var u: input.Utf16 = .{};
-        for (units) |unit| for (u.feed(unit, &out)) |cp| {
-            if (!input.isText(cp)) continue;
-            var b: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &b) catch continue;
-            w.events.pushText(b[0..n]);
-        };
+        // As few text events as it fits, not one a character: a long
+        // commit fits the queue (review of #72).
+        var text: [max_composition * 3]u8 = undefined;
+        w.events.pushText(input.resultText(composition(himc, w32.GCS_RESULTSTR, &buf), &text));
     }
     if (flags & w32.GCS_COMPSTR != 0) {
         const units = composition(himc, w32.GCS_COMPSTR, &buf);
@@ -1201,7 +1221,9 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return decor.hitTest(p.x, p.y, w.max_button);
         },
         w32.WM_NCMOUSEMOVE => {
-            if (wparam != decor.ht.maxbutton) return null;
+            // Only the button zui draws: a frame of Windows' own keeps
+            // its caption buttons (review of #228).
+            if (!w.ownFrame() or wparam != decor.ht.maxbutton) return null;
             const p = w.clientPoint(lparam);
             const at: Event.Point = .{ .x = @floatFromInt(p.x), .y = @floatFromInt(p.y) };
             if (!w.pointer_in) {
@@ -1213,6 +1235,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_NCMOUSELEAVE => {
+            if (!w.ownFrame()) return null;
             if (w.pointer_in and w.held == 0) {
                 w.pointer_in = false;
                 w.events.push(.pointer_leave);
@@ -1221,7 +1244,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
         },
         w32.WM_NCLBUTTONDOWN, w32.WM_NCLBUTTONDBLCLK, w32.WM_NCLBUTTONUP => {
             if (msg == w32.WM_NCLBUTTONDOWN) w.endGrabs(); // the frame pressed: outside the menus (#1056)
-            if (wparam != decor.ht.maxbutton) return null; // a move or size loop: Windows'
+            if (!w.ownFrame() or wparam != decor.ht.maxbutton) return null; // a move or size loop, or Windows' own caption: Windows'
             const p = w.clientPoint(lparam);
             w.events.push(.{ .pointer_button = .{ .button = .left, .pressed = msg != w32.WM_NCLBUTTONUP, .x = @floatFromInt(p.x), .y = @floatFromInt(p.y), .mods = mods() } });
             return 0;
@@ -1552,6 +1575,29 @@ test "#72: copies go on the Windows clipboard in every format and paste back" {
     try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("one\r\ntwo"), std.mem.span(p));
 }
 
+test "#72 review: a paste answers in the type asked for; an app's own empty data comes back empty; a copy that isn't valid is refused, the clipboard kept" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    _ = w.setClipboardData(&.{
+        .{ .mime = formats.text, .data = "kept" },
+        .{ .mime = "application/x-zui-empty", .data = "" },
+    }) catch |err| switch (err) {
+        error.ClipboardFailed => return error.SkipZigTest,
+        else => |e| return e,
+    };
+    const t = (try w.readClipboardData(testing.allocator, &.{"text/plain"})).?;
+    defer testing.allocator.free(t.data);
+    try testing.expectEqualStrings("text/plain", t.mime);
+    const e = (try w.readClipboardData(testing.allocator, &.{"application/x-zui-empty"})).?;
+    defer testing.allocator.free(e.data);
+    try testing.expectEqualStrings("", e.data);
+    try testing.expect(!(w.setClipboardData(&.{.{ .mime = "", .data = "lost" }}) catch false));
+    const k = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(k);
+    try testing.expectEqualStrings("kept", k);
+}
+
 test "#72: the cursor the app asks for is shown over the client area" {
     try skipOffWindows();
     var w = try open(testing.allocator, "zui test", 100, 80);
@@ -1620,6 +1666,18 @@ test "#228: with the app's own frame the window is all client area, its maximize
     _ = w32.GetClientRect(w.hwnd, &inner);
     try testing.expect(sizeOf(outer)[1] > sizeOf(inner)[1]);
     try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_NCHITTEST, 0, screenLparam(&w, 210, 10)));
+}
+
+test "#228 review: with Windows' own frame its maximize button is Windows', not zui's" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 300, 200);
+    defer w.close();
+    w.setMaximizeButton(.{ .x = 200, .y = 4, .w = 24, .h = 24 });
+    while (w.nextEvent()) |_| {}
+    try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_NCMOUSEMOVE, decor.ht.maxbutton, screenLparam(&w, 210, 10)));
+    try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_NCLBUTTONDOWN, decor.ht.maxbutton, screenLparam(&w, 210, 10)));
+    try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_NCMOUSELEAVE, 0, 0));
+    try testing.expect(w.nextEvent() == null);
 }
 
 test "#228: maximize, restore, fullscreen and minimize asked for; the state follows" {
@@ -1732,6 +1790,36 @@ test "#1055: a dialog is owned by its parent; a modal one disables it until it c
     try d.setDialog(&a, true);
     d.close();
     try testing.expect(w32.IsWindowEnabled(a.hwnd) != 0);
+}
+
+test "#1055 review: another window closed after the first is still freed" {
+    try skipOffWindows();
+    var a = try open(testing.allocator, "zui first", 200, 120);
+    const b = try a.openWindow("zui second", 160, 100);
+    a.close();
+    b.close(); // testing.allocator says if it leaked
+}
+
+test "#1055 review: two modal dialogs over one parent: it's enabled again only with the last" {
+    try skipOffWindows();
+    var a = try open(testing.allocator, "zui first", 200, 120);
+    defer a.close();
+    a.bind();
+    const d = try a.openWindow("zui one", 120, 80);
+    const e = try a.openWindow("zui two", 120, 80);
+    try d.setDialog(&a, true);
+    try e.setDialog(&a, true);
+    d.close();
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) == 0);
+    e.close();
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) != 0);
+    // A parent disabled by someone else stays so.
+    _ = w32.EnableWindow(a.hwnd, 0);
+    const f = try a.openWindow("zui three", 120, 80);
+    try f.setDialog(&a, true);
+    f.close();
+    try testing.expect(w32.IsWindowEnabled(a.hwnd) == 0);
+    _ = w32.EnableWindow(a.hwnd, 1);
 }
 
 test "#1055: Ui.run opens another window, and ends once both are closed" {

@@ -42,9 +42,10 @@ const png = @import("../../render/png.zig");
 
 const log = std.log.scoped(.win32);
 
-/// A copy or paste that failed: no memory, or the clipboard stayed
-/// another app's, or Windows refused (`ClipboardFailed`).
-pub const Error = error{ OutOfMemory, ClipboardFailed };
+/// A copy or paste that failed: no memory, the clipboard stayed
+/// another app's or Windows refused a format (`ClipboardFailed`), or a
+/// copy's items aren't valid (`InvalidFormat`).
+pub const Error = error{ OutOfMemory, ClipboardFailed, InvalidFormat };
 
 /// The most bytes read of one format another app put on the clipboard
 /// (Wayland's and X11's bound).
@@ -189,17 +190,18 @@ fn rangeIn(data: []const u8, start: ?usize, end: ?usize) ?[]const u8 {
 }
 
 /// Puts `items` on the clipboard, every one at once, for the window
-/// `owner` (Windows only). A format Windows refuses is left out; the
-/// clipboard held by another app or refusing to be emptied fails.
+/// `owner` (Windows only). Items that aren't valid fail before the
+/// clipboard is touched (`checkItems`); a format Windows refuses, or the
+/// clipboard held by another app, fails the copy (a cut keeps its text).
 pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item) Error!void {
+    try checkItems(items);
     // Everything made before the clipboard is opened: it's held for as
     // short a time as can be.
     const Rendered = struct { id: u32, bytes: []const u8, owned: bool };
     var out: [formats.max_items]Rendered = undefined;
     var n: usize = 0;
     defer for (out[0..n]) |r| if (r.owned) gpa.free(r.bytes);
-    for (items[0..@min(items.len, formats.max_items)]) |it| {
-        if (!formats.valid(it.mime)) continue;
+    for (items) |it| {
         const id = formatId(kindOf(it.mime)) orelse continue;
         for (out[0..n]) |r| {
             if (r.id == id) break; // text under its other names: once
@@ -211,7 +213,8 @@ pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item)
                     break :blk .{ .id = id, .bytes = try gpa.dupe(u8, std.mem.sliceAsBytes(wide.ptr[0 .. wide.len + 1])), .owned = true };
                 },
                 .html => .{ .id = id, .bytes = try wrapHtml(gpa, it.data), .owned = true },
-                .png, .named => .{ .id = id, .bytes = it.data, .owned = false },
+                .png => .{ .id = id, .bytes = it.data, .owned = false },
+                .named => .{ .id = id, .bytes = try packNamed(gpa, it.data), .owned = true },
             };
             n += 1;
         }
@@ -219,8 +222,11 @@ pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item)
     if (!open(owner)) return error.ClipboardFailed;
     defer _ = w32.CloseClipboard();
     if (w32.EmptyClipboard() == 0) return error.ClipboardFailed;
+    var refused = false;
     for (out[0..n]) |r| {
-        const mem = w32.GlobalAlloc(w32.GMEM_MOVEABLE, @max(r.bytes.len, 1)) orelse return error.OutOfMemory;
+        // Zeroed: the block may be bigger than asked, and other apps
+        // read all of it (review of #72).
+        const mem = w32.GlobalAlloc(w32.GMEM_MOVEABLE | w32.GMEM_ZEROINIT, @max(r.bytes.len, 1)) orelse return error.OutOfMemory;
         const p: [*]u8 = @ptrCast(w32.GlobalLock(mem) orelse {
             _ = w32.GlobalFree(mem);
             return error.OutOfMemory;
@@ -230,8 +236,10 @@ pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item)
         if (w32.SetClipboardData(r.id, mem) == null) {
             _ = w32.GlobalFree(mem); // still ours: Windows didn't take it
             log.info("the clipboard refused a format ({d})", .{r.id});
+            refused = true;
         }
     }
+    if (refused) return error.ClipboardFailed;
 }
 
 /// The first of `wanted` (best first) the clipboard holds, in a new
@@ -252,16 +260,17 @@ pub fn read(gpa: std.mem.Allocator, owner: w32.HWND, wanted: []const []const u8)
                     const units = try gpa.alloc(u16, bytes.len / 2);
                     defer gpa.free(units);
                     @memcpy(std.mem.sliceAsBytes(units), bytes[0 .. units.len * 2]);
-                    return .{ .mime = formats.text, .data = try wideToText(gpa, units) };
+                    return .{ .mime = mime, .data = try wideToText(gpa, units) };
                 },
-                .html => if (htmlFragment(bytes)) |f| return .{ .mime = formats.html, .data = try gpa.dupe(u8, f) },
-                .png => return .{ .mime = formats.png, .data = try gpa.dupe(u8, bytes) },
-                .named => return .{ .mime = mime, .data = try gpa.dupe(u8, bytes) },
+                // The name as the caller wrote it (review of #72).
+                .html => if (htmlFragment(bytes)) |f| return .{ .mime = mime, .data = try gpa.dupe(u8, f) },
+                .png => return .{ .mime = mime, .data = try gpa.dupe(u8, bytes) },
+                .named => if (unpackNamed(bytes)) |d| return .{ .mime = mime, .data = try gpa.dupe(u8, d) },
             }
         } else if (kind == .png and w32.IsClipboardFormatAvailable(w32.CF_DIB) != 0) {
             const dib = try take(gpa, w32.CF_DIB) orelse continue;
             defer gpa.free(dib);
-            if (try pngOfDib(gpa, dib)) |p| return .{ .mime = formats.png, .data = p };
+            if (try pngOfDib(gpa, dib)) |p| return .{ .mime = mime, .data = p };
         }
     }
     return null;
@@ -317,6 +326,33 @@ fn formatId(kind: Kind) ?u32 {
     wide[name.len] = 0;
     const id = w32.RegisterClipboardFormatW(wide[0..name.len :0]);
     return if (id == 0) null else id;
+}
+
+/// A copy's items as `set` takes them (#72 review): at most
+/// `formats.max_items`, each a valid MIME type; else `InvalidFormat`,
+/// before anything is cleared.
+pub fn checkItems(items: []const formats.Item) error{InvalidFormat}!void {
+    if (items.len > formats.max_items) return error.InvalidFormat;
+    for (items) |it| if (!formats.valid(it.mime)) return error.InvalidFormat;
+}
+
+/// An app's own kind as it goes on the clipboard (#72 review): its
+/// length first (8 bytes, little-endian), as Windows' memory may be
+/// bigger than what was put in it.
+pub fn packNamed(gpa: std.mem.Allocator, data: []const u8) error{OutOfMemory}![]u8 {
+    const out = try gpa.alloc(u8, 8 + data.len);
+    std.mem.writeInt(u64, out[0..8], data.len, .little);
+    @memcpy(out[8..], data);
+    return out;
+}
+
+/// An app's own kind as read back: the bytes its length says, null when
+/// the length is past what's there (another app's, untrusted).
+pub fn unpackNamed(bytes: []const u8) ?[]const u8 {
+    if (bytes.len < 8) return null;
+    const n = std.mem.readInt(u64, bytes[0..8], .little);
+    if (n > bytes.len - 8) return null;
+    return bytes[8..][0..@intCast(n)];
 }
 
 const testing = std.testing;
@@ -381,4 +417,26 @@ test "#72: another app's CF_HTML, untrusted: bad offsets are no fragment, only H
         buf[i] ^= 0x5a;
         if (htmlFragment(&buf)) |f| try testing.expect(f.len <= buf.len);
     }
+}
+
+test "#72 review: a copy with an invalid type or too many items is refused before the clipboard is touched" {
+    try checkItems(&.{ .{ .mime = formats.text, .data = "a" }, .{ .mime = "application/x-own", .data = "" } });
+    try testing.expectError(error.InvalidFormat, checkItems(&.{.{ .mime = "", .data = "a" }}));
+    try testing.expectError(error.InvalidFormat, checkItems(&.{ .{ .mime = formats.text, .data = "a" }, .{ .mime = "bad type\n", .data = "" } }));
+    const many: [formats.max_items + 1]formats.Item = @splat(.{ .mime = formats.text, .data = "a" });
+    try testing.expectError(error.InvalidFormat, checkItems(&many));
+}
+
+test "#72 review: an app's own kind keeps its length, an empty one too; a length past the bytes is none" {
+    for ([_][]const u8{ "", "\x00\x01raw\x00" }) |data| {
+        const packed_ = try packNamed(testing.allocator, data);
+        defer testing.allocator.free(packed_);
+        // As Windows may hand it back: bigger than put.
+        var padded: [64]u8 = @splat(0xaa);
+        @memcpy(padded[0..packed_.len], packed_);
+        try testing.expectEqualSlices(u8, data, unpackNamed(padded[0 .. packed_.len + 7]).?);
+    }
+    try testing.expectEqual(@as(?[]const u8, null), unpackNamed("\x09\x00\x00\x00\x00\x00\x00\x00abc"));
+    try testing.expectEqual(@as(?[]const u8, null), unpackNamed("\x01\x00"));
+    try testing.expectEqual(@as(?[]const u8, null), unpackNamed("\xff\xff\xff\xff\xff\xff\xff\xff"));
 }

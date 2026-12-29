@@ -61,13 +61,14 @@ pub fn place(ask: frame.Popup, origin: [2]i32, work: Box) Placed {
     const bounds: frame.Rect = .{ .x = @floatFromInt(work.x), .y = @floatFromInt(work.y), .w = @floatFromInt(@max(work.w, 1)), .h = @floatFromInt(@max(work.h, 1)) };
     const side_max: f32 = @floatFromInt(max_side);
     const r = frame.placeAligned(anchor, std.math.clamp(finite(ask.width), 1, side_max), std.math.clamp(finite(ask.height), 1, side_max), bounds, ask.side, finite(ask.gap), ask.end);
+    // Whole pixels, then held to the work area again: rounding a side
+    // up may pass its edge (review of #1056).
+    const bw: i32 = @intFromFloat(std.math.clamp(@ceil(r.w), 1, @min(side_max, @as(f32, @floatFromInt(@max(work.w, 1))))));
+    const bh: i32 = @intFromFloat(std.math.clamp(@ceil(r.h), 1, @min(side_max, @as(f32, @floatFromInt(@max(work.h, 1))))));
+    const bx: i32 = std.math.clamp(@as(i32, @intFromFloat(@floor(r.x))), work.x, work.x + @max(work.w, 1) - bw);
+    const by: i32 = std.math.clamp(@as(i32, @intFromFloat(@floor(r.y))), work.y, work.y + @max(work.h, 1) - bh);
     return .{
-        .box = .{
-            .x = @intFromFloat(@floor(r.x)),
-            .y = @intFromFloat(@floor(r.y)),
-            .w = @intFromFloat(std.math.clamp(@ceil(r.w), 1, side_max)),
-            .h = @intFromFloat(std.math.clamp(@ceil(r.h), 1, side_max)),
-        },
+        .box = .{ .x = bx, .y = by, .w = bw, .h = bh },
         .margin = @intFromFloat(std.math.clamp(@ceil(finite(ask.margin)), 0, max_margin)),
     };
 }
@@ -110,4 +111,13 @@ test "#1056: a hostile ask places a sane box" {
         try testing.expect(p.margin >= 0 and p.margin <= max_margin);
         try testing.expect(p.box.x >= screen.x and p.box.y >= screen.y);
     }
+}
+
+test "#1056 review: a fractional size rounded up stays on the monitor" {
+    const p = place(.{ .key = 1, .anchor = .{ .x = 1900, .y = 20, .w = 10, .h = 10 }, .width = 100.00001, .height = 100.00001 }, .{ 0, 0 }, screen);
+    try testing.expect(p.box.x + p.box.w <= screen.x + screen.w);
+    try testing.expect(p.box.y + p.box.h <= screen.y + screen.h);
+    const tiny: Box = .{ .x = 10, .y = 10, .w = 50, .h = 50 };
+    const q = place(.{ .key = 1, .anchor = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .width = 80.5, .height = 80.5 }, .{ 0, 0 }, tiny);
+    try testing.expect(q.box.x >= tiny.x and q.box.x + q.box.w <= tiny.x + tiny.w and q.box.y + q.box.h <= tiny.y + tiny.h);
 }

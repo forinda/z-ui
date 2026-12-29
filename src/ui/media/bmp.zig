@@ -214,7 +214,11 @@ fn decodeAt(gpa: std.mem.Allocator, dib: []const u8, pixels_at: ?usize, opts: Op
         }
         if (pal_len == 0) return error.Malformed;
     }
-    const data_at = pixels_at orelse h.palette_at + (if (h.bpp <= 8) pal_len * h.entry else 0);
+    // Deeper than 8 bits a color table is optional, `biClrUsed` entries
+    // long: the pixels come after it (#72 review: a DIB with no file
+    // header to say where they start).
+    const extra: usize = if (h.bpp > 8) std.math.mul(usize, h.colors, h.entry) catch return error.Malformed else 0;
+    const data_at = pixels_at orelse (std.math.add(usize, h.palette_at + (if (h.bpp <= 8) pal_len * h.entry else 0), extra) catch return error.Malformed);
     if (data_at > dib.len) return error.Malformed;
     const data = dib[data_at..];
 
@@ -526,6 +530,11 @@ test "#72: a DIB without its file header (the Windows clipboard's CF_DIB) decode
     const r = try decodeDib(a, rgb, .{});
     try testing.expectEqualSlices(u32, &.{ pix(.{ 255, 0, 0, 255 }), pix(.{ 0, 255, 0, 255 }) }, r.pixels);
     try testing.expectError(error.Malformed, decodeDib(a, rgb[0..10], .{}));
+    // #72 review: a 24-bit DIB with a color table it doesn't need (two
+    // entries, `biClrUsed`): its pixels after it.
+    const table = try std.mem.concat(a, u8, &.{ info(&hb, 40, 2, 1, 24, 0, 2), "\x11\x22\x33\x00\x44\x55\x66\x00", "\x00\x00\xff\x00\xff\x00\x00\x00" });
+    const tb = try decodeDib(a, table, .{});
+    try testing.expectEqualSlices(u32, &.{ pix(.{ 255, 0, 0, 255 }), pix(.{ 0, 255, 0, 255 }) }, tb.pixels);
 }
 
 test "a V5 header's embedded ICC profile is applied" {

@@ -229,6 +229,30 @@ pub fn cursorId(c: Cursor) usize {
     };
 }
 
+/// An input method's result (`GCS_RESULTSTR`) as UTF-8 in `out`, control
+/// characters left out, a lone surrogate U+FFFD; cut on a character where
+/// `out` ends. Pushed as one text, so a long commit takes few events
+/// (review of #72).
+pub fn resultText(units: []const u16, out: []u8) []const u8 {
+    var n: usize = 0;
+    var cps: [2]u21 = undefined;
+    var u: Utf16 = .{};
+    for (0..units.len + 1) |i| {
+        // A high surrogate left at the end is fed a zero, and the U+FFFD
+        // it gives kept (the zero itself is a control character).
+        const got = u.feed(if (i < units.len) units[i] else 0, &cps);
+        for (got) |cp| {
+            if (!isText(cp)) continue;
+            var b: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(cp, &b) catch continue;
+            if (n + len > out.len) return out[0..n];
+            @memcpy(out[n..][0..len], b[0..len]);
+            n += len;
+        }
+    }
+    return out[0..n];
+}
+
 /// An input method's composition (`GCS_COMPSTR`, UTF-16) as a preedit,
 /// its caret (`GCS_CURSORPOS`, in UTF-16 units) as a byte offset; cut at
 /// `Preedit.max_preedit` bytes on a character, a lone surrogate U+FFFD
@@ -379,4 +403,12 @@ test "#72: an input method's composition as a preedit, its caret in bytes" {
     const cut = preeditOf(&long, 60);
     try testing.expectEqual(@as(usize, 123), cut.slice().len);
     try testing.expectEqual(@as(?u8, null), cut.cursor);
+}
+
+test "#72 review: an input method's result as one text, control characters out, cut on a character" {
+    var out: [16]u8 = undefined;
+    const units = [_]u16{ 'a', 0x65e5, 0x0a, 0xd83d, 0xde00, 0xd800, 'b' };
+    try testing.expectEqualStrings("a\u{65e5}\u{1f600}\u{fffd}b", resultText(&units, &out));
+    var small: [5]u8 = undefined;
+    try testing.expectEqualStrings("a\u{65e5}", resultText(&units, &small));
 }

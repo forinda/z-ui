@@ -408,6 +408,8 @@ pub const CF_DIB = 8;
 pub const CF_UNICODETEXT = 13;
 /// `GlobalAlloc`: movable memory, what the clipboard takes.
 pub const GMEM_MOVEABLE = 0x0002;
+/// `GlobalAlloc`: zeroed.
+pub const GMEM_ZEROINIT = 0x0040;
 /// `OpenClipboard` (user32).
 pub extern "user32" fn OpenClipboard(owner: ?HWND) callconv(.winapi) BOOL;
 /// `CloseClipboard` (user32).
