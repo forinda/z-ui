@@ -1225,16 +1225,6 @@ pub fn clientList(s: *const Server, out: *[max_clients]ClientInfo) []ClientInfo 
     return out[0..n];
 }
 
-/// SO_PEERCRED's answer (`struct ucred`).
-const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
-
-fn peerPid(fd: linux.fd_t) i32 {
-    var cred: Ucred = undefined;
-    var len: linux.socklen_t = @sizeOf(Ucred);
-    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS or len != @sizeOf(Ucred)) return 0;
-    return @max(cred.pid, 0);
-}
-
 /// Whether request `m` changes the app; an app method's own `writes`
 /// are its (`appMethod`).
 fn writes(m: []const u8) bool {
@@ -1283,7 +1273,7 @@ fn accept(s: *Server) void {
             sock.close(fd);
             continue;
         };
-        slot.* = .{ .fd = fd, .pid = peerPid(fd) };
+        slot.* = .{ .fd = fd, .pid = sock.peerPid(fd) };
     }
 }
 

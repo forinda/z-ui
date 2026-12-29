@@ -107,6 +107,19 @@ pub fn pid() i32 {
     return linux.getpid();
 }
 
+/// The process at the other end of client `fd`, by SO_PEERCRED; 0 not
+/// known.
+// ponytail: 0 on Windows; SIO_AF_UNIX_GETPEERPID through WSAIoctl when a
+// tool there needs it.
+pub fn peerPid(fd: Fd) i32 {
+    if (windows) return 0;
+    const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS or len != @sizeOf(Ucred)) return 0;
+    return @max(cred.pid, 0);
+}
+
 /// What `accept` got.
 pub const Accepted = union(enum) {
     fd: Fd,
