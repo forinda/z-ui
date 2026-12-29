@@ -21,6 +21,13 @@
 //! `Frame.exits`. `write` to a child never raises SIGPIPE; `kill` (and
 //! `deinit`) kill and reap what still runs and close its pipes.
 //!
+//! On Windows (#1064) a child is started by `CreateProcessW` in a job
+//! object of its own, so `kill` ends all it started; its stdout and
+//! stderr are read by overlapped reads into buffers of zui's (`read`),
+//! signalling one event; the window waits on it, the process handles
+//! and the app's own handles (`watchFd`: an event, a waitable handle)
+//! beside its messages (`armedHandles`). platform/win32/child.zig.
+//!
 //! Posts are fixed-size (`Post`: a kind and a 64-bit value: a count,
 //! an index, a pointer to the worker's own result) in a fixed queue, so
 //! a worker thread never allocates; `Ui.post` adds one and wakes the
@@ -29,14 +36,24 @@
 //! Spec: https://man7.org/linux/man-pages/man2/poll.2.html,
 //! https://man7.org/linux/man-pages/man2/pidfd_open.2.html,
 //! https://man7.org/linux/man-pages/man2/wait4.2.html
-// ponytail: fds are Linux only (poll(2) as a syscall); `watchFd` is
-// `Unsupported` elsewhere until the Win32 and Cocoa backends wait on
-// their own handles (M6).
+// ponytail: macOS has no fds or children yet (`Unsupported`) until the
+// Cocoa backend waits on its own (E9).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const files = @import("../platform/wayland/files.zig");
+const windows = builtin.os.tag == .windows;
+const win = if (windows) @import("../platform/win32/child.zig") else struct {};
+
+/// What `watchFd` watches and `Frame.fds` names: an fd on Linux, a
+/// waitable handle on Windows (#1064).
+pub const Handle = if (windows) *anyopaque else i32;
+/// One of a child's pipes (`Pipes`): an fd or -1 on Linux, a handle or
+/// null on Windows.
+pub const Pipe = if (windows) ?*anyopaque else i32;
+/// No pipe.
+pub const no_pipe: Pipe = if (windows) null else -1;
 const log = std.log.scoped(.core);
 
 const Sources = @This();
@@ -55,6 +72,9 @@ next_process: u32 = 1,
 now_ms: i64 = 0,
 /// Whether `start` has run.
 started: bool = false,
+/// Windows: the event every child's pipe read signals (manual reset),
+/// made with the first child.
+pipe_event: if (windows) ?*anyopaque else void = if (windows) null else {},
 /// Posted from any thread (`post`), oldest first; `lock` guards them.
 posted: [max_posts]Post = undefined,
 posted_len: usize = 0,
@@ -72,6 +92,10 @@ pub const max_processes = 16;
 /// The most fds `armed` gives: the app's watches, and each process's
 /// exit (a pidfd) and its three pipes.
 pub const max_polled = max_fds + 4 * max_processes;
+/// The most handles `armedHandles` gives (Windows): the app's watches,
+/// each process's, and the one event every pipe read shares, within
+/// what `MsgWaitForMultipleObjectsEx` takes beside the window's own.
+pub const max_handles = max_fds + max_processes + 1;
 
 /// A child process (`spawn`), as `Frame.exits` names it.
 pub const Process = enum(u32) { _ };
@@ -105,16 +129,31 @@ pub const SpawnOptions = struct {
     process_group: bool = false,
 };
 
-/// A child's pipes, the app's ends (nonblocking; -1 where not a pipe).
-/// stdout and stderr are watched readable, heard in `Frame.fds` without
-/// counting against `max_fds`; they're closed by `kill`.
-pub const Pipes = struct { stdin: i32 = -1, stdout: i32 = -1, stderr: i32 = -1 };
+/// A child's pipes, the app's ends (nonblocking; `no_pipe` where not a
+/// pipe). stdout and stderr are watched readable, heard in `Frame.fds`
+/// without counting against `max_fds`; they're closed by `kill`. On
+/// Windows they're read through `read` (zui reads them, overlapped).
+pub const Pipes = struct { stdin: Pipe = no_pipe, stdout: Pipe = no_pipe, stderr: Pipe = no_pipe };
+
+/// A child's output stream, for `read`.
+pub const Stream = enum { stdout, stderr };
+
+/// Why `read` failed.
+pub const ReadError = error{
+    /// Nothing to read now: read again once it's heard readable.
+    WouldBlock,
+    /// Not a running process with that stream piped.
+    NoPipe,
+    /// Another failure of read(2).
+    ReadFailed,
+};
 
 /// How a child ended.
 pub const Status = union(enum) {
     /// It exited with this code.
     exited: u8,
-    /// A signal ended it (its number).
+    /// A signal ended it (its number). On Windows an exit code past 255
+    /// (an NTSTATUS such as 0xC0000005, a crash).
     signal: u32,
 };
 
@@ -128,7 +167,7 @@ pub const SpawnError = error{
     TooManyProcesses,
     /// The program couldn't be started (not found, not executable...).
     SpawnFailed,
-    /// No child processes on this platform yet (Linux only).
+    /// No child processes on this platform yet (Linux and Windows).
     Unsupported,
 };
 
@@ -174,8 +213,8 @@ pub const Ready = packed struct(u8) {
     }
 };
 
-/// A watched fd that was ready, as a frame hears it.
-pub const Fd = struct { fd: i32, ready: Ready };
+/// A watched fd (Windows: handle) that was ready, as a frame hears it.
+pub const Fd = struct { fd: Handle, ready: Ready };
 
 /// A result handed from another thread (`Ui.post`): what it is
 /// (`kind`, the app's own numbering) and a value (a count, an index,
@@ -190,7 +229,7 @@ pub const Error = error{
     TooManyFds,
     /// A negative fd.
     InvalidFd,
-    /// No fd watching on this platform (only Linux has it yet).
+    /// No fd watching on this platform (Linux and Windows have it).
     Unsupported,
 };
 
@@ -228,16 +267,28 @@ const Proc = struct {
     killed: bool = false,
     /// It leads a process group of its own (#1036): killed as a group.
     group: bool = false,
+    /// Windows (#1064): its process, job and pipes.
+    child: if (windows) *win.Child else void = if (windows) undefined else {},
 };
 
 const Watch = struct {
     /// A process's pipe: not counted against `max_fds`.
     owned: bool = false,
-    fd: i32,
+    fd: Handle,
     want: Ready,
     /// Ready and not yet heard: not polled until it is.
     ready: Ready = .{},
+    /// Windows: a child's stdin (`PIPE_NOWAIT`: nothing says when a full
+    /// one has room), heard writable again `stdin_retry_ms` after the
+    /// last time; when that is, on the frame clock.
+    stdin: bool = false,
+    retry_at: i64 = 0,
 };
+
+/// Windows: how often a child's stdin watched writable is heard so,
+/// as there is no telling when a full pipe has room again.
+// ponytail: retried on a timer; an overlapped write would say when.
+pub const stdin_retry_ms = 16;
 
 /// No timers, fds or posts. Frees with `deinit`.
 pub fn init(gpa: std.mem.Allocator) Sources {
@@ -253,6 +304,15 @@ pub fn deinit(s: *Sources) void {
         for (s.procs.items) |x| if (x.pidfd >= 0) {
             _ = linux.close(x.pidfd);
         };
+    }
+    if (windows) {
+        // Killed, then waited for (briefly: the job ends them at once).
+        for (s.procs.items) |x| {
+            x.child.kill();
+            _ = x.child.exitCode(5000);
+            x.child.destroy(s.gpa);
+        }
+        if (s.pipe_event) |e| _ = @import("../platform/win32/api.zig").CloseHandle(e);
     }
     s.procs.deinit(s.gpa);
     s.timers.deinit(s.gpa);
@@ -291,24 +351,28 @@ pub fn removeTimer(s: *Sources, timer: Timer) void {
 /// replaces what it's watched for. A hangup, an error or the fd closed
 /// while watched (`Ready.ends`) is heard once and ends the watch;
 /// unwatch before closing, or the fd's number, reused, may be another
-/// file's. Linux only (`Unsupported` elsewhere).
-pub fn watchFd(s: *Sources, fd: i32, want: Ready) Error!void {
-    if (builtin.os.tag != .linux) return error.Unsupported;
-    if (fd < 0) return error.InvalidFd;
+/// file's. On Windows (#1064) `fd` is a waitable handle (an event, a
+/// process): heard `readable` once it's signalled (a manual-reset event
+/// stays so: reset it before it's armed again), `want` unread; a child's
+/// pipes as on Linux. Linux and Windows (`Unsupported` elsewhere).
+pub fn watchFd(s: *Sources, fd: Handle, want: Ready) Error!void {
+    if (builtin.os.tag != .linux and !windows) return error.Unsupported;
+    if (!windows and fd < 0) return error.InvalidFd;
     // A child's pipe (`pipes`) is the process's, outside `max_fds`.
     const owned = s.isPipe(fd);
+    const stdin = windows and s.isStdin(fd);
     for (s.watches.items) |*w| if (w.fd == fd) {
-        w.* = .{ .fd = fd, .want = want, .owned = owned };
+        w.* = .{ .fd = fd, .want = want, .owned = owned, .stdin = stdin };
         return;
     };
     var own: usize = 0;
     for (s.watches.items) |w| own += @intFromBool(!w.owned);
     if (!owned and own >= max_fds) return error.TooManyFds;
-    try s.watches.append(s.gpa, .{ .fd = fd, .want = want, .owned = owned });
+    try s.watches.append(s.gpa, .{ .fd = fd, .want = want, .owned = owned, .stdin = stdin });
 }
 
 /// Stops watching `fd`; a readiness not yet heard is dropped.
-pub fn unwatchFd(s: *Sources, fd: i32) void {
+pub fn unwatchFd(s: *Sources, fd: Handle) void {
     for (s.watches.items, 0..) |w, i| if (w.fd == fd) {
         _ = s.watches.orderedRemove(i);
         return;
@@ -320,11 +384,16 @@ pub fn unwatchFd(s: *Sources, fd: i32) void {
 /// (`pipes`), nonblocking; stdout and stderr watched readable and heard
 /// in `Frame.fds`. Its end is heard once in `Frame.exits`, the child
 /// reaped by then; nothing waits on the frame thread. `kill` it once
-/// done with it (after its exit too), which closes its pipes. Linux only.
+/// done with it (after its exit too), which closes its pipes. On
+/// Windows (#1064) through `CreateProcessW` in a job of its own (`kill`
+/// ends all it started; `process_group` changes nothing), its output
+/// read with `read`, the environment as given (null the app's). Linux
+/// and Windows.
 pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptions) SpawnError!Process {
-    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (builtin.os.tag != .linux and !windows) return error.Unsupported;
     if (s.procs.items.len >= max_processes) return error.TooManyProcesses;
     if (argv.len == 0) return error.SpawnFailed;
+    if (windows) return s.spawnWindows(io, argv, opts);
     // ponytail: std's spawn leaves the forked child unreaped when its
     // exec fails (it returns the error, not the pid): a zombie until
     // the app exits. A path is checked here first, so only a bare name
@@ -399,6 +468,32 @@ pub fn spawn(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptio
     return id;
 }
 
+fn spawnWindows(s: *Sources, io: std.Io, argv: []const []const u8, opts: SpawnOptions) SpawnError!Process {
+    const w32 = @import("../platform/win32/api.zig");
+    try s.procs.ensureUnusedCapacity(s.gpa, 1);
+    try s.watches.ensureUnusedCapacity(s.gpa, 2);
+    if (s.pipe_event == null) s.pipe_event = w32.CreateEventW(null, 1, 0, null) orelse return error.SpawnFailed;
+    const c = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = stdio(opts.stdin),
+        .stdout = stdio(opts.stdout),
+        .stderr = stdio(opts.stderr),
+        .environ_map = opts.environ,
+        .cwd = opts.cwd,
+        .start_suspended = true, // into its job before it runs
+    }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.SpawnFailed;
+    const x = try win.Child.adopt(s.gpa, c);
+    var ps: Pipes = .{ .stdin = x.stdin };
+    if (x.stdout) |st| ps.stdout = st.handle;
+    if (x.stderr) |st| ps.stderr = st.handle;
+    const id: Process = @fromBackingInt(@intCast(s.next_process));
+    s.next_process +%= 1;
+    s.procs.appendAssumeCapacity(.{ .id = id, .pid = 0, .pidfd = -1, .pipes = ps, .child = x });
+    if (ps.stdout) |h| s.watches.appendAssumeCapacity(.{ .owned = true, .fd = h, .want = .{ .readable = true } });
+    if (ps.stderr) |h| s.watches.appendAssumeCapacity(.{ .owned = true, .fd = h, .want = .{ .readable = true } });
+    return id;
+}
+
 const PathZ = struct { buf: [std.fs.max_path_bytes:0]u8 };
 
 /// `path` NUL-ended in a buffer of its own; null when it can't be one.
@@ -423,9 +518,59 @@ fn procOf(s: *const Sources, p: Process) ?usize {
     return null;
 }
 
-fn isPipe(s: *const Sources, fd: i32) bool {
-    for (s.procs.items) |x| if (!x.killed and (x.pipes.stdin == fd or x.pipes.stdout == fd or x.pipes.stderr == fd)) return true;
+fn isPipe(s: *const Sources, fd: Handle) bool {
+    for (s.procs.items) |x| if (!x.killed and (same(x.pipes.stdin, fd) or same(x.pipes.stdout, fd) or same(x.pipes.stderr, fd))) return true;
     return false;
+}
+
+fn isStdin(s: *const Sources, fd: Handle) bool {
+    for (s.procs.items) |x| if (!x.killed and same(x.pipes.stdin, fd)) return true;
+    return false;
+}
+
+/// Windows: `h`, one of the app's watched handles, ended the window's
+/// wait (`Window.app_signalled`): an auto-reset event's signal is taken
+/// by that wait, so it's heard from here, not looked at again.
+pub fn signalled(s: *Sources, h: Handle) void {
+    for (s.watches.items) |*w| if (!w.owned and w.fd == h and w.ready.none()) {
+        w.ready = .{ .readable = true };
+    };
+}
+
+fn same(p: Pipe, fd: Handle) bool {
+    return if (windows) (if (p) |h| h == fd else false) else p == fd;
+}
+
+/// Windows: the stream reading `fd`, a child's stdout or stderr.
+fn streamOf(s: *Sources, fd: Handle) ?*win.Stream {
+    for (s.procs.items) |x| if (!x.killed) {
+        if (x.child.stdout) |*st| if (st.handle == fd) return st;
+        if (x.child.stderr) |*st| if (st.handle == fd) return st;
+    };
+    return null;
+}
+
+/// Reads what `p` wrote to `stream` without waiting: 0 at its end,
+/// `WouldBlock` while nothing is there (read again once it's heard
+/// readable in `Frame.fds`). On Windows it's how a child's output is
+/// read (zui reads the pipe); on Linux the same as read(2) on its fd.
+pub fn read(s: *Sources, p: Process, stream: Stream, buf: []u8) ReadError!usize {
+    const ps = s.pipes(p) orelse return error.NoPipe;
+    const fd = switch (stream) {
+        .stdout => ps.stdout,
+        .stderr => ps.stderr,
+    };
+    if (windows) {
+        const st = s.streamOf(fd orelse return error.NoPipe) orelse return error.NoPipe;
+        return st.take(buf) orelse error.WouldBlock;
+    }
+    if (builtin.os.tag != .linux or fd < 0) return error.NoPipe;
+    const n = linux.read(fd, buf.ptr, buf.len);
+    return switch (linux.errno(n)) {
+        .SUCCESS => n,
+        .AGAIN => error.WouldBlock,
+        else => error.ReadFailed,
+    };
 }
 
 /// The app's ends of `p`'s pipes (until `kill`); null for no such
@@ -438,6 +583,7 @@ pub fn pipes(s: *const Sources, p: Process) ?Pipes {
 /// SIGPIPE never comes: the child gone or its stdin closed is
 /// `BrokenPipe`, whatever the app does with the signal.
 pub fn write(s: *Sources, p: Process, bytes: []const u8) WriteError!usize {
+    if (windows) return s.procs.items[s.procOf(p) orelse return error.NoPipe].child.write(bytes);
     if (builtin.os.tag != .linux) return error.NoPipe;
     const fd = (s.pipes(p) orelse return error.NoPipe).stdin;
     if (fd < 0) return error.NoPipe;
@@ -452,6 +598,13 @@ pub fn write(s: *Sources, p: Process, bytes: []const u8) WriteError!usize {
 
 /// Closes `p`'s stdin: the child reads to its end.
 pub fn closeStdin(s: *Sources, p: Process) void {
+    if (windows) {
+        const x = &s.procs.items[s.procOf(p) orelse return];
+        if (x.pipes.stdin) |h| s.unwatchFd(h);
+        x.child.closeStdin();
+        x.pipes.stdin = null;
+        return;
+    }
     if (builtin.os.tag != .linux) return;
     const i = s.procOf(p) orelse return;
     const fd = &s.procs.items[i].pipes.stdin;
@@ -469,6 +622,21 @@ pub fn closeStdin(s: *Sources, p: Process) void {
 /// group killed too, until its own exit is heard (then only it: its pid
 /// may name another group by then).
 pub fn kill(s: *Sources, p: Process) void {
+    if (windows) {
+        const i = s.procOf(p) orelse return;
+        const x = &s.procs.items[i];
+        for ([_]Pipe{ x.pipes.stdin, x.pipes.stdout, x.pipes.stderr }) |h| if (h) |fd| s.unwatchFd(fd);
+        x.pipes = .{};
+        x.child.closePipes();
+        if (x.status == null) {
+            x.child.kill(); // its job: all it started
+            x.killed = true; // its handle wakes the loop to reap it
+            return;
+        }
+        x.child.destroy(s.gpa);
+        _ = s.procs.orderedRemove(i);
+        return;
+    }
     if (builtin.os.tag != .linux) return;
     const i = s.procOf(p) orelse return;
     const x = &s.procs.items[i];
@@ -494,6 +662,7 @@ pub fn kill(s: *Sources, p: Process) void {
 /// Reaps the processes that ended, without waiting (`block`: waiting,
 /// for `deinit`); those killed are forgotten once reaped.
 fn reap(s: *Sources, block: bool) bool {
+    if (windows) return s.reapWindows();
     var any = false;
     var i: usize = 0;
     while (i < s.procs.items.len) {
@@ -522,6 +691,76 @@ fn reap(s: *Sources, block: bool) bool {
         i += 1;
     }
     return any;
+}
+
+fn reapWindows(s: *Sources) bool {
+    var any = false;
+    var i: usize = 0;
+    while (i < s.procs.items.len) {
+        const x = &s.procs.items[i];
+        if (x.status == null) if (x.child.exitCode(0)) |code| {
+            x.status = if (code <= 255) .{ .exited = @intCast(code) } else .{ .signal = code };
+        };
+        if (x.killed and x.status != null) {
+            x.child.destroy(s.gpa);
+            _ = s.procs.orderedRemove(i);
+            continue;
+        }
+        any = any or (x.status != null and !x.heard);
+        i += 1;
+    }
+    return any;
+}
+
+/// Windows: the watches ready now, without waiting: a child's stream
+/// with something read (or ended), an app's handle signalled.
+fn pollHandles(s: *Sources) bool {
+    const w32 = @import("../platform/win32/api.zig");
+    // Reset first: a read finishing after its look sets it again.
+    if (s.pipe_event) |e| _ = w32.ResetEvent(e);
+    // Twice: a read started here (`ReadFile` resets the event too) may
+    // have taken the signal of one that finished after its own look; the
+    // second pass starts none, only looks (review of #1064).
+    for (0..2) |_| for (s.watches.items) |*w| if (w.ready.none()) {
+        if (s.streamOf(w.fd)) |st| {
+            if (st.poll(s.pipe_event.?)) w.ready = if (st.start < st.end) .{ .readable = true } else .{ .hangup = true };
+        } else if (w.stdin) {
+            if (w.want.writable and s.now_ms >= w.retry_at) {
+                w.ready = .{ .writable = true };
+                w.retry_at = s.now_ms +| stdin_retry_ms;
+            }
+        } else if (!w.owned and w32.WaitForSingleObject(w.fd, 0) == w32.WAIT_OBJECT_0) {
+            w.ready = .{ .readable = true };
+        }
+    };
+    for (s.watches.items) |w| if (!w.ready.none()) return true;
+    return false;
+}
+
+/// The handles to wait on (Windows): the pipes' event while a read is
+/// under way, each process not yet ended, each of the app's watches not
+/// ready and unheard, in `buf`.
+pub fn armedHandles(s: *Sources, buf: *[max_handles]*anyopaque) []*anyopaque {
+    if (!windows) return buf[0..0];
+    var n: usize = 0;
+    var reading = false;
+    for (s.procs.items) |x| if (!x.killed) {
+        if (x.child.stdout) |st| reading = reading or st.pending;
+        if (x.child.stderr) |st| reading = reading or st.pending;
+    };
+    if (reading) {
+        buf[n] = s.pipe_event.?;
+        n += 1;
+    }
+    for (s.procs.items) |x| if (x.status == null) {
+        buf[n] = x.child.process;
+        n += 1;
+    };
+    for (s.watches.items) |w| if (!w.owned and w.ready.none() and n < buf.len) {
+        buf[n] = w.fd;
+        n += 1;
+    };
+    return buf[0..n];
 }
 
 /// Queues `p` for the next frame (`Frame.posts`). Safe from any
@@ -566,6 +805,11 @@ pub fn tick(s: *Sources, now_ms: i64) bool {
         const ended = s.reap(false);
         any = any or ready or ended;
     }
+    if (windows) {
+        const ready = s.pollHandles();
+        const ended = s.reapWindows();
+        any = any or ready or ended;
+    }
     s.acquire();
     defer s.release();
     return any or s.posted_len > 0;
@@ -601,6 +845,9 @@ fn pollReady(s: *Sources) bool {
 pub fn nextDue(s: *const Sources) ?i64 {
     var soonest: i64 = std.math.maxInt(i64);
     for (s.timers.items) |t| soonest = @min(soonest, t.due);
+    for (s.watches.items) |w| if (w.stdin and w.want.writable and w.ready.none()) {
+        soonest = @min(soonest, w.retry_at);
+    };
     return if (soonest == std.math.maxInt(i64)) null else soonest;
 }
 
@@ -984,8 +1231,8 @@ test "past max_fds a watch is refused; a negative fd is invalid" {
     try testing.expectError(error.InvalidFd, s.watchFd(-1, .{ .readable = true }));
 }
 
-test "fds are unsupported off Linux" {
-    if (builtin.os.tag == .linux) return error.SkipZigTest;
+test "fds are unsupported off Linux and Windows" {
+    if (builtin.os.tag == .linux or windows) return error.SkipZigTest;
     var s: Sources = .init(testing.allocator);
     defer s.deinit();
     try testing.expectError(error.Unsupported, s.watchFd(3, .{ .readable = true }));
@@ -1039,8 +1286,12 @@ fn turnUntilFor(s: *Sources, comptime done: fn (*Sources, Heard) bool, turns: us
             testing.allocator.free(h.posts);
         }
         if (done(s, h)) return;
-        const ts: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
-        _ = linux.nanosleep(&ts, null);
+        if (windows) {
+            win.sleep(5);
+        } else {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
     }
     return error.TimedOut;
 }
@@ -1316,4 +1567,153 @@ test "review of #719: kill doesn't wait: the child is reaped on a later tick, it
     try testing.expectEqual(0, s.procs.items.len); // reaped by the ticks
     var st: i32 = 0;
     try testing.expectEqual(linux.E.CHILD, linux.errno(linux.wait4(-1, &st, linux.W.NOHANG, null)));
+}
+
+var win_process: Process = undefined;
+var win_out: [256]u8 = undefined;
+var win_out_len: usize = 0;
+
+fn heardWinOutput(s: *Sources, h: Heard) bool {
+    _ = heardExit(s, h); // it may end in the turn its output comes
+    for (h.fds) |x| if (x.ready.readable or x.ready.hangup) {
+        const n = s.read(win_process, .stdout, win_out[win_out_len..]) catch 0;
+        win_out_len += n;
+    };
+    return std.mem.indexOfScalar(u8, win_out[0..win_out_len], '\n') != null;
+}
+
+test "#1064: on Windows a child's stdin and stdout piped: what's written comes back, read through read; its exit heard once" {
+    if (!windows) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    win_process = try s.spawn(testing.io, &.{ "findstr", "^" }, .{}); // echoes its stdin's lines
+    const p = s.pipes(win_process).?;
+    try testing.expect(p.stdin != null and p.stdout != null and p.stderr == null);
+    try testing.expectError(error.WouldBlock, s.read(win_process, .stdout, &win_out)); // nothing yet
+    try testing.expectEqual(4, try s.write(win_process, "abc\n"));
+    // Its output buffered until its input ends (the C runtime's, on a
+    // pipe): closed first.
+    s.closeStdin(win_process);
+    win_out_len = 0;
+    exits_heard = 0;
+    try s.turnUntilFor(heardWinOutput, 2000);
+    try testing.expect(std.mem.startsWith(u8, win_out[0..win_out_len], "abc"));
+    if (exits_heard == 0) try s.turnUntilFor(heardExit, 2000);
+    try testing.expectEqual(1, exits_heard);
+    try testing.expectEqual(win_process, seen_exit.?.process);
+    try testing.expectEqual(Status{ .exited = 0 }, seen_exit.?.status);
+    _ = s.tick(0);
+    const h = try s.take(testing.allocator);
+    defer testing.allocator.free(h.fds);
+    try testing.expectEqual(0, h.exits.len); // heard once
+    try testing.expectError(error.BrokenPipe, s.write(win_process, "x") catch |e| switch (e) {
+        error.NoPipe => error.BrokenPipe, // stdin closed: no pipe either way
+        else => e,
+    });
+    s.kill(win_process);
+    try testing.expectEqual(null, s.pipes(win_process));
+}
+
+test "#1064: on Windows an exit code is heard; a program not found fails" {
+    if (!windows) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const p = try s.spawn(testing.io, &.{ "cmd.exe", "/c", "exit 3" }, .{ .stdin = .ignore, .stdout = .ignore });
+    exits_heard = 0;
+    try s.turnUntilFor(heardExit, 2000);
+    try testing.expectEqual(p, seen_exit.?.process);
+    try testing.expectEqual(Status{ .exited = 3 }, seen_exit.?.status);
+    s.kill(p);
+    try testing.expectError(error.SpawnFailed, s.spawn(testing.io, &.{"zui-no-such-program-1064"}, .{}));
+    try testing.expectEqual(0, s.procs.items.len);
+}
+
+test "#1064: on Windows kill ends the child and all it started; reaped later, its exit never heard" {
+    if (!windows) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    // cmd starts ping: two processes in its job.
+    const p = try s.spawn(testing.io, &.{ "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul" }, .{ .stdin = .ignore, .stdout = .ignore });
+    const x = s.procs.items[0].child;
+    var k: usize = 0;
+    while (x.active() < 2 and k < 400) : (k += 1) win.sleep(5);
+    try testing.expectEqual(2, x.active());
+    s.kill(p);
+    try testing.expectEqual(null, s.pipes(p));
+    k = 0;
+    while (x.active() > 0 and k < 400) : (k += 1) win.sleep(5);
+    try testing.expectEqual(0, x.active()); // ping too
+    exits_heard = 0;
+    k = 0;
+    while (s.procs.items.len > 0 and k < 400) : (k += 1) {
+        _ = s.tick(0);
+        const h = try s.take(testing.allocator);
+        exits_heard += h.exits.len;
+        testing.allocator.free(h.exits);
+        testing.allocator.free(h.fds);
+        win.sleep(5);
+    }
+    try testing.expectEqual(0, s.procs.items.len);
+    try testing.expectEqual(0, exits_heard);
+}
+
+test "#1064: on Windows a watched event is heard readable once it's set, once; the handles waited on" {
+    if (!windows) return error.SkipZigTest;
+    const w32 = @import("../platform/win32/api.zig");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const ev = w32.CreateEventW(null, 1, 0, null).?;
+    defer _ = w32.CloseHandle(ev);
+    try s.watchFd(ev, .{ .readable = true });
+    var buf: [max_handles]*anyopaque = undefined;
+    try testing.expectEqual(1, s.armedHandles(&buf).len);
+    try testing.expect(!s.tick(0));
+    _ = w32.SetEvent(ev);
+    try testing.expect(s.tick(0));
+    try testing.expectEqual(0, s.armedHandles(&buf).len); // ready, unheard: not waited on
+    const h = try s.take(testing.allocator);
+    defer testing.allocator.free(h.fds);
+    try testing.expectEqual(1, h.fds.len);
+    try testing.expectEqual(@as(*anyopaque, ev), h.fds[0].fd);
+    try testing.expect(h.fds[0].ready.readable);
+    _ = w32.ResetEvent(ev);
+    try testing.expect(!s.tick(0)); // armed again, not signalled
+    try testing.expectEqual(1, s.armedHandles(&buf).len);
+    s.unwatchFd(ev);
+    try testing.expectEqual(0, s.armedHandles(&buf).len);
+}
+
+test "#1064 review: on Windows a child's stdin watched writable is heard so, again after stdin_retry_ms" {
+    if (!windows) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const p = try s.spawn(testing.io, &.{ "findstr", "^" }, .{ .stdout = .ignore });
+    try s.watchFd(s.pipes(p).?.stdin.?, .{ .writable = true });
+    try testing.expect(s.tick(100));
+    var h = try s.take(testing.allocator);
+    try testing.expectEqual(1, h.fds.len);
+    try testing.expect(h.fds[0].ready.writable);
+    testing.allocator.free(h.fds);
+    try testing.expectEqual(100 + stdin_retry_ms, s.nextDue().?); // the loop wakes for it
+    try testing.expect(!s.tick(100 + stdin_retry_ms - 1));
+    try testing.expect(s.tick(100 + stdin_retry_ms));
+    h = try s.take(testing.allocator);
+    testing.allocator.free(h.fds);
+    s.kill(p);
+}
+
+test "#1064 review: on Windows an auto-reset event whose signal a wait took is still heard" {
+    if (!windows) return error.SkipZigTest;
+    const w32 = @import("../platform/win32/api.zig");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const ev = w32.CreateEventW(null, 0, 1, null).?; // auto-reset, set
+    defer _ = w32.CloseHandle(ev);
+    try s.watchFd(ev, .{ .readable = true });
+    try testing.expectEqual(w32.WAIT_OBJECT_0, w32.WaitForSingleObject(ev, 0)); // the window's wait took it
+    s.signalled(ev);
+    try testing.expect(s.tick(0));
+    const h = try s.take(testing.allocator);
+    defer testing.allocator.free(h.fds);
+    try testing.expectEqual(1, h.fds.len);
 }

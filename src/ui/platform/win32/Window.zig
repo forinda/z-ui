@@ -18,7 +18,9 @@
 //! gives (`openFromEnv`, `setSize`) are logical; frames are in pixels.
 //!
 //! The window shows (`ShowWindow`) with its first frame, so it never
-//! opens blank. Frames are paced `frame_ms` apart. Windows draws the
+//! opens blank. Frames are paced a refresh of the window's monitor
+//! apart (#1066: `EnumDisplaySettingsW`, read again as it moves to
+//! another), each putting only its damage. Windows draws the
 //! window's frame (title bar, borders): server-side decorations.
 //!
 //! Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/windows
@@ -34,6 +36,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const w32 = @import("api.zig");
 const input = @import("input.zig");
+const system = @import("system.zig");
+const pacing = @import("present.zig");
+const Sources = @import("../../core/Sources.zig");
+const System = @import("../portal/settings.zig").System;
 const event = @import("../event.zig");
 const keys = @import("../key.zig");
 const Cursor = @import("../cursor.zig").Cursor;
@@ -65,7 +71,7 @@ pub const default_width = 800;
 /// The height in logical pixels a window opens at unless the app sets it.
 pub const default_height = 600;
 /// Frames' pace.
-pub const frame_ms = 16;
+pub const frame_ms = pacing.default_frame_ms;
 
 gpa: std.mem.Allocator,
 hwnd: w32.HWND,
@@ -83,6 +89,15 @@ wake_event: ?w32.HANDLE = null,
 /// Other events that end a `wait` (`Ui.run` sets them): the debug
 /// server's (#467).
 watch_events: [1]?w32.HANDLE = .{null},
+/// The app's own handles `wait` waits on too (`Sources.armedHandles`:
+/// its children, their pipes, its watched handles; #1064), set by
+/// `Ui.run` each turn.
+app_handles: [Sources.max_handles]w32.HANDLE = undefined,
+app_handles_len: usize = 0,
+/// The app's handle that ended the last wait: an auto-reset event's
+/// signal is taken by the wait, so `Ui.run` hands it to
+/// `Sources.signalled` (review of #1064).
+app_signalled: ?w32.HANDLE = null,
 /// Its pixels, `reported_size`'s.
 pixels: []u32 = &.{},
 pixel_width: i32 = 0,
@@ -94,11 +109,20 @@ fresh: bool = true,
 /// When the next frame may be drawn (`GetTickCount64`): `frame_ms` after
 /// the last one presented or asked for; `wait` ends then.
 next_frame_ms: u64 = 0,
+/// The time between frames: a refresh of the monitor the window is on
+/// (#1066), `frame_ms` until it's known.
+frame_time: u32 = frame_ms,
+/// The monitor `frame_time` was read for.
+monitor: ?w32.HMONITOR = null,
 pointer_in: bool = false,
 /// Buttons held, for capture.
 held: u8 = 0,
 utf16: input.Utf16 = .{},
 cursor: Cursor = .default,
+/// Bumped by each settings message (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
+/// `WM_DWMCOLORIZATIONCOLORCHANGED`): `Ui.run` reads `systemSettings`
+/// again when it moves (#1059).
+system_changes: u32 = 0,
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("zui.window");
 const style = w32.WS_OVERLAPPEDWINDOW;
@@ -137,9 +161,51 @@ pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) 
     };
     var w: Window = .{ .gpa = gpa, .hwnd = hwnd };
     w.bind();
+    w.readRate(true);
+    w.darkTitleBar(system.fromValues(readValues()).color_scheme == .dark);
     w.resizeOuter(width, height);
     w.readSize();
     return w;
+}
+
+/// The desktop's settings as Windows has them now (#1059); the title bar
+/// follows its color scheme.
+pub fn systemSettings(w: *Window) ?System {
+    const s = system.fromValues(readValues());
+    w.darkTitleBar(s.color_scheme == .dark);
+    return s;
+}
+
+/// What `system.fromValues` reads, each from where Windows keeps it; a
+/// value missing or of another type (`RRF_RT_REG_DWORD`) null.
+fn readValues() system.Values {
+    var v: system.Values = .{};
+    v.apps_use_light_theme = regDword(std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), std.unicode.utf8ToUtf16LeStringLiteral("AppsUseLightTheme"));
+    v.accent_color = regDword(std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\DWM"), std.unicode.utf8ToUtf16LeStringLiteral("AccentColor"));
+    var color: u32 = 0;
+    var blend: w32.BOOL = 0;
+    if (w32.DwmGetColorizationColor(&color, &blend) == 0) v.colorization = color;
+    var hc: w32.HIGHCONTRASTW = .{};
+    if (w32.SystemParametersInfoW(w32.SPI_GETHIGHCONTRAST, @sizeOf(w32.HIGHCONTRASTW), &hc, 0) != 0) v.high_contrast = hc.dwFlags & w32.HCF_HIGHCONTRASTON != 0;
+    var anim: w32.BOOL = 0;
+    if (w32.SystemParametersInfoW(w32.SPI_GETCLIENTAREAANIMATION, 0, &anim, 0) != 0) v.client_animation = anim != 0;
+    v.caret_blink_ms = w32.GetCaretBlinkTime();
+    v.double_click_ms = w32.GetDoubleClickTime();
+    return v;
+}
+
+fn regDword(key: [*:0]const u16, name: [*:0]const u16) ?u32 {
+    var data: u32 = 0;
+    var len: u32 = @sizeOf(u32);
+    if (w32.RegGetValueW(w32.HKEY_CURRENT_USER, key, name, w32.RRF_RT_REG_DWORD, null, &data, &len) != 0 or len != @sizeOf(u32)) return null;
+    return data;
+}
+
+/// The title bar dark or light; refused (before Windows 10 20H1) left as
+/// it is.
+fn darkTitleBar(w: *Window, dark: bool) void {
+    const on: w32.BOOL = @intFromBool(dark);
+    _ = w32.DwmSetWindowAttribute(w.hwnd, w32.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(w32.BOOL));
 }
 
 /// Destroys the window and frees its pixels.
@@ -228,7 +294,7 @@ pub fn canDraw(w: *const Window) bool {
 /// again at once.
 pub fn requestFrame(w: *Window) Error!void {
     const now = w32.GetTickCount64();
-    if (w.next_frame_ms <= now) w.next_frame_ms = now + frame_ms;
+    if (w.next_frame_ms <= now) w.next_frame_ms = now + w.frame_time;
 }
 
 /// The whole frame must be drawn: nothing shown yet, or resized.
@@ -253,21 +319,25 @@ pub fn frame(w: *Window) Error!Buffer {
     return .{ .pixels = w.pixels, .width = pw, .height = ph, .scale = w.reported_size.scale, .stride = @intCast(pw) };
 }
 
-/// Puts the frame on the window (all of it: `damage` unread) and shows
-/// the window the first time.
+/// Puts the frame on the window, only its `damage` (#1066: one
+/// `SetDIBitsToDevice` an area) unless it must all go (`needsCommit`,
+/// no damage said), and shows the window the first time.
 pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
-    _ = damage;
     w.bind();
     if (!w.shown) {
         w.shown = true;
         _ = w32.ShowWindow(w.hwnd, w32.SW_SHOW);
     }
     if (w32.GetDC(w.hwnd)) |dc| {
-        w.blit(dc, f);
+        if (w.fresh or damage == null) {
+            w.blit(dc, f);
+        } else for (damage.?) |a| {
+            if (pacing.clip(.{ .x = a.x, .y = a.y, .width = a.width, .height = a.height }, f.width, f.height)) |r| blitArea(dc, f, r);
+        }
         _ = w32.ReleaseDC(w.hwnd, dc);
     }
     w.fresh = false;
-    w.next_frame_ms = w32.GetTickCount64() + frame_ms;
+    w.next_frame_ms = w32.GetTickCount64() + w.frame_time;
 }
 
 fn blit(w: *const Window, dc: w32.HDC, f: Buffer) void {
@@ -275,6 +345,32 @@ fn blit(w: *const Window, dc: w32.HDC, f: Buffer) void {
     if (f.pixels.len == 0) return;
     const info: w32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = f.width, .biHeight = -f.height } }; // top-down
     _ = w32.SetDIBitsToDevice(dc, 0, 0, @intCast(f.width), @intCast(f.height), 0, 0, 0, @intCast(f.height), f.pixels.ptr, &info, w32.DIB_RGB_COLORS);
+}
+
+/// One area of the frame onto the window: its rows as a top-down DIB of
+/// their own (the frame's width, the area's rows), so the source rect is
+/// all of it whatever way Windows counts its rows.
+fn blitArea(dc: w32.HDC, f: Buffer, r: pacing.Rect) void {
+    const stride: usize = @intCast(f.stride);
+    const first = @as(usize, @intCast(r.y)) * stride;
+    const info: w32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = @intCast(stride), .biHeight = -r.height } };
+    _ = w32.SetDIBitsToDevice(dc, r.x, r.y, @intCast(r.width), @intCast(r.height), r.x, 0, 0, @intCast(r.height), f.pixels[first..].ptr, &info, w32.DIB_RGB_COLORS);
+}
+
+/// The frame time for the monitor the window is on (`EnumDisplaySettingsW`'s
+/// refresh rate), read again when it's on another (`force`: anyway, a
+/// mode changed); one that can't be read `frame_ms`.
+fn readRate(w: *Window, force: bool) void {
+    const m = w32.MonitorFromWindow(w.hwnd, w32.MONITOR_DEFAULTTONEAREST);
+    if (!force and m == w.monitor) return;
+    w.monitor = m;
+    w.frame_time = frame_ms;
+    var info: w32.MONITORINFOEXW = .{};
+    if (m == null or w32.GetMonitorInfoW(m.?, &info) == 0) return;
+    info.szDevice[info.szDevice.len - 1] = 0;
+    var mode: w32.DEVMODEW = .{};
+    if (w32.EnumDisplaySettingsW(@ptrCast(&info.szDevice), w32.ENUM_CURRENT_SETTINGS, &mode) == 0) return;
+    w.frame_time = pacing.frameMs(mode.dmDisplayFrequency);
 }
 
 /// The pointer's shape over the window.
@@ -294,14 +390,20 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     // Up to the next frame's time, whatever was asked: a loop still
     // dirty after a present draws again then (#70 review).
     const now = w32.GetTickCount64();
-    if (w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, frame_ms))));
-    var handles: [2]w32.HANDLE = undefined;
+    if (w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, w.frame_time))));
+    var handles: [2 + Sources.max_handles]w32.HANDLE = undefined;
     var n: u32 = 0;
     for ([_]?w32.HANDLE{ w.wake_event, w.watch_events[0] }) |h| if (h) |x| {
         handles[n] = x;
         n += 1;
     };
+    const app_from = n;
+    for (w.app_handles[0..w.app_handles_len]) |h| {
+        handles[n] = h;
+        n += 1;
+    }
     const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
+    if (r >= w32.WAIT_OBJECT_0 + app_from and r < w32.WAIT_OBJECT_0 + n) w.app_signalled = handles[r - w32.WAIT_OBJECT_0];
     w.pump();
     return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n;
 }
@@ -342,7 +444,16 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             const r: *const w32.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
             _ = w32.SetWindowPos(w.hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, w32.SWP_NOZORDER | w32.SWP_NOACTIVATE);
             w.readSize();
+            w.readRate(false);
             return 0;
+        },
+        w32.WM_MOVE => {
+            w.readRate(false); // on another monitor: its rate (#1066)
+            return 0;
+        },
+        w32.WM_DISPLAYCHANGE => {
+            w.readRate(true);
+            return null;
         },
         w32.WM_ERASEBKGND => return 1, // the frame covers it
         w32.WM_PAINT => {
@@ -420,6 +531,10 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_SYSCHAR => return 0, // Alt+letter: a shortcut, its key came already
+        w32.WM_SETTINGCHANGE, w32.WM_THEMECHANGED, w32.WM_DWMCOLORIZATIONCOLORCHANGED => {
+            w.system_changes +%= 1;
+            return null; // Windows' default too
+        },
         w32.WM_CAPTURECHANGED => {
             // Another window took the pointer while buttons were held:
             // their releases go there, so the next press captures again.
@@ -569,6 +684,22 @@ test "#71 review: capture taken by another window forgets the buttons held" {
     try testing.expectEqual(0, w.held);
 }
 
+test "#1059: the desktop's settings read from Windows; each settings message counts" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const s = w.systemSettings().?;
+    // What a runner has varies: what it says must be what Windows can say.
+    if (s.caret_blink_ms) |ms| try testing.expect(ms > 0 and ms <= 2 * system.max_ms);
+    if (s.double_click_ms) |ms| try testing.expect(ms > 0 and ms <= system.max_ms);
+    try testing.expect(s.contrast != null); // SPI_GETHIGHCONTRAST always answers
+    const before = w.system_changes;
+    _ = w.handle(w32.WM_SETTINGCHANGE, 0, 0);
+    _ = w.handle(w32.WM_THEMECHANGED, 0, 0);
+    _ = w.handle(w32.WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
+    try testing.expectEqual(before +% 3, w.system_changes);
+}
+
 test "#70: the waker's event ends a wait from another thread" {
     try skipOffWindows();
     var w = try open(testing.allocator, "zui test", 100, 80);
@@ -592,6 +723,89 @@ test "#70: the waker's event ends a wait from another thread" {
     }
     _ = try w.wait(10_000); // set: ends at once
     try testing.expect(w32.GetTickCount64() - start < 5000);
+}
+
+test "#1066: frames paced by the monitor's refresh rate" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    var mode: w32.DEVMODEW = .{};
+    const hz: u32 = if (w32.EnumDisplaySettingsW(null, w32.ENUM_CURRENT_SETTINGS, &mode) != 0) mode.dmDisplayFrequency else 0;
+    try testing.expectEqual(pacing.frameMs(hz), w.frame_time); // one monitor here
+    try testing.expect(w.monitor != null);
+    const f = try w.frame();
+    try w.present(f, null);
+    try testing.expect(w.next_frame_ms -| w32.GetTickCount64() <= w.frame_time);
+}
+
+test "#1066: a present puts only its damage; the rest of the window keeps what was there" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    for (0..5) |_| _ = try w.wait(0);
+    while (w.nextEvent()) |_| {}
+    var f = try w.frame();
+    @memset(f.pixels, 0xffff0000); // red
+    try w.present(f, null);
+    for (0..5) |_| _ = try w.wait(0); // its paints handled
+    const dc = w32.GetDC(w.hwnd).?;
+    defer _ = w32.ReleaseDC(w.hwnd, dc);
+    if (w32.GetPixel(dc, 30, 30) == w32.CLR_INVALID) return error.SkipZigTest; // no desktop to read back
+    try testing.expectEqual(0x0000ff, w32.GetPixel(dc, 30, 30)); // COLORREF: 0x00BBGGRR
+    f = try w.frame();
+    try testing.expect(!w.needsCommit());
+    @memset(f.pixels, 0xff0000ff); // blue, all of it
+    try w.present(f, &.{ .{ .x = 10, .y = 10, .width = 8, .height = 6 }, .{ .x = -4, .y = 40, .width = 8, .height = 4 } });
+    try testing.expectEqual(0xff0000, w32.GetPixel(dc, 12, 12));
+    try testing.expectEqual(0xff0000, w32.GetPixel(dc, 17, 15));
+    try testing.expectEqual(0xff0000, w32.GetPixel(dc, 0, 41)); // held to the frame
+    try testing.expectEqual(0x0000ff, w32.GetPixel(dc, 18, 12)); // past it: as it was
+    try testing.expectEqual(0x0000ff, w32.GetPixel(dc, 12, 16));
+    try testing.expectEqual(0x0000ff, w32.GetPixel(dc, 30, 30));
+    try testing.expectEqual(0x0000ff, w32.GetPixel(dc, 4, 41));
+}
+
+test "#1064: one of the app's handles signalled ends a wait" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    for (0..5) |_| _ = try w.wait(0);
+    while (w.nextEvent()) |_| {}
+    const ev = w32.CreateEventW(null, 1, 1, null).?; // set from the start
+    defer _ = w32.CloseHandle(ev);
+    w.app_handles[0] = ev;
+    w.app_handles_len = 1;
+    // Messages coming may end a wait first (a desktop's paints); the
+    // handle ends one soon after, well before the 4 s each would take.
+    const start = w32.GetTickCount64();
+    var heard = false;
+    for (0..20) |_| if (try w.wait(4000)) {
+        heard = true;
+        break;
+    };
+    try testing.expect(heard);
+    try testing.expect(w32.GetTickCount64() - start < 2000);
+}
+
+test "#1064 review: the app's handle that ended a wait is kept for Sources" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const ev = w32.CreateEventW(null, 0, 1, null).?; // auto-reset, set
+    defer _ = w32.CloseHandle(ev);
+    w.app_handles[0] = ev;
+    w.app_handles_len = 1;
+    for (0..20) |_| {
+        while (w.nextEvent()) |_| {} // else wait returns before waiting
+        _ = try w.wait(4000);
+        if (w.app_signalled != null) break;
+    }
+    try testing.expectEqual(@as(?w32.HANDLE, ev), w.app_signalled);
+}
+
+comptime {
+    // What MsgWaitForMultipleObjectsEx takes beside the message queue.
+    std.debug.assert(2 + Sources.max_handles <= 63);
 }
 
 test "#70: setSize resizes by logical pixels at the window's scale" {

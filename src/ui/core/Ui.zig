@@ -4147,6 +4147,21 @@ test "#666: a second launch hands on its environment only when the app asked" {
     try testing.expectEqual(2, (try handOffEnviron(&ui, arena.allocator(), &map)).len);
 }
 
+/// The window's own reading of the desktop's settings (`systemSettings`,
+/// a Windows window's) taken into `system` and the theme when its
+/// `system_changes` moved since `seen`; true when they were.
+fn windowSystem(ui: *Ui, window: anytype, seen: *?u32) bool {
+    const W = @TypeOf(window.*);
+    if (!@hasDecl(W, "systemSettings")) return false;
+    if (seen.* == window.system_changes) return false;
+    seen.* = window.system_changes;
+    const s = window.systemSettings() orelse return false;
+    const was = ui.system;
+    ui.system = s;
+    ui.followSystem(was);
+    return true;
+}
+
 /// Puts the desktop's color scheme and accent into `theme`, unless the
 /// app keeps its own (`follow_system`) or neither differs from `was`
 /// (what the desktop said before; `.{}` when it said nothing yet): an
@@ -4384,6 +4399,11 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     };
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
+    // The desktop's settings where the window reads them itself
+    // (Windows, #1059): now, so the first frame has them, then each time
+    // they change.
+    var system_seen: ?u32 = null;
+    _ = ui.windowSystem(window, &system_seen);
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
     if (@hasField(W, "wake_event")) window.wake_event = ui.waker.event; // Windows (#467)
     // A window with no surface of its own (#925: `connect`, an app of
@@ -4533,6 +4553,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 main.touch();
                 ui.markOthers(null);
             }
+        }
+        if (ui.windowSystem(window, &system_seen)) {
+            main.touch();
+            ui.markOthers(null);
         }
         // The desktop's settings changed (the theme follows), or a portal
         // answered an open (the next frame hears it).
@@ -4783,8 +4807,13 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (builtin.os.tag == .linux) if (@hasField(W, "app_fds")) {
                 window.app_fds_len = ui.sources.armed(&window.app_fds).len;
             };
+            if (@hasField(W, "app_handles")) window.app_handles_len = ui.sources.armedHandles(&window.app_handles).len; // Windows (#1064)
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
+            if (@hasField(W, "app_signalled")) if (window.app_signalled) |h| {
+                window.app_signalled = null;
+                ui.sources.signalled(h); // an auto-reset event's, taken by the wait
+            };
         }
     }
 }
@@ -7637,6 +7666,34 @@ test "#685: portal dialogs from a window's frames name that window as their pare
     defer w2.close();
     try ui.run(testing.io, &w2, &app, App.build);
     try testing.expectEqual(0, d.parent_len);
+}
+
+test "#1059: a window that knows the desktop's settings (Windows') gives them to run, and their changes: the theme follows" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    const orange = Color.hex(0xed5b00);
+    const App = struct {
+        w: *Headless,
+        frames: usize = 0,
+        themes: [2]Theme = undefined,
+        fn build(a: *@This(), f: *Frame) !void {
+            if (f.close_requested) return; // the last, never shown
+            if (a.frames < 2) a.themes[a.frames] = f.theme.*;
+            a.frames += 1;
+            if (a.frames == 1) a.w.setSystem(.{ .color_scheme = .light, .contrast = .high });
+        }
+    };
+    var w: Headless = try .open(testing.allocator, 100, 50, 1);
+    defer w.close();
+    w.until = 1000; // time for the frames the change asks
+    w.setSystem(.{ .color_scheme = .dark, .accent = orange, .reduced_motion = true });
+    var app: App = .{ .w = &w };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 2);
+    try testing.expectEqual(Theme.dark.withAccent(orange), app.themes[0]);
+    try testing.expectEqual(Theme.light.highContrast(), app.themes[1]); // changed while running: a frame shows it
+    try testing.expectEqual(System.Contrast.high, ui.system.contrast.?);
 }
 
 test "#791: portal dialogs from an X11 window name it x11:<xid>" {
