@@ -601,6 +601,45 @@ pub extern "user32" fn IsWindowEnabled(hwnd: HWND) callconv(.winapi) BOOL;
 /// `EnableWindow` (user32): a disabled window takes no input.
 pub extern "user32" fn EnableWindow(hwnd: HWND, enable: BOOL) callconv(.winapi) BOOL;
 
+// #1056: popups on windows of their own.
+
+/// A GDI object (a bitmap).
+pub const HGDIOBJ = *opaque {};
+/// A size in pixels.
+pub const SIZE = extern struct { cx: i32 = 0, cy: i32 = 0 };
+/// How `UpdateLayeredWindow` blends: premultiplied alpha over what's behind.
+pub const BLENDFUNCTION = extern struct { BlendOp: u8 = 0, BlendFlags: u8 = 0, SourceConstantAlpha: u8 = 255, AlphaFormat: u8 = 1 };
+/// `UpdateLayeredWindow`: by the pixels' alpha.
+pub const ULW_ALPHA = 0x00000002;
+/// A layered window: drawn from a bitmap with alpha.
+pub const WS_EX_LAYERED = 0x00080000;
+/// A tool window: off the task bar and Alt+Tab.
+pub const WS_EX_TOOLWINDOW = 0x00000080;
+/// Never activated by a click.
+pub const WS_EX_NOACTIVATE = 0x08000000;
+/// `GetWindowLongPtrW`: the extended style.
+pub const GWL_EXSTYLE = -20;
+/// The `WM_MOUSEACTIVATE` message.
+pub const WM_MOUSEACTIVATE = 0x0021;
+/// `WM_MOUSEACTIVATE`: don't activate it.
+pub const MA_NOACTIVATE = 3;
+/// `ShowWindow`: show without activating.
+pub const SW_SHOWNOACTIVATE = 4;
+/// `MonitorFromRect`'s monitor nearest the rect.
+pub extern "user32" fn MonitorFromRect(r: *const RECT, flags: u32) callconv(.winapi) ?HMONITOR;
+/// `UpdateLayeredWindow` (user32).
+pub extern "user32" fn UpdateLayeredWindow(hwnd: HWND, dst: ?HDC, at: ?*const POINT, size: ?*const SIZE, src: ?HDC, src_at: ?*const POINT, key: u32, blend: ?*const BLENDFUNCTION, flags: u32) callconv(.winapi) BOOL;
+/// `CreateDIBSection` (gdi32): the pixels' memory in `bits`.
+pub extern "gdi32" fn CreateDIBSection(dc: ?HDC, info: *const BITMAPINFO, usage: u32, bits: *?*anyopaque, section: ?HANDLE, offset: u32) callconv(.winapi) ?HGDIOBJ;
+/// `CreateCompatibleDC` (gdi32).
+pub extern "gdi32" fn CreateCompatibleDC(dc: ?HDC) callconv(.winapi) ?HDC;
+/// `SelectObject` (gdi32).
+pub extern "gdi32" fn SelectObject(dc: HDC, obj: HGDIOBJ) callconv(.winapi) ?HGDIOBJ;
+/// `DeleteObject` (gdi32).
+pub extern "gdi32" fn DeleteObject(obj: HGDIOBJ) callconv(.winapi) BOOL;
+/// `DeleteDC` (gdi32).
+pub extern "gdi32" fn DeleteDC(dc: HDC) callconv(.winapi) BOOL;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);

@@ -33,8 +33,9 @@
 // ponytail: GDI isn't synced to the refresh (DwmFlush or the DXGI swap
 // chain's waitable object later). IMM32, not TSF: no reconversion or
 // surrounding text; the input method's composition attributes (the
-// clause being converted) unread. Window controls drawn by the app
-// #228; one window (`openWindow`) later.
+// clause being converted) unread. Popups (#1056) have no mouse hook: a
+// press on the desktop that takes no focus leaves a menu open; a
+// layered window's whole bitmap goes at each present.
 
 const Window = @This();
 const std = @import("std");
@@ -51,6 +52,7 @@ const Cursor = @import("../cursor.zig").Cursor;
 const formats = @import("../formats.zig");
 const clipboard = @import("clipboard.zig");
 const decor = @import("decor.zig");
+const popup = @import("popup.zig");
 const WindowFrame = @import("../frame.zig");
 const DrawRect = @import("../../render/DrawList.zig").Rect;
 
@@ -143,6 +145,16 @@ capabilities: WindowFrame.Capabilities = .{},
 max_button: ?decor.Rect = null,
 /// Where the window was and its style before it went fullscreen.
 before_fullscreen: ?struct { place: w32.WINDOWPLACEMENT, style: isize } = null,
+/// Popups on windows of their own (#1056), oldest first.
+popups: [popup.max_popups]Native = undefined,
+popups_len: usize = 0,
+/// Bumped when a popup is placed, moved or closed by Windows (a grab
+/// ended): `Ui.run` builds a frame to hear it (`popupPlaces`).
+popup_changes: u32 = 0,
+/// More popups asked than `popup.max_popups` was logged.
+popups_warned: bool = false,
+/// The popup window the pointer is on, null the window itself.
+pointer_on: ?w32.HWND = null,
 /// The first window of the app, for another (`openWindow`, #1055):
 /// whose `wait` runs the loop for all of them; null for the first.
 first: ?*Window = null,
@@ -164,6 +176,47 @@ ime_on: bool = true,
 system_changes: u32 = 0,
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("zui.window");
+const popup_class = std.unicode.utf8ToUtf16LeStringLiteral("zui.popup");
+
+/// A popup on a window of its own (#1056): layered, owned by the
+/// window, never activated; its pixels a DIB section `presentPopup`
+/// puts on it by `UpdateLayeredWindow`.
+const Native = struct {
+    ask: WindowFrame.Popup,
+    /// Null once it's done (a grab Windows ended).
+    hwnd: ?w32.HWND = null,
+    placed: popup.Placed,
+    dc: ?w32.HDC = null,
+    dib: ?w32.HGDIOBJ = null,
+    old: ?w32.HGDIOBJ = null,
+    bits: []u32 = &.{},
+    width: i32 = 0,
+    height: i32 = 0,
+    done: bool = false,
+    reported: bool = false,
+    shown: bool = false,
+
+    fn freePixels(n: *Native) void {
+        if (n.dc) |dc| {
+            if (n.old) |o| _ = w32.SelectObject(dc, o);
+            _ = w32.DeleteDC(dc);
+        }
+        if (n.dib) |d| _ = w32.DeleteObject(d);
+        n.dc = null;
+        n.dib = null;
+        n.old = null;
+        n.bits = &.{};
+        n.width = 0;
+        n.height = 0;
+    }
+
+    fn destroy(n: *Native) void {
+        n.freePixels();
+        if (n.hwnd) |h| _ = w32.DestroyWindow(h);
+        n.hwnd = null;
+        n.shown = false;
+    }
+};
 const style = w32.WS_OVERLAPPEDWINDOW;
 
 /// Opens a window `title`d, `default_width` × `default_height` logical
@@ -192,6 +245,8 @@ pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) 
         log.err("RegisterClassExW failed ({d})", .{w32.GetLastError()});
         return error.WindowFailed;
     }
+    const pclass: w32.WNDCLASSEXW = .{ .lpfnWndProc = &popupProc, .hInstance = instance, .hCursor = w32.LoadCursorW(null, w32.IDC_ARROW), .lpszClassName = popup_class };
+    _ = w32.RegisterClassExW(&pclass); // once; there already for another window
     const wide = try wideTitle(gpa, title);
     defer gpa.free(wide);
     const hwnd = w32.CreateWindowExW(0, class_name, wide, style, w32.CW_USEDEFAULT, w32.CW_USEDEFAULT, width, height, null, null, instance, null) orelse {
@@ -253,6 +308,7 @@ fn darkTitleBar(w: *Window, dark: bool) void {
 /// each closed by its own `close`.
 pub fn close(w: *Window) void {
     w.bind();
+    w.closePopups();
     w.enableParent(); // before it goes, so the parent takes the activation
     if (!w.gone) _ = w32.DestroyWindow(w.hwnd);
     w.gone = true;
@@ -286,6 +342,7 @@ pub fn openWindow(w: *Window, title: []const u8, width: i32, height: i32) Error!
 /// nothing; its `wait` still runs the loop, `close` still ends it.
 pub fn retire(w: *Window) void {
     w.retired = true;
+    w.closePopups();
     _ = w32.ShowWindow(w.hwnd, w32.SW_HIDE);
     w.events = .{};
 }
@@ -315,6 +372,9 @@ fn enableParent(w: *Window) void {
 /// (the `Window` is a value the app moves).
 fn bind(w: *Window) void {
     _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWLP_USERDATA, @bitCast(@intFromPtr(w)));
+    for (w.popups[0..w.popups_len]) |*n| if (n.hwnd) |h| {
+        _ = w32.SetWindowLongPtrW(h, w32.GWLP_USERDATA, @bitCast(@intFromPtr(w)));
+    };
 }
 
 fn wideTitle(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![:0]u16 {
@@ -593,6 +653,255 @@ fn ownFrame(w: *const Window) bool {
     return w.decorations == .client and !w.state.fullscreen;
 }
 
+/// Whether popups go on windows of their own (#1056): once the window
+/// shows, while it isn't minimized or retired.
+pub fn canPopup(w: *const Window) bool {
+    return w.shown and !w.retired and !w.gone and w32.IsIconic(w.hwnd) == 0;
+}
+
+/// Pixels to draw a popup into: its window's, at the window's scale,
+/// `x`, `y` its top left in the window's pixels (`showPopups`).
+pub const PopupFrame = struct { frame: Buffer, x: i32, y: i32, fresh: bool };
+
+/// Makes the popups `asks` says on windows of their own and drops the
+/// rest: one asked again where it was moved if its place changed; a
+/// grabbing one Windows ended stays closed while asked. At most
+/// `popup.max_popups`.
+pub fn syncPopups(w: *Window, asks: []const WindowFrame.Popup) Error!void {
+    w.bind();
+    if (!w.canPopup()) return w.closePopups();
+    var i = w.popups_len;
+    while (i > 0) {
+        i -= 1;
+        const keep = for (asks) |a| {
+            if (a.key == w.popups[i].ask.key) break true;
+        } else false;
+        if (!keep) w.dropPopup(i);
+    }
+    for (asks) |a| {
+        if (w.popupIndex(a.key)) |k| {
+            const n = &w.popups[k];
+            const moved = !samePlace(n.ask, a);
+            n.ask = a;
+            if (moved and !n.done) w.placePopup(n);
+            continue;
+        }
+        if (w.popups_len == popup.max_popups) {
+            if (!w.popups_warned) log.warn("more than {d} popups asked: the rest left out", .{popup.max_popups});
+            w.popups_warned = true;
+            continue;
+        }
+        w.makePopup(a);
+    }
+}
+
+/// Where the popups are, in the window's pixels (`done`: Windows ended
+/// it).
+pub fn popupPlaces(w: *Window, gpa: std.mem.Allocator) error{OutOfMemory}![]WindowFrame.Place {
+    const out = try gpa.alloc(WindowFrame.Place, w.popups_len);
+    const o = w.clientOrigin();
+    for (out, w.popups[0..w.popups_len]) |*pl, *n| {
+        n.reported = true;
+        pl.* = .{ .key = n.ask.key, .done = n.done };
+        if (n.done) continue;
+        const b = n.placed.box;
+        pl.box = .{ .x = @floatFromInt(b.x - o[0]), .y = @floatFromInt(b.y - o[1]), .w = @floatFromInt(b.w), .h = @floatFromInt(b.h) };
+    }
+    return out;
+}
+
+/// The pixels to draw popup `key` into (its window, margin and all); null
+/// until a frame was told where it is (`popupPlaces`), and once done.
+pub fn popupFrame(w: *Window, key: u64) Error!?PopupFrame {
+    const n = &w.popups[w.popupIndex(key) orelse return null];
+    if (n.done or n.hwnd == null or !n.reported) return null;
+    const at = n.placed.window();
+    var fresh = false;
+    if (n.width != at.w or n.height != at.h) {
+        n.freePixels();
+        const info: w32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = at.w, .biHeight = -at.h } }; // top-down
+        var bits: ?*anyopaque = null;
+        const dib = w32.CreateDIBSection(null, &info, w32.DIB_RGB_COLORS, &bits, null, 0) orelse return error.OutOfMemory;
+        const dc = w32.CreateCompatibleDC(null) orelse {
+            _ = w32.DeleteObject(dib);
+            return error.OutOfMemory;
+        };
+        n.dib = dib;
+        n.dc = dc;
+        n.old = w32.SelectObject(dc, dib);
+        const px: [*]u32 = @ptrCast(@alignCast(bits.?));
+        n.bits = px[0 .. @as(usize, @intCast(at.w)) * @as(usize, @intCast(at.h))];
+        n.width = at.w;
+        n.height = at.h;
+        fresh = true;
+    }
+    const o = w.clientOrigin();
+    return .{
+        .frame = .{ .pixels = n.bits, .width = at.w, .height = at.h, .scale = w.reported_size.scale, .stride = @intCast(at.w) },
+        .x = at.x - o[0],
+        .y = at.y - o[1],
+        .fresh = fresh,
+    };
+}
+
+/// Puts popup `key`'s pixels on its window (all of them: a layered
+/// window takes its whole bitmap), shown the first time without
+/// activating it.
+pub fn presentPopup(w: *Window, key: u64, f: Buffer, damage: ?[]const Area) Error!void {
+    _ = f; // its own pixels, `popupFrame`'s
+    _ = damage;
+    const n = &w.popups[w.popupIndex(key) orelse return];
+    const hwnd = n.hwnd orelse return;
+    const dc = n.dc orelse return;
+    const at = n.placed.window();
+    const blend: w32.BLENDFUNCTION = .{};
+    if (w32.UpdateLayeredWindow(hwnd, null, &.{ .x = at.x, .y = at.y }, &.{ .cx = at.w, .cy = at.h }, dc, &.{}, 0, &blend, w32.ULW_ALPHA) == 0) {
+        log.info("a popup's pixels not put on it ({d})", .{w32.GetLastError()});
+    }
+    if (!n.shown) {
+        _ = w32.ShowWindow(hwnd, w32.SW_SHOWNOACTIVATE);
+        n.shown = true;
+    }
+}
+
+fn popupIndex(w: *const Window, key: u64) ?usize {
+    for (w.popups[0..w.popups_len], 0..) |n, i| if (n.ask.key == key) return i;
+    return null;
+}
+
+fn samePlace(a: WindowFrame.Popup, b: WindowFrame.Popup) bool {
+    return a.parent == b.parent and std.meta.eql(a.anchor, b.anchor) and a.width == b.width and a.height == b.height and
+        a.side == b.side and a.gap == b.gap and a.end == b.end and a.margin == b.margin;
+}
+
+/// The window's client area's top left on the screen.
+fn clientOrigin(w: *const Window) [2]i32 {
+    var p: w32.POINT = .{};
+    _ = w32.ClientToScreen(w.hwnd, &p);
+    return .{ p.x, p.y };
+}
+
+/// Where `ask` goes on the screen: on the work area of the monitor its
+/// anchor is on.
+fn screenPlace(w: *const Window, ask: WindowFrame.Popup) popup.Placed {
+    const o = w.clientOrigin();
+    const at = popup.onScreen(o, ask.anchor.x, ask.anchor.y);
+    const r: w32.RECT = .{ .left = @intFromFloat(at[0]), .top = @intFromFloat(at[1]), .right = @as(i32, @intFromFloat(at[0])) + 1, .bottom = @as(i32, @intFromFloat(at[1])) + 1 };
+    var info: w32.MONITORINFOEXW = .{};
+    var work: popup.Box = .{ .x = 0, .y = 0, .w = popup.max_side, .h = popup.max_side };
+    if (w32.MonitorFromRect(&r, w32.MONITOR_DEFAULTTONEAREST)) |m| if (w32.GetMonitorInfoW(m, &info) != 0) {
+        const a = info.rcWork;
+        work = .{ .x = a.left, .y = a.top, .w = a.right - a.left, .h = a.bottom - a.top };
+    };
+    return popup.place(ask, o, work);
+}
+
+fn makePopup(w: *Window, ask: WindowFrame.Popup) void {
+    const placed = w.screenPlace(ask);
+    const at = placed.window();
+    const hwnd = w32.CreateWindowExW(w32.WS_EX_LAYERED | w32.WS_EX_TOOLWINDOW | w32.WS_EX_NOACTIVATE, popup_class, std.unicode.utf8ToUtf16LeStringLiteral(""), w32.WS_POPUP, at.x, at.y, at.w, at.h, w.hwnd, null, w32.GetModuleHandleW(null), null) orelse {
+        log.info("a popup's window not made ({d}): drawn in the window", .{w32.GetLastError()});
+        return;
+    };
+    _ = w32.SetWindowLongPtrW(hwnd, w32.GWLP_USERDATA, @bitCast(@intFromPtr(w)));
+    w.popups[w.popups_len] = .{ .ask = ask, .hwnd = hwnd, .placed = placed };
+    w.popups_len += 1;
+    w.popup_changes +%= 1;
+}
+
+/// Places a popup again (its ask or the window moved).
+fn placePopup(w: *Window, n: *Native) void {
+    n.placed = w.screenPlace(n.ask);
+    const at = n.placed.window();
+    if (n.hwnd) |h| _ = w32.SetWindowPos(h, null, at.x, at.y, at.w, at.h, w32.SWP_NOZORDER | w32.SWP_NOACTIVATE | w32.SWP_NOOWNERZORDER);
+    n.reported = false;
+    w.popup_changes +%= 1;
+}
+
+fn dropPopup(w: *Window, i: usize) void {
+    const n = &w.popups[i];
+    if (n.hwnd != null and n.hwnd == w.pointer_on) w.pointerGone();
+    n.destroy();
+    std.mem.copyForwards(Native, w.popups[i .. w.popups_len - 1], w.popups[i + 1 .. w.popups_len]);
+    w.popups_len -= 1;
+}
+
+fn closePopups(w: *Window) void {
+    while (w.popups_len > 0) w.dropPopup(w.popups_len - 1);
+}
+
+/// Windows ended the grabbing popups (the app lost the keyboard, its
+/// frame was pressed): closed, `done` until no longer asked.
+fn endGrabs(w: *Window) void {
+    for (w.popups[0..w.popups_len]) |*n| if (n.ask.grab and !n.done) {
+        if (n.hwnd != null and n.hwnd == w.pointer_on) w.pointerGone();
+        n.destroy();
+        n.done = true;
+        w.popup_changes +%= 1;
+    };
+}
+
+/// Every popup placed again: the window moved.
+fn followWindow(w: *Window) void {
+    for (w.popups[0..w.popups_len]) |*n| if (!n.done) w.placePopup(n);
+}
+
+/// The pointer left the popup it was on, which goes.
+fn pointerGone(w: *Window) void {
+    w.pointer_on = null;
+    if (w.pointer_in) {
+        w.pointer_in = false;
+        w.events.push(.pointer_leave);
+    }
+}
+
+/// A popup window's messages: its pointer the window's at its place
+/// there; never activated.
+fn popupProc(hwnd: w32.HWND, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) callconv(.winapi) w32.LRESULT {
+    const at: usize = @bitCast(w32.GetWindowLongPtrW(hwnd, w32.GWLP_USERDATA));
+    if (at == 0) return w32.DefWindowProcW(hwnd, msg, wparam, lparam);
+    const w: *Window = @ptrFromInt(at);
+    return w.popupMessage(hwnd, msg, lparam) orelse w32.DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+fn popupMessage(w: *Window, hwnd: w32.HWND, msg: u32, lparam: w32.LPARAM) ?w32.LRESULT {
+    const n = for (w.popups[0..w.popups_len]) |*n| {
+        if (n.hwnd == hwnd) break n;
+    } else return null;
+    // The popup window's point in the window's pixels.
+    const o = w.clientOrigin();
+    const win = n.placed.window();
+    const p = input.pointOf(lparam);
+    const x = p.x + @as(f32, @floatFromInt(win.x - o[0]));
+    const y = p.y + @as(f32, @floatFromInt(win.y - o[1]));
+    switch (msg) {
+        w32.WM_MOUSEACTIVATE => return w32.MA_NOACTIVATE,
+        w32.WM_MOUSEMOVE => {
+            if (w.pointer_on != hwnd or !w.pointer_in) {
+                w.pointer_on = hwnd;
+                w.pointer_in = true;
+                var t: w32.TRACKMOUSEEVENT = .{ .dwFlags = w32.TME_LEAVE, .hwndTrack = hwnd };
+                _ = w32.TrackMouseEvent(&t);
+                w.events.push(.{ .pointer_enter = .{ .x = x, .y = y } });
+            } else w.events.push(.{ .pointer_motion = .{ .x = x, .y = y } });
+            return 0;
+        },
+        w32.WM_MOUSELEAVE => {
+            if (w.pointer_on == hwnd and w.held == 0) w.pointerGone();
+            return 0;
+        },
+        w32.WM_LBUTTONDOWN, w32.WM_LBUTTONUP => return w.buttonAt(.left, msg == w32.WM_LBUTTONDOWN, x, y, hwnd),
+        w32.WM_RBUTTONDOWN, w32.WM_RBUTTONUP => return w.buttonAt(.right, msg == w32.WM_RBUTTONDOWN, x, y, hwnd),
+        w32.WM_MBUTTONDOWN, w32.WM_MBUTTONUP => return w.buttonAt(.middle, msg == w32.WM_MBUTTONDOWN, x, y, hwnd),
+        w32.WM_SETCURSOR => {
+            if (w32.lo(@bitCast(lparam)) != w32.HTCLIENT) return null;
+            _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(w.cursor)));
+            return 1;
+        },
+        else => return null,
+    }
+}
+
 /// Puts `text` on the clipboard (#72). True: other apps see it.
 pub fn setClipboard(w: *Window, text: []const u8) clipboard.Error!bool {
     return w.setClipboardData(&.{.{ .mime = formats.text, .data = text }});
@@ -772,6 +1081,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_MOVE => {
+            w.followWindow(); // popups move with it (#1056)
             w.readRate(false); // on another monitor: its rate (#1066)
             return 0;
         },
@@ -794,12 +1104,17 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_KILLFOCUS => {
+            w.endGrabs(); // another app (or window) took the keyboard: menus close (#1056)
             w.activated = false;
             w.events.push(.keyboard_leave);
             return 0;
         },
         w32.WM_MOUSEMOVE => {
             const p = input.pointOf(lparam);
+            if (w.pointer_on != null) {
+                w.pointer_on = null; // back from a popup
+                w.pointer_in = false;
+            }
             if (!w.pointer_in) {
                 w.pointer_in = true;
                 var t: w32.TRACKMOUSEEVENT = .{ .dwFlags = w32.TME_LEAVE, .hwndTrack = w.hwnd };
@@ -809,6 +1124,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_MOUSELEAVE => {
+            if (w.pointer_on != null) return 0; // onto a popup: its enter said so
             w.pointer_in = false;
             w.events.push(.pointer_leave);
             return 0;
@@ -904,6 +1220,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_NCLBUTTONDOWN, w32.WM_NCLBUTTONDBLCLK, w32.WM_NCLBUTTONUP => {
+            if (msg == w32.WM_NCLBUTTONDOWN) w.endGrabs(); // the frame pressed: outside the menus (#1056)
             if (wparam != decor.ht.maxbutton) return null; // a move or size loop: Windows'
             const p = w.clientPoint(lparam);
             w.events.push(.{ .pointer_button = .{ .button = .left, .pressed = msg != w32.WM_NCLBUTTONUP, .x = @floatFromInt(p.x), .y = @floatFromInt(p.y), .mods = mods() } });
@@ -936,15 +1253,21 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
 
 fn button(w: *Window, b: Event.MouseButton, down: bool, lparam: w32.LPARAM) w32.LRESULT {
     const p = input.pointOf(lparam);
+    return w.buttonAt(b, down, p.x, p.y, w.hwnd);
+}
+
+/// A button at a point in the window's pixels; `capture` (the window or
+/// a popup's) takes the pointer while buttons are held.
+fn buttonAt(w: *Window, b: Event.MouseButton, down: bool, x: f32, y: f32, capture: w32.HWND) w32.LRESULT {
     const bit: u8 = @as(u8, 1) << @backingInt(b);
     if (down) {
-        if (w.held == 0) _ = w32.SetCapture(w.hwnd); // a drag past the window's edge stays ours
+        if (w.held == 0) _ = w32.SetCapture(capture); // a drag past the edge stays ours
         w.held |= bit;
     } else {
         w.held &= ~bit;
         if (w.held == 0) _ = w32.ReleaseCapture();
     }
-    w.events.push(.{ .pointer_button = .{ .button = b, .pressed = down, .x = p.x, .y = p.y, .mods = mods() } });
+    w.events.push(.{ .pointer_button = .{ .button = b, .pressed = down, .x = x, .y = y, .mods = mods() } });
     return 0;
 }
 
@@ -1434,6 +1757,83 @@ test "#1055: Ui.run opens another window, and ends once both are closed" {
     _ = try ui.openWindow(.{ .title = "zui other", .width = 160, .height = 100 });
     try ui.run(testing.io, &w, &app, App.build);
     try testing.expect(app.frames[0] >= 1 and app.frames[1] >= 1);
+}
+
+test "#1056: a menu on a window of its own, past the window's edge, never activated" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui popups", 200, 120);
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try testing.expect(w.canPopup());
+    const ask: WindowFrame.Popup = .{ .key = 7, .anchor = .{ .x = 150, .y = 100, .w = 40, .h = 16 }, .width = 220, .height = 160, .grab = true, .margin = 8 };
+    const before = w.popup_changes;
+    try w.syncPopups(&.{ask});
+    try testing.expect(w.popup_changes != before);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const places = try w.popupPlaces(arena.allocator());
+    try testing.expectEqual(@as(usize, 1), places.len);
+    const box = places[0].box.?;
+    try testing.expect(box.x + box.w > 200 or box.y + box.h > 120); // past the window
+    const pf = (try w.popupFrame(7)).?;
+    try testing.expect(pf.fresh);
+    try testing.expectEqual(@as(i32, 220 + 16), pf.frame.width);
+    @memset(pf.frame.pixels, 0x80402010); // half-transparent
+    try w.presentPopup(7, pf.frame, null);
+    const hwnd = w.popups[0].hwnd.?;
+    try testing.expect(w.popups[0].shown);
+    // Seen only on a desktop (an SSH session shows no window at all).
+    if (w32.IsWindowVisible(w.hwnd) != 0) try testing.expect(w32.IsWindowVisible(hwnd) != 0);
+    const ex: usize = @bitCast(w32.GetWindowLongPtrW(hwnd, w32.GWL_EXSTYLE));
+    try testing.expect(ex & w32.WS_EX_NOACTIVATE != 0 and ex & w32.WS_EX_LAYERED != 0);
+    try testing.expectEqual(@as(isize, @bitCast(@intFromPtr(w.hwnd))), w32.GetWindowLongPtrW(hwnd, w32.GWLP_HWNDPARENT));
+    // No longer asked: gone.
+    try w.syncPopups(&.{});
+    try testing.expectEqual(@as(usize, 0), w.popups_len);
+}
+
+test "#1056: input on a popup reaches its window at its place there" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui popups", 200, 120);
+    defer w.close();
+    try w.present(try w.frame(), null);
+    try w.syncPopups(&.{.{ .key = 1, .anchor = .{ .x = 10, .y = 10, .w = 40, .h = 16 }, .width = 100, .height = 80, .margin = 4 }});
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const box = (try w.popupPlaces(arena.allocator()))[0].box.?;
+    const hwnd = w.popups[0].hwnd.?;
+    while (w.nextEvent()) |_| {}
+    _ = w32.SendMessageW(hwnd, w32.WM_MOUSEMOVE, 0, (10 << 16) | 6); // the popup window's (6, 10): its margin, then the box
+    _ = w32.SendMessageW(hwnd, w32.WM_LBUTTONDOWN, 1, (10 << 16) | 6);
+    _ = w32.SendMessageW(hwnd, w32.WM_LBUTTONUP, 0, (10 << 16) | 6);
+    const at = w.nextEvent().?.pointer_enter;
+    try testing.expectEqual(box.x + 2, at.x);
+    try testing.expectEqual(box.y + 6, at.y);
+    const down = w.nextEvent().?.pointer_button;
+    try testing.expect(down.pressed and down.x == box.x + 2);
+    try testing.expect(!w.nextEvent().?.pointer_button.pressed);
+    try testing.expectEqual(@as(?w32.LRESULT, w32.MA_NOACTIVATE), w32.SendMessageW(hwnd, w32.WM_MOUSEACTIVATE, @intFromPtr(w.hwnd), 0));
+}
+
+test "#1056: the app losing the keyboard ends a grabbing menu, which stays closed; a tooltip stays" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui popups", 200, 120);
+    defer w.close();
+    try w.present(try w.frame(), null);
+    const asks = [_]WindowFrame.Popup{
+        .{ .key = 1, .anchor = .{ .x = 10, .y = 10, .w = 40, .h = 16 }, .width = 100, .height = 80, .grab = true },
+        .{ .key = 2, .anchor = .{ .x = 60, .y = 10, .w = 40, .h = 16 }, .width = 60, .height = 20 },
+    };
+    try w.syncPopups(&asks);
+    const before = w.popup_changes;
+    _ = w.handle(w32.WM_KILLFOCUS, 0, 0);
+    try testing.expect(w.popup_changes != before);
+    try w.syncPopups(&asks); // still asked: the menu stays closed
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const places = try w.popupPlaces(arena.allocator());
+    try testing.expect(places[0].done and places[0].box == null);
+    try testing.expect(!places[1].done and places[1].box != null);
 }
 
 test "#70: Ui.run draws frames on the window and ends at its close" {
