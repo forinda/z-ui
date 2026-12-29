@@ -315,6 +315,11 @@ pub const Data = struct {
         d.* = .{ .gpa = gpa };
         errdefer d.free();
         d.len = try clipboard.render(gpa, items, d.rendered[0..formats.max_items]);
+        // Review: every buffer its own (a PNG's are the caller's): a target may keep the object past the drag.
+        for (d.rendered[0..d.len]) |*r| if (!r.owned) {
+            r.bytes = try gpa.dupe(u8, r.bytes);
+            r.owned = true;
+        };
         for (items) |it| if (std.ascii.eqlIgnoreCase(it.mime, "text/uri-list")) {
             if (try dragdrop.hdropOf(gpa, it.data)) |b| {
                 d.rendered[d.len] = .{ .id = CF_HDROP, .bytes = b, .owned = true };
@@ -529,6 +534,17 @@ test "#1057: a drag out's data object holds its formats; another app's view of i
     // Counted: a target keeping it past the drop.
     _ = d.iface.vt.AddRef(&d.iface);
     _ = d.iface.vt.Release(&d.iface);
+}
+
+test "#1057 review: a drag out's data owns its bytes: the payload freed, a target still reads it" {
+    const png = try testing.allocator.dupe(u8, "\x89PNG\r\n\x1a\nfake");
+    const d = (try Data.init(testing.allocator, &.{.{ .mime = "image/png", .data = png }})).?;
+    defer d.release();
+    @memset(png, 0);
+    testing.allocator.free(png);
+    const got = (try read(testing.allocator, &d.iface, .png)).?;
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("\x89PNG\r\n\x1a\nfake", got);
 }
 
 test "#1057: a drop source drops on the release, cancels on Escape; ends from DoDragDrop's answer" {
