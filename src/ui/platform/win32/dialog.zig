@@ -130,9 +130,22 @@ pub fn localPathOf(uri: []const u8, buf: []u8) ?[]u8 {
         if (c.* == '/') c.* = '\\';
     }
     if (std.mem.indexOf(u8, path, "\\\\") != null) return null; // an empty segment: never a share's start
+    if (std.mem.indexOfScalarPos(u8, path, 2, ':') != null) return null; // an alternate data stream
     var parts = std.mem.splitScalar(u8, path[3..], '\\');
-    while (parts.next()) |part| if (std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return null;
+    // Windows drops a name's trailing dots and spaces (`a.exe.` is `a.exe`): refused, so what's checked is opened.
+    while (parts.next()) |part| if (part.len > 0 and (part[part.len - 1] == '.' or part[part.len - 1] == ' ')) return null;
     return path;
+}
+
+/// Where a path's extension starts (its last dot, in its last name), or null: no extension, or a name ending in a
+/// dot or space (which Windows would drop). Either separator counts. Review of #1058: `dangerous`'s.
+pub fn extensionAt(path: []const u16) ?usize {
+    const name_start = if (std.mem.lastIndexOfAny(u16, path, &.{ '\\', '/' })) |i| i + 1 else 0;
+    const name = path[name_start..];
+    if (name.len == 0 or name[name.len - 1] == '.' or name[name.len - 1] == ' ') return null;
+    const dot = std.mem.lastIndexOfScalar(u16, name, '.') orelse return null;
+    if (dot + 1 == name.len) return null;
+    return name_start + dot;
 }
 
 const testing = std.testing;
@@ -227,4 +240,17 @@ test "#1058 review: a file: link opens only a local drive's path; shares, device
         "file:///C:",
         "https://example.com/a.exe",
     }) |u| try testing.expectEqual(@as(?[]u8, null), localPathOf(u, &buf));
+}
+
+test "#1058 review: trailing dots and spaces, streams refused; an extension found past either separator" {
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ "file:///C:/a.exe.", "file:///C:/a.exe%20", "file:///C:/dir./a.txt", "file:///C:/a.txt:evil.exe" }) |u|
+        try testing.expectEqual(@as(?[]u8, null), localPathOf(u, &buf));
+    const L = std.unicode.utf8ToUtf16LeStringLiteral;
+    try testing.expectEqual(@as(?usize, 6), extensionAt(L("C:\\a\\b.exe")));
+    try testing.expectEqual(@as(?usize, 9), extensionAt(L("C:\\x.y/ab.exe")));
+    try testing.expectEqual(@as(?usize, null), extensionAt(L("C:\\a.b\\noext")));
+    try testing.expectEqual(@as(?usize, null), extensionAt(L("C:\\x/a.exe.")));
+    try testing.expectEqual(@as(?usize, null), extensionAt(L("C:\\a.exe ")));
+    try testing.expectEqual(@as(?usize, null), extensionAt(L("C:\\a.")));
 }

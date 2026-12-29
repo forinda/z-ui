@@ -195,14 +195,14 @@ pub fn openUri(d: *Desktop, uri: []const u8) open_uri.Error!u32 {
     const kind = try open_uri.check(uri);
     var buf: [4096]u8 = undefined;
     // Review: a link names a local drive's file only (never a share: SMB sends the user's credentials).
-    const target = if (kind == .file) dialog.localPathOf(uri, &buf) orelse return error.CantOpenFile else uri;
-    return d.startOpen(.shell, target);
+    if (kind == .file) return d.startOpen(.file, dialog.localPathOf(uri, &buf) orelse return error.CantOpenFile);
+    return d.startOpen(.uri, uri);
 }
 
 /// Opens a file with its default app.
 pub fn openFile(d: *Desktop, path: []const u8) open_uri.Error!u32 {
     if (!dialog.isAbsolute(path)) return error.CantOpenFile;
-    return d.startOpen(.shell, path);
+    return d.startOpen(.file, path);
 }
 
 /// Shows `path` selected in its folder, in Explorer.
@@ -271,7 +271,9 @@ const Job = struct {
         open: struct { how: How, target: [:0]u16 },
     },
 
-    const How = enum { shell, select };
+    /// A link (`http:`, `mailto:`) opened by its handler; a file opened with its app, unless its type is
+    /// dangerous; a file shown in its folder.
+    const How = enum { uri, file, select };
 
     fn run(job: *Job) void {
         const s = job.shared;
@@ -385,32 +387,34 @@ fn pathOf(gpa: std.mem.Allocator, item: *com.IShellItem) ?[]u8 {
 /// Opens `target` (a link or path) with its default app, or shows it selected in Explorer.
 fn openNow(how: Job.How, target: [:0]u16, parent: usize) bool {
     const hwnd: ?*anyopaque = if (parent == 0) null else @ptrFromInt(parent);
+    const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
     switch (how) {
-        .shell => {
+        .uri => return @intFromPtr(com.ShellExecuteW(hwnd, verb, target.ptr, null, null, com.SW_SHOWNORMAL)) > 32,
+        .file, .select => {
+            // Review: the path Windows will open (`a.exe.` is `a.exe`, `/` is `\\`), worked out once: what's
+            // checked is what's opened.
+            var full: [32768:0]u16 = undefined;
+            const n = com.GetFullPathNameW(target.ptr, full.len, &full, null);
+            if (n == 0 or n >= full.len) return false;
+            full[n] = 0;
+            const path = full[0..n :0];
+            // An alternate data stream (`a.txt:x`) is never opened or shown.
+            if (std.mem.indexOfScalarPos(u16, path, 2, ':') != null) return false;
             // Review: what Windows calls dangerous to open (programs, scripts, shortcuts) isn't run: shown in its
             // folder instead, as a link to one should be.
-            if (dangerous(target)) return openNow(.select, target, parent);
-            const verb = std.unicode.utf8ToUtf16LeStringLiteral("open");
-            const r = com.ShellExecuteW(hwnd, verb, target.ptr, null, null, com.SW_SHOWNORMAL);
-            return @intFromPtr(r) > 32;
-        },
-        .select => {
-            const pidl = com.ILCreateFromPathW(target.ptr) orelse return false;
+            if (how == .file and !dangerous(path)) return @intFromPtr(com.ShellExecuteW(hwnd, verb, path.ptr, null, null, com.SW_SHOWNORMAL)) > 32;
+            const pidl = com.ILCreateFromPathW(path.ptr) orelse return false;
             defer com.ILFree(pidl);
             return com.SHOpenFolderAndSelectItems(pidl, 0, null, 0) >= 0;
         },
     }
 }
 
-/// Whether `target` is a path whose type Windows says is dangerous to open (`AssocIsDangerous`: .exe, .bat, .lnk,
-/// .js...); links (`scheme:`) aren't paths. No extension: not a program Windows would run by association, but a
-/// file with none is refused to be safe.
-fn dangerous(target: [:0]u16) bool {
-    const t = std.mem.span(target.ptr);
-    if (t.len < 3 or t[1] != ':') return false; // a link (http:, mailto:), not a drive's path
-    const dot = std.mem.lastIndexOfScalar(u16, t, '.') orelse return true;
-    if (std.mem.lastIndexOfScalar(u16, t, '\\')) |slash| if (slash > dot) return true;
-    return com.AssocIsDangerous(target[dot..].ptr) != 0;
+/// Whether a full path's type is one Windows says is dangerous to open (`AssocIsDangerous`: .exe, .bat, .lnk,
+/// .js...); a name with no extension, or ending in a dot or space, counts as one.
+fn dangerous(path: [:0]const u16) bool {
+    const dot = dialog.extensionAt(path) orelse return true;
+    return com.AssocIsDangerous(path[dot..].ptr) != 0;
 }
 
 /// The COM and shell calls used, as the SDK writes them (shobjidl_core.h, shellapi.h, shlobj_core.h).
@@ -513,6 +517,7 @@ const com = struct {
     extern "shell32" fn ShellExecuteW(hwnd: ?*anyopaque, verb: [*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: i32) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILCreateFromPathW(path: [*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILFree(pidl: ?*anyopaque) callconv(.winapi) void;
+    extern "kernel32" fn GetFullPathNameW(name: [*:0]const u16, len: u32, buf: [*]u16, file: ?*?[*:0]u16) callconv(.winapi) u32;
     extern "shlwapi" fn AssocIsDangerous(assoc: [*:0]const u16) callconv(.winapi) i32;
     extern "shell32" fn SHOpenFolderAndSelectItems(pidl: *anyopaque, count: u32, items: ?*anyopaque, flags: u32) callconv(.winapi) HRESULT;
 };
