@@ -672,6 +672,10 @@ const Strip = struct {
 
     /// The strip built moved this far right (a transform).
     moved_by: ?f32 = null,
+    /// A drop target of the app's own, outside the strip (#1071), and the
+    /// tab it was given, read through `zui.widgets`' exports.
+    drop: ?Rect = null,
+    dropped: ?@import("widgets.zig").TabDrag = null,
 
     fn init(x: *Strip) !void {
         x.* = .{};
@@ -690,6 +694,9 @@ const Strip = struct {
         if (x.moved_by) |d| try f.pushTransform(.translation(d, 0));
         x.r = try tabBar(&f, @src(), x.rect, x.labels, &x.sel, x.opts);
         if (x.moved_by != null) try f.popTransform();
+        if (x.drop) |r| if (f.dropTarget(r, &.{@import("widgets.zig").tab_drag_kind})) |d| {
+            if (d.dropped) x.dropped = @import("widgets.zig").tabDragOf(d.payload);
+        };
         @memcpy(x.closed[0..x.r.closed.len], x.r.closed);
         x.r.closed = x.closed[0..x.r.closed.len];
         try f.end();
@@ -1136,6 +1143,33 @@ fn dragTab(x: *Strip, from: usize, to_x: f32) !void {
     try x.frame();
     x.t.ui.addEvent(.{ .pointer_motion = .{ .x = to_x, .y = p[1] } });
     try x.frame();
+}
+
+test "#1071: an app's own drop target takes a strip's tab and reads it through zui.widgets" {
+    const widgets = @import("widgets.zig");
+    var x: Strip = undefined;
+    try x.init();
+    defer x.deinit();
+    x.labels = &names;
+    x.rect.w = 400;
+    x.opts.tags = &.{ 10, 11 }; // the third tab has none
+    x.drop = .{ .x = 0, .y = 60, .w = 400, .h = 40 };
+    try x.frame();
+    for ([_]usize{ 1, 2 }) |k| {
+        x.dropped = null;
+        const p = x.at(k);
+        try dragTab(&x, k, p[0] + 20);
+        x.t.ui.addEvent(.{ .pointer_motion = .{ .x = p[0], .y = 80 } });
+        try x.frame();
+        x.button(.left, p[0], 80, false);
+        try x.frame();
+        const d = x.dropped.?;
+        try testing.expectEqual(@backingInt(x.r.strip), d.strip);
+        try testing.expectEqual(@as(u64, k), d.tab);
+        try testing.expectEqual(if (k == 1) @as(u64, 11) else widgets.no_tag, d.tag);
+    }
+    // Another kind's payload isn't a tab's.
+    try testing.expectEqual(@as(?widgets.TabDrag, null), widgets.tabDragOf(.{ .kind = "text/plain", .data = "abc" }));
 }
 
 test "#432: a tab dragged past others moves there, a line marking where; the chosen tab stays chosen" {
