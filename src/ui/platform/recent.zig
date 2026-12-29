@@ -560,7 +560,7 @@ fn ourBookmark(w: *std.Io.Writer, arena: std.mem.Allocator, doc: ?*const xml.Doc
     try w.writeAll("        </bookmark:applications>\n      </metadata>\n    </info>\n  </bookmark>\n");
 }
 
-/// `bytes`' `file:` bookmarks naming `app`, newest first.
+/// `bytes`' `file:` bookmarks naming `app`, newest first, at most `max_items`.
 pub fn parseList(gpa: std.mem.Allocator, bytes: []const u8, app: []const u8) Error!List {
     var result: List = .{ .arena = .init(gpa), .items = &.{} };
     errdefer result.deinit();
@@ -577,7 +577,6 @@ pub fn parseList(gpa: std.mem.Allocator, bytes: []const u8, app: []const u8) Err
     var items: std.ArrayList(Item) = .empty;
     var buf: [max_path]u8 = undefined;
     for (root.kids) |k| {
-        if (items.items.len >= max_items) break;
         const n = doc.node(k);
         if (!std.mem.eql(u8, n.name, "bookmark")) continue;
         const href = n.attr("href") orelse continue;
@@ -613,7 +612,8 @@ pub fn parseList(gpa: std.mem.Allocator, bytes: []const u8, app: []const u8) Err
             return earlier(b.modified, a.modified);
         }
     }.newer);
-    result.items = items.items;
+    // All read (the file's size bounds them), sorted, then the newest kept.
+    result.items = items.items[0..@min(items.items.len, max_items)];
     return result;
 }
 
@@ -872,4 +872,16 @@ test "#1023 review: what else the touched bookmark held is kept: other owners' m
         }
     }
     try testing.expectEqual(1, std.mem.count(u8, text, "<title>"));
+}
+
+test "#1023 review: past max_items list keeps the newest, wherever they are in the file" {
+    var big: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer big.deinit();
+    try big.writer.writeAll("<xbel xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\">");
+    for (0..max_items + 1) |i| try big.writer.print("<bookmark href=\"file:///f{d}\" modified=\"2026-01-01T00:00:{d:0>2}.{d:0>6}Z\"><info><metadata owner=\"http://freedesktop.org\"><bookmark:applications><bookmark:application name=\"app.X\"/></bookmark:applications></metadata></info></bookmark>", .{ i, @min(i, 59), i });
+    try big.writer.writeAll("</xbel>");
+    var l = try parseList(testing.allocator, big.written(), "app.X");
+    defer l.deinit();
+    try testing.expectEqual(max_items, l.items.len);
+    try testing.expectEqualStrings("/f1000", l.items[0].path);
 }
