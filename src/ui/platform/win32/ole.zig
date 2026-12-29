@@ -23,6 +23,7 @@ const dragdrop = @import("dragdrop.zig");
 
 const log = std.log.scoped(.win32);
 
+/// A COM result: 0 or more success, negative failure.
 pub const HRESULT = i32;
 const S_OK: HRESULT = 0;
 const S_FALSE: HRESULT = 1;
@@ -40,8 +41,11 @@ const DRAGDROP_S_CANCEL: HRESULT = 0x00040101;
 const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = 0x00040102;
 
 /// Drop effects (`DROPEFFECT_*`).
+/// Nothing done: refused.
 pub const effect_none: u32 = 0;
+/// The target copies the data; the source keeps it.
 pub const effect_copy: u32 = 1;
+/// The target takes it; the source removes its own.
 pub const effect_move: u32 = 2;
 
 const CF_HDROP: u16 = 15;
@@ -59,8 +63,11 @@ const iid_data = iid(0x10E);
 const iid_drop_source = iid(0x121);
 const iid_drop_target = iid(0x122);
 
+/// What a format is asked for as: its clipboard format id, the content aspect, in global memory (`HGLOBAL`).
 pub const FORMATETC = extern struct { cf: u16, ptd: ?*anyopaque = null, aspect: u32 = DVASPECT_CONTENT, lindex: i32 = -1, tymed: u32 = TYMED_HGLOBAL };
+/// Data handed over: `GetData`'s, the caller's to free with `ReleaseStgMedium`; zui's give global memory alone.
 pub const STGMEDIUM = extern struct { tymed: u32 = 0, hglobal: ?w32.HANDLE = null, release: ?*anyopaque = null };
+/// A point in screen pixels (the drop target's; `clientOf` takes them to the window's).
 pub const POINTL = extern struct { x: i32, y: i32 };
 
 /// Any `IDataObject`: another app's or ours.

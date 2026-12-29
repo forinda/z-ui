@@ -4593,7 +4593,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // Another launch handed over: the window comes to the front
             // with the launcher's token now, drawn or not (a minimized
             // one gets no frame callback); the app hears it in a frame.
-            if (@hasDecl(W, "activate")) {
+            if (@hasDecl(W, "activate") or @hasDecl(W, "activateLaunch")) { // #1060 review: Windows has only the latter
                 const to = ui.activationTarget(window);
                 for (d.activations.items[d.activated..]) |a| try activateLaunch(to, a);
                 d.activated = d.activations.items.len;

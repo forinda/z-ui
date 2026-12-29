@@ -34,10 +34,7 @@ pub const answer_ms = 5000;
 /// `file:///C:/...` URI; a link the app takes (`open_uri.check`'s, or one of its `schemes`) as it is. Anything
 /// else (a share, a device) isn't handed on: false.
 pub fn appendArg(gpa: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const u8, schemes: []const []const u8) error{OutOfMemory}!bool {
-    if (dragdrop.isDrivePath(arg)) {
-        try dragdrop.fileUri(gpa, out, arg);
-        return true;
-    }
+    if (dragdrop.isDrivePath(arg)) return appendDrive(gpa, out, arg);
     if (arg.len < 3 or std.mem.indexOfScalar(u8, arg, ':') == null) return false;
     if (application.isAppUri(arg, schemes)) {
         application.appendUriFor(gpa, out, "", arg, schemes) catch |e| switch (e) {
@@ -47,8 +44,28 @@ pub fn appendArg(gpa: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const u
         return true;
     }
     const kind = open_uri.check(arg) catch return false;
-    if (kind == .file) return false; // a file link from the command line: a path's job
+    if (kind == .file) {
+        // Review: a `file:` link to a drive's file goes as that file.
+        const buf = try gpa.alloc(u8, arg.len);
+        defer gpa.free(buf);
+        return appendDrive(gpa, out, dialog.localPathOf(arg, buf) orelse return false);
+    }
     try out.appendSlice(gpa, arg);
+    return true;
+}
+
+/// A drive's path as a URI, only when the receiver would take it back (`dialog.drivePath`: no stream, no trailing
+/// dot or space, no empty segment); else false (review: never a file sent that arrives as nothing).
+fn appendDrive(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!bool {
+    const copy = try gpa.alloc(u8, path.len + 1);
+    defer gpa.free(copy);
+    copy[0] = '/';
+    @memcpy(copy[1..], path);
+    for (copy) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+    if (dialog.drivePath(copy) == null) return false;
+    try dragdrop.fileUri(gpa, out, path);
     return true;
 }
 
@@ -141,6 +158,10 @@ const k32 = struct {
     extern "kernel32" fn LocalFree(p: ?*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "advapi32" fn GetSidSubAuthorityCount(sid: *anyopaque) callconv(.winapi) *u8;
     extern "advapi32" fn GetSidSubAuthority(sid: *anyopaque, n: u32) callconv(.winapi) *u32;
+    extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+    extern "kernel32" fn CreateEventW(sa: ?*anyopaque, manual: i32, initial: i32, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+    extern "kernel32" fn GetOverlappedResult(h: HANDLE, ov: *Overlapped, n: *u32, wait: i32) callconv(.winapi) i32;
+    extern "kernel32" fn CancelIoEx(h: HANDLE, ov: ?*Overlapped) callconv(.winapi) i32;
     extern "kernel32" fn CancelSynchronousIo(thread: HANDLE) callconv(.winapi) i32;
     extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
     extern "kernel32" fn GetNamedPipeClientProcessId(pipe: HANDLE, pid: *u32) callconv(.winapi) i32;
@@ -160,6 +181,10 @@ const SECURITY_SQOS_PRESENT = 0x00100000; // with SECURITY_ANONYMOUS (0): the se
 const ERROR_ACCESS_DENIED = 5;
 const ERROR_PIPE_BUSY = 231;
 const ERROR_PIPE_CONNECTED = 535;
+const ERROR_NO_DATA = 232;
+const ERROR_IO_PENDING = 997;
+const FILE_FLAG_OVERLAPPED = 0x40000000;
+const Overlapped = extern struct { internal: usize = 0, internal_high: usize = 0, offset: u32 = 0, offset_high: u32 = 0, event: ?HANDLE };
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const TOKEN_QUERY = 0x8;
 const FILE_ALL_ACCESS = 0x001F01FF;
@@ -280,6 +305,11 @@ pub const Server = struct {
         defer s.unref();
         while (true) {
             if (k32.ConnectNamedPipe(s.pipe, null) == 0 and k32.GetLastError() != ERROR_PIPE_CONNECTED) {
+                // Review: a client that came and went before this call; ready for the next.
+                if (k32.GetLastError() == ERROR_NO_DATA) {
+                    _ = k32.DisconnectNamedPipe(s.pipe);
+                    continue;
+                }
                 log.info("single instance: the pipe failed ({d}); later launches run as their own", .{k32.GetLastError()});
                 return;
             }
@@ -311,11 +341,11 @@ pub const Server = struct {
         while (true) {
             buf.clearRetainingCapacity();
             buf.resize(s.gpa, 16) catch return;
-            if (!readAll(s.pipe, buf.items)) return;
+            if (!s.readWithin(buf.items)) return;
             const len = (wire.messageLength(buf.items, max_message) catch return) orelse return;
             if (len < 16) return;
             buf.resize(s.gpa, len) catch return;
-            if (!readAll(s.pipe, buf.items[16..])) return;
+            if (!s.readWithin(buf.items[16..])) return;
             var arena: std.heap.ArenaAllocator = .init(s.gpa);
             const a = readMessage(arena.allocator(), buf.items, s.schemes) catch |e| {
                 arena.deinit();
@@ -326,22 +356,42 @@ pub const Server = struct {
             const kept = !s.closed and if (s.queue.append(s.gpa, .{ .arena = arena, .activation = a })) true else |_| false;
             if (kept) s.waker.wake();
             s.release();
-            if (!kept) arena.deinit();
+            // Review: answered only once kept; else the launch, hearing nothing, runs as its own.
+            if (!kept) {
+                arena.deinit();
+                return;
+            }
             var w: u32 = 0;
             _ = k32.WriteFile(s.pipe, "\x01", 1, &w, null);
         }
     }
-};
 
-fn readAll(h: HANDLE, out: []u8) bool {
-    var got: usize = 0;
-    while (got < out.len) {
-        var n: u32 = 0;
-        if (k32.ReadFile(h, out[got..].ptr, @intCast(@min(out.len - got, 1 << 16)), &n, null) == 0 or n == 0) return false;
-        got += n;
+    /// Fills `out` from the client within `answer_ms` (review: one that sends nothing or part of a message is let
+    /// go, so the next launch is heard); never blocks on a read, as only what's there is read. False on the
+    /// deadline, a hang-up or `stop`.
+    fn readWithin(s: *Server, out: []u8) bool {
+        const until = k32.GetTickCount64() + answer_ms;
+        var got: usize = 0;
+        while (got < out.len) {
+            s.hold();
+            const closed = s.closed;
+            s.release();
+            if (closed) return false;
+            var avail: u32 = 0;
+            if (k32.PeekNamedPipe(s.pipe, null, 0, null, &avail, null) == 0) return false;
+            if (avail == 0) {
+                if (k32.GetTickCount64() >= until) return false;
+                k32.Sleep(5);
+                continue;
+            }
+            var n: u32 = 0;
+            const want: u32 = @intCast(@min(out.len - got, avail));
+            if (k32.ReadFile(s.pipe, out[got..].ptr, want, &n, null) == 0 or n == 0) return false;
+            got += n;
+        }
+        return true;
     }
-    return true;
-}
+};
 
 /// What `claim` found: this launch is the first (its server, null when none could be made: it runs alone), or it
 /// handed off to the first.
@@ -365,7 +415,10 @@ pub fn claim(gpa: std.mem.Allocator, waker: *Waker, app_id: []const u8, args: []
     const sa: SecurityAttributes = .{ .sd = &sd };
     const h = k32.CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 1 << 16, 0, &sa);
     if (h != invalid) {
-        const s = try gpa.create(Server);
+        const s = gpa.create(Server) catch |e| {
+            _ = k32.CloseHandle(@ptrFromInt(h)); // review: the name let go, else it stays taken with no server
+            return e;
+        };
         s.* = .{ .gpa = gpa, .pipe = @ptrFromInt(h), .name = name_buf, .name_len = name.len, .waker = waker, .schemes = schemes };
         const t = std.Thread.spawn(.{}, Server.run, .{s}) catch {
             s.refs.store(1, .monotonic);
@@ -386,10 +439,27 @@ pub fn claim(gpa: std.mem.Allocator, waker: *Waker, app_id: []const u8, args: []
 }
 
 fn handOff(gpa: std.mem.Allocator, name: [:0]const u16, sid: *anyopaque, args: []const []const u8, schemes: []const []const u8) bool {
-    var c = k32.CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
+    // Review: every argument made a URI before anything is sent; one that can't be: this launch runs as its own
+    // (nothing lost), not a hand-off missing it.
+    var uris: std.ArrayList(u8) = .empty;
+    defer uris.deinit(gpa);
+    var ends: std.ArrayList(usize) = .empty;
+    defer ends.deinit(gpa);
+    for (args, 0..) |raw, i| {
+        const arg = fullPath(raw) orelse raw;
+        const from = uris.items.len;
+        const ok = appendArg(gpa, &uris, arg, schemes) catch return false;
+        if (!ok or uris.items.len - from > application.max_uri) {
+            log.info("argument {d} can't be handed on: not a file or a link the app takes", .{i});
+            return false;
+        }
+        ends.append(gpa, uris.items.len) catch return false;
+    }
+    const flags = SECURITY_SQOS_PRESENT | FILE_FLAG_OVERLAPPED;
+    var c = k32.CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, flags, null);
     if (c == invalid and k32.GetLastError() == ERROR_PIPE_BUSY) {
         _ = k32.WaitNamedPipeW(name, 2000);
-        c = k32.CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
+        c = k32.CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, flags, null);
     }
     if (c == invalid or c == 0) return false;
     const pipe: HANDLE = @ptrFromInt(c);
@@ -413,60 +483,74 @@ fn handOff(gpa: std.mem.Allocator, name: [:0]const u16, sid: *anyopaque, args: [
         return false;
     }
     _ = k32.AllowSetForegroundWindow(pid);
+    const event = k32.CreateEventW(null, 1, 0, null) orelse return false;
+    defer _ = k32.CloseHandle(event);
     var cwd_w: [32768]u16 = undefined;
     const cn = k32.GetCurrentDirectoryW(cwd_w.len, &cwd_w);
-    var cwd_buf: [4 * 32768]u8 = undefined;
-    const cwd = if (cn > 0 and cn < cwd_w.len) cwd_buf[0..std.unicode.wtf16LeToWtf8(&cwd_buf, cwd_w[0..cn])] else "";
+    const cwd_buf = gpa.alloc(u8, 3 * cwd_w.len) catch return false;
+    defer gpa.free(cwd_buf);
+    const cwd = if (cn > 0 and cn < cwd_w.len) cwd_buf[0..std.unicode.wtf16LeToWtf8(cwd_buf, cwd_w[0..cn])] else "";
     // The arguments in batches of `application.max_files`, each a message and an answer.
-    var uris: std.ArrayList(u8) = .empty;
-    defer uris.deinit(gpa);
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(gpa);
+    var taken = false;
     var i: usize = 0;
+    var from: usize = 0;
     while (true) {
-        uris.clearRetainingCapacity();
-        var ends: [application.max_files]usize = undefined;
-        var n: usize = 0;
-        while (i < args.len and n < ends.len) : (i += 1) {
-            const arg = fullPath(args[i]) orelse args[i];
-            const from = uris.items.len;
-            const ok = appendArg(gpa, &uris, arg, schemes) catch return false;
-            if (!ok or uris.items.len - from > application.max_uri) {
-                uris.shrinkRetainingCapacity(from);
-                log.info("argument {d} isn't handed on: not a file or a link the app takes", .{i});
-                continue;
-            }
-            ends[n] = uris.items.len;
-            n += 1;
-        }
         var list: [application.max_files][]const u8 = undefined;
-        var from: usize = 0;
-        for (ends[0..n], 0..) |e, j| {
-            list[j] = uris.items[from..e];
-            from = e;
+        var n: usize = 0;
+        while (i < ends.items.len and n < list.len) : ({
+            i += 1;
+            n += 1;
+        }) {
+            list[n] = uris.items[from..ends.items[i]];
+            from = ends.items[i];
         }
         msg.clearRetainingCapacity();
-        writeMessage(gpa, &msg, list[0..n], cwd) catch return false;
-        var w: u32 = 0;
-        if (k32.WriteFile(pipe, msg.items.ptr, @intCast(msg.items.len), &w, null) == 0 or w != msg.items.len) return false;
-        if (!answered(pipe)) return false;
-        if (i >= args.len) return true;
+        const sent = blk: {
+            writeMessage(gpa, &msg, list[0..n], cwd) catch break :blk false;
+            if (!transfer(pipe, event, .write, msg.items)) break :blk false;
+            var b: [1]u8 = undefined;
+            break :blk transfer(pipe, event, .read, &b) and b[0] == 1;
+        };
+        // Review: once the first took a batch, it has the launch; the rest lost is said, not opened twice.
+        if (!sent) {
+            if (taken) log.warn("single instance: the running instance took part of the launch; the rest is lost", .{});
+            return taken;
+        }
+        taken = true;
+        if (i >= ends.items.len) return true;
     }
 }
 
-/// The first's one-byte answer, within `answer_ms`.
-fn answered(pipe: HANDLE) bool {
-    var waited: u32 = 0;
-    while (waited < answer_ms) : (waited += 10) {
-        var avail: u32 = 0;
-        if (k32.PeekNamedPipe(pipe, null, 0, null, &avail, null) == 0) return false;
-        if (avail > 0) {
-            var b: [1]u8 = undefined;
-            return readAll(pipe, &b) and b[0] == 1;
+/// One write or read on the overlapped pipe, whole, within `answer_ms` (review: a first that stops reading
+/// can't hold the launch); cancelled past it.
+fn transfer(pipe: HANDLE, event: HANDLE, dir: enum { read, write }, buf: []u8) bool {
+    const until = k32.GetTickCount64() + answer_ms;
+    var done: usize = 0;
+    while (done < buf.len) {
+        var ov: Overlapped = .{ .event = event };
+        var n: u32 = 0;
+        const len: u32 = @intCast(@min(buf.len - done, 1 << 16));
+        const ok = switch (dir) {
+            .write => k32.WriteFile(pipe, buf[done..].ptr, len, &n, @ptrCast(&ov)),
+            .read => k32.ReadFile(pipe, buf[done..].ptr, len, &n, @ptrCast(&ov)),
+        };
+        if (ok == 0) {
+            if (k32.GetLastError() != ERROR_IO_PENDING) return false;
+            const now = k32.GetTickCount64();
+            const left: u32 = if (now >= until) 0 else @intCast(until - now);
+            if (k32.WaitForSingleObject(event, left) != 0) {
+                _ = k32.CancelIoEx(pipe, &ov);
+                _ = k32.GetOverlappedResult(pipe, &ov, &n, 1);
+                return false;
+            }
+            if (k32.GetOverlappedResult(pipe, &ov, &n, 0) == 0) return false;
         }
-        k32.Sleep(10);
+        if (n == 0) return false;
+        done += n;
     }
-    return false;
+    return true;
 }
 
 /// A path argument made absolute by Windows (from the working directory), in WTF-8 in a static buffer; null for
@@ -541,6 +625,16 @@ test "#1060: a hand-off's paths, links and cwd round trip; shares and others' li
     try testing.expectEqualStrings("com.example.app:/cb?code=1", a.files[2]);
     try testing.expectEqualStrings("D:\\notes.md", a.files[3]);
     try testing.expectEqualStrings("C:\\work", a.cwd);
+}
+
+test "#1060 review: what the receiver wouldn't take back isn't sent; a file: link goes as its file" {
+    const gpa = testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for ([_][]const u8{ "C:\\a.txt:meta", "C:\\a.exe.", "C:\\dir \\x" }) |a| try testing.expect(!try appendArg(gpa, &out, a, &.{}));
+    try testing.expectEqual(0, out.items.len);
+    try testing.expect(try appendArg(gpa, &out, "file:///C:/notes.txt", &.{}));
+    try testing.expectEqualStrings("file:///C:/notes.txt", out.items);
 }
 
 test "#1060: no arguments an Activate; a hostile message refused, every prefix and byte flip" {

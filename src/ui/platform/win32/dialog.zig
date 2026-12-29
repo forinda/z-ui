@@ -15,11 +15,17 @@ const open_uri = @import("../portal/open_uri.zig");
 
 /// `FILEOPENDIALOGOPTIONS` used.
 pub const fos = struct {
+    /// Save: ask before replacing a file that's there.
     pub const overwrite_prompt: u32 = 0x2;
+    /// Choose a folder, not a file.
     pub const pick_folders: u32 = 0x20;
+    /// Only what's on a file system (a path), never a virtual item.
     pub const force_file_system: u32 = 0x40;
+    /// Open: several files at once.
     pub const allow_multiselect: u32 = 0x200;
+    /// The folder typed must exist.
     pub const path_must_exist: u32 = 0x800;
+    /// Open: the file typed must exist.
     pub const file_must_exist: u32 = 0x1000;
 };
 
@@ -40,6 +46,7 @@ pub const Spec = struct {
     folder: ?[:0]u16 = null,
     filters: []Filter = &.{},
 
+    /// Frees its strings, with the allocator `build` was given; the `Spec` is unusable after.
     pub fn deinit(s: *Spec, gpa: std.mem.Allocator) void {
         for ([_]?[:0]u16{ s.title, s.accept, s.name, s.folder }) |w| if (w) |x| gpa.free(x);
         for (s.filters) |f| {

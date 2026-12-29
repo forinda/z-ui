@@ -41,7 +41,8 @@ pub const Info = struct {
     daylight_date: SystemTime = .{},
     /// `TimeZoneKeyName`, as UTF-8.
     key: []const u8 = "",
-    /// "Adjust for daylight saving time automatically" off.
+    /// "Adjust for daylight saving time automatically" off: the fixed transitions given are used, not the year's
+    /// dynamic ones (review: daylight time off is both dates cleared, not this flag).
     dynamic_daylight_disabled: bool = false,
 };
 
@@ -94,11 +95,12 @@ fn whenOf(t: SystemTime) ?posix_tz.When {
     return .{ .day = .{ .julian = @intCast(days_before[t.month - 1] + day) }, .time_s = time_s };
 }
 
-/// `info`'s rule: standard time, and daylight time when it has both its transitions and daylight time isn't off.
+/// `info`'s rule: standard time, and daylight time when it has both its transitions. `StandardBias` only counts
+/// with a standard transition, as Windows reads it (review).
 pub fn ruleOf(info: Info) posix_tz.Rule {
-    const standard = eastOf(@as(i64, info.bias) + info.standard_bias);
+    const standard_bias: i64 = if (info.standard_date.month != 0) info.standard_bias else 0;
+    const standard = eastOf(@as(i64, info.bias) + standard_bias);
     var rule: posix_tz.Rule = .{ .abbreviation = abbreviationOf(standard), .offset_s = standard };
-    if (info.dynamic_daylight_disabled) return rule;
     const start = whenOf(info.daylight_date) orelse return rule;
     const end = whenOf(info.standard_date) orelse return rule;
     const daylight = eastOf(@as(i64, info.bias) + info.daylight_bias);
@@ -160,9 +162,17 @@ test "#584: New York, Kolkata, Nepal and Newfoundland: offsets and tz-style abbr
 
 test "#584: daylight time off, a transition missing or out of range, an absolute date, hostile biases" {
     const dst: Info = .{ .bias = 300, .daylight_bias = -60, .standard_date = .{ .month = 11, .day = 1, .hour = 2 }, .daylight_date = .{ .month = 3, .day = 2, .hour = 2 } };
+    // Review: the flag keeps the fixed transitions; cleared dates are what turns daylight time off.
+    var fixed_dates = dst;
+    fixed_dates.dynamic_daylight_disabled = true;
+    try testing.expect(ruleOf(fixed_dates).daylight != null);
     var off = dst;
     off.dynamic_daylight_disabled = true;
+    off.standard_date = .{};
+    off.daylight_date = .{};
     try testing.expectEqual(@as(?posix_tz.Daylight, null), ruleOf(off).daylight);
+    // Review: no standard transition, its bias unread.
+    try testing.expectEqualStrings("+0530", ruleOf(.{ .bias = -330, .standard_bias = 60 }).abbreviation.slice());
     var half = dst;
     half.standard_date = .{};
     try testing.expectEqual(@as(?posix_tz.Daylight, null), ruleOf(half).daylight);

@@ -81,6 +81,8 @@ const Shared = struct {
     closed: bool = false,
     waker: *Waker,
     done: std.ArrayList(Done) = .empty,
+    /// Jobs under way, each with room kept in `done` for its answer (`reserve`).
+    pending: usize = 0,
     /// The window dialogs are owned by.
     parent: std.atomic.Value(usize) = .init(0),
 
@@ -96,10 +98,24 @@ const Shared = struct {
     }
 
     /// Queues an answer and wakes the loop; dropped (its paths freed) once the `Desktop` is gone.
+    /// Room for one more job's answer, kept before the job is accepted (review: an answer never lost for memory,
+    /// so a widget waiting on its id hears it).
+    fn reserve(s: *Shared) error{OutOfMemory}!void {
+        s.hold();
+        defer s.release();
+        try s.done.ensureTotalCapacity(s.gpa, s.done.items.len + s.pending + 1);
+        s.pending += 1;
+    }
+
+    /// Queues a reserved answer and wakes the loop; dropped (its paths freed) once the `Desktop` is gone.
     fn finish(s: *Shared, d: Done) void {
         s.hold();
-        const kept = !s.closed and if (s.done.append(s.gpa, d)) true else |_| false;
-        if (kept) s.waker.wake();
+        s.pending -= 1;
+        const kept = !s.closed;
+        if (kept) {
+            s.done.appendAssumeCapacity(d);
+            s.waker.wake();
+        }
         s.release();
         if (!kept) freeDone(s.gpa, d);
     }
@@ -122,13 +138,21 @@ fn freePaths(gpa: std.mem.Allocator, paths: []const []const u8) void {
     gpa.free(paths);
 }
 
-/// Windows' desktop services for `Ui`, its loop woken by `waker` as answers come. `gpa` must be thread-safe.
+/// Windows' desktop services for `Ui`, its loop woken by `waker` as answers come. `gpa` holds the `Desktop`'s own
+/// lists; the threads' work is on `std.heap.smp_allocator` (review: a dialog can outlive the `Desktop`, and with it
+/// the app's allocator).
 pub fn open(gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
-    const s = try gpa.create(Shared);
-    s.* = .{ .gpa = gpa, .waker = waker };
+    return openWith(gpa, std.heap.smp_allocator, waker);
+}
+
+/// `open` with the threads' allocator given (thread-safe, outliving every job): tests'.
+pub fn openWith(gpa: std.mem.Allocator, shared_gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
+    const s = try shared_gpa.create(Shared);
+    s.* = .{ .gpa = shared_gpa, .waker = waker };
     return .{ .gpa = gpa, .shared = s };
 }
 
+/// Lets go of everything: the server stopped, answers not taken freed; dialogs still open answer nobody.
 pub fn deinit(d: *Desktop) void {
     if (d.server) |s| s.stop();
     d.clearActivations();
@@ -201,8 +225,14 @@ fn id(d: *Desktop) u32 {
     return d.next_id;
 }
 
-/// A job on a thread of its own: `run(job)` then the job freed. Not started: its answer `failed` at once.
-fn spawn(d: *Desktop, job: *Job) void {
+/// A job on a thread of its own: `run(job)` then the job freed. Not started: its answer `failed` at once. Out of
+/// memory for its answer's room: the job freed, an error.
+fn spawn(d: *Desktop, job: *Job) error{OutOfMemory}!void {
+    d.shared.reserve() catch |e| {
+        job.free();
+        return e;
+    };
+    job.parent = d.shared.parent.load(.acquire); // review: the window the frame that asked is for
     _ = d.shared.refs.fetchAdd(1, .acq_rel);
     const t = std.Thread.spawn(.{}, Job.run, .{job}) catch |err| {
         log.info("no thread for a dialog or open: {t}", .{err});
@@ -219,7 +249,7 @@ pub fn chooseFile(d: *Desktop, mode: file_chooser.Mode, opts: file_chooser.Optio
     const job = try d.shared.gpa.create(Job);
     const n = d.id();
     job.* = .{ .shared = d.shared, .id = n, .what = .{ .choose = .{ .spec = spec, .multiple = opts.multiple and mode != .save } } };
-    d.spawn(job);
+    try d.spawn(job);
     return n;
 }
 
@@ -245,7 +275,9 @@ pub fn openDirectory(d: *Desktop, path: []const u8) open_uri.Error!u32 {
 }
 
 fn startOpen(d: *Desktop, how: Job.How, target: []const u8) open_uri.Error!u32 {
-    if (!open_uri.cleanText(target)) return error.UnsafeUri;
+    // A link by URI rules (no spaces); a path may have spaces, never control characters or bad text.
+    if (how == .uri and !open_uri.cleanText(target)) return error.UnsafeUri;
+    if (how != .uri and !cleanPath(target)) return error.CantOpenFile;
     const w = std.unicode.utf8ToUtf16LeAllocZ(d.shared.gpa, target) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.UnsafeUri,
@@ -254,10 +286,18 @@ fn startOpen(d: *Desktop, how: Job.How, target: []const u8) open_uri.Error!u32 {
     const job = try d.shared.gpa.create(Job);
     const n = d.id();
     job.* = .{ .shared = d.shared, .id = n, .what = .{ .open = .{ .how = how, .target = w } } };
-    d.spawn(job);
+    try d.spawn(job);
     return n;
 }
 
+/// A path's text: UTF-8 without control characters.
+fn cleanPath(p: []const u8) bool {
+    if (!std.unicode.utf8ValidateSlice(p)) return false;
+    for (p) |c| if (c < 0x20 or c == 0x7f) return false;
+    return true;
+}
+
+/// Forgets the activations `Ui` has taken (their strings with them).
 pub fn clearActivations(d: *Desktop) void {
     d.activations.clearRetainingCapacity();
     d.activated = 0;
@@ -265,6 +305,7 @@ pub fn clearActivations(d: *Desktop) void {
     _ = arena.reset(.retain_capacity);
     d.activation_arena = arena.state;
 }
+// The portals' services Windows doesn't have here yet (#1061–#1063): nothing to clear, `NoPortal`/`NoKeyring`.
 pub fn clearPicked(_: *Desktop) void {}
 pub fn clearPrints(_: *Desktop) void {}
 pub fn wantsWrite(_: *const Desktop) bool {
@@ -305,6 +346,8 @@ pub fn printPdf(_: *Desktop, _: []const u8, _: ?u32, _: bool, _: []const u8) pri
 const Job = struct {
     shared: *Shared,
     id: u32,
+    /// The window it's owned by, as it was when asked.
+    parent: usize = 0,
     what: union(enum) {
         choose: struct { spec: dialog.Spec, multiple: bool },
         open: struct { how: How, target: [:0]u16 },
@@ -321,8 +364,8 @@ const Job = struct {
         const init_hr = com.CoInitializeEx(null, com.COINIT_APARTMENTTHREADED | com.COINIT_DISABLE_OLE1DDE);
         defer if (init_hr >= 0) com.CoUninitialize();
         switch (job.what) {
-            .choose => |c| s.finish(.{ .chosen = choose(s.gpa, job.id, &c.spec, c.multiple, s.parent.load(.acquire)) }),
-            .open => |o| s.finish(.{ .opened = .{ .id = job.id, .result = if (openNow(o.how, o.target, s.parent.load(.acquire))) .opened else .failed } }),
+            .choose => |c| s.finish(.{ .chosen = choose(s.gpa, job.id, &c.spec, c.multiple, job.parent) }),
+            .open => |o| s.finish(.{ .opened = .{ .id = job.id, .result = if (openNow(o.how, o.target, job.parent)) .opened else .failed } }),
         }
     }
 
@@ -401,7 +444,13 @@ fn choose(gpa: std.mem.Allocator, n: u32, spec: *const dialog.Spec, multiple: bo
             gpa.free(paths);
             return failed;
         }
-        return .{ .id = n, .result = .chosen, .paths = gpa.realloc(paths, got) catch paths[0..got] };
+        // Review: a shrink that fails frees the whole block (its true length), as a failed answer.
+        const fit = gpa.realloc(paths, got) catch {
+            for (paths[0..got]) |p| gpa.free(p);
+            gpa.free(paths);
+            return failed;
+        };
+        return .{ .id = n, .result = .chosen, .paths = fit };
     }
     var item: ?*com.IShellItem = null;
     if (fd.vt.GetResult(fd, &item) < 0 or item == null) return failed;
@@ -573,9 +622,10 @@ const testing = std.testing;
 test "#1058: answers queued by threads reach chosen and opened; a closed Desktop drops late ones, freeing their paths" {
     var waker: Waker = .init();
     defer waker.deinit();
-    var d = try open(testing.allocator, &waker);
+    var d = try openWith(testing.allocator, testing.allocator, &waker);
     const s = d.shared;
     _ = s.refs.fetchAdd(1, .acq_rel); // a thread still running
+    for (0..3) |_| try s.reserve(); // three jobs
     const paths = try testing.allocator.alloc([]const u8, 1);
     paths[0] = try testing.allocator.dupe(u8, "C:\\a.txt");
     s.finish(.{ .chosen = .{ .id = 3, .result = .chosen, .paths = paths } });
@@ -600,7 +650,7 @@ test "#1058: answers queued by threads reach chosen and opened; a closed Desktop
 test "#1058: what's refused before a thread starts: unsafe links, relative paths, bad dialog options" {
     var waker: Waker = .init();
     defer waker.deinit();
-    var d = try open(testing.allocator, &waker);
+    var d = try openWith(testing.allocator, testing.allocator, &waker);
     defer d.deinit();
     try testing.expectError(error.UnsafeUri, d.openUri("javascript:alert(1)"));
     try testing.expectError(error.UnsafeUri, d.openUri("https://a b"));
@@ -608,5 +658,6 @@ test "#1058: what's refused before a thread starts: unsafe links, relative paths
     try testing.expectError(error.CantOpenFile, d.openUri("file:/%5Cattacker%5Cshare%5Cx"));
     try testing.expectError(error.CantOpenFile, d.openFile("notes.txt"));
     try testing.expectError(error.CantOpenFile, d.openDirectory("/home/ada"));
+    try testing.expectError(error.CantOpenFile, d.openFile("C:\\a\x01b.txt"));
     try testing.expectError(error.InvalidOptions, d.chooseFile(.open, .{ .current_folder = "Pictures" }));
 }

@@ -183,6 +183,9 @@ system_changes: u32 = 0,
 drop_target: ?*ole.Target = null,
 /// What the app said it takes from the drag over the window (`acceptDrag`).
 accepted: ?ole.Kind = null,
+/// Review of #1057: the app answered (`acceptDrag`) since the drag came in, and what it offered.
+drag_decided: bool = false,
+drag_offers: ole.Offers = .{},
 /// The last point a drag over the window was told at: a motion only when it moves.
 drag_at: ?Event.Point = null,
 /// Drops read, waiting for the app (`dropData`, `takeDrop`).
@@ -938,10 +941,6 @@ fn popupMessage(w: *Window, hwnd: w32.HWND, msg: u32, lparam: w32.LPARAM) ?w32.L
             _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(w.cursor)));
             return 1;
         },
-        drag_message => {
-            w.runDrag();
-            return 0;
-        },
         w32.WM_CAPTURECHANGED => {
             w.held = 0; // as the window's: the next press captures again (review of #1056)
             return 0;
@@ -1287,6 +1286,11 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             w.events.push(.{ .preedit = .init("", null) });
             return 0;
         },
+        // #1057 review: the window's own procedure starts the drag out `startDrag` posted.
+        drag_message => {
+            w.runDrag();
+            return 0;
+        },
         w32.WM_CAPTURECHANGED => {
             // Another window took the pointer while buttons were held:
             // their releases go there, so the next press captures again.
@@ -1322,6 +1326,8 @@ fn dropNote(w: *Window, note: ole.Note) u32 {
     switch (note) {
         .enter => |e| {
             w.accepted = null;
+            w.drag_decided = false;
+            w.drag_offers = e.offers;
             w.drag_at = .{ .x = e.x, .y = e.y };
             w.events.push(.{ .drag_enter = .{ .x = e.x, .y = e.y, .uris = e.offers.uris, .text = e.offers.text, .png = e.offers.png, .own = e.own } });
             return if (e.own) ole.effect_copy | ole.effect_move else w.dropEffect();
@@ -1344,7 +1350,9 @@ fn dropNote(w: *Window, note: ole.Note) u32 {
                 w.events.push(.{ .drop = .{ .x = d.x, .y = d.y } });
                 return ole.effect_copy | ole.effect_move;
             }
-            const kind = w.accepted orelse {
+            // Review: dropped before any frame heard the drag (enter and drop in one turn): the first kind it
+            // offers, which `Ui` gives only to a target taking that kind.
+            const kind = (if (w.drag_decided) w.accepted else firstOffered(w.drag_offers)) orelse {
                 w.events.push(.drag_leave);
                 return ole.effect_none;
             };
@@ -1365,6 +1373,13 @@ fn dropNote(w: *Window, note: ole.Note) u32 {
     }
 }
 
+fn firstOffered(o: ole.Offers) ?ole.Kind {
+    if (o.uris) return .uris;
+    if (o.png) return .png;
+    if (o.text) return .text;
+    return null;
+}
+
 fn dropEffect(w: *const Window) u32 {
     return if (w.accepted != null) ole.effect_copy else ole.effect_none;
 }
@@ -1372,6 +1387,7 @@ fn dropEffect(w: *const Window) u32 {
 /// The kind the app takes from the drag over the window (null: none): what a drop is read as, and the effect
 /// shown. A kind zui doesn't read from other apps is none.
 pub fn acceptDrag(w: *Window, kind: ?[]const u8) Error!void {
+    w.drag_decided = true;
     const k = event.dropKind(kind orelse "");
     w.accepted = if (std.mem.eql(u8, k, "text/uri-list")) .uris else if (std.mem.eql(u8, k, "text/plain")) .text else if (std.mem.eql(u8, k, "image/png")) .png else null;
 }

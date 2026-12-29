@@ -125,11 +125,13 @@ pub fn hdropOf(gpa: std.mem.Allocator, uri_list: []const u8) error{OutOfMemory}!
     std.mem.writeInt(u32, out.items[16..20], 1, .little);
     var files: usize = 0;
     var lines = std.mem.splitScalar(u8, uri_list, '\n');
-    var buf: [4096]u8 = undefined;
+    // Review: room for the longest path a drop holds (`max_path` units, three bytes each at most, and the slash).
+    const buf = try gpa.alloc(u8, 3 * max_path + 1);
+    defer gpa.free(buf);
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#' or files == max_files) continue;
-        const path = dialog.localPathOf(line, &buf) orelse continue;
+        const path = dialog.localPathOf(line, buf) orelse continue;
         if (!std.unicode.utf8ValidateSlice(path)) continue;
         var it = std.unicode.Utf8View.initUnchecked(path).iterator();
         while (it.nextCodepoint()) |cp| {
@@ -201,7 +203,9 @@ test "#1057: a drop that isn't one: short, its list outside, never ended, empty;
     @memcpy(bad[0..good.len], good);
     std.mem.writeInt(u32, bad[0..4], 9999, .little);
     try testing.expectEqual(@as(?[]u8, null), try uriListOf(testing.allocator, bad[0..good.len]));
-    try testing.expectEqual(@as(?[]u8, null), try uriListOf(testing.allocator, testDrop(&buf, true, &.{})));
+    // Review: the empty list in a buffer of its own, `good` kept for the cuts and flips.
+    var empty_buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(?[]u8, null), try uriListOf(testing.allocator, testDrop(&empty_buf, true, &.{})));
     for (0..good.len) |n| if (try uriListOf(testing.allocator, good[0..n])) |x| testing.allocator.free(x);
     for (0..good.len) |i| for ([_]u8{ 0x01, 0x80, 0xff }) |x| {
         @memcpy(bad[0..good.len], good);
@@ -218,6 +222,22 @@ test "#1057: a drag out's files as CF_HDROP and read back the same; links and sh
     defer testing.allocator.free(back);
     try testing.expectEqualStrings("file:///C:/Users/ada/a%20b.txt\r\nfile:///D:/na%C3%AFve%20%F0%9F%98%80.png\r\n", back);
     try testing.expectEqual(@as(?[]u8, null), try hdropOf(testing.allocator, "https://example.com\r\n"));
+}
+
+test "#1057 review: a drag out's path past 4096 bytes still goes as CF_HDROP" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    try list.appendSlice(testing.allocator, "file:///C:");
+    for (0..21) |_| {
+        try list.append(testing.allocator, '/');
+        try list.appendNTimes(testing.allocator, 'd', 200);
+    }
+    try list.appendSlice(testing.allocator, "/a.txt\r\n");
+    const hdrop = (try hdropOf(testing.allocator, list.items)).?;
+    defer testing.allocator.free(hdrop);
+    const back = (try uriListOf(testing.allocator, hdrop)).?;
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(list.items, back);
 }
 
 test "#1057: out of memory reading and writing: an error, nothing left allocated" {
