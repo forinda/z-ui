@@ -17,9 +17,11 @@
 //! Spec: https://man7.org/linux/man-pages/man7/unix.7.html
 //! https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows/
 //! https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaeventselect
-// ponytail: on Windows the socket file's access is its folder's (a
-// user's own folder: theirs alone), not set to 0600 as on Linux; set a
-// DACL on it if a shared folder is ever used.
+//!
+//! Whoever connects drives the app, so the socket is the user's alone:
+//! 0600 on Linux; on Windows a protected DACL granting only the current
+//! user's SID, set before it listens (connecting needs write access to
+//! the file); one that can't be set fails the listen.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -343,6 +345,41 @@ const win = struct {
     extern "kernel32" fn GetFileAttributesW([*:0]const u16) callconv(.winapi) u32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
 
+    extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+    extern "advapi32" fn OpenProcessToken(process: HANDLE, access: u32, token: *HANDLE) callconv(.winapi) c_int;
+    extern "advapi32" fn GetTokenInformation(token: HANDLE, class: u32, info: *anyopaque, len: u32, ret: *u32) callconv(.winapi) c_int;
+    extern "advapi32" fn GetLengthSid(sid: *anyopaque) callconv(.winapi) u32;
+    extern "advapi32" fn InitializeAcl(acl: *anyopaque, len: u32, revision: u32) callconv(.winapi) c_int;
+    extern "advapi32" fn AddAccessAllowedAce(acl: *anyopaque, revision: u32, mask: u32, sid: *anyopaque) callconv(.winapi) c_int;
+    extern "advapi32" fn SetNamedSecurityInfoW(name: [*:0]u16, kind: u32, info: u32, owner: ?*anyopaque, group: ?*anyopaque, dacl: ?*anyopaque, sacl: ?*anyopaque) callconv(.winapi) u32;
+
+    const TOKEN_QUERY = 0x0008;
+    const TokenUser = 1;
+    const ACL_REVISION = 2;
+    const GENERIC_ALL = 0x10000000;
+    const SE_FILE_OBJECT = 1;
+    const DACL_SECURITY_INFORMATION = 0x00000004;
+    const PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+
+    /// The socket file's DACL: the current user alone, not inherited
+    /// from its folder. Any step failing: `AccessDenied`.
+    fn ownerOnly(path: [*:0]const u16) ListenError!void {
+        var token: HANDLE = undefined;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == 0) return error.AccessDenied;
+        defer _ = CloseHandle(token);
+        // TOKEN_USER: the SID's pointer and attributes, then the SID.
+        var user: [256]u8 align(8) = undefined;
+        var len: u32 = 0;
+        if (GetTokenInformation(token, TokenUser, &user, user.len, &len) == 0) return error.AccessDenied;
+        const sid: *anyopaque = @as(*const *anyopaque, @ptrCast(&user)).*;
+        var acl: [256]u8 align(4) = undefined;
+        const acl_len: u32 = 8 + 8 + GetLengthSid(sid); // ACL header, the ACE's header and mask, the SID
+        if (acl_len > acl.len) return error.AccessDenied;
+        if (InitializeAcl(&acl, acl_len, ACL_REVISION) == 0) return error.AccessDenied;
+        if (AddAccessAllowedAce(&acl, ACL_REVISION, GENERIC_ALL, sid) == 0) return error.AccessDenied;
+        if (SetNamedSecurityInfoW(@constCast(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null, null, &acl, null) != 0) return error.AccessDenied;
+    }
+
     var started: std.atomic.Value(bool) = .init(false);
 
     fn startup() ListenError!void {
@@ -385,6 +422,7 @@ const win = struct {
             else => error.Unexpected,
         };
         errdefer _ = DeleteFileW(w);
+        try ownerOnly(w);
         if (listen(s, 4) != 0) return error.Unexpected;
         var on: u32 = 1;
         if (ioctlsocket(s, FIONBIO, &on) != 0) return error.Unexpected;
