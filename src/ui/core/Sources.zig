@@ -278,7 +278,17 @@ const Watch = struct {
     want: Ready,
     /// Ready and not yet heard: not polled until it is.
     ready: Ready = .{},
+    /// Windows: a child's stdin (`PIPE_NOWAIT`: nothing says when a full
+    /// one has room), heard writable again `stdin_retry_ms` after the
+    /// last time; when that is, on the frame clock.
+    stdin: bool = false,
+    retry_at: i64 = 0,
 };
+
+/// Windows: how often a child's stdin watched writable is heard so,
+/// as there is no telling when a full pipe has room again.
+// ponytail: retried on a timer; an overlapped write would say when.
+pub const stdin_retry_ms = 16;
 
 /// No timers, fds or posts. Frees with `deinit`.
 pub fn init(gpa: std.mem.Allocator) Sources {
@@ -350,14 +360,15 @@ pub fn watchFd(s: *Sources, fd: Handle, want: Ready) Error!void {
     if (!windows and fd < 0) return error.InvalidFd;
     // A child's pipe (`pipes`) is the process's, outside `max_fds`.
     const owned = s.isPipe(fd);
+    const stdin = windows and s.isStdin(fd);
     for (s.watches.items) |*w| if (w.fd == fd) {
-        w.* = .{ .fd = fd, .want = want, .owned = owned };
+        w.* = .{ .fd = fd, .want = want, .owned = owned, .stdin = stdin };
         return;
     };
     var own: usize = 0;
     for (s.watches.items) |w| own += @intFromBool(!w.owned);
     if (!owned and own >= max_fds) return error.TooManyFds;
-    try s.watches.append(s.gpa, .{ .fd = fd, .want = want, .owned = owned });
+    try s.watches.append(s.gpa, .{ .fd = fd, .want = want, .owned = owned, .stdin = stdin });
 }
 
 /// Stops watching `fd`; a readiness not yet heard is dropped.
@@ -510,6 +521,20 @@ fn procOf(s: *const Sources, p: Process) ?usize {
 fn isPipe(s: *const Sources, fd: Handle) bool {
     for (s.procs.items) |x| if (!x.killed and (same(x.pipes.stdin, fd) or same(x.pipes.stdout, fd) or same(x.pipes.stderr, fd))) return true;
     return false;
+}
+
+fn isStdin(s: *const Sources, fd: Handle) bool {
+    for (s.procs.items) |x| if (!x.killed and same(x.pipes.stdin, fd)) return true;
+    return false;
+}
+
+/// Windows: `h`, one of the app's watched handles, ended the window's
+/// wait (`Window.app_signalled`): an auto-reset event's signal is taken
+/// by that wait, so it's heard from here, not looked at again.
+pub fn signalled(s: *Sources, h: Handle) void {
+    for (s.watches.items) |*w| if (!w.owned and w.fd == h and w.ready.none()) {
+        w.ready = .{ .readable = true };
+    };
 }
 
 fn same(p: Pipe, fd: Handle) bool {
@@ -693,9 +718,17 @@ fn pollHandles(s: *Sources) bool {
     const w32 = @import("../platform/win32/api.zig");
     // Reset first: a read finishing after its look sets it again.
     if (s.pipe_event) |e| _ = w32.ResetEvent(e);
-    for (s.watches.items) |*w| if (w.ready.none()) {
+    // Twice: a read started here (`ReadFile` resets the event too) may
+    // have taken the signal of one that finished after its own look; the
+    // second pass starts none, only looks (review of #1064).
+    for (0..2) |_| for (s.watches.items) |*w| if (w.ready.none()) {
         if (s.streamOf(w.fd)) |st| {
             if (st.poll(s.pipe_event.?)) w.ready = if (st.start < st.end) .{ .readable = true } else .{ .hangup = true };
+        } else if (w.stdin) {
+            if (w.want.writable and s.now_ms >= w.retry_at) {
+                w.ready = .{ .writable = true };
+                w.retry_at = s.now_ms +| stdin_retry_ms;
+            }
         } else if (!w.owned and w32.WaitForSingleObject(w.fd, 0) == w32.WAIT_OBJECT_0) {
             w.ready = .{ .readable = true };
         }
@@ -812,6 +845,9 @@ fn pollReady(s: *Sources) bool {
 pub fn nextDue(s: *const Sources) ?i64 {
     var soonest: i64 = std.math.maxInt(i64);
     for (s.timers.items) |t| soonest = @min(soonest, t.due);
+    for (s.watches.items) |w| if (w.stdin and w.want.writable and w.ready.none()) {
+        soonest = @min(soonest, w.retry_at);
+    };
     return if (soonest == std.math.maxInt(i64)) null else soonest;
 }
 
@@ -1645,4 +1681,39 @@ test "#1064: on Windows a watched event is heard readable once it's set, once; t
     try testing.expectEqual(1, s.armedHandles(&buf).len);
     s.unwatchFd(ev);
     try testing.expectEqual(0, s.armedHandles(&buf).len);
+}
+
+test "#1064 review: on Windows a child's stdin watched writable is heard so, again after stdin_retry_ms" {
+    if (!windows) return error.SkipZigTest;
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const p = try s.spawn(testing.io, &.{ "findstr", "^" }, .{ .stdout = .ignore });
+    try s.watchFd(s.pipes(p).?.stdin.?, .{ .writable = true });
+    try testing.expect(s.tick(100));
+    var h = try s.take(testing.allocator);
+    try testing.expectEqual(1, h.fds.len);
+    try testing.expect(h.fds[0].ready.writable);
+    testing.allocator.free(h.fds);
+    try testing.expectEqual(100 + stdin_retry_ms, s.nextDue().?); // the loop wakes for it
+    try testing.expect(!s.tick(100 + stdin_retry_ms - 1));
+    try testing.expect(s.tick(100 + stdin_retry_ms));
+    h = try s.take(testing.allocator);
+    testing.allocator.free(h.fds);
+    s.kill(p);
+}
+
+test "#1064 review: on Windows an auto-reset event whose signal a wait took is still heard" {
+    if (!windows) return error.SkipZigTest;
+    const w32 = @import("../platform/win32/api.zig");
+    var s: Sources = .init(testing.allocator);
+    defer s.deinit();
+    const ev = w32.CreateEventW(null, 0, 1, null).?; // auto-reset, set
+    defer _ = w32.CloseHandle(ev);
+    try s.watchFd(ev, .{ .readable = true });
+    try testing.expectEqual(w32.WAIT_OBJECT_0, w32.WaitForSingleObject(ev, 0)); // the window's wait took it
+    s.signalled(ev);
+    try testing.expect(s.tick(0));
+    const h = try s.take(testing.allocator);
+    defer testing.allocator.free(h.fds);
+    try testing.expectEqual(1, h.fds.len);
 }

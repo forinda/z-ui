@@ -94,6 +94,10 @@ watch_events: [1]?w32.HANDLE = .{null},
 /// `Ui.run` each turn.
 app_handles: [Sources.max_handles]w32.HANDLE = undefined,
 app_handles_len: usize = 0,
+/// The app's handle that ended the last wait: an auto-reset event's
+/// signal is taken by the wait, so `Ui.run` hands it to
+/// `Sources.signalled` (review of #1064).
+app_signalled: ?w32.HANDLE = null,
 /// Its pixels, `reported_size`'s.
 pixels: []u32 = &.{},
 pixel_width: i32 = 0,
@@ -393,11 +397,13 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         handles[n] = x;
         n += 1;
     };
+    const app_from = n;
     for (w.app_handles[0..w.app_handles_len]) |h| {
         handles[n] = h;
         n += 1;
     }
     const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
+    if (r >= w32.WAIT_OBJECT_0 + app_from and r < w32.WAIT_OBJECT_0 + n) w.app_signalled = handles[r - w32.WAIT_OBJECT_0];
     w.pump();
     return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n;
 }
@@ -729,7 +735,7 @@ test "#1066: frames paced by the monitor's refresh rate" {
     try testing.expect(w.monitor != null);
     const f = try w.frame();
     try w.present(f, null);
-    try testing.expect(w.next_frame_ms - w32.GetTickCount64() <= w.frame_time);
+    try testing.expect(w.next_frame_ms -| w32.GetTickCount64() <= w.frame_time);
 }
 
 test "#1066: a present puts only its damage; the rest of the window keeps what was there" {
@@ -769,9 +775,32 @@ test "#1064: one of the app's handles signalled ends a wait" {
     defer _ = w32.CloseHandle(ev);
     w.app_handles[0] = ev;
     w.app_handles_len = 1;
+    // Messages coming may end a wait first (a desktop's paints); the
+    // handle ends one soon after, well before the 4 s each would take.
     const start = w32.GetTickCount64();
-    try testing.expect(try w.wait(4000));
+    var heard = false;
+    for (0..20) |_| if (try w.wait(4000)) {
+        heard = true;
+        break;
+    };
+    try testing.expect(heard);
     try testing.expect(w32.GetTickCount64() - start < 2000);
+}
+
+test "#1064 review: the app's handle that ended a wait is kept for Sources" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const ev = w32.CreateEventW(null, 0, 1, null).?; // auto-reset, set
+    defer _ = w32.CloseHandle(ev);
+    w.app_handles[0] = ev;
+    w.app_handles_len = 1;
+    for (0..20) |_| {
+        while (w.nextEvent()) |_| {} // else wait returns before waiting
+        _ = try w.wait(4000);
+        if (w.app_signalled != null) break;
+    }
+    try testing.expectEqual(@as(?w32.HANDLE, ev), w.app_signalled);
 }
 
 comptime {

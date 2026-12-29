@@ -100,13 +100,58 @@ pub fn create(io: std.Io, path: []const u8) std.Io.Dir.CreateDirPathError!void {
         _ = try std.Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
         return;
     }
+    // Each folder made, parents too, the user's (review of #1054): one
+    // at a time, so a parent made here isn't left open to others.
     var buf: [max_wide_path + 1]u16 = undefined;
-    const w = acl.wide(&buf, path) orelse return error.AccessDenied; // before anything is made
-    const status = try std.Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
-    acl.ownerOnly(w, .{ .inherit = true }) catch |err| {
-        if (status == .created) std.Io.Dir.cwd().deleteDir(io, path) catch {};
-        return err;
+    if (acl.wide(&buf, path) == null) return error.AccessDenied; // before anything is made
+    var made: [max_made]usize = undefined;
+    var n_made: usize = 0;
+    errdefer while (n_made > 0) {
+        n_made -= 1;
+        std.Io.Dir.cwd().deleteDir(io, path[0..made[n_made]]) catch {};
     };
+    const root = rootLength(path);
+    var i = root;
+    while (i <= path.len) : (i += 1) {
+        if (i < path.len and path[i] != '\\' and path[i] != '/') continue;
+        if (i == root or path[i - 1] == '\\' or path[i - 1] == '/') continue; // a separator doubled
+        const part = path[0..i];
+        const last = i == path.len or std.mem.trimEnd(u8, path[i..], "\\/").len == 0;
+        var fresh = true;
+        std.Io.Dir.cwd().createDir(io, part, private_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => fresh = false,
+            else => return err,
+        };
+        if (fresh) {
+            if (n_made == max_made) return error.AccessDenied;
+            made[n_made] = i;
+            n_made += 1;
+        }
+        // The folder asked for is made the user's even when it was there.
+        if (fresh or last) acl.ownerOnly(acl.wide(&buf, part).?, .{ .inherit = true }) catch return error.AccessDenied;
+        if (last) break;
+    }
+}
+
+/// The most folders `create` makes for one path.
+const max_made = 64;
+
+/// How much of a Windows path is its root, not made: `C:\`, `\\server\share\`.
+fn rootLength(p: []const u8) usize {
+    if (p.len >= 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p[2] == '\\' or p[2] == '/')) return 3;
+    if (p.len >= 2 and isSep(p[0]) and isSep(p[1])) {
+        var seps: usize = 0;
+        for (p[2..], 2..) |c, k| if (isSep(c)) {
+            seps += 1;
+            if (seps == 2) return k + 1; // past the share
+        };
+        return p.len;
+    }
+    return 0;
+}
+
+fn isSep(c: u8) bool {
+    return c == '\\' or c == '/';
 }
 
 /// `create`, then the directory opened: where the app's own files
@@ -142,7 +187,7 @@ fn absolute(p: []const u8, layout: Layout) bool {
     return switch (layout) {
         .xdg => p.len > 0 and p[0] == '/',
         .windows => (p.len >= 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p[2] == '\\' or p[2] == '/')) or
-            (p.len >= 3 and p[0] == '\\' and p[1] == '\\' and p[2] != '\\'),
+            (p.len >= 3 and isSep(p[0]) and isSep(p[1]) and !isSep(p[2])),
     };
 }
 
@@ -304,4 +349,37 @@ test "#1054 review: on Windows a folder already there (an earlier attempt's) is 
     var d = try createOpen(testing.io, opened);
     d.close(testing.io);
     try testing.expect(acl.describe(acl.wide(&wbuf, opened).?).?.protected);
+}
+
+test "#1054 review: a share written with forward slashes is absolute too" {
+    var env = try testEnv(&.{ .{ "APPDATA", "//server/share" }, .{ "USERPROFILE", "C:\\Users\\ada" } });
+    defer env.deinit();
+    var d = try dirsFor(testing.allocator, &env, "org.example.App", .windows);
+    defer d.deinit(testing.allocator);
+    try testing.expectEqualStrings("//server/share\\org.example.App", d.config);
+    try testing.expect(!absolute("//", .windows) and !absolute("///x", .windows));
+}
+
+test "#1054 review: a Windows path's root, never made" {
+    try testing.expectEqual(3, rootLength("C:\\Users\\ada"));
+    try testing.expectEqual(3, rootLength("c:/x"));
+    try testing.expectEqual(15, rootLength("\\\\server\\share\\x\\y"));
+    try testing.expectEqual(15, rootLength("//server/share/x"));
+    try testing.expectEqual(14, rootLength("\\\\server\\share")); // the share alone
+    try testing.expectEqual(0, rootLength(".zig-cache\\tmp"));
+}
+
+test "#1054 review: on Windows the parents create makes are the user's too, not only the last" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&buf, ".zig-cache\\tmp\\{s}\\new", .{tmp.sub_path});
+    var buf2: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf2, "{s}\\org.example.App", .{parent});
+    try create(testing.io, path);
+    var wbuf: [max_wide_path + 1]u16 = undefined;
+    try testing.expect(acl.describe(acl.wide(&wbuf, parent).?).?.protected);
+    try testing.expect(acl.describe(acl.wide(&wbuf, path).?).?.protected);
+    try create(testing.io, path); // there: fine
 }

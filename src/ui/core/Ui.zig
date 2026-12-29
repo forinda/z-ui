@@ -4810,6 +4810,10 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (@hasField(W, "app_handles")) window.app_handles_len = ui.sources.armedHandles(&window.app_handles).len; // Windows (#1064)
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
+            if (@hasField(W, "app_signalled")) if (window.app_signalled) |h| {
+                window.app_signalled = null;
+                ui.sources.signalled(h); // an auto-reset event's, taken by the wait
+            };
         }
     }
 }
@@ -7674,6 +7678,7 @@ test "#1059: a window that knows the desktop's settings (Windows') gives them to
         frames: usize = 0,
         themes: [2]Theme = undefined,
         fn build(a: *@This(), f: *Frame) !void {
+            if (f.close_requested) return; // the last, never shown
             if (a.frames < 2) a.themes[a.frames] = f.theme.*;
             a.frames += 1;
             if (a.frames == 1) a.w.setSystem(.{ .color_scheme = .light, .contrast = .high });
@@ -7681,6 +7686,7 @@ test "#1059: a window that knows the desktop's settings (Windows') gives them to
     };
     var w: Headless = try .open(testing.allocator, 100, 50, 1);
     defer w.close();
+    w.until = 1000; // time for the frames the change asks
     w.setSystem(.{ .color_scheme = .dark, .accent = orange, .reduced_motion = true });
     var app: App = .{ .w = &w };
     try ui.run(testing.io, &w, &app, App.build);
