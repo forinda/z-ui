@@ -90,17 +90,30 @@ pub fn dirsFor(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, id: 
 
 /// Makes the directory at `path` and any missing parents, if not there
 /// yet: the user's alone, mode 0700 (as the spec asks of base
-/// directories it creates); on Windows one it made gets an ACL for the
-/// current user, inherited by what's made inside it (#1054), and
-/// `AccessDenied` when that can't be set or the path is past
-/// `max_wide_path`.
+/// directories it creates). On Windows (#1054) it gets an ACL for the
+/// current user, inherited by what's made inside it, whether it was made
+/// now or found (so a folder an earlier failure left is put right); one
+/// made now whose ACL can't be set is removed again, and that, or a path
+/// past `max_wide_path`, is `AccessDenied`: never left open to others.
 pub fn create(io: std.Io, path: []const u8) std.Io.Dir.CreateDirPathError!void {
-    const status = try std.Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
-    if (@import("builtin").os.tag == .windows and status == .created) {
-        var buf: [max_wide_path + 1]u16 = undefined;
-        const w = acl.wide(&buf, path) orelse return error.AccessDenied;
-        try acl.ownerOnly(w, .{ .inherit = true });
+    if (@import("builtin").os.tag != .windows) {
+        _ = try std.Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
+        return;
     }
+    var buf: [max_wide_path + 1]u16 = undefined;
+    const w = acl.wide(&buf, path) orelse return error.AccessDenied; // before anything is made
+    const status = try std.Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
+    acl.ownerOnly(w, .{ .inherit = true }) catch |err| {
+        if (status == .created) std.Io.Dir.cwd().deleteDir(io, path) catch {};
+        return err;
+    };
+}
+
+/// `create`, then the directory opened: where the app's own files
+/// (`Settings`, `Persisted`) are written.
+pub fn createOpen(io: std.Io, path: []const u8) (std.Io.Dir.CreateDirPathError || std.Io.Dir.OpenError)!std.Io.Dir {
+    try create(io, path);
+    return std.Io.Dir.cwd().openDir(io, path, .{});
 }
 
 /// The longest path `create` sets an ACL on, in UTF-16 units (Windows'
@@ -273,4 +286,22 @@ test "#1054: on Windows a folder create makes is the user's alone, inherited ins
     const d = acl.describe(acl.wide(&wbuf, path).?).?;
     try testing.expect(d.protected); // not its folder's
     try testing.expectEqual(1, d.aces); // the user's
+}
+
+test "#1054 review: on Windows a folder already there (an earlier attempt's) is made the user's too; createOpen's as well" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache\\tmp\\{s}\\there", .{tmp.sub_path});
+    try std.Io.Dir.cwd().createDirPath(testing.io, path); // the folder's default ACL
+    var wbuf: [max_wide_path + 1]u16 = undefined;
+    try testing.expect(!acl.describe(acl.wide(&wbuf, path).?).?.protected);
+    try create(testing.io, path);
+    try testing.expect(acl.describe(acl.wide(&wbuf, path).?).?.protected);
+    var buf2: [256]u8 = undefined;
+    const opened = try std.fmt.bufPrint(&buf2, ".zig-cache\\tmp\\{s}\\opened", .{tmp.sub_path});
+    var d = try createOpen(testing.io, opened);
+    d.close(testing.io);
+    try testing.expect(acl.describe(acl.wide(&wbuf, opened).?).?.protected);
 }

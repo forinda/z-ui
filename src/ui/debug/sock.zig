@@ -380,9 +380,7 @@ const win = struct {
     }
 
     fn wide(buf: *[max_path + 1]u16, path: []const u8) ListenError![*:0]const u16 {
-        const n = std.unicode.wtf8ToWtf16Le(buf[0..max_path], path) catch return error.NameTooLong;
-        buf[n] = 0;
-        return buf[0..n :0];
+        return acl.wide(buf, path) orelse error.NameTooLong;
     }
 
     fn unlink(path: [:0]const u8) void {

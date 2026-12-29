@@ -84,7 +84,19 @@ pub fn describe(path: [*:0]const u16) ?struct { protected: bool, aces: u16 } {
 /// `path` (WTF-8) as a NUL-ended UTF-16 path in `buf`; null when it doesn't fit.
 pub fn wide(buf: []u16, path: []const u8) ?[*:0]const u16 {
     if (buf.len == 0) return null;
+    // std's conversion doesn't check room: the length first.
+    const need = std.unicode.calcWtf16LeLen(path) catch return null;
+    if (need > buf.len - 1) return null;
     const n = std.unicode.wtf8ToWtf16Le(buf[0 .. buf.len - 1], path) catch return null;
     buf[n] = 0;
     return buf[0..n :0];
+}
+
+test "#1054 review: a path longer than the buffer is null, never written past it" {
+    var buf: [8]u16 = undefined;
+    try std.testing.expect(wide(&buf, "C:\\abcd") != null); // 7 units and the NUL
+    try std.testing.expectEqual(null, wide(&buf, "C:\\abcde"));
+    try std.testing.expect(wide(&buf, "C:\\\u{1F600}\u{1F600}") != null); // 3 + 2 × 2 units: fits at 7
+    try std.testing.expectEqual(null, wide(&buf, "C:\\\u{1F600}\u{1F600}x"));
+    try std.testing.expectEqual(null, wide(buf[0..0], ""));
 }

@@ -507,7 +507,7 @@ pub fn Persisted(comptime T: type, comptime spec: Spec) type {
 /// given.
 fn writeBytes(io: std.Io, at: Where, name: []const u8, from: ?u32, bytes: []const u8, old: *?[]u8, gpa: std.mem.Allocator) SaveError!void {
     const d = switch (at) {
-        .path => |dir| try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{ .permissions = paths.private_dir }),
+        .path => |dir| try paths.createOpen(io, dir),
         .dir => |x| x,
     };
     defer if (at == .path) d.close(io);

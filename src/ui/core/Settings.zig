@@ -198,7 +198,7 @@ pub fn save(s: *const Settings) SaveError!void {
     var text: std.Io.Writer.Allocating = .init(s.gpa);
     defer text.deinit();
     s.write(&text.writer) catch return error.OutOfMemory;
-    var d = try std.Io.Dir.cwd().createDirPathOpen(s.io, s.dir, .{ .permissions = paths.private_dir });
+    var d = try paths.createOpen(s.io, s.dir);
     defer d.close(s.io);
     var file = try d.createFileAtomic(s.io, s.name, .{ .permissions = private_file, .replace = true });
     defer file.deinit(s.io);
