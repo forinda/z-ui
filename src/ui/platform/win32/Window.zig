@@ -35,6 +35,7 @@ const builtin = @import("builtin");
 const w32 = @import("api.zig");
 const input = @import("input.zig");
 const system = @import("system.zig");
+const Sources = @import("../../core/Sources.zig");
 const System = @import("../portal/settings.zig").System;
 const event = @import("../event.zig");
 const keys = @import("../key.zig");
@@ -85,6 +86,11 @@ wake_event: ?w32.HANDLE = null,
 /// Other events that end a `wait` (`Ui.run` sets them): the debug
 /// server's (#467).
 watch_events: [1]?w32.HANDLE = .{null},
+/// The app's own handles `wait` waits on too (`Sources.armedHandles`:
+/// its children, their pipes, its watched handles; #1064), set by
+/// `Ui.run` each turn.
+app_handles: [Sources.max_handles]w32.HANDLE = undefined,
+app_handles_len: usize = 0,
 /// Its pixels, `reported_size`'s.
 pixels: []u32 = &.{},
 pixel_width: i32 = 0,
@@ -342,12 +348,16 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     // dirty after a present draws again then (#70 review).
     const now = w32.GetTickCount64();
     if (w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, frame_ms))));
-    var handles: [2]w32.HANDLE = undefined;
+    var handles: [2 + Sources.max_handles]w32.HANDLE = undefined;
     var n: u32 = 0;
     for ([_]?w32.HANDLE{ w.wake_event, w.watch_events[0] }) |h| if (h) |x| {
         handles[n] = x;
         n += 1;
     };
+    for (w.app_handles[0..w.app_handles_len]) |h| {
+        handles[n] = h;
+        n += 1;
+    }
     const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
     w.pump();
     return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n;
@@ -659,6 +669,26 @@ test "#70: the waker's event ends a wait from another thread" {
     }
     _ = try w.wait(10_000); // set: ends at once
     try testing.expect(w32.GetTickCount64() - start < 5000);
+}
+
+test "#1064: one of the app's handles signalled ends a wait" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    for (0..5) |_| _ = try w.wait(0);
+    while (w.nextEvent()) |_| {}
+    const ev = w32.CreateEventW(null, 1, 1, null).?; // set from the start
+    defer _ = w32.CloseHandle(ev);
+    w.app_handles[0] = ev;
+    w.app_handles_len = 1;
+    const start = w32.GetTickCount64();
+    try testing.expect(try w.wait(4000));
+    try testing.expect(w32.GetTickCount64() - start < 2000);
+}
+
+comptime {
+    // What MsgWaitForMultipleObjectsEx takes beside the message queue.
+    std.debug.assert(2 + Sources.max_handles <= 63);
 }
 
 test "#70: setSize resizes by logical pixels at the window's scale" {

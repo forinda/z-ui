@@ -4807,6 +4807,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             if (builtin.os.tag == .linux) if (@hasField(W, "app_fds")) {
                 window.app_fds_len = ui.sources.armed(&window.app_fds).len;
             };
+            if (@hasField(W, "app_handles")) window.app_handles_len = ui.sources.armedHandles(&window.app_handles).len; // Windows (#1064)
             if (builtin.is_test) test_waits += 1;
             if (!busy) _ = try window.wait(timeout);
         }
