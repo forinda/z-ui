@@ -93,7 +93,11 @@ pub fn preview(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rec
             try nothing(f, src, rect, p, opts);
             return .{ .shown = .nothing };
         },
-        .ready => |m| return shown(f, src, rect, m, p, opts),
+        // A sound has nothing to look at: the empty state, its kind in words (#815).
+        .ready => |m| if (m.value == .sound) {
+            try nothing(f, src, rect, p, opts);
+            return .{ .shown = .nothing };
+        } else return shown(f, src, rect, m, p, opts),
     }
 }
 
@@ -143,7 +147,7 @@ fn shown(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Rect, m: 
             _ = try image_view.imageView(f, src, rect, .{ .vector = .{ .doc = doc, .w = size.w, .h = size.h } }, vopts);
             break :blk .{ .vector, "Image" };
         },
-        .document => unreachable,
+        .document, .sound => unreachable,
     };
     try say(f, first, try std.fmt.allocPrint(f.arena, "{s}, {d} × {d}", .{ word, @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.w))))), @as(u64, @intFromFloat(@min(1e9, @max(0, @round(size.h))))) }));
     return .{ .shown = kind };

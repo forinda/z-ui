@@ -93,6 +93,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{.{ .name = "zui", .module = zui }},
         });
+        // #1006: focus plays its sounds from an asset set, as an app would.
+        if (std.mem.eql(u8, name, "focus")) m.*.addImport("sounds", generateAssets(b, assetsTool(b), zui, b.path("examples/sounds")));
         const exe = b.addExecutable(.{ .name = name, .root_module = m.* });
         b.installArtifact(exe);
         const run_example = b.addRunArtifact(exe);
@@ -439,12 +441,16 @@ fn benchModule(b: *std.Build, zui: *std.Build.Module, target: std.Build.Resolved
 /// Each example `@import`able by its name from `m`, on `m`'s `zui`.
 fn withExamples(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
     const zui = m.import_table.get("zui").?;
-    for (example_names) |name| m.addImport(name, b.createModule(.{
-        .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "zui", .module = zui }},
-    }));
+    for (example_names) |name| {
+        const e = b.createModule(.{
+            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zui", .module = zui }},
+        });
+        if (std.mem.eql(u8, name, "focus")) e.addImport("sounds", generateAssets(b, assetsTool(b), zui, b.path("examples/sounds")));
+        m.addImport(name, e);
+    }
 }
 
 /// The third-party notices zui compiles in (licenses/README.md), each
@@ -652,4 +658,4 @@ const khmer_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansK
 /// test/myanmar's files `text/myanmar.zig`'s tests read (#824).
 const myanmar_test_files = [_][]const u8{ "expected.txt", "corpus.txt", "NotoSansMyanmar-Regular.ttf" };
 
-const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom" };
+const example_names = [_][]const u8{ "hello", "todo", "widgets", "form", "signup", "tasks", "showcase", "custom", "focus" };

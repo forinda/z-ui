@@ -26,6 +26,7 @@ const icns = @import("icns.zig");
 const heif = @import("heif.zig");
 const xps = @import("xps/xps.zig");
 const qoi = @import("qoi.zig");
+const wav = @import("wav.zig");
 const jxl = @import("jxl/jxl.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -81,6 +82,8 @@ pub const Kind = enum {
     xps,
     /// #974: JPEG XL, a bare codestream or in its container.
     jxl,
+    /// #815: a WAV sound (`sound`): what `zui.audio` plays.
+    wav,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -109,6 +112,7 @@ pub const Kind = enum {
             .avif => "AVIF",
             .xps => "XPS",
             .jxl => "JPEG XL",
+            .wav => "WAV",
         };
     }
 };
@@ -129,6 +133,7 @@ pub const mimes = [_][]const u8{
 
 /// The file names of what `load` reads, as globs: a file dialog's filter
 /// (#883). Lower and upper case, as globs match case and all.
+/// Sounds (`wav`) are left out: these filter a dialog opening pictures.
 pub const globs = [_][]const u8{
     "*.png",  "*.jpg",  "*.jpeg", "*.gif",  "*.webp", "*.bmp",  "*.ico",  "*.cur",  "*.svg",  "*.pdf",
     "*.PNG",  "*.JPG",  "*.JPEG", "*.GIF",  "*.WEBP", "*.BMP",  "*.ICO",  "*.CUR",  "*.SVG",  "*.PDF",
@@ -205,6 +210,8 @@ pub const Media = struct {
         vector: svg.Document,
         /// Pages (PDF, XPS), its bytes kept as `Options.borrow` says.
         document: pdf.Document,
+        /// A sound (WAV, #815): its samples, for `zui.audio`.
+        sound: wav.Pcm,
     };
 
     /// Width and height: an image's or animation's in pixels, an SVG's
@@ -216,6 +223,7 @@ pub const Media = struct {
             .image => |i| .{ .w = @floatFromInt(i.width), .h = @floatFromInt(i.height) },
             .animation => |a| .{ .w = @floatFromInt(a.width), .h = @floatFromInt(a.height) },
             .vector => |v| .{ .w = v.width, .h = v.height },
+            .sound => .{ .w = 0, .h = 0 },
             .document => |*d| if (d.pageCount() == 0) .{ .w = 0, .h = 0 } else blk: {
                 const p = d.pageSize(0);
                 break :blk .{ .w = p.w, .h = p.h };
@@ -230,6 +238,7 @@ pub const Media = struct {
             .animation => |a| a.deinit(gpa),
             .vector => |*v| v.deinit(),
             .document => |*d| d.deinit(),
+            .sound => |*p| p.deinit(gpa),
         }
         m.* = undefined;
     }
@@ -250,6 +259,7 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (jxl.isJxl(bytes)) return .jxl;
     if (starts(u8, bytes, "GIF87a") or starts(u8, bytes, "GIF89a")) return .gif;
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
+    if (wav.isWav(bytes)) return .wav;
     if (starts(u8, bytes, "BM")) return .bmp;
     if (starts(u8, bytes, qoi.signature)) return .qoi;
     if (tiff.isTiff(bytes)) return .tiff;
@@ -358,6 +368,12 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
+        .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            error.Unsupported => error.Unsupported,
+            error.Malformed => error.Malformed,
+        } },
     };
     return .{ .kind = kind, .value = value, .id = next_id.fetchAdd(1, .monotonic) };
 }
@@ -488,6 +504,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectEqual(Kind.jpeg, sniff(fixtures.jpeg_file).?);
     try testing.expectEqual(Kind.gif, sniff(fixtures.gif_file).?);
     try testing.expectEqual(Kind.webp, sniff(fixtures.webp_still).?);
+    try testing.expectEqual(Kind.wav, sniff("RIFF\x00\x00\x00\x00WAVE").?); // #815
     try testing.expectEqual(Kind.bmp, sniff(fixtures.bmp_file).?);
     try testing.expectEqual(Kind.ico, sniff(fixtures.ico_file).?);
     try testing.expectEqual(Kind.pdf, sniff(fixtures.pdf_file).?);
@@ -515,7 +532,7 @@ test "#879: sniff tells each format by its signature, and nothing else" {
     try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/psd/no_composite.psd"), .{}));
     // Not one: text, an svg not at the root, a longer name, an open
     // comment, another RIFF, an ICO of no images, a GIF version unknown.
-    for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00WAVE", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
+    for ([_][]const u8{ "", "hello", "<html><svg></svg></html>", "<svgs/>", "<!-- open", "RIFF\x00\x00\x00\x00AVI ", "\x00\x00\x01\x00\x00\x00", "GIF90a" }) |b| {
         try testing.expectEqual(@as(?Kind, null), sniff(b));
     }
 }
@@ -771,4 +788,14 @@ test "#800 review: a JPEG 2000 file's memory is held to what its pixels need, no
 fn contains(list: []const []const u8, item: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, item)) return true;
     return false;
+}
+
+test "#815: a WAV loads as a sound, its samples kept; its size none" {
+    const bytes = "RIFF\x2c\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00\x00\x40\x00\xc0";
+    var m = try load(testing.allocator, bytes, .{});
+    defer m.deinit(testing.allocator);
+    try testing.expectEqual(Kind.wav, m.kind);
+    try testing.expectEqual(@as(u32, 8000), m.value.sound.rate);
+    try testing.expectEqualSlices(f32, &.{ 0.5, -0.5 }, m.value.sound.samples);
+    try testing.expectEqual(Media.Size{ .w = 0, .h = 0 }, m.size());
 }

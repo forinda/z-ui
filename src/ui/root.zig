@@ -267,6 +267,8 @@ pub const media = struct {
     pub const bmp = @import("media/bmp.zig");
     /// #965: QOI images.
     pub const qoi = @import("media/qoi.zig");
+    /// #815: WAV sounds as float samples (`Pcm`), for `zui.Audio`.
+    pub const wav = @import("media/wav.zig");
     /// #972: Radiance HDR images, tone-mapped (or as linear light).
     pub const hdr = @import("media/hdr.zig");
     /// #970: DDS textures, their top mip.
@@ -442,6 +444,10 @@ pub const Session = @import("core/Session.zig");
 /// Media by name, loaded once off the frame thread and shared (#880,
 /// `Ui.assets`, `Frame.asset`).
 pub const Assets = @import("core/Assets.zig");
+/// #815: sound out: `Audio` (a mixer and an audio thread to the desktop's sound server), `Pcm`, `Sound`, `Voice`.
+pub const audio = @import("audio/audio.zig");
+/// #815: an app's sound out: sounds and streams mixed and played through the desktop's sound server.
+pub const Audio = audio.Audio;
 
 /// A window's size and maximized state saved in a `Settings` store and
 /// given back at the next launch (`WindowState.load`, `apply`, `of`,
@@ -531,6 +537,9 @@ test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/x11/wire.zig");
+    _ = @import("platform/pulse/wire.zig");
+    if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
+    _ = @import("audio/audio.zig");
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
     _ = @import("platform/x11/xinput.zig");
@@ -586,6 +595,7 @@ test {
     _ = @import("media/icc.zig");
     _ = @import("media/bmp.zig");
     _ = @import("media/qoi.zig");
+    _ = @import("media/wav.zig");
     _ = @import("media/hdr.zig");
     _ = @import("media/dds.zig");
     _ = @import("media/psd.zig");
