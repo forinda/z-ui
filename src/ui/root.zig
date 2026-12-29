@@ -476,6 +476,7 @@ pub const System = Ui.System;
 /// v1.0.
 pub const Window = switch (@import("builtin").os.tag) {
     .linux => @import("platform/system_window.zig").Window,
+    .windows => @import("platform/win32/Window.zig"),
     else => NoWindow,
 };
 
@@ -662,6 +663,8 @@ test {
     _ = @import("debug/Values.zig");
     _ = @import("debug/Methods.zig");
     _ = @import("platform/recent.zig");
+    _ = @import("platform/win32/input.zig");
+    if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Window.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

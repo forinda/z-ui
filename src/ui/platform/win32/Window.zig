@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: MIT
+
+//! A Win32 window (#70, #71): the platform seam `Ui.run` drives on
+//! Windows, `zui.Window` there. One top-level window of the class
+//! `zui.window`, its pixels zui's software renderer draws into a buffer
+//! of its own put on the window by GDI (`SetDIBitsToDevice`, a top-down
+//! 32-bit DIB: premultiplied ARGB8888 is BGRA in memory, what a DIB
+//! holds; alpha unread). Messages are read in `wait`
+//! (`MsgWaitForMultipleObjectsEx`, woken by the loop's waker's event,
+//! `wake_event`) and turned into zui's events by the window procedure:
+//! sizes, close, focus, the pointer (enter by the first move, leave by
+//! `TrackMouseEvent`, buttons captured while held), the wheel, keys
+//! (`input.zig`) and the text `WM_CHAR` types.
+//!
+//! DPI: the process asks for per-monitor awareness (v2) before the window
+//! is made; its scale is `GetDpiForWindow` over 96, and `WM_DPICHANGED`
+//! takes the size Windows suggests and says the new scale. Sizes the app
+//! gives (`openFromEnv`, `setSize`) are logical; frames are in pixels.
+//!
+//! The window shows (`ShowWindow`) with its first frame, so it never
+//! opens blank. Frames are paced `frame_ms` apart. Windows draws the
+//! window's frame (title bar, borders): server-side decorations.
+//!
+//! Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/windows
+//! https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows
+// ponytail: the whole frame is put on the window each present (damage
+// unread), and pacing is a fixed 16 ms, not the monitor's refresh
+// (DwmFlush or the DXGI swap chain's waitable object later). Cursors,
+// the clipboard and input methods are #72; window controls drawn by the
+// app #228; one window (`openWindow`) later.
+
+const Window = @This();
+const std = @import("std");
+const builtin = @import("builtin");
+const w32 = @import("api.zig");
+const input = @import("input.zig");
+const event = @import("../event.zig");
+const keys = @import("../key.zig");
+const Cursor = @import("../cursor.zig").Cursor;
+
+const Event = event.Event;
+const log = std.log.scoped(.win32);
+
+pub const Error = error{ OutOfMemory, WindowFailed };
+pub const OpenError = Error;
+
+/// A part of a frame, in pixels.
+pub const Area = struct { x: i32, y: i32, width: i32, height: i32 };
+
+/// A frame to draw into: the window's pixels, its size and scale.
+pub const Buffer = struct {
+    pixels: []u32,
+    width: i32,
+    height: i32,
+    scale: f32,
+    stride: usize,
+    /// Always 0: one buffer.
+    buffer: u1 = 0,
+};
+
+/// Logical size a window opens at.
+pub const default_width = 800;
+pub const default_height = 600;
+/// Frames' pace.
+pub const frame_ms = 16;
+
+gpa: std.mem.Allocator,
+hwnd: w32.HWND,
+/// What the window procedure turned messages into, for `nextEvent`.
+events: event.Queue = .{},
+/// The size and scale frames are drawn at, in pixels.
+reported_size: Event.Size = .{ .width = 0, .height = 0, .scale = 1 },
+/// The window is gone (destroyed by the system); nothing more comes.
+gone: bool = false,
+/// It has the keyboard.
+activated: bool = false,
+/// The loop's waker's event (`Ui.run` sets it): set from another
+/// thread, it ends a `wait`.
+wake_event: ?w32.HANDLE = null,
+/// Its pixels, `reported_size`'s.
+pixels: []u32 = &.{},
+pixel_width: i32 = 0,
+pixel_height: i32 = 0,
+/// Shown yet (`ShowWindow` with the first frame).
+shown: bool = false,
+/// Something to put back whole: nothing shown yet, or resized.
+fresh: bool = true,
+/// When the last frame was put on the window (`GetTickCount64`).
+last_present_ms: ?u64 = null,
+frame_wanted: bool = false,
+pointer_in: bool = false,
+/// Buttons held, for capture.
+held: u8 = 0,
+utf16: input.Utf16 = .{},
+cursor: Cursor = .default,
+
+const class_name = std.unicode.utf8ToUtf16LeStringLiteral("zui.window");
+const style = w32.WS_OVERLAPPEDWINDOW;
+
+/// Opens a window `title`d, `default_width` × `default_height` logical
+/// pixels, not shown until its first frame. `env` and `diag` are
+/// Wayland's signature's, unread here.
+pub fn openFromEnv(gpa: std.mem.Allocator, env: anytype, title: []const u8, diag: anytype) OpenError!Window {
+    _ = .{ env, diag };
+    return open(gpa, title, default_width, default_height);
+}
+
+/// Opens a window of `width` × `height` logical pixels.
+pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) OpenError!Window {
+    // Before the first window: every one after it is per-monitor aware.
+    // Refused (an app manifest that says otherwise, or an older Windows):
+    // the scale is what Windows gives.
+    _ = w32.SetProcessDpiAwarenessContext(w32.per_monitor_v2);
+    const instance = w32.GetModuleHandleW(null);
+    const class: w32.WNDCLASSEXW = .{
+        .style = w32.CS_OWNDC,
+        .lpfnWndProc = &windowProc,
+        .hInstance = instance,
+        .hCursor = w32.LoadCursorW(null, w32.IDC_ARROW),
+        .lpszClassName = class_name,
+    };
+    if (w32.RegisterClassExW(&class) == 0 and w32.GetLastError() != w32.ERROR_CLASS_ALREADY_EXISTS) {
+        log.err("RegisterClassExW failed ({d})", .{w32.GetLastError()});
+        return error.WindowFailed;
+    }
+    const wide = try wideTitle(gpa, title);
+    defer gpa.free(wide);
+    const hwnd = w32.CreateWindowExW(0, class_name, wide, style, w32.CW_USEDEFAULT, w32.CW_USEDEFAULT, width, height, null, null, instance, null) orelse {
+        log.err("CreateWindowExW failed ({d})", .{w32.GetLastError()});
+        return error.WindowFailed;
+    };
+    var w: Window = .{ .gpa = gpa, .hwnd = hwnd };
+    w.bind();
+    w.resizeOuter(width, height);
+    w.readSize();
+    return w;
+}
+
+/// Destroys the window and frees its pixels.
+pub fn close(w: *Window) void {
+    w.bind();
+    if (!w.gone) _ = w32.DestroyWindow(w.hwnd);
+    w.gone = true;
+    w.gpa.free(w.pixels);
+    w.pixels = &.{};
+}
+
+/// The window procedure finds this window through its user data: set it
+/// to where the window is now, before any call that may send messages
+/// (the `Window` is a value the app moves).
+fn bind(w: *Window) void {
+    _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWLP_USERDATA, @bitCast(@intFromPtr(w)));
+}
+
+fn wideTitle(gpa: std.mem.Allocator, title: []const u8) error{OutOfMemory}![:0]u16 {
+    return std.unicode.wtf8ToWtf16LeAllocZ(gpa, title) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => gpa.dupeSentinel(u16, std.unicode.utf8ToUtf16LeStringLiteral("\u{fffd}"), 0),
+    };
+}
+
+/// The window's title.
+pub fn setTitle(w: *Window, title: []const u8) Error!void {
+    w.bind();
+    const wide = try wideTitle(w.gpa, title);
+    defer w.gpa.free(wide);
+    _ = w32.SetWindowTextW(w.hwnd, wide);
+}
+
+/// Its client area's logical size.
+pub fn setSize(w: *Window, width: i32, height: i32) Error!void {
+    w.bind();
+    w.resizeOuter(width, height);
+    w.readSize();
+}
+
+fn dpi(w: *const Window) u32 {
+    const d = w32.GetDpiForWindow(w.hwnd);
+    return if (d == 0) 96 else d;
+}
+
+/// The outer size for a logical client size at the window's DPI.
+fn resizeOuter(w: *Window, width: i32, height: i32) void {
+    const d = w.dpi();
+    var r: w32.RECT = .{ .right = scaled(width, d), .bottom = scaled(height, d) };
+    _ = w32.AdjustWindowRectExForDpi(&r, style, 0, 0, d);
+    _ = w32.SetWindowPos(w.hwnd, null, 0, 0, r.right - r.left, r.bottom - r.top, w32.SWP_NOMOVE | w32.SWP_NOZORDER | w32.SWP_NOACTIVATE);
+}
+
+fn scaled(logical: i32, d: u32) i32 {
+    return @intCast(@divTrunc(@as(i64, @max(logical, 1)) * d + 48, 96));
+}
+
+/// Reads the client area's size and DPI; a change queues a `resize`.
+fn readSize(w: *Window) void {
+    var r: w32.RECT = .{};
+    if (w32.GetClientRect(w.hwnd, &r) == 0) return;
+    const size: Event.Size = .{ .width = @max(r.right - r.left, 1), .height = @max(r.bottom - r.top, 1), .scale = @as(f32, @floatFromInt(w.dpi())) / 96 };
+    if (std.meta.eql(size, w.reported_size)) return;
+    w.reported_size = size;
+    w.fresh = true;
+    w.events.push(.{ .resize = size });
+}
+
+pub fn nextEvent(w: *Window) ?Event {
+    return w.events.pop();
+}
+
+/// Puts an event in the queue as if the window had heard it.
+pub fn inject(w: *Window, e: Event) void {
+    w.events.push(e);
+}
+
+/// Whether a frame may be drawn now: `frame_ms` after the last one.
+pub fn canDraw(w: *const Window) bool {
+    if (w.gone) return false;
+    const last = w.last_present_ms orelse return true;
+    return w32.GetTickCount64() >= last + frame_ms;
+}
+
+/// A frame is wanted once the window can draw: `wait` returns then.
+pub fn requestFrame(w: *Window) Error!void {
+    w.frame_wanted = true;
+}
+
+/// The whole frame must be drawn: nothing shown yet, or resized.
+pub fn needsCommit(w: *const Window) bool {
+    return w.fresh;
+}
+
+/// The frame to draw into, at `reported_size`.
+pub fn frame(w: *Window) Error!Buffer {
+    const pw = w.reported_size.width;
+    const ph = w.reported_size.height;
+    if (pw != w.pixel_width or ph != w.pixel_height) {
+        const n = @as(usize, @intCast(pw)) * @as(usize, @intCast(ph));
+        const fresh = try w.gpa.alloc(u32, n);
+        @memset(fresh, 0);
+        w.gpa.free(w.pixels);
+        w.pixels = fresh;
+        w.pixel_width = pw;
+        w.pixel_height = ph;
+        w.fresh = true;
+    }
+    return .{ .pixels = w.pixels, .width = pw, .height = ph, .scale = w.reported_size.scale, .stride = @intCast(pw) };
+}
+
+/// Puts the frame on the window (all of it: `damage` unread) and shows
+/// the window the first time.
+pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
+    _ = damage;
+    w.bind();
+    if (!w.shown) {
+        w.shown = true;
+        _ = w32.ShowWindow(w.hwnd, w32.SW_SHOW);
+    }
+    if (w32.GetDC(w.hwnd)) |dc| {
+        w.blit(dc, f);
+        _ = w32.ReleaseDC(w.hwnd, dc);
+    }
+    w.fresh = false;
+    w.frame_wanted = false;
+    w.last_present_ms = w32.GetTickCount64();
+}
+
+fn blit(w: *const Window, dc: w32.HDC, f: Buffer) void {
+    _ = w;
+    if (f.pixels.len == 0) return;
+    const info: w32.BITMAPINFO = .{ .bmiHeader = .{ .biWidth = f.width, .biHeight = -f.height } }; // top-down
+    _ = w32.SetDIBitsToDevice(dc, 0, 0, @intCast(f.width), @intCast(f.height), 0, 0, 0, @intCast(f.height), f.pixels.ptr, &info, w32.DIB_RGB_COLORS);
+}
+
+/// The pointer's shape over the window.
+// ponytail: kept, not shown: cursors come with #72; the class's arrow
+// stays meanwhile.
+pub fn setCursor(w: *Window, c: Cursor) Error!void {
+    w.cursor = c;
+}
+
+/// Waits for messages, the waker, or `timeout_ms` (null: as long as
+/// it takes; cut to the next frame's time when one is wanted), then
+/// handles the messages waiting. True when something came.
+pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
+    w.bind();
+    if (w.events.len > 0) return true;
+    var ms: u32 = if (timeout_ms) |t| @intCast(@max(t, 0)) else w32.INFINITE;
+    if (w.frame_wanted) if (w.last_present_ms) |last| {
+        const now = w32.GetTickCount64();
+        const left: u32 = if (now >= last + frame_ms) 0 else @intCast(last + frame_ms - now);
+        ms = @min(ms, left);
+    };
+    const handles = [1]w32.HANDLE{w.wake_event orelse undefined};
+    const n: u32 = if (w.wake_event != null) 1 else 0;
+    const r = w32.MsgWaitForMultipleObjectsEx(n, if (n == 1) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
+    w.pump();
+    return w.events.len > 0 or (n == 1 and r == w32.WAIT_OBJECT_0) or (w.frame_wanted and w.canDraw());
+}
+
+/// Handles every message waiting, without blocking.
+fn pump(_: *Window) void {
+    var msg: w32.MSG = .{};
+    while (w32.PeekMessageW(&msg, null, 0, 0, w32.PM_REMOVE) != 0) {
+        _ = w32.TranslateMessage(&msg);
+        _ = w32.DispatchMessageW(&msg);
+    }
+}
+
+fn windowProc(hwnd: w32.HWND, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) callconv(.winapi) w32.LRESULT {
+    const at: usize = @bitCast(w32.GetWindowLongPtrW(hwnd, w32.GWLP_USERDATA));
+    if (at == 0) return w32.DefWindowProcW(hwnd, msg, wparam, lparam);
+    const w: *Window = @ptrFromInt(at);
+    return w.handle(msg, wparam, lparam) orelse w32.DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+/// What a message does; null: Windows' default.
+fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRESULT {
+    switch (msg) {
+        w32.WM_CLOSE => {
+            w.events.push(.close); // the app decides (`Ui.confirm_close`)
+            return 0;
+        },
+        w32.WM_DESTROY => {
+            w.gone = true;
+            return 0;
+        },
+        w32.WM_SIZE => {
+            w.readSize();
+            return 0;
+        },
+        w32.WM_DPICHANGED => {
+            // The size Windows suggests at the new DPI, then the scale.
+            const r: *const w32.RECT = @ptrFromInt(@as(usize, @bitCast(lparam)));
+            _ = w32.SetWindowPos(w.hwnd, null, r.left, r.top, r.right - r.left, r.bottom - r.top, w32.SWP_NOZORDER | w32.SWP_NOACTIVATE);
+            w.readSize();
+            return 0;
+        },
+        w32.WM_ERASEBKGND => return 1, // the frame covers it
+        w32.WM_PAINT => {
+            var ps: w32.PAINTSTRUCT = .{};
+            if (w32.BeginPaint(w.hwnd, &ps)) |dc| {
+                if (w.pixels.len > 0 and !w.fresh) w.blit(dc, .{ .pixels = w.pixels, .width = w.pixel_width, .height = w.pixel_height, .scale = w.reported_size.scale, .stride = @intCast(w.pixel_width) });
+                _ = w32.EndPaint(w.hwnd, &ps);
+            }
+            if (w.fresh) w.frame_wanted = true;
+            return 0;
+        },
+        w32.WM_SETFOCUS => {
+            w.activated = true;
+            w.events.push(.keyboard_enter);
+            return 0;
+        },
+        w32.WM_KILLFOCUS => {
+            w.activated = false;
+            w.events.push(.keyboard_leave);
+            return 0;
+        },
+        w32.WM_MOUSEMOVE => {
+            const p = input.pointOf(lparam);
+            if (!w.pointer_in) {
+                w.pointer_in = true;
+                var t: w32.TRACKMOUSEEVENT = .{ .dwFlags = w32.TME_LEAVE, .hwndTrack = w.hwnd };
+                _ = w32.TrackMouseEvent(&t);
+                w.events.push(.{ .pointer_enter = .{ .x = p.x, .y = p.y } });
+            } else w.events.push(.{ .pointer_motion = .{ .x = p.x, .y = p.y } });
+            return 0;
+        },
+        w32.WM_MOUSELEAVE => {
+            w.pointer_in = false;
+            w.events.push(.pointer_leave);
+            return 0;
+        },
+        w32.WM_LBUTTONDOWN, w32.WM_LBUTTONUP => return w.button(.left, msg == w32.WM_LBUTTONDOWN, lparam),
+        w32.WM_RBUTTONDOWN, w32.WM_RBUTTONUP => return w.button(.right, msg == w32.WM_RBUTTONDOWN, lparam),
+        w32.WM_MBUTTONDOWN, w32.WM_MBUTTONUP => return w.button(.middle, msg == w32.WM_MBUTTONDOWN, lparam),
+        w32.WM_XBUTTONDOWN, w32.WM_XBUTTONUP => {
+            _ = w.button(if (w32.hi(wparam) == 1) .back else .forward, msg == w32.WM_XBUTTONDOWN, lparam);
+            return 1; // XBUTTON messages answer TRUE
+        },
+        w32.WM_MOUSEWHEEL, w32.WM_MOUSEHWHEEL => {
+            const horizontal = msg == w32.WM_MOUSEHWHEEL;
+            const s = input.scrollOf(@bitCast(w32.hi(wparam)), horizontal, w.reported_size.scale);
+            w.events.push(.{ .scroll = .{
+                .x = if (horizontal) s.px else 0,
+                .y = if (horizontal) 0 else s.px,
+                .steps_x = if (horizontal) s.steps else 0,
+                .steps_y = if (horizontal) 0 else s.steps,
+                .source = if (horizontal) .wheel_tilt else .wheel,
+                .mods = mods(),
+            } });
+            return 0;
+        },
+        w32.WM_KEYDOWN, w32.WM_KEYUP, w32.WM_SYSKEYDOWN, w32.WM_SYSKEYUP => {
+            const down = msg == w32.WM_KEYDOWN or msg == w32.WM_SYSKEYDOWN;
+            const s = input.strokeOf(lparam);
+            if (wparam == w32.VK_PACKET) return null; // a character sent as a key: its WM_CHAR follows
+            // Alt+F4 stays Windows': it closes the window (WM_CLOSE).
+            if (msg == w32.WM_SYSKEYDOWN and wparam == w32.VK_F4) return null;
+            w.events.push(.{ .key = .{ .sym = input.keyOf(@intCast(wparam), s), .code = s.code, .mods = mods(), .pressed = down, .repeat = down and s.repeat } });
+            // Not Windows' default for Alt keys: F10 or Alt alone would
+            // put the window's menu in keyboard mode, Alt+letter beep.
+            return 0;
+        },
+        w32.WM_CHAR => {
+            var out: [2]u21 = undefined;
+            for (w.utf16.feed(@truncate(wparam), &out)) |cp| {
+                if (!input.isText(cp)) continue;
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(cp, &buf) catch continue;
+                w.events.pushText(buf[0..n]);
+            }
+            return 0;
+        },
+        w32.WM_SYSCHAR => return 0, // Alt+letter: a shortcut, its key came already
+        else => return null,
+    }
+}
+
+fn button(w: *Window, b: Event.MouseButton, down: bool, lparam: w32.LPARAM) w32.LRESULT {
+    const p = input.pointOf(lparam);
+    const bit: u8 = @as(u8, 1) << @backingInt(b);
+    if (down) {
+        if (w.held == 0) _ = w32.SetCapture(w.hwnd); // a drag past the window's edge stays ours
+        w.held |= bit;
+    } else {
+        w.held &= ~bit;
+        if (w.held == 0) _ = w32.ReleaseCapture();
+    }
+    w.events.push(.{ .pointer_button = .{ .button = b, .pressed = down, .x = p.x, .y = p.y, .mods = mods() } });
+    return 0;
+}
+
+fn downNow(vk: i32) bool {
+    return w32.GetKeyState(vk) < 0; // the high bit: down
+}
+
+fn lockedNow(vk: i32) bool {
+    return w32.GetKeyState(vk) & 1 != 0;
+}
+
+/// The modifiers held now, as the message being handled saw them.
+fn mods() keys.Mods {
+    return input.modsOf(.{
+        .shift = downNow(w32.VK_SHIFT),
+        .ctrl = downNow(w32.VK_CONTROL),
+        .alt = downNow(w32.VK_MENU),
+        .super = downNow(w32.VK_LWIN) or downNow(w32.VK_RWIN),
+        .caps_lock = lockedNow(w32.VK_CAPITAL),
+        .num_lock = lockedNow(w32.VK_NUMLOCK),
+        .alt_gr = downNow(w32.VK_RMENU) and downNow(w32.VK_LCONTROL),
+    });
+}
+
+const testing = std.testing;
+
+fn skipOffWindows() !void {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+}
+
+// Messages sent to the window are handled at once (`SendMessageW`), as
+// Windows delivers input: what they become, in order.
+test "#70: a window opens at its logical size, unshown; messages become events" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 320, 200);
+    defer w.close();
+    const first = w.nextEvent().?;
+    try testing.expect(first.resize.width >= 320 and first.resize.height >= 200);
+    try testing.expect(!w.shown);
+    w.bind();
+    _ = w32.SendMessageW(w.hwnd, w32.WM_MOUSEMOVE, 0, (20 << 16) | 10);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_MOUSEMOVE, 0, (21 << 16) | 11);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_LBUTTONDOWN, 1, (21 << 16) | 11);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_LBUTTONUP, 0, (21 << 16) | 11);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_KEYDOWN, 0x41, 0x001e0001);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_CHAR, 'a', 0x001e0001);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_CHAR, 0xd83d, 0);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_CHAR, 0xde00, 0);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_CHAR, 0x08, 0); // Backspace: a key, not text
+    _ = w32.SendMessageW(w.hwnd, w32.WM_MOUSEWHEEL, @as(usize, 120) << 16, 0);
+    _ = w32.SendMessageW(w.hwnd, w32.WM_CLOSE, 0, 0);
+    try testing.expectEqual(Event.Point{ .x = 10, .y = 20 }, w.nextEvent().?.pointer_enter);
+    try testing.expectEqual(Event.Point{ .x = 11, .y = 21 }, w.nextEvent().?.pointer_motion);
+    const down = w.nextEvent().?.pointer_button;
+    try testing.expect(down.button == .left and down.pressed and down.x == 11);
+    try testing.expect(!w.nextEvent().?.pointer_button.pressed);
+    const key = w.nextEvent().?.key;
+    try testing.expect(key.sym == .a and key.pressed and key.code == 0x1e);
+    try testing.expectEqualStrings("a", w.nextEvent().?.text.slice());
+    try testing.expectEqualStrings("😀", w.nextEvent().?.text.slice());
+    const s = w.nextEvent().?.scroll;
+    try testing.expect(s.y < 0 and s.steps_y == -1 and s.source == .wheel);
+    try testing.expect(w.nextEvent().? == .close);
+    try testing.expect(w.nextEvent() == null);
+    try testing.expect(!w.gone); // a close asks; the app decides
+}
+
+test "#70: a frame is drawn into the window's pixels and shows it; frames are paced" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const f = try w.frame();
+    try testing.expectEqual(@as(usize, @intCast(f.width * f.height)), f.pixels.len);
+    try testing.expect(w.needsCommit());
+    @memset(f.pixels, 0xff336699);
+    try w.present(f, null);
+    try testing.expect(w.shown and !w.needsCommit());
+    try testing.expect(!w.canDraw()); // within frame_ms of the last
+    try w.requestFrame();
+    try testing.expect(try w.wait(1000)); // ends once the next frame may be drawn
+    try testing.expect(w.canDraw());
+}
+
+test "#70: the waker's event ends a wait from another thread" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    while (w.nextEvent()) |_| {}
+    const ev = w32.CreateEventW(null, 1, 0, null).?;
+    defer _ = w32.CloseHandle(ev);
+    w.wake_event = ev;
+    const t = try std.Thread.spawn(.{}, struct {
+        fn set(e: w32.HANDLE) void {
+            _ = w32.SetEvent(e);
+        }
+    }.set, .{ev});
+    defer t.join();
+    try testing.expect(try w.wait(10_000));
+}
+
+test "#70: setSize resizes by logical pixels at the window's scale" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    while (w.nextEvent()) |_| {}
+    try w.setSize(300, 150);
+    const r = w.nextEvent().?.resize;
+    try testing.expectEqual(scaled(300, w.dpi()), r.width);
+    try testing.expectEqual(scaled(150, w.dpi()), r.height);
+    try w.setTitle("Renamed ✓");
+}
+
+test "#70: Ui.run draws frames on the window and ends at its close" {
+    try skipOffWindows();
+    const Ui = @import("../../core/Ui.zig");
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w = try open(testing.allocator, "zui run", 200, 120);
+    defer w.close();
+    const App = struct {
+        frames: u32 = 0,
+        hwnd: w32.HWND,
+        fn build(app: *@This(), f: *Ui.Frame) !void {
+            app.frames += 1;
+            try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x204060) } });
+            // Asked to close after the first frame, as a user would.
+            if (app.frames == 1) _ = w32.PostMessageW(app.hwnd, w32.WM_CLOSE, 0, 0);
+        }
+    };
+    var app: App = .{ .hwnd = w.hwnd };
+    try ui.run(testing.io, &w, &app, App.build);
+    try testing.expect(app.frames >= 1);
+    try testing.expect(w.shown);
+    try testing.expect(w.pixels.len > 0 and w.pixels[0] != 0); // drawn
+}
