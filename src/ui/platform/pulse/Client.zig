@@ -668,6 +668,7 @@ test "#1073: where the server and the cookie are" {
 }
 
 test "live: the desktop's sound server takes a stream, silent (ZUI_AUDIO_LIVE=1)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (testing.environ.getPosix("ZUI_AUDIO_LIVE") == null) return error.SkipZigTest;
     const env: Env = .{
         .pulse_server = testing.environ.getPosix("PULSE_SERVER"),

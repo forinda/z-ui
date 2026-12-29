@@ -536,7 +536,7 @@ test {
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/x11/wire.zig");
     _ = @import("platform/pulse/wire.zig");
-    _ = @import("platform/pulse/Client.zig");
+    if (@import("builtin").os.tag == .linux) _ = @import("platform/pulse/Client.zig");
     _ = @import("audio/audio.zig");
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
