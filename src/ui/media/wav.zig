@@ -18,6 +18,7 @@
 
 const std = @import("std");
 
+/// Why a WAV didn't decode.
 pub const Error = error{
     /// Not a WAV, or its `fmt ` chunk doesn't add up.
     Malformed,
@@ -25,6 +26,7 @@ pub const Error = error{
     Unsupported,
     /// More samples than `Options.max_samples`.
     TooLarge,
+    /// No memory for the samples.
     OutOfMemory,
 };
 
@@ -33,6 +35,7 @@ pub const max_channels = 8;
 /// At most this rate (Hz).
 pub const max_rate = 384_000;
 
+/// What `decode` takes.
 pub const Options = struct {
     /// The most samples (frames times channels) decoded: 2^25 by default, 128 MiB of floats (about 6 minutes of
     /// 48 kHz stereo).
@@ -55,6 +58,7 @@ pub const Pcm = struct {
         return @as(u64, p.frames()) * 1000 / p.rate;
     }
 
+    /// Frees the samples; `gpa` is the allocator `decode` was given.
     pub fn deinit(p: *Pcm, gpa: std.mem.Allocator) void {
         gpa.free(p.samples);
         p.* = undefined;
@@ -67,6 +71,9 @@ pub fn isWav(bytes: []const u8) bool {
 }
 
 const Encoding = enum { pcm, float };
+
+/// KSDATAFORMAT_SUBTYPE_PCM's and _IEEE_FLOAT's GUID past its first two bytes (the format tag).
+const subtype_base = "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71";
 
 const Format = struct {
     encoding: Encoding,
@@ -84,9 +91,10 @@ fn readFormat(b: []const u8) Error!Format {
     const block = std.mem.readInt(u16, b[12..14], .little);
     const bits = std.mem.readInt(u16, b[14..16], .little);
     if (tag_ == 0xfffe) {
-        // WAVEFORMATEXTENSIBLE: cbSize, valid bits, channel mask, then the subformat GUID (its first two bytes the
-        // format tag).
+        // WAVEFORMATEXTENSIBLE: cbSize, valid bits, channel mask, then the subformat GUID: its first two bytes the
+        // format tag, the rest KSDATAFORMAT_SUBTYPE's base, else another format.
         if (b.len < 40) return error.Malformed;
+        if (!std.mem.eql(u8, b[26..40], subtype_base)) return error.Unsupported;
         tag_ = std.mem.readInt(u16, b[24..26], .little);
     }
     const encoding: Encoding = switch (tag_) {
@@ -123,7 +131,8 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Pc
             return samplesOf(gpa, f, body, opts);
         }
         // The next chunk: past this one and its pad byte, no further than the end.
-        pos += @min(@as(usize, size) + (size & 1), bytes.len - pos);
+        // In u64: a size of 0xFFFFFFFF and its pad byte don't fit a 32-bit usize.
+        pos += @intCast(@min(@as(u64, size) + (size & 1), bytes.len - pos));
     }
     return error.Malformed; // no `data`
 }
@@ -257,4 +266,16 @@ test "#815: every prefix and byte flip of a WAV: an error or samples, never a re
             p.deinit(gpa);
         }
     }.run, .{bytes});
+}
+
+test "#1074 review: an extensible header's whole subformat GUID is checked; another GUID is Unsupported" {
+    var buf: [256]u8 = undefined;
+    const bytes = testWav(&buf, 0xfffe, 1, 1, 8000, 16, "\x00\x40");
+    const end = std.mem.indexOf(u8, bytes, "\x38\x9b\x71").? + 2;
+    bytes[end] = 0x70; // KSDATAFORMAT_SUBTYPE_PCM but its last byte
+    try testing.expectError(error.Unsupported, decode(testing.allocator, bytes, .{}));
+}
+
+test "#1074 review: a chunk of size 0xFFFFFFFF: its pad byte reckoned without overflowing, Malformed" {
+    try testing.expectError(error.Malformed, decode(testing.allocator, "RIFF\x0c\x00\x00\x00WAVELIST\xff\xff\xff\xff", .{}));
 }

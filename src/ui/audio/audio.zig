@@ -67,7 +67,9 @@ pub const Sound = enum(u32) {
 };
 
 /// A stream the app fills itself, called on the audio thread with `out` (stereo frames at `rate`, interleaved, zeroed)
-/// to fill; returns how many frames it filled, fewer than asked when it has ended.
+/// to fill; returns how many frames it filled, fewer than asked when it has ended. It runs with the `Audio`'s lock
+/// held: it must not call that `Audio`'s methods (`play`, `stop`, `playing`...), or it and every caller wait for
+/// ever. What it shares with the app's frames it guards itself.
 pub const Callback = struct {
     ctx: *anyopaque,
     fill: *const fn (ctx: *anyopaque, out: []f32) usize,
@@ -118,6 +120,8 @@ pub const Mixer = struct {
     sounds: [max_sounds]?Pcm = @splat(null),
     sound_generations: [max_sounds]u24 = @splat(0),
     master: f32 = 1,
+    /// A voice was paused or stopped since `takeCut`: an end the app asked for, played out no further.
+    cut: bool = false,
     /// A stream's frames before they're added in.
     scratch: [1024 * channels]f32 = undefined,
 
@@ -172,7 +176,10 @@ pub const Mixer = struct {
     }
 
     pub fn pause(m: *Mixer, v: Voice, paused: bool) void {
-        if (m.get(v)) |s| s.paused = paused;
+        if (m.get(v)) |s| {
+            if (paused and !s.paused) m.cut = true;
+            s.paused = paused;
+        }
     }
 
     pub fn setVolume(m: *Mixer, v: Voice, volume: f32) void {
@@ -180,7 +187,16 @@ pub const Mixer = struct {
     }
 
     pub fn stop(m: *Mixer, v: Voice) void {
-        if (m.get(v) != null) m.slots[v.slot()] = null;
+        if (m.get(v)) |s| {
+            if (!s.paused) m.cut = true;
+            m.slots[v.slot()] = null;
+        }
+    }
+
+    /// Whether a voice was paused or stopped since the last call.
+    pub fn takeCut(m: *Mixer) bool {
+        defer m.cut = false;
+        return m.cut;
     }
 
     /// Whether it still plays (or is paused): false once ended or stopped.
@@ -273,6 +289,18 @@ pub const Audio = struct {
     quit: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
 
+    /// A function and its context, called from the audio thread.
+    pub const Notify = struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// `status` set; `on_status` told when it changed.
+    fn setStatus(a: *Audio, s: Status) void {
+        if (a.state.swap(s, .acq_rel) == s) return;
+        if (a.opts.on_status) |n| n.call(n.ctx);
+    }
+
     pub const Status = enum(u8) {
         /// Connecting to the sound server (at `start`, again after it went away).
         starting,
@@ -300,6 +328,9 @@ pub const Audio = struct {
         latency_ms: u32 = 100,
         /// How long to wait before connecting again once the server went away.
         retry_ms: u32 = 5000,
+        /// Told on the audio thread each time `status` changes: an app's `Ui.wake`, so its frames show it (the
+        /// sound controls off while it's `unavailable`). Must return quickly and not call the `Audio`.
+        on_status: ?Notify = null,
         /// Test only: a connected socket to use instead of the server's (`Client.handshake` on it).
         test_fd: ?std.os.linux.fd_t = null,
     };
@@ -310,11 +341,11 @@ pub const Audio = struct {
 
     /// Starts the audio thread (it connects to the server); `a` must not move after. Manual: ready at once.
     pub fn start(a: *Audio) void {
-        if (a.opts.backend == .manual) return a.state.store(.ready, .release);
-        if (builtin.os.tag != .linux or builtin.single_threaded) return a.state.store(.unavailable, .release);
+        if (a.opts.backend == .manual) return a.setStatus(.ready);
+        if (builtin.os.tag != .linux or builtin.single_threaded) return a.setStatus(.unavailable);
         a.thread = std.Thread.spawn(.{}, run, .{a}) catch |err| {
             log.info("no audio thread: {t}", .{err});
-            a.state.store(.unavailable, .release);
+            a.setStatus(.unavailable);
             return;
         };
     }
@@ -418,10 +449,11 @@ pub const Audio = struct {
         a.mixer.mix(out);
     }
 
-    fn busy(a: *Audio) bool {
+    /// Whether anything plays, and whether a voice was paused or stopped since the last look.
+    fn look(a: *Audio) struct { busy: bool, cut: bool } {
         a.hold();
         defer a.release();
-        return a.mixer.busy();
+        return .{ .busy = a.mixer.busy(), .cut = a.mixer.takeCut() };
     }
 
     fn run(a: *Audio) void {
@@ -429,11 +461,11 @@ pub const Audio = struct {
             a.session() catch |err| switch (err) {
                 error.NoServer, error.AccessDenied => {
                     log.info("no sound server ({t}): audio is off", .{err});
-                    a.state.store(.unavailable, .release);
+                    a.setStatus(.unavailable);
                 },
                 else => {
                     log.info("the sound server went away ({t}): connecting again in {d} ms", .{ err, a.opts.retry_ms });
-                    a.state.store(.starting, .release);
+                    a.setStatus(.starting);
                 },
             };
             if (a.opts.test_fd != null) return; // a test's socket: one session
@@ -461,21 +493,47 @@ pub const Audio = struct {
         const spec: wire.Spec = .{ .format = .f32le, .rate = rate, .channels = channels };
         const target: u32 = @intCast(@min(@as(u64, a.opts.latency_ms) * rate / 1000, rate) * spec.frameSize());
         const s = try c.create(.{ .spec = spec, .name = a.opts.name, .target = target, .corked = true }, Client.now() + Client.open_ms);
-        a.state.store(.ready, .release);
+        a.setStatus(.ready);
         var corked = true;
+        // Nothing left to mix, the server still playing what it holds: corked once it says it played out.
+        var draining = false;
         var block: [960 * channels]f32 = undefined; // 20 ms
         while (!a.quit.load(.acquire)) {
-            // Corked while nothing plays: the server asks for nothing, the thread sleeps.
-            const want_corked = !a.busy();
-            if (want_corked != corked) {
-                try c.cork(s, want_corked, Client.now() + 1000);
-                corked = want_corked;
+            // Corked while nothing plays: the server asks for nothing, the thread sleeps. A sound that ended by
+            // itself plays out first (review of #1074: corked at once, its last samples waited in the server for
+            // the next sound); one the app paused or stopped is dropped there.
+            const now = a.look();
+            if (now.busy) {
+                draining = false;
+                if (corked) {
+                    try c.cork(s, false, Client.now() + 1000);
+                    corked = false;
+                }
+            } else if (!corked) {
+                if (now.cut) {
+                    try c.flush(s, Client.now() + 1000);
+                    try c.cork(s, true, Client.now() + 1000);
+                    corked = true;
+                    draining = false;
+                } else if (!draining) {
+                    try c.drain(s, Client.now() + 1000);
+                    draining = true;
+                } else if (c.state(s).drained) {
+                    try c.cork(s, true, Client.now() + 1000);
+                    corked = true;
+                    draining = false;
+                }
             }
-            try c.poll(if (corked) 50 else 10);
+            try c.poll(if (corked or draining) 50 else 10);
             if (c.state(s).killed) return error.Disconnected;
-            while (!corked and c.state(s).wanted >= block.len * @sizeOf(f32)) {
-                a.render(&block);
-                _ = try c.write(s, std.mem.sliceAsBytes(&block), Client.now() + 1000);
+            // Whole frames of what the server asked, a block at a most (review of #1074: credit under a block's
+            // waited for more that never came).
+            while (!corked and !draining) {
+                const frames: usize = @intCast(@min(c.state(s).wanted / (channels * @sizeOf(f32)), block.len / channels));
+                if (frames == 0) break;
+                const piece = block[0 .. frames * channels];
+                a.render(piece);
+                _ = try c.write(s, std.mem.sliceAsBytes(piece), Client.now() + 1000);
             }
         }
         c.delete(s, Client.now() + 200) catch {};
@@ -746,4 +804,204 @@ test "#815 review: a loaded sound is the Audio's own: the caller's samples freed
     // A sound left loaded is freed by deinit (testing.allocator checks).
     var left = [_]f32{0.25};
     _ = try a.load(.{ .rate = rate, .channels = 1, .samples = &left });
+}
+
+/// Test-only: the sound server's side of a socket pair the audio thread connects over.
+const FakeServer = struct {
+    const linux = std.os.linux;
+    fd: linux.fd_t,
+    client: linux.fd_t,
+    got: [64 * 1024]u8 = undefined,
+    len: usize = 0,
+    /// What the client sent, in order: 'u' uncork, 'c' cork, 'd' drain, 'f' flush, 'a' audio (`audio` bytes in all).
+    seen: [256]u8 = undefined,
+    seen_len: usize = 0,
+    audio: usize = 0,
+    drain_tag: ?u32 = null,
+
+    fn start(f: *FakeServer) !void {
+        var sp: [2]linux.fd_t = undefined;
+        try testing.expectEqual(0, linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sp));
+        _ = linux.fcntl(sp[0], linux.F.SETFL, linux.fcntl(sp[0], linux.F.GETFL, 0) | 0o4000);
+        f.* = .{ .fd = sp[1], .client = sp[0] };
+        // auth, name, the stream (channel 4, f32 stereo).
+        inline for (.{ .{ 0, 35 }, .{ 1, 7 } }) |r| {
+            var w = f.packet(.reply, r[0]);
+            try w.putU32(r[1]);
+            f.send(&w);
+        }
+        var w = f.packet(.reply, 2);
+        for ([_]u32{ 4, 9, 0, 1 << 20, 38400, 38400, 3840 }) |x| try w.putU32(x);
+        try w.putSpec(.{ .format = .f32le, .rate = rate, .channels = channels });
+        try w.putMap(2);
+        try w.putU32(1);
+        try w.putString("sink");
+        try w.putBool(false);
+        try w.putRaw("U\x00\x00\x00\x00\x00\x00\x00\x00" ++ "fB\x01PN");
+        f.send(&w);
+    }
+
+    var out: [512]u8 = undefined;
+    fn packet(_: *FakeServer, command: wire.Command, t: u32) wire.Writer {
+        var w: wire.Writer = .{ .buf = &out };
+        wire.begin(&w, command, t) catch unreachable;
+        return w;
+    }
+    fn send(f: *FakeServer, w: *wire.Writer) void {
+        const h: wire.Header = .{ .length = @intCast(w.len), .channel = wire.packet_channel };
+        _ = linux.sendto(f.fd, &h.encode(), wire.header_len, 0, null, 0);
+        _ = linux.sendto(f.fd, w.slice().ptr, w.len, 0, null, 0);
+    }
+    /// Room for `bytes` more of the stream.
+    fn request(f: *FakeServer, bytes: u32) !void {
+        var w = f.packet(.request, wire.no_tag);
+        try w.putU32(4);
+        try w.putU32(bytes);
+        f.send(&w);
+    }
+    /// The drain asked answered.
+    fn drained(f: *FakeServer) void {
+        var w = f.packet(.reply, f.drain_tag.?);
+        f.send(&w);
+    }
+    /// Reads what the client sends until `done` holds or `ms` pass.
+    fn hear(f: *FakeServer, ms: i64, done: *const fn (*FakeServer) bool) void {
+        const end = Client.now() + ms;
+        while (!done(f) and Client.now() < end) {
+            var pf = [_]linux.pollfd{.{ .fd = f.fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&pf, 1, 20) == 0) continue;
+            const n = linux.read(f.fd, f.got[f.len..].ptr, f.got.len - f.len);
+            if (n == 0 or linux.errno(n) != .SUCCESS) return;
+            f.len += n;
+            var off: usize = 0;
+            while (f.len - off >= wire.header_len) {
+                const fl = std.mem.readInt(u32, f.got[off..][0..4], .big);
+                const ch = std.mem.readInt(u32, f.got[off + 4 ..][0..4], .big);
+                if (f.len - off < wire.header_len + fl) break;
+                const body = f.got[off + wire.header_len ..][0..fl];
+                if (ch != wire.packet_channel) {
+                    f.audio += fl;
+                    f.note('a');
+                } else if (body.len >= 10) {
+                    const cmd = std.mem.readInt(u32, body[1..5], .big);
+                    const t = std.mem.readInt(u32, body[6..10], .big);
+                    switch (cmd) {
+                        @backingInt(wire.Command.cork_playback_stream) => f.note(if (body[body.len - 1] == '1') 'c' else 'u'),
+                        @backingInt(wire.Command.drain_playback_stream) => {
+                            f.drain_tag = t;
+                            f.note('d');
+                        },
+                        @backingInt(wire.Command.flush_playback_stream) => f.note('f'),
+                        else => {},
+                    }
+                }
+                off += wire.header_len + fl;
+            }
+            std.mem.copyForwards(u8, f.got[0 .. f.len - off], f.got[off..f.len]);
+            f.len -= off;
+        }
+    }
+    fn note(f: *FakeServer, c: u8) void {
+        // Audio packets one after another noted once.
+        if (c == 'a' and f.seen_len > 0 and f.seen[f.seen_len - 1] == 'a') return;
+        if (f.seen_len < f.seen.len) {
+            f.seen[f.seen_len] = c;
+            f.seen_len += 1;
+        }
+    }
+    fn saw(f: *const FakeServer) []const u8 {
+        return f.seen[0..f.seen_len];
+    }
+};
+
+test "#1074 review: credit below a 20 ms block still gets whole frames, so a short latency doesn't stall" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    var srv: FakeServer = undefined;
+    try srv.start();
+    defer _ = std.os.linux.close(srv.fd);
+    try srv.request(3840); // 10 ms
+    var a: Audio = .init(testing.allocator, .{ .test_fd = srv.client, .latency_ms = 10 });
+    a.start();
+    defer a.deinit();
+    var s: [960]f32 = @splat(0.25);
+    _ = try a.play(try a.load(testPcm(rate, 1, &s)), .{ .loop = true });
+    srv.hear(2000, struct {
+        fn done(f: *FakeServer) bool {
+            return f.audio >= 3840;
+        }
+    }.done);
+    try testing.expectEqual(@as(usize, 3840), srv.audio);
+}
+
+test "#1074 review: a sound ending by itself is drained before the stream corks; a stop flushes, then corks" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    var srv: FakeServer = undefined;
+    try srv.start();
+    defer _ = std.os.linux.close(srv.fd);
+    try srv.request(rate * 8); // a second
+    var a: Audio = .init(testing.allocator, .{ .test_fd = srv.client });
+    a.start();
+    defer a.deinit();
+    var s: [480]f32 = @splat(0.25); // 10 ms
+    const short = try a.load(testPcm(rate, 1, &s));
+    _ = try a.play(short, .{});
+    srv.hear(2000, struct {
+        fn done(f: *FakeServer) bool {
+            return f.drain_tag != null;
+        }
+    }.done);
+    try testing.expectEqualStrings("uad", srv.saw());
+    // Not corked before the server says it played out.
+    srv.hear(150, struct {
+        fn done(_: *FakeServer) bool {
+            return false;
+        }
+    }.done);
+    try testing.expectEqualStrings("uad", srv.saw());
+    srv.drained();
+    srv.hear(2000, struct {
+        fn done(f: *FakeServer) bool {
+            return std.mem.endsWith(u8, f.saw(), "c");
+        }
+    }.done);
+    try testing.expectEqualStrings("uadc", srv.saw());
+    // A loop stopped: what the server holds dropped, then corked; no drain.
+    try srv.request(rate * 8);
+    const v = try a.play(short, .{ .loop = true });
+    srv.hear(2000, struct {
+        fn done(f: *FakeServer) bool {
+            return std.mem.endsWith(u8, f.saw(), "ua");
+        }
+    }.done);
+    a.stop(v);
+    srv.hear(2000, struct {
+        fn done(f: *FakeServer) bool {
+            return std.mem.endsWith(u8, f.saw(), "c");
+        }
+    }.done);
+    try testing.expectEqualStrings("uadcuafc", srv.saw());
+}
+
+test "#1074 review: the app is told each time the status changes (its frames can say why the controls are off)" {
+    if (builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
+    const Count = struct {
+        n: std.atomic.Value(u32) = .init(0),
+        fn heard(ctx: *anyopaque) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            _ = c.n.fetchAdd(1, .monotonic);
+        }
+    };
+    var count: Count = .{};
+    var a: Audio = .init(testing.allocator, .{
+        .env = .{ .xdg_runtime_dir = "/nonexistent-zui-test" },
+        .retry_ms = 20,
+        .on_status = .{ .ctx = &count, .call = Count.heard },
+    });
+    a.start();
+    const deadline = Client.now() + 2000;
+    while (a.status() != .unavailable and Client.now() < deadline) std.Thread.yield() catch {};
+    // A few retries more: still unavailable, not told again.
+    a.sleep(100);
+    a.deinit();
+    try testing.expectEqual(@as(u32, 1), count.n.load(.monotonic));
 }

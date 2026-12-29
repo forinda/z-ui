@@ -26,6 +26,8 @@ const log = std.log.scoped(.audio);
 pub const max_streams = 8;
 /// How long `open` waits for the server to answer.
 pub const open_ms = 2000;
+/// Packets `poll` takes a call: a server that never stops sending can't keep the audio thread from its work.
+pub const max_take = 64;
 
 fd: linux.fd_t,
 /// The protocol version both speak.
@@ -149,12 +151,13 @@ pub fn open(gpa: std.mem.Allocator, env: Env, name: []const u8, app_id: []const 
     const path = socketPath(env, &buf) orelse return error.NoServer;
     var cookie = try loadCookie(gpa, env);
     defer @memset(&cookie, 0);
-    const fd = try connectUnix(path);
+    const deadline = now() + open_ms;
+    const fd = try connectUnix(path, deadline);
     errdefer _ = linux.close(fd);
-    return handshake(fd, &cookie, name, app_id, now() + open_ms);
+    return handshake(fd, &cookie, name, app_id, deadline);
 }
 
-fn connectUnix(path: [:0]const u8) Error!linux.fd_t {
+fn connectUnix(path: [:0]const u8, deadline: i64) Error!linux.fd_t {
     var addr: linux.sockaddr.un = .{ .path = @splat(0) };
     if (path.len >= addr.path.len) return error.NoServer;
     @memcpy(addr.path[0..path.len], path);
@@ -165,8 +168,15 @@ fn connectUnix(path: [:0]const u8) Error!linux.fd_t {
     while (true) switch (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un)))) {
         .SUCCESS => break,
         .INTR => continue,
-        // A full backlog: tried again shortly (a unix socket either connects or refuses at once otherwise).
-        .AGAIN => _ = linux.poll(&[0]linux.pollfd{}, 0, 10),
+        // A full backlog: tried again shortly, to the deadline (a unix socket either connects or refuses at once
+        // otherwise).
+        .AGAIN => {
+            if (now() >= deadline) {
+                _ = linux.close(fd);
+                return error.Timeout;
+            }
+            _ = linux.poll(&[0]linux.pollfd{}, 0, 10);
+        },
         .ACCES, .PERM => {
             _ = linux.close(fd);
             return error.AccessDenied;
@@ -308,7 +318,7 @@ fn onChannel(c: *Client, command: wire.Command, s: Stream, deadline: i64) Error!
 pub fn poll(c: *Client, timeout_ms: i32) Error!void {
     var pf = [_]linux.pollfd{.{ .fd = c.fd, .events = linux.POLL.IN, .revents = 0 }};
     _ = linux.poll(&pf, 1, timeout_ms);
-    while (try c.next()) |m| c.take(m);
+    for (0..max_take) |_| c.take((try c.next()) orelse return);
 }
 
 fn take(c: *Client, m: wire.Message) void {
@@ -344,15 +354,20 @@ fn byChannel(c: *Client, channel: u32) ?*State {
 /// permission, else `Refused`.
 fn awaitReply(c: *Client, t: u32, deadline: i64) Error!wire.Reader {
     while (true) {
-        while (try c.next()) |m| switch (m) {
-            .reply => |r| if (r.tag == t) return r.rest else c.take(m),
-            .failed => |f| if (f.tag == t) return switch (f.code) {
-                wire.err_access, wire.err_authkey => error.AccessDenied,
-                wire.err_version => error.Disconnected,
-                else => error.Refused,
-            } else c.take(m),
-            else => c.take(m),
-        };
+        while (try c.next()) |m| {
+            switch (m) {
+                .reply => |r| if (r.tag == t) return r.rest,
+                .failed => |f| if (f.tag == t) return switch (f.code) {
+                    wire.err_access, wire.err_authkey => error.AccessDenied,
+                    wire.err_version => error.Disconnected,
+                    else => error.Refused,
+                },
+                else => {},
+            }
+            c.take(m);
+            // A server that keeps sending: the deadline still holds.
+            if (now() >= deadline) return error.Timeout;
+        }
         const left = deadline - now();
         if (left <= 0) return error.Timeout;
         var pf = [_]linux.pollfd{.{ .fd = c.fd, .events = linux.POLL.IN, .revents = 0 }};
@@ -460,9 +475,12 @@ fn says(fd: linux.fd_t, command: wire.Command, t: u32, rest: anytype) !void {
     try wire.begin(&w, command, t);
     try rest.write(&w);
     const h: wire.Header = .{ .length = @intCast(w.len), .channel = wire.packet_channel };
-    const frame = h.encode();
-    try testing.expectEqual(frame.len, linux.sendto(fd, &frame, frame.len, 0, null, 0));
-    try testing.expectEqual(w.len, linux.sendto(fd, w.slice().ptr, w.len, 0, null, 0));
+    // One send: the socket's buffer holds many more packets so than in two pieces each.
+    var whole: [wire.header_len + 1024]u8 = undefined;
+    @memcpy(whole[0..wire.header_len], &h.encode());
+    @memcpy(whole[wire.header_len..][0..w.len], w.slice());
+    const n = wire.header_len + w.len;
+    try testing.expectEqual(n, linux.sendto(fd, &whole, n, 0, null, 0));
 }
 
 const U32s = struct {
@@ -707,4 +725,56 @@ test "#1073 review: a write that times out partway through a frame ends the conn
     // From then on nothing goes, so no frame starts in the middle of another.
     try testing.expectError(error.Disconnected, c.cork(s, true, now() + 100));
     try testing.expectError(error.Disconnected, c.poll(0));
+}
+
+test "#1074 review: a server that never stops sending: poll takes at most a budget a call, a reply wait keeps its deadline" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sp = try pair();
+    defer _ = linux.close(sp[1]);
+    try greets(sp[1], 35);
+    try says(sp[1], .reply, 2, Created{ .channel = 7 });
+    var c = try handshake(sp[0], &test_cookie, "Tasks", "", now() + 2000);
+    defer c.close();
+    const s = try c.create(.{ .spec = stereo, .name = "Focus" }, now() + 2000);
+    for (0..max_take + 8) |_| try says(sp[1], .underflow, wire.no_tag, U32s{ .v = &.{7} });
+    try c.poll(0);
+    try testing.expectEqual(@as(u32, max_take), c.state(s).underflows);
+    try c.poll(0);
+    try testing.expectEqual(@as(u32, max_take + 8), c.state(s).underflows);
+    // A wait whose time is up stops between packets, the reply still behind them.
+    for (0..8) |_| try says(sp[1], .underflow, wire.no_tag, U32s{ .v = &.{7} });
+    try says(sp[1], .reply, 9, U32s{ .v = &.{} });
+    try testing.expectError(error.Timeout, c.awaitReply(9, now() - 1));
+}
+
+test "#1074 review: a server whose backlog stays full: connecting gives up at its deadline" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [108]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, ".zig-cache/tmp/{s}/s", .{tmp.sub_path}, 0);
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    @memcpy(addr.path[0..path.len], path);
+    const l: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0));
+    defer _ = linux.close(l);
+    try testing.expectEqual(0, linux.bind(l, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
+    try testing.expectEqual(0, linux.listen(l, 0));
+    // Fill the backlog: nobody accepts.
+    var held: [8]linux.fd_t = undefined;
+    var n: usize = 0;
+    while (n < held.len) {
+        const fd: linux.fd_t = @intCast(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0));
+        if (linux.errno(linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) {
+            _ = linux.close(fd);
+            break;
+        }
+        held[n] = fd;
+        n += 1;
+    }
+    defer for (held[0..n]) |fd| {
+        _ = linux.close(fd);
+    };
+    const start = now();
+    try testing.expectError(error.Timeout, connectUnix(path, start + 50));
+    try testing.expect(now() - start < 1000);
 }

@@ -41,6 +41,8 @@ pub const App = struct {
     volume: f32 = 0.6,
     /// The rain while a session runs or is paused.
     loop: ?zui.audio.Voice = null,
+    /// The last chime, while it rings: the controls act on it too.
+    bell: ?zui.audio.Voice = null,
 
     pub const Msg = enum { start, pause, stop, mode, sound, volume };
 
@@ -58,16 +60,24 @@ pub const App = struct {
                 app.running = true;
                 app.last_ms = null;
                 app.loopOn();
+                if (app.bell) |v| app.audio.pause(v, false);
             },
             .pause => {
                 app.running = false;
                 if (app.loop) |v| app.audio.pause(v, true);
+                if (app.bell) |v| app.audio.pause(v, true);
             },
-            .stop, .mode => app.reset(),
+            .stop, .mode => {
+                app.reset();
+                app.bellOff();
+            },
             .sound => if (app.sound) {
                 if (app.running) app.loopOn();
-            } else app.loopOff(),
-            .volume => if (app.loop) |v| app.audio.setVolume(v, app.volume),
+            } else {
+                app.loopOff();
+                app.bellOff();
+            },
+            .volume => for ([_]?zui.audio.Voice{ app.loop, app.bell }) |voice| if (voice) |v| app.audio.setVolume(v, app.volume),
         }
     }
 
@@ -83,6 +93,12 @@ pub const App = struct {
         app.loop = null;
     }
 
+    fn bellOff(app: *App) void {
+        if (app.bell) |v| app.audio.stop(v);
+        app.bell = null;
+    }
+
+    /// Back to the start of the session; a chime ringing as it ends rings on.
     fn reset(app: *App) void {
         app.running = false;
         app.part = 0;
@@ -97,7 +113,10 @@ pub const App = struct {
         if (!app.running) return;
         app.left_ms -= now - (app.last_ms orelse now);
         while (app.left_ms <= 0) {
-            if (app.sound) _ = app.audio.play(app.chime, .{ .volume = app.volume }) catch {};
+            if (app.sound) {
+                app.bellOff();
+                app.bell = app.audio.play(app.chime, .{ .volume = app.volume }) catch null;
+            }
             const p = app.plan();
             if (app.part + 1 == p.len and app.mode == 1) return app.reset();
             app.part = (app.part + 1) % p.len;
@@ -140,7 +159,15 @@ const Ui = zui.builder.Ui(App);
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const env = init.environ_map;
-    var audio: zui.Audio = .init(gpa, .{ .name = "Focus", .app_id = "org.forinda.zui.Focus", .env = .{
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    // The audio thread wakes the window when the sound server comes or goes, so the sound controls follow at once.
+    const wake = struct {
+        fn wake(ctx: *anyopaque) void {
+            zui.Ui.wake(@ptrCast(@alignCast(ctx)));
+        }
+    }.wake;
+    var audio: zui.Audio = .init(gpa, .{ .name = "Focus", .app_id = "org.forinda.zui.Focus", .on_status = .{ .ctx = &ui, .call = wake }, .env = .{
         .pulse_server = env.get("PULSE_SERVER"),
         .pulse_runtime_path = env.get("PULSE_RUNTIME_PATH"),
         .xdg_runtime_dir = env.get("XDG_RUNTIME_DIR"),
@@ -149,12 +176,10 @@ pub fn main(init: std.process.Init) !void {
         .home = env.get("HOME"),
     } });
     audio.start();
-    defer audio.deinit();
+    defer audio.deinit(); // before `ui` goes: the thread stops waking it
     const rain = try loadSound(gpa, &audio, sounds.rain.bytes);
     const chime = try loadSound(gpa, &audio, sounds.chime.bytes);
 
-    var ui = zui.Ui.init(gpa);
-    defer ui.deinit();
     var window = try zui.Window.openFromEnv(gpa, env, "Focus", null);
     defer window.close();
     var app: App = .{ .audio = &audio, .rain = rain, .chime = chime };
@@ -302,4 +327,40 @@ test "focus: with no sound server the session still runs; the sound controls are
     var audit = try zui.testing.audit(testing.allocator, .fromUi(&ui, w.bitmap()));
     defer audit.deinit();
     try audit.expectAccessible(.{});
+}
+
+test "#1074 review: the controls act on a chime ringing too: volume, pause and stop; a session's last chime rings on" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    var ui = zui.Ui.init(testing.allocator);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(testing.allocator, 360, 520, 1);
+    defer w.close();
+    fx.app.update(.start);
+    try frameAfter(&ui, &w, &fx.app, 0);
+    fx.app.loopOff(); // the chime alone
+    try frameAfter(&ui, &w, &fx.app, 25 * 60_000);
+    try testing.expect(fx.loudness() > 0.01);
+    fx.app.volume = 0;
+    fx.app.update(.volume);
+    try testing.expectEqual(@as(f32, 0), fx.loudness());
+    fx.app.volume = 0.6;
+    fx.app.update(.volume);
+    fx.app.update(.pause);
+    try testing.expectEqual(@as(f32, 0), fx.loudness());
+    fx.app.update(.start);
+    fx.app.loopOff();
+    try testing.expect(fx.loudness() > 0.01);
+    fx.app.update(.stop);
+    try testing.expectEqual(@as(f32, 0), fx.loudness());
+    // Yoga's last pose: the session ends, its chime rings on.
+    fx.app.mode = 1;
+    fx.app.update(.mode);
+    fx.app.update(.start);
+    try frameAfter(&ui, &w, &fx.app, 0);
+    fx.app.loopOff();
+    for (0..6) |_| try frameAfter(&ui, &w, &fx.app, 60_000);
+    try testing.expect(!fx.app.running);
+    try testing.expect(fx.loudness() > 0.01);
 }

@@ -267,6 +267,7 @@ pub const media = struct {
     pub const bmp = @import("media/bmp.zig");
     /// #965: QOI images.
     pub const qoi = @import("media/qoi.zig");
+    /// #815: WAV sounds as float samples (`Pcm`), for `zui.Audio`.
     pub const wav = @import("media/wav.zig");
     /// #972: Radiance HDR images, tone-mapped (or as linear light).
     pub const hdr = @import("media/hdr.zig");
@@ -443,8 +444,9 @@ pub const Session = @import("core/Session.zig");
 /// Media by name, loaded once off the frame thread and shared (#880,
 /// `Ui.assets`, `Frame.asset`).
 pub const Assets = @import("core/Assets.zig");
-/// #815: sound out: `Audio` (a mixer and an audio thread to the desktop's sound server), `Pcm`, `Voice`.
+/// #815: sound out: `Audio` (a mixer and an audio thread to the desktop's sound server), `Pcm`, `Sound`, `Voice`.
 pub const audio = @import("audio/audio.zig");
+/// #815: an app's sound out: sounds and streams mixed and played through the desktop's sound server.
 pub const Audio = audio.Audio;
 
 /// A window's size and maximized state saved in a `Settings` store and
