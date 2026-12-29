@@ -66,6 +66,13 @@ pub fn decode(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Im
     return decodeAt(gpa, bytes[14..], if (off >= 14) off - 14 else null, opts, false);
 }
 
+/// Decodes a DIB alone, no file header before it: its header, masks
+/// and palette, then its pixels (#72: what the Windows clipboard's
+/// `CF_DIB` holds). The caller frees the result with `Image.deinit`.
+pub fn decodeDib(gpa: std.mem.Allocator, dib: []const u8, opts: Options) Error!Image {
+    return decodeAt(gpa, dib, null, opts, false);
+}
+
 /// Decodes the DIB inside an ICO or CUR entry: its height counts the
 /// AND mask's rows too, and the mask (1 bit a pixel, set: transparent)
 /// follows the pixels, used when they have no alpha.
@@ -501,6 +508,24 @@ test "bit fields: after a 40-byte header, in a V5 header with alpha; alpha 0 eve
     // A mask with a hole in it is malformed.
     std.mem.writeInt(u32, v5[40..44], 0xff00ff, .little);
     try testing.expectError(error.Malformed, decode(a, try file(a, v5, "", "\x00\x00\xff\x00\x00\xff\x00\x00"), .{}));
+}
+
+test "#72: a DIB without its file header (the Windows clipboard's CF_DIB) decodes as its file does" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var hb: [124]u8 = undefined;
+    var masks: [12]u8 = undefined;
+    for ([_]u32{ 0xf800, 0x7e0, 0x1f }, 0..) |m, k| std.mem.writeInt(u32, masks[4 * k ..][0..4], m, .little);
+    const head = info(&hb, 40, 2, 1, 16, 3, 0);
+    const dib = try std.mem.concat(a, u8, &.{ head, &masks, "\xe0\x07\xff\xff" });
+    const g = try decodeDib(a, dib, .{});
+    try testing.expectEqualSlices(u32, &.{ pix(.{ 0, 255, 0, 255 }), pix(.{ 255, 255, 255, 255 }) }, g.pixels);
+    // 32 bits with no alpha anywhere, as screenshots come: opaque.
+    const rgb = try std.mem.concat(a, u8, &.{ info(&hb, 40, 2, 1, 32, 0, 0), "\x00\x00\xff\x00\x00\xff\x00\x00" });
+    const r = try decodeDib(a, rgb, .{});
+    try testing.expectEqualSlices(u32, &.{ pix(.{ 255, 0, 0, 255 }), pix(.{ 0, 255, 0, 255 }) }, r.pixels);
+    try testing.expectError(error.Malformed, decodeDib(a, rgb[0..10], .{}));
 }
 
 test "a V5 header's embedded ICC profile is applied" {

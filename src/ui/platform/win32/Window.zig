@@ -25,11 +25,16 @@
 //!
 //! Spec: https://learn.microsoft.com/en-us/windows/win32/winmsg/windows
 //! https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows
-// ponytail: the whole frame is put on the window each present (damage
-// unread), and pacing is a fixed 16 ms, not the monitor's refresh
-// (DwmFlush or the DXGI swap chain's waitable object later). Cursors,
-// the clipboard and input methods are #72; window controls drawn by the
-// app #228; one window (`openWindow`) later.
+//! #72: the clipboard (`clipboard.zig`), the cursor zui asks for
+//! (`WM_SETCURSOR`, the nearest system cursor) and input methods through
+//! IMM32: off while nothing takes text, on with a caret, the
+//! composition read from `WM_IME_COMPOSITION` as preedits and text (its
+//! own composition window hidden), the candidates beside the caret.
+// ponytail: GDI isn't synced to the refresh (DwmFlush or the DXGI swap
+// chain's waitable object later). IMM32, not TSF: no reconversion or
+// surrounding text; the input method's composition attributes (the
+// clause being converted) unread. Window controls drawn by the app
+// #228; one window (`openWindow`) later.
 
 const Window = @This();
 const std = @import("std");
@@ -43,6 +48,8 @@ const System = @import("../portal/settings.zig").System;
 const event = @import("../event.zig");
 const keys = @import("../key.zig");
 const Cursor = @import("../cursor.zig").Cursor;
+const formats = @import("../formats.zig");
+const clipboard = @import("clipboard.zig");
 
 const Event = event.Event;
 const log = std.log.scoped(.win32);
@@ -119,6 +126,9 @@ pointer_in: bool = false,
 held: u8 = 0,
 utf16: input.Utf16 = .{},
 cursor: Cursor = .default,
+/// The window's input method context is associated: something takes
+/// text (`setTextInput`). Off from the start (#72).
+ime_on: bool = true,
 /// Bumped by each settings message (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
 /// `WM_DWMCOLORIZATIONCOLORCHANGED`): `Ui.run` reads `systemSettings`
 /// again when it moves (#1059).
@@ -165,6 +175,7 @@ pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) 
     w.darkTitleBar(system.fromValues(readValues()).color_scheme == .dark);
     w.resizeOuter(width, height);
     w.readSize();
+    w.imeOff(); // nothing takes text until a frame says so (#72)
     return w;
 }
 
@@ -373,11 +384,110 @@ fn readRate(w: *Window, force: bool) void {
     w.frame_time = pacing.frameMs(mode.dmDisplayFrequency);
 }
 
-/// The pointer's shape over the window.
-// ponytail: kept, not shown: cursors come with #72; the class's arrow
-// stays meanwhile.
+/// The pointer's shape over the window (#72): the nearest system
+/// cursor (`input.cursorId`), shown at once when the pointer is in the
+/// client area and at each `WM_SETCURSOR` there.
 pub fn setCursor(w: *Window, c: Cursor) Error!void {
+    if (c == w.cursor) return;
     w.cursor = c;
+    if (w.pointer_in) _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(c)));
+}
+
+/// Puts `text` on the clipboard (#72). True: other apps see it.
+pub fn setClipboard(w: *Window, text: []const u8) clipboard.Error!bool {
+    return w.setClipboardData(&.{.{ .mime = formats.text, .data = text }});
+}
+
+/// The clipboard's text, in a new allocation; null when it has none.
+pub fn readClipboard(w: *Window, gpa: std.mem.Allocator) clipboard.Error!?[]u8 {
+    return if (try w.readClipboardData(gpa, &.{formats.text})) |d| d.data else null;
+}
+
+/// Puts the same thing on the clipboard in several formats
+/// (`clipboard.set`); Windows owns it from then on, past the app's exit.
+pub fn setClipboardData(w: *Window, items: []const formats.Item) clipboard.Error!bool {
+    try clipboard.set(w.gpa, w.hwnd, items);
+    return true;
+}
+
+/// The clipboard's data in the first of `wanted` (best first) it has,
+/// in a new allocation (`clipboard.read`).
+pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []const u8) clipboard.Error!?formats.Data {
+    return clipboard.read(gpa, w.hwnd, wanted);
+}
+
+/// Says where the app's caret is (pixels in the window), for input
+/// methods, or null when nothing takes text (#72): the input method is
+/// turned off then (the window's context let go: keys type as they
+/// are, shortcuts reach the app), on again with a caret, its candidates
+/// kept off the caret's line. Its own composition window stays hidden
+/// (`WM_IME_SETCONTEXT`): zui draws the preedit in the field.
+pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    const a = area orelse return w.imeOff();
+    if (!w.ime_on) {
+        _ = w32.ImmAssociateContextEx(w.hwnd, null, w32.IACE_DEFAULT);
+        w.ime_on = true;
+    }
+    const himc = w32.ImmGetContext(w.hwnd) orelse return; // no input method on this desktop
+    defer _ = w32.ImmReleaseContext(w.hwnd, himc);
+    const x: i32 = @intFromFloat(@round(std.math.clamp(a.x, -1e6, 1e6)));
+    const y: i32 = @intFromFloat(@round(std.math.clamp(a.y, -1e6, 1e6)));
+    const h: i32 = @intFromFloat(@round(std.math.clamp(a.h, 0, 1e6)));
+    const wd: i32 = @intFromFloat(@round(std.math.clamp(a.w, 0, 1e6)));
+    _ = w32.ImmSetCompositionWindow(himc, &.{ .dwStyle = w32.CFS_POINT, .ptCurrentPos = .{ .x = x, .y = y } });
+    _ = w32.ImmSetCandidateWindow(himc, &.{
+        .dwStyle = w32.CFS_EXCLUDE,
+        .ptCurrentPos = .{ .x = x, .y = y + h },
+        .rcArea = .{ .left = x, .top = y, .right = x + @max(wd, 1), .bottom = y + h },
+    });
+}
+
+fn imeOff(w: *Window) void {
+    if (!w.ime_on) return;
+    _ = w32.ImmAssociateContext(w.hwnd, null);
+    w.ime_on = false;
+}
+
+/// `WM_IME_SETCONTEXT`'s flags without the input method's own
+/// composition window.
+fn withoutComposition(lparam: w32.LPARAM) w32.LPARAM {
+    return @bitCast(@as(usize, @bitCast(lparam)) & ~w32.ISC_SHOWUICOMPOSITIONWINDOW);
+}
+
+/// The most UTF-16 units of a composition read (its text and result).
+const max_composition = 4096;
+
+/// An input method's composition string `index` (`GCS_COMPSTR`,
+/// `GCS_RESULTSTR`) into `buf`, cut at its length.
+fn composition(himc: w32.HIMC, index: u32, buf: *[max_composition]u16) []const u16 {
+    const n = w32.ImmGetCompositionStringW(himc, index, buf, @sizeOf(@TypeOf(buf.*)));
+    if (n <= 0) return buf[0..0];
+    return buf[0..@min(@as(usize, @intCast(n)) / 2, buf.len)];
+}
+
+/// `WM_IME_COMPOSITION`: text composed as `text` events, the text
+/// being composed as a `preedit` (empty once there's none).
+fn imeComposition(w: *Window, lparam: w32.LPARAM) void {
+    const himc = w32.ImmGetContext(w.hwnd) orelse return;
+    defer _ = w32.ImmReleaseContext(w.hwnd, himc);
+    const flags: usize = @bitCast(lparam);
+    var buf: [max_composition]u16 = undefined;
+    if (flags & w32.GCS_RESULTSTR != 0) {
+        const units = composition(himc, w32.GCS_RESULTSTR, &buf);
+        var out: [2]u21 = undefined;
+        var u: input.Utf16 = .{};
+        for (units) |unit| for (u.feed(unit, &out)) |cp| {
+            if (!input.isText(cp)) continue;
+            var b: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &b) catch continue;
+            w.events.pushText(b[0..n]);
+        };
+    }
+    if (flags & w32.GCS_COMPSTR != 0) {
+        const units = composition(himc, w32.GCS_COMPSTR, &buf);
+        const caret = if (flags & w32.GCS_CURSORPOS != 0) w32.ImmGetCompositionStringW(himc, w32.GCS_CURSORPOS, null, 0) else -1;
+        w.events.push(.{ .preedit = input.preeditOf(units, if (caret >= 0) @intCast(caret) else null) });
+    } else if (flags & w32.GCS_RESULTSTR != 0) w.events.push(.{ .preedit = .init("", null) });
 }
 
 /// Waits for messages, the waker, or `timeout_ms` (null: as long as
@@ -534,6 +644,21 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
         w32.WM_SETTINGCHANGE, w32.WM_THEMECHANGED, w32.WM_DWMCOLORIZATIONCOLORCHANGED => {
             w.system_changes +%= 1;
             return null; // Windows' default too
+        },
+        w32.WM_SETCURSOR => {
+            if (w32.lo(@bitCast(lparam)) != w32.HTCLIENT) return null; // borders, the caption: Windows'
+            _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(w.cursor)));
+            return 1;
+        },
+        w32.WM_IME_SETCONTEXT => return w32.DefWindowProcW(w.hwnd, msg, wparam, withoutComposition(lparam)),
+        w32.WM_IME_STARTCOMPOSITION => return 0, // no composition window of the input method's
+        w32.WM_IME_COMPOSITION => {
+            w.imeComposition(lparam);
+            return 0; // handled: no WM_IME_CHAR, no WM_CHAR for the result
+        },
+        w32.WM_IME_ENDCOMPOSITION => {
+            w.events.push(.{ .preedit = .init("", null) });
+            return 0;
         },
         w32.WM_CAPTURECHANGED => {
             // Another window took the pointer while buttons were held:
@@ -806,6 +931,64 @@ test "#1064 review: the app's handle that ended a wait is kept for Sources" {
 comptime {
     // What MsgWaitForMultipleObjectsEx takes beside the message queue.
     std.debug.assert(2 + Sources.max_handles <= 63);
+}
+
+test "#72: copies go on the Windows clipboard in every format and paste back" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const copied = w.setClipboardData(&.{
+        .{ .mime = formats.text, .data = "one\ntwo" },
+        .{ .mime = formats.html, .data = "<b>one</b>" },
+        .{ .mime = "application/x-zui-test", .data = "\x00\x01raw" },
+    }) catch |err| switch (err) {
+        error.ClipboardFailed => return error.SkipZigTest, // a session without a clipboard
+        else => |e| return e,
+    };
+    try testing.expect(copied);
+    const t = (try w.readClipboard(testing.allocator)).?;
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("one\ntwo", t);
+    const h = (try w.readClipboardData(testing.allocator, &.{ "image/png", formats.html })).?;
+    defer testing.allocator.free(h.data);
+    try testing.expectEqualStrings(formats.html, h.mime);
+    try testing.expectEqualStrings("<b>one</b>", h.data);
+    const own = (try w.readClipboardData(testing.allocator, &.{"application/x-zui-test"})).?;
+    defer testing.allocator.free(own.data);
+    try testing.expectEqualStrings("\x00\x01raw", own.data);
+    // Other apps read CR LF text, through CF_UNICODETEXT.
+    try testing.expect(w32.OpenClipboard(w.hwnd) != 0);
+    defer _ = w32.CloseClipboard();
+    const mem = w32.GetClipboardData(w32.CF_UNICODETEXT).?;
+    const p: [*:0]const u16 = @ptrCast(@alignCast(w32.GlobalLock(mem).?));
+    defer _ = w32.GlobalUnlock(mem);
+    try testing.expectEqualSlices(u16, std.unicode.utf8ToUtf16LeStringLiteral("one\r\ntwo"), std.mem.span(p));
+}
+
+test "#72: the cursor the app asks for is shown over the client area" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    try w.setCursor(.text);
+    try testing.expectEqual(@as(?w32.LRESULT, 1), w.handle(w32.WM_SETCURSOR, @intFromPtr(w.hwnd), w32.HTCLIENT));
+    try testing.expectEqual(w32.LoadCursorW(null, input.cursorId(.text)), w32.GetCursor());
+    // Over the frame (a border): Windows' own.
+    try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_SETCURSOR, @intFromPtr(w.hwnd), 10));
+}
+
+test "#72: the input method is off until something takes text, then follows the caret" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    try testing.expectEqual(@as(?w32.HIMC, null), w32.ImmGetContext(w.hwnd));
+    try w.setTextInput(.{ .x = 10, .y = 20, .w = 1, .h = 16 });
+    const himc = w32.ImmGetContext(w.hwnd) orelse return error.SkipZigTest; // no input method service
+    _ = w32.ImmReleaseContext(w.hwnd, himc);
+    try w.setTextInput(null);
+    try testing.expectEqual(@as(?w32.HIMC, null), w32.ImmGetContext(w.hwnd));
+    // Its own composition window stays hidden: zui draws the preedit.
+    const lp: w32.LPARAM = @bitCast(w32.ISC_SHOWUICOMPOSITIONWINDOW | 1);
+    try testing.expectEqual(@as(usize, 1), @as(usize, @bitCast(withoutComposition(lp))));
 }
 
 test "#70: setSize resizes by logical pixels at the window's scale" {

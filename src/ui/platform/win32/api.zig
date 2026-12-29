@@ -400,6 +400,93 @@ pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL)
 /// `DwmSetWindowAttribute` (dwmapi).
 pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
 
+// #72: the clipboard, cursors and input methods.
+
+/// `CF_DIB`: a bitmap, its header then its pixels.
+pub const CF_DIB = 8;
+/// `CF_UNICODETEXT`: NUL-ended UTF-16 text.
+pub const CF_UNICODETEXT = 13;
+/// `GlobalAlloc`: movable memory, what the clipboard takes.
+pub const GMEM_MOVEABLE = 0x0002;
+/// `OpenClipboard` (user32).
+pub extern "user32" fn OpenClipboard(owner: ?HWND) callconv(.winapi) BOOL;
+/// `CloseClipboard` (user32).
+pub extern "user32" fn CloseClipboard() callconv(.winapi) BOOL;
+/// `EmptyClipboard` (user32).
+pub extern "user32" fn EmptyClipboard() callconv(.winapi) BOOL;
+/// `SetClipboardData` (user32): on success the memory is the system's.
+pub extern "user32" fn SetClipboardData(format: u32, mem: ?HANDLE) callconv(.winapi) ?HANDLE;
+/// `GetClipboardData` (user32): the clipboard's memory, not ours to free.
+pub extern "user32" fn GetClipboardData(format: u32) callconv(.winapi) ?HANDLE;
+/// `IsClipboardFormatAvailable` (user32).
+pub extern "user32" fn IsClipboardFormatAvailable(format: u32) callconv(.winapi) BOOL;
+/// `RegisterClipboardFormatW` (user32): 0 when it fails.
+pub extern "user32" fn RegisterClipboardFormatW(name: [*:0]const u16) callconv(.winapi) u32;
+/// `GlobalAlloc` (kernel32).
+pub extern "kernel32" fn GlobalAlloc(flags: u32, bytes: usize) callconv(.winapi) ?HANDLE;
+/// `GlobalLock` (kernel32).
+pub extern "kernel32" fn GlobalLock(mem: HANDLE) callconv(.winapi) ?*anyopaque;
+/// `GlobalUnlock` (kernel32).
+pub extern "kernel32" fn GlobalUnlock(mem: HANDLE) callconv(.winapi) BOOL;
+/// `GlobalSize` (kernel32).
+pub extern "kernel32" fn GlobalSize(mem: HANDLE) callconv(.winapi) usize;
+/// `GlobalFree` (kernel32).
+pub extern "kernel32" fn GlobalFree(mem: HANDLE) callconv(.winapi) ?HANDLE;
+/// `Sleep` (kernel32).
+pub extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+
+/// `SetCursor` (user32): null hides it.
+pub extern "user32" fn SetCursor(cursor: ?HCURSOR) callconv(.winapi) ?HCURSOR;
+/// `GetCursor` (user32).
+pub extern "user32" fn GetCursor() callconv(.winapi) ?HCURSOR;
+/// `GetCursorPos` (user32): the pointer on the screen.
+pub extern "user32" fn GetCursorPos(p: *POINT) callconv(.winapi) BOOL;
+/// `ScreenToClient` (user32).
+pub extern "user32" fn ScreenToClient(hwnd: HWND, p: *POINT) callconv(.winapi) BOOL;
+
+/// An input method context.
+pub const HIMC = *opaque {};
+/// The `WM_IME_SETCONTEXT` message.
+pub const WM_IME_SETCONTEXT = 0x0281;
+/// The `WM_IME_STARTCOMPOSITION` message.
+pub const WM_IME_STARTCOMPOSITION = 0x010D;
+/// The `WM_IME_ENDCOMPOSITION` message.
+pub const WM_IME_ENDCOMPOSITION = 0x010E;
+/// The `WM_IME_COMPOSITION` message.
+pub const WM_IME_COMPOSITION = 0x010F;
+/// `WM_IME_SETCONTEXT`: the input method would show its own composition window.
+pub const ISC_SHOWUICOMPOSITIONWINDOW: usize = 0x80000000;
+/// `ImmGetCompositionStringW`: the text being composed.
+pub const GCS_COMPSTR = 0x0008;
+/// `ImmGetCompositionStringW`: the caret in it, in UTF-16 units.
+pub const GCS_CURSORPOS = 0x0080;
+/// `ImmGetCompositionStringW`: the text composed.
+pub const GCS_RESULTSTR = 0x0800;
+/// `COMPOSITIONFORM`: at `ptCurrentPos`.
+pub const CFS_POINT = 0x0002;
+/// `CANDIDATEFORM`: kept off `rcArea`.
+pub const CFS_EXCLUDE = 0x0080;
+/// `ImmAssociateContextEx`: the window's default context back.
+pub const IACE_DEFAULT = 0x0010;
+/// Where the input method shows what's being composed.
+pub const COMPOSITIONFORM = extern struct { dwStyle: u32 = 0, ptCurrentPos: POINT = .{}, rcArea: RECT = .{} };
+/// Where the input method shows its candidates.
+pub const CANDIDATEFORM = extern struct { dwIndex: u32 = 0, dwStyle: u32 = 0, ptCurrentPos: POINT = .{}, rcArea: RECT = .{} };
+/// `ImmGetContext` (imm32).
+pub extern "imm32" fn ImmGetContext(hwnd: HWND) callconv(.winapi) ?HIMC;
+/// `ImmReleaseContext` (imm32).
+pub extern "imm32" fn ImmReleaseContext(hwnd: HWND, himc: HIMC) callconv(.winapi) BOOL;
+/// `ImmGetCompositionStringW` (imm32): bytes, or a negative error.
+pub extern "imm32" fn ImmGetCompositionStringW(himc: HIMC, index: u32, buf: ?*anyopaque, len: u32) callconv(.winapi) i32;
+/// `ImmSetCompositionWindow` (imm32).
+pub extern "imm32" fn ImmSetCompositionWindow(himc: HIMC, form: *const COMPOSITIONFORM) callconv(.winapi) BOOL;
+/// `ImmSetCandidateWindow` (imm32).
+pub extern "imm32" fn ImmSetCandidateWindow(himc: HIMC, form: *const CANDIDATEFORM) callconv(.winapi) BOOL;
+/// `ImmAssociateContext` (imm32): the window's context set, the last returned.
+pub extern "imm32" fn ImmAssociateContext(hwnd: HWND, himc: ?HIMC) callconv(.winapi) ?HIMC;
+/// `ImmAssociateContextEx` (imm32).
+pub extern "imm32" fn ImmAssociateContextEx(hwnd: HWND, himc: ?HIMC, flags: u32) callconv(.winapi) BOOL;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);
