@@ -531,6 +531,8 @@ test {
     _ = @import("platform/wayland/wire.zig");
     _ = @import("platform/wayland/trace.zig");
     _ = @import("platform/x11/wire.zig");
+    _ = @import("platform/pulse/wire.zig");
+    _ = @import("platform/pulse/Client.zig");
     _ = @import("platform/x11/auth.zig");
     _ = @import("platform/x11/xkb.zig");
     _ = @import("platform/x11/xinput.zig");
