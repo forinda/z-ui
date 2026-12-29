@@ -46,6 +46,23 @@ pub fn keyOf(vk: u32, stroke: Stroke) Key {
         0x60...0x69 => return @fromBackingInt(@intCast(@backingInt(Key.kp_0) + (vk - 0x60))),
         else => {},
     }
+    // Without Num Lock the keypad sends the navigation keys' codes; the
+    // dedicated keys are extended, the keypad's aren't: still the keypad,
+    // as X11's KP_Home is `kp_7`.
+    if (!stroke.extended) switch (vk) {
+        0x2d => return .kp_0,
+        0x23 => return .kp_1,
+        0x28 => return .kp_2,
+        0x22 => return .kp_3,
+        0x25 => return .kp_4,
+        0x0c => return .kp_5, // VK_CLEAR
+        0x27 => return .kp_6,
+        0x24 => return .kp_7,
+        0x26 => return .kp_8,
+        0x21 => return .kp_9,
+        0x2e => return .kp_decimal,
+        else => {},
+    };
     return switch (vk) {
         0x08 => .backspace,
         0x09 => .tab,
@@ -113,6 +130,7 @@ pub const Held = struct {
     alt_gr: bool = false,
 };
 
+/// The modifiers `h` holds as zui's: AltGr is neither Ctrl nor Alt.
 pub fn modsOf(h: Held) keys.Mods {
     return .{
         .shift = h.shift,
@@ -219,10 +237,23 @@ test "#71: virtual keys as zui's keys; left and right told apart" {
     try testing.expectEqual(Key.alt_right, keyOf(0x12, strokeOf(lparamOf(0x38, true, false))));
     try testing.expectEqual(Key.shift_right, keyOf(0x10, strokeOf(lparamOf(0x36, false, false))));
     try testing.expectEqual(Key.shift_left, keyOf(0x10, strokeOf(lparamOf(0x2a, false, false))));
-    try testing.expectEqual(Key.page_down, keyOf(0x22, plain));
+    try testing.expectEqual(Key.page_down, keyOf(0x22, strokeOf(lparamOf(0x51, true, false))));
     try testing.expectEqual(Key.bracket_left, keyOf(0xdb, plain));
     try testing.expectEqual(Key.grave, keyOf(0xc0, plain));
     try testing.expectEqual(Key.unknown, keyOf(0xff, plain));
+}
+
+test "#71 review: the keypad without Num Lock is still the keypad; the dedicated keys (extended) aren't" {
+    for ([_][3]u32{
+        .{ 0x2d, 0x52, @backingInt(Key.kp_0) }, .{ 0x23, 0x4f, @backingInt(Key.kp_1) },       .{ 0x28, 0x50, @backingInt(Key.kp_2) },
+        .{ 0x22, 0x51, @backingInt(Key.kp_3) }, .{ 0x25, 0x4b, @backingInt(Key.kp_4) },       .{ 0x0c, 0x4c, @backingInt(Key.kp_5) },
+        .{ 0x27, 0x4d, @backingInt(Key.kp_6) }, .{ 0x24, 0x47, @backingInt(Key.kp_7) },       .{ 0x26, 0x48, @backingInt(Key.kp_8) },
+        .{ 0x21, 0x49, @backingInt(Key.kp_9) }, .{ 0x2e, 0x53, @backingInt(Key.kp_decimal) },
+    }) |c| try testing.expectEqual(@as(Key, @fromBackingInt(@intCast(c[2]))), keyOf(c[0], strokeOf(lparamOf(c[1], false, false))));
+    try testing.expectEqual(Key.insert, keyOf(0x2d, strokeOf(lparamOf(0x52, true, false))));
+    try testing.expectEqual(Key.home, keyOf(0x24, strokeOf(lparamOf(0x47, true, false))));
+    try testing.expectEqual(Key.delete, keyOf(0x2e, strokeOf(lparamOf(0x53, true, false))));
+    try testing.expectEqual(Key.left, keyOf(0x25, strokeOf(lparamOf(0x4b, true, false))));
 }
 
 test "#71: modifiers; AltGr is neither Ctrl nor Alt" {

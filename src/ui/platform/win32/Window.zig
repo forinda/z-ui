@@ -41,7 +41,9 @@ const Cursor = @import("../cursor.zig").Cursor;
 const Event = event.Event;
 const log = std.log.scoped(.win32);
 
+/// A call that failed: no memory, or Windows refused (`WindowFailed`).
 pub const Error = error{ OutOfMemory, WindowFailed };
+/// What `open` and `openFromEnv` fail with.
 pub const OpenError = Error;
 
 /// A part of a frame, in pixels.
@@ -60,6 +62,7 @@ pub const Buffer = struct {
 
 /// Logical size a window opens at.
 pub const default_width = 800;
+/// The height in logical pixels a window opens at unless the app sets it.
 pub const default_height = 600;
 /// Frames' pace.
 pub const frame_ms = 16;
@@ -88,9 +91,9 @@ pixel_height: i32 = 0,
 shown: bool = false,
 /// Something to put back whole: nothing shown yet, or resized.
 fresh: bool = true,
-/// When the last frame was put on the window (`GetTickCount64`).
-last_present_ms: ?u64 = null,
-frame_wanted: bool = false,
+/// When the next frame may be drawn (`GetTickCount64`): `frame_ms` after
+/// the last one presented or asked for; `wait` ends then.
+next_frame_ms: u64 = 0,
 pointer_in: bool = false,
 /// Buttons held, for capture.
 held: u8 = 0,
@@ -205,6 +208,7 @@ fn readSize(w: *Window) void {
     w.events.push(.{ .resize = size });
 }
 
+/// The next event heard (`wait` fills the queue), oldest first; null: none.
 pub fn nextEvent(w: *Window) ?Event {
     return w.events.pop();
 }
@@ -214,16 +218,17 @@ pub fn inject(w: *Window, e: Event) void {
     w.events.push(e);
 }
 
-/// Whether a frame may be drawn now: `frame_ms` after the last one.
+/// Whether a frame may be drawn now: its time has come.
 pub fn canDraw(w: *const Window) bool {
-    if (w.gone) return false;
-    const last = w.last_present_ms orelse return true;
-    return w32.GetTickCount64() >= last + frame_ms;
+    return !w.gone and w32.GetTickCount64() >= w.next_frame_ms;
 }
 
-/// A frame is wanted once the window can draw: `wait` returns then.
+/// A frame is wanted though nothing was presented (nothing changed): the
+/// next one still `frame_ms` away, so an unchanged frame isn't built
+/// again at once.
 pub fn requestFrame(w: *Window) Error!void {
-    w.frame_wanted = true;
+    const now = w32.GetTickCount64();
+    if (w.next_frame_ms <= now) w.next_frame_ms = now + frame_ms;
 }
 
 /// The whole frame must be drawn: nothing shown yet, or resized.
@@ -262,8 +267,7 @@ pub fn present(w: *Window, f: Buffer, damage: ?[]const Area) Error!void {
         _ = w32.ReleaseDC(w.hwnd, dc);
     }
     w.fresh = false;
-    w.frame_wanted = false;
-    w.last_present_ms = w32.GetTickCount64();
+    w.next_frame_ms = w32.GetTickCount64() + frame_ms;
 }
 
 fn blit(w: *const Window, dc: w32.HDC, f: Buffer) void {
@@ -287,11 +291,10 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     w.bind();
     if (w.events.len > 0) return true;
     var ms: u32 = if (timeout_ms) |t| @intCast(@max(t, 0)) else w32.INFINITE;
-    if (w.frame_wanted) if (w.last_present_ms) |last| {
-        const now = w32.GetTickCount64();
-        const left: u32 = if (now >= last + frame_ms) 0 else @intCast(last + frame_ms - now);
-        ms = @min(ms, left);
-    };
+    // Up to the next frame's time, whatever was asked: a loop still
+    // dirty after a present draws again then (#70 review).
+    const now = w32.GetTickCount64();
+    if (w.next_frame_ms > now) ms = @min(ms, @as(u32, @intCast(@min(w.next_frame_ms - now, frame_ms))));
     var handles: [2]w32.HANDLE = undefined;
     var n: u32 = 0;
     for ([_]?w32.HANDLE{ w.wake_event, w.watch_events[0] }) |h| if (h) |x| {
@@ -300,7 +303,7 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
     };
     const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
     w.pump();
-    return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n or (w.frame_wanted and w.canDraw());
+    return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n;
 }
 
 /// Handles every message waiting, without blocking.
@@ -348,8 +351,7 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
                 if (w.pixels.len > 0 and !w.fresh) w.blit(dc, .{ .pixels = w.pixels, .width = w.pixel_width, .height = w.pixel_height, .scale = w.reported_size.scale, .stride = @intCast(w.pixel_width) });
                 _ = w32.EndPaint(w.hwnd, &ps);
             }
-            if (w.fresh) w.frame_wanted = true;
-            return 0;
+            return 0; // a frame still to come (`fresh`) is the loop's to draw
         },
         w32.WM_SETFOCUS => {
             w.activated = true;
@@ -418,6 +420,12 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_SYSCHAR => return 0, // Alt+letter: a shortcut, its key came already
+        w32.WM_CAPTURECHANGED => {
+            // Another window took the pointer while buttons were held:
+            // their releases go there, so the next press captures again.
+            w.held = 0;
+            return 0;
+        },
         else => return null,
     }
 }
@@ -520,6 +528,45 @@ test "#70: a frame is drawn into the window's pixels and shows it; frames are pa
         while (w.nextEvent()) |_| {}
         try testing.expect(w32.GetTickCount64() - start < 1000);
     }
+}
+
+test "#70 review: a frame asked with nothing presented waits its time too" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const f = try w.frame();
+    try w.present(f, null);
+    const start = w32.GetTickCount64();
+    while (!w.canDraw()) {
+        _ = try w.wait(1000);
+        while (w.nextEvent()) |_| {}
+        try testing.expect(w32.GetTickCount64() - start < 1000);
+    }
+    try w.requestFrame(); // redraw with nothing changed: no present
+    try testing.expect(!w.canDraw()); // paced all the same
+}
+
+test "#70 review: after a present the next wait ends once a frame may be drawn" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const f = try w.frame();
+    try w.present(f, null);
+    const start = w32.GetTickCount64();
+    while (!w.canDraw()) {
+        _ = try w.wait(5000); // the app's loop still dirty: it asks nothing more
+        while (w.nextEvent()) |_| {}
+        try testing.expect(w32.GetTickCount64() - start < 1000);
+    }
+}
+
+test "#71 review: capture taken by another window forgets the buttons held" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    w.held = 1;
+    _ = w.handle(w32.WM_CAPTURECHANGED, 0, 0);
+    try testing.expectEqual(0, w.held);
 }
 
 test "#70: the waker's event ends a wait from another thread" {

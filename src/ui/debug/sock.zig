@@ -93,6 +93,7 @@ pub fn unlink(path: [:0]const u8) void {
     _ = linux.unlink(path);
 }
 
+/// Closes socket `fd` (the listener or a client); `no_fd` nothing.
 pub fn close(fd: Fd) void {
     if (windows) {
         _ = win.closesocket(fd);
@@ -160,6 +161,9 @@ pub const Received = union(enum) {
     failed,
 };
 
+/// Reads what client `fd` sent into `buf`, never blocking: the bytes,
+/// `eof` once it shut down its end, `again` when nothing waits, `failed`
+/// when the connection is broken.
 pub fn recv(fd: Fd, buf: []u8) Received {
     if (windows) {
         const n = win.recv(fd, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(i32))), 0);
@@ -187,6 +191,9 @@ pub const Sent = union(enum) {
     failed: []const u8,
 };
 
+/// Writes what client `fd` takes of `bytes` now, never blocking: how many
+/// went, `again` when none could, `failed` (the reason, for the log) when
+/// the connection is broken.
 pub fn send(fd: Fd, bytes: []const u8) Sent {
     if (windows) {
         const n = win.send(fd, bytes.ptr, @intCast(@min(bytes.len, std.math.maxInt(i32))), 0);
@@ -221,6 +228,8 @@ pub fn readyInit() ListenError!Handle {
     return @intCast(try check(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
 }
 
+/// Frees readiness handle `h` (`readyInit`'s): the epoll fd, the Windows
+/// event; `no_handle` nothing. After `wakeClose`, which may share it.
 pub fn readyClose(h: Handle) void {
     if (windows) {
         if (h) |e| _ = win.CloseHandle(e);
@@ -287,6 +296,8 @@ pub fn wakeInit(ready: Handle) Handle {
     return fd;
 }
 
+/// Frees `wakeInit`'s handle: Linux's eventfd; on Windows nothing, the
+/// handle being the readiness event `readyClose` frees.
 pub fn wakeClose(wake: Handle) void {
     if (windows) return; // the readiness event's, closed with it
     if (wake >= 0) _ = linux.close(wake);
