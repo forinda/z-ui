@@ -1058,3 +1058,14 @@ test "#1027 methods lists an app's own, call sends one its params and prints its
         try testing.expectEqual(@as(u8, 2), u.code);
     }
 }
+
+test "#1027 review: call's params on several lines sent on one" {
+    var fake: Fake = .{ .gpa = testing.allocator, .answers = &.{
+        .{ .method = "app.rename", .reply = .{ .result = "null" } },
+    } };
+    defer fake.deinit();
+    var c = runIn(&fake, &one, &.{ "call", "app.rename", "{\n  \"title\": \"a\\nb\"\n}" });
+    defer c.deinit();
+    try testing.expectEqual(@as(u8, 0), c.code);
+    try testing.expectEqualStrings("{\"title\":\"a\\nb\"}", fake.only("app.rename").?.params);
+}

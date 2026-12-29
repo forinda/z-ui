@@ -4527,6 +4527,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             d.values = &ui.values;
             d.methods = &ui.methods;
             d.read_only = ui.debug_read_only;
+            d.read_only_from = &ui.debug_read_only; // read at each request
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);

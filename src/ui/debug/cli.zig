@@ -540,7 +540,8 @@ fn Cli(comptime Fwd: type) type {
                 _ = try c.usageError("call: its params are a JSON object, not {s}", .{rest[1]});
                 return null;
             }
-            return rest[1];
+            // One line: the request is framed by newlines (#1027 review).
+            return try std.json.Stringify.valueAlloc(c.arena, v, .{});
         }
 
         /// `ctrl+shift+s` as the key method's params; null after a usage

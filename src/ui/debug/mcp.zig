@@ -139,14 +139,17 @@ pub fn handleWith(arena: std.mem.Allocator, line: []const u8, comptime info: Inf
         const w = &out.writer;
         w.writeAll("{\"tools\":[") catch return error.OutOfMemory;
         const more: []const Tool = if (comptime hasDecl(@TypeOf(server), "moreTools")) try server.moreTools(arena) else &.{};
-        for (info.tools, 0..) |t, i| {
-            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        var any = false; // a tool written: the next after a comma
+        for (info.tools) |t| {
+            if (any) w.writeByte(',') catch return error.OutOfMemory;
+            any = true;
             w.print("{{\"name\":\"{s}\",\"description\":", .{t.name}) catch return error.OutOfMemory;
             std.json.Stringify.value(t.description, .{}, w) catch return error.OutOfMemory;
             w.print(",\"inputSchema\":{s}}}", .{t.schema}) catch return error.OutOfMemory;
         }
         for (more) |t| {
-            w.writeByte(',') catch return error.OutOfMemory;
+            if (any) w.writeByte(',') catch return error.OutOfMemory;
+            any = true;
             w.writeAll("{\"name\":") catch return error.OutOfMemory;
             std.json.Stringify.value(t.name, .{}, w) catch return error.OutOfMemory;
             w.writeAll(",\"description\":") catch return error.OutOfMemory;
@@ -187,7 +190,9 @@ fn hasDecl(comptime S: type, comptime name: []const u8) bool {
 
 /// #1027: the app's own methods (`methods`) as tools: each named as MCP
 /// clients take tool names (`[A-Za-z0-9_-]`: `app.set_zoom` is
-/// `app_set_zoom`; a name another already became left out), its
+/// `app_set_zoom`; two methods that would be one tool (`app.a.b`,
+/// `app.a_b`) both left out, so a tool always names one method, and one
+/// zui's own name left out), its
 /// description and schema as the app gave them. None when the app can't
 /// be reached or sends something else.
 fn appTools(arena: std.mem.Allocator, fwd: anytype) error{OutOfMemory}![]const Tool {
@@ -211,16 +216,25 @@ fn appTools(arena: std.mem.Allocator, fwd: anytype) error{OutOfMemory}![]const T
         for (tool_name) |*c| if (c.* == '.') {
             c.* = '_';
         };
-        const clash = for (out.items) |t| {
-            if (std.mem.eql(u8, t.name, tool_name)) break true;
-        } else for (tools) |t| {
+        const clash = for (tools) |t| {
             if (std.mem.eql(u8, t.name, tool_name)) break true;
         } else false;
         if (clash) continue;
+        if (for (out.items) |*t| {
+            if (std.mem.eql(u8, t.name, tool_name)) break t;
+        } else null) |t| {
+            if (!std.mem.eql(u8, t.method, name.string)) t.method = ""; // another method: ambiguous, dropped below
+            continue;
+        }
         const description: []const u8 = if (v.object.get("description")) |d| (if (d == .string) d.string else "") else "";
         try out.append(arena, .{ .name = tool_name, .description = description, .schema = try stringify(arena, params), .method = name.string });
     }
-    return out.items;
+    var k: usize = 0;
+    for (out.items) |t| if (t.method.len > 0) {
+        out.items[k] = t;
+        k += 1;
+    };
+    return out.items[0..k];
 }
 
 /// A zui-mcp tool call, forwarded to the debug server.

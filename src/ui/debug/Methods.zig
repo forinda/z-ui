@@ -158,7 +158,7 @@ fn validName(name: []const u8) bool {
     return true;
 }
 
-/// Whether `text` is one JSON object, within `max_schema`.
+/// Whether `text` is one JSON object, within `max_schema` and nested at most `max_depth`.
 fn isObject(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
     if (text.len > max_schema) return false;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -167,7 +167,7 @@ fn isObject(gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
         error.OutOfMemory => error.OutOfMemory,
         else => false,
     };
-    return v == .object;
+    return v == .object and depthOf(v, max_depth) <= max_depth;
 }
 
 /// Unregisters `name`; false when there was none.
@@ -226,7 +226,7 @@ pub const Answer = union(enum) {
     ok: []const u8,
     /// The params weren't an object, or nested past `max_depth`.
     invalid_params,
-    /// The result was past `max_result` or not JSON.
+    /// The result was past `max_result`, not JSON, or nested past `max_depth`.
     bad_result,
     /// The handler's error: its message.
     failed: []const u8,
@@ -250,9 +250,12 @@ pub fn run(e: Entry, arena: std.mem.Allocator, params: ?std.json.Value) error{Ou
     const written = out.written();
     if (written.len > max_result) return .bad_result;
     if (std.mem.trim(u8, written, " \t\r\n").len == 0) return .{ .ok = "null" };
-    if (!(std.json.validate(arena, written) catch |err| return switch (err) {
+    // JSON, nested within `max_depth` (#1027 review: what zui-mcp reads).
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, written, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-    })) return .bad_result;
+        else => .bad_result,
+    };
+    if (depthOf(parsed, max_depth) > max_depth) return .bad_result;
     oneLine(written);
     return .{ .ok = written };
 }
@@ -373,4 +376,25 @@ test "#1027: add leaves nothing behind when memory runs out" {
             try m.add(.{ .name = "app.doc", .description = "d", .params = "{\"type\":\"object\"}" }, ap, TestApp.doc);
         }
     }.f, .{&app});
+}
+
+fn deepResult(_: *u8, call: *Call) !void {
+    for (0..max_depth + 2) |_| try call.out.writeByte('[');
+    for (0..max_depth + 2) |_| try call.out.writeByte(']');
+}
+
+test "#1027 review: a schema or a result nested past max_depth refused (so zui-mcp's reader takes every reply)" {
+    var m: Methods = .{ .gpa = std.testing.allocator };
+    defer m.deinit();
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(std.testing.allocator);
+    for (0..max_depth + 1) |_| try deep.appendSlice(std.testing.allocator, "{\"a\":");
+    try deep.append(std.testing.allocator, '1');
+    for (0..max_depth + 1) |_| try deep.append(std.testing.allocator, '}');
+    var ctx: u8 = 0;
+    try std.testing.expectError(error.InvalidSchema, m.add(.{ .name = "app.deep", .params = deep.items }, &ctx, deepResult));
+    try m.add(.{ .name = "app.deep" }, &ctx, deepResult);
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expect(try run(m.find("app.deep").?.*, arena.allocator(), null) == .bad_result);
 }

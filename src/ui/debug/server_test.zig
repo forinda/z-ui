@@ -2383,3 +2383,87 @@ test "#1029 review: an action fired, then read-only before its frame: it doesn't
     try runConsole(&s, &app);
     try testing.expectEqualStrings("", app.heardText());
 }
+
+const ReadOnlySwitch = struct {
+    ui: *Ui,
+    fn go(a: *ReadOnlySwitch, call: *Methods.Call) !void {
+        _ = call;
+        a.ui.debug_read_only = true;
+    }
+};
+
+test "#1029 review: a handler turning read-only on: the writes after it in the same poll refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    var sw: ReadOnlySwitch = .{ .ui = &s.ui };
+    try s.ui.methods.add(.{ .name = "app.lock", .writes = true }, &sw, ReadOnlySwitch.go);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.lock\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":7}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expectEqualStrings(Server.read_only_message, errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, app.console.zoom);
+}
+
+test "#1029 review: read-only seen drops every window's fires, not just the one building" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    const server = &s.server;
+    try server.fired.append(testing.allocator, .{ .window = 3, .name = try testing.allocator.dupe(u8, "open") });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    server.read_only = true;
+    _ = try server.takeFired(0, arena_state.allocator()); // window 0 builds while read-only
+    server.read_only = false;
+    try testing.expectEqual(0, (try server.takeFired(3, arena_state.allocator())).items.len);
+}
+
+test "#1027 review: a whole line past max_line closes the connection before its method runs" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    const pad = try testing.allocator.alloc(u8, Server.max_line + 1024);
+    defer testing.allocator.free(pad);
+    @memset(pad, 'a');
+    const line = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.set_zoom\",\"params\":{{\"zoom\":9,\"pad\":\"{s}\"}}}}", .{pad});
+    defer testing.allocator.free(line);
+    s.send(line);
+    try runConsole(&s, &app.console);
+    try runConsole(&s, &app.console);
+    try testing.expectEqual(1, app.console.zoom);
+}
+
+const BadWriter = struct {
+    console: *ConsoleApp,
+    fn go(a: *BadWriter, call: *Methods.Call) !void {
+        a.console.zoom = 6;
+        try call.out.writeAll("not-json");
+    }
+};
+
+test "#1027 review: a writing method answering what isn't JSON still asks a frame" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var app: MethodApp = .{};
+    var bad: BadWriter = .{ .console = &app.console };
+    try s.ui.methods.add(.{ .name = "app.bad", .writes = true }, &bad, BadWriter.go);
+    try runConsole(&s, &app.console);
+    s.server.methods = &s.ui.methods;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.bad\"}");
+    try testing.expect(try s.server.poll(&s.w, &.{}, .{}, 0)); // a frame asked
+    try testing.expectEqualStrings("result too large or not JSON", errorOf(try s.reply(arena_state.allocator())));
+}

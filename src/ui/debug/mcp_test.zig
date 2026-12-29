@@ -331,3 +331,43 @@ test "#1027: the app's methods are tools after zui's, named as MCP takes names; 
     const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app_nope\"}}", &w)).?;
     try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
 }
+
+/// Two app methods whose tool names would be one (#1027 review).
+const Clashing = struct {
+    fake: Fake = .{},
+    pub fn call(w: *Clashing, arena: std.mem.Allocator, method: []const u8, params: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
+        if (std.mem.eql(u8, method, "methods")) return .{ .result = "[{\"name\":\"app.a.b\",\"params\":{}},{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.c\",\"params\":{}}]" };
+        return w.fake.call(arena, method, params);
+    }
+};
+
+test "#1027 review: two methods that would share a tool name: neither listed nor called" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var w: Clashing = .{};
+    const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqualStrings("app_c", tools[tools.len - 1].object.get("name").?.string);
+    for (tools) |t| try testing.expect(!std.mem.eql(u8, t.object.get("name").?.string, "app_a_b"));
+    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app_a_b\"}}", &w)).?;
+    try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
+}
+
+const OnlyMore = struct {
+    pub fn callTool(_: @This(), _: std.mem.Allocator, _: []const u8, _: ?std.json.Value) error{OutOfMemory}![]const u8 {
+        return "{}";
+    }
+    pub fn moreTools(_: @This(), _: std.mem.Allocator) error{OutOfMemory}![]const mcp.Tool {
+        return &.{ .{ .name = "x", .description = "", .schema = "{}" }, .{ .name = "y", .description = "", .schema = "{}" } };
+    }
+};
+
+test "#1027 review: a server of no tools of its own lists the more tools as valid JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const r = (try mcp.handleWith(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .{ .name = "t", .instructions = "", .tools = &.{} }, OnlyMore{})).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(2, tools.len);
+}

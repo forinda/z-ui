@@ -151,6 +151,10 @@ clients: [max_clients]?Client = @splat(null),
 /// (`takeFired`), but input injected before is already the window's,
 /// heard like the user's own.
 read_only: bool = false,
+/// Where the app keeps it, read at each request (`Ui.run` points it at
+/// `Ui.debug_read_only`), so a handler turning it on refuses the writes
+/// after it in the same poll; null `read_only` alone.
+read_only_from: ?*const bool = null,
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
 /// Most reply bytes a client may leave unread: past it, it is dropped.
@@ -517,6 +521,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Target(W)`) are those open; a request goes to the one it names.
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
+    if (s.readOnly()) s.dropAllFired(); // #1029 review: none waits for writes to come back
     s.accept();
     // A closed window's actions, and those fired for it, go.
     for (&s.acts) |*slot| if (slot.*) |*a| {
@@ -561,6 +566,11 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
         while (!s.isWaiting(i) and roomForAll(targets)) {
             const c = &slot.*.?;
             const end = std.mem.indexOfScalarPos(u8, c.buf.items, done, '\n') orelse break;
+            if (end - done > max_line) { // a whole line too long: as a tail would be, before it runs
+                log.info("debug server: a line over {d} bytes; closing that connection", .{max_line});
+                s.drop(slot);
+                continue :clients;
+            }
             const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
             done = end + 1;
             if (line.len == 0) continue;
@@ -818,16 +828,28 @@ fn copyActions(s: *Server, items: *std.ArrayList(Act), arena: std.mem.Allocator,
 
 /// The actions clients fired for window `window`, copied into `arena`
 /// for its frame's `Frame.fired` (`Ui.begin`); taken only when all are.
-pub fn takeFired(s: *Server, window: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
+pub fn takeFired(s: *Server, win: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
-    // Read-only since they were let through (#1029): none run.
-    if (s.read_only) {
-        s.dropFired(window);
+    // Read-only since they were let through (#1029): none run, for
+    // any window (one not built meanwhile would run them later).
+    if (s.readOnly()) {
+        s.dropAllFired();
         return out;
     }
-    for (s.fired.items) |x| if (x.window == window) try out.append(arena, try arena.dupe(u8, x.name));
-    if (out.items.len > 0) s.dropFired(window);
+    for (s.fired.items) |x| if (x.window == win) try out.append(arena, try arena.dupe(u8, x.name));
+    if (out.items.len > 0) s.dropFired(win);
     return out;
+}
+
+/// Whether writes are refused now.
+fn readOnly(s: *const Server) bool {
+    return if (s.read_only_from) |p| p.* else s.read_only;
+}
+
+/// Forgets every action fired, for every window.
+fn dropAllFired(s: *Server) void {
+    for (s.fired.items) |x| s.gpa.free(x.name);
+    s.fired.clearRetainingCapacity();
 }
 
 /// Forgets the actions fired for `window`.
@@ -1259,7 +1281,7 @@ fn writes(m: []const u8) bool {
 
 /// A write let through (false: refused, answered); its time noted.
 fn mayWrite(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
-    if (s.read_only) {
+    if (s.readOnly()) {
         try s.replyError(client, id, -32000, read_only_message);
         return false;
     }
@@ -1396,7 +1418,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         const c = &s.clients[client].?;
         @memcpy(c.name[0..name.len], name);
         c.name_len = @intCast(name.len);
-        try s.replyResult(client, id, .{ .read_only = s.read_only });
+        try s.replyResult(client, id, .{ .read_only = s.readOnly() });
         return false;
     }
     if (std.mem.eql(u8, m, "stats")) {
@@ -1535,7 +1557,11 @@ fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocato
     switch (try Methods.run(e, arena, params)) {
         .ok => |json| try s.replyRaw(client, id, json),
         .invalid_params => return s.invalid(client, id),
-        .bad_result => return s.fail(client, id, -32603, "result too large or not JSON"),
+        .bad_result => {
+            // It ran: what it wrote may have changed things (#1027 review).
+            try s.replyError(client, id, -32603, "result too large or not JSON");
+            return e.writes;
+        },
         .failed => |why| {
             try s.replyErrorText(client, id, -32000, why);
             return e.writes; // it may have changed things before it failed
