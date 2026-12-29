@@ -26,6 +26,9 @@ pub const Error = error{
     TooLarge,
 } || std.mem.Allocator.Error;
 
+/// Most attributes one element has (past it `TooLarge`).
+pub const max_attrs = 256;
+
 /// How much `parse` takes on.
 pub const Options = struct {
     /// Most elements in the document.
@@ -180,6 +183,11 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Doc
                 const end = std.mem.indexOfScalarPos(u8, rest, i + 1, q) orelse return error.Malformed;
                 const raw = rest[i + 1 .. end];
                 if (std.mem.indexOfScalar(u8, raw, '<') != null) return error.Malformed;
+                // Well-formed XML names each attribute once (XML 1.0 3.1,
+                // "Unique Att Spec"); at most `max_attrs` an element, so
+                // the check stays small.
+                if (b.attrs.items.len >= max_attrs) return error.TooLarge;
+                for (b.attrs.items) |x| if (std.mem.eql(u8, x.name, an)) return error.Malformed;
                 var value: std.ArrayList(u8) = .empty;
                 try decode(a, &value, raw);
                 try b.attrs.append(a, .{ .name = an, .value = value.items });
@@ -345,4 +353,14 @@ test "mixed content: where each kid stands in its parent's text" {
     const root = doc.node(0);
     try testing.expectEqualStrings("abcde", root.text);
     try testing.expectEqualSlices(u32, &.{ 2, 3 }, root.kid_at);
+}
+
+test "#1023 review: an attribute twice is Malformed; past max_attrs on one element TooLarge" {
+    try std.testing.expectError(error.Malformed, parse(std.testing.allocator, "<a x=\"1\" y=\"2\" x=\"3\"/>", .{}));
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(std.testing.allocator);
+    try many.appendSlice(std.testing.allocator, "<a");
+    for (0..max_attrs + 1) |i| try many.print(std.testing.allocator, " a{d}=\"\"", .{i});
+    try many.appendSlice(std.testing.allocator, "/>");
+    try std.testing.expectError(error.TooLarge, parse(std.testing.allocator, many.items, .{}));
 }
