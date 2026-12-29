@@ -10,6 +10,47 @@ at the top of the next one.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+
+- **widgets:** a tab strip's drag is readable by an app's own drop target: zui.widgets.tab_drag_kind, TabDrag, no_tag, tabDragOf ([#1071](https://github.com/forinda/z-ui/pull/1071))
+- **win32:** menus, dropdowns, comboboxes and tooltips on windows of their own on Windows ([#1056](https://github.com/forinda/z-ui/pull/1056))
+- **win32:** several windows and dialog windows on Windows ([#1055](https://github.com/forinda/z-ui/pull/1055))
+- **win32:** an app-drawn title bar on Windows moves, resizes, maximizes and shows Snap Layouts ([#228](https://github.com/forinda/z-ui/pull/228))
+- **win32:** the clipboard, cursors and input methods on Windows ([#72](https://github.com/forinda/z-ui/pull/72))
+- **win32:** frames paced by the monitor's refresh rate, followed across monitors; a present puts only what changed ([#1066](https://github.com/forinda/z-ui/pull/1066))
+- **core:** child processes on Windows: spawned in a job so kill ends all they started, their output read without blocking (Sources.read), their exits heard once; the app's own handles watched ([#1064](https://github.com/forinda/z-ui/pull/1064))
+- **win32:** the desktop's theme, accent, contrast, motion, caret blink and double-click time on Windows, followed as they change; the title bar dark with a dark theme ([#1059](https://github.com/forinda/z-ui/pull/1059))
+- **platform:** app folders on Windows: config and data under %APPDATA%, cache and state under %LOCALAPPDATA%, made the user's alone ([#1054](https://github.com/forinda/z-ui/pull/1054))
+- **debug:** the debug server on Windows: AF_UNIX sockets, one event the window waits on ([#467](https://github.com/forinda/z-ui/pull/467))
+- **font:** font discovery on Windows: the user's and the system's fonts folders, systemDirs by OS ([#73](https://github.com/forinda/z-ui/pull/73))
+- **win32:** a Win32 window: GDI frames, messages as events, keys, mouse, wheel, text and per-monitor DPI (#70, #71)
+- **core:** wakes on Windows through an event object the window waits on ([#467](https://github.com/forinda/z-ui/pull/467))
+- **platform:** the user's recent files, as freedesktop's recently-used.xbel ([#1023](https://github.com/forinda/z-ui/pull/1023))
+- **debug:** clients listed with pid, name and last write; a read-only mode refusing changes ([#1029](https://github.com/forinda/z-ui/pull/1029))
+- **debug:** an app's own events in the events stream, kind app ([#1028](https://github.com/forinda/z-ui/pull/1028))
+- **debug:** an app's own debug-server methods, listed with their schemas, as MCP tools and zui call ([#1027](https://github.com/forinda/z-ui/pull/1027))
+
+### Fixed
+
+- **win32:** review of #72, #228, #1055, #1056: clipboard copies checked first, zeroed, refusals failing, own kinds keeping their length, pastes in the type asked; IME commits as one text; Windows' own caption buttons left to it; Restore leaving fullscreen; siblings freed, modal parents counted; popups on the anchor's monitor, inside it, capture loss heard; DIB color tables skipped; the maximize button where drawn
+- **platform:** on Windows the folders create makes for parents are the user's too, and a share written with forward slashes counts; a child's stdin watched writable is heard, an auto-reset event a wait took still heard, a pipe's wake never lost to another read (#1054 #1064 review)
+- **core:** on Windows a child's pipe read stopped is waited for by its own status, not the event the pipes share (#1064 review)
+- **platform:** on Windows app folders made the user's whether new or found, a new one removed when its ACL fails; Settings and Persisted make theirs that way; a path too long for the buffer refused before it's converted (#1054 review)
+- **win32:** frames paced by one deadline every wait keeps, an unchanged frame too; the keypad without Num Lock still the keypad; buttons held forgotten when capture goes elsewhere; public declarations documented (#70 #71 #467 review)
+- **debug:** a client's pid through sock.zig, so the debug server builds on Windows after #1029 (0 there for now)
+- **core:** a nudge on Windows marks the waker nudged as well as setting its event ([#467](https://github.com/forinda/z-ui/pull/467))
+- **debug:** the Windows debug socket is the current user's alone (a protected DACL) (#467 review)
+- **platform,debug:** recent files resolve each prefix through every element around it, however many bind it; a writing method that ran before memory ran out still counts as a write (#1023 #1029 review)
+- **platform:** recent files read the spec's namespaces as declared on any element down to them, keep the declarations of the info and metadata written again, write ours in prefixes that mean them there, compare fractions of any length, refuse days that aren't, and read the new text again before keeping it (#1023 review)
+- **debug:** app methods' tool names never shared nor passed to another method (`.` as `-`); a client's last write noted only once it's taken (#1027 #1029 review)
+- **platform:** recent files' list keeps the newest past max_items, wherever they are in the file (#1023 review)
+- **platform:** recent files keep what the touched bookmark held, know the spec's namespaces by URI, match a bookmark by its path, order times as times, refuse an exec not UTF-8 and a file past max_bytes; xml refuses an attribute twice (#1023 review)
+- **debug:** read-only seen at each request and drops every window's fires; call's params on one line; tool names never ambiguous; schemas and results within the depth zui-mcp reads; a whole line past max_line refused before it runs (#1027 #1029 review)
+- **debug:** an action fired before read-only was set doesn't run (#1029 review)
+- **debug:** an app event's JSON kept on one line in the events stream (#1028 review)
+
 ## [0.17.1] - 2026-12-28
 
 ### Fixed
@@ -823,7 +864,8 @@ For apps that followed zui's main branch before this release:
 - **Opening a window:** new `zui.Window.openFromEnv(gpa, init.environ_map, title)` does in one call what apps did with `wayland.Connection.socketPath`, `connect` and `wayland.Window.open`. Those three stay, for apps that connect some other way.
 - **Title bar setting:** `Ui.decorations` and `Ui.Decorations` are now `Ui.title_bar` and `Ui.TitleBar`.
 
-[Unreleased]: https://github.com/forinda/z-ui/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/forinda/z-ui/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/forinda/z-ui/releases/tag/v0.18.0
 [0.17.1]: https://github.com/forinda/z-ui/releases/tag/v0.17.1
 [0.17.0]: https://github.com/forinda/z-ui/releases/tag/v0.17.0
 [0.16.0]: https://github.com/forinda/z-ui/releases/tag/v0.16.0
