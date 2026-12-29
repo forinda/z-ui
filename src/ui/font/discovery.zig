@@ -20,6 +20,9 @@
 //!
 //! Directories follow the XDG Base Directory spec, as fontconfig does:
 //! https://specifications.freedesktop.org/basedir-spec/latest/
+//! On Windows (#73) the system's fonts folder and the one fonts a user
+//! installs without being an administrator go to (Windows 10 1809 on):
+//! https://learn.microsoft.com/en-us/windows/win32/gdi/font-installation-and-deletion
 //!
 //! Font files are untrusted: malformed ones are skipped, never fatal.
 
@@ -90,6 +93,34 @@ pub fn linuxDirs(arena: std.mem.Allocator, env: Env) error{OutOfMemory}![]const 
     var it = std.mem.tokenizeScalar(u8, nonEmpty(env.xdg_data_dirs) orelse "/usr/local/share:/usr/share", ':');
     while (it.next()) |d| try dirs.append(arena, try fontsIn(arena, d));
     return dirs.toOwnedSlice(arena);
+}
+
+/// Environment variables that place font directories on Windows.
+pub const WindowsEnv = struct {
+    windir: ?[]const u8 = null,
+    local_app_data: ?[]const u8 = null,
+};
+
+/// Font directories on Windows, most personal first: the user's own
+/// (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`, where a font installed
+/// for one user goes), then the system's (`%WINDIR%\Fonts`, else
+/// `C:\Windows\Fonts`). Strings are allocated in `arena`.
+// ponytail: fonts the registry names elsewhere
+// (HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts with a
+// full path) aren't listed; read it if an installer is found doing so.
+pub fn windowsDirs(arena: std.mem.Allocator, env: WindowsEnv) error{OutOfMemory}![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    if (nonEmpty(env.local_app_data)) |d| try dirs.append(arena, try std.fmt.allocPrint(arena, "{s}\\Microsoft\\Windows\\Fonts", .{std.mem.trimEnd(u8, d, "\\/")}));
+    const windir = nonEmpty(env.windir) orelse "C:\\Windows";
+    try dirs.append(arena, try std.fmt.allocPrint(arena, "{s}\\Fonts", .{std.mem.trimEnd(u8, windir, "\\/")}));
+    return dirs.toOwnedSlice(arena);
+}
+
+/// This system's font directories from its environment: `windowsDirs`
+/// on Windows, else `linuxDirs` (the XDG layout).
+pub fn systemDirs(arena: std.mem.Allocator, env: *const std.process.Environ.Map) error{OutOfMemory}![]const []const u8 {
+    if (builtin.os.tag == .windows) return windowsDirs(arena, .{ .windir = env.get("WINDIR"), .local_app_data = env.get("LOCALAPPDATA") });
+    return linuxDirs(arena, .{ .home = env.get("HOME"), .xdg_data_home = env.get("XDG_DATA_HOME"), .xdg_data_dirs = env.get("XDG_DATA_DIRS") });
 }
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
@@ -876,6 +907,33 @@ test "Linux font directories follow XDG with defaults" {
     try testing.expectEqualStrings("/b/fonts", custom[3]);
 
     try testing.expectEqual(2, (try linuxDirs(a, .{})).len); // no home: system dirs only
+}
+
+test "#73: Windows font directories: the user's, then the system's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const both = try windowsDirs(a, .{ .windir = "D:\\Win\\", .local_app_data = "C:\\Users\\u\\AppData\\Local" });
+    try testing.expectEqual(2, both.len);
+    try testing.expectEqualStrings("C:\\Users\\u\\AppData\\Local\\Microsoft\\Windows\\Fonts", both[0]);
+    try testing.expectEqualStrings("D:\\Win\\Fonts", both[1]);
+    const none = try windowsDirs(a, .{ .local_app_data = "" });
+    try testing.expectEqual(1, none.len);
+    try testing.expectEqualStrings("C:\\Windows\\Fonts", none[0]);
+}
+
+test "#73: on Windows the system's fonts are found and read" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var env = try std.testing.environ.createMap(testing.allocator);
+    defer env.deinit();
+    const dirs = try systemDirs(arena.allocator(), &env);
+    var cat = try scan(testing.allocator, testing.io, dirs);
+    defer cat.deinit();
+    var arial = false;
+    for (cat.entries.items) |e| arial = arial or std.ascii.eqlIgnoreCase(e.family, "Arial");
+    try testing.expect(arial); // every Windows has it
 }
 
 /// A temp dir with fonts: a/Test.ttf (Test Sans), a/b/Pair.TTC (Mono

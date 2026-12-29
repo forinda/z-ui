@@ -25,6 +25,7 @@
 // while its thread holds the lock deadlocks.
 
 const std = @import("std");
+const sock = @import("sock.zig");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 
@@ -63,9 +64,10 @@ pub const Ring = struct {
     used: usize = 0,
     first: u64 = 0,
     next_seq: u64 = 0,
-    /// The eventfd written when a line comes while `followers` > 0 and
-    /// none is owed (`signalled`); -1 none (under `lock`).
-    wake_fd: linux.fd_t = -1,
+    /// The eventfd (Windows: event) written when a line comes while
+    /// `followers` > 0 and none is owed (`signalled`); none `no_handle`
+    /// (under `lock`).
+    wake_fd: sock.Handle = sock.no_handle,
     followers: u32 = 0,
     signalled: bool = false,
 
@@ -111,12 +113,9 @@ pub const Ring = struct {
         _ = r.put(at, t);
         r.used += need;
         r.next_seq += 1;
-        if (r.followers > 0 and r.wake_fd >= 0 and !r.signalled) {
+        if (r.followers > 0 and r.wake_fd != sock.no_handle and !r.signalled) {
             r.signalled = true;
-            if (builtin.os.tag == .linux) {
-                const one: u64 = 1;
-                _ = linux.write(r.wake_fd, std.mem.asBytes(&one), 8);
-            }
+            sock.signal(r.wake_fd);
         }
     }
 
@@ -181,7 +180,7 @@ pub const Ring = struct {
 
     /// Wakes `fd` (an eventfd) when lines come while followers wait;
     /// -1 stops it.
-    pub fn attach(r: *Ring, fd: linux.fd_t) void {
+    pub fn attach(r: *Ring, fd: sock.Handle) void {
         r.acquire();
         defer r.release();
         r.wake_fd = fd;
@@ -199,22 +198,19 @@ pub const Ring = struct {
     /// writes it again.
     /// Both under the lock, so a line coming between them can't leave
     /// the flag set with the eventfd empty (no wake again).
-    pub fn heard(r: *Ring, fd: linux.fd_t, rearm: bool) void {
+    pub fn heard(r: *Ring, fd: sock.Handle, rearm: bool) void {
         r.acquire();
         defer r.release();
-        if (builtin.os.tag == .linux and fd >= 0) {
-            var n: u64 = 0;
-            _ = linux.read(fd, std.mem.asBytes(&n), 8); // nonblocking
-        }
+        sock.drain(fd);
         if (rearm and fd == r.wake_fd) r.signalled = false;
     }
 
     /// Stops waking `fd`, unless another took its place.
-    pub fn detach(r: *Ring, fd: linux.fd_t) void {
+    pub fn detach(r: *Ring, fd: sock.Handle) void {
         r.acquire();
         defer r.release();
         if (r.wake_fd != fd) return;
-        r.wake_fd = -1;
+        r.wake_fd = sock.no_handle;
         r.signalled = false;
     }
 };

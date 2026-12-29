@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+
+//! The Win32 calls the Windows backend makes (#70, #71, #467):
+//! user32 (windows, messages, input, DPI), gdi32 (putting pixels on a
+//! window) and the kernel32 calls std doesn't bind. Declared here as
+//! the SDK's headers write them, x64 and ARM64 alike; referenced only
+//! when building for Windows.
+//!
+//! Spec: https://learn.microsoft.com/en-us/windows/win32/api/winuser/
+//! https://learn.microsoft.com/en-us/windows/win32/api/wingdi/
+
+const std = @import("std");
+
+/// A window handle.
+pub const HWND = *opaque {};
+/// A module handle (the program's, for its window class).
+pub const HINSTANCE = *opaque {};
+/// A device context: where GDI draws.
+pub const HDC = *opaque {};
+/// A cursor handle.
+pub const HCURSOR = *opaque {};
+/// A kernel object handle (events, files).
+pub const HANDLE = *anyopaque;
+/// Win32's BOOL: nonzero is true.
+pub const BOOL = c_int;
+/// A message's first parameter.
+pub const WPARAM = usize;
+/// A message's second parameter.
+pub const LPARAM = isize;
+/// What a window procedure returns.
+pub const LRESULT = isize;
+
+/// A window procedure: what each message to the window is handed to.
+pub const WNDPROC = *const fn (HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+
+/// A point in pixels.
+pub const POINT = extern struct { x: i32 = 0, y: i32 = 0 };
+/// A rectangle in pixels, right and bottom past its last pixel.
+pub const RECT = extern struct { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 };
+
+/// A window class: its procedure, cursor and name (`RegisterClassExW`).
+pub const WNDCLASSEXW = extern struct {
+    cbSize: u32 = @sizeOf(WNDCLASSEXW),
+    style: u32 = 0,
+    lpfnWndProc: WNDPROC,
+    cbClsExtra: i32 = 0,
+    cbWndExtra: i32 = 0,
+    hInstance: ?HINSTANCE = null,
+    hIcon: ?*anyopaque = null,
+    hCursor: ?HCURSOR = null,
+    hbrBackground: ?*anyopaque = null,
+    lpszMenuName: ?[*:0]const u16 = null,
+    lpszClassName: [*:0]const u16,
+    hIconSm: ?*anyopaque = null,
+};
+
+/// A message as `PeekMessageW` gives it.
+pub const MSG = extern struct {
+    hwnd: ?HWND = null,
+    message: u32 = 0,
+    wParam: WPARAM = 0,
+    lParam: LPARAM = 0,
+    time: u32 = 0,
+    pt: POINT = .{},
+    lPrivate: u32 = 0,
+};
+
+/// What `BeginPaint` fills.
+pub const PAINTSTRUCT = extern struct {
+    hdc: ?HDC = null,
+    fErase: BOOL = 0,
+    rcPaint: RECT = .{},
+    fRestore: BOOL = 0,
+    fIncUpdate: BOOL = 0,
+    rgbReserved: [32]u8 = @splat(0),
+};
+
+/// `TrackMouseEvent`'s ask: a `WM_MOUSELEAVE` when the pointer goes.
+pub const TRACKMOUSEEVENT = extern struct {
+    cbSize: u32 = @sizeOf(TRACKMOUSEEVENT),
+    dwFlags: u32,
+    hwndTrack: HWND,
+    dwHoverTime: u32 = 0,
+};
+
+/// A device-independent bitmap's header: size, 32 bits a pixel, no compression.
+pub const BITMAPINFOHEADER = extern struct {
+    biSize: u32 = @sizeOf(BITMAPINFOHEADER),
+    biWidth: i32,
+    biHeight: i32,
+    biPlanes: u16 = 1,
+    biBitCount: u16 = 32,
+    biCompression: u32 = 0, // BI_RGB
+    biSizeImage: u32 = 0,
+    biXPelsPerMeter: i32 = 0,
+    biYPelsPerMeter: i32 = 0,
+    biClrUsed: u32 = 0,
+    biClrImportant: u32 = 0,
+};
+
+/// A DIB's header and (unused) color table: `SetDIBitsToDevice`'s description of the pixels.
+pub const BITMAPINFO = extern struct {
+    bmiHeader: BITMAPINFOHEADER,
+    bmiColors: [1]u32 = .{0},
+};
+
+// Messages.
+/// The `WM_DESTROY` message.
+pub const WM_DESTROY = 0x0002;
+/// The `WM_SIZE` message.
+pub const WM_SIZE = 0x0005;
+/// The `WM_SETFOCUS` message.
+pub const WM_SETFOCUS = 0x0007;
+/// The `WM_KILLFOCUS` message.
+pub const WM_KILLFOCUS = 0x0008;
+/// The `WM_PAINT` message.
+pub const WM_PAINT = 0x000F;
+/// The `WM_CLOSE` message.
+pub const WM_CLOSE = 0x0010;
+/// The `WM_ERASEBKGND` message.
+pub const WM_ERASEBKGND = 0x0014;
+/// The `WM_ACTIVATEAPP` message.
+pub const WM_ACTIVATEAPP = 0x001C;
+/// The `WM_SETCURSOR` message.
+pub const WM_SETCURSOR = 0x0020;
+/// The `WM_GETMINMAXINFO` message.
+pub const WM_GETMINMAXINFO = 0x0024;
+/// The `WM_KEYDOWN` message.
+pub const WM_KEYDOWN = 0x0100;
+/// The `WM_KEYUP` message.
+pub const WM_KEYUP = 0x0101;
+/// The `WM_CHAR` message.
+pub const WM_CHAR = 0x0102;
+/// The `WM_SYSKEYDOWN` message.
+pub const WM_SYSKEYDOWN = 0x0104;
+/// The `WM_SYSKEYUP` message.
+pub const WM_SYSKEYUP = 0x0105;
+/// The `WM_SYSCHAR` message.
+pub const WM_SYSCHAR = 0x0106;
+/// The `WM_MOUSEMOVE` message.
+pub const WM_MOUSEMOVE = 0x0200;
+/// The `WM_LBUTTONDOWN` message.
+pub const WM_LBUTTONDOWN = 0x0201;
+/// The `WM_LBUTTONUP` message.
+pub const WM_LBUTTONUP = 0x0202;
+/// The `WM_RBUTTONDOWN` message.
+pub const WM_RBUTTONDOWN = 0x0204;
+/// The `WM_RBUTTONUP` message.
+pub const WM_RBUTTONUP = 0x0205;
+/// The `WM_MBUTTONDOWN` message.
+pub const WM_MBUTTONDOWN = 0x0207;
+/// The `WM_MBUTTONUP` message.
+pub const WM_MBUTTONUP = 0x0208;
+/// The `WM_MOUSEWHEEL` message.
+pub const WM_MOUSEWHEEL = 0x020A;
+/// The `WM_XBUTTONDOWN` message.
+pub const WM_XBUTTONDOWN = 0x020B;
+/// The `WM_XBUTTONUP` message.
+pub const WM_XBUTTONUP = 0x020C;
+/// The `WM_MOUSEHWHEEL` message.
+pub const WM_MOUSEHWHEEL = 0x020E;
+/// The `WM_CAPTURECHANGED` message.
+pub const WM_CAPTURECHANGED = 0x0215;
+/// The `WM_MOUSELEAVE` message.
+pub const WM_MOUSELEAVE = 0x02A3;
+/// The `WM_DPICHANGED` message.
+pub const WM_DPICHANGED = 0x02E0;
+/// The `WM_USER` message.
+pub const WM_USER = 0x0400;
+
+/// `WM_GETMINMAXINFO`'s sizes: the window's least and greatest track sizes.
+pub const MINMAXINFO = extern struct {
+    ptReserved: POINT = .{},
+    ptMaxSize: POINT = .{},
+    ptMaxPosition: POINT = .{},
+    ptMinTrackSize: POINT = .{},
+    ptMaxTrackSize: POINT = .{},
+};
+
+/// A top-level window with a title bar, borders and the system's buttons.
+pub const WS_OVERLAPPEDWINDOW = 0x00CF0000;
+/// The system picks the place.
+pub const CW_USEDEFAULT: i32 = @bitCast(@as(u32, 0x80000000));
+/// Repaint when the width changes.
+pub const CS_HREDRAW = 0x0002;
+/// Repaint when the height changes.
+pub const CS_VREDRAW = 0x0001;
+/// Each window its own device context.
+pub const CS_OWNDC = 0x0020;
+/// `ShowWindow`: show it as it is.
+pub const SW_SHOW = 5;
+/// `PeekMessageW`: take the message off the queue.
+pub const PM_REMOVE = 0x0001;
+/// Any message wakes the wait.
+pub const QS_ALLINPUT = 0x04FF;
+/// Wake for messages already in the queue too.
+pub const MWMO_INPUTAVAILABLE = 0x0004;
+/// The first handle waited on was signaled; the next ones follow it.
+pub const WAIT_OBJECT_0 = 0;
+/// A wait's time ran out.
+pub const WAIT_TIMEOUT = 258;
+/// Wait as long as it takes.
+pub const INFINITE: u32 = 0xFFFFFFFF;
+/// The window's spare pointer: its `Window`.
+pub const GWLP_USERDATA = -21;
+/// `SetWindowPos`: keep its place in the stack.
+pub const SWP_NOZORDER = 0x0004;
+/// `SetWindowPos`: don't activate it.
+pub const SWP_NOACTIVATE = 0x0010;
+/// `SetWindowPos`: keep its position.
+pub const SWP_NOMOVE = 0x0002;
+/// Track the pointer leaving.
+pub const TME_LEAVE = 0x0002;
+/// A DIB's colors are RGB values, not palette indices.
+pub const DIB_RGB_COLORS = 0;
+/// `WM_SETCURSOR`: the pointer is over the client area.
+pub const HTCLIENT = 1;
+/// The standard arrow cursor.
+pub const IDC_ARROW: usize = 32512;
+/// `RegisterClassExW`: the class is registered already (another window).
+pub const ERROR_CLASS_ALREADY_EXISTS = 1410;
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+pub const per_monitor_v2: isize = -4;
+
+/// Virtual key `VK_SHIFT`.
+pub const VK_SHIFT = 0x10;
+/// Virtual key `VK_CONTROL`.
+pub const VK_CONTROL = 0x11;
+/// Virtual key `VK_MENU`.
+pub const VK_MENU = 0x12;
+/// Virtual key `VK_CAPITAL`.
+pub const VK_CAPITAL = 0x14;
+/// Virtual key `VK_LWIN`.
+pub const VK_LWIN = 0x5B;
+/// Virtual key `VK_RWIN`.
+pub const VK_RWIN = 0x5C;
+/// Virtual key `VK_NUMLOCK`.
+pub const VK_NUMLOCK = 0x90;
+/// Virtual key `VK_LCONTROL`.
+pub const VK_LCONTROL = 0xA2;
+/// Virtual key `VK_RMENU`.
+pub const VK_RMENU = 0xA5;
+/// Virtual key `VK_F4`.
+pub const VK_F4 = 0x73;
+/// A key carrying a Unicode character from an input method or `SendInput`: its text comes as `WM_CHAR`.
+pub const VK_PACKET = 0xE7;
+
+/// `RegisterClassExW` (user32).
+pub extern "user32" fn RegisterClassExW(*const WNDCLASSEXW) callconv(.winapi) u16;
+/// `CreateWindowExW` (user32).
+pub extern "user32" fn CreateWindowExW(ex_style: u32, class: [*:0]const u16, name: [*:0]const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: ?HWND, menu: ?*anyopaque, instance: ?HINSTANCE, param: ?*anyopaque) callconv(.winapi) ?HWND;
+/// `DefWindowProcW` (user32).
+pub extern "user32" fn DefWindowProcW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+/// `DestroyWindow` (user32).
+pub extern "user32" fn DestroyWindow(HWND) callconv(.winapi) BOOL;
+/// `ShowWindow` (user32).
+pub extern "user32" fn ShowWindow(HWND, i32) callconv(.winapi) BOOL;
+/// `PeekMessageW` (user32).
+pub extern "user32" fn PeekMessageW(*MSG, ?HWND, u32, u32, u32) callconv(.winapi) BOOL;
+/// `TranslateMessage` (user32).
+pub extern "user32" fn TranslateMessage(*const MSG) callconv(.winapi) BOOL;
+/// `DispatchMessageW` (user32).
+pub extern "user32" fn DispatchMessageW(*const MSG) callconv(.winapi) LRESULT;
+/// `MsgWaitForMultipleObjectsEx` (user32).
+pub extern "user32" fn MsgWaitForMultipleObjectsEx(count: u32, handles: ?[*]const HANDLE, ms: u32, wake_mask: u32, flags: u32) callconv(.winapi) u32;
+/// `GetDC` (user32).
+pub extern "user32" fn GetDC(?HWND) callconv(.winapi) ?HDC;
+/// `ReleaseDC` (user32).
+pub extern "user32" fn ReleaseDC(?HWND, HDC) callconv(.winapi) i32;
+/// `BeginPaint` (user32).
+pub extern "user32" fn BeginPaint(HWND, *PAINTSTRUCT) callconv(.winapi) ?HDC;
+/// `EndPaint` (user32).
+pub extern "user32" fn EndPaint(HWND, *const PAINTSTRUCT) callconv(.winapi) BOOL;
+/// `GetClientRect` (user32).
+pub extern "user32" fn GetClientRect(HWND, *RECT) callconv(.winapi) BOOL;
+/// `SetWindowTextW` (user32).
+pub extern "user32" fn SetWindowTextW(HWND, [*:0]const u16) callconv(.winapi) BOOL;
+/// `SetWindowLongPtrW` (user32).
+pub extern "user32" fn SetWindowLongPtrW(HWND, i32, isize) callconv(.winapi) isize;
+/// `GetWindowLongPtrW` (user32).
+pub extern "user32" fn GetWindowLongPtrW(HWND, i32) callconv(.winapi) isize;
+/// `SetWindowPos` (user32).
+pub extern "user32" fn SetWindowPos(HWND, ?HWND, i32, i32, i32, i32, u32) callconv(.winapi) BOOL;
+/// `GetDpiForWindow` (user32).
+pub extern "user32" fn GetDpiForWindow(HWND) callconv(.winapi) u32;
+/// `SetProcessDpiAwarenessContext` (user32).
+pub extern "user32" fn SetProcessDpiAwarenessContext(isize) callconv(.winapi) BOOL;
+/// `AdjustWindowRectExForDpi` (user32).
+pub extern "user32" fn AdjustWindowRectExForDpi(*RECT, style: u32, menu: BOOL, ex_style: u32, dpi: u32) callconv(.winapi) BOOL;
+/// `GetKeyState` (user32).
+pub extern "user32" fn GetKeyState(i32) callconv(.winapi) i16;
+/// `TrackMouseEvent` (user32).
+pub extern "user32" fn TrackMouseEvent(*TRACKMOUSEEVENT) callconv(.winapi) BOOL;
+/// `SetCapture` (user32).
+pub extern "user32" fn SetCapture(HWND) callconv(.winapi) ?HWND;
+/// `ReleaseCapture` (user32).
+pub extern "user32" fn ReleaseCapture() callconv(.winapi) BOOL;
+/// `LoadCursorW` (user32).
+pub extern "user32" fn LoadCursorW(?HINSTANCE, usize) callconv(.winapi) ?HCURSOR;
+/// `PostMessageW` (user32).
+pub extern "user32" fn PostMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) BOOL;
+/// `SendMessageW` (user32).
+pub extern "user32" fn SendMessageW(HWND, u32, WPARAM, LPARAM) callconv(.winapi) LRESULT;
+
+/// `SetDIBitsToDevice` (gdi32).
+pub extern "gdi32" fn SetDIBitsToDevice(HDC, x: i32, y: i32, w: u32, h: u32, src_x: i32, src_y: i32, start_scan: u32, lines: u32, bits: *const anyopaque, info: *const BITMAPINFO, use: u32) callconv(.winapi) i32;
+
+/// `GetModuleHandleW` (kernel32).
+pub extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(.winapi) ?HINSTANCE;
+/// `CreateEventW` (kernel32).
+pub extern "kernel32" fn CreateEventW(attrs: ?*anyopaque, manual_reset: BOOL, initial: BOOL, name: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
+/// `SetEvent` (kernel32).
+pub extern "kernel32" fn SetEvent(HANDLE) callconv(.winapi) BOOL;
+/// `ResetEvent` (kernel32).
+pub extern "kernel32" fn ResetEvent(HANDLE) callconv(.winapi) BOOL;
+/// `CloseHandle` (kernel32).
+pub extern "kernel32" fn CloseHandle(HANDLE) callconv(.winapi) BOOL;
+/// `WaitForSingleObject` (kernel32).
+pub extern "kernel32" fn WaitForSingleObject(HANDLE, ms: u32) callconv(.winapi) u32;
+/// `GetTickCount64` (kernel32).
+pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+/// `GetLastError` (kernel32).
+pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
+
+/// The low 16 bits of a message parameter.
+pub fn lo(x: usize) u16 {
+    return @truncate(x);
+}
+
+/// The high 16 bits of a message parameter.
+pub fn hi(x: usize) u16 {
+    return @truncate(x >> 16);
+}

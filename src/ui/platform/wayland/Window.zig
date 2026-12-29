@@ -7606,6 +7606,9 @@ test "#808: a lock: a surface for each output at its size, keys there; unlocked,
     try testing.expect(b.lock_output == f.output_id or b.lock_output == f.output2_id);
     try testing.expectEqual(1920, a.width);
     try testing.expectEqual(1080, a.height);
+    // The ack went out while the last roundtrip read the configure, after
+    // its sync: one more roundtrip, so the compositor has logged it.
+    try settle(&w);
     var r = try f.logged(f.find(0, a.lock_surface, 1) orelse return error.TestExpectedAck, a.lock_surface, 1);
     try testing.expectEqual(80, try r.uint());
     try testing.expectEqual(null, f.find(0, a.surface, 6)); // nothing committed before a frame

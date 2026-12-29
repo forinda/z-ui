@@ -125,6 +125,7 @@ const png = @import("../render/png.zig");
 const semantics = @import("../core/semantics.zig");
 const audit = @import("../core/audit.zig");
 const Log = @import("log.zig");
+const sock = @import("sock.zig");
 const Events = @import("events.zig");
 const Values = @import("Values.zig");
 const Methods = @import("Methods.zig");
@@ -137,11 +138,13 @@ const log = std.log.scoped(.core);
 
 gpa: std.mem.Allocator,
 /// The listening socket, and its path (removed on `deinit`).
-listener: linux.fd_t,
+listener: sock.Fd = sock.no_fd,
 path: [:0]u8,
 /// Readable when the listener or a client is: windows that wait on fds
-/// watch it (`Window.watch_fds`), so a request wakes the frame loop.
-epoll: linux.fd_t,
+/// watch it (`Window.watch_fds`), so a request wakes the frame loop. On
+/// Windows (#467) an event object the window waits on
+/// (`Window.watch_events`), set by every socket (`sock.zig`).
+epoll: sock.Handle = sock.no_handle,
 clients: [max_clients]?Client = @splat(null),
 /// Refuses every request that changes the app (#1029): `click`, `type`,
 /// `key`, `scroll`, `fire`, `set` and app methods that write, each
@@ -167,7 +170,7 @@ paused: bool = false,
 log_ring: *Log.Ring = &Log.ring,
 /// An eventfd in `epoll` the ring writes when a line comes for a
 /// follower; -1 when none could be made (lines then wait for the loop).
-wake: linux.fd_t = -1,
+wake: sock.Handle = sock.no_handle,
 /// `wake` is the ring's (`Ring.attach`).
 attached: bool = false,
 /// The last turn's lines or events ran out of memory: not `pending`, so
@@ -261,7 +264,7 @@ pub const max_clients = 4;
 const max_events = max_text / (Event.Text.max_text - 3) + 8;
 
 const Client = struct {
-    fd: linux.fd_t,
+    fd: sock.Fd,
     /// What came in and isn't handled yet.
     buf: std.ArrayList(u8) = .empty,
     /// The client closed its end: what it sent is still handled and
@@ -378,38 +381,22 @@ pub const ListenError = error{ NameTooLong, SystemResources, AddressInUse, Acces
 /// nobody listens on (left by a crash) is replaced; anything else there
 /// (a file, a live server) is `AddressInUse`.
 pub fn listen(gpa: std.mem.Allocator, path: []const u8) ListenError!Server {
-    var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
-    if (path.len >= addr.path.len) return error.NameTooLong;
-    @memcpy(addr.path[0..path.len], path);
+    if (path.len > sock.max_path) return error.NameTooLong;
     const owned = try gpa.dupeSentinel(u8, path, 0);
     errdefer gpa.free(owned);
-    try removeStale(owned, &addr);
-
-    const fd: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0)));
-    errdefer _ = linux.close(fd);
-    _ = try check(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un)));
-    errdefer _ = linux.unlink(owned);
-    // XDG_RUNTIME_DIR is the user's already; the socket is too.
-    _ = try check(linux.fchmodat(linux.AT.FDCWD, owned, 0o600));
-    _ = try check(linux.listen(fd, 4));
-    const ep: linux.fd_t = @intCast(try check(linux.epoll_create1(linux.EPOLL.CLOEXEC)));
-    errdefer _ = linux.close(ep);
-    try watch(ep, fd);
-    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
-    var wake: linux.fd_t = -1;
-    if (linux.errno(rc) == .SUCCESS) {
-        wake = @intCast(rc);
-        watch(ep, wake) catch {
-            _ = linux.close(wake);
-            wake = -1;
-        };
+    const fd = try sock.listenAt(owned);
+    errdefer {
+        sock.close(fd);
+        sock.unlink(owned);
     }
-    if (wake < 0) log.info("debug server: no eventfd; log lines from other threads wait for the loop", .{});
-    errdefer if (wake >= 0) {
-        _ = linux.close(wake);
-    };
+    const ep = try sock.readyInit();
+    errdefer sock.readyClose(ep);
+    try sock.watch(ep, fd);
+    const wake = sock.wakeInit(ep);
+    if (wake == sock.no_handle) log.info("debug server: no eventfd; log lines from other threads wait for the loop", .{});
+    errdefer sock.wakeClose(wake);
     const event_buf = try gpa.alloc(u8, event_ring_bytes);
-    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf, .pid = linux.getpid() };
+    return .{ .gpa = gpa, .listener = fd, .path = owned, .epoll = ep, .wake = wake, .event_ring = .init(event_buf), .event_buf = event_buf, .pid = sock.pid() };
 }
 
 /// When a debug server may start without the app asking (#944):
@@ -452,7 +439,7 @@ pub fn listenRuntime(gpa: std.mem.Allocator, env: *const std.process.Environ.Map
     var id_buf: [discover.max_app_id]u8 = undefined;
     const id = discover.appIdOf(&id_buf, app_id);
     var path_buf: [discover.max_path]u8 = undefined;
-    const path = try discover.socketPath(&path_buf, runtime, id, linux.getpid());
+    const path = try discover.socketPath(&path_buf, runtime, id, sock.pid());
     var s = try listen(gpa, path);
     s.setAppId(id);
     log.info("debug server at {s}", .{path});
@@ -470,24 +457,6 @@ pub fn appId(s: *const Server) []const u8 {
     return s.app_id_buf[0..s.app_id_len];
 }
 
-/// Removes the socket at `path` if no one listens on it.
-fn removeStale(path: [:0]const u8, addr: *const linux.sockaddr.un) ListenError!void {
-    var st: linux.Statx = undefined;
-    switch (linux.errno(linux.statx(linux.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &st))) {
-        .NOENT => return,
-        .SUCCESS => {},
-        .ACCES, .PERM => return error.AccessDenied,
-        .NAMETOOLONG => return error.NameTooLong,
-        else => return error.Unexpected,
-    }
-    if (st.mode & linux.S.IFMT != linux.S.IFSOCK) return error.AddressInUse;
-    const probe: linux.fd_t = @intCast(try check(linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0)));
-    defer _ = linux.close(probe);
-    // A live server takes the connection; a stale socket refuses it.
-    if (linux.errno(linux.connect(probe, addr, @sizeOf(linux.sockaddr.un))) != .CONNREFUSED) return error.AddressInUse;
-    _ = linux.unlink(path);
-}
-
 /// Closes every connection and removes the socket.
 pub fn deinit(s: *Server) void {
     for (&s.clients) |*c| if (c.*) |_| s.drop(c);
@@ -497,11 +466,11 @@ pub fn deinit(s: *Server) void {
     for (s.fired.items) |x| s.gpa.free(x.name);
     s.fired.deinit(s.gpa);
     if (s.attached) s.log_ring.detach(s.wake);
-    if (s.wake >= 0) _ = linux.close(s.wake);
+    sock.wakeClose(s.wake);
     s.gpa.free(s.event_buf);
-    _ = linux.close(s.epoll);
-    _ = linux.close(s.listener);
-    _ = linux.unlink(s.path);
+    sock.readyClose(s.epoll);
+    sock.close(s.listener);
+    sock.unlink(s.path);
     s.gpa.free(s.path);
     s.* = undefined;
 }
@@ -522,6 +491,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
     if (s.readOnly()) s.dropAllFired(); // #1029 review: none waits for writes to come back
+    sock.reset(s.epoll); // what comes from here on wakes the next wait
     s.accept();
     // A closed window's actions, and those fired for it, go.
     for (&s.acts) |*slot| if (slot.*) |*a| {
@@ -555,7 +525,7 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
         if (!s.flush(slot)) continue;
         if (slot.*.?.eof) {
             // Gone altogether, not just done sending: nobody reads replies.
-            if (hungUp(slot.*.?.fd)) {
+            if (sock.hungUp(slot.*.?.fd)) {
                 s.drop(slot);
                 continue;
             }
@@ -590,7 +560,7 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
     // Drained, and armed again only for a follower with room (after the
     // flushes): one held at its window is woken by EPOLLOUT, not by
     // each line. Lines from here on are streamed now or wake the loop.
-    if (s.wake >= 0) s.log_ring.heard(s.wake, s.followerHasRoom());
+    if (s.wake != sock.no_handle) s.log_ring.heard(s.wake, s.followerHasRoom());
     s.log_failed = false;
     s.streamAll(.logs);
     s.streamAll(.events);
@@ -995,7 +965,7 @@ fn logsRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.Obj
     defer s.gpa.free(lines.json);
     try s.replyResult(client, id, Raw{ .json = lines.json });
     s.setFollow(client, if (follows) .{ .wants = .{ .logs = filter }, .cursor = lines.next } else null, .logs);
-    if (follows and !s.attached and s.wake >= 0) {
+    if (follows and !s.attached and s.wake != sock.no_handle) {
         s.log_ring.attach(s.wake);
         s.attached = true;
     }
@@ -1122,13 +1092,6 @@ fn roomFor(window: anytype, queued: usize) bool {
 fn roomForAll(targets: anytype) bool {
     for (targets) |t| if (!roomFor(t.window, t.queued)) return false;
     return true;
-}
-
-/// Whether the other end closed the connection altogether.
-fn hungUp(fd: linux.fd_t) bool {
-    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
-    if (linux.poll(&pfd, 1, 0) != 1) return false;
-    return pfd[0].revents & (linux.POLL.HUP | linux.POLL.ERR) != 0;
 }
 
 /// Answers the `screenshot`s waiting: `draw` renders the frame just built
@@ -1262,16 +1225,6 @@ pub fn clientList(s: *const Server, out: *[max_clients]ClientInfo) []ClientInfo 
     return out[0..n];
 }
 
-/// SO_PEERCRED's answer (`struct ucred`).
-const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
-
-fn peerPid(fd: linux.fd_t) i32 {
-    var cred: Ucred = undefined;
-    var len: linux.socklen_t = @sizeOf(Ucred);
-    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS or len != @sizeOf(Ucred)) return 0;
-    return @max(cred.pid, 0);
-}
-
 /// Whether request `m` changes the app; an app method's own `writes`
 /// are its (`appMethod`).
 fn writes(m: []const u8) bool {
@@ -1297,33 +1250,30 @@ fn wrote(s: *Server, client: usize) void {
 
 fn accept(s: *Server) void {
     while (true) {
-        const rc = linux.accept4(s.listener, null, null, linux.SOCK.CLOEXEC);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {},
-            .INTR => continue,
-            .MFILE, .NFILE, .NOBUFS, .NOMEM => {
+        const fd = switch (sock.accept(s.listener)) {
+            .fd => |fd| fd,
+            .none => return,
+            .exhausted => {
                 // The connection stays queued and the listener readable:
                 // stop watching it until a client goes.
                 log.warn("debug server: out of fds; not accepting until a client closes", .{});
-                _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, s.listener, null);
+                sock.unwatch(s.epoll, s.listener);
                 s.paused = true;
                 return;
             },
-            else => return, // EAGAIN: no more
-        }
-        const fd: linux.fd_t = @intCast(rc);
+        };
         const slot = for (&s.clients) |*c| {
             if (c.* == null) break c;
         } else {
             log.info("debug server: {d} clients already; refusing another", .{max_clients});
-            _ = linux.close(fd);
+            sock.close(fd);
             continue;
         };
-        watch(s.epoll, fd) catch {
-            _ = linux.close(fd);
+        sock.watch(s.epoll, fd) catch {
+            sock.close(fd);
             continue;
         };
-        slot.* = .{ .fd = fd, .pid = peerPid(fd) };
+        slot.* = .{ .fd = fd, .pid = sock.peerPid(fd) };
     }
 }
 
@@ -1338,24 +1288,20 @@ fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
             s.drop(slot);
             return false;
         }
-        const rc = linux.recvfrom(c.fd, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
-        switch (linux.errno(rc)) {
-            .SUCCESS => {
-                if (rc == 0) { // closed: what it sent is still answered
-                    // A last request without a newline still counts.
-                    if (c.buf.items.len > 0 and c.buf.items[c.buf.items.len - 1] != '\n') try c.buf.append(s.gpa, '\n');
-                    c.eof = true;
-                    // Readable for good now: watch only for a full hang-up
-                    // (epoll reports it whatever the mask), and room for
-                    // replies.
-                    s.rewatch(c);
-                    return true;
-                }
-                try c.buf.appendSlice(s.gpa, buf[0..rc]);
+        switch (sock.recv(c.fd, &buf)) {
+            .eof => { // closed: what it sent is still answered
+                // A last request without a newline still counts.
+                if (c.buf.items.len > 0 and c.buf.items[c.buf.items.len - 1] != '\n') try c.buf.append(s.gpa, '\n');
+                c.eof = true;
+                // Readable for good now: watch only for a full hang-up
+                // (epoll reports it whatever the mask), and room for
+                // replies.
+                s.rewatch(c);
+                return true;
             },
-            .INTR => {},
-            .AGAIN => return true,
-            else => {
+            .bytes => |n| try c.buf.appendSlice(s.gpa, buf[0..n]),
+            .again => return true,
+            .failed => {
                 s.drop(slot);
                 return false;
             },
@@ -1365,8 +1311,8 @@ fn read(s: *Server, slot: *?Client) error{OutOfMemory}!bool {
 
 fn drop(s: *Server, slot: *?Client) void {
     const c = &slot.*.?;
-    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_DEL, c.fd, null);
-    _ = linux.close(c.fd);
+    sock.unwatch(s.epoll, c.fd);
+    sock.close(c.fd);
     for (c.follows, 0..) |f, k| if (f != null) s.ringOf(@fromBackingInt(@intCast(k))).follow(-1);
     c.buf.deinit(s.gpa);
     c.out.deinit(s.gpa);
@@ -1380,7 +1326,7 @@ fn drop(s: *Server, slot: *?Client) void {
     slot.* = null;
     if (s.paused) {
         s.paused = false;
-        watch(s.epoll, s.listener) catch {
+        sock.watch(s.epoll, s.listener) catch {
             s.paused = true;
         };
     }
@@ -1885,13 +1831,11 @@ fn flush(s: *Server, slot: *?Client) bool {
     if (c.unsent() == 0) return true;
     while (c.unsent() > 0) {
         const rest = c.out.items[c.sent..];
-        const rc = linux.sendto(c.fd, rest.ptr, rest.len, linux.MSG.NOSIGNAL | linux.MSG.DONTWAIT, null, 0);
-        switch (linux.errno(rc)) {
-            .SUCCESS => c.sent += rc,
-            .INTR => {},
-            .AGAIN => break,
-            else => |e| {
-                log.info("debug server: client not reading ({t}); closing it", .{e});
+        switch (sock.send(c.fd, rest)) {
+            .bytes => |n| c.sent += n,
+            .again => break,
+            .failed => |e| {
+                log.info("debug server: client not reading ({s}); closing it", .{e});
                 s.drop(slot);
                 return false;
             },
@@ -1906,33 +1850,48 @@ fn flush(s: *Server, slot: *?Client) bool {
     return true;
 }
 
-/// Sets what epoll watches a client for: input until its end, room
+/// Sets what wakes the loop for a client: input until its end, room
 /// while replies wait.
 fn rewatch(s: *Server, c: *const Client) void {
-    var events: u32 = if (c.eof) 0 else linux.EPOLL.IN;
-    if (c.unsent() > 0) events |= linux.EPOLL.OUT;
-    var ev: linux.epoll_event = .{ .events = events, .data = .{ .fd = c.fd } };
-    _ = linux.epoll_ctl(s.epoll, linux.EPOLL.CTL_MOD, c.fd, &ev);
-}
-
-fn watch(ep: linux.fd_t, fd: linux.fd_t) ListenError!void {
-    var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .fd = fd } };
-    _ = try check(linux.epoll_ctl(ep, linux.EPOLL.CTL_ADD, fd, &ev));
-}
-
-fn check(rc: usize) ListenError!usize {
-    return switch (linux.errno(rc)) {
-        .SUCCESS => rc,
-        .ADDRINUSE => error.AddressInUse,
-        .ACCES, .PERM => error.AccessDenied,
-        .NOMEM, .NOBUFS, .MFILE, .NFILE => error.SystemResources,
-        .NAMETOOLONG => error.NameTooLong,
-        else => error.Unexpected,
-    };
+    sock.rewatch(s.epoll, c.fd, !c.eof, c.unsent() > 0);
 }
 
 test "#946 review: the action hash tells a label from the shortcut after it" {
     const joined = [_]action.Action{.{ .name = "save", .label = "SaveCtrl+S" }};
     const apart = [_]action.Action{.{ .name = "save", .label = "Save", .shortcut = .ctrl(.s) }};
     try std.testing.expect(hashActions(&joined) != hashActions(&apart));
+}
+
+test "#467: a request over the socket answered, on Linux and on Windows" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(std.testing.io, &dir_buf);
+    var path_buf: [sock.max_path + 1]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "{s}{c}d.sock", .{ dir_buf[0..n], std.fs.path.sep }, 0) catch return error.SkipZigTest;
+    var s = try listen(std.testing.allocator, path);
+    defer s.deinit();
+    var w = try Headless.open(std.testing.allocator, 40, 30, 1);
+    defer w.close();
+    const c = try sock.testConnect(path);
+    defer sock.close(c);
+    const req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"about\"}\n";
+    try std.testing.expect(sock.send(c, req) == .bytes);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(std.testing.allocator);
+    var buf: [4096]u8 = undefined;
+    var tries: usize = 0;
+    while (std.mem.indexOfScalar(u8, got.items, '\n') == null and tries < 2000) : (tries += 1) {
+        _ = try s.poll(&w, &.{}, .{}, 0);
+        switch (sock.recv(c, &buf)) {
+            .bytes => |k| try got.appendSlice(std.testing.allocator, buf[0..k]),
+            .again => std.Thread.yield() catch {},
+            else => return error.RecvFailed,
+        }
+    }
+    const reply = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, got.items, .{});
+    defer reply.deinit();
+    try std.testing.expectEqual(7, reply.value.object.get("id").?.integer);
+    try std.testing.expectEqual(sock.pid(), @as(i32, @intCast(reply.value.object.get("result").?.object.get("pid").?.integer)));
 }
