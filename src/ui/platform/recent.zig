@@ -198,17 +198,24 @@ fn checkEntry(e: Entry) Error!void {
 fn earlier(a: []const u8, b: []const u8) bool {
     const ka = timeKey(a) orelse return timeKey(b) != null;
     const kb = timeKey(b) orelse return false;
-    return switch (std.mem.order(u8, &ka.secs, &kb.secs)) {
-        .lt => true,
-        .gt => false,
-        .eq => ka.frac < kb.frac,
-    };
+    switch (std.mem.order(u8, &ka.secs, &kb.secs)) {
+        .lt => return true,
+        .gt => return false,
+        .eq => {},
+    }
+    // The fractions digit by digit, the shorter one's missing digits 0.
+    for (0..@max(ka.frac.len, kb.frac.len)) |i| {
+        const da = if (i < ka.frac.len) ka.frac[i] else '0';
+        const db = if (i < kb.frac.len) kb.frac[i] else '0';
+        if (da != db) return da < db;
+    }
+    return false;
 }
 
-const TimeKey = struct { secs: [19]u8, frac: u32 };
+const TimeKey = struct { secs: [19]u8, frac: []const u8 };
 
-/// `YYYY-MM-DDTHH:MM:SS[.f+]Z` as its seconds' text and its fraction in
-/// nanoseconds (digits past nine cut); else null.
+/// `YYYY-MM-DDTHH:MM:SS[.f+]Z`, a real day and time, as its seconds'
+/// text and its fraction's digits; else null.
 fn timeKey(t: []const u8) ?TimeKey {
     if (t.len < 20 or t[t.len - 1] != 'Z') return null;
     for (t[0..19], 0..) |c, i| switch (i) {
@@ -217,63 +224,83 @@ fn timeKey(t: []const u8) ?TimeKey {
         13, 16 => if (c != ':') return null,
         else => if (c < '0' or c > '9') return null,
     };
-    var frac: u32 = 0;
+    const num = struct {
+        fn of(d: []const u8) u16 {
+            var v: u16 = 0;
+            for (d) |c| v = v * 10 + (c - '0');
+            return v;
+        }
+    }.of;
+    const year = num(t[0..4]);
+    const month = num(t[5..7]);
+    if (month < 1 or month > 12) return null;
+    const days = std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)));
+    const day = num(t[8..10]);
+    if (day < 1 or day > days) return null;
+    if (num(t[11..13]) > 23 or num(t[14..16]) > 59 or num(t[17..19]) > 60) return null; // 60: a leap second
     const rest = t[19 .. t.len - 1];
     if (rest.len > 0) {
         if (rest[0] != '.' or rest.len == 1) return null;
-        for (rest[1..], 0..) |c, i| {
-            if (c < '0' or c > '9') return null;
-            if (i < 9) frac = frac * 10 + (c - '0');
-        }
-        for (@min(rest.len - 1, 9)..9) |_| frac *= 10;
+        for (rest[1..]) |c| if (c < '0' or c > '9') return null;
     }
-    return .{ .secs = t[0..19].*, .frac = frac };
+    return .{ .secs = t[0..19].*, .frac = if (rest.len > 0) rest[1..] else "" };
 }
 
-/// The prefixes that name the spec's namespaces: every `xmlns:P` on the
-/// root naming one (up to `max_prefixes`), the spec's own `bookmark` and
-/// `mime` unless the root binds them to another, and those a metadata
-/// element declares itself (`within`: as `add` writes them when the
-/// root's are taken).
-// ponytail: declarations on other elements below the root aren't
-// followed; GTK and KDE write them on the root alone.
+/// The prefixes that name the spec's namespaces in scope: every
+/// `xmlns:P` naming one on the elements from the root down to where
+/// they're read (`within`: each element's own declarations over those
+/// around it, a prefix declared again for another namespace no longer
+/// ours), and the spec's own `bookmark` and `mime` unless bound to
+/// another. A default namespace (`xmlns=`) isn't followed: the spec's
+/// elements are prefixed.
 const Names = struct {
-    const max_prefixes = 4;
+    const max_prefixes = 8;
+    const max_seen = 16;
     const Which = enum { bookmark, mime };
     bound: [2][max_prefixes][]const u8 = undefined,
     count: [2]usize = .{ 0, 0 },
-    /// The root binds `bookmark` (`mime`) to another namespace: ours are
-    /// declared on the metadata we write.
+    /// `bookmark` (`mime`) bound to another namespace here.
     taken: [2]bool = .{ false, false },
+    /// Every prefix declared in scope (`pick` declares none of them).
+    seen: [max_seen][]const u8 = undefined,
+    seen_len: usize = 0,
 
     fn of(root: ?*const xml.Node) Names {
-        var n: Names = .{};
-        const r = root orelse return n;
-        n.scan(r);
-        return n;
+        return if (root) |r| (Names{}).within(r) else .{};
     }
 
-    fn scan(n: *Names, el: *const xml.Node) void {
+    /// These names inside element `el`, with what it declares.
+    fn within(n: Names, el: *const xml.Node) Names {
+        var m = n;
         for (el.attrs) |a| {
             if (!std.mem.startsWith(u8, a.name, "xmlns:")) continue;
             const p = a.name["xmlns:".len..];
+            if (!m.declared(p) and m.seen_len < max_seen) {
+                m.seen[m.seen_len] = p;
+                m.seen_len += 1;
+            }
             inline for (.{ .bookmark, .mime }, .{ ns_bookmark, ns_mime }) |w, uri| {
                 const k = @backingInt(@as(Which, w));
-                if (std.mem.eql(u8, a.value, uri)) {
-                    if (n.count[k] < max_prefixes) {
-                        n.bound[k][n.count[k]] = p;
-                        n.count[k] += 1;
-                    }
-                } else if (std.mem.eql(u8, p, @tagName(w))) n.taken[k] = true;
+                var j: usize = 0;
+                for (m.bound[k][0..m.count[k]]) |x| if (!std.mem.eql(u8, x, p)) {
+                    m.bound[k][j] = x;
+                    j += 1;
+                };
+                m.count[k] = j;
+                const ours = std.mem.eql(u8, a.value, uri);
+                if (ours and m.count[k] < max_prefixes) {
+                    m.bound[k][m.count[k]] = p;
+                    m.count[k] += 1;
+                }
+                if (std.mem.eql(u8, p, @tagName(w))) m.taken[k] = !ours;
             }
         }
+        return m;
     }
 
-    /// These names inside metadata element `md`, with what it declares.
-    fn within(n: Names, md: *const xml.Node) Names {
-        var m = n;
-        m.scan(md);
-        return m;
+    fn declared(n: *const Names, p: []const u8) bool {
+        for (n.seen[0..n.seen_len]) |x| if (std.mem.eql(u8, x, p)) return true;
+        return false;
     }
 
     /// Whether `name` is `<a prefix of which>:local`.
@@ -284,6 +311,24 @@ const Names = struct {
         const k = @backingInt(which);
         for (n.bound[k][0..n.count[k]]) |b| if (std.mem.eql(u8, b, p)) return true;
         return !n.taken[k] and std.mem.eql(u8, p, @tagName(which));
+    }
+
+    const Pick = struct { prefix: []const u8, declare: bool };
+
+    /// The prefix `add` writes `which`'s elements with here: the spec's
+    /// own while it's ours (the root declares it), else one bound to it,
+    /// else a new one declared on our metadata, never one declared around
+    /// it (so what it holds means what it did); null past nine tried.
+    fn pick(n: *const Names, which: Which, buf: *[16]u8) ?Pick {
+        const k = @backingInt(which);
+        if (!n.taken[k]) return .{ .prefix = @tagName(which), .declare = false };
+        if (n.count[k] > 0) return .{ .prefix = n.bound[k][n.count[k] - 1], .declare = false };
+        if (n.seen_len == max_seen) return null; // what's declared isn't all known
+        for (1..10) |i| {
+            const p = std.fmt.bufPrint(buf, "{s}{d}", .{ @tagName(which), i }) catch unreachable;
+            if (!n.declared(p)) return .{ .prefix = p, .declare = true };
+        }
+        return null;
     }
 };
 
@@ -363,9 +408,18 @@ pub fn update(gpa: std.mem.Allocator, old: ?[]const u8, entry: Entry, now: []con
     writeAll(w, arena, doc, root, names, kids, drop, ours, href.items, entry, now) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.WriteFailed => error.OutOfMemory,
+        error.Malformed => error.Malformed, // no prefix left for ours
     };
-    // Escaping can grow it past what `list` and `add` read again.
+    // Escaping can grow it past what `list` and `add` read again, and
+    // what's added past the reader's other limits (#1023 review): read
+    // again before it's kept.
     if (out.written().len > max_bytes) return error.TooLarge;
+    var again = xml.parse(gpa, out.written(), .{ .max_elements = 1 << 17, .max_depth = 64 }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLarge => error.TooLarge,
+        else => error.Malformed,
+    };
+    again.deinit();
     return out.toOwnedSlice() catch error.OutOfMemory;
 }
 
@@ -435,9 +489,6 @@ fn escaped(w: *std.Io.Writer, s: []const u8, in_attr: bool) !void {
 /// time, other attributes, title and other elements, other owners'
 /// metadata, and in ours its groups, icon, private and the other apps),
 /// its times now, its MIME type ours, this app counted.
-// ponytail: our metadata's other elements keep their prefixes; one in
-// a prefix the root binds to another namespace than ours, inside our
-// metadata redeclaring it, would read as ours. GTK and KDE never write it.
 fn ourBookmark(w: *std.Io.Writer, arena: std.mem.Allocator, doc: ?*const xml.Document, names: Names, ours: ?*const xml.Node, href: []const u8, entry: Entry, now: []const u8) !void {
     var added: []const u8 = now;
     var title: ?[]const u8 = null;
@@ -447,25 +498,28 @@ fn ourBookmark(w: *std.Io.Writer, arena: std.mem.Allocator, doc: ?*const xml.Doc
     var own_info: ?*const xml.Node = null; // the info holding it
     if (ours) |o| {
         if (o.attr("added")) |a| added = a;
+        const in_b = names.within(o);
         for (o.kids) |k| {
             const n = doc.?.node(k);
             if (std.mem.eql(u8, n.name, "title") and title == null) title = n.text;
             if (!std.mem.eql(u8, n.name, "info") or own != null) continue;
+            const in_info = in_b.within(n);
             for (n.kids) |mk| {
                 const md = doc.?.node(mk);
                 if (!std.mem.eql(u8, md.name, "metadata") or !std.mem.eql(u8, md.attr("owner") orelse "", owner)) continue;
                 own = md;
                 own_info = n;
-                const in_md = names.within(md);
+                const in_md = in_info.within(md);
                 for (md.kids) |pk| {
                     const p = doc.?.node(pk);
-                    if (in_md.is(p.name, .bookmark, "groups")) for (p.kids) |gk| {
+                    const in_p = in_md.within(p);
+                    if (in_p.is(p.name, .bookmark, "groups")) for (p.kids) |gk| {
                         const g = doc.?.node(gk);
-                        if (in_md.is(g.name, .bookmark, "group")) try groups.append(arena, g.text);
+                        if (in_p.within(g).is(g.name, .bookmark, "group")) try groups.append(arena, g.text);
                     };
-                    if (in_md.is(p.name, .bookmark, "applications")) for (p.kids) |ak| {
+                    if (in_p.is(p.name, .bookmark, "applications")) for (p.kids) |ak| {
                         const a = doc.?.node(ak);
-                        if (!in_md.is(a.name, .bookmark, "application")) continue;
+                        if (!in_p.within(a).is(a.name, .bookmark, "application")) continue;
                         const name = a.attr("name") orelse continue;
                         const count = std.fmt.parseInt(u64, a.attr("count") orelse "1", 10) catch 1;
                         try apps.append(arena, .{ .name = name, .exec = a.attr("exec") orelse "", .modified = a.attr("modified") orelse now, .count = count });
@@ -515,7 +569,14 @@ fn ourBookmark(w: *std.Io.Writer, arena: std.mem.Allocator, doc: ?*const xml.Doc
         try element(w, doc.?, n, 0);
         try w.writeByte('\n');
     };
-    try w.writeAll("    <info>\n");
+    var scope = names;
+    if (ours) |o| scope = scope.within(o);
+    try w.writeAll("    <info");
+    if (own_info) |inf| {
+        for (inf.attrs) |a| try attr(w, a.name, a.value);
+        scope = scope.within(inf);
+    }
+    try w.writeAll(">\n");
     // The info's other metadata (other owners') and elements, as they were.
     if (own_info) |inf| for (inf.kids) |k| {
         const n = doc.?.node(k);
@@ -526,38 +587,48 @@ fn ourBookmark(w: *std.Io.Writer, arena: std.mem.Allocator, doc: ?*const xml.Doc
     };
     try w.writeAll("      <metadata");
     try attr(w, "owner", owner);
-    if (names.taken[0]) try attr(w, "xmlns:bookmark", ns_bookmark);
-    if (names.taken[1]) try attr(w, "xmlns:mime", ns_mime);
-    try w.writeAll(">\n        <mime:mime-type");
+    if (own) |md| {
+        for (md.attrs) |a| if (!std.mem.eql(u8, a.name, "owner")) try attr(w, a.name, a.value);
+        scope = scope.within(md);
+    }
+    // Ours in prefixes that mean them here (#1023 review).
+    var bb: [16]u8 = undefined;
+    var mb: [16]u8 = undefined;
+    const pb = scope.pick(.bookmark, &bb) orelse return error.Malformed;
+    const pm = scope.pick(.mime, &mb) orelse return error.Malformed;
+    if (pb.declare) try attr(w, try std.fmt.allocPrint(arena, "xmlns:{s}", .{pb.prefix}), ns_bookmark);
+    if (pm.declare) try attr(w, try std.fmt.allocPrint(arena, "xmlns:{s}", .{pm.prefix}), ns_mime);
+    try w.print(">\n        <{s}:mime-type", .{pm.prefix});
     try attr(w, "type", entry.mime);
     try w.writeAll("/>\n");
     // Our metadata's other elements (icon, private...), as they were.
     if (own) |md| for (md.kids) |k| {
         const n = doc.?.node(k);
-        const in_md = names.within(md);
-        if (in_md.is(n.name, .mime, "mime-type") or in_md.is(n.name, .bookmark, "groups") or in_md.is(n.name, .bookmark, "applications")) continue;
+        const in_n = scope.within(n);
+        if (in_n.is(n.name, .mime, "mime-type") or in_n.is(n.name, .bookmark, "groups") or in_n.is(n.name, .bookmark, "applications")) continue;
         try w.writeAll("        ");
         try element(w, doc.?, n, 0);
         try w.writeByte('\n');
     };
+    const b = pb.prefix;
     if (groups.items.len > 0) {
-        try w.writeAll("        <bookmark:groups>\n");
+        try w.print("        <{s}:groups>\n", .{b});
         for (groups.items) |g| {
-            try w.writeAll("          <bookmark:group>");
+            try w.print("          <{s}:group>", .{b});
             try escaped(w, g, false);
-            try w.writeAll("</bookmark:group>\n");
+            try w.print("</{s}:group>\n", .{b});
         }
-        try w.writeAll("        </bookmark:groups>\n");
+        try w.print("        </{s}:groups>\n", .{b});
     }
-    try w.writeAll("        <bookmark:applications>\n");
+    try w.print("        <{s}:applications>\n", .{b});
     for (apps.items) |a| {
-        try w.writeAll("          <bookmark:application");
+        try w.print("          <{s}:application", .{b});
         try attr(w, "name", a.name);
         try attr(w, "exec", a.exec);
         try attr(w, "modified", a.modified);
         try w.print(" count=\"{d}\"/>\n", .{a.count});
     }
-    try w.writeAll("        </bookmark:applications>\n      </metadata>\n    </info>\n  </bookmark>\n");
+    try w.print("        </{s}:applications>\n      </metadata>\n    </info>\n  </bookmark>\n", .{b});
 }
 
 /// `bytes`' `file:` bookmarks naming `app`, newest first, at most `max_items`.
@@ -584,18 +655,22 @@ pub fn parseList(gpa: std.mem.Allocator, bytes: []const u8, app: []const u8) Err
         if (p.len == 0 or p[0] != '/') continue;
         var mime: []const u8 = "";
         var named = false;
+        const in_b = names.within(n);
         for (n.kids) |ik| {
             const info = doc.node(ik);
             if (!std.mem.eql(u8, info.name, "info")) continue;
+            const in_info = in_b.within(info);
             for (info.kids) |mk| {
                 const md = doc.node(mk);
                 if (!std.mem.eql(u8, md.name, "metadata")) continue;
-                const in_md = names.within(md);
+                const in_md = in_info.within(md);
                 for (md.kids) |pk| {
                     const part = doc.node(pk);
-                    if (in_md.is(part.name, .mime, "mime-type")) mime = part.attr("type") orelse mime;
-                    if (in_md.is(part.name, .bookmark, "applications")) for (part.kids) |ak| {
-                        if (std.mem.eql(u8, doc.node(ak).attr("name") orelse "", app)) named = true;
+                    const in_part = in_md.within(part);
+                    if (in_part.is(part.name, .mime, "mime-type")) mime = part.attr("type") orelse mime;
+                    if (in_part.is(part.name, .bookmark, "applications")) for (part.kids) |ak| {
+                        const a = doc.node(ak);
+                        if (in_part.within(a).is(a.name, .bookmark, "application") and std.mem.eql(u8, a.attr("name") orelse "", app)) named = true;
                     };
                 }
             }
@@ -851,7 +926,6 @@ test "#1023 review: bookmarks' elements known by their namespace, whatever the p
     const text = try update(testing.allocator, file, .{ .path = "/doc", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.indexOf(u8, text, "count=\"5\"") != null); // the other app kept
-    try testing.expect(std.mem.indexOf(u8, text, "<metadata owner=\"http://freedesktop.org\" xmlns:bookmark=\"http://www.freedesktop.org/standards/desktop-bookmarks\"") != null);
     var after = try parseList(testing.allocator, text, "org.example.Notes");
     defer after.deinit();
     try testing.expectEqual(1, after.items.len);
@@ -884,4 +958,75 @@ test "#1023 review: past max_items list keeps the newest, wherever they are in t
     defer l.deinit();
     try testing.expectEqual(max_items, l.items.len);
     try testing.expectEqualStrings("/f1000", l.items[0].path);
+}
+
+test "#1023 review: times past nine fractional digits compared, days that aren't refused" {
+    try testing.expect(earlier("2026-12-29T10:00:00.0000000001Z", "2026-12-29T10:00:00.0000000002Z"));
+    try testing.expect(!earlier("2026-12-29T10:00:00.50Z", "2026-12-29T10:00:00.5Z"));
+    try testing.expect(!earlier("2026-12-29T10:00:00.5Z", "2026-12-29T10:00:00.50Z"));
+    for ([_][]const u8{ "2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "2026-00-10T00:00:00Z", "2026-01-00T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:60:00Z", "2026-01-01T00:00:61Z", "2025-02-29T00:00:00Z" }) |t| {
+        if (timeKey(t) != null) {
+            std.debug.print("read {s}\n", .{t});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(timeKey("2024-02-29T23:59:59Z") != null);
+}
+
+test "#1023 review: the spec's namespaces declared on any element of the way down, shadowed ones too" {
+    const file =
+        \\<xbel>
+        \\<bookmark href="file:///doc" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z"><info><metadata owner="http://freedesktop.org"><b:applications xmlns:b="http://www.freedesktop.org/standards/desktop-bookmarks"><b:application name="org.other.App" exec="o" modified="2026-01-01T00:00:00Z" count="5"/></b:applications><bookmark:applications xmlns:bookmark="urn:other"><bookmark:application name="org.nobody.App"/></bookmark:applications></metadata></info></bookmark>
+        \\</xbel>
+    ;
+    var before = try parseList(testing.allocator, file, "org.other.App");
+    defer before.deinit();
+    try testing.expectEqual(1, before.items.len);
+    var nobody = try parseList(testing.allocator, file, "org.nobody.App");
+    defer nobody.deinit();
+    try testing.expectEqual(0, nobody.items.len); // `bookmark` there names another namespace
+    const text = try update(testing.allocator, file, .{ .path = "/doc", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text);
+    defer testing.allocator.free(text);
+    try testing.expectEqual(1, std.mem.count(u8, text, "count=\"5\"")); // merged into ours, once
+    try testing.expect(std.mem.indexOf(u8, text, "<bookmark:applications xmlns:bookmark=\"urn:other\">") != null); // another's, kept
+    var after = try parseList(testing.allocator, text, "org.other.App");
+    defer after.deinit();
+    try testing.expectEqual(1, after.items.len);
+    var notes = try parseList(testing.allocator, text, "org.example.Notes");
+    defer notes.deinit();
+    try testing.expectEqual(1, notes.items.len);
+}
+
+test "#1023 review: the info and metadata written again keep their declarations, and ours never collide with them" {
+    const file =
+        \\<xbel xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks" xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info">
+        \\<bookmark href="file:///doc" added="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z"><info xmlns:y="urn:y"><y:thing/><metadata owner="http://freedesktop.org" xmlns:x="urn:x" xmlns:bookmark="urn:other" xmlns:mime="urn:other2"><x:icon/><bookmark:foo/><b:applications xmlns:b="http://www.freedesktop.org/standards/desktop-bookmarks"><b:application name="org.other.App" exec="o" modified="2026-01-01T00:00:00Z" count="5"/></b:applications></metadata></info></bookmark>
+        \\</xbel>
+    ;
+    const text = try update(testing.allocator, file, .{ .path = "/doc", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text);
+    defer testing.allocator.free(text);
+    var doc = try xml.parse(testing.allocator, text, .{}); // well formed: no attribute twice
+    defer doc.deinit();
+    for ([_][]const u8{ "<info xmlns:y=\"urn:y\">", "xmlns:x=\"urn:x\"", "xmlns:bookmark=\"urn:other\"", "<x:icon/>", "<bookmark:foo/>", "<y:thing/>" }) |want| {
+        if (std.mem.indexOf(u8, text, want) == null) {
+            std.debug.print("missing {s} in\n{s}\n", .{ want, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    var other = try parseList(testing.allocator, text, "org.other.App");
+    defer other.deinit();
+    try testing.expectEqual(1, other.items.len);
+    var notes = try parseList(testing.allocator, text, "org.example.Notes");
+    defer notes.deinit();
+    try testing.expectEqual(1, notes.items.len);
+    try testing.expectEqualStrings("text/plain", notes.items[0].mime);
+}
+
+test "#1023 review: a file whose rewrite would pass the reader's limits refused, not written" {
+    var big: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer big.deinit();
+    try big.writer.writeAll("<xbel");
+    for (0..xml.max_attrs) |i| try big.writer.print(" a{d}=\"\"", .{i});
+    try big.writer.writeAll("/>");
+    try testing.expectError(error.TooLarge, update(testing.allocator, big.written(), .{ .path = "/x", .mime = "text/plain", .app_id = "org.example.Notes" }, now_text));
 }
