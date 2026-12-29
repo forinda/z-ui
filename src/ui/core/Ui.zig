@@ -4385,6 +4385,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
     try ui.defaultFaces();
     var main: Loop = .{ .focused = isFocused(window) };
     if (@hasField(W, "wake_fd")) window.wake_fd = ui.waker.fd;
+    if (@hasField(W, "wake_event")) window.wake_event = ui.waker.event; // Windows (#467)
     // A window with no surface of its own (#925: `connect`, an app of
     // layer or lock surfaces alone): no main window, ever; `run` goes on
     // while one of those is open or asked for.
@@ -4478,7 +4479,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (try ui.syncLock(window)) ui.markAll(&main);
         // A stepped clock (headless) waits for widgets' jobs (a PDF
         // view's pages): what started lands in this turn.
-        if (!@hasField(W, "wake_fd")) ui.waker.settle(io);
+        if (!@hasField(W, "wake_fd") and !@hasField(W, "wake_event")) ui.waker.settle(io);
         if (ui.waker.take()) ui.markAll(&main); // another thread asked for a frame
         // A `State` was set (#834): the windows that read it.
         const epoch = ui.state_epoch.load(.acquire);
@@ -4498,7 +4499,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         _ = ui.net.poll(ui.clock_ms);
         // A stepped clock (headless) waits for what it ended: the answer
         // comes on its own time, not after the clock ran out.
-        if (!@hasField(W, "wake_fd")) ui.net.settle();
+        if (!@hasField(W, "wake_fd") and !@hasField(W, "wake_event")) ui.net.settle();
         // What the app attached (#835): after the requests, whose answers
         // a `Resource` takes; a value it changed builds its readers now.
         _ = ui.pollPollers(ui.clock_ms);
@@ -4511,7 +4512,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.net.answered() or ui.sign_in.answered() or ui.sign_in.changed()) ui.hearLoop(&main).touch();
         // Assets that landed: any window may draw them (#880). A stepped
         // clock waits for what started, so it lands in this turn.
-        if (!@hasField(W, "wake_fd")) ui.assets.settle();
+        if (!@hasField(W, "wake_fd") and !@hasField(W, "wake_event")) ui.assets.settle();
         if (ui.assets.poll()) {
             main.touch();
             ui.markOthers(null);
@@ -4736,7 +4737,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
             // A window that can't be woken from another thread (headless,
             // or no eventfd could be made) looks again soon while requests
             // run, or an answer came after this turn looked.
-            const wakeable = @hasField(W, "wake_fd") and ui.waker.fd >= 0;
+            const wakeable = (@hasField(W, "wake_fd") and ui.waker.fd >= 0) or (@hasField(W, "wake_event") and ui.waker.event != null);
             if (!wakeable and (ui.net.busy() or ui.net.answered() or ui.sign_in.busy() or ui.assets.busy() or ui.waker.busy())) timeout = @min(timeout orelse Bridge.retry_ms, Bridge.retry_ms);
             // What the app attached, after the frames (which may have
             // changed it) and after the look above (a request it waits

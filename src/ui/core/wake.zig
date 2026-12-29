@@ -12,15 +12,20 @@
 //! loop runs are one frame.
 //!
 //! Spec: https://man7.org/linux/man-pages/man2/eventfd.2.html
-// ponytail: the fd is Linux only; other platforms get the flag, taken at
-// the loop's next turn. Win32 (PostMessage) and Cocoa (an empty event)
-// wake their loops with the platform backends (M6). Likewise on Linux
-// when no eventfd could be made (out of fds): logged, and a wake waits
-// for the next event.
+//! On Windows (#467) an event object (manual reset) does the eventfd's
+//! part: `wake` sets it, `take` resets it, and the window's `wait`
+//! (`MsgWaitForMultipleObjectsEx`) waits on it beside its messages.
+//!
+//! Spec (Windows): https://learn.microsoft.com/en-us/windows/win32/sync/event-objects
+// ponytail: Cocoa (an empty event) wakes its loop with its backend (E9);
+// elsewhere wakes are the flag, taken at the loop's next turn. Likewise
+// when no eventfd or event could be made: logged, and a wake waits for
+// the next event.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const w32 = @import("../platform/win32/api.zig");
 
 const Waker = @This();
 
@@ -30,12 +35,22 @@ pending: std.atomic.Value(u32) = .init(0),
 /// Readable while a wake is pending (Linux); -1 elsewhere or when the
 /// eventfd couldn't be made.
 fd: i32 = -1,
+/// Set while a wake is pending (Windows); null elsewhere or when the
+/// event couldn't be made.
+event: ?*anyopaque = null,
 /// A nudge without an eventfd, for tests to see (`nudge`).
 nudged: std.atomic.Value(bool) = .init(false),
 
 /// A waker with its eventfd (nonblocking, closed on exec). Without one
 /// (other platforms, or out of fds) wakes still count at the next turn.
 pub fn init() Waker {
+    if (builtin.os.tag == .windows) {
+        const e = w32.CreateEventW(null, 1, 0, null) orelse {
+            std.log.scoped(.core).warn("no event for wakes ({d}): they wait for the next message", .{w32.GetLastError()});
+            return .{};
+        };
+        return .{ .event = e };
+    }
     if (builtin.os.tag != .linux) return .{};
     const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
     if (linux.errno(rc) != .SUCCESS) {
@@ -47,6 +62,10 @@ pub fn init() Waker {
 
 /// Closes the eventfd.
 pub fn deinit(w: *Waker) void {
+    if (builtin.os.tag == .windows) if (w.event) |e| {
+        _ = w32.CloseHandle(e);
+    };
+    w.event = null;
     if (w.fd >= 0) _ = linux.close(w.fd);
     w.fd = -1;
 }
@@ -55,6 +74,7 @@ pub fn deinit(w: *Waker) void {
 /// times; never blocks.
 pub fn wake(w: *Waker) void {
     w.requested.store(true, .release);
+    w.signal();
     if (w.fd >= 0) {
         const one: u64 = 1;
         // EAGAIN only when the counter is near 2^64: already pending.
@@ -66,6 +86,7 @@ pub fn wake(w: *Waker) void {
 /// looks itself at what changed (a `State`'s readers) and builds only
 /// the windows that need one. Any thread; never blocks.
 pub fn nudge(w: *Waker) void {
+    if (w.event != null) return w.signal();
     if (w.fd < 0) {
         // No eventfd (other platforms): the loop looks each turn anyway.
         w.nudged.store(true, .release);
@@ -83,12 +104,21 @@ pub fn take(w: *Waker) bool {
     // which returns once, and the next take reads it; reading only when
     // the flag was set would leave such a write readable for good, and
     // every wait would return at once.
+    if (builtin.os.tag == .windows) if (w.event) |e| {
+        _ = w32.ResetEvent(e); // as the eventfd's read, first
+    };
     if (w.fd >= 0) {
         var n: u64 = undefined;
         _ = linux.read(w.fd, std.mem.asBytes(&n), 8); // EAGAIN: nothing written
     }
     w.nudged.store(false, .release); // as the fd's read takes a nudge
     return w.requested.swap(false, .acq_rel);
+}
+
+fn signal(w: *Waker) void {
+    if (builtin.os.tag == .windows) if (w.event) |e| {
+        _ = w32.SetEvent(e);
+    };
 }
 
 /// A background job starts (a widget's own, on `Frame.io`): `busy` and
@@ -119,6 +149,23 @@ pub fn settle(w: *Waker, io: std.Io) void {
 }
 
 const testing = std.testing;
+
+test "#467: on Windows a wake sets the event from another thread; taking it resets both" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var w: Waker = .init();
+    defer w.deinit();
+    const e = w.event.?;
+    try testing.expect(!w.take());
+    try testing.expectEqual(@as(u32, w32.WAIT_TIMEOUT), w32.WaitForSingleObject(e, 0));
+    const t = try std.Thread.spawn(.{}, wake, .{&w});
+    try testing.expectEqual(@as(u32, w32.WAIT_OBJECT_0), w32.WaitForSingleObject(e, 5000));
+    t.join();
+    try testing.expect(w.take());
+    try testing.expectEqual(@as(u32, w32.WAIT_TIMEOUT), w32.WaitForSingleObject(e, 0));
+    w.nudge(); // wakes the wait, asks no frame
+    try testing.expectEqual(@as(u32, w32.WAIT_OBJECT_0), w32.WaitForSingleObject(e, 0));
+    try testing.expect(!w.take());
+}
 
 fn readable(fd: i32, timeout_ms: i32) bool {
     var p = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
