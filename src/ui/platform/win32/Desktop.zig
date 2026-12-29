@@ -397,7 +397,13 @@ fn openNow(how: Job.How, target: [:0]u16, parent: usize) bool {
             const n = com.GetFullPathNameW(target.ptr, full.len, &full, null);
             if (n == 0 or n >= full.len) return false;
             full[n] = 0;
-            const path = full[0..n :0];
+            // Review: 8.3 short names (`EVIL~1.APP`) expanded, so the extension checked is the file's own; a path
+            // that doesn't expand (gone, unreadable) isn't opened.
+            var long: [32768:0]u16 = undefined;
+            const m = com.GetLongPathNameW(&full, &long, long.len);
+            if (m == 0 or m >= long.len) return false;
+            long[m] = 0;
+            const path = long[0..m :0];
             // An alternate data stream (`a.txt:x`) is never opened or shown.
             if (std.mem.indexOfScalarPos(u16, path, 2, ':') != null) return false;
             // Review: what Windows calls dangerous to open (programs, scripts, shortcuts) isn't run: shown in its
@@ -517,6 +523,7 @@ const com = struct {
     extern "shell32" fn ShellExecuteW(hwnd: ?*anyopaque, verb: [*:0]const u16, file: [*:0]const u16, params: ?[*:0]const u16, dir: ?[*:0]const u16, show: i32) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILCreateFromPathW(path: [*:0]const u16) callconv(.winapi) ?*anyopaque;
     extern "shell32" fn ILFree(pidl: ?*anyopaque) callconv(.winapi) void;
+    extern "kernel32" fn GetLongPathNameW(short: [*:0]const u16, long: [*]u16, len: u32) callconv(.winapi) u32;
     extern "kernel32" fn GetFullPathNameW(name: [*:0]const u16, len: u32, buf: [*]u16, file: ?*?[*:0]u16) callconv(.winapi) u32;
     extern "shlwapi" fn AssocIsDangerous(assoc: [*:0]const u16) callconv(.winapi) i32;
     extern "shell32" fn SHOpenFolderAndSelectItems(pidl: *anyopaque, count: u32, items: ?*anyopaque, flags: u32) callconv(.winapi) HRESULT;
