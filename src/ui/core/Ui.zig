@@ -47,6 +47,8 @@ const locales = @import("locale.zig");
 const Event = event.Event;
 const DebugServer = @import("../debug/Server.zig");
 const Values = @import("../debug/Values.zig");
+const Methods = @import("../debug/Methods.zig");
+const DebugEvents = @import("../debug/events.zig");
 /// The AT-SPI bridge on Linux. Elsewhere there's none yet (UI Automation
 /// and NSAccessibility: #331, #332), and Linux's isn't compiled.
 const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.zig") else struct {
@@ -330,6 +332,12 @@ debug_tried: bool = false,
 /// The app's values a debug client reads and sets (#946,
 /// `zui.debug.Values`): `run` hands them to the debug server.
 values: Values,
+/// The app's own debug-server methods (#1027, `zui.debug.Methods`):
+/// `run` hands them to the debug server; zui-mcp lists them as tools.
+methods: Methods,
+/// Debug clients may look but not change the app (#1029,
+/// `DebugServer.read_only`): `run` hands it to the debug server.
+debug_read_only: bool = false,
 /// The app's id (reverse DNS, as its `.desktop` file is named), borrowed:
 /// what the debug socket is named by (#944; empty, the program's name).
 /// `singleInstance` sets it to a copy of its own when empty.
@@ -2795,6 +2803,17 @@ pub const Frame = struct {
         n.state.busy = true;
     }
 
+    /// Tells debug clients following `events` something of the app's
+    /// own (#1028): a document's node changed, a file saved. `name` is 1
+    /// to 64 of `[A-Za-z0-9_.-]`, `json` one JSON value of at most
+    /// `zui.debug.events.max_app_data` bytes; kind `app`. Nothing is
+    /// allocated past the server's ring; without a debug server, or in a
+    /// frame built again (which heard nothing), nothing is told.
+    pub fn debugEvent(f: *Frame, name: []const u8, json: []const u8) error{InvalidEvent}!void {
+        if (!DebugEvents.appEvent(name, json)) return error.InvalidEvent;
+        if (f.debug) |d| d.note(.{ .app = .{ .window = @backingInt(f.window_id), .name = name, .data = json } });
+    }
+
     /// The last node described this frame with `id`; null for none.
     fn lastNode(f: *Frame, which: Id) ?*Semantics.Node {
         if (which == .none) return null;
@@ -3499,7 +3518,7 @@ pub fn stats(ui: *const Ui) Stats {
 
 /// A UI allocating with `gpa`: no fonts (set `faces`), the dark theme.
 pub fn init(gpa: std.mem.Allocator) Ui {
-    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa) };
+    return .{ .gpa = gpa, .arena = .init(gpa), .glyphs = .init(gpa, glyph_budget), .images = .init(gpa, image_budget), .runs = .init(gpa), .icon_paths = .init(gpa), .ranks = .init(gpa), .reads = .{ .gpa = gpa }, .store = .init(gpa), .input = .init(gpa), .waker = .init(), .net = .init(gpa), .assets = .init(gpa), .sign_in = .init(gpa), .sources = .init(gpa), .drags = .init(gpa), .windows = .{ .gpa = gpa }, .values = .init(gpa), .methods = .init(gpa) };
 }
 
 /// What an app's root file may set as `pub const zui_options`, read
@@ -4225,6 +4244,7 @@ pub fn deinit(ui: *Ui) void {
     }
     ui.gpa.free(ui.app_id_copy);
     ui.values.deinit();
+    ui.methods.deinit();
     ui.reads.deinit();
     // A `Resource` or `Persisted` left attached would be polled after it went.
     std.debug.assert(ui.pollers.items.len == 0);
@@ -4505,6 +4525,9 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         if (ui.debug) |d| {
             var targets: [Windows.max + 1]DebugServer.Target(W) = undefined;
             d.values = &ui.values;
+            d.methods = &ui.methods;
+            d.read_only = ui.debug_read_only;
+            d.read_only_from = &ui.debug_read_only; // read at each request
             if (try d.pollWindows(ui.debugTargets(window, &targets), ui.stats())) {
                 main.touch();
                 ui.markOthers(null);
@@ -5919,6 +5942,7 @@ pub fn begin(ui: *Ui, width: f32, height: f32, scale: f32) error{OutOfMemory}!Fr
     // The app's timers, fds and posts go with the events too.
     const heard: Sources.Heard = if (ui.hold_events or !is_main) .{} else try ui.sources.take(arena);
     // Actions a debug client fired for this window (#946), before the frame's own.
+    if (ui.debug) |d| d.read_only = ui.debug_read_only; // as it is now, not as the last poll saw it
     const debug_fired: std.ArrayList([]const u8) = if (ui.hold_events) .empty else if (ui.debug) |d| try d.takeFired(@backingInt(ui.building), arena) else .empty;
     const targets = try arena.alloc(Id, n); // before anything changes
     const before = ui.pointer;

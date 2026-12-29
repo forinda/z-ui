@@ -127,6 +127,7 @@ const audit = @import("../core/audit.zig");
 const Log = @import("log.zig");
 const Events = @import("events.zig");
 const Values = @import("Values.zig");
+const Methods = @import("Methods.zig");
 const action = @import("../core/action.zig");
 
 /// What `note` takes (#943).
@@ -142,6 +143,18 @@ path: [:0]u8,
 /// watch it (`Window.watch_fds`), so a request wakes the frame loop.
 epoll: linux.fd_t,
 clients: [max_clients]?Client = @splat(null),
+/// Refuses every request that changes the app (#1029): `click`, `type`,
+/// `key`, `scroll`, `fire`, `set` and app methods that write, each
+/// answered `read_only_message`; reads still answered. The app's to
+/// set (`Ui.debug_read_only`, copied before each poll). It refuses
+/// requests from then on: an action fired before is dropped
+/// (`takeFired`), but input injected before is already the window's,
+/// heard like the user's own.
+read_only: bool = false,
+/// Where the app keeps it, read at each request (`Ui.run` points it at
+/// `Ui.debug_read_only`), so a handler turning it on refuses the writes
+/// after it in the same poll; null `read_only` alone.
+read_only_from: ?*const bool = null,
 /// Requests waiting for a frame (`screenshot`) or for idle (`wait_idle`).
 waiting: std.ArrayList(Waiting) = .empty,
 /// Most reply bytes a client may leave unread: past it, it is dropped.
@@ -176,6 +189,9 @@ pid: i32 = 0,
 /// The app's values the console reads and sets (#946, `Ui.values`):
 /// `run` sets it before each poll.
 values: ?*Values = null,
+/// The app's own methods (#1027, `Ui.methods`): `run` sets it before
+/// each poll.
+methods: ?*Methods = null,
 /// Each window's actions as its last frame dispatched them (#946).
 acts: [max_action_windows]?Acts = @splat(null),
 /// Actions a client fired, for each window's next frame (`takeFired`).
@@ -238,7 +254,7 @@ const Acts = struct {
 
 /// A fired action waiting for its window's frame.
 const Fired = struct { window: u32, name: []u8 };
-const max_clients = 4;
+pub const max_clients = 4;
 /// Most events one request injects: `type` with `max_text` bytes, a text
 /// event per `Text.max_text` bytes less 3 (cut on a UTF-8 boundary), and
 /// a few more. A request runs only when the queue has this much room.
@@ -256,6 +272,13 @@ const Client = struct {
     sent: usize = 0,
     /// Its `logs` and `events` subscriptions, while it follows.
     follows: [2]?Follow = .{ null, null },
+    /// Its process, as the socket says (SO_PEERCRED; 0 unknown) (#1029).
+    pid: i32 = 0,
+    /// What it called itself (`hello {name}`), `name_len` bytes.
+    name: [max_client_name]u8 = undefined,
+    name_len: u8 = 0,
+    /// When it last asked for a change (ms since 1970; 0 never).
+    last_write_ms: i64 = 0,
 
     fn unsent(c: *const Client) usize {
         return c.out.items.len - c.sent;
@@ -498,6 +521,7 @@ pub fn poll(s: *Server, window: anytype, nodes: []const semantics.Node, stats: a
 /// Target(W)`) are those open; a request goes to the one it names.
 /// Input waits while any of them lacks room for it.
 pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemory}!bool {
+    if (s.readOnly()) s.dropAllFired(); // #1029 review: none waits for writes to come back
     s.accept();
     // A closed window's actions, and those fired for it, go.
     for (&s.acts) |*slot| if (slot.*) |*a| {
@@ -542,6 +566,11 @@ pub fn pollWindows(s: *Server, targets: anytype, stats: anytype) error{OutOfMemo
         while (!s.isWaiting(i) and roomForAll(targets)) {
             const c = &slot.*.?;
             const end = std.mem.indexOfScalarPos(u8, c.buf.items, done, '\n') orelse break;
+            if (end - done > max_line) { // a whole line too long: as a tail would be, before it runs
+                log.info("debug server: a line over {d} bytes; closing that connection", .{max_line});
+                s.drop(slot);
+                continue :clients;
+            }
             const line = std.mem.trim(u8, c.buf.items[done..end], " \t\r");
             done = end + 1;
             if (line.len == 0) continue;
@@ -799,11 +828,28 @@ fn copyActions(s: *Server, items: *std.ArrayList(Act), arena: std.mem.Allocator,
 
 /// The actions clients fired for window `window`, copied into `arena`
 /// for its frame's `Frame.fired` (`Ui.begin`); taken only when all are.
-pub fn takeFired(s: *Server, window: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
+pub fn takeFired(s: *Server, win: u32, arena: std.mem.Allocator) error{OutOfMemory}!std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
-    for (s.fired.items) |x| if (x.window == window) try out.append(arena, try arena.dupe(u8, x.name));
-    if (out.items.len > 0) s.dropFired(window);
+    // Read-only since they were let through (#1029): none run, for
+    // any window (one not built meanwhile would run them later).
+    if (s.readOnly()) {
+        s.dropAllFired();
+        return out;
+    }
+    for (s.fired.items) |x| if (x.window == win) try out.append(arena, try arena.dupe(u8, x.name));
+    if (out.items.len > 0) s.dropFired(win);
     return out;
+}
+
+/// Whether writes are refused now.
+fn readOnly(s: *const Server) bool {
+    return if (s.read_only_from) |p| p.* else s.read_only;
+}
+
+/// Forgets every action fired, for every window.
+fn dropAllFired(s: *Server) void {
+    for (s.fired.items) |x| s.gpa.free(x.name);
+    s.fired.clearRetainingCapacity();
 }
 
 /// Forgets the actions fired for `window`.
@@ -1190,6 +1236,65 @@ fn take(s: *Server, what: @FieldType(Waiting, "what"), window: ?u32) error{OutOf
     return out;
 }
 
+/// Longest name a client gives itself (`hello`).
+pub const max_client_name = 64;
+/// What a write is answered while `read_only`.
+pub const read_only_message = "the app is read-only to debug clients";
+
+/// A client, as `clientList` lists it (#1029).
+pub const ClientInfo = struct {
+    /// Its process (0 unknown).
+    pid: i32,
+    /// What it called itself; empty until its `hello`.
+    name: []const u8,
+    /// When it last asked for a change, ms since 1970; 0 never.
+    last_write_ms: i64,
+};
+
+/// The clients connected now, into `out` (borrowed until the next
+/// poll): for an indicator that an agent is there, and acting.
+pub fn clientList(s: *const Server, out: *[max_clients]ClientInfo) []ClientInfo {
+    var n: usize = 0;
+    for (&s.clients) |*slot| if (slot.*) |*c| {
+        out[n] = .{ .pid = c.pid, .name = c.name[0..c.name_len], .last_write_ms = c.last_write_ms };
+        n += 1;
+    };
+    return out[0..n];
+}
+
+/// SO_PEERCRED's answer (`struct ucred`).
+const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+
+fn peerPid(fd: linux.fd_t) i32 {
+    var cred: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len)) != .SUCCESS or len != @sizeOf(Ucred)) return 0;
+    return @max(cred.pid, 0);
+}
+
+/// Whether request `m` changes the app; an app method's own `writes`
+/// are its (`appMethod`).
+fn writes(m: []const u8) bool {
+    inline for (.{ "click", "type", "key", "scroll", "fire", "set" }) |w| if (std.mem.eql(u8, m, w)) return true;
+    return false;
+}
+
+/// A write let through (false: refused, answered); `wrote` notes its
+/// time once it's taken.
+fn mayWrite(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
+    if (s.readOnly()) {
+        try s.replyError(client, id, -32000, read_only_message);
+        return false;
+    }
+    return true;
+}
+
+/// A write taken (its params good, or an app method run, failing or not):
+/// the client's `last_write_ms`.
+fn wrote(s: *Server, client: usize) void {
+    if (s.clients[client]) |*c| c.last_write_ms = Log.nowMs();
+}
+
 fn accept(s: *Server) void {
     while (true) {
         const rc = linux.accept4(s.listener, null, null, linux.SOCK.CLOEXEC);
@@ -1218,7 +1323,7 @@ fn accept(s: *Server) void {
             _ = linux.close(fd);
             continue;
         };
-        slot.* = .{ .fd = fd };
+        slot.* = .{ .fd = fd, .pid = peerPid(fd) };
     }
 }
 
@@ -1311,6 +1416,17 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
     const params: ?std.json.ObjectMap = if (req.object.get("params")) |p| (if (p == .object) p.object else null) else null;
     const m = method.string;
 
+    if (writes(m) and !try s.mayWrite(client, id)) return false;
+    if (std.mem.eql(u8, m, "hello")) {
+        const name = string(params, "name") orelse return s.invalid(client, id);
+        if (name.len == 0 or name.len > max_client_name) return s.invalid(client, id);
+        for (name) |ch| if (ch < 0x20 or ch > 0x7e) return s.invalid(client, id);
+        const c = &s.clients[client].?;
+        @memcpy(c.name[0..name.len], name);
+        c.name_len = @intCast(name.len);
+        try s.replyResult(client, id, .{ .read_only = s.readOnly() });
+        return false;
+    }
     if (std.mem.eql(u8, m, "stats")) {
         try s.replyResult(client, id, stats);
         return false;
@@ -1339,6 +1455,11 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         return false;
     }
     if (std.mem.eql(u8, m, "set")) return s.setRequest(client, id, params);
+    if (std.mem.eql(u8, m, "methods")) {
+        try s.replyResult(client, id, MethodList{ .methods = s.methods });
+        return false;
+    }
+    if (std.mem.startsWith(u8, m, Methods.prefix)) return s.appMethod(client, id, arena, m, req.object.get("params"));
     if (std.mem.eql(u8, m, "logs")) return s.logsRequest(client, id, params);
     if (std.mem.eql(u8, m, "events")) return s.eventsRequest(client, id, params);
     if (std.mem.eql(u8, m, "wait_idle")) {
@@ -1375,6 +1496,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         if (s.fired.items.len >= max_fired) return s.fail(client, id, -32000, "too many fired");
         try s.fired.ensureUnusedCapacity(s.gpa, 1);
         s.fired.appendAssumeCapacity(.{ .window = target.id, .name = try s.gpa.dupe(u8, name) });
+        s.wrote(client);
         try s.replyResult(client, id, true);
         return true;
     }
@@ -1427,8 +1549,38 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyError(client, id, -32601, "method not found");
         return false;
     }
+    s.wrote(client);
     try s.replyResult(client, id, true);
     return true;
+}
+
+/// An app's method (#1027): its params checked, its handler run on this
+/// (the frame's) thread, its JSON result or error sent; true (a frame)
+/// for one that writes and ran.
+fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocator, name: []const u8, params: ?std.json.Value) error{OutOfMemory}!bool {
+    const ms = s.methods orelse return s.fail(client, id, -32601, "method not found");
+    // A copy: the handler may remove or add methods (its own too).
+    const e = (ms.find(name) orelse return s.fail(client, id, -32601, "method not found")).*;
+    if (e.writes and !try s.mayWrite(client, id)) return false;
+    const answer = Methods.run(e, arena, params) catch |err| {
+        if (e.writes) s.wrote(client); // it may have run, and changed things
+        return err;
+    };
+    if (e.writes and answer != .invalid_params) s.wrote(client); // it ran
+    switch (answer) {
+        .ok => |json| try s.replyRaw(client, id, json),
+        .invalid_params => return s.invalid(client, id),
+        .bad_result => {
+            // It ran: what it wrote may have changed things (#1027 review).
+            try s.replyError(client, id, -32603, "result too large or not JSON");
+            return e.writes;
+        },
+        .failed => |why| {
+            try s.replyErrorText(client, id, -32000, why);
+            return e.writes; // it may have changed things before it failed
+        },
+    }
+    return e.writes;
 }
 
 fn fail(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!bool {
@@ -1473,6 +1625,7 @@ fn setRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.Obje
         // The app's setter refused: its error's name, an identifier.
         else => s.fail(client, id, -32000, @errorName(err)),
     };
+    s.wrote(client);
     try s.replyResult(client, id, true);
     return true;
 }
@@ -1546,6 +1699,32 @@ const ValueList = struct {
     pub fn jsonStringify(x: ValueList, w: *std.json.Stringify) std.json.Stringify.Error!void {
         try w.beginArray();
         if (x.values) |v| for (v.entries.items) |*e| try w.write(ValueJson{ .e = e });
+        try w.endArray();
+    }
+};
+
+/// The app's methods as `methods` gives them (#1027): name,
+/// description, params (the schema, as the app gave it: checked JSON)
+/// and writes.
+const MethodList = struct {
+    methods: ?*const Methods,
+
+    pub fn jsonStringify(x: MethodList, w: *std.json.Stringify) std.json.Stringify.Error!void {
+        try w.beginArray();
+        if (x.methods) |ms| for (ms.entries.items) |e| {
+            try w.beginObject();
+            try w.objectField("name");
+            try w.write(e.name);
+            try w.objectField("description");
+            try w.write(e.description);
+            try w.objectField("params");
+            try w.beginWriteRaw();
+            try w.writer.writeAll(e.params);
+            w.endWriteRaw();
+            try w.objectField("writes");
+            try w.write(e.writes);
+            try w.endObject();
+        };
         try w.endArray();
     }
 };
@@ -1650,6 +1829,27 @@ fn replyResult(s: *Server, client: usize, id: ?[]const u8, result: anytype) erro
     w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":", .{id_text}) catch return error.OutOfMemory;
     std.json.Stringify.value(result, .{}, w) catch return error.OutOfMemory;
     w.writeAll("}\n") catch return error.OutOfMemory;
+    try s.send(client, out.written());
+}
+
+/// A result that is JSON already (an app method's, checked).
+fn replyRaw(s: *Server, client: usize, id: ?[]const u8, json: []const u8) error{OutOfMemory}!void {
+    const id_text = id orelse return;
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}\n", .{ id_text, json }) catch return error.OutOfMemory;
+    try s.send(client, out.written());
+}
+
+/// An error whose message is the app's text, escaped.
+fn replyErrorText(s: *Server, client: usize, id: ?[]const u8, code: i32, message: []const u8) error{OutOfMemory}!void {
+    const id_text = id orelse return;
+    var out: std.Io.Writer.Allocating = .init(s.gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_text, code }) catch return error.OutOfMemory;
+    std.json.Stringify.value(message, .{}, w) catch return error.OutOfMemory;
+    w.writeAll("}}\n") catch return error.OutOfMemory;
     try s.send(client, out.written());
 }
 

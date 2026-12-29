@@ -55,6 +55,8 @@ pub const usage =
     \\  events [--kinds k,..] [-w id] what it hears and does, followed
     \\  action [-w id] <name>         fires one of its actions
     \\  get <name>, set <name> <value>  its values
+    \\  methods                       its own methods: name, writes, what
+    \\  call <app.name> [json]        one of them, with its params
     \\
     \\A target is a label in the tree, role:label (button:Save) or x,y.
     \\Exit: 0 done, 1 refused or a bad reply, 2 usage, 3 no app (or
@@ -111,7 +113,7 @@ const Opts = struct {
     pos: []const []const u8 = &.{},
 };
 
-const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, action, get, set };
+const Command = enum { devices, about, windows, tree, audit, stats, shot, wait, tap, scroll, type, key, logs, events, action, get, set, methods, call };
 
 fn Cli(comptime Fwd: type) type {
     return struct {
@@ -136,7 +138,8 @@ fn Cli(comptime Fwd: type) type {
             const cmd = std.meta.stringToEnum(Command, c.o.pos[0]) orelse return c.usageError("unknown command {s}", .{c.o.pos[0]});
             const rest = c.o.pos[1..];
             const want: [2]usize = switch (cmd) {
-                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events => .{ 0, 0 },
+                .devices, .about, .windows, .tree, .audit, .stats, .wait, .logs, .events, .methods => .{ 0, 0 },
+                .call => .{ 1, 2 },
                 .shot, .tap, .key, .action, .get => .{ 1, 1 },
                 .scroll => .{ 2, 3 },
                 .set => .{ 2, 2 },
@@ -152,6 +155,7 @@ fn Cli(comptime Fwd: type) type {
             switch (cmd) {
                 .key => if (try c.keyParams(rest[0]) == null) return 2,
                 .scroll => for (rest[1..]) |d| if (number(d) == null) return c.usageError("scroll: not a number of pixels: {s}", .{d}),
+                .call => if (try c.callParams(rest) == null) return 2,
                 else => {},
             }
             if (!try c.pick(apps)) return 3;
@@ -171,6 +175,8 @@ fn Cli(comptime Fwd: type) type {
                 .action => c.quiet("fire", try c.json(.{ .name = rest[0], .window = c.o.window })),
                 .get => c.show("get", try c.json(.{ .name = rest[0] }), showValue),
                 .set => c.set(rest[0], rest[1]),
+                .methods => c.show("methods", "{}", showMethods),
+                .call => c.callApp(rest[0], (try c.callParams(rest)).?),
                 .logs, .events => c.follow(cmd),
             };
         }
@@ -507,6 +513,35 @@ fn Cli(comptime Fwd: type) type {
             const dy = number(rest[1]).?;
             const dx = if (rest.len > 2) number(rest[2]).? else 0;
             return c.quiet("scroll", try c.json(.{ .x = at[0], .y = at[1], .dx = dx, .dy = dy, .window = c.o.window }));
+        }
+
+        /// #1027: an app's method called; its result printed as the
+        /// JSON it is (one line, the app's text escaped as the rest).
+        fn callApp(c: *C, method: []const u8, params: []const u8) Error!u8 {
+            var code: u8 = 0;
+            const result = try c.call(method, params, &code) orelse return code;
+            try writeJson(c.out, result);
+            return 0;
+        }
+
+        /// #1027: `call`'s method (an app's, `app.`) and its params (a
+        /// JSON object, `{}` when none given); null after a usage error.
+        fn callParams(c: *C, rest: []const []const u8) Error!?[]const u8 {
+            if (!std.mem.startsWith(u8, rest[0], "app.") or rest[0].len == 4) {
+                _ = try c.usageError("call: an app's method is named app.<name>, not {s}", .{rest[0]});
+                return null;
+            }
+            if (rest.len < 2) return "{}";
+            const v = std.json.parseFromSliceLeaky(std.json.Value, c.arena, rest[1], .{}) catch {
+                _ = try c.usageError("call: its params are a JSON object, not {s}", .{rest[1]});
+                return null;
+            };
+            if (v != .object or deeper(v, max_depth)) {
+                _ = try c.usageError("call: its params are a JSON object, not {s}", .{rest[1]});
+                return null;
+            }
+            // One line: the request is framed by newlines (#1027 review).
+            return try std.json.Stringify.valueAlloc(c.arena, v, .{});
         }
 
         /// `ctrl+shift+s` as the key method's params; null after a usage
@@ -857,6 +892,23 @@ fn showPretty(w: *Writer, v: std.json.Value) Writer.Error!bool {
     if (deeper(v, max_depth)) return false;
     std.json.Stringify.value(v, .{ .whitespace = .indent_2 }, w) catch return error.WriteFailed;
     try w.writeByte('\n');
+    return true;
+}
+
+/// `methods` (#1027): a line each, its name, "writes" for one that
+/// changes the app, and its description.
+fn showMethods(w: *Writer, v: std.json.Value) Writer.Error!bool {
+    if (v != .array) return false;
+    for (v.array.items) |m| {
+        const name = field(m, "name", .string) orelse return false;
+        try writeClean(w, name);
+        if (field(m, "writes", .bool) orelse false) try w.writeAll("  (writes)");
+        if (field(m, "description", .string)) |d| if (d.len > 0) {
+            try w.writeAll("  ");
+            try writeClean(w, d);
+        };
+        try w.writeByte('\n');
+    }
     return true;
 }
 

@@ -34,7 +34,13 @@ pub const Forward = struct {
 };
 
 /// A tool as `tools/list` gives it: `schema` is its input's JSON Schema.
-pub const Tool = struct { name: []const u8, description: []const u8, schema: []const u8 };
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8,
+    schema: []const u8,
+    /// The debug method it calls, when not its name (#1027: an app's).
+    method: []const u8 = "",
+};
 
 const point = "\"x\":{\"type\":\"number\",\"description\":\"pixels from the left\"},\"y\":{\"type\":\"number\",\"description\":\"pixels from the top\"}";
 /// The window a tool acts on (#562), as `windows` lists them.
@@ -53,7 +59,7 @@ const tools = [_]Tool{
     .{ .name = "audit", .description = "An accessibility audit of the next frame: interactive widgets without a name, targets under 24x24 px, text under WCAG contrast against what is drawn behind it, Tab going back up a column, Tab stops clipped or covered, relations naming missing nodes. Each finding: rule, WCAG criterion, role, label, bounds (pixels), detail.", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
     .{ .name = "windows", .description = "The app's open windows: id (0 is the main one), title, width and height (pixels), and whether it has the keyboard focus. The other tools take a window id.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "logs", .description = "The app's recent log lines, oldest first (the last few thousand kept): seq, time (ms since 1970), level, scope (wayland, x11, core, net...), text. Filter by the least level, by scopes, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"level\":{\"type\":\"string\",\"enum\":[\"error\",\"warning\",\"info\",\"debug\"],\"description\":\"the least severe level wanted; debug by default\"},\"scopes\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"string\"},\"description\":\"only these scopes; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}}}" },
-    .{ .name = "events", .description = "What the app heard and did lately, oldest first: input as frames took it (pointer, scroll, key, touch, pen, gesture, resize, close, drag, paste; no clipboard data, no text typed), frames shown (build, render, present ns, damage), focus moving (role, label), windows opening and closing, actions fired, the builder's messages and portal answers (what and outcome). Each: seq, time (ms since 1970), kind, window, and its fields. Filter by kinds and window, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"pointer\",\"scroll\",\"key\",\"touch\",\"pen\",\"gesture\",\"resize\",\"close\",\"drag\",\"paste\",\"frame\",\"focus\",\"window\",\"action\",\"message\",\"portal\"]},\"description\":\"only these kinds; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}," ++ window ++ "}}" },
+    .{ .name = "events", .description = "What the app heard and did lately, oldest first: input as frames took it (pointer, scroll, key, touch, pen, gesture, resize, close, drag, paste; no clipboard data, no text typed), frames shown (build, render, present ns, damage), focus moving (role, label), windows opening and closing, actions fired, the builder's messages, portal answers (what and outcome), and the app's own events (kind app: its name and data, JSON). Each: seq, time (ms since 1970), kind, window, and its fields. Filter by kinds and window, and take the last n.", .schema = "{\"type\":\"object\",\"properties\":{\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"pointer\",\"scroll\",\"key\",\"touch\",\"pen\",\"gesture\",\"resize\",\"close\",\"drag\",\"paste\",\"frame\",\"focus\",\"window\",\"action\",\"message\",\"portal\",\"app\"]},\"description\":\"only these kinds; all by default\"},\"last\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"at most this many, the newest\"}," ++ window ++ "}}" },
     .{ .name = "about", .description = "Which app this is: its app id, pid, zui version, the main window's title and how many windows are open.", .schema = "{\"type\":\"object\",\"properties\":{}}" },
     .{ .name = "actions", .description = "The app's named actions as the window's last frame had them: name, label, shortcut (as menus show it, \"Ctrl+S\"; null for none), enabled, checked (null for one that doesn't toggle).", .schema = "{\"type\":\"object\",\"properties\":{" ++ window ++ "}}" },
     .{ .name = "fire", .description = "Runs one of the app's actions by name in the window's next frame, as a menu item would. A disabled or unknown one is refused.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"the action's name, from actions\"}," ++ window ++ "},\"required\":[\"name\"]}" },
@@ -86,6 +92,15 @@ pub fn handle(arena: std.mem.Allocator, line: []const u8, fwd: anytype) Forward.
         fwd: @TypeOf(fwd),
         pub fn callTool(c: @This(), a: std.mem.Allocator, name: []const u8, args: ?std.json.Value) error{OutOfMemory}![]const u8 {
             return forwardTool(a, c.fwd, name, args);
+        }
+        /// #1027: the app's own methods, each a tool.
+        pub fn moreTools(c: @This(), a: std.mem.Allocator) error{OutOfMemory}![]const Tool {
+            return appTools(a, c.fwd);
+        }
+        /// #1027: a tool `moreTools` listed, by its name; null for none.
+        pub fn callMore(c: @This(), a: std.mem.Allocator, name: []const u8, args: ?std.json.Value) error{OutOfMemory}!?[]const u8 {
+            for (try appTools(a, c.fwd)) |t| if (std.mem.eql(u8, t.name, name)) return try forwardTool(a, c.fwd, t.method, args);
+            return null;
         }
     };
     return handleWith(arena, line, zui_info, Calls{ .fwd = fwd });
@@ -123,9 +138,21 @@ pub fn handleWith(arena: std.mem.Allocator, line: []const u8, comptime info: Inf
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         w.writeAll("{\"tools\":[") catch return error.OutOfMemory;
-        for (info.tools, 0..) |t, i| {
-            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+        const more: []const Tool = if (comptime hasDecl(@TypeOf(server), "moreTools")) try server.moreTools(arena) else &.{};
+        var any = false; // a tool written: the next after a comma
+        for (info.tools) |t| {
+            if (any) w.writeByte(',') catch return error.OutOfMemory;
+            any = true;
             w.print("{{\"name\":\"{s}\",\"description\":", .{t.name}) catch return error.OutOfMemory;
+            std.json.Stringify.value(t.description, .{}, w) catch return error.OutOfMemory;
+            w.print(",\"inputSchema\":{s}}}", .{t.schema}) catch return error.OutOfMemory;
+        }
+        for (more) |t| {
+            if (any) w.writeByte(',') catch return error.OutOfMemory;
+            any = true;
+            w.writeAll("{\"name\":") catch return error.OutOfMemory;
+            std.json.Stringify.value(t.name, .{}, w) catch return error.OutOfMemory;
+            w.writeAll(",\"description\":") catch return error.OutOfMemory;
             std.json.Stringify.value(t.description, .{}, w) catch return error.OutOfMemory;
             w.print(",\"inputSchema\":{s}}}", .{t.schema}) catch return error.OutOfMemory;
         }
@@ -136,14 +163,68 @@ pub fn handleWith(arena: std.mem.Allocator, line: []const u8, comptime info: Inf
         const p = params orelse return try replyError(arena, id, -32602, "params missing");
         const name = p.get("name") orelse return try replyError(arena, id, -32602, "tool name missing");
         if (name != .string) return try replyError(arena, id, -32602, "tool name missing");
-        const tool = for (info.tools) |t| {
-            if (std.mem.eql(u8, t.name, name.string)) break t;
-        } else return try replyError(arena, id, -32602, "unknown tool");
         const args = p.get("arguments");
         if (args) |a| if (tooDeep(a)) return try replyError(arena, id, -32602, "arguments nested too deep");
+        const tool = for (info.tools) |t| {
+            if (std.mem.eql(u8, t.name, name.string)) break t;
+        } else {
+            if (comptime hasDecl(@TypeOf(server), "callMore")) if (try server.callMore(arena, name.string, args)) |r| return try replyResult(arena, id, r);
+            return try replyError(arena, id, -32602, "unknown tool");
+        };
         return try replyResult(arena, id, try server.callTool(arena, tool.name, args));
     }
     return try replyError(arena, id, -32601, "method not found");
+}
+
+/// Whether `S` (or what it points at) has `name`.
+fn hasDecl(comptime S: type, comptime name: []const u8) bool {
+    const T = switch (@typeInfo(S)) {
+        .pointer => |p| p.child,
+        else => S,
+    };
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"enum", .@"union", .@"opaque" => @hasDecl(T, name),
+        else => false,
+    };
+}
+
+/// #1027: the app's own methods (`methods`) as tools: each named as MCP
+/// clients take tool names (`[A-Za-z0-9_-]`), its `.` as `-`
+/// (`app.set_zoom` is `app-set_zoom`): no two methods share a name, and a
+/// name never moves to another method as methods come and go (a method
+/// whose name has a `-` of its own is left out); its description and
+/// schema as the app gave them. None when the app can't be reached or
+/// sends something else.
+fn appTools(arena: std.mem.Allocator, fwd: anytype) error{OutOfMemory}![]const Tool {
+    const reply = fwd.call(arena, "methods", "{}") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const json = switch (reply) {
+        .result => |j| j,
+        .failed => return &.{},
+    };
+    const list = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch return &.{};
+    if (list != .array) return &.{};
+    var out: std.ArrayList(Tool) = .empty;
+    for (list.array.items) |v| {
+        if (v != .object) continue;
+        const name = v.object.get("name") orelse continue;
+        const params = v.object.get("params") orelse continue;
+        if (name != .string or params != .object or name.string.len == 0 or name.string.len > 64) continue;
+        // `.` as `-`: one method, one tool name, never another's, even as
+        // methods come and go. A name with its own `-` could be another's
+        // (`app.a-b`, `app.a.b`): left out. zui's own tools have no `-`.
+        if (std.mem.indexOfScalar(u8, name.string, '-') != null) continue;
+        const tool_name = try arena.dupe(u8, name.string);
+        std.mem.replaceScalar(u8, tool_name, '.', '-');
+        if (for (out.items) |t| {
+            if (std.mem.eql(u8, t.name, tool_name)) break true;
+        } else false) continue; // listed twice: the first
+        const description: []const u8 = if (v.object.get("description")) |d| (if (d == .string) d.string else "") else "";
+        try out.append(arena, .{ .name = tool_name, .description = description, .schema = try stringify(arena, params), .method = name.string });
+    }
+    return out.items;
 }
 
 /// A zui-mcp tool call, forwarded to the debug server.

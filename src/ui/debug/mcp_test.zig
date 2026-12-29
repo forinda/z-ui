@@ -298,3 +298,94 @@ test "a debug server that stops reading times out the call, sending included" {
     var socket: mcp.Socket = .{ .path = path, .timeout_ms = 200 };
     try testing.expectError(error.TimedOut, socket.call(arena, "type", try std.fmt.allocPrint(arena, "{{\"text\":\"{s}\"}}", .{big})));
 }
+
+/// A fake debug server with two app methods (#1027).
+const WithMethods = struct {
+    fake: Fake = .{},
+    pub fn call(w: *WithMethods, arena: std.mem.Allocator, method: []const u8, params: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
+        if (std.mem.eql(u8, method, "methods")) return .{ .result = "[{\"name\":\"app.document\",\"description\":\"The open document.\",\"params\":{\"type\":\"object\",\"properties\":{}},\"writes\":false},{\"name\":\"app.set_zoom\",\"description\":\"Sets the zoom.\",\"params\":{\"type\":\"object\",\"properties\":{\"zoom\":{\"type\":\"integer\"}}},\"writes\":true},{\"name\":\"app.document\",\"params\":{}},{\"name\":3,\"params\":{}},{\"name\":\"app.x\",\"params\":[1]}]" };
+        if (std.mem.eql(u8, method, "app.document")) {
+            w.fake.method = try arena.dupe(u8, method);
+            return .{ .result = "{\"title\":\"Doc\"}" };
+        }
+        return w.fake.call(arena, method, params);
+    }
+};
+
+test "#1027: the app's methods are tools after zui's, named as MCP takes names; a call goes to the method" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var w: WithMethods = .{};
+    const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(20, tools.len); // zui's 18, then the two good ones once
+    try testing.expectEqualStrings("app-document", tools[18].object.get("name").?.string);
+    try testing.expectEqualStrings("The open document.", tools[18].object.get("description").?.string);
+    try testing.expectEqualStrings("app-set_zoom", tools[19].object.get("name").?.string);
+    try testing.expectEqualStrings("integer", tools[19].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
+    const c = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-document\",\"arguments\":{}}}", &w)).?;
+    try testing.expectEqualStrings("app.document", w.fake.method);
+    const content = (try std.json.parseFromSliceLeaky(std.json.Value, arena, c, .{})).object.get("result").?.object.get("content").?.array.items;
+    try testing.expectEqualStrings("{\"title\":\"Doc\"}", content[0].object.get("text").?.string);
+    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app-nope\"}}", &w)).?;
+    try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
+}
+
+/// App methods whose names `.`→`_` would have made one tool (#1027 review).
+const Clashing = struct {
+    fake: Fake = .{},
+    gone: bool = false,
+    pub fn call(w: *Clashing, arena: std.mem.Allocator, method: []const u8, _: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
+        if (std.mem.eql(u8, method, "methods")) return .{ .result = if (w.gone)
+            "[{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.a-b\",\"params\":{}}]"
+        else
+            "[{\"name\":\"app.a.b\",\"params\":{}},{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.a-b\",\"params\":{}}]" };
+        w.fake.method = try arena.dupe(u8, method);
+        return .{ .result = "{}" };
+    }
+};
+
+fn toolNames(arena: std.mem.Allocator, w: anytype) ![]const []const u8 {
+    const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", w)).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (tools[18..]) |t| try out.append(arena, t.object.get("name").?.string);
+    return out.items;
+}
+
+test "#1027 review: every method its own tool name, never another's: one gone leaves its name unknown" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var w: Clashing = .{};
+    const names = try toolNames(arena, &w);
+    try testing.expectEqual(2, names.len); // a name with `-` left out: its tool name could be another's
+    try testing.expectEqualStrings("app-a-b", names[0]);
+    try testing.expectEqualStrings("app-a_b", names[1]);
+    _ = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-a-b\"}}", &w)).?;
+    try testing.expectEqualStrings("app.a.b", w.fake.method);
+    w.gone = true; // app.a.b removed
+    w.fake.method = "";
+    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app-a-b\"}}", &w)).?;
+    try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
+    try testing.expectEqualStrings("", w.fake.method);
+}
+
+const OnlyMore = struct {
+    pub fn callTool(_: @This(), _: std.mem.Allocator, _: []const u8, _: ?std.json.Value) error{OutOfMemory}![]const u8 {
+        return "{}";
+    }
+    pub fn moreTools(_: @This(), _: std.mem.Allocator) error{OutOfMemory}![]const mcp.Tool {
+        return &.{ .{ .name = "x", .description = "", .schema = "{}" }, .{ .name = "y", .description = "", .schema = "{}" } };
+    }
+};
+
+test "#1027 review: a server of no tools of its own lists the more tools as valid JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const r = (try mcp.handleWith(arena, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .{ .name = "t", .instructions = "", .tools = &.{} }, OnlyMore{})).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    try testing.expectEqual(2, tools.len);
+}

@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const testing = std.testing;
 const Server = @import("Server.zig");
 const Ui = @import("../core/Ui.zig");
+const Methods = @import("Methods.zig");
 const Headless = @import("../platform/headless/Window.zig");
 const png = @import("../render/png.zig");
 
@@ -2168,4 +2169,362 @@ test "#839: a State exposed is listed and set over the debug socket; the window 
     try testing.expectEqual(2, list[0].object.get("value").?.integer);
     try testing.expect((try s.reply(arena)).object.get("result").?.bool);
     try testing.expectEqual(5, app.seen);
+}
+
+/// The app's own methods for #1027's tests: its zoom as JSON, a rename
+/// that writes, one that fails saying why.
+const MethodApp = struct {
+    console: ConsoleApp = .{},
+    fn state(a: *MethodApp, call: *Methods.Call) !void {
+        try std.json.Stringify.value(.{ .zoom = a.console.zoom, .title = a.console.title }, .{}, call.out);
+    }
+    fn setZoom(a: *MethodApp, call: *Methods.Call) !void {
+        const v = call.params.get("zoom") orelse {
+            call.why = "give a \"zoom\"";
+            return error.InvalidParams;
+        };
+        if (v != .integer) return error.InvalidParams;
+        a.console.zoom = v.integer;
+    }
+    fn register(a: *MethodApp, ui: *Ui) !void {
+        try ui.methods.add(.{ .name = "app.state", .description = "Zoom and title.", .params = "{\"type\":\"object\",\"properties\":{}}" }, a, state);
+        try ui.methods.add(.{ .name = "app.set_zoom", .description = "Sets the zoom.", .params = "{\"type\":\"object\",\"properties\":{\"zoom\":{\"type\":\"integer\"}},\"required\":[\"zoom\"]}", .writes = true }, a, setZoom);
+    }
+};
+
+test "#1027: methods lists the app's with their schemas; a call answers its JSON; a write is seen by the next frame" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"methods\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.state\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":5}}");
+    try runConsole(&s, &app.console);
+    const list = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqualStrings("app.state", list[0].object.get("name").?.string);
+    try testing.expectEqualStrings("Zoom and title.", list[0].object.get("description").?.string);
+    try testing.expectEqualStrings("object", list[0].object.get("params").?.object.get("type").?.string);
+    try testing.expect(!list[0].object.get("writes").?.bool);
+    try testing.expect(list[1].object.get("writes").?.bool);
+    const st = (try s.reply(arena)).object.get("result").?.object;
+    try testing.expectEqual(1, st.get("zoom").?.integer);
+    try testing.expectEqualStrings("Untitled", st.get("title").?.string);
+    try testing.expect((try s.reply(arena)).object.get("result").? == .null);
+    try testing.expectEqual(5, app.console.seen); // the frame after the write saw it
+}
+
+test "#1027: an unknown method, params that aren't an object or nest too deep, and a handler's error in its words" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.nope\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":[1]}");
+    var deep: std.ArrayList(u8) = .empty;
+    try deep.appendSlice(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":");
+    for (0..Methods.max_depth + 4) |_| try deep.append(arena, '[');
+    for (0..Methods.max_depth + 4) |_| try deep.append(arena, ']');
+    try deep.appendSlice(arena, "}}");
+    s.send(deep.items);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"app.set_zoom\",\"params\":{}}");
+    try runConsole(&s, &app.console);
+    try testing.expectEqualStrings("method not found", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    try testing.expectEqualStrings("give a \"zoom\"", errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, app.console.zoom);
+}
+
+/// Tells an app's event each frame it hears a key (#1028).
+const EventApp = struct {
+    saves: u32 = 0,
+    bad: ?anyerror = null,
+    fn build(app: *EventApp, f: *Ui.Frame) !void {
+        for (f.events) |e| if (e == .key and e.key.pressed) {
+            app.saves += 1;
+            var buf: [64]u8 = undefined;
+            try f.debugEvent("file.saved", try std.fmt.bufPrint(&buf, "{{\n  \"count\": {d}\n}}", .{app.saves}));
+            f.debugEvent("bad name", "1") catch |err| {
+                app.bad = err;
+            };
+        };
+        try f.draw(.{ .rect = .{ .bounds = .{ .x = 0, .y = 0, .w = f.width, .h = f.height }, .color = .hex(0x101010) } });
+    }
+};
+
+test "#1028: an app's events are followed as kind app, in the backlog too; a bad one refused, never told" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: EventApp = .{};
+    s.w.inject(.{ .key = .{ .sym = .s, .code = 31, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, EventApp.build);
+    try testing.expectEqual(error.InvalidEvent, app.bad.?);
+    // Told before the request: in its backlog.
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events\",\"params\":{\"follow\":true,\"kinds\":[\"app\"]}}");
+    s.w.inject(.{ .key = .{ .sym = .s, .code = 31, .pressed = true, .mods = .{ .ctrl = true } } });
+    s.w.advance(100);
+    try s.ui.run(testing.io, &s.w, &app, EventApp.build);
+    const kept = (try s.reply(arena)).object.get("result").?.array.items;
+    try testing.expectEqual(1, kept.len);
+    try testing.expectEqualStrings("app", kept[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("file.saved", kept[0].object.get("name").?.string);
+    try testing.expectEqual(1, kept[0].object.get("data").?.object.get("count").?.integer);
+    const h = try Heard.of(&s, arena);
+    try testing.expectEqual(1, h.count("app"));
+    try testing.expectEqual(2, h.events.items[0].get("data").?.object.get("count").?.integer);
+    try testing.expect(!inRing(&s, "bad name"));
+}
+
+/// Removes its own method as it runs, adding others (#1027 review).
+const SelfRemoving = struct {
+    ui: *Ui,
+    fn go(a: *SelfRemoving, call: *Methods.Call) !void {
+        _ = a.ui.methods.remove("app.once");
+        var buf: [16]u8 = undefined;
+        for (0..40) |i| try a.ui.methods.add(.{ .name = try std.fmt.bufPrint(&buf, "app.m{d}", .{i}) }, a, go);
+        try call.out.writeAll("{\n  \"gone\": true\n}");
+    }
+};
+
+test "#1027 review: a method removing itself as it runs; a result on several lines answered on one" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    var self: SelfRemoving = .{ .ui = &s.ui };
+    try s.ui.methods.add(.{ .name = "app.once", .writes = true }, &self, SelfRemoving.go);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.once\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.once\"}");
+    try runConsole(&s, &app.console);
+    try testing.expect((try s.reply(arena)).object.get("result").?.object.get("gone").?.bool);
+    try testing.expectEqualStrings("method not found", errorOf(try s.reply(arena)));
+}
+
+test "#1029: clients listed with their pid and hello's name; read-only refuses every write, reads answered, writes timed" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try app.console.register(&s.ui);
+    try runConsole(&s, &app.console);
+    var buf: [Server.max_clients]Server.ClientInfo = undefined;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"name\":\"studio-agent\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"hello\",\"params\":{\"name\":\"bad\\nname\"}}");
+    try runConsole(&s, &app.console);
+    try testing.expect(!(try s.reply(arena)).object.get("result").?.object.get("read_only").?.bool);
+    try testing.expectEqualStrings("invalid params", errorOf(try s.reply(arena)));
+    const list = s.ui.debug.?.clientList(&buf);
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqualStrings("studio-agent", list[0].name);
+    try testing.expectEqual(@as(i32, @intCast(linux.getpid())), list[0].pid); // the test is its own client
+    try testing.expectEqual(0, list[0].last_write_ms);
+
+    s.ui.debug_read_only = true;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":4}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"fire\",\"params\":{\"name\":\"save\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":5}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"app.state\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"get\",\"params\":{\"name\":\"zoom\"}}");
+    try runConsole(&s, &app.console);
+    for (0..4) |_| try testing.expectEqualStrings(Server.read_only_message, errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.object.get("zoom").?.integer);
+    try testing.expectEqual(1, (try s.reply(arena)).object.get("result").?.object.get("value").?.integer);
+    try testing.expectEqual(1, app.console.zoom);
+    try testing.expectEqual(0, s.ui.debug.?.clientList(&buf)[0].last_write_ms); // refused: no write
+
+    s.ui.debug_read_only = false;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":3}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expectEqual(3, app.console.zoom);
+    try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
+}
+
+test "#1029 review: a write refused for its params, or an app method's params not an object, leaves last_write_ms" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try app.console.register(&s.ui);
+    try runConsole(&s, &app.console);
+    var buf: [Server.max_clients]Server.ClientInfo = undefined;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"click\",\"params\":{}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":[1]}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":\"x\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fire\",\"params\":{\"name\":\"nothing\"}}");
+    try runConsole(&s, &app.console);
+    for (0..4) |_| _ = errorOf(try s.reply(arena));
+    try testing.expectEqual(0, s.ui.debug.?.clientList(&buf)[0].last_write_ms);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
+}
+
+const Ran = struct {
+    yes: bool = false,
+    fn bump(r: *Ran, call: *Methods.Call) !void {
+        r.yes = true;
+        try call.out.writeAll("{\"bumped\":[1,2,3,4,5,6,7,8]}");
+    }
+};
+
+test "#1029 review: a writing method's handler run, then out of memory: its write still noted" {
+    var i: usize = 0;
+    var seen_ran_and_failed = false;
+    while (i < 256) : (i += 1) {
+        var s: Setup = .{};
+        try s.init();
+        defer s.deinit();
+        var app: MethodApp = .{};
+        var ran: Ran = .{};
+        try s.ui.methods.add(.{ .name = "app.bump", .description = "Bumps and says so.", .params = "{\"type\":\"object\"}", .writes = true }, &ran, Ran.bump);
+        try runConsole(&s, &app.console);
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        const gpa = s.server.gpa;
+        s.server.gpa = failing.allocator();
+        s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.bump\",\"params\":{}}");
+        runConsole(&s, &app.console) catch {};
+        s.server.gpa = gpa;
+        var buf: [Server.max_clients]Server.ClientInfo = undefined;
+        const list = s.server.clientList(&buf);
+        if (ran.yes) {
+            if (list.len > 0) try testing.expect(list[0].last_write_ms > 0);
+            if (failing.has_induced_failure) seen_ran_and_failed = true;
+        }
+        if (!failing.has_induced_failure) break;
+    }
+    try testing.expect(seen_ran_and_failed);
+}
+
+test "#1029 review: an action fired, then read-only before its frame: it doesn't run" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: ConsoleApp = .{};
+    try runConsole(&s, &app);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"fire\",\"params\":{\"name\":\"open\"}}");
+    // Polled (answered true) without a frame built after it.
+    _ = try s.server.poll(&s.w, &.{}, .{}, 0);
+    try testing.expect((try s.reply(arena)).object.get("result").?.bool);
+    s.ui.debug_read_only = true;
+    try runConsole(&s, &app);
+    try testing.expectEqualStrings("", app.heardText());
+}
+
+const ReadOnlySwitch = struct {
+    ui: *Ui,
+    fn go(a: *ReadOnlySwitch, call: *Methods.Call) !void {
+        _ = call;
+        a.ui.debug_read_only = true;
+    }
+};
+
+test "#1029 review: a handler turning read-only on: the writes after it in the same poll refused" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    var sw: ReadOnlySwitch = .{ .ui = &s.ui };
+    try s.ui.methods.add(.{ .name = "app.lock", .writes = true }, &sw, ReadOnlySwitch.go);
+    try runConsole(&s, &app.console);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.lock\"}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":{\"zoom\":7}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expectEqualStrings(Server.read_only_message, errorOf(try s.reply(arena)));
+    try testing.expectEqual(1, app.console.zoom);
+}
+
+test "#1029 review: read-only seen drops every window's fires, not just the one building" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    const server = &s.server;
+    try server.fired.append(testing.allocator, .{ .window = 3, .name = try testing.allocator.dupe(u8, "open") });
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    server.read_only = true;
+    _ = try server.takeFired(0, arena_state.allocator()); // window 0 builds while read-only
+    server.read_only = false;
+    try testing.expectEqual(0, (try server.takeFired(3, arena_state.allocator())).items.len);
+}
+
+test "#1027 review: a whole line past max_line closes the connection before its method runs" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try runConsole(&s, &app.console);
+    const pad = try testing.allocator.alloc(u8, Server.max_line + 1024);
+    defer testing.allocator.free(pad);
+    @memset(pad, 'a');
+    const line = try std.fmt.allocPrint(testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.set_zoom\",\"params\":{{\"zoom\":9,\"pad\":\"{s}\"}}}}", .{pad});
+    defer testing.allocator.free(line);
+    s.send(line);
+    try runConsole(&s, &app.console);
+    try runConsole(&s, &app.console);
+    try testing.expectEqual(1, app.console.zoom);
+}
+
+const BadWriter = struct {
+    console: *ConsoleApp,
+    fn go(a: *BadWriter, call: *Methods.Call) !void {
+        a.console.zoom = 6;
+        try call.out.writeAll("not-json");
+    }
+};
+
+test "#1027 review: a writing method answering what isn't JSON still asks a frame" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var app: MethodApp = .{};
+    var bad: BadWriter = .{ .console = &app.console };
+    try s.ui.methods.add(.{ .name = "app.bad", .writes = true }, &bad, BadWriter.go);
+    try runConsole(&s, &app.console);
+    s.server.methods = &s.ui.methods;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"app.bad\"}");
+    try testing.expect(try s.server.poll(&s.w, &.{}, .{}, 0)); // a frame asked
+    try testing.expectEqualStrings("result too large or not JSON", errorOf(try s.reply(arena_state.allocator())));
 }

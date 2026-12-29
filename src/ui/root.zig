@@ -411,6 +411,8 @@ pub const portal = struct {
 /// directories per app id (XDG on Linux), made on demand (`paths.dirs`,
 /// `paths.create`).
 pub const paths = @import("platform/paths.zig");
+/// The user's recent files (#1023): freedesktop's recently-used.xbel.
+pub const recent = @import("platform/recent.zig");
 /// App ids (#1031): `app_id.valid`, the reverse-DNS rule every backend's
 /// `setAppId` checks, for an app checking an id it reads from a file.
 pub const app_id = @import("platform/app_id.zig");
@@ -658,6 +660,8 @@ test {
     _ = @import("debug/events.zig");
     _ = @import("debug/discover.zig");
     _ = @import("debug/Values.zig");
+    _ = @import("debug/Methods.zig");
+    _ = @import("platform/recent.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.
     if (@import("builtin").os.tag == .linux) {

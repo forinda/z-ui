@@ -26,7 +26,13 @@ const semantics = @import("../core/semantics.zig");
 const Log = @import("log.zig");
 
 /// What a client can ask `events` for, by `kinds`.
-pub const Kind = enum { pointer, scroll, key, text, touch, pen, gesture, resize, close, drag, paste, frame, focus, window, action, message, portal };
+pub const Kind = enum { pointer, scroll, key, text, touch, pen, gesture, resize, close, drag, paste, frame, focus, window, action, message, portal, app };
+
+/// Longest name an app's event has (#1028, `appEvent`).
+pub const max_app_name = 64;
+/// Most bytes of an app's event's JSON (#1028): with its name and window
+/// it stays within a record (`Log.max_text`).
+pub const max_app_data = 768;
 
 /// Longest string a note writes (labels, titles, names, text typed):
 /// escaped six bytes a byte at worst, a note stays within a record.
@@ -86,6 +92,9 @@ pub const Note = union(enum) {
     /// A desktop portal answered: what was asked and how it went, never
     /// what came with it (paths, colors, secrets).
     portal: struct { window: u32, what: []const u8, outcome: []const u8 },
+    /// An app's own event (#1028, `Frame.debugEvent`): its name and its
+    /// JSON, checked by `appEvent` before it is noted.
+    app: struct { window: u32, name: []const u8, data: []const u8 },
 
     /// The kind a client filters it by.
     pub fn kind(n: Note) Kind {
@@ -126,7 +135,30 @@ pub fn write(w: *std.Io.Writer, n: Note) std.Io.Writer.Error!void {
             try field(w, "what", p.what);
             try field(w, "outcome", p.outcome);
         },
+        .app => |a| {
+            try field(w, "name", a.name);
+            try w.writeAll(",\"data\":");
+            // Line breaks only stand between tokens in valid JSON: as
+            // spaces, so the stream's lines hold (a pretty-printed value).
+            for (a.data) |c| try w.writeByte(if (c == '\n' or c == '\r') ' ' else c);
+        },
     }
+}
+
+/// Whether an app's event may be noted (#1028): its name 1 to
+/// `max_app_name` of `[A-Za-z0-9_.-]`, its data one JSON value of at most
+/// `max_app_data` bytes. Allocates nothing: the parser's nesting stack in
+/// a buffer here (`max_app_data` bytes can't nest deeper than it holds).
+pub fn appEvent(name: []const u8, data: []const u8) bool {
+    if (name.len == 0 or name.len > max_app_name) return false;
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},
+        else => return false,
+    };
+    if (data.len == 0 or data.len > max_app_data) return false;
+    var stack: [max_app_data / 4 + 64]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&stack);
+    return std.json.validate(fba.allocator(), data) catch false;
 }
 
 fn input(w: *std.Io.Writer, e: Event) std.Io.Writer.Error!void {
@@ -251,6 +283,46 @@ pub fn windowOfText(t: []const u8) ?u32 {
 }
 
 const testing = std.testing;
+
+test "#1028: an app's event: its name and JSON as members; names and data checked" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const o = try parsed(arena_state.allocator(), .{ .app = .{ .window = 2, .name = "node.changed", .data = "{\"id\":7,\"text\":\"Save\"}" } });
+    try testing.expectEqual(2, o.get("window").?.integer);
+    try testing.expectEqualStrings("node.changed", o.get("name").?.string);
+    try testing.expectEqual(7, o.get("data").?.object.get("id").?.integer);
+    var lines: [Log.max_text]u8 = undefined;
+    const pretty = text(&lines, .{ .app = .{ .window = 0, .name = "x", .data = "{\n  \"a\": 1\r\n}" } });
+    try testing.expect(std.mem.indexOfAny(u8, pretty, "\r\n") == null);
+    try testing.expectEqual(Kind.app, (Note{ .app = .{ .window = 0, .name = "x", .data = "1" } }).kind());
+    try testing.expect(appEvent("saved", "null"));
+    try testing.expect(appEvent("a", "[1,2,{\"b\":true}]"));
+    try testing.expect(!appEvent("", "1"));
+    try testing.expect(!appEvent("a b", "1"));
+    try testing.expect(!appEvent("a\"", "1"));
+    const long_name: [max_app_name + 1]u8 = @splat('x');
+    try testing.expect(!appEvent(&long_name, "1"));
+    try testing.expect(!appEvent("a", ""));
+    try testing.expect(!appEvent("a", "{"));
+    try testing.expect(!appEvent("a", "1 2"));
+    try testing.expect(!appEvent("a", "\"\xff\""));
+    var big: [max_app_data + 2]u8 = @splat('x');
+    big[0] = '"';
+    big[big.len - 1] = '"';
+    try testing.expect(!appEvent("a", &big));
+    var deep: [max_app_data]u8 = @splat('[');
+    @memset(deep[max_app_data / 2 ..], ']');
+    try testing.expect(appEvent("a", &deep)); // as deep as it fits: no allocation fails it
+    // At its largest it still fits a record.
+    var buf: [Log.max_text]u8 = undefined;
+    var most: [max_app_data]u8 = @splat('x');
+    most[0] = '"';
+    most[most.len - 1] = '"';
+    const name: [max_app_name]u8 = @splat('x');
+    try testing.expect(appEvent(&name, &most));
+    const t = text(&buf, .{ .app = .{ .window = std.math.maxInt(u32), .name = &name, .data = &most } });
+    try testing.expect(std.mem.endsWith(u8, t, &most));
+}
 
 fn parsed(arena: std.mem.Allocator, n: Note) !std.json.ObjectMap {
     var buf: [Log.max_text]u8 = undefined;
