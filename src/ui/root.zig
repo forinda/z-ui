@@ -667,6 +667,8 @@ test {
     _ = @import("platform/win32/input.zig");
     _ = @import("platform/win32/system.zig");
     _ = @import("platform/win32/acl.zig");
+    _ = @import("platform/win32/present.zig");
+    _ = @import("platform/win32/child.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Window.zig");
     _ = @import("platform/atspi/text.zig");
     // Socket and window tests make Linux syscalls; wire format is portable.

@@ -322,6 +322,51 @@ pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 /// `GetLastError` (kernel32).
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
+/// The `WM_MOVE` message: the window moved.
+pub const WM_MOVE = 0x0003;
+/// The `WM_DISPLAYCHANGE` message: a display's mode changed.
+pub const WM_DISPLAYCHANGE = 0x007E;
+/// `MonitorFromWindow`: the monitor nearest the window.
+pub const MONITOR_DEFAULTTONEAREST = 2;
+/// `EnumDisplaySettingsW`: the mode in use now.
+pub const ENUM_CURRENT_SETTINGS: u32 = 0xFFFFFFFF;
+/// `GetPixel`'s answer for a pixel it can't read.
+pub const CLR_INVALID: u32 = 0xFFFFFFFF;
+/// A monitor.
+pub const HMONITOR = *opaque {};
+/// `GetMonitorInfoW`'s answer, with the monitor's device name.
+pub const MONITORINFOEXW = extern struct { cbSize: u32 = @sizeOf(MONITORINFOEXW), rcMonitor: RECT = .{}, rcWork: RECT = .{}, dwFlags: u32 = 0, szDevice: [32]u16 = @splat(0) };
+/// A display's mode (`EnumDisplaySettingsW`): its display fields; the
+/// printer ones kept for the layout.
+pub const DEVMODEW = extern struct {
+    dmDeviceName: [32]u16 = @splat(0),
+    dmSpecVersion: u16 = 0,
+    dmDriverVersion: u16 = 0,
+    dmSize: u16 = @sizeOf(DEVMODEW),
+    dmDriverExtra: u16 = 0,
+    dmFields: u32 = 0,
+    dmPosition: [2]i32 = .{ 0, 0 },
+    dmDisplayOrientation: u32 = 0,
+    dmDisplayFixedOutput: u32 = 0,
+    dmPrinter: [5]i16 = @splat(0),
+    dmFormName: [32]u16 = @splat(0),
+    dmLogPixels: u16 = 0,
+    dmBitsPerPel: u32 = 0,
+    dmPelsWidth: u32 = 0,
+    dmPelsHeight: u32 = 0,
+    dmDisplayFlags: u32 = 0,
+    dmDisplayFrequency: u32 = 0,
+    dmRest: [8]u32 = @splat(0),
+};
+/// `MonitorFromWindow` (user32).
+pub extern "user32" fn MonitorFromWindow(hwnd: HWND, flags: u32) callconv(.winapi) ?HMONITOR;
+/// `GetMonitorInfoW` (user32).
+pub extern "user32" fn GetMonitorInfoW(monitor: HMONITOR, info: *MONITORINFOEXW) callconv(.winapi) BOOL;
+/// `EnumDisplaySettingsW` (user32).
+pub extern "user32" fn EnumDisplaySettingsW(device: ?[*:0]const u16, mode: u32, devmode: *DEVMODEW) callconv(.winapi) BOOL;
+/// `GetPixel` (gdi32).
+pub extern "gdi32" fn GetPixel(dc: HDC, x: i32, y: i32) callconv(.winapi) u32;
+
 /// The `WM_SETTINGCHANGE` message: a system parameter changed.
 pub const WM_SETTINGCHANGE = 0x001A;
 /// The `WM_THEMECHANGED` message.
@@ -363,4 +408,9 @@ pub fn lo(x: usize) u16 {
 /// The high 16 bits of a message parameter.
 pub fn hi(x: usize) u16 {
     return @truncate(x >> 16);
+}
+
+comptime {
+    std.debug.assert(@sizeOf(DEVMODEW) == 220);
+    std.debug.assert(@sizeOf(MONITORINFOEXW) == 104);
 }
