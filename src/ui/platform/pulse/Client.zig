@@ -36,6 +36,9 @@ in: [wire.header_len + wire.max_packet]u8 = undefined,
 in_len: usize = 0,
 /// The packet at the buffer's start was handed out: dropped before the next is read.
 taken: bool = false,
+/// A frame went out only in part (a write's deadline passed partway): the stream of frames can't be picked up again,
+/// so the connection is over (review of #1073).
+broken: bool = false,
 streams: [max_streams]?State = @splat(null),
 
 /// A stream's state, as the server's messages leave it.
@@ -243,9 +246,7 @@ pub fn write(c: *Client, s: Stream, bytes: []const u8, deadline: i64) Error!usiz
     while (sent < n) {
         var piece: usize = @min(n - sent, wire.max_audio_frame);
         piece -= piece % frame;
-        const h: wire.Header = .{ .length = @intCast(piece), .channel = st.channel };
-        try c.sendAll(&h.encode(), deadline);
-        try c.sendAll(bytes[sent..][0..piece], deadline);
+        try c.sendFrame(.{ .length = @intCast(piece), .channel = st.channel }, bytes[sent..][0..piece], deadline);
         sent += piece;
         st.wanted -= piece;
     }
@@ -362,6 +363,7 @@ fn awaitReply(c: *Client, t: u32, deadline: i64) Error!wire.Reader {
 /// The next whole packet read, or null when none is in yet. The message's slices point into `in` and are good
 /// until the next call.
 fn next(c: *Client) Error!?wire.Message {
+    if (c.broken) return error.Disconnected;
     // A packet taken last time leaves the buffer.
     if (c.in_len >= wire.header_len) {
         const h = wire.Header.parse(c.in[0..wire.header_len]) catch return error.Disconnected;
@@ -394,27 +396,44 @@ fn next(c: *Client) Error!?wire.Message {
 
 /// A packet's frame.
 fn sendPacket(c: *Client, payload: []const u8, deadline: i64) Error!void {
-    const h: wire.Header = .{ .length = @intCast(payload.len), .channel = wire.packet_channel };
-    try c.sendAll(&h.encode(), deadline);
-    try c.sendAll(payload, deadline);
+    try c.sendFrame(.{ .length = @intCast(payload.len), .channel = wire.packet_channel }, payload, deadline);
 }
 
-fn sendAll(c: *Client, bytes: []const u8, deadline: i64) Error!void {
+/// A frame, whole or not at all: `Timeout` when its deadline passes before any of it went; past its first byte the
+/// connection ends instead (`broken`: the next frame would start in the middle of this one).
+fn sendFrame(c: *Client, h: wire.Header, payload: []const u8, deadline: i64) Error!void {
+    if (c.broken) return error.Disconnected;
+    const head = h.encode();
     var off: usize = 0;
-    while (off < bytes.len) {
-        const n = linux.sendto(c.fd, bytes[off..].ptr, bytes.len - off, linux.MSG.NOSIGNAL, null, 0);
+    const total = head.len + payload.len;
+    while (off < total) {
+        const part = if (off < head.len) head[off..] else payload[off - head.len ..];
+        const n = linux.sendto(c.fd, part.ptr, part.len, linux.MSG.NOSIGNAL, null, 0);
         switch (linux.errno(n)) {
             .SUCCESS => off += n,
             .INTR => {},
             .AGAIN => {
                 const left = deadline - now();
-                if (left <= 0) return error.Timeout;
+                if (left <= 0) {
+                    if (off == 0) return error.Timeout;
+                    c.breakOff();
+                    return error.Disconnected;
+                }
                 var pf = [_]linux.pollfd{.{ .fd = c.fd, .events = linux.POLL.OUT, .revents = 0 }};
                 _ = linux.poll(&pf, 1, @intCast(@min(left, 1000)));
             },
-            else => return error.Disconnected,
+            else => {
+                c.breakOff();
+                return error.Disconnected;
+            },
         }
     }
+}
+
+fn breakOff(c: *Client) void {
+    c.broken = true;
+    _ = linux.shutdown(c.fd, linux.SHUT.RDWR);
+    log.info("the sound server stopped taking data: connection ended", .{});
 }
 
 /// The monotonic clock in ms.
@@ -666,4 +685,25 @@ test "live: the desktop's sound server takes a stream, silent (ZUI_AUDIO_LIVE=1)
     try c.setVolume(s, wire.volume_norm / 2, now() + 2000);
     try c.poll(50);
     try c.delete(s, now() + 2000);
+}
+
+test "#1073 review: a write that times out partway through a frame ends the connection; nothing more is sent" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const sp = try pair();
+    defer _ = linux.close(sp[1]);
+    try greets(sp[1], 35);
+    try says(sp[1], .reply, 2, Created{ .channel = 7 });
+    try says(sp[1], .request, wire.no_tag, U32s{ .v = &.{ 7, 64 * 1024 * 1024 } });
+    var c = try handshake(sp[0], &test_cookie, "a", "", now() + 2000);
+    defer c.close();
+    const s = try c.create(.{ .spec = stereo, .name = "x" }, now() + 2000);
+    try c.poll(0);
+    // The server reads nothing: the socket fills partway through some frame, and the deadline passes.
+    const audio = try testing.allocator.alloc(u8, 8 * 1024 * 1024);
+    defer testing.allocator.free(audio);
+    @memset(audio, 0);
+    try testing.expectError(error.Disconnected, c.write(s, audio, now() + 100));
+    // From then on nothing goes, so no frame starts in the middle of another.
+    try testing.expectError(error.Disconnected, c.cork(s, true, now() + 100));
+    try testing.expectError(error.Disconnected, c.poll(0));
 }
