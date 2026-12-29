@@ -34,6 +34,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const w32 = @import("api.zig");
 const input = @import("input.zig");
+const system = @import("system.zig");
+const System = @import("../portal/settings.zig").System;
 const event = @import("../event.zig");
 const keys = @import("../key.zig");
 const Cursor = @import("../cursor.zig").Cursor;
@@ -99,6 +101,10 @@ pointer_in: bool = false,
 held: u8 = 0,
 utf16: input.Utf16 = .{},
 cursor: Cursor = .default,
+/// Bumped by each settings message (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`,
+/// `WM_DWMCOLORIZATIONCOLORCHANGED`): `Ui.run` reads `systemSettings`
+/// again when it moves (#1059).
+system_changes: u32 = 0,
 
 const class_name = std.unicode.utf8ToUtf16LeStringLiteral("zui.window");
 const style = w32.WS_OVERLAPPEDWINDOW;
@@ -137,9 +143,50 @@ pub fn open(gpa: std.mem.Allocator, title: []const u8, width: i32, height: i32) 
     };
     var w: Window = .{ .gpa = gpa, .hwnd = hwnd };
     w.bind();
+    w.darkTitleBar(system.fromValues(readValues()).color_scheme == .dark);
     w.resizeOuter(width, height);
     w.readSize();
     return w;
+}
+
+/// The desktop's settings as Windows has them now (#1059); the title bar
+/// follows its color scheme.
+pub fn systemSettings(w: *Window) ?System {
+    const s = system.fromValues(readValues());
+    w.darkTitleBar(s.color_scheme == .dark);
+    return s;
+}
+
+/// What `system.fromValues` reads, each from where Windows keeps it; a
+/// value missing or of another type (`RRF_RT_REG_DWORD`) null.
+fn readValues() system.Values {
+    var v: system.Values = .{};
+    v.apps_use_light_theme = regDword(std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), std.unicode.utf8ToUtf16LeStringLiteral("AppsUseLightTheme"));
+    v.accent_color = regDword(std.unicode.utf8ToUtf16LeStringLiteral("Software\\Microsoft\\Windows\\DWM"), std.unicode.utf8ToUtf16LeStringLiteral("AccentColor"));
+    var color: u32 = 0;
+    var blend: w32.BOOL = 0;
+    if (w32.DwmGetColorizationColor(&color, &blend) == 0) v.colorization = color;
+    var hc: w32.HIGHCONTRASTW = .{};
+    if (w32.SystemParametersInfoW(w32.SPI_GETHIGHCONTRAST, @sizeOf(w32.HIGHCONTRASTW), &hc, 0) != 0) v.high_contrast = hc.dwFlags & w32.HCF_HIGHCONTRASTON != 0;
+    var anim: w32.BOOL = 0;
+    if (w32.SystemParametersInfoW(w32.SPI_GETCLIENTAREAANIMATION, 0, &anim, 0) != 0) v.client_animation = anim != 0;
+    v.caret_blink_ms = w32.GetCaretBlinkTime();
+    v.double_click_ms = w32.GetDoubleClickTime();
+    return v;
+}
+
+fn regDword(key: [*:0]const u16, name: [*:0]const u16) ?u32 {
+    var data: u32 = 0;
+    var len: u32 = @sizeOf(u32);
+    if (w32.RegGetValueW(w32.HKEY_CURRENT_USER, key, name, w32.RRF_RT_REG_DWORD, null, &data, &len) != 0 or len != @sizeOf(u32)) return null;
+    return data;
+}
+
+/// The title bar dark or light; refused (before Windows 10 20H1) left as
+/// it is.
+fn darkTitleBar(w: *Window, dark: bool) void {
+    const on: w32.BOOL = @intFromBool(dark);
+    _ = w32.DwmSetWindowAttribute(w.hwnd, w32.DWMWA_USE_IMMERSIVE_DARK_MODE, &on, @sizeOf(w32.BOOL));
 }
 
 /// Destroys the window and frees its pixels.
@@ -420,6 +467,10 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_SYSCHAR => return 0, // Alt+letter: a shortcut, its key came already
+        w32.WM_SETTINGCHANGE, w32.WM_THEMECHANGED, w32.WM_DWMCOLORIZATIONCOLORCHANGED => {
+            w.system_changes +%= 1;
+            return null; // Windows' default too
+        },
         w32.WM_CAPTURECHANGED => {
             // Another window took the pointer while buttons were held:
             // their releases go there, so the next press captures again.
@@ -567,6 +618,22 @@ test "#71 review: capture taken by another window forgets the buttons held" {
     w.held = 1;
     _ = w.handle(w32.WM_CAPTURECHANGED, 0, 0);
     try testing.expectEqual(0, w.held);
+}
+
+test "#1059: the desktop's settings read from Windows; each settings message counts" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 100, 80);
+    defer w.close();
+    const s = w.systemSettings().?;
+    // What a runner has varies: what it says must be what Windows can say.
+    if (s.caret_blink_ms) |ms| try testing.expect(ms > 0 and ms <= 2 * system.max_ms);
+    if (s.double_click_ms) |ms| try testing.expect(ms > 0 and ms <= system.max_ms);
+    try testing.expect(s.contrast != null); // SPI_GETHIGHCONTRAST always answers
+    const before = w.system_changes;
+    _ = w.handle(w32.WM_SETTINGCHANGE, 0, 0);
+    _ = w.handle(w32.WM_THEMECHANGED, 0, 0);
+    _ = w.handle(w32.WM_DWMCOLORIZATIONCOLORCHANGED, 0, 0);
+    try testing.expectEqual(before +% 3, w.system_changes);
 }
 
 test "#70: the waker's event ends a wait from another thread" {

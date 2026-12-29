@@ -322,6 +322,39 @@ pub extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 /// `GetLastError` (kernel32).
 pub extern "kernel32" fn GetLastError() callconv(.winapi) u32;
 
+/// The `WM_SETTINGCHANGE` message: a system parameter changed.
+pub const WM_SETTINGCHANGE = 0x001A;
+/// The `WM_THEMECHANGED` message.
+pub const WM_THEMECHANGED = 0x031A;
+/// The `WM_DWMCOLORIZATIONCOLORCHANGED` message: the accent changed.
+pub const WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
+/// `SystemParametersInfoW`: the high contrast settings (`HIGHCONTRASTW`).
+pub const SPI_GETHIGHCONTRAST = 0x0042;
+/// `SystemParametersInfoW`: animations in windows on (a BOOL).
+pub const SPI_GETCLIENTAREAANIMATION = 0x1042;
+/// `HIGHCONTRASTW.dwFlags`: high contrast is on.
+pub const HCF_HIGHCONTRASTON = 0x00000001;
+/// `RegGetValueW`: the current user's hive.
+pub const HKEY_CURRENT_USER: usize = 0x80000001;
+/// `RegGetValueW`: only a DWORD value (any other type fails).
+pub const RRF_RT_REG_DWORD = 0x00000010;
+/// `DwmSetWindowAttribute`: a dark title bar (Windows 10 20H1 and later).
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+/// `SystemParametersInfoW`'s high contrast settings.
+pub const HIGHCONTRASTW = extern struct { cbSize: u32 = @sizeOf(HIGHCONTRASTW), dwFlags: u32 = 0, lpszDefaultScheme: ?[*:0]u16 = null };
+/// `SystemParametersInfoW` (user32).
+pub extern "user32" fn SystemParametersInfoW(action: u32, param: u32, pv: ?*anyopaque, win_ini: u32) callconv(.winapi) BOOL;
+/// `GetCaretBlinkTime` (user32).
+pub extern "user32" fn GetCaretBlinkTime() callconv(.winapi) u32;
+/// `GetDoubleClickTime` (user32).
+pub extern "user32" fn GetDoubleClickTime() callconv(.winapi) u32;
+/// `RegGetValueW` (advapi32).
+pub extern "advapi32" fn RegGetValueW(key: usize, sub_key: ?[*:0]const u16, value: ?[*:0]const u16, flags: u32, kind: ?*u32, data: ?*anyopaque, len: ?*u32) callconv(.winapi) i32;
+/// `DwmGetColorizationColor` (dwmapi).
+pub extern "dwmapi" fn DwmGetColorizationColor(color: *u32, opaque_blend: *BOOL) callconv(.winapi) i32;
+/// `DwmSetWindowAttribute` (dwmapi).
+pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: *const anyopaque, size: u32) callconv(.winapi) i32;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);

@@ -38,6 +38,7 @@ const Cursor = @import("../cursor.zig").Cursor;
 const WindowFrame = @import("../frame.zig");
 const app_id = @import("../app_id.zig");
 const formats = @import("../formats.zig");
+const System = @import("../portal/settings.zig").System;
 const Bitmap = @import("../../render/Bitmap.zig");
 const WallWake = @import("../wall_timer.zig").Wake;
 
@@ -157,6 +158,10 @@ foreign: ?[]const WindowFrame.ForeignWindow = null,
 /// Whether listed windows can be focused (wlr's manager): false is
 /// ext's list alone.
 foreign_activatable: bool = true,
+/// The desktop's settings (`setSystem`), as a Windows window has them.
+system_settings: ?System = null,
+/// Bumped by each `setSystem`.
+system_changes: u32 = 0,
 /// Times `watchForeign` was called, `setForeign` changed the list, and
 /// the window last asked to be focused.
 foreign_watched: u32 = 0,
@@ -629,6 +634,19 @@ pub fn takeWallTimer(self: *Window) WallWake {
 /// (`Ui.run`): `zone_env`.
 pub fn zoneEnv(w: *const Window) ?*const std.process.Environ.Map {
     return w.zone_env;
+}
+
+/// Sets the desktop's settings the window reports, as a Windows window
+/// reads them (#1059): a change `Ui.run` follows.
+pub fn setSystem(w: *Window, s: ?System) void {
+    w.system_settings = s;
+    w.system_changes +%= 1;
+}
+
+/// The desktop's settings `setSystem` gave; null: none (as on Wayland and
+/// X11, where the Settings portal says).
+pub fn systemSettings(w: *Window) ?System {
+    return w.system_settings;
 }
 
 /// Sets the windows a compositor lists (borrowed), or none (null): a
