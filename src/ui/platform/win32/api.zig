@@ -434,6 +434,8 @@ pub extern "dwmapi" fn DwmSetWindowAttribute(hwnd: HWND, attribute: u32, value: 
 pub const CF_DIB = 8;
 /// `CF_UNICODETEXT`: NUL-ended UTF-16 text.
 pub const CF_UNICODETEXT = 13;
+/// `WM_APP`: the first message an app may use as its own.
+pub const WM_APP = 0x8000;
 /// `GlobalAlloc`: movable memory, what the clipboard takes.
 pub const GMEM_MOVEABLE = 0x0002;
 /// `GlobalAlloc`: zeroed.

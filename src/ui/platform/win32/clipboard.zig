@@ -189,23 +189,20 @@ fn rangeIn(data: []const u8, start: ?usize, end: ?usize) ?[]const u8 {
     return data[s..e];
 }
 
-/// Puts `items` on the clipboard, every one at once, for the window
-/// `owner` (Windows only). Items that aren't valid fail before the
-/// clipboard is touched (`checkItems`); a format Windows refuses, or the
-/// clipboard held by another app, fails the copy (a cut keeps its text).
-pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item) Error!void {
-    try checkItems(items);
-    // Everything made before the clipboard is opened: it's held for as
-    // short a time as can be.
-    const Rendered = struct { id: u32, bytes: []const u8, owned: bool };
-    var out: [formats.max_items]Rendered = undefined;
+/// A format as it goes to Windows: its id and bytes (`owned`: made by `render`, freed with `freeRendered`).
+pub const Rendered = struct { id: u32, bytes: []const u8, owned: bool };
+
+/// `items` as Windows' formats, into `out` (room for `formats.max_items`): text once under its names, HTML
+/// wrapped, PNG as it is, an app's own kind with its length (`packNamed`). The clipboard's and drags' (#1057).
+pub fn render(gpa: std.mem.Allocator, items: []const formats.Item, out: []Rendered) error{OutOfMemory}!usize {
     var n: usize = 0;
-    defer for (out[0..n]) |r| if (r.owned) gpa.free(r.bytes);
+    errdefer freeRendered(gpa, out[0..n]);
     for (items) |it| {
         const id = formatId(kindOf(it.mime)) orelse continue;
         for (out[0..n]) |r| {
             if (r.id == id) break; // text under its other names: once
         } else {
+            if (n == out.len) break;
             out[n] = switch (kindOf(it.mime)) {
                 .unicode_text => blk: {
                     const wide = try textToWide(gpa, it.data);
@@ -219,6 +216,25 @@ pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item)
             n += 1;
         }
     }
+    return n;
+}
+
+/// Frees what `render` made.
+pub fn freeRendered(gpa: std.mem.Allocator, rs: []const Rendered) void {
+    for (rs) |r| if (r.owned) gpa.free(r.bytes);
+}
+
+/// Puts `items` on the clipboard, every one at once, for the window
+/// `owner` (Windows only). Items that aren't valid fail before the
+/// clipboard is touched (`checkItems`); a format Windows refuses, or the
+/// clipboard held by another app, fails the copy (a cut keeps its text).
+pub fn set(gpa: std.mem.Allocator, owner: w32.HWND, items: []const formats.Item) Error!void {
+    try checkItems(items);
+    // Everything made before the clipboard is opened: it's held for as
+    // short a time as can be.
+    var out: [formats.max_items]Rendered = undefined;
+    const n = try render(gpa, items, &out);
+    defer freeRendered(gpa, out[0..n]);
     if (!open(owner)) return error.ClipboardFailed;
     defer _ = w32.CloseClipboard();
     if (w32.EmptyClipboard() == 0) return error.ClipboardFailed;
@@ -313,7 +329,8 @@ fn open(owner: w32.HWND) bool {
 
 /// A kind's clipboard format: registered ones by name (null when
 /// Windows refuses, or a name past `formats.max_mime_len`).
-fn formatId(kind: Kind) ?u32 {
+/// The Windows format id of a kind (registered by name once; the same id every time).
+pub fn formatId(kind: Kind) ?u32 {
     const name: []const u8 = switch (kind) {
         .unicode_text => return w32.CF_UNICODETEXT,
         .html => "HTML Format",
