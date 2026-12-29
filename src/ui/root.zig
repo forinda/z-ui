@@ -663,6 +663,7 @@ test {
     _ = @import("debug/Values.zig");
     _ = @import("debug/Methods.zig");
     _ = @import("platform/recent.zig");
+    _ = @import("debug/sock.zig");
     _ = @import("platform/win32/input.zig");
     if (@import("builtin").os.tag == .windows) _ = @import("platform/win32/Window.zig");
     _ = @import("platform/atspi/text.zig");

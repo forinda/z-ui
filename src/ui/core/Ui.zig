@@ -4778,6 +4778,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
                 window.watch_fds[2] = if (ui.desktop) |*d| d.fd() else -1;
                 window.watch_fds[3] = if (builtin.os.tag == .linux) if (ui.timedate) |*t| t.fd() else -1 else -1;
             }
+            if (@hasField(W, "watch_events")) window.watch_events[0] = if (ui.debug) |d| d.epoll else null; // Windows (#467)
             // So does one of the app's fds (those not ready and unheard).
             if (builtin.os.tag == .linux) if (@hasField(W, "app_fds")) {
                 window.app_fds_len = ui.sources.armed(&window.app_fds).len;

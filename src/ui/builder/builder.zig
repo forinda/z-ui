@@ -3073,7 +3073,7 @@ test "#1024: a builder screen drawn off any window into a bitmap of its own, at 
 test "#943: the debug server hears each message's tag" {
     const Server = @import("../debug/Server.zig");
     var buf: [8 << 10]u8 = undefined;
-    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = undefined, .epoll = -1, .event_ring = .init(&buf) };
+    var server: Server = .{ .gpa = testing.allocator, .path = undefined, .event_ring = .init(&buf) };
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -3110,7 +3110,7 @@ const Untagged = struct {
 test "#943 review: an untagged union's message heard by its type's name" {
     const Server = @import("../debug/Server.zig");
     var buf: [8 << 10]u8 = undefined;
-    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = undefined, .epoll = -1, .event_ring = .init(&buf) };
+    var server: Server = .{ .gpa = testing.allocator, .path = undefined, .event_ring = .init(&buf) };
     var t: t_ui.TestUi = undefined;
     try t.init();
     defer t.deinit();
@@ -4290,7 +4290,7 @@ test "#943 review: an action a builder app hears is noted once, as an action; it
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const Server = @import("../debug/Server.zig");
     var buf: [16 << 10]u8 = undefined;
-    var server: Server = .{ .gpa = testing.allocator, .listener = -1, .path = try testing.allocator.dupeSentinel(u8, "", 0), .epoll = -1, .event_ring = .init(&buf) };
+    var server: Server = .{ .gpa = testing.allocator, .path = try testing.allocator.dupeSentinel(u8, "", 0), .event_ring = .init(&buf) };
     defer server.deinit();
     var t: t_ui.TestUi = undefined;
     try t.init();

@@ -77,6 +77,9 @@ activated: bool = false,
 /// The loop's waker's event (`Ui.run` sets it): set from another
 /// thread, it ends a `wait`.
 wake_event: ?w32.HANDLE = null,
+/// Other events that end a `wait` (`Ui.run` sets them): the debug
+/// server's (#467).
+watch_events: [1]?w32.HANDLE = .{null},
 /// Its pixels, `reported_size`'s.
 pixels: []u32 = &.{},
 pixel_width: i32 = 0,
@@ -289,11 +292,15 @@ pub fn wait(w: *Window, timeout_ms: ?i32) Error!bool {
         const left: u32 = if (now >= last + frame_ms) 0 else @intCast(last + frame_ms - now);
         ms = @min(ms, left);
     };
-    const handles = [1]w32.HANDLE{w.wake_event orelse undefined};
-    const n: u32 = if (w.wake_event != null) 1 else 0;
-    const r = w32.MsgWaitForMultipleObjectsEx(n, if (n == 1) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
+    var handles: [2]w32.HANDLE = undefined;
+    var n: u32 = 0;
+    for ([_]?w32.HANDLE{ w.wake_event, w.watch_events[0] }) |h| if (h) |x| {
+        handles[n] = x;
+        n += 1;
+    };
+    const r = w32.MsgWaitForMultipleObjectsEx(n, if (n > 0) &handles else null, ms, w32.QS_ALLINPUT, w32.MWMO_INPUTAVAILABLE);
     w.pump();
-    return w.events.len > 0 or (n == 1 and r == w32.WAIT_OBJECT_0) or (w.frame_wanted and w.canDraw());
+    return w.events.len > 0 or r < w32.WAIT_OBJECT_0 + n or (w.frame_wanted and w.canDraw());
 }
 
 /// Handles every message waiting, without blocking.
