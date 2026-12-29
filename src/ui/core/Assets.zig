@@ -663,6 +663,7 @@ fn costOf(m: *const Media, j: *const Job) usize {
             .bytes, .owned => |b| b.len,
             .path => j.read_len,
         },
+        .sound => |p| p.samples.len * @sizeOf(f32),
     };
 }
 

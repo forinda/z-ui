@@ -2925,6 +2925,8 @@ fn drawPicture(f: *Frame, r: Rect, st: Asset, p: anytype, path: u64) !void {
             switch (m.value) {
                 .image => |img| try w.image(f, r, .{ .pixels = img.pixels, .width = img.width, .height = img.height }, opts),
                 .animation => |*an| try w.animation(f, @src(), r, an, opts),
+                // A sound isn't a picture: nothing drawn, named if labelled (#815).
+                .sound => if (label_.len > 0) try f.describe(.{ .role = .image, .label = label_, .bounds = r }),
                 .vector, .document => {
                     const page: usize = if (@hasField(P, "page")) p.page else 0;
                     const size = mediaSize(m, page);
