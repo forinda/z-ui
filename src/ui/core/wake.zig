@@ -86,10 +86,12 @@ pub fn wake(w: *Waker) void {
 /// looks itself at what changed (a `State`'s readers) and builds only
 /// the windows that need one. Any thread; never blocks.
 pub fn nudge(w: *Waker) void {
-    if (w.event != null) return w.signal();
     if (w.fd < 0) {
-        // No eventfd (other platforms): the loop looks each turn anyway.
+        // No eventfd (other platforms): the loop looks each turn anyway;
+        // Windows' event, when there's one, wakes it now. The flag first,
+        // as `wake` does.
         w.nudged.store(true, .release);
+        w.signal();
         return;
     }
     const one: u64 = 1;

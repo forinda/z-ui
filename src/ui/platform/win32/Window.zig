@@ -512,8 +512,14 @@ test "#70: a frame is drawn into the window's pixels and shows it; frames are pa
     try testing.expect(w.shown and !w.needsCommit());
     try testing.expect(!w.canDraw()); // within frame_ms of the last
     try w.requestFrame();
-    try testing.expect(try w.wait(1000)); // ends once the next frame may be drawn
-    try testing.expect(w.canDraw());
+    // Showing it queued messages (focus, size): the waits end on them
+    // first, then once the next frame may be drawn, never past a second.
+    const start = w32.GetTickCount64();
+    while (!w.canDraw()) {
+        _ = try w.wait(1000);
+        while (w.nextEvent()) |_| {}
+        try testing.expect(w32.GetTickCount64() - start < 1000);
+    }
 }
 
 test "#70: the waker's event ends a wait from another thread" {
@@ -530,7 +536,15 @@ test "#70: the waker's event ends a wait from another thread" {
         }
     }.set, .{ev});
     defer t.join();
-    try testing.expect(try w.wait(10_000));
+    // Messages may end a wait first; the event ends one well before its
+    // 10 s.
+    const start = w32.GetTickCount64();
+    while (w32.WaitForSingleObject(ev, 0) != w32.WAIT_OBJECT_0) {
+        _ = try w.wait(10_000);
+        try testing.expect(w32.GetTickCount64() - start < 5000);
+    }
+    _ = try w.wait(10_000); // set: ends at once
+    try testing.expect(w32.GetTickCount64() - start < 5000);
 }
 
 test "#70: setSize resizes by logical pixels at the window's scale" {
