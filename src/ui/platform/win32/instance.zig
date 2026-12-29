@@ -95,6 +95,9 @@ pub fn readMessage(arena: std.mem.Allocator, bytes: []const u8, schemes: []const
     const iface = m.header.fields.interface orelse return error.Malformed;
     if (!std.mem.eql(u8, iface, application.interface)) return error.Malformed;
     var a = try application.readFor(arena, m, schemes);
+    // Review: what the Windows hand-off never sends isn't taken: actions, the environment.
+    if (a.kind == .action) return error.Malformed;
+    a.environ = &.{};
     var files: std.ArrayList([]const u8) = .empty;
     for (a.files) |f| {
         if (f.len > 0 and f[0] == '/') {
@@ -136,6 +139,8 @@ const k32 = struct {
     extern "advapi32" fn InitializeSecurityDescriptor(sd: *anyopaque, revision: u32) callconv(.winapi) i32;
     extern "advapi32" fn SetSecurityDescriptorDacl(sd: *anyopaque, present: i32, acl: *anyopaque, defaulted: i32) callconv(.winapi) i32;
     extern "kernel32" fn LocalFree(p: ?*anyopaque) callconv(.winapi) ?*anyopaque;
+    extern "advapi32" fn GetSidSubAuthorityCount(sid: *anyopaque) callconv(.winapi) *u8;
+    extern "advapi32" fn GetSidSubAuthority(sid: *anyopaque, n: u32) callconv(.winapi) *u32;
     extern "user32" fn AllowSetForegroundWindow(pid: u32) callconv(.winapi) i32;
 };
 const SecurityAttributes = extern struct { len: u32 = @sizeOf(SecurityAttributes), sd: ?*anyopaque, inherit: i32 = 0 };
@@ -166,6 +171,21 @@ fn userOf(process: HANDLE, buf: *align(8) [256]u8) ?*anyopaque {
     return @as(*const *anyopaque, @ptrCast(buf)).*;
 }
 
+/// A process's integrity level (its mandatory label's RID: low 0x1000, medium 0x2000, high 0x3000); null when it
+/// can't be read.
+fn integrityOf(process: HANDLE) ?u32 {
+    var token: HANDLE = undefined;
+    if (k32.OpenProcessToken(process, TOKEN_QUERY, &token) == 0) return null;
+    defer _ = k32.CloseHandle(token);
+    var buf: [128]u8 align(8) = undefined;
+    var len: u32 = 0;
+    if (k32.GetTokenInformation(token, 25, &buf, buf.len, &len) == 0) return null; // TokenIntegrityLevel
+    const sid: *anyopaque = @as(*const *anyopaque, @ptrCast(&buf)).*;
+    const n = k32.GetSidSubAuthorityCount(sid).*;
+    if (n == 0) return null;
+    return k32.GetSidSubAuthority(sid, n - 1).*;
+}
+
 /// `\\.\pipe\zui-<SID>-<app id>` for this user; null when the SID can't be read or the name is too long.
 fn pipeName(buf: *[256:0]u16, app_id: []const u8) ?[:0]const u16 {
     var user: [256]u8 align(8) = undefined;
@@ -174,13 +194,24 @@ fn pipeName(buf: *[256:0]u16, app_id: []const u8) ?[:0]const u16 {
     if (k32.ConvertSidToStringSidW(sid, &text) == 0) return null;
     defer _ = k32.LocalFree(text);
     const sid_text = std.mem.span(text.?);
+    // Review: each integrity level its own pipe: an elevated instance and a normal one never meet.
+    const level = integrityOf(k32.GetCurrentProcess()) orelse return null;
+    var level_buf: [16]u8 = undefined;
+    const level_text = std.fmt.bufPrint(&level_buf, "-{x}-", .{level}) catch return null;
     const prefix = std.unicode.utf8ToUtf16LeStringLiteral("\\\\.\\pipe\\zui-");
-    const n = prefix.len + sid_text.len + 1 + app_id.len;
+    const n = prefix.len + sid_text.len + level_text.len + app_id.len;
     if (n > buf.len) return null;
     @memcpy(buf[0..prefix.len], prefix);
     @memcpy(buf[prefix.len..][0..sid_text.len], sid_text);
-    buf[prefix.len + sid_text.len] = '-';
-    for (app_id, 0..) |c, j| buf[prefix.len + sid_text.len + 1 + j] = c; // app ids are ASCII (`app_id.valid`)
+    var at = prefix.len + sid_text.len;
+    for (level_text) |c| {
+        buf[at] = c;
+        at += 1;
+    }
+    for (app_id) |c| {
+        buf[at] = c; // app ids are ASCII (`app_id.valid`)
+        at += 1;
+    }
     buf[n] = 0;
     return buf[0..n :0];
 }
@@ -195,6 +226,7 @@ pub const Server = struct {
     schemes: []const []const u8,
     lock: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(2), // the app's and the thread's
+    thread: ?std.Thread = null,
     closed: bool = false,
     queue: std.ArrayList(Queued) = .empty,
 
@@ -232,6 +264,8 @@ pub const Server = struct {
         s.release();
         const h = k32.CreateFileW(s.name[0..s.name_len :0], GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
         if (h != invalid and h != 0) _ = k32.CloseHandle(@ptrFromInt(h));
+        // The thread ends before this does (it would touch `s`, and the app's allocator, after).
+        if (s.thread) |t| t.join();
         s.unref();
     }
 
@@ -319,7 +353,7 @@ pub fn claim(gpa: std.mem.Allocator, waker: *Waker, app_id: []const u8, args: []
             s.unref();
             return .{ .first = null };
         };
-        t.detach();
+        s.thread = t;
         return .{ .first = s };
     }
     const err = k32.GetLastError();
@@ -350,6 +384,13 @@ fn handOff(gpa: std.mem.Allocator, name: [:0]const u16, sid: *anyopaque, args: [
     const their_sid = userOf(proc, &theirs) orelse return false;
     if (k32.EqualSid(sid, their_sid) == 0) {
         log.warn("single instance: the app's pipe is another user's; not handed to it", .{});
+        return false;
+    }
+    // Review: and at no lower integrity level than this launch (a sandboxed process squatting the name).
+    const ours = integrityOf(k32.GetCurrentProcess()) orelse return false;
+    const level = integrityOf(proc) orelse return false;
+    if (level < ours) {
+        log.warn("single instance: the app's pipe is held at a lower integrity level; not handed to it", .{});
         return false;
     }
     _ = k32.AllowSetForegroundWindow(pid);
@@ -504,6 +545,29 @@ test "#1060: no arguments an Activate; a hostile message refused, every prefix a
             for (a.files) |f| try testing.expect(f.len > 0);
         } else |_| {}
     };
+}
+
+test "#1060 review: an action and the environment, never sent on Windows, aren't taken" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    var w: wire.Writer = .init(gpa, &body);
+    try w.string("quit");
+    const params = try w.beginArray('v');
+    try w.endArray(params);
+    try application.writePlatformDataWith(&w, .{});
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(gpa);
+    try wire.encode(gpa, &msg, .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .path = "/", .interface = application.interface, .member = "ActivateAction", .signature = "sava{sv}" } }, .body = body.items });
+    try testing.expectError(error.Malformed, readMessage(arena.allocator(), msg.items, &.{}));
+    body.clearRetainingCapacity();
+    msg.clearRetainingCapacity();
+    w = .init(gpa, &body);
+    try application.writePlatformDataWith(&w, .{ .environ = &.{"SECRET=1"} });
+    try wire.encode(gpa, &msg, .{ .header = .{ .kind = .method_call, .serial = 1, .fields = .{ .path = "/", .interface = application.interface, .member = "Activate", .signature = "a{sv}" } }, .body = body.items });
+    try testing.expectEqual(0, (try readMessage(arena.allocator(), msg.items, &.{})).environ.len);
 }
 
 test "#1060: writing and reading out of memory leaves nothing" {

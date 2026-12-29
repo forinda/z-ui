@@ -134,13 +134,14 @@ pub fn deinit(d: *Desktop) void {
     d.clearActivations();
     d.activations.deinit(d.gpa);
     d.activation_arena.promote(d.gpa).deinit();
+    // Review: the answers freed while `Shared` (whose allocator they name) is still ours.
+    d.clearChosen();
+    d.chosen.deinit(d.gpa);
+    d.opened.deinit(d.gpa);
     d.shared.hold();
     d.shared.closed = true;
     d.shared.release();
     d.shared.unref();
-    d.clearChosen();
-    d.chosen.deinit(d.gpa);
-    d.opened.deinit(d.gpa);
     d.* = undefined;
 }
 
