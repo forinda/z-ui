@@ -59,9 +59,10 @@ const Bridge = if (builtin.os.tag == .linux) @import("../platform/atspi/Bridge.z
 const Timedate = if (builtin.os.tag == .linux) @import("../platform/dbus/Timedate.zig") else struct {
     pub fn deinit(_: *@This()) void {}
 };
-/// The desktop portals' connection on Linux (platform/portal/Desktop.zig).
-/// Elsewhere a stand-in: no portals there.
-const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else struct {
+/// The desktop portals' connection on Linux (platform/portal/Desktop.zig);
+/// on Windows its file dialogs and opens (platform/win32/Desktop.zig,
+/// #1058). Elsewhere a stand-in: no portals there.
+const Desktop = if (builtin.os.tag == .linux) @import("../platform/portal/Desktop.zig") else if (builtin.os.tag == .windows) @import("../platform/win32/Desktop.zig") else struct {
     opened: std.ArrayList(Opened) = .empty,
     actions: std.ArrayList(NotificationAction) = .empty,
     activations: std.ArrayList(Activation) = .empty,
@@ -2099,7 +2100,7 @@ pub const Frame = struct {
     /// otherwise: `open_uri.check` says why); `NoPortal` without
     /// `Ui.connectDesktop` or off Linux.
     pub fn openUri(f: *Frame, uri: []const u8) open_uri.Error!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openUri(uri);
     }
@@ -2280,7 +2281,7 @@ pub const Frame = struct {
     /// Opens the file at `path` in the app the user picked for its type;
     /// as `openUri`. `CantOpenFile` when it can't be opened here.
     pub fn openFile(f: *Frame, path: []const u8) open_uri.Error!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openFile(path);
     }
@@ -2288,7 +2289,7 @@ pub const Frame = struct {
     /// Shows the folder holding `path` in the file manager, `path`
     /// selected ("show in folder"); as `openFile`.
     pub fn openDirectory(f: *Frame, path: []const u8) open_uri.Error!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.openDirectory(path);
     }
@@ -2301,7 +2302,7 @@ pub const Frame = struct {
     /// string isn't UTF-8 without NULs or `current_folder` isn't absolute
     /// (nothing sent); `NoPortal` without `Ui.connectDesktop` or off Linux.
     pub fn chooseFile(f: *Frame, mode: FileChooserMode, options: FileChooser) file_chooser.Error!u32 {
-        if (builtin.os.tag != .linux) return error.NoPortal;
+        if (builtin.os.tag != .linux and builtin.os.tag != .windows) return error.NoPortal;
         const d = f.desktop orelse return error.NoPortal;
         return d.chooseFile(mode, options);
     }
@@ -3673,6 +3674,10 @@ fn buildFrame(ui: *Ui, window: anytype, focused: bool, width: f32, height: f32, 
         // An X11 window's is its XID (`x11:`), Wayland's xdg-foreign's.
         d.setParentIn(if (@hasDecl(W, "handle_kind")) W.handle_kind else "wayland", handle);
     };
+    // #1058: Windows' dialogs owned by the frame's window.
+    if (builtin.os.tag == .windows) if (ui.desktop) |*d| {
+        if (@hasField(@TypeOf(window.*), "hwnd")) d.setParentHwnd(@intFromPtr(window.hwnd));
+    };
     // Popups on surfaces of their own, where the window has them.
     if (@hasDecl(@TypeOf(window.*), "syncPopups")) if (window.canPopup()) {
         f.popup_native = true;
@@ -4065,7 +4070,12 @@ pub const zone_recheck_ms = 5 * 60 * 1000;
 /// (logged at info). Blocks up to 3 s while the bus answers, usually a
 /// few ms. Does nothing off Linux.
 pub fn connectDesktop(ui: *Ui, env: *const std.process.Environ.Map) error{OutOfMemory}!void {
-    if (builtin.os.tag != .linux or ui.desktop != null) return;
+    if (ui.desktop != null) return;
+    if (builtin.os.tag == .windows) {
+        ui.desktop = try Desktop.open(ui.gpa, &ui.waker); // #1058: `env` unread
+        return;
+    }
+    if (builtin.os.tag != .linux) return;
     ui.desktop = try Desktop.open(ui.gpa, env, &ui.system);
     ui.followSystem(.{});
 }
@@ -4571,7 +4581,7 @@ pub fn run(ui: *Ui, io: std.Io, window: anytype, ctx: anytype, comptime build: a
         }
         // The desktop's settings changed (the theme follows), or a portal
         // answered an open (the next frame hears it).
-        if (builtin.os.tag == .linux) if (ui.desktop) |*d| {
+        if (builtin.os.tag == .linux or builtin.os.tag == .windows) if (ui.desktop) |*d| {
             const was = ui.system;
             const changed = try d.poll(&ui.system);
             if (changed) ui.followSystem(was);
