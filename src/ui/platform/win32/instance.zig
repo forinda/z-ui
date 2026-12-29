@@ -141,6 +141,9 @@ const k32 = struct {
     extern "kernel32" fn LocalFree(p: ?*anyopaque) callconv(.winapi) ?*anyopaque;
     extern "advapi32" fn GetSidSubAuthorityCount(sid: *anyopaque) callconv(.winapi) *u8;
     extern "advapi32" fn GetSidSubAuthority(sid: *anyopaque, n: u32) callconv(.winapi) *u32;
+    extern "kernel32" fn CancelSynchronousIo(thread: HANDLE) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(h: HANDLE, ms: u32) callconv(.winapi) u32;
+    extern "kernel32" fn GetNamedPipeClientProcessId(pipe: HANDLE, pid: *u32) callconv(.winapi) i32;
     extern "user32" fn AllowSetForegroundWindow(pid: u32) callconv(.winapi) i32;
 };
 const SecurityAttributes = extern struct { len: u32 = @sizeOf(SecurityAttributes), sd: ?*anyopaque, inherit: i32 = 0 };
@@ -265,7 +268,11 @@ pub const Server = struct {
         const h = k32.CreateFileW(s.name[0..s.name_len :0], GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
         if (h != invalid and h != 0) _ = k32.CloseHandle(@ptrFromInt(h));
         // The thread ends before this does (it would touch `s`, and the app's allocator, after).
-        if (s.thread) |t| t.join();
+        // A client that connected and sends nothing holds a read: cancelled until the thread is out.
+        if (s.thread) |t| {
+            while (k32.WaitForSingleObject(t.getHandle(), 20) != 0) _ = k32.CancelSynchronousIo(t.getHandle());
+            t.join();
+        }
         s.unref();
     }
 
@@ -280,9 +287,21 @@ pub const Server = struct {
             const closed = s.closed;
             s.release();
             if (closed) return;
-            s.serve();
+            if (s.trusted()) s.serve() else log.warn("single instance: a launch at a lower integrity level refused", .{});
             _ = k32.DisconnectNamedPipe(s.pipe);
         }
+    }
+
+    /// Review: the client runs at no lower integrity level than this instance (the DACL already holds it to
+    /// this user).
+    fn trusted(s: *Server) bool {
+        var pid: u32 = 0;
+        if (k32.GetNamedPipeClientProcessId(s.pipe, &pid) == 0) return false;
+        const proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) orelse return false;
+        defer _ = k32.CloseHandle(proc);
+        const theirs = integrityOf(proc) orelse return false;
+        const ours = integrityOf(k32.GetCurrentProcess()) orelse return false;
+        return theirs >= ours;
     }
 
     /// One client's messages: each read, queued and answered with a byte, until it closes.
@@ -581,4 +600,16 @@ test "#1060: writing and reading out of memory leaves nothing" {
             _ = try readMessage(arena.allocator(), msg.items, &.{});
         }
     }.run, .{});
+}
+
+test "#1060 review: a launch that connects and sends nothing doesn't hold the first's stop" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var waker: Waker = .init();
+    defer waker.deinit();
+    const s = (try claim(testing.allocator, &waker, "org.zui.Test1060b", &.{}, &.{})).first orelse return error.TestUnexpectedResult;
+    const c = k32.CreateFileW(s.name[0..s.name_len :0], GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, SECURITY_SQOS_PRESENT, null);
+    try testing.expect(c != invalid);
+    defer _ = k32.CloseHandle(@ptrFromInt(c));
+    k32.Sleep(50); // the server is in its read
+    s.stop();
 }
