@@ -695,6 +695,7 @@ test "#815: the audio thread: a stream to the server, uncorked when a sound play
 }
 
 test "live: a sound plays through the desktop's sound server (ZUI_AUDIO_PLAY=1: audible, a quiet 0.4 s tone)" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return error.SkipZigTest;
     if (testing.environ.getPosix("ZUI_AUDIO_PLAY") == null) return error.SkipZigTest;
     const env: Client.Env = .{
         .pulse_server = testing.environ.getPosix("PULSE_SERVER"),
