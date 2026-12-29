@@ -31,6 +31,8 @@ pub const rate = 48_000;
 pub const channels = 2;
 /// Voices playing at once.
 pub const max_voices = 32;
+/// Sounds loaded at once.
+pub const max_sounds = 64;
 /// Volumes above this are held to it (a voice's and the master's).
 pub const max_volume = 2.0;
 
@@ -46,6 +48,21 @@ pub const Voice = enum(u32) {
     }
     fn generation(v: Voice) u24 {
         return @intCast(@backingInt(v) >> 8);
+    }
+};
+
+/// A sound loaded (`Audio.load`): the Audio's own copy of its samples, until `unload`. Stale after it.
+pub const Sound = enum(u32) {
+    _,
+
+    fn of(index: usize, gen: u24) Sound {
+        return @fromBackingInt(@intCast(@as(u32, gen) << 8 | @as(u32, @intCast(index))));
+    }
+    fn slot(s: Sound) usize {
+        return @backingInt(s) & 0xff;
+    }
+    fn generation(s: Sound) u24 {
+        return @intCast(@backingInt(s) >> 8);
     }
 };
 
@@ -70,10 +87,16 @@ pub const Error = error{
     NoAudio,
     /// `max_voices` already play.
     TooManyVoices,
+    /// `max_sounds` already loaded.
+    TooManySounds,
+    /// A sound unloaded (or never loaded).
+    UnknownSound,
+    OutOfMemory,
 };
 
 const Source = union(enum) {
-    pcm: *const Pcm,
+    /// A loaded sound, by its place in `Mixer.sounds`.
+    sound: usize,
     stream: Callback,
 };
 
@@ -90,6 +113,10 @@ const Slot = struct {
 pub const Mixer = struct {
     slots: [max_voices]?Slot = @splat(null),
     generations: [max_voices]u24 = @splat(0),
+    /// Loaded sounds: their samples the mixer's own (review of #815: never a caller's memory, which another thread
+    /// could free while a voice reads it).
+    sounds: [max_sounds]?Pcm = @splat(null),
+    sound_generations: [max_sounds]u24 = @splat(0),
     master: f32 = 1,
     /// A stream's frames before they're added in.
     scratch: [1024 * channels]f32 = undefined,
@@ -103,8 +130,34 @@ pub const Mixer = struct {
         return error.TooManyVoices;
     }
 
-    pub fn play(m: *Mixer, pcm: *const Pcm, opts: PlayOptions) Error!Voice {
-        return m.add(.{ .pcm = pcm }, opts);
+    /// Takes `pcm` (its samples `gpa`'s, now the mixer's) as a sound to play.
+    pub fn adopt(m: *Mixer, pcm: Pcm) Error!Sound {
+        for (&m.sounds, 0..) |*s, i| if (s.* == null) {
+            m.sound_generations[i] +%= 1;
+            s.* = pcm;
+            return Sound.of(i, m.sound_generations[i]);
+        };
+        return error.TooManySounds;
+    }
+
+    fn soundIndex(m: *const Mixer, s: Sound) ?usize {
+        const i = s.slot();
+        if (i >= max_sounds or m.sound_generations[i] != s.generation() or m.sounds[i] == null) return null;
+        return i;
+    }
+
+    /// Takes a sound out, its voices stopped; its samples, for the caller to free (after any lock around the mix).
+    pub fn disown(m: *Mixer, s: Sound) ?Pcm {
+        const i = m.soundIndex(s) orelse return null;
+        for (&m.slots) |*v| if (v.*) |sl| if (sl.source == .sound and sl.source.sound == i) {
+            v.* = null;
+        };
+        defer m.sounds[i] = null;
+        return m.sounds[i];
+    }
+
+    pub fn play(m: *Mixer, s: Sound, opts: PlayOptions) Error!Voice {
+        return m.add(.{ .sound = m.soundIndex(s) orelse return error.UnknownSound }, opts);
     }
 
     pub fn stream(m: *Mixer, cb: Callback, opts: PlayOptions) Error!Voice {
@@ -149,7 +202,7 @@ pub const Mixer = struct {
             if (s.paused) continue;
             const gain = s.volume * m.master;
             const ended = switch (s.source) {
-                .pcm => |p| mixPcm(s, p, out, gain),
+                .sound => |i| if (m.sounds[i]) |*p| mixPcm(s, p, out, gain) else true,
                 .stream => |cb| m.mixStream(cb, out, gain),
             };
             if (ended) entry.* = null;
@@ -266,10 +319,11 @@ pub const Audio = struct {
         };
     }
 
-    /// Stops the thread (its stream deleted) and drops every voice.
+    /// Stops the thread (its stream deleted), drops every voice and frees every sound.
     pub fn deinit(a: *Audio) void {
         a.quit.store(true, .release);
         if (a.thread) |t| t.join();
+        for (&a.mixer.sounds) |*s| if (s.*) |p| a.gpa.free(p.samples);
         a.* = undefined;
     }
 
@@ -288,12 +342,34 @@ pub const Audio = struct {
         a.lock.store(false, .release);
     }
 
-    /// Plays `pcm` (it must outlive the voice). `error.NoAudio` with no server.
-    pub fn play(a: *Audio, pcm: *const Pcm, opts: PlayOptions) Error!Voice {
+    /// A copy of `pcm`'s samples, the Audio's own until `unload` (the caller's may go at once).
+    pub fn load(a: *Audio, pcm: Pcm) Error!Sound {
+        const copy: Pcm = .{ .rate = pcm.rate, .channels = pcm.channels, .samples = try a.gpa.dupe(f32, pcm.samples) };
+        a.hold();
+        const s = a.mixer.adopt(copy) catch |err| {
+            a.release();
+            a.gpa.free(copy.samples);
+            return err;
+        };
+        a.release();
+        return s;
+    }
+
+    /// Stops the sound's voices and frees its samples. The mix reads them only under the lock, so once it's let go
+    /// nothing will.
+    pub fn unload(a: *Audio, s: Sound) void {
+        a.hold();
+        const gone = a.mixer.disown(s);
+        a.release();
+        if (gone) |p| a.gpa.free(p.samples);
+    }
+
+    /// Plays a loaded sound. `error.NoAudio` with no server.
+    pub fn play(a: *Audio, s: Sound, opts: PlayOptions) Error!Voice {
         if (a.status() == .unavailable) return error.NoAudio;
         a.hold();
         defer a.release();
-        return a.mixer.play(pcm, opts);
+        return a.mixer.play(s, opts);
     }
 
     /// Plays a stream the app fills (`Callback`, on the audio thread).
@@ -416,13 +492,13 @@ test "#815: a mono sound at the mix's rate plays on both sides, then ends; its v
     var m: Mixer = .{};
     var s = [_]f32{ 0.5, -0.25, 1 };
     const p = testPcm(rate, 1, &s);
-    const v = try m.play(&p, .{});
+    const v = try m.play(try m.adopt(p), .{});
     var out: [8]f32 = undefined;
     m.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, -0.25, -0.25, 1, 1, 0, 0 }, &out);
     try testing.expect(!m.playing(v));
     // Its place reused: the old voice changes nothing.
-    const w = try m.play(&p, .{});
+    const w = try m.play(try m.adopt(p), .{});
     m.pause(v, true);
     m.stop(v);
     try testing.expect(m.playing(w));
@@ -432,7 +508,7 @@ test "#815: another rate is read by linear interpolation; a loop wraps to its st
     var m: Mixer = .{};
     var s = [_]f32{ 0, 1 }; // 24 kHz: each frame twice as long
     const p = testPcm(rate / 2, 1, &s);
-    _ = try m.play(&p, .{ .loop = true });
+    _ = try m.play(try m.adopt(p), .{ .loop = true });
     var out: [12]f32 = undefined;
     m.mix(&out);
     // 0, 0.5 (halfway), 1, then halfway back to the start, then the start again...
@@ -443,7 +519,7 @@ test "#815: paused voices are silent and resume where they were; volumes scale, 
     var m: Mixer = .{};
     var s = [_]f32{ 0.25, 0.5, 0.75, 1 };
     const p = testPcm(rate, 1, &s);
-    const v = try m.play(&p, .{ .paused = true });
+    const v = try m.play(try m.adopt(p), .{ .paused = true });
     var out: [4]f32 = undefined;
     m.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, &out);
@@ -452,7 +528,7 @@ test "#815: paused voices are silent and resume where they were; volumes scale, 
     m.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 1, 1 }, &out);
     // A second voice: the sum held to 1; the master halves it all.
-    _ = try m.play(&p, .{});
+    _ = try m.play(try m.adopt(p), .{});
     m.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 1, 1, 1, 1 }, &out);
     m.master = 0.25;
@@ -460,8 +536,8 @@ test "#815: paused voices are silent and resume where they were; volumes scale, 
     var s2 = [_]f32{ 1, 1 };
     const q = testPcm(rate, 1, &s2);
     var n: Mixer = .{ .master = 0.5 };
-    _ = try n.play(&q, .{ .volume = -3 }); // held to 0
-    _ = try n.play(&q, .{ .volume = 1 });
+    _ = try n.play(try n.adopt(q), .{ .volume = -3 }); // held to 0
+    _ = try n.play(try n.adopt(q), .{ .volume = 1 });
     n.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &out);
 }
@@ -470,13 +546,13 @@ test "#815: stereo plays as it is; more channels take their first two; at most m
     var m: Mixer = .{};
     var s = [_]f32{ 0.1, 0.2, 0.3 };
     const p = testPcm(rate, 3, &s);
-    _ = try m.play(&p, .{});
+    _ = try m.play(try m.adopt(p), .{});
     var out: [2]f32 = undefined;
     m.mix(&out);
     try testing.expectEqualSlices(f32, &.{ 0.1, 0.2 }, &out);
     var full: Mixer = .{};
-    for (0..max_voices) |_| _ = try full.play(&p, .{ .loop = true });
-    try testing.expectError(error.TooManyVoices, full.play(&p, .{}));
+    for (0..max_voices) |_| _ = try full.play(try full.adopt(p), .{ .loop = true });
+    try testing.expectError(error.TooManyVoices, full.play(try full.adopt(p), .{}));
 }
 
 test "#815: a stream fills its frames itself; one that fills fewer has ended; not finite is silence" {
@@ -509,7 +585,7 @@ test "#815: the manual backend: plays, pauses, stops through the lock, render pu
     try testing.expectEqual(Audio.Status.ready, a.status());
     var s = [_]f32{ 0.5, 0.5, 0.5, 0.5 };
     const p = testPcm(rate, 1, &s);
-    const v = try a.play(&p, .{ .loop = true });
+    const v = try a.play(try a.load(p), .{ .loop = true });
     var out: [4]f32 = undefined;
     a.render(&out);
     try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &out);
@@ -530,7 +606,7 @@ test "#815: with no sound server audio is unavailable and play says NoAudio" {
     try testing.expectEqual(Audio.Status.unavailable, a.status());
     var s = [_]f32{0};
     const p = testPcm(rate, 1, &s);
-    try testing.expectError(error.NoAudio, a.play(&p, .{}));
+    try testing.expectError(error.NoAudio, a.play(try a.load(p), .{}));
 }
 
 test "#815: the audio thread: a stream to the server, uncorked when a sound plays, the mix sent as it's asked for" {
@@ -581,7 +657,7 @@ test "#815: the audio thread: a stream to the server, uncorked when a sound play
     try testing.expectEqual(Audio.Status.ready, a.status());
     var s: [960]f32 = @splat(0.25);
     const p = testPcm(rate, 1, &s);
-    _ = try a.play(&p, .{ .loop = true });
+    _ = try a.play(try a.load(p), .{ .loop = true });
     // The server's side: an uncork, then audio frames on channel 4 holding 0.25s.
     var got: [64 * 1024]u8 = undefined;
     var len: usize = 0;
@@ -637,8 +713,31 @@ test "live: a sound plays through the desktop's sound server (ZUI_AUDIO_PLAY=1: 
     var s: [rate * 2 / 5]f32 = undefined;
     for (&s, 0..) |*x, i| x.* = 0.2 * @sin(@as(f32, @floatFromInt(i)) * 2 * std.math.pi * 440 / rate);
     const p: Pcm = .{ .rate = rate, .channels = 1, .samples = &s };
-    const v = try a.play(&p, .{});
+    const v = try a.play(try a.load(p), .{});
     deadline = Client.now() + 3000;
     while (a.playing(v) and Client.now() < deadline) std.Thread.yield() catch {};
     try testing.expect(!a.playing(v));
+}
+
+test "#815 review: a loaded sound is the Audio's own: the caller's samples freed at once; unload stops its voices and frees" {
+    var a: Audio = .init(testing.allocator, .{ .backend = .manual });
+    a.start();
+    defer a.deinit();
+    const mine = try testing.allocator.alloc(f32, 4);
+    @memset(mine, 0.5);
+    const s = try a.load(.{ .rate = rate, .channels = 1, .samples = mine });
+    @memset(mine, 9); // what a reload in place would do
+    testing.allocator.free(mine);
+    const v = try a.play(s, .{ .loop = true });
+    var out: [4]f32 = undefined;
+    a.render(&out);
+    try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &out);
+    a.unload(s);
+    try testing.expect(!a.playing(v));
+    a.render(&out);
+    try testing.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, &out);
+    try testing.expectError(error.UnknownSound, a.play(s, .{}));
+    // A sound left loaded is freed by deinit (testing.allocator checks).
+    var left = [_]f32{0.25};
+    _ = try a.load(.{ .rate = rate, .channels = 1, .samples = &left });
 }
