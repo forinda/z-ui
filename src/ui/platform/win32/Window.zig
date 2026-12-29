@@ -50,6 +50,9 @@ const keys = @import("../key.zig");
 const Cursor = @import("../cursor.zig").Cursor;
 const formats = @import("../formats.zig");
 const clipboard = @import("clipboard.zig");
+const decor = @import("decor.zig");
+const WindowFrame = @import("../frame.zig");
+const DrawRect = @import("../../render/DrawList.zig").Rect;
 
 const Event = event.Event;
 const log = std.log.scoped(.win32);
@@ -126,6 +129,20 @@ pointer_in: bool = false,
 held: u8 = 0,
 utf16: input.Utf16 = .{},
 cursor: Cursor = .default,
+/// Who draws the title bar and borders (#228): Windows (`server`, the
+/// default) or the app (`client`: no system caption or frame, zui's
+/// title bar and resize borders asking Windows to move and size).
+decorations: WindowFrame.Decorations = .server,
+/// Maximized (from `WM_SIZE`), fullscreen (asked); never tiled: Snap
+/// isn't said (`ponytail:`).
+state: WindowFrame.State = .{},
+/// What the window can do: all of it.
+capabilities: WindowFrame.Capabilities = .{},
+/// The app's maximize button in the window, its last frame's
+/// (`setMaximizeButton`): Windows' for Snap Layouts.
+max_button: ?decor.Rect = null,
+/// Where the window was and its style before it went fullscreen.
+before_fullscreen: ?struct { place: w32.WINDOWPLACEMENT, style: isize } = null,
 /// The window's input method context is associated: something takes
 /// text (`setTextInput`). Off from the start (#72).
 ime_on: bool = true,
@@ -393,6 +410,123 @@ pub fn setCursor(w: *Window, c: Cursor) Error!void {
     if (w.pointer_in) _ = w32.SetCursor(w32.LoadCursorW(null, input.cursorId(c)));
 }
 
+/// Who draws the window's frame (#228): `.client` takes the system's
+/// caption and borders off (`WM_NCCALCSIZE`: the client area is the
+/// whole window, inside the screen when maximized) and keeps DWM's
+/// shadow and rounded corners (one pixel of its frame under the top
+/// row); `.server` puts them back.
+pub fn setDecorations(w: *Window, d: WindowFrame.Decorations) Error!void {
+    if (d == w.decorations) return;
+    w.bind(); // SetWindowPos sends WM_NCCALCSIZE at once
+    w.decorations = d;
+    const m: w32.MARGINS = if (d == .client) .{ .cyTopHeight = 1 } else .{};
+    _ = w32.DwmExtendFrameIntoClientArea(w.hwnd, &m);
+    _ = w32.SetWindowPos(w.hwnd, null, 0, 0, 0, 0, w32.SWP_FRAMECHANGED | w32.SWP_NOMOVE | w32.SWP_NOSIZE | w32.SWP_NOZORDER | w32.SWP_NOACTIVATE | w32.SWP_NOOWNERZORDER);
+}
+
+/// Where the last frame drew the app's maximize button (pixels), null
+/// none: `WM_NCHITTEST` says `HTMAXBUTTON` there, so Windows 11 shows
+/// Snap Layouts on it, and its hover and clicks still come to zui.
+pub fn setMaximizeButton(w: *Window, r: ?DrawRect) void {
+    w.max_button = if (r) |b| .{
+        .x = @intFromFloat(@floor(std.math.clamp(b.x, -1e6, 1e6))),
+        .y = @intFromFloat(@floor(std.math.clamp(b.y, -1e6, 1e6))),
+        .w = @intFromFloat(@ceil(std.math.clamp(b.w, 0, 1e6))),
+        .h = @intFromFloat(@ceil(std.math.clamp(b.h, 0, 1e6))),
+    } else null;
+}
+
+/// Does what the app's title bar or borders ask (#228): a move or a
+/// resize is Windows' own loop (`WM_NCLBUTTONDOWN` with the caption's
+/// or the edges' hit-test code, so Snap, Win+arrows and the keyboard
+/// work as for any window), the pointer leaving zui while it runs;
+/// minimize, maximize and restore by `ShowWindow`; fullscreen the
+/// monitor's whole rect with no frame; the window menu Windows' own at
+/// the point; close a `close` for the app.
+// ponytail: the move and size loops, and the window menu, are modal:
+// the frame loop waits while they run (Windows repaints the last frame).
+pub fn request(w: *Window, r: WindowFrame.Request) Error!void {
+    w.bind(); // each sends messages at once
+    switch (r) {
+        .move => w.systemLoop(decor.ht.caption),
+        .resize => |e| if (decor.hitOfEdges(e)) |h| w.systemLoop(h),
+        .minimize => _ = w32.ShowWindow(w.hwnd, w32.SW_MINIMIZE),
+        .maximize => if (!w.state.fullscreen) {
+            _ = w32.ShowWindow(w.hwnd, w32.SW_MAXIMIZE);
+        },
+        .unmaximize => _ = w32.ShowWindow(w.hwnd, w32.SW_RESTORE),
+        .fullscreen => w.enterFullscreen(),
+        .unfullscreen => w.leaveFullscreen(),
+        .window_menu => |p| w.windowMenu(p),
+        .close => w.events.push(.close),
+    }
+}
+
+fn systemLoop(w: *Window, hit: u32) void {
+    var p: w32.POINT = .{};
+    if (w32.GetCursorPos(&p) == 0) return;
+    w.held = 0;
+    _ = w32.ReleaseCapture();
+    if (w.pointer_in) {
+        w.pointer_in = false;
+        w.events.push(.pointer_leave); // Windows has it until the release
+    }
+    const lo16: u16 = @bitCast(@as(i16, @truncate(p.x)));
+    const hi16: u16 = @bitCast(@as(i16, @truncate(p.y)));
+    _ = w32.PostMessageW(w.hwnd, w32.WM_NCLBUTTONDOWN, hit, @intCast(@as(u32, hi16) << 16 | lo16));
+}
+
+fn enterFullscreen(w: *Window) void {
+    if (w.before_fullscreen != null) return;
+    var place: w32.WINDOWPLACEMENT = .{};
+    if (w32.GetWindowPlacement(w.hwnd, &place) == 0) return;
+    var info: w32.MONITORINFOEXW = .{};
+    const mon = w32.MonitorFromWindow(w.hwnd, w32.MONITOR_DEFAULTTONEAREST) orelse return;
+    if (w32.GetMonitorInfoW(mon, &info) == 0) return;
+    const was = w32.GetWindowLongPtrW(w.hwnd, w32.GWL_STYLE);
+    w.before_fullscreen = .{ .place = place, .style = was };
+    w.state.fullscreen = true;
+    _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWL_STYLE, was & ~@as(isize, w32.WS_OVERLAPPEDWINDOW));
+    const m = info.rcMonitor;
+    _ = w32.SetWindowPos(w.hwnd, null, m.left, m.top, m.right - m.left, m.bottom - m.top, w32.SWP_FRAMECHANGED | w32.SWP_NOOWNERZORDER | w32.SWP_NOZORDER);
+}
+
+fn leaveFullscreen(w: *Window) void {
+    const b = w.before_fullscreen orelse return;
+    w.before_fullscreen = null;
+    w.state.fullscreen = false;
+    _ = w32.SetWindowLongPtrW(w.hwnd, w32.GWL_STYLE, b.style);
+    _ = w32.SetWindowPlacement(w.hwnd, &b.place);
+    _ = w32.SetWindowPos(w.hwnd, null, 0, 0, 0, 0, w32.SWP_FRAMECHANGED | w32.SWP_NOMOVE | w32.SWP_NOSIZE | w32.SWP_NOZORDER | w32.SWP_NOOWNERZORDER);
+}
+
+fn windowMenu(w: *Window, at: Event.Point) void {
+    const menu = w32.GetSystemMenu(w.hwnd, 0) orelse return;
+    const on = decor.menuStates(w.state, w.capabilities);
+    for ([_]struct { u32, bool }{
+        .{ w32.SC_RESTORE, on.restore },   .{ w32.SC_MOVE, on.move },         .{ w32.SC_SIZE, on.size },
+        .{ w32.SC_MINIMIZE, on.minimize }, .{ w32.SC_MAXIMIZE, on.maximize },
+    }) |item| _ = w32.EnableMenuItem(menu, item[0], w32.MF_BYCOMMAND | @as(u32, if (item[1]) 0 else w32.MF_GRAYED));
+    _ = w32.SetMenuDefaultItem(menu, w32.SC_CLOSE, 0);
+    var p: w32.POINT = .{ .x = @intFromFloat(std.math.clamp(at.x, -1e6, 1e6)), .y = @intFromFloat(std.math.clamp(at.y, -1e6, 1e6)) };
+    _ = w32.ClientToScreen(w.hwnd, &p);
+    const cmd = w32.TrackPopupMenu(menu, w32.TPM_RETURNCMD | w32.TPM_RIGHTBUTTON, p.x, p.y, 0, w.hwnd, null);
+    if (cmd != 0) _ = w32.PostMessageW(w.hwnd, w32.WM_SYSCOMMAND, @intCast(cmd), 0);
+}
+
+/// A non-client message's screen point in the window's pixels.
+fn clientPoint(w: *const Window, lparam: w32.LPARAM) w32.POINT {
+    const l: usize = @bitCast(lparam);
+    var p: w32.POINT = .{ .x = @as(i16, @bitCast(w32.lo(l))), .y = @as(i16, @bitCast(w32.hi(l))) };
+    _ = w32.ScreenToClient(w.hwnd, &p);
+    return p;
+}
+
+/// The app draws the frame and the window isn't fullscreen.
+fn ownFrame(w: *const Window) bool {
+    return w.decorations == .client and !w.state.fullscreen;
+}
+
 /// Puts `text` on the clipboard (#72). True: other apps see it.
 pub fn setClipboard(w: *Window, text: []const u8) clipboard.Error!bool {
     return w.setClipboardData(&.{.{ .mime = formats.text, .data = text }});
@@ -423,6 +557,7 @@ pub fn readClipboardData(w: *Window, gpa: std.mem.Allocator, wanted: []const []c
 /// kept off the caret's line. Its own composition window stays hidden
 /// (`WM_IME_SETCONTEXT`): zui draws the preedit in the field.
 pub fn setTextInput(w: *Window, area: ?Event.Area) Error!void {
+    w.bind();
     const a = area orelse return w.imeOff();
     if (!w.ime_on) {
         _ = w32.ImmAssociateContextEx(w.hwnd, null, w32.IACE_DEFAULT);
@@ -546,6 +681,8 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             return 0;
         },
         w32.WM_SIZE => {
+            if (wparam == w32.SIZE_MAXIMIZED) w.state.maximized = true;
+            if (wparam == w32.SIZE_RESTORED) w.state.maximized = false;
             w.readSize();
             return 0;
         },
@@ -625,6 +762,8 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             if (wparam == w32.VK_PACKET) return null; // a character sent as a key: its WM_CHAR follows
             // Alt+F4 stays Windows': it closes the window (WM_CLOSE).
             if (msg == w32.WM_SYSKEYDOWN and wparam == w32.VK_F4) return null;
+            // Alt+Space opens the window menu, Windows' (#228).
+            if ((msg == w32.WM_SYSKEYDOWN or msg == w32.WM_SYSKEYUP) and wparam == ' ') return null;
             w.events.push(.{ .key = .{ .sym = input.keyOf(@intCast(wparam), s), .code = s.code, .mods = mods(), .pressed = down, .repeat = down and s.repeat } });
             // Not Windows' default for Alt keys: F10 or Alt alone would
             // put the window's menu in keyboard mode, Alt+letter beep.
@@ -640,10 +779,58 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
             }
             return 0;
         },
-        w32.WM_SYSCHAR => return 0, // Alt+letter: a shortcut, its key came already
+        w32.WM_SYSCHAR => return if (wparam == ' ') null else 0, // Alt+letter: a shortcut, its key came already; Alt+Space the window menu
         w32.WM_SETTINGCHANGE, w32.WM_THEMECHANGED, w32.WM_DWMCOLORIZATIONCOLORCHANGED => {
             w.system_changes +%= 1;
             return null; // Windows' default too
+        },
+        w32.WM_NCCALCSIZE => {
+            if (!w.ownFrame() or wparam == 0) return null;
+            // The whole window is the client area; maximized, Windows
+            // puts its frame past the screen's edges: kept inside.
+            if (w32.IsZoomed(w.hwnd) != 0) {
+                const params: *w32.NCCALCSIZE_PARAMS = @ptrFromInt(@as(usize, @bitCast(lparam)));
+                const d = w.dpi();
+                const pad = w32.GetSystemMetricsForDpi(w32.SM_CXPADDEDBORDER, d);
+                const fx = w32.GetSystemMetricsForDpi(w32.SM_CXFRAME, d) + pad;
+                const fy = w32.GetSystemMetricsForDpi(w32.SM_CYFRAME, d) + pad;
+                const r = &params.rgrc[0];
+                r.left += fx;
+                r.right -= fx;
+                r.top += fy;
+                r.bottom -= fy;
+            }
+            return 0;
+        },
+        w32.WM_NCHITTEST => {
+            if (!w.ownFrame()) return null;
+            const p = w.clientPoint(lparam);
+            return decor.hitTest(p.x, p.y, w.max_button);
+        },
+        w32.WM_NCMOUSEMOVE => {
+            if (wparam != decor.ht.maxbutton) return null;
+            const p = w.clientPoint(lparam);
+            const at: Event.Point = .{ .x = @floatFromInt(p.x), .y = @floatFromInt(p.y) };
+            if (!w.pointer_in) {
+                w.pointer_in = true;
+                var t: w32.TRACKMOUSEEVENT = .{ .dwFlags = w32.TME_LEAVE | w32.TME_NONCLIENT, .hwndTrack = w.hwnd };
+                _ = w32.TrackMouseEvent(&t);
+                w.events.push(.{ .pointer_enter = at });
+            } else w.events.push(.{ .pointer_motion = at });
+            return 0;
+        },
+        w32.WM_NCMOUSELEAVE => {
+            if (w.pointer_in and w.held == 0) {
+                w.pointer_in = false;
+                w.events.push(.pointer_leave);
+            }
+            return 0;
+        },
+        w32.WM_NCLBUTTONDOWN, w32.WM_NCLBUTTONDBLCLK, w32.WM_NCLBUTTONUP => {
+            if (wparam != decor.ht.maxbutton) return null; // a move or size loop: Windows'
+            const p = w.clientPoint(lparam);
+            w.events.push(.{ .pointer_button = .{ .button = .left, .pressed = msg != w32.WM_NCLBUTTONUP, .x = @floatFromInt(p.x), .y = @floatFromInt(p.y), .mods = mods() } });
+            return 0;
         },
         w32.WM_SETCURSOR => {
             if (w32.lo(@bitCast(lparam)) != w32.HTCLIENT) return null; // borders, the caption: Windows'
@@ -989,6 +1176,86 @@ test "#72: the input method is off until something takes text, then follows the 
     // Its own composition window stays hidden: zui draws the preedit.
     const lp: w32.LPARAM = @bitCast(w32.ISC_SHOWUICOMPOSITIONWINDOW | 1);
     try testing.expectEqual(@as(usize, 1), @as(usize, @bitCast(withoutComposition(lp))));
+}
+
+fn screenLparam(w: *const Window, x: i32, y: i32) w32.LPARAM {
+    var p: w32.POINT = .{ .x = x, .y = y };
+    _ = w32.ClientToScreen(w.hwnd, &p);
+    const lo16: u16 = @bitCast(@as(i16, @intCast(p.x)));
+    const hi16: u16 = @bitCast(@as(i16, @intCast(p.y)));
+    return @intCast(@as(u32, hi16) << 16 | lo16);
+}
+
+fn sizeOf(r: w32.RECT) [2]i32 {
+    return .{ r.right - r.left, r.bottom - r.top };
+}
+
+test "#228: with the app's own frame the window is all client area, its maximize button Windows'" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 300, 200);
+    defer w.close();
+    var outer: w32.RECT = .{};
+    var inner: w32.RECT = .{};
+    try w.setDecorations(.client);
+    try testing.expectEqual(WindowFrame.Decorations.client, w.decorations);
+    _ = w32.GetWindowRect(w.hwnd, &outer);
+    _ = w32.GetClientRect(w.hwnd, &inner);
+    try testing.expectEqual(sizeOf(outer), sizeOf(inner));
+    w.setMaximizeButton(.{ .x = 200, .y = 4, .w = 24, .h = 24 });
+    try testing.expectEqual(@as(?w32.LRESULT, decor.ht.maxbutton), w.handle(w32.WM_NCHITTEST, 0, screenLparam(&w, 210, 10)));
+    try testing.expectEqual(@as(?w32.LRESULT, decor.ht.client), w.handle(w32.WM_NCHITTEST, 0, screenLparam(&w, 20, 10)));
+    // Hovering and clicking it come to zui, at its place in the window.
+    while (w.nextEvent()) |_| {}
+    _ = w.handle(w32.WM_NCMOUSEMOVE, decor.ht.maxbutton, screenLparam(&w, 210, 10));
+    _ = w.handle(w32.WM_NCLBUTTONDOWN, decor.ht.maxbutton, screenLparam(&w, 210, 10));
+    _ = w.handle(w32.WM_NCLBUTTONUP, decor.ht.maxbutton, screenLparam(&w, 210, 10));
+    _ = w.handle(w32.WM_NCMOUSELEAVE, 0, 0);
+    try testing.expectEqual(Event.Point{ .x = 210, .y = 10 }, w.nextEvent().?.pointer_enter);
+    try testing.expect(w.nextEvent().?.pointer_button.pressed);
+    try testing.expect(!w.nextEvent().?.pointer_button.pressed);
+    try testing.expect(w.nextEvent().? == .pointer_leave);
+    // The system's frame back.
+    try w.setDecorations(.server);
+    _ = w32.GetWindowRect(w.hwnd, &outer);
+    _ = w32.GetClientRect(w.hwnd, &inner);
+    try testing.expect(sizeOf(outer)[1] > sizeOf(inner)[1]);
+    try testing.expectEqual(@as(?w32.LRESULT, null), w.handle(w32.WM_NCHITTEST, 0, screenLparam(&w, 210, 10)));
+}
+
+test "#228: maximize, restore, fullscreen and minimize asked for; the state follows" {
+    try skipOffWindows();
+    var w = try open(testing.allocator, "zui test", 300, 200);
+    defer w.close();
+    try w.setDecorations(.client);
+    try w.present(try w.frame(), null); // shown
+    var before: w32.RECT = .{};
+    _ = w32.GetWindowRect(w.hwnd, &before);
+    try w.request(.maximize);
+    w.pump();
+    try testing.expect(w32.IsZoomed(w.hwnd) != 0 and w.state.maximized);
+    try w.request(.unmaximize);
+    w.pump();
+    try testing.expect(w32.IsZoomed(w.hwnd) == 0 and !w.state.maximized);
+    try w.request(.fullscreen);
+    w.pump();
+    try testing.expect(w.state.fullscreen);
+    var info: w32.MONITORINFOEXW = .{};
+    _ = w32.GetMonitorInfoW(w32.MonitorFromWindow(w.hwnd, w32.MONITOR_DEFAULTTONEAREST).?, &info);
+    var full: w32.RECT = .{};
+    _ = w32.GetWindowRect(w.hwnd, &full);
+    try testing.expectEqual(info.rcMonitor, full);
+    try w.request(.unfullscreen);
+    w.pump();
+    var after: w32.RECT = .{};
+    _ = w32.GetWindowRect(w.hwnd, &after);
+    try testing.expect(!w.state.fullscreen);
+    try testing.expectEqual(before, after);
+    try w.request(.minimize);
+    w.pump();
+    try testing.expect(w32.IsIconic(w.hwnd) != 0);
+    while (w.nextEvent()) |_| {}
+    try w.request(.close);
+    try testing.expect(w.nextEvent().? == .close);
 }
 
 test "#70: setSize resizes by logical pixels at the window's scale" {

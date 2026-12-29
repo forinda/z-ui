@@ -487,6 +487,107 @@ pub extern "imm32" fn ImmAssociateContext(hwnd: HWND, himc: ?HIMC) callconv(.win
 /// `ImmAssociateContextEx` (imm32).
 pub extern "imm32" fn ImmAssociateContextEx(hwnd: HWND, himc: ?HIMC, flags: u32) callconv(.winapi) BOOL;
 
+// #228: the app's own window frame.
+
+/// The `WM_NCCALCSIZE` message: where the client area is in the window.
+pub const WM_NCCALCSIZE = 0x0083;
+/// The `WM_NCHITTEST` message: what part of the window a point is on.
+pub const WM_NCHITTEST = 0x0084;
+/// The `WM_NCMOUSEMOVE` message.
+pub const WM_NCMOUSEMOVE = 0x00A0;
+/// The `WM_NCLBUTTONDOWN` message.
+pub const WM_NCLBUTTONDOWN = 0x00A1;
+/// The `WM_NCLBUTTONUP` message.
+pub const WM_NCLBUTTONUP = 0x00A2;
+/// The `WM_NCLBUTTONDBLCLK` message.
+pub const WM_NCLBUTTONDBLCLK = 0x00A3;
+/// The `WM_NCMOUSELEAVE` message.
+pub const WM_NCMOUSELEAVE = 0x02A2;
+/// The `WM_SYSCOMMAND` message: a window menu command.
+pub const WM_SYSCOMMAND = 0x0112;
+/// `TrackMouseEvent`: the pointer leaving the window's frame.
+pub const TME_NONCLIENT = 0x0010;
+/// `ShowWindow`: minimize.
+pub const SW_MINIMIZE = 6;
+/// `ShowWindow`: maximize.
+pub const SW_MAXIMIZE = 3;
+/// `ShowWindow`: back to the floating size.
+pub const SW_RESTORE = 9;
+/// `WM_SIZE`: the window was maximized.
+pub const SIZE_MAXIMIZED = 2;
+/// `WM_SIZE`: the window floats.
+pub const SIZE_RESTORED = 0;
+/// `SetWindowPos`: the frame changed (`WM_NCCALCSIZE` again).
+pub const SWP_FRAMECHANGED = 0x0020;
+/// `SetWindowPos`: keep the size.
+pub const SWP_NOSIZE = 0x0001;
+/// `SetWindowPos`: leave owned windows' order.
+pub const SWP_NOOWNERZORDER = 0x0200;
+/// `GetWindowLongPtrW`: the window's style.
+pub const GWL_STYLE = -16;
+/// A window with no frame (fullscreen).
+pub const WS_POPUP: u32 = 0x80000000;
+/// `GetSystemMetricsForDpi`: the sizing border's width.
+pub const SM_CXFRAME = 32;
+/// `GetSystemMetricsForDpi`: the sizing border's height.
+pub const SM_CYFRAME = 33;
+/// `GetSystemMetricsForDpi`: the border's padding.
+pub const SM_CXPADDEDBORDER = 92;
+/// `EnableMenuItem`: by command.
+pub const MF_BYCOMMAND = 0x0000;
+/// `EnableMenuItem`: grayed.
+pub const MF_GRAYED = 0x0001;
+/// `TrackPopupMenu`: return the command chosen.
+pub const TPM_RETURNCMD = 0x0100;
+/// `TrackPopupMenu`: the right button chooses too.
+pub const TPM_RIGHTBUTTON = 0x0002;
+/// Window menu commands.
+pub const SC_SIZE = 0xF000;
+pub const SC_MOVE = 0xF010;
+pub const SC_MINIMIZE = 0xF020;
+pub const SC_MAXIMIZE = 0xF030;
+pub const SC_CLOSE = 0xF060;
+pub const SC_RESTORE = 0xF120;
+/// A menu.
+pub const HMENU = *opaque {};
+/// `WM_NCCALCSIZE`'s rectangles: the first the client area proposed.
+pub const NCCALCSIZE_PARAMS = extern struct { rgrc: [3]RECT, lppos: ?*anyopaque };
+/// Where a window is, floating and otherwise.
+pub const WINDOWPLACEMENT = extern struct {
+    length: u32 = @sizeOf(WINDOWPLACEMENT),
+    flags: u32 = 0,
+    showCmd: u32 = 0,
+    ptMinPosition: POINT = .{},
+    ptMaxPosition: POINT = .{},
+    rcNormalPosition: RECT = .{},
+};
+/// How far DWM's frame reaches into the client area.
+pub const MARGINS = extern struct { cxLeftWidth: i32 = 0, cxRightWidth: i32 = 0, cyTopHeight: i32 = 0, cyBottomHeight: i32 = 0 };
+/// `GetSystemMetricsForDpi` (user32).
+pub extern "user32" fn GetSystemMetricsForDpi(index: i32, dpi: u32) callconv(.winapi) i32;
+/// `IsZoomed` (user32): maximized.
+pub extern "user32" fn IsZoomed(hwnd: HWND) callconv(.winapi) BOOL;
+/// `IsIconic` (user32): minimized.
+pub extern "user32" fn IsIconic(hwnd: HWND) callconv(.winapi) BOOL;
+/// `GetWindowRect` (user32): on the screen, frame and all.
+pub extern "user32" fn GetWindowRect(hwnd: HWND, r: *RECT) callconv(.winapi) BOOL;
+/// `GetWindowPlacement` (user32).
+pub extern "user32" fn GetWindowPlacement(hwnd: HWND, p: *WINDOWPLACEMENT) callconv(.winapi) BOOL;
+/// `SetWindowPlacement` (user32).
+pub extern "user32" fn SetWindowPlacement(hwnd: HWND, p: *const WINDOWPLACEMENT) callconv(.winapi) BOOL;
+/// `ClientToScreen` (user32).
+pub extern "user32" fn ClientToScreen(hwnd: HWND, p: *POINT) callconv(.winapi) BOOL;
+/// `GetSystemMenu` (user32).
+pub extern "user32" fn GetSystemMenu(hwnd: HWND, revert: BOOL) callconv(.winapi) ?HMENU;
+/// `EnableMenuItem` (user32).
+pub extern "user32" fn EnableMenuItem(menu: HMENU, id: u32, flags: u32) callconv(.winapi) BOOL;
+/// `SetMenuDefaultItem` (user32).
+pub extern "user32" fn SetMenuDefaultItem(menu: HMENU, id: u32, by_position: u32) callconv(.winapi) BOOL;
+/// `TrackPopupMenu` (user32): with `TPM_RETURNCMD`, the command chosen, 0 none.
+pub extern "user32" fn TrackPopupMenu(menu: HMENU, flags: u32, x: i32, y: i32, reserved: i32, hwnd: HWND, rect: ?*const RECT) callconv(.winapi) BOOL;
+/// `DwmExtendFrameIntoClientArea` (dwmapi).
+pub extern "dwmapi" fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const MARGINS) callconv(.winapi) i32;
+
 /// The low 16 bits of a message parameter.
 pub fn lo(x: usize) u16 {
     return @truncate(x);
@@ -500,4 +601,5 @@ pub fn hi(x: usize) u16 {
 comptime {
     std.debug.assert(@sizeOf(DEVMODEW) == 220);
     std.debug.assert(@sizeOf(MONITORINFOEXW) == 104);
+    std.debug.assert(@sizeOf(WINDOWPLACEMENT) == 44);
 }

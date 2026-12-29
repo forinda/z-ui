@@ -201,6 +201,7 @@ fn controls(f: *Ui.Frame, id: @import("../core/id.zig").Id, rect: Rect, at: enum
     };
     for (shown[0..n]) |c| {
         const box: Rect = .{ .x = x, .y = rect.y + pad, .w = side, .h = side };
+        if (c == .maximize or c == .restore) f.maximize_button = box; // Snap Layouts at it (#228)
         if (try control(f, f.id(@src(), @backingInt(c)), box, c)) f.window_request = c.request();
         x += side + pad;
     }

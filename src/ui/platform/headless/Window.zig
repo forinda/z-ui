@@ -69,6 +69,9 @@ offers_decorations: bool = true,
 decorations: WindowFrame.Decorations = .server,
 /// Maximized, fullscreen, tiled: set it as a compositor's configure would.
 state: WindowFrame.State = .{},
+/// Where the last frame drew the window's maximize button
+/// (`setMaximizeButton`, #228).
+maximize_button: ?@import("../../render/DrawList.zig").Rect = null,
 /// The size to come back to when not maximized, fullscreen or tiled, in
 /// logical pixels: the last `resize` while floating, or `setSize`'s.
 restore_width: i32 = 0,
@@ -846,6 +849,12 @@ pub fn requests(w: *const Window) []const WindowFrame.Request {
 /// The title set last.
 pub fn title(w: *const Window) []const u8 {
     return w.title_buf[0..w.title_len];
+}
+
+/// Keeps where the frame drew the window's maximize button, as a
+/// Windows window takes it (#228).
+pub fn setMaximizeButton(w: *Window, r: ?@import("../../render/DrawList.zig").Rect) void {
+    w.maximize_button = r;
 }
 
 /// Records where text is typed; input method events are injected.

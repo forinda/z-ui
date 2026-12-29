@@ -1188,6 +1188,11 @@ pub const Frame = struct {
     /// Set by a title bar or border (widgets/window.zig): what to ask
     /// the window for, sent once the frame is built.
     window_request: ?platform_frame.Request = null,
+    /// Where the window's maximize (or restore) button was drawn this
+    /// frame, in pixels (widgets/window.zig), told to a window that
+    /// wants it (`setMaximizeButton`: on Windows, Snap Layouts at it;
+    /// #228).
+    maximize_button: ?DrawList.Rect = null,
     /// Other apps' windows (`foreignWindows`): the platform window that
     /// lists them (null without a list) and its reader, so only a frame
     /// that asks copies them; the copy, once made; whether they can be
@@ -5428,6 +5433,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         if (@hasDecl(W, "watchOutputs")) try ui.syncOutputs(window, &f);
         if (quit) return true;
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
+        if (@hasDecl(W, "setMaximizeButton")) window.setMaximizeButton(f.maximize_button);
         try window.setCursor(f.cursor);
         if (f.title) |t| if (!std.mem.eql(u8, t, ui.title.items)) {
             try window.setTitle(t);
@@ -5521,6 +5527,7 @@ fn turn(ui: *Ui, io: std.Io, window: anytype, loop: *Loop, a11y_busy: *bool, ctx
         // It took the frame's input: a close or maximize clicked in it
         // is asked for here, or never.
         if (f.window_request) |r| if (@hasDecl(W, "request")) try window.request(r);
+        if (@hasDecl(W, "setMaximizeButton")) window.setMaximizeButton(f.maximize_button);
         try d.frameOf(@backingInt(ui.building), size.width, size.height, Shot{ .ui = ui, .f = &f }, Shot.draw, .fromFrame(&f, null));
         // ponytail: events held back for the next frame (a second
         // drop) wait here for the next event or request; build again
@@ -10645,6 +10652,25 @@ test "a change of window state redraws with the new state" {
     try testing.expect(app.frames > frames);
     try testing.expect(app.window.state.maximized);
     try testing.expect(nodeLabeled(&ui, "Restore") != null);
+}
+
+test "#228: the maximize button zui draws is told to the window, none without a title bar" {
+    const Headless = @import("../platform/headless/Window.zig");
+    var w: Headless = try .open(testing.allocator, 400, 300, 1);
+    defer w.close();
+    w.offers_decorations = false; // GNOME: zui's title bar
+    var ui = Ui.init(testing.allocator);
+    defer ui.deinit();
+    try spyFaces(&ui);
+    defer freeFaces(&ui);
+    var app: FrameSpy = .{};
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    const b = w.maximize_button.?;
+    try testing.expectEqual(nodeLabeled(&ui, "Maximize").?, b);
+    w.state.fullscreen = true; // no title bar: no button
+    w.advance(100);
+    try ui.run(std.testing.io, &w, &app, FrameSpy.build);
+    try testing.expectEqual(@as(?DrawList.Rect, null), w.maximize_button);
 }
 
 test "fullscreen, zui's title bar goes: the whole window is content" {
