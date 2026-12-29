@@ -1279,14 +1279,20 @@ fn writes(m: []const u8) bool {
     return false;
 }
 
-/// A write let through (false: refused, answered); its time noted.
+/// A write let through (false: refused, answered); `wrote` notes its
+/// time once it's taken.
 fn mayWrite(s: *Server, client: usize, id: ?[]const u8) error{OutOfMemory}!bool {
     if (s.readOnly()) {
         try s.replyError(client, id, -32000, read_only_message);
         return false;
     }
-    if (s.clients[client]) |*c| c.last_write_ms = Log.nowMs();
     return true;
+}
+
+/// A write taken (its params good, or an app method run, failing or not):
+/// the client's `last_write_ms`.
+fn wrote(s: *Server, client: usize) void {
+    if (s.clients[client]) |*c| c.last_write_ms = Log.nowMs();
 }
 
 fn accept(s: *Server) void {
@@ -1490,6 +1496,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         if (s.fired.items.len >= max_fired) return s.fail(client, id, -32000, "too many fired");
         try s.fired.ensureUnusedCapacity(s.gpa, 1);
         s.fired.appendAssumeCapacity(.{ .window = target.id, .name = try s.gpa.dupe(u8, name) });
+        s.wrote(client);
         try s.replyResult(client, id, true);
         return true;
     }
@@ -1542,6 +1549,7 @@ fn handle(s: *Server, client: usize, targets: anytype, stats: anytype, line: []c
         try s.replyError(client, id, -32601, "method not found");
         return false;
     }
+    s.wrote(client);
     try s.replyResult(client, id, true);
     return true;
 }
@@ -1554,7 +1562,9 @@ fn appMethod(s: *Server, client: usize, id: ?[]const u8, arena: std.mem.Allocato
     // A copy: the handler may remove or add methods (its own too).
     const e = (ms.find(name) orelse return s.fail(client, id, -32601, "method not found")).*;
     if (e.writes and !try s.mayWrite(client, id)) return false;
-    switch (try Methods.run(e, arena, params)) {
+    const answer = try Methods.run(e, arena, params);
+    if (e.writes and answer != .invalid_params) s.wrote(client); // it ran
+    switch (answer) {
         .ok => |json| try s.replyRaw(client, id, json),
         .invalid_params => return s.invalid(client, id),
         .bad_result => {
@@ -1612,6 +1622,7 @@ fn setRequest(s: *Server, client: usize, id: ?[]const u8, params: ?std.json.Obje
         // The app's setter refused: its error's name, an identifier.
         else => s.fail(client, id, -32000, @errorName(err)),
     };
+    s.wrote(client);
     try s.replyResult(client, id, true);
     return true;
 }

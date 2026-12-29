@@ -2366,6 +2366,31 @@ test "#1029: clients listed with their pid and hello's name; read-only refuses e
     try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
 }
 
+test "#1029 review: a write refused for its params, or an app method's params not an object, leaves last_write_ms" {
+    var s: Setup = .{};
+    try s.init();
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var app: MethodApp = .{};
+    try app.register(&s.ui);
+    try app.console.register(&s.ui);
+    try runConsole(&s, &app.console);
+    var buf: [Server.max_clients]Server.ClientInfo = undefined;
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"click\",\"params\":{}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"app.set_zoom\",\"params\":[1]}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"set\",\"params\":{\"name\":\"zoom\",\"value\":\"x\"}}");
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"fire\",\"params\":{\"name\":\"nothing\"}}");
+    try runConsole(&s, &app.console);
+    for (0..4) |_| _ = errorOf(try s.reply(arena));
+    try testing.expectEqual(0, s.ui.debug.?.clientList(&buf)[0].last_write_ms);
+    s.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"click\",\"params\":{\"x\":1,\"y\":1}}");
+    try runConsole(&s, &app.console);
+    _ = try s.reply(arena);
+    try testing.expect(s.ui.debug.?.clientList(&buf)[0].last_write_ms > 0);
+}
+
 test "#1029 review: an action fired, then read-only before its frame: it doesn't run" {
     var s: Setup = .{};
     try s.init();

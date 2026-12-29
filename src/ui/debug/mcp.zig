@@ -189,12 +189,12 @@ fn hasDecl(comptime S: type, comptime name: []const u8) bool {
 }
 
 /// #1027: the app's own methods (`methods`) as tools: each named as MCP
-/// clients take tool names (`[A-Za-z0-9_-]`: `app.set_zoom` is
-/// `app_set_zoom`; two methods that would be one tool (`app.a.b`,
-/// `app.a_b`) both left out, so a tool always names one method, and one
-/// zui's own name left out), its
-/// description and schema as the app gave them. None when the app can't
-/// be reached or sends something else.
+/// clients take tool names (`[A-Za-z0-9_-]`), its `.` as `-`
+/// (`app.set_zoom` is `app-set_zoom`): no two methods share a name, and a
+/// name never moves to another method as methods come and go (a method
+/// whose name has a `-` of its own is left out); its description and
+/// schema as the app gave them. None when the app can't be reached or
+/// sends something else.
 fn appTools(arena: std.mem.Allocator, fwd: anytype) error{OutOfMemory}![]const Tool {
     const reply = fwd.call(arena, "methods", "{}") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -212,29 +212,19 @@ fn appTools(arena: std.mem.Allocator, fwd: anytype) error{OutOfMemory}![]const T
         const name = v.object.get("name") orelse continue;
         const params = v.object.get("params") orelse continue;
         if (name != .string or params != .object or name.string.len == 0 or name.string.len > 64) continue;
+        // `.` as `-`: one method, one tool name, never another's, even as
+        // methods come and go. A name with its own `-` could be another's
+        // (`app.a-b`, `app.a.b`): left out. zui's own tools have no `-`.
+        if (std.mem.indexOfScalar(u8, name.string, '-') != null) continue;
         const tool_name = try arena.dupe(u8, name.string);
-        for (tool_name) |*c| if (c.* == '.') {
-            c.* = '_';
-        };
-        const clash = for (tools) |t| {
+        std.mem.replaceScalar(u8, tool_name, '.', '-');
+        if (for (out.items) |t| {
             if (std.mem.eql(u8, t.name, tool_name)) break true;
-        } else false;
-        if (clash) continue;
-        if (for (out.items) |*t| {
-            if (std.mem.eql(u8, t.name, tool_name)) break t;
-        } else null) |t| {
-            if (!std.mem.eql(u8, t.method, name.string)) t.method = ""; // another method: ambiguous, dropped below
-            continue;
-        }
+        } else false) continue; // listed twice: the first
         const description: []const u8 = if (v.object.get("description")) |d| (if (d == .string) d.string else "") else "";
         try out.append(arena, .{ .name = tool_name, .description = description, .schema = try stringify(arena, params), .method = name.string });
     }
-    var k: usize = 0;
-    for (out.items) |t| if (t.method.len > 0) {
-        out.items[k] = t;
-        k += 1;
-    };
-    return out.items[0..k];
+    return out.items;
 }
 
 /// A zui-mcp tool call, forwarded to the debug server.

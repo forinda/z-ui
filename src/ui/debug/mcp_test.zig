@@ -320,38 +320,56 @@ test "#1027: the app's methods are tools after zui's, named as MCP takes names; 
     const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
     const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
     try testing.expectEqual(20, tools.len); // zui's 18, then the two good ones once
-    try testing.expectEqualStrings("app_document", tools[18].object.get("name").?.string);
+    try testing.expectEqualStrings("app-document", tools[18].object.get("name").?.string);
     try testing.expectEqualStrings("The open document.", tools[18].object.get("description").?.string);
-    try testing.expectEqualStrings("app_set_zoom", tools[19].object.get("name").?.string);
+    try testing.expectEqualStrings("app-set_zoom", tools[19].object.get("name").?.string);
     try testing.expectEqualStrings("integer", tools[19].object.get("inputSchema").?.object.get("properties").?.object.get("zoom").?.object.get("type").?.string);
-    const c = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app_document\",\"arguments\":{}}}", &w)).?;
+    const c = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-document\",\"arguments\":{}}}", &w)).?;
     try testing.expectEqualStrings("app.document", w.fake.method);
     const content = (try std.json.parseFromSliceLeaky(std.json.Value, arena, c, .{})).object.get("result").?.object.get("content").?.array.items;
     try testing.expectEqualStrings("{\"title\":\"Doc\"}", content[0].object.get("text").?.string);
-    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app_nope\"}}", &w)).?;
+    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app-nope\"}}", &w)).?;
     try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
 }
 
-/// Two app methods whose tool names would be one (#1027 review).
+/// App methods whose names `.`→`_` would have made one tool (#1027 review).
 const Clashing = struct {
     fake: Fake = .{},
-    pub fn call(w: *Clashing, arena: std.mem.Allocator, method: []const u8, params: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
-        if (std.mem.eql(u8, method, "methods")) return .{ .result = "[{\"name\":\"app.a.b\",\"params\":{}},{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.c\",\"params\":{}}]" };
-        return w.fake.call(arena, method, params);
+    gone: bool = false,
+    pub fn call(w: *Clashing, arena: std.mem.Allocator, method: []const u8, _: []const u8) mcp.Forward.Error!mcp.Forward.Reply {
+        if (std.mem.eql(u8, method, "methods")) return .{ .result = if (w.gone)
+            "[{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.a-b\",\"params\":{}}]"
+        else
+            "[{\"name\":\"app.a.b\",\"params\":{}},{\"name\":\"app.a_b\",\"params\":{}},{\"name\":\"app.a-b\",\"params\":{}}]" };
+        w.fake.method = try arena.dupe(u8, method);
+        return .{ .result = "{}" };
     }
 };
 
-test "#1027 review: two methods that would share a tool name: neither listed nor called" {
+fn toolNames(arena: std.mem.Allocator, w: anytype) ![]const []const u8 {
+    const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", w)).?;
+    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (tools[18..]) |t| try out.append(arena, t.object.get("name").?.string);
+    return out.items;
+}
+
+test "#1027 review: every method its own tool name, never another's: one gone leaves its name unknown" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var w: Clashing = .{};
-    const r = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &w)).?;
-    const tools = (try std.json.parseFromSliceLeaky(std.json.Value, arena, r, .{})).object.get("result").?.object.get("tools").?.array.items;
-    try testing.expectEqualStrings("app_c", tools[tools.len - 1].object.get("name").?.string);
-    for (tools) |t| try testing.expect(!std.mem.eql(u8, t.object.get("name").?.string, "app_a_b"));
-    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app_a_b\"}}", &w)).?;
+    const names = try toolNames(arena, &w);
+    try testing.expectEqual(2, names.len); // a name with `-` left out: its tool name could be another's
+    try testing.expectEqualStrings("app-a-b", names[0]);
+    try testing.expectEqualStrings("app-a_b", names[1]);
+    _ = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"app-a-b\"}}", &w)).?;
+    try testing.expectEqualStrings("app.a.b", w.fake.method);
+    w.gone = true; // app.a.b removed
+    w.fake.method = "";
+    const u = (try mcp.handle(arena, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"app-a-b\"}}", &w)).?;
     try testing.expectEqualStrings("unknown tool", (try std.json.parseFromSliceLeaky(std.json.Value, arena, u, .{})).object.get("error").?.object.get("message").?.string);
+    try testing.expectEqualStrings("", w.fake.method);
 }
 
 const OnlyMore = struct {
