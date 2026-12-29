@@ -92,12 +92,18 @@ pub fn uriListOf(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!?
 }
 
 /// `C:\` or `C:/` and more: a drive's path (no share, no device).
-fn isDrivePath(p: []const u8) bool {
+pub fn isDrivePath(p: []const u8) bool {
     return p.len >= 3 and std.ascii.isAlphabetic(p[0]) and p[1] == ':' and (p[2] == '\\' or p[2] == '/');
 }
 
 /// `file:///C:/a%20b.txt` and a CRLF: `\` as `/`, the drive's colon kept, the rest as RFC 8089 escapes.
 fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
+    try fileUri(gpa, out, path);
+    try out.appendSlice(gpa, "\r\n");
+}
+
+/// A drive's path (`isDrivePath`) as a `file:///C:/...` URI (#1060: a hand-off's files too).
+pub fn fileUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) error{OutOfMemory}!void {
     try out.appendSlice(gpa, "file:///");
     try out.appendSlice(gpa, path[0..2]);
     for (path[2..]) |c| {
@@ -107,7 +113,6 @@ fn appendUri(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8) 
             try out.append(gpa, c);
         } else try out.print(gpa, "%{X:0>2}", .{c});
     }
-    try out.appendSlice(gpa, "\r\n");
 }
 
 /// A `CF_HDROP` (wide) of a `text/uri-list`'s local files, for a drag out; null when it names none (links that

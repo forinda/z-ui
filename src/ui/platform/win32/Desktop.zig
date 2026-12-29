@@ -30,6 +30,7 @@ const settings = @import("../portal/settings.zig");
 const screenshot = @import("../portal/screenshot.zig");
 const tray_ = @import("../../core/tray.zig");
 const dialog = @import("dialog.zig");
+const instance = @import("instance.zig");
 
 const log = std.log.scoped(.win32);
 
@@ -44,6 +45,10 @@ chosen: std.ArrayList(file_chooser.Chosen) = .empty,
 actions: std.ArrayList(notification.Action) = .empty,
 activations: std.ArrayList(application.Activation) = .empty,
 activated: usize = 0,
+/// #1060: what `activations` hold, until `clearActivations`.
+activation_arena: std.heap.ArenaAllocator.State = .{},
+/// #1060: the first launch's server (`claim`).
+server: ?*instance.Server = null,
 picked: std.ArrayList(screenshot.Picked) = .empty,
 pick_color_news: bool = false,
 prepared: std.ArrayList(print_portal.Prepared) = .empty,
@@ -125,6 +130,10 @@ pub fn open(gpa: std.mem.Allocator, waker: *Waker) error{OutOfMemory}!Desktop {
 }
 
 pub fn deinit(d: *Desktop) void {
+    if (d.server) |s| s.stop();
+    d.clearActivations();
+    d.activations.deinit(d.gpa);
+    d.activation_arena.promote(d.gpa).deinit();
     d.shared.hold();
     d.shared.closed = true;
     d.shared.release();
@@ -153,7 +162,30 @@ pub fn poll(d: *Desktop, _: *settings.System) error{OutOfMemory}!bool {
         .opened => |o| d.opened.appendAssumeCapacity(o),
     };
     s.done.clearRetainingCapacity();
+    if (d.server) |srv| {
+        const got = try srv.take(d.gpa);
+        defer {
+            for (got) |*q| q.arena.deinit();
+            d.gpa.free(got);
+        }
+        var arena = d.activation_arena.promote(d.gpa);
+        defer d.activation_arena = arena.state;
+        try d.activations.ensureUnusedCapacity(d.gpa, got.len);
+        for (got) |q| d.activations.appendAssumeCapacity(try q.activation.dupe(arena.allocator()));
+    }
     return false;
+}
+
+/// #1060: this launch takes the app id, or hands `args` to the launch that has it (`instance.claim`).
+pub fn claim(d: *Desktop, app_id: []const u8, args: []const []const u8, schemes: []const []const u8) error{OutOfMemory}!application.Instance {
+    if (d.server != null) return .first;
+    switch (try instance.claim(d.gpa, d.shared.waker, app_id, args, schemes)) {
+        .first => |srv| {
+            d.server = srv;
+            return .first;
+        },
+        .handed_off => return .handed_off,
+    }
 }
 
 /// Answers `Ui` has taken: their paths freed.
@@ -225,7 +257,13 @@ fn startOpen(d: *Desktop, how: Job.How, target: []const u8) open_uri.Error!u32 {
     return n;
 }
 
-pub fn clearActivations(_: *Desktop) void {}
+pub fn clearActivations(d: *Desktop) void {
+    d.activations.clearRetainingCapacity();
+    d.activated = 0;
+    var arena = d.activation_arena.promote(d.gpa);
+    _ = arena.reset(.retain_capacity);
+    d.activation_arena = arena.state;
+}
 pub fn clearPicked(_: *Desktop) void {}
 pub fn clearPrints(_: *Desktop) void {}
 pub fn wantsWrite(_: *const Desktop) bool {

@@ -4111,6 +4111,11 @@ pub fn singleInstance(ui: *Ui, env: *const std.process.Environ.Map, app_id: []co
         ui.app_id_copy = try ui.gpa.dupe(u8, app_id);
         ui.app_id = ui.app_id_copy;
     }
+    if (builtin.os.tag == .windows) {
+        try ui.connectDesktop(env);
+        const d = if (ui.desktop) |*d| d else return .first;
+        return d.claim(app_id, args, ui.url_schemes); // #1060
+    }
     if (builtin.os.tag != .linux) return .first;
     for (ui.url_schemes) |s| if (!application.validScheme(s)) log.warn("{s} isn't a URL scheme an app may declare (reverse DNS, RFC 8252 §7.1): ignored", .{s});
     try ui.connectDesktop(env);

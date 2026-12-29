@@ -1297,6 +1297,15 @@ fn handle(w: *Window, msg: u32, wparam: w32.WPARAM, lparam: w32.LPARAM) ?w32.LRE
     }
 }
 
+/// #1060: another launch handed over: the window comes to the front (that launch let it,
+/// `AllowSetForegroundWindow`), restored if minimized. Tokens are Linux's: unread.
+pub fn activateLaunch(w: *Window, token: []const u8, startup_id: []const u8) Error!void {
+    _ = token;
+    _ = startup_id;
+    if (w32.IsIconic(w.hwnd) != 0) _ = w32.ShowWindow(w.hwnd, w32.SW_RESTORE);
+    _ = w32.SetForegroundWindow(w.hwnd);
+}
+
 /// #1057: the message that starts a drag out, posted by `startDrag` so it runs after the frame.
 const drag_message = w32.WM_APP + 1;
 

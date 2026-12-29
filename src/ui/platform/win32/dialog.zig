@@ -122,7 +122,12 @@ pub fn build(gpa: std.mem.Allocator, mode: file_chooser.Mode, opts: file_chooser
 /// Windows would reach over SMB, sending the user's credentials), a device or long path (`\\?\`, `\\.\`), a
 /// relative or drive-relative path, `..` segments. Untrusted (a link in an app's text): #1058 review.
 pub fn localPathOf(uri: []const u8, buf: []u8) ?[]u8 {
-    const decoded = buf[0..(open_uri.filePath(uri, buf) orelse return null).len];
+    return drivePath(buf[0..(open_uri.filePath(uri, buf) orelse return null).len]);
+}
+
+/// A `file:` URI's decoded path (`/C:/Users/a.txt`, as `open_uri.filePath` gives it) as a local drive's Windows
+/// path, in place (`C:\Users\a.txt`); null for anything `localPathOf` refuses. #1060: a hand-off's files too.
+pub fn drivePath(decoded: []u8) ?[]u8 {
     // `/C:/...`: the drive after the path's leading slash.
     if (decoded.len < 4 or decoded[0] != '/' or !std.ascii.isAlphabetic(decoded[1]) or decoded[2] != ':' or (decoded[3] != '/' and decoded[3] != '\\')) return null;
     const path = decoded[1..];

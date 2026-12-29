@@ -599,6 +599,8 @@ pub const MARGINS = extern struct { cxLeftWidth: i32 = 0, cxRightWidth: i32 = 0,
 pub extern "user32" fn GetSystemMetricsForDpi(index: i32, dpi: u32) callconv(.winapi) i32;
 /// `IsZoomed` (user32): maximized.
 pub extern "user32" fn IsZoomed(hwnd: HWND) callconv(.winapi) BOOL;
+/// `SetForegroundWindow` (user32).
+pub extern "user32" fn SetForegroundWindow(hwnd: HWND) callconv(.winapi) BOOL;
 /// `IsIconic` (user32): minimized.
 pub extern "user32" fn IsIconic(hwnd: HWND) callconv(.winapi) BOOL;
 /// `GetWindowRect` (user32): on the screen, frame and all.
