@@ -526,10 +526,10 @@ const invoke_vt: InvokeVt = blk: {
 /// A press of the element's node, as a click at its middle.
 fn press(e: *Element) HRESULT {
     const p, const at = e.live() catch return UIA_E_ELEMENTNOTAVAILABLE;
-    const n = &p.snap.nodes[at orelse return UIA_E_INVALIDOPERATION];
-    if (n.state.disabled) return UIA_E_ELEMENTNOTENABLED;
-    if (n.state.clipped) return UIA_E_INVALIDOPERATION; // out of view: a click would land elsewhere
-    return p.ask(uia.clickOf(n));
+    const i = at orelse return UIA_E_INVALIDOPERATION;
+    if (p.snap.nodes[i].state.disabled) return UIA_E_ELEMENTNOTENABLED;
+    // Covered, clipped, or no point on the window: a click would land on something else.
+    return p.ask(uia.pressOf(&p.snap, i) orelse return UIA_E_INVALIDOPERATION);
 }
 
 fn invokeInvoke(s: *IInvoke) callconv(.winapi) HRESULT {
@@ -726,10 +726,24 @@ pub const Provider = struct {
     }
 
     fn raise(p: *Provider) void {
+        // A raise may call back into the provider (a client's call, a release ending an element): the elements
+        // are held while their events go, never walked in the map itself.
+        _ = p.root.addRef();
+        defer _ = p.root.release();
         if (!uia.sameShape(&p.old, &p.snap)) _ = UiaRaiseStructureChangedEvent(&p.root.simple, structure_children_invalidated, null, 0);
-        var it = p.elements.iterator();
-        while (it.next()) |entry| {
-            const e = entry.value_ptr.*;
+        var held: std.ArrayList(*Element) = .empty;
+        defer held.deinit(p.gpa);
+        held.ensureTotalCapacity(p.gpa, p.elements.count()) catch return;
+        var it = p.elements.valueIterator();
+        while (it.next()) |e| {
+            _ = e.*.addRef();
+            held.appendAssumeCapacity(e.*);
+        }
+        defer for (held.items) |e| {
+            _ = e.release();
+        };
+        for (held.items) |e| {
+            if (e.provider == null) continue;
             const was = p.old.find(e.key) orelse continue;
             const now = p.snap.find(e.key) orelse continue;
             const a = &p.old.nodes[was];

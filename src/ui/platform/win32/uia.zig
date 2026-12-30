@@ -119,6 +119,22 @@ pub const Patterns = struct {
     range: bool = false,
 };
 
+/// A press of node `i` as a click at its middle, or null where the click wouldn't reach it: its middle not a
+/// finite point, or what's on top there not it nor inside it (a dialog over it, clipped away), as AT-SPI's
+/// `DoAction` refuses one.
+pub fn pressOf(s: *const Snapshot, i: u32) ?Request {
+    if (i >= s.nodes.len) return null;
+    const n = &s.nodes[i];
+    if (n.state.clipped) return null;
+    const c = clickOf(n);
+    if (!std.math.isFinite(c.click.x) or !std.math.isFinite(c.click.y)) return null;
+    var at = s.at(c.click.x, c.click.y);
+    while (at) |hit| : (at = s.nodes[hit].parent) {
+        if (hit == i) return c;
+    }
+    return null;
+}
+
 /// What `n` offers. A toggle and Invoke are never both on one element (Windows' own check boxes offer Toggle alone).
 pub fn patternsOf(n: *const Node) Patterns {
     const toggles = n.state.checkable or switch (n.role) {
@@ -440,4 +456,28 @@ test "#331: a snapshot out of memory leaves no leak" {
             try s.take(ns, "T");
         }
     }.run, .{@as([]const Node, &nodes)});
+}
+
+test "#331 review: a press lands only where the node is on top: covered, clipped or off the window refused" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    var nodes = [_]Node{
+        node(.group, 1, null, 0, "Base"),
+        node(.button, 2, 0, 1, "Under a dialog"),
+        node(.button, 3, 0, 1, "Free"),
+        node(.dialog, 4, null, 0, "Dialog"),
+        node(.button, 5, 0, 1, "Off"),
+    };
+    nodes[0].bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 };
+    nodes[1].bounds = .{ .x = 10, .y = 10, .w = 20, .h = 20 };
+    nodes[2].bounds = .{ .x = 100, .y = 10, .w = 20, .h = 20 };
+    nodes[3].bounds = .{ .x = 0, .y = 0, .w = 50, .h = 50 };
+    nodes[3].layer = 1;
+    nodes[4].bounds = .{ .x = 0, .y = 0, .w = std.math.inf(f32), .h = 10 };
+    try s.take(&nodes, "");
+    try testing.expectEqual(@as(?Request, null), pressOf(&s, 1));
+    const free = pressOf(&s, 2).?;
+    try testing.expectEqual(@as(f32, 110), free.click.x);
+    try testing.expectEqual(@as(?Request, null), pressOf(&s, 4));
 }
