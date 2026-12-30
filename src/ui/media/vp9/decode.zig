@@ -423,6 +423,14 @@ test "#986: every prefix of a key and an inter frame, and bytes flipped through 
             };
         }
     }
+    // Two tile columns: a prefix ending inside the first tile's size field or its data.
+    var dt = try fixture("tiles");
+    defer dt.deinit(testing.allocator);
+    const tiled = (try header.frames(dt.packets[0].data, &buf))[0];
+    for (0..tiled.len) |n| {
+        d.reset();
+        _ = d.decode(tiled[0..n]) catch {};
+    }
     // A failed frame leaves no references: the next key frame decodes as ever.
     d.reset();
     try testing.expectError(error.Malformed, d.decode(key[0 .. key.len / 2]));

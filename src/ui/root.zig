@@ -318,6 +318,7 @@ pub const media = struct {
     pub const ogg = @import("media/ogg.zig");
     /// #985: VP8 frames (`vp8.Decoder`), WebP's lossy ones too.
     pub const vp8 = @import("media/vp8.zig");
+    pub const vp9 = @import("media/vp9/vp9.zig");
     /// ICC color profiles (matrix/TRC and gray) made sRGB: what PNG,
     /// JPEG and PDF images' embedded profiles go through.
     pub const icc = @import("media/icc.zig");

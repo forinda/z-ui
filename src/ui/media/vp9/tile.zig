@@ -220,7 +220,6 @@ pub fn decodeTiles(f: *Frame, data: []const u8) Error!void {
         rest = rest[size..];
         if (t.b.get(128)) return error.Malformed; // the marker bit
         try t.decode();
-        if (t.b.missed >= 2) return error.Malformed;
     };
 }
 
