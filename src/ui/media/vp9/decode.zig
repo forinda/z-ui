@@ -15,7 +15,7 @@ const intra = @import("intra.zig");
 const loopfilter = @import("loopfilter.zig");
 const adapt = @import("adapt.zig");
 
-pub const Error = error{ Malformed, Unsupported, OutOfMemory };
+pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
 /// A decoded frame: its visible size and its planes (decoded to whole superblocks; the visible part is the
 /// first `width` × `height`, the chroma planes' that subsampled, rounded up).
@@ -45,6 +45,8 @@ const Buffer = struct {
 
 pub const Decoder = struct {
     gpa: std.mem.Allocator,
+    /// The most samples a frame's luma plane may have, decoded to whole superblocks: larger ones `TooLarge`.
+    max_pixels: u64,
     st: header.State = .{},
     contexts: [4]probs.Probs = @splat(probs.Probs.defaults),
     pool: [pool_size]Buffer = @splat(.{}),
@@ -58,8 +60,8 @@ pub const Decoder = struct {
     above: []u8 = &.{},
     counts: tile.Counts = .{},
 
-    pub fn init(gpa: std.mem.Allocator) Decoder {
-        return .{ .gpa = gpa };
+    pub fn init(gpa: std.mem.Allocator, max_pixels: u64) Decoder {
+        return .{ .gpa = gpa, .max_pixels = max_pixels };
     }
 
     pub fn deinit(d: *Decoder) void {
@@ -82,6 +84,7 @@ pub const Decoder = struct {
             return &d.pool[k].pic;
         }
         errdefer d.dropReferences();
+        if (@as(u64, h.sb64Cols()) * 64 * @as(u64, h.sb64Rows()) * 64 > d.max_pixels) return error.TooLarge;
         const cur = try d.decodeFrame(&h, frame);
         header.refresh(&d.st, &h);
         for (0..8) |k| if (h.refresh_frame_flags >> @intCast(k) & 1 == 1) {
@@ -276,7 +279,7 @@ fn wantMd5(name: []const u8, n: usize) ?[]const u8 {
 fn expectFixture(name: []const u8, limit: usize) !void {
     var dm = try fixture(name);
     defer dm.deinit(testing.allocator);
-    var d: Decoder = .init(testing.allocator);
+    var d: Decoder = .init(testing.allocator, 1 << 20);
     defer d.deinit();
     var shown: usize = 0;
     for (dm.packets) |pk| {
@@ -306,4 +309,18 @@ test "#986: every fixture's first frame: odd sizes, two tile columns, lossless, 
             return e;
         };
     }
+}
+
+test "#986: a frame past max_pixels (its superblocks whole) is refused before anything is allocated" {
+    var dm = try fixture("intra");
+    defer dm.deinit(testing.allocator);
+    var buf: [header.max_frames][]const u8 = undefined;
+    const fr = (try header.frames(dm.packets[0].data, &buf))[0];
+    // 64×48 is one superblock: 64×64 decoded.
+    var small: Decoder = .init(testing.allocator, 64 * 64 - 1);
+    defer small.deinit();
+    try testing.expectError(error.TooLarge, small.decode(fr));
+    var fits: Decoder = .init(testing.allocator, 64 * 64);
+    defer fits.deinit();
+    _ = try fits.decode(fr);
 }

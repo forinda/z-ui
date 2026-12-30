@@ -248,7 +248,11 @@ const Tile = struct {
             t.left_partition = @splat(0);
             t.left_seg_pred = @splat(0);
             var c = t.col_start;
-            while (c < t.col_end) : (c += 8) try t.partition(r, c, block_64x64);
+            while (c < t.col_end) : (c += 8) {
+                try t.partition(r, c, block_64x64);
+                // Past the tile's data: refused here, not after decoding the rest as zeros.
+                if (t.b.missed >= 2) return error.Malformed;
+            }
         }
     }
 
