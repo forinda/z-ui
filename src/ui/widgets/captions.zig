@@ -52,6 +52,8 @@ pub fn captions(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
     var stacked: f32 = @round(rect.h * 0.05);
     var placed: usize = 0;
     var boxes: [max_cues]Rect = undefined;
+    // Nothing drawn outside the video, a cue taller than it cut.
+    try f.draw(.{ .push_clip = rect });
     for (showing) |ci| {
         const cue = track.cues[ci];
         const lines = try linesOf(f.arena, cue.text);
@@ -104,6 +106,8 @@ pub fn captions(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
         top = @round(std.math.clamp(top, rect.y, @max(rect.y, rect.y + rect.h - total)));
         var y = top;
         for (lines, 0..) |l, k| {
+            // Lines past the video's bottom left out.
+            if (y + @round(heights[k]) > rect.y + rect.h) break;
             const w = widths[k];
             const x = switch (cue.text_align) {
                 .start, .left => box_x,
@@ -116,6 +120,7 @@ pub fn captions(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             _ = try rich_label.richLabel(f, src, inner, l.text, l.spans, .{ .key = opts.key *% 4099 +% ci *% 64 +% k, .size = logical, .inert = true, .style = .{ .colors = .{ .text = c.text } } });
             y += line_rect.h;
         }
+        if (y == top) continue;
         boxes[placed] = .{ .x = box_x, .y = top, .w = box_w, .h = y - top };
         placed += 1;
         for (lines) |l| {
@@ -123,6 +128,7 @@ pub fn captions(f: *Ui.Frame, comptime src: std.builtin.SourceLocation, rect: Re
             try spoken.appendSlice(f.arena, l.text);
         }
     }
+    try f.draw(.pop_clip);
     if (placed == 0) return;
     var all = boxes[0];
     for (boxes[1..placed]) |b| {
@@ -246,6 +252,23 @@ test "#995: a line number from the top or the bottom; two lines in a cue; ruby t
         if (n.role == .status) break n;
     } else return error.TestUnexpectedResult;
     try testing.expectEqualStrings("at the top\nat the bottom\none\ntwo a", n.label);
+    try f.end();
+}
+
+test "#995: a cue taller than the video stays inside it, drawing and node alike" {
+    var tr = try subtitles.parseVtt(testing.allocator, "WEBVTT\n\n00:00.000 --> 00:05.000\na\nb\nc\nd\ne\nf\ng\nh\n", .{});
+    defer tr.deinit();
+    var t: t_ui.TestUi = undefined;
+    try t.init();
+    defer t.deinit();
+    const small: Rect = .{ .x = 10, .y = 20, .w = 200, .h = 60 };
+    var f = try t.frame(480, 270, 1);
+    try captions(&f, @src(), small, &tr, 1000 * ms, .{ .size = 14 });
+    for (try backdrops(&f)) |b| try testing.expect(b.y >= small.y and b.y + b.h <= small.y + small.h);
+    const n = for (f.semantics.nodes.items) |n| {
+        if (n.role == .status) break n;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(n.bounds.y >= small.y and n.bounds.y + n.bounds.h <= small.y + small.h);
     try f.end();
 }
 

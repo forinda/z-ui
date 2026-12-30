@@ -258,6 +258,7 @@ const Parser = struct {
         }
         if (style) return .none; // ponytail: CSS not applied
         if (region) |r0| {
+            if (p.regions.items.len >= p.limits.max_regions) return .none; // past the bound: not read
             var r = r0;
             try p.regionSettings(buf.items, &r);
             return .{ .region = r };
@@ -352,9 +353,10 @@ const Parser = struct {
             } else if (std.mem.eql(u8, name, "width")) {
                 if (percentage(value)) |w| r.width = w;
             } else if (std.mem.eql(u8, name, "lines")) {
-                for (value) |ch| if (!std.ascii.isDigit(ch)) break else {
-                    r.lines = std.fmt.parseInt(u32, value, 10) catch std.math.maxInt(u32);
-                };
+                const all_digits = for (value) |ch| {
+                    if (!std.ascii.isDigit(ch)) break false;
+                } else true;
+                if (all_digits) r.lines = std.fmt.parseInt(u32, value, 10) catch std.math.maxInt(u32);
             } else if (std.mem.eql(u8, name, "regionanchor") or std.mem.eql(u8, name, "viewportanchor")) {
                 const comma = std.mem.indexOfScalar(u8, value, ',') orelse continue;
                 const x = percentage(value[0..comma]) orelse continue;
@@ -466,7 +468,7 @@ pub fn parseVtt(gpa: std.mem.Allocator, bytes: []const u8, limits: Limits) Error
                     if (p.cues.items.len >= limits.max_cues) return error.TooLarge;
                     try p.cues.append(a, c);
                 },
-                .region => |r| if (p.regions.items.len < limits.max_regions) try p.regions.append(a, r),
+                .region => |r| try p.regions.append(a, r),
             }
             p.skipLines();
         }
@@ -875,6 +877,14 @@ test "#995: WebVTT: cues, identifiers, settings, regions, notes and styles; what
     // A timing line on the block's third line starts a cue of its own.
     try testing.expectEqualStrings("no blank line before", t.cues[3].text);
     try testing.expectEqual(7000 * ms_ns, t.cues[3].start_ns);
+}
+
+test "#995: a region's lines only all digits; regions past the bound not read" {
+    var t = try parseVtt(testing.allocator, "WEBVTT\n\nREGION\nid:a lines:3a\n\nREGION\nid:b lines:7\n\nREGION\nid:c\n\n", .{ .max_regions = 2 });
+    defer t.deinit();
+    try testing.expectEqual(2, t.regions.len);
+    try testing.expectEqual(@as(u32, 3), t.regions[0].lines); // "3a" isn't a number: the default
+    try testing.expectEqual(@as(u32, 7), t.regions[1].lines);
 }
 
 test "#995: a second timing line ends the block and starts the next; a region's scroll only \"up\"" {
