@@ -10,6 +10,7 @@
 const std = @import("std");
 const bits = @import("../av1/bits.zig");
 
+/// What a header's read refuses: data that breaks the syntax, or a profile or colour space not decoded.
 pub const Error = error{ Malformed, Unsupported };
 
 /// At most a superframe holds (its index's three bits).
@@ -41,6 +42,7 @@ pub fn frames(chunk: []const u8, out: *[max_frames][]const u8) Error![]const []c
     return out[0..1];
 }
 
+/// §7.2's frame_type: a key frame resets the references, a non-key frame predicts from them.
 pub const FrameType = enum(u1) { key = 0, non_key = 1 };
 
 /// §7.2.2's color spaces.

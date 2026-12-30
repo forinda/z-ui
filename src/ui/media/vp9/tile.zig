@@ -22,6 +22,7 @@ const intermode = @import("intermode.zig");
 const inter = @import("inter.zig");
 const Bools = @import("../vp8.zig").Bools;
 
+/// What a frame's tiles refuse: data that runs out or breaks the syntax, or a feature not decoded.
 pub const Error = error{ Malformed, Unsupported };
 
 // §7.4.3's block sizes.

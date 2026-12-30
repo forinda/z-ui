@@ -16,6 +16,8 @@ const loopfilter = @import("loopfilter.zig");
 const adapt = @import("adapt.zig");
 const av1 = @import("../av1/av1.zig");
 
+/// What a frame's decode refuses: malformed data, a profile or colour space not decoded, a frame past
+/// `max_pixels`, no memory.
 pub const Error = error{ Malformed, Unsupported, TooLarge, OutOfMemory };
 
 /// A decoded frame: its visible size and its planes (decoded to whole superblocks; the visible part is the
@@ -347,6 +349,10 @@ fn expectFixture(name: []const u8, limit: usize) !void {
             if (shown == limit) return;
         }
     }
+    // Every frame ffmpeg lists came out: one never returned fails here, not by its checksum going unchecked.
+    var listed: usize = 0;
+    while (wantMd5(name, listed) != null) listed += 1;
+    try testing.expectEqual(@min(limit, listed), shown);
 }
 
 test "#986: key frames decode as ffmpeg decodes them: intra prediction, transforms, the loop filter" {

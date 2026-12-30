@@ -19,10 +19,12 @@ pub const Plane = struct {
     max_x: usize,
     max_y: usize,
 
+    /// The sample at (`x`, `y`); both within the plane's buffer (`stride` wide, its rows allocated).
     pub fn at(p: Plane, x: usize, y: usize) u16 {
         return p.data[y * p.stride + x];
     }
 
+    /// The sample at (`x`, `y`) to write; both within the plane's buffer, as `at`.
     pub fn ptr(p: Plane, x: usize, y: usize) *u16 {
         return &p.data[y * p.stride + x];
     }

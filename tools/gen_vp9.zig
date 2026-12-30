@@ -4,6 +4,7 @@
 //! `zig run tools/gen_vp9.zig -- vp9-spec.txt | zig fmt --stdin > src/ui/media/vp9/tables.zig`
 const std = @import("std");
 
+/// Reads the specification's text (its path the first argument) and writes the tables as Zig to stdout.
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());

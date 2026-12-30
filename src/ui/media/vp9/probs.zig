@@ -9,6 +9,7 @@ const tables = @import("tables.zig");
 const header = @import("header.zig");
 const Bools = @import("../vp8.zig").Bools;
 
+/// The compressed header's refusal: a read past its end, or its marker bit set.
 pub const Error = error{Malformed};
 
 pub const tx_sizes = 4;
