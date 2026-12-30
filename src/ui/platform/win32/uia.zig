@@ -118,7 +118,35 @@ pub const Patterns = struct {
     value: bool = false,
     /// `IRangeValueProvider`: a number in a range, set as a screen reader's value (`Frame.requestedValue`).
     range: bool = false,
+    /// #1080: `ITextProvider`: a field's text by unit, its caret and selection.
+    text: bool = false,
+    /// #1080: `ISelectionProvider`: a list, tab strip, radio group, tree or grid's chosen items.
+    selection: bool = false,
+    /// #1080: `ISelectionItemProvider`: one of those items, chosen as a click.
+    selection_item: bool = false,
 };
+
+/// #1080: what holds items one chooses among.
+pub fn isSelectionContainer(role: Role) bool {
+    return switch (role) {
+        .list, .tab_list, .radio_group, .tree, .grid => true,
+        else => false,
+    };
+}
+
+/// #1080: an item one chooses: a row, a tab, a radio, a tree item; a grid's cell with an id (a calendar's day).
+pub fn isSelectionItem(n: *const Node) bool {
+    return switch (n.role) {
+        .list_item, .tab, .radio, .treeitem => true,
+        .gridcell => n.id != .none,
+        else => false,
+    };
+}
+
+/// #1080: an item chosen: selected, or a radio checked.
+pub fn isSelected(n: *const Node) bool {
+    return n.state.selected or (n.role == .radio and n.state.checked);
+}
 
 /// A press of node `i` as a click at its middle, or null where the click wouldn't reach it: its middle not a
 /// finite point, or what's on top there not it nor inside it (a dialog over it, clipped away), as AT-SPI's
@@ -165,8 +193,9 @@ pub fn patternsOf(n: *const Node) Patterns {
         .checkbox, .@"switch", .toggle_button => true,
         else => false,
     };
+    const item = isSelectionItem(n);
     const presses = switch (n.role) {
-        .button, .link, .menuitem, .tab, .list_item, .treeitem, .radio => true,
+        .button, .link, .menuitem => true,
         .gridcell => n.id != .none,
         else => false,
     };
@@ -178,6 +207,13 @@ pub fn patternsOf(n: *const Node) Patterns {
             else => false,
         },
         .range = n.range != null,
+        .text = switch (n.role) {
+            .text_input, .password_input, .search_input => true,
+            .combobox => n.caret != null,
+            else => false,
+        },
+        .selection = isSelectionContainer(n.role),
+        .selection_item = item and !toggles,
     };
 }
 
@@ -324,6 +360,31 @@ pub const Snapshot = struct {
     }
 };
 
+/// #1080: the selection container holding item `i`: its nearest ancestor that is one.
+pub fn containerOf(s: *const Snapshot, i: u32) ?u32 {
+    var at = s.nodes[i].parent;
+    while (at) |p| : (at = s.nodes[p].parent) {
+        if (isSelectionContainer(s.nodes[p].role)) return p;
+    }
+    return null;
+}
+
+/// #1080: the items chosen in container `c` (not in a container inside it), in tree order, into `out` (at most
+/// its length); how many.
+pub fn selectedIn(s: *const Snapshot, c: u32, out: []u32) usize {
+    var n: usize = 0;
+    var i = c + 1;
+    while (i < s.nodes.len and s.nodes[i].depth > s.nodes[c].depth) : (i += 1) {
+        const it = &s.nodes[i];
+        if (n == out.len) break;
+        if (isSelectionItem(it) and isSelected(it) and containerOf(s, i) == c) {
+            out[n] = i;
+            n += 1;
+        }
+    }
+    return n;
+}
+
 /// The changes between two frames UI Automation hears of for one element.
 pub const Change = struct {
     name: bool = false,
@@ -332,6 +393,10 @@ pub const Change = struct {
     range: bool = false,
     enabled: bool = false,
     expanded: bool = false,
+    /// #1080: a field's caret or selection moved.
+    caret: bool = false,
+    /// #1080: an item became chosen.
+    selected: bool = false,
 };
 
 /// What changed for an element in both trees (`was` the last frame's node, `now` this one's).
@@ -343,6 +408,8 @@ pub fn changeOf(was: *const Node, now: *const Node) Change {
         .range = if (was.range) |a| (if (now.range) |b| a.value != b.value else true) else now.range != null,
         .enabled = was.state.disabled != now.state.disabled,
         .expanded = was.state.expanded != now.state.expanded,
+        .caret = !std.meta.eql(was.caret, now.caret),
+        .selected = !isSelected(was) and isSelected(now),
     };
 }
 
@@ -503,6 +570,47 @@ test "#331 review: a press lands only where the node is on top: covered, clipped
     const free = pressOf(&s, 2).?;
     try testing.expectEqual(@as(f32, 110), free.click.x);
     try testing.expectEqual(@as(?Request, null), pressOf(&s, 4));
+}
+
+test "#1080: selection containers and their chosen items; items choose, not invoke; fields have text" {
+    const gpa = testing.allocator;
+    var s: Snapshot = .init(gpa);
+    defer s.deinit();
+    var nodes = [_]Node{
+        node(.tab_list, 1, null, 0, "Tabs"),
+        node(.tab, 2, 0, 1, "One"),
+        node(.tab, 3, 0, 1, "Two"),
+        node(.list, 4, 2, 2, "Inner list"),
+        node(.list_item, 5, 3, 3, "Row"),
+        node(.radio_group, 6, null, 0, "Size"),
+        node(.radio, 7, 5, 1, "Small"),
+    };
+    nodes[2].state.selected = true;
+    nodes[4].state.selected = true;
+    nodes[6].state.checked = true;
+    try s.take(&nodes, "");
+    try testing.expect(patternsOf(&s.nodes[0]).selection);
+    const tab = patternsOf(&s.nodes[1]);
+    try testing.expect(tab.selection_item and !tab.invoke);
+    try testing.expectEqual(@as(?u32, 0), containerOf(&s, 1));
+    try testing.expectEqual(@as(?u32, 3), containerOf(&s, 4));
+    var out: [4]u32 = undefined;
+    try testing.expectEqual(@as(usize, 1), selectedIn(&s, 0, &out));
+    try testing.expectEqual(@as(u32, 2), out[0]);
+    try testing.expectEqual(@as(usize, 1), selectedIn(&s, 5, &out));
+    try testing.expectEqual(@as(u32, 6), out[0]);
+    try testing.expectEqual(@as(usize, 0), selectedIn(&s, 0, out[0..0]));
+    var f = node(.text_input, 8, null, 0, "Name");
+    try testing.expect(patternsOf(&f).text);
+    var c = node(.combobox, 9, null, 0, "Country");
+    try testing.expect(!patternsOf(&c).text);
+    c.caret = .{ .at = 0, .anchor = 0 };
+    try testing.expect(patternsOf(&c).text);
+    var was = node(.tab, 2, 0, 1, "One");
+    var now = was;
+    now.state.selected = true;
+    try testing.expect(changeOf(&was, &now).selected);
+    try testing.expect(!changeOf(&now, &was).selected);
 }
 
 test "review of #331: a later sibling branch over an earlier one is hit, as input routing finds it" {
