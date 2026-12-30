@@ -2236,6 +2236,9 @@ test "#1057 review: dropped before any frame answered, every kind offered is rea
 
 test "#331, #1080: a UI Automation client on another thread reads the window's tree, invokes a button and reads a field's text" {
     try skipOffWindows();
+    // GitHub's Windows runners have no interactive desktop: UI Automation's calls from another thread time out
+    // there (UIA_E_TIMEOUT), while they work on a desktop session. Run on a desktop (the CONTRIBUTING.md VM).
+    if (testing.environ.contains(testing.allocator, "GITHUB_ACTIONS") catch false) return error.SkipZigTest;
     var w = try open(testing.allocator, "zui test", 200, 150);
     defer w.close();
     while (w.nextEvent()) |_| {}
