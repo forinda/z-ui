@@ -18,6 +18,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const png = @import("png.zig");
 const test_video = @import("test_video.zig");
+const mkv = @import("mkv.zig");
 
 const Image = png.Image;
 
@@ -27,6 +28,36 @@ pub const TrackKind = enum { video, audio, subtitle };
 pub const Codec = enum {
     /// zui's test codec (`test_video.zig`).
     test_intra,
+    vp8,
+    vp9,
+    av1,
+    h264,
+    hevc,
+    opus,
+    vorbis,
+    aac,
+    /// Plain UTF-8 subtitles (SubRip's text, Matroska's S_TEXT/UTF8).
+    text,
+    webvtt,
+    other,
+
+    /// A Matroska codec ID's codec (RFC 9559's codec mappings, WebM's).
+    pub fn ofMatroska(codec_id: []const u8) Codec {
+        const map = .{
+            .{ "V_VP8", Codec.vp8 },                 .{ "V_VP9", Codec.vp9 },             .{ "V_AV1", Codec.av1 },
+            .{ "V_MPEG4/ISO/AVC", Codec.h264 },      .{ "V_MPEGH/ISO/HEVC", Codec.hevc }, .{ "A_OPUS", Codec.opus },
+            .{ "A_VORBIS", Codec.vorbis },           .{ "S_TEXT/UTF8", Codec.text },      .{ "S_TEXT/WEBVTT", Codec.webvtt },
+            .{ "D_WEBVTT/SUBTITLES", Codec.webvtt },
+        };
+        inline for (map) |m| if (std.mem.eql(u8, codec_id, m[0])) return m[1];
+        if (std.mem.startsWith(u8, codec_id, "A_AAC")) return .aac;
+        return .other;
+    }
+
+    /// Whether zui decodes it yet.
+    pub fn decodable(c: Codec) bool {
+        return c == .test_intra;
+    }
 };
 
 pub const Track = struct {
@@ -49,36 +80,28 @@ pub const Options = struct {
 
 pub const Error = error{ Unsupported, Malformed, TooLarge, OutOfMemory };
 
-/// The containers read, one variant each.
+/// The containers read, one variant each: what the packets borrow from, freed with the video.
 const Container = union(enum) {
     testing: test_video.Container,
-
-    fn count(c: *const Container) usize {
-        return switch (c.*) {
-            .testing => |t| t.packets.len,
-        };
-    }
-
-    fn packet(c: *const Container, i: usize) Packet {
-        return switch (c.*) {
-            .testing => |t| .{ .pts_ns = @as(i64, t.packets[i].pts_ms) * std.time.ns_per_ms, .keyframe = t.packets[i].keyframe, .data = t.packets[i].data },
-        };
-    }
+    matroska: mkv.Demuxed,
 
     fn deinit(c: *Container, gpa: std.mem.Allocator) void {
         switch (c.*) {
             .testing => |*t| t.deinit(gpa),
+            .matroska => |*m| m.deinit(gpa),
         }
     }
 };
 
 /// The decoders, one variant a codec.
-const Decoder = union(Codec) {
+const Decoder = union(enum) {
     test_intra: test_video.Decoder,
 
+    /// The decoder of `codec`; only for one that's `decodable`.
     fn of(codec: Codec) Decoder {
         return switch (codec) {
             .test_intra => .{ .test_intra = .{} },
+            else => unreachable,
         };
     }
 
@@ -103,6 +126,8 @@ pub const Video = struct {
     owned: bool,
     container: Container,
     tracks: []Track,
+    /// The video track's packets in time order (their bytes borrowed from the video's).
+    packets: []Packet,
     /// The video track `Player` shows.
     video_track: usize,
     width: u32,
@@ -113,40 +138,47 @@ pub const Video = struct {
     /// The first frame that decodes: what a preview shows before playing.
     poster: Image,
 
+    /// A Matroska or WebM file (#984), or zui's test video in test builds. One whose video track's codec zui
+    /// doesn't decode yet is `Unsupported` (its tracks read, `mkv.parse` gives them).
     pub fn open(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Video {
-        if (!(builtin.is_test and test_video.isTestVideo(bytes))) return error.Unsupported;
+        const testing_video = builtin.is_test and test_video.isTestVideo(bytes);
+        if (!testing_video and mkv.sniff(bytes) == null) return error.Unsupported;
         const kept = if (opts.borrow) bytes else try gpa.dupe(u8, bytes);
         errdefer if (!opts.borrow) gpa.free(kept);
-        var container: Container = .{ .testing = test_video.Container.parse(gpa, kept, opts.max_pixels) catch |e| return switch (e) {
+        var container: Container = if (testing_video) .{ .testing = test_video.Container.parse(gpa, kept, opts.max_pixels) catch |e| return switch (e) {
             error.Malformed => error.Malformed,
             error.TooLarge => error.TooLarge,
             error.OutOfMemory => error.OutOfMemory,
-        } };
+        } } else .{ .matroska = try mkv.parse(gpa, kept, .{}) };
         errdefer container.deinit(gpa);
-        const w = container.testing.width;
-        const h = container.testing.height;
-        const tracks = try gpa.alloc(Track, 1);
+        const tracks, const video_track = try tracksOf(gpa, &container);
         errdefer gpa.free(tracks);
-        tracks[0] = .{ .kind = .video, .codec = .test_intra, .width = w, .height = h };
-        const n = container.count();
-        if (n == 0) return error.Malformed;
-        const poster = try posterOf(gpa, &container, tracks[0].codec, w, h);
+        const vt = tracks[video_track];
+        if (@as(u64, vt.width) * vt.height > opts.max_pixels) return error.TooLarge;
+        if (vt.width == 0 or vt.height == 0) return error.Malformed;
+        if (!vt.codec.decodable()) return error.Unsupported;
+        const packets = try packetsOf(gpa, &container, video_track);
+        errdefer gpa.free(packets);
+        if (packets.len == 0) return error.Malformed;
+        const poster = try posterOf(gpa, packets, vt.codec, vt.width, vt.height);
         return .{
             .gpa = gpa,
             .bytes = kept,
             .owned = !opts.borrow,
             .container = container,
             .tracks = tracks,
-            .video_track = 0,
-            .width = w,
-            .height = h,
-            .duration_ns = durationOf(&container),
+            .packets = packets,
+            .video_track = video_track,
+            .width = vt.width,
+            .height = vt.height,
+            .duration_ns = durationOf(packets),
             .poster = poster,
         };
     }
 
     pub fn deinit(v: *Video) void {
         v.poster.deinit(v.gpa);
+        v.gpa.free(v.packets);
         v.gpa.free(v.tracks);
         v.container.deinit(v.gpa);
         if (v.owned) v.gpa.free(v.bytes);
@@ -154,10 +186,10 @@ pub const Video = struct {
 
     /// The packets' count, and one of them.
     pub fn packetCount(v: *const Video) usize {
-        return v.container.count();
+        return v.packets.len;
     }
     pub fn packet(v: *const Video, i: usize) Packet {
-        return v.container.packet(i);
+        return v.packets[i];
     }
 
     /// The keyframe a seek to `t_ns` starts decoding from: the last at or before it, else the first.
@@ -174,14 +206,71 @@ pub const Video = struct {
     }
 };
 
+/// The tracks as zui names them, and which one is the video's (the first).
+fn tracksOf(gpa: std.mem.Allocator, c: *const Container) Error!struct { []Track, usize } {
+    switch (c.*) {
+        .testing => |t| {
+            const tracks = try gpa.alloc(Track, 1);
+            tracks[0] = .{ .kind = .video, .codec = .test_intra, .width = t.width, .height = t.height };
+            return .{ tracks, 0 };
+        },
+        .matroska => |m| {
+            const tracks = try gpa.alloc(Track, m.tracks.len);
+            errdefer gpa.free(tracks);
+            var video_track: ?usize = null;
+            for (m.tracks, tracks, 0..) |mt, *t, i| {
+                t.* = .{
+                    .kind = switch (mt.kind) {
+                        .video => .video,
+                        .audio => .audio,
+                        .subtitle => .subtitle,
+                        // ponytail: other tracks (buttons, metadata) listed as subtitles; not played.
+                        .other => .subtitle,
+                    },
+                    .codec = Codec.ofMatroska(mt.codec_id),
+                    .width = mt.width,
+                    .height = mt.height,
+                };
+                if (mt.kind == .video and !mt.encoded and video_track == null) video_track = i;
+            }
+            return .{ tracks, video_track orelse return error.Unsupported };
+        },
+    }
+}
+
+/// The video track's packets.
+fn packetsOf(gpa: std.mem.Allocator, c: *const Container, track: usize) error{OutOfMemory}![]Packet {
+    switch (c.*) {
+        .testing => |t| {
+            const out = try gpa.alloc(Packet, t.packets.len);
+            for (t.packets, out) |p, *o| o.* = .{ .pts_ns = @as(i64, p.pts_ms) * std.time.ns_per_ms, .keyframe = p.keyframe, .data = p.data };
+            return out;
+        },
+        .matroska => |m| {
+            const number = m.tracks[track].number;
+            var n: usize = 0;
+            for (m.packets) |p| n += @intFromBool(p.track == number);
+            const out = try gpa.alloc(Packet, n);
+            var i: usize = 0;
+            for (m.packets) |p| if (p.track == number) {
+                out[i] = .{ .pts_ns = p.pts_ns, .keyframe = p.keyframe, .data = p.data };
+                i += 1;
+            };
+            // ponytail: packets in file order; a stream with B-frames (decode order not time order) wants
+            // reordering by its codec (#988).
+            return out;
+        },
+    }
+}
+
 /// The first frame that decodes (a black one when none does).
-fn posterOf(gpa: std.mem.Allocator, c: *const Container, codec: Codec, w: u32, h: u32) error{OutOfMemory}!Image {
+fn posterOf(gpa: std.mem.Allocator, packets: []const Packet, codec: Codec, w: u32, h: u32) error{OutOfMemory}!Image {
     const px = try gpa.alloc(u32, @as(usize, w) * h);
     @memset(px, 0xFF000000);
     var d: Decoder = .of(codec);
     // ponytail: the first `max_poster_tries` packets only; a video whose first picture comes later shows black.
-    for (0..@min(c.count(), max_poster_tries)) |i| {
-        d.decode(c.packet(i), px) catch continue;
+    for (packets[0..@min(packets.len, max_poster_tries)]) |p| {
+        d.decode(p, px) catch continue;
         break;
     }
     return .{ .width = w, .height = h, .pixels = px };
@@ -189,13 +278,13 @@ fn posterOf(gpa: std.mem.Allocator, c: *const Container, codec: Codec, w: u32, h
 
 const max_poster_tries = 64;
 
-fn durationOf(c: *const Container) i64 {
-    const n = c.count();
-    const first = c.packet(0).pts_ns;
-    const last = c.packet(n - 1).pts_ns;
+fn durationOf(packets: []const Packet) i64 {
+    const n = packets.len;
+    const first = packets[0].pts_ns;
+    const last = packets[n - 1].pts_ns;
     // The last frame shows as long as the one before it did.
-    const tail = if (n > 1) last - c.packet(n - 2).pts_ns else 0;
-    return last - first + tail;
+    const tail = if (n > 1) last -| packets[n - 2].pts_ns else 0;
+    return @max(0, last -| first +| tail);
 }
 
 /// Media time against the wall clock: playing or paused, at a rate, moved by seeks. Times in nanoseconds.
@@ -595,4 +684,12 @@ test "#982: hostile videos: every prefix and byte flip opens or fails, plays wit
         flipped[i] ^= m;
     };
     try testing.checkAllAllocationFailures(gpa, Run.run, .{bytes});
+}
+
+test "#984: a WebM's tracks named; its VP8 video Unsupported until a decoder comes (#985)" {
+    try testing.expectEqual(Codec.vp8, Codec.ofMatroska("V_VP8"));
+    try testing.expectEqual(Codec.aac, Codec.ofMatroska("A_AAC/MPEG4/LC"));
+    try testing.expectEqual(Codec.webvtt, Codec.ofMatroska("D_WEBVTT/SUBTITLES"));
+    try testing.expectEqual(Codec.other, Codec.ofMatroska("V_MS/VFW/FOURCC"));
+    try testing.expectError(error.Unsupported, Video.open(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{}));
 }

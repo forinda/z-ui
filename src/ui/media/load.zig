@@ -30,6 +30,7 @@ const qoi = @import("qoi.zig");
 const wav = @import("wav.zig");
 const video = @import("video.zig");
 const test_video = @import("test_video.zig");
+const mkv = @import("mkv.zig");
 const jxl = @import("jxl/jxl.zig");
 const hdr = @import("hdr.zig");
 const dds = @import("dds.zig");
@@ -90,6 +91,10 @@ pub const Kind = enum {
     /// #982: zui's test video (`test_video.zig`), sniffed in test builds only: the playback core's stand-in until
     /// the real containers come (#983, #984).
     test_video,
+    /// #984: WebM and Matroska, by their EBML DocType: a video read once its codec decodes (VP8, #985), until
+    /// then `Unsupported`.
+    webm,
+    matroska,
 
     /// Its name as people write it ("PNG", "WebP"), for messages.
     pub fn name(k: Kind) []const u8 {
@@ -120,6 +125,8 @@ pub const Kind = enum {
             .jxl => "JPEG XL",
             .wav => "WAV",
             .test_video => "Test video",
+            .webm => "WebM",
+            .matroska => "Matroska",
         };
     }
 };
@@ -272,6 +279,10 @@ pub fn sniffNamed(bytes: []const u8, name: []const u8) ?Kind {
     if (bytes.len >= 12 and starts(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return .webp;
     if (wav.isWav(bytes)) return .wav;
     if (builtin.is_test and test_video.isTestVideo(bytes)) return .test_video;
+    if (mkv.sniff(bytes)) |d| return switch (d) {
+        .webm => .webm,
+        .matroska => .matroska,
+    };
     if (starts(u8, bytes, "BM")) return .bmp;
     if (starts(u8, bytes, qoi.signature)) return .qoi;
     if (tiff.isTiff(bytes)) return .tiff;
@@ -380,7 +391,7 @@ pub fn load(gpa: std.mem.Allocator, bytes: []const u8, opts: Options) Error!Medi
         // ponytail: HEVC items (HEIC) Unsupported: no HEVC decoder yet.
         .heif, .avif => .{ .image = try heif.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
         .jxl => .{ .image = try jxl.decode(gpa, bytes, .{ .max_pixels = opts.max_pixels }) },
-        .test_video => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
+        .test_video, .webm, .matroska => .{ .video = try video.Video.open(gpa, bytes, .{ .max_pixels = opts.max_pixels, .borrow = opts.borrow }) },
         .wav => .{ .sound = wav.decode(gpa, bytes, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
@@ -826,4 +837,10 @@ test "#982: a video loaded: its kind, size and poster; refused in a picture dial
     try testing.expectEqual(Media.Size{ .w = 5, .h = 2 }, m.size());
     try testing.expectEqual(test_video.argb(.{ 9, 8, 7 }), m.value.video.poster.pixels[0]);
     try testing.expectError(error.TooLarge, load(gpa, bytes, .{ .max_pixels = 9 }));
+}
+
+test "#984: WebM and Matroska known by their DocType; their VP8 Unsupported until it decodes" {
+    try testing.expectEqual(Kind.webm, sniff(@embedFile("testdata/mkv/vp8_opus.webm")).?);
+    try testing.expectEqual(Kind.matroska, sniff(@embedFile("testdata/mkv/srt.mkv")).?);
+    try testing.expectError(error.Unsupported, load(testing.allocator, @embedFile("testdata/mkv/vp8_opus.webm"), .{}));
 }
