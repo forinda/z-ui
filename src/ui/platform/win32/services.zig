@@ -111,6 +111,8 @@ const CREDENTIALW = extern struct {
 const CRED_TYPE_GENERIC = 1;
 const CRED_PERSIST_LOCAL_MACHINE = 2;
 const ERROR_NOT_FOUND = 1168;
+/// A logon session with no credential store (a service's, an SSH key's): no keyring there.
+const ERROR_NO_SUCH_LOGON_SESSION = 1312;
 
 const advapi32 = struct {
     extern "advapi32" fn CredWriteW(cred: *const CREDENTIALW, flags: u32) callconv(.winapi) i32;
@@ -165,7 +167,11 @@ fn credential(gpa: std.mem.Allocator, op: secrets.Op, key: secrets.Key, label: [
     }
 }
 
-fn failed(what: []const u8, err: u32) error{Failed} {
+fn failed(what: []const u8, err: u32) error{ Failed, NoKeyring } {
+    if (err == ERROR_NO_SUCH_LOGON_SESSION) {
+        log.info("keyring: this logon session keeps no credentials", .{});
+        return error.NoKeyring;
+    }
     log.info("keyring: {s} refused (error {d})", .{ what, err });
     return error.Failed;
 }
@@ -186,6 +192,8 @@ test "#1062: a secret stored is looked up, replaced, deleted; a look-up of none 
     const key: secrets.Key = .{ .app_id = "org.forinda.zui.Test", .account = "zui-test-1062" };
     try k.run(1, .delete, key, "", "");
     try k.run(2, .store, key, "zui test", "first");
+    // A session without a credential store (CI's, an SSH key's): nothing to test against.
+    if (k.answers.items[1].result) |_| {} else |e| if (e == error.NoKeyring) return error.SkipZigTest;
     try k.run(3, .store, key, "zui test", "s3cret");
     try k.run(4, .look_up, key, "", "");
     const got = try k.takeAnswers(arena.allocator());
@@ -414,7 +422,7 @@ test "#1062: hotkeys heard become presses of the bound shortcuts by id; unknown,
     };
     try h.set(&list);
     try std.testing.expectEqual(2, h.names.items.len);
-    if (!windows) h.bound.items[0] = true; // as RegisterHotKey would have
+    h.bound.items[0] = true; // as RegisterHotKey would have (a session with no desktop refuses it)
     hear(1);
     hear(2);
     hear(9);

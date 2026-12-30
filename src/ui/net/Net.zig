@@ -2078,6 +2078,10 @@ fn public6(b: [16]u8) bool {
 /// checked again once made (`peerOf`): a name may answer otherwise the
 /// second time (DNS rebinding).
 fn vetHost(net: *Net, uri: std.Uri) Error!void {
+    // ponytail: on Windows std's sockets are AFD handles, which Winsock's
+    // getpeername can't read (#1065), so a rebound name couldn't be caught
+    // there: refused, fail closed, until std can say a connection's peer.
+    if (builtin.os.tag == .windows) return error.RefusedAddress;
     const io = net.io.?;
     const HostName = std.Io.net.HostName;
     var buf: [HostName.max_len]u8 = undefined;
@@ -2107,63 +2111,11 @@ fn vetHost(net: *Net, uri: std.Uri) Error!void {
 /// The address `conn`'s socket is connected to, as the system says;
 /// null when it can't say.
 fn peerOf(conn: *http.Client.Connection) ?std.Io.net.IpAddress {
-    if (builtin.os.tag == .windows) {
-        // #1065: std has no getpeername there: Winsock's own.
-        const handle = conn.stream_reader.stream.socket.handle;
-        const ws = struct {
-            extern "ws2_32" fn getpeername(s: @TypeOf(handle), name: *anyopaque, len: *i32) callconv(.winapi) i32;
-        };
-        var raw: [128]u8 align(8) = undefined;
-        var len: i32 = raw.len;
-        if (ws.getpeername(handle, &raw, &len) != 0) return null;
-        return addressOfSockaddr(raw[0..@intCast(@max(len, 0))], 23);
-    }
     const Threaded = std.Io.Threaded;
     var storage: Threaded.PosixAddress = undefined;
     var len: std.posix.socklen_t = @sizeOf(Threaded.PosixAddress);
     std.posix.getpeername(conn.stream_reader.stream.socket.handle, &storage.any, &len) catch return null;
     return Threaded.addressFromPosix(&storage);
-}
-
-/// A `sockaddr_in` or `sockaddr_in6` as the system wrote it (family in
-/// the host's order, port and address in network order) as an address;
-/// null for another family or one cut short. `inet6` is AF_INET6's
-/// number, which differs by system (Windows 23, Linux 10).
-fn addressOfSockaddr(raw: []const u8, inet6: u16) ?std.Io.net.IpAddress {
-    if (raw.len < 2) return null;
-    const family = std.mem.readInt(u16, raw[0..2], builtin.cpu.arch.endian());
-    if (family == 2 and raw.len >= 8) return .{ .ip4 = .{
-        .bytes = raw[4..8].*,
-        .port = std.mem.readInt(u16, raw[2..4], .big),
-    } };
-    if (family == inet6 and raw.len >= 24) return .{ .ip6 = .{
-        .bytes = raw[8..24].*,
-        .port = std.mem.readInt(u16, raw[2..4], .big),
-    } };
-    return null;
-}
-
-test "#1065: a sockaddr's bytes as an address: IPv4, IPv6, another family or one cut short none" {
-    const host = builtin.cpu.arch.endian();
-    var v4: [16]u8 = @splat(0);
-    std.mem.writeInt(u16, v4[0..2], 2, host);
-    std.mem.writeInt(u16, v4[2..4], 8080, .big);
-    v4[4..8].* = .{ 10, 0, 0, 1 };
-    const a = addressOfSockaddr(&v4, 23).?;
-    try testing.expectEqualSlices(u8, &.{ 10, 0, 0, 1 }, &a.ip4.bytes);
-    try testing.expectEqual(8080, a.getPort());
-    try testing.expect(!isPublic(a));
-    var v6: [28]u8 = @splat(0);
-    std.mem.writeInt(u16, v6[0..2], 23, host);
-    std.mem.writeInt(u16, v6[2..4], 443, .big);
-    v6[8] = 0x26;
-    v6[9] = 0x06;
-    const b = addressOfSockaddr(&v6, 23).?;
-    try testing.expectEqual(0x26, b.ip6.bytes[0]);
-    try testing.expectEqual(443, b.getPort());
-    try testing.expectEqual(null, addressOfSockaddr(v6[0..20], 23));
-    try testing.expectEqual(null, addressOfSockaddr(&v6, 10));
-    try testing.expectEqual(null, addressOfSockaddr(v4[0..1], 23));
 }
 
 /// The request and its redirects; `added` headers sent on each hop.
@@ -2243,7 +2195,7 @@ fn exchange(job: *Job, added: []const Header) Error!void {
         errdefer if (req.connection) |c| {
             c.closing = true;
         };
-        if (job.public_only) {
+        if (job.public_only and builtin.os.tag != .windows) {
             const peer = peerOf(req.connection.?) orelse return error.RefusedAddress;
             if (!net.allowed(peer)) return error.RefusedAddress;
         }
@@ -3407,6 +3359,8 @@ fn testRebound(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: a name that looked public and connected elsewhere (rebinding) is refused once connected, before a byte of the request" {
+    // Windows refuses public_only before any lookup or connection (vetHost).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
     test_rebind_calls = 0;
@@ -3428,6 +3382,8 @@ fn testAllowed(a: std.Io.net.IpAddress) bool {
 }
 
 test "#1015: public_only checks every redirect: an allowed origin leading to loopback is refused" {
+    // Windows refuses public_only before any lookup or connection (vetHost).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var t: TestCase = try .init();
     defer t.deinit();
     var other: TestServer = try .start(testing.io);

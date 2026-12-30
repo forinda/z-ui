@@ -293,6 +293,8 @@ const win = struct {
     const HANDLE = *anyopaque;
     const FILE_ATTRIBUTE_DIRECTORY = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+    /// An AF_UNIX socket's file: a reparse point of this tag.
+    const IO_REPARSE_TAG_AF_UNIX = 0x80000023;
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFFFFFF;
     const ERROR_ALREADY_EXISTS = 183;
     const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -369,7 +371,8 @@ const win = struct {
                 cut = true;
                 break;
             }
-            if (data.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0) consider(dir, &data, out[0..room], &n, &total);
+            // Sockets only: not a directory, a reparse point of the AF_UNIX tag.
+            if (data.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 and data.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 and data.reserved[0] == IO_REPARSE_TAG_AF_UNIX) consider(dir, &data, out[0..room], &n, &total);
             if (FindNextFileW(h, &data) == 0) break;
         }
         std.mem.sort(Found, out[0..n], {}, Found.lessThan);
@@ -413,14 +416,18 @@ test "#1067: Windows: the zui folder made the user's, an app's socket listed, a 
         @import("sock.zig").close(l);
         @import("sock.zig").unlink(me);
     }
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zui\\gone.app-2147483000.sock", .data = "" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zui\\not a socket.txt", .data = "" });
+    // A socket its process left: listened on, closed, its file kept.
+    var gone_buf: [max_path]u8 = undefined;
+    const gone = try socketPath(&gone_buf, rt, "gone.app", 2147483000);
+    @import("sock.zig").close(try @import("sock.zig").listenAt(gone));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "zui\\not.app-1.sock", .data = "" }); // a file, not a socket
     var out: [4]Found = undefined;
     const got = listing(rt, &out);
     try testing.expectEqual(1, got.len);
     try testing.expectEqualStrings("org.example.App", out[0].appId());
     try testing.expectEqualStrings(me, out[0].path());
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "zui\\gone.app-2147483000.sock", .{}));
+    try tmp.dir.access(testing.io, "zui\\not.app-1.sock", .{}); // never removed
 }
 
 /// No one listens at `path`: a nonblocking connect refused (a live
@@ -572,6 +579,7 @@ test "#944: parseName reads only <app id>-<pid>.sock" {
 }
 
 test "#944: runtimeDir is XDG_RUNTIME_DIR only when absolute" {
+    if (windows) return error.SkipZigTest; // LOCALAPPDATA's (#1067)
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try testing.expectEqual(null, runtimeDir(&env));
@@ -823,4 +831,15 @@ test "#944 review: pick: a scan cut at max_scan with one app seen is several, no
     try testing.expectEqual(.several, std.meta.activeTag(got));
     try testing.expect(got.several.cut);
     try testing.expectEqual(3, got.status());
+}
+
+test "#1067: Windows: runtimeDir is LOCALAPPDATA only when absolute" {
+    if (!windows) return error.SkipZigTest;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectEqual(null, runtimeDir(&env));
+    try env.put("LOCALAPPDATA", "AppData\\Local");
+    try testing.expectEqual(null, runtimeDir(&env));
+    try env.put("LOCALAPPDATA", "C:\\Users\\ada\\AppData\\Local");
+    try testing.expectEqualStrings("C:\\Users\\ada\\AppData\\Local", runtimeDir(&env).?);
 }
